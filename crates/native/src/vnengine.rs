@@ -1024,7 +1024,13 @@ fn shape_fits(v: char, m: Mark) -> bool {
 
 /// A Vietnamese letter as (plain letter lower case, shape, tone 0–5); None for anything else.
 fn split_letter(c: char) -> Option<(char, Mark, u8)> {
-    let lc = c.to_lowercase().next().unwrap_or(c);
+    // A letter whose small form is two characters (Turkish İ is i + a dot) is not one of ours:
+    // taking its first part would drop the dot.
+    let mut low = c.to_lowercase();
+    let lc = low.next().unwrap_or(c);
+    if low.next().is_some() {
+        return None;
+    }
     if lc == 'đ' {
         return Some(('d', Mark::Bar, 0));
     }
@@ -1060,7 +1066,8 @@ pub fn to_viqr(s: &str) -> String {
         let prev_letter = i > 0 && chars[i - 1].is_alphabetic();
         if c == '\\' {
             out.push('\\');
-            if next.is_some_and(viqr_escapable) {
+            // đ is written "dd": the reader would take "\d" as a plain d.
+            if next.is_some_and(|n| viqr_escapable(n) || matches!(n, 'đ' | 'Đ')) {
                 out.push('\\');
             }
             toned_word = false;
@@ -1075,7 +1082,8 @@ pub fn to_viqr(s: &str) -> String {
                 }
                 continue;
             }
-            if !c.is_ascii_alphabetic() {
+            // Letters of other alphabets stay in the word, as the reader sees them.
+            if !c.is_alphabetic() {
                 toned_word = false;
             }
             out.push(c);
@@ -1083,7 +1091,19 @@ pub fn to_viqr(s: &str) -> String {
         };
         let up = c.is_uppercase();
         if m == Mark::Bar {
-            out.push_str(if up { "DD" } else { "dd" });
+            // The reader takes "dd" as đ only at the start of a word ("address" stays): one
+            // inside a word stays đ, or it would come back as "dd".
+            if prev_letter {
+                out.push(c);
+            } else {
+                out.push_str(if up { "DD" } else { "dd" });
+            }
+            continue;
+        }
+        if t > 0 && toned_word {
+            // A second tone in one word: the reader would take it as punctuation, so the letter
+            // stays as it is.
+            out.push(c);
             continue;
         }
         out.push(if up { b.to_ascii_uppercase() } else { b });
@@ -1142,7 +1162,10 @@ pub fn from_viqr(s: &str) -> String {
             continue;
         }
         if !c.is_ascii_alphabetic() {
-            toned_word = false;
+            // A letter written whole (đ, ñ) is still part of the word.
+            if !c.is_alphabetic() {
+                toned_word = false;
+            }
             out.push(c);
             i += 1;
             continue;
@@ -2102,6 +2125,23 @@ mod tests {
             assert_eq!(from_viqr(&to_viqr(s)), s, "{s}");
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn viqr_keeps_what_it_cannot_write() {
+        // đ inside a word, a second tone in one word, letters of other alphabets and a backslash
+        // before đ: the text comes back as it was.
+        for s in ["ZOĐ", "ađb", "ạạ", "Hóá.", "İstanbul", "a\\đi", "\\Đà", "ñá.", "áñ."] {
+            assert_eq!(from_viqr(&to_viqr(s)), s, "{s}");
+        }
+        assert_eq!(to_viqr("ađ"), "ađ");
+        assert_eq!(to_viqr("đi ađ"), "ddi ađ");
+        assert_eq!(to_viqr("a\\đ"), "a\\\\dd");
+        assert_eq!(to_viqr("ạạ"), "a.ạ");
+        // Turkish İ is not an I with a mark: it is kept, also before a combining mark.
+        assert_eq!(to_viqr("İ"), "İ");
+        assert_eq!(compose("İ\u{301}"), "İ\u{301}");
+        assert_eq!(retone("İá", true), "İá");
     }
 
     #[test]

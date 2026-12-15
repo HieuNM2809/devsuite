@@ -305,6 +305,8 @@ pub struct Linux {
     log_kind: LogKind,
     log_targets: [String; 3],
     log_lines: u32,
+    /// Journal and Docker logs: only the last this many minutes (0: all; one of `LOG_SINCE`).
+    log_since: u32,
     log_sudo: bool,
     log_follow: bool,
     log_filter: String,
@@ -396,6 +398,7 @@ impl Linux {
             log_kind: LogKind::File,
             log_targets: Default::default(),
             log_lines: 500,
+            log_since: 0,
             log_sudo: false,
             log_follow: false,
             log_filter: String::new(),
@@ -465,7 +468,7 @@ impl Linux {
 
     fn load_log(&mut self, ctx: &egui::Context) {
         let Some(id) = &self.selected else { return };
-        let Some(cmd) = log_cmd(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines) else { return };
+        let Some(cmd) = log_cmd_since(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines, self.log_since) else { return };
         self.log_req = Some(backend::post(ctx, "/linux/exec", json!({ "id": id, "cmd": cmd, "sudo": self.log_sudo, "timeout": 30 })));
         self.log_at = Some(std::time::Instant::now());
     }
@@ -550,6 +553,21 @@ impl Linux {
             match r {
                 Ok(v) => {
                     self.hosts = v["hosts"].as_array().cloned().unwrap_or_default();
+                    // Removed elsewhere (another window, the hosts file edited): stop reading it
+                    // every few seconds under a blank page, and show the first server instead.
+                    if let Some(gone) = self.selected.clone().filter(|id| !self.hosts.iter().any(|h| h["id"] == id.as_str())) {
+                        self.reset_host_state();
+                        self.selected = None;
+                        self.overview = None;
+                        self.overview_req = None;
+                        self.overview_host = None;
+                        self.error = None;
+                        self.conn.remove(&gone);
+                        if self.cmd_req.is_none() {
+                            self.cmd_out = None;
+                            self.cmd_meta = None;
+                        }
+                    }
                     if self.selected.is_none() {
                         if let Some(id) = self.hosts.first().and_then(|h| h["id"].as_str()) {
                             self.selected = Some(id.to_string());
@@ -606,7 +624,8 @@ impl Linux {
             self.log_req = None;
             match r {
                 Ok(v) if v["code"].as_i64().unwrap_or(0) == 0 => {
-                    let (out, hint) = (v["stdout"].as_str().unwrap_or("").to_string(), v["stderr"].as_str().unwrap_or("").trim().to_string());
+                    // Apps in containers often log in colour: the escape codes would show as junk.
+                    let (out, hint) = (clean_output(v["stdout"].as_str().unwrap_or("")).into_owned(), clean_output(v["stderr"].as_str().unwrap_or("")).trim().to_string());
                     // Paused: the view stays as it is, the newest read waits.
                     if self.log_paused {
                         self.log_pending = Some((out, hint));
@@ -687,7 +706,7 @@ impl Linux {
                 Err(e) => json!({ "code": -1, "stdout": "", "stderr": crate::i18n::tf(e) }),
             };
             // Joined once here, not on every frame (the output can be megabytes).
-            self.cmd_text = join_output(v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or(""));
+            self.cmd_text = join_output(&clean_output(v["stdout"].as_str().unwrap_or("")), &clean_output(v["stderr"].as_str().unwrap_or("")));
             self.cmd_lines = self.cmd_text.lines().count();
             self.out_cache = None;
             self.cmd_out = Some(v);
@@ -1364,25 +1383,41 @@ impl Linux {
         // BusyBox's ps has no CPU / memory columns.
         let basic = !self.procs.is_empty() && self.procs.iter().all(|x| x.cpu.is_none());
         let mut refresh = false;
+        let mut copy_tsv = false;
         ui.horizontal(|ui| {
             let w = (ui.available_width() * 0.45).clamp(140.0, 280.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(egui::Id::NULL.with("linux-pfilter")).hint_text(crate::i18n::t("Lọc theo lệnh, người dùng, PID…")).desired_width(w));
             esc_clears(ui, &r, &mut self.pfilter);
             let (shown, total) = (rows.len(), self.procs.len());
-            ui.label(RichText::new(crate::i18n::tf(format!("{shown} / {total} tiến trình"))).size(12.0).color(p.fg3));
+            let count = ui.label(RichText::new(crate::i18n::tf(format!("{shown} / {total} tiến trình"))).size(12.0).color(p.fg3));
             // What the filtered processes use together (all php-fpm workers, one user's jobs…).
             if !q.is_empty() && !basic && !rows.is_empty() {
                 let (cpu, mem, rss) = proc_totals(&rows);
                 let text = format!("Σ CPU {cpu:.1}% · MEM {mem:.1}% · RSS {}", crate::onedrive::fmt_size(rss));
-                ui.label(RichText::new(&text).size(12.0).color(p.fg2)).on_hover_text(crate::i18n::t("Tổng của các tiến trình đang hiện (theo bộ lọc)"));
+                let why = crate::i18n::t("Tổng của các tiến trình đang hiện (theo bộ lọc)");
+                // A narrow pane keeps the refresh and copy buttons: the totals go on the count's hover.
+                if ui.available_width() >= 300.0 {
+                    ui.label(RichText::new(&text).size(12.0).color(p.fg2)).on_hover_text(why);
+                } else {
+                    count.on_hover_text(format!("{text}\n{why}"));
+                }
             }
             if self.procs_req.is_some() {
                 ui.add(egui::Spinner::new().size(12.0).color(p.accent));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                refresh = crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới")).clicked();
+                refresh = crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked();
+                // The rows shown, in their order, to paste in a spreadsheet or a ticket.
+                let r = ui.add_enabled_ui(!rows.is_empty(), |ui| crate::kit::btn(ui, p, "copy", "")).inner;
+                if r.on_hover_text(crate::i18n::t("Sao chép bảng đang hiện (TSV, dán vào Excel)")).clicked() {
+                    copy_tsv = true;
+                }
             });
         });
+        if copy_tsv {
+            ctx.copy_text(procs_tsv(&rows));
+            crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} tiến trình", rows.len())));
+        }
         if let Some(e) = &self.procs_err {
             ui.add(egui::Label::new(RichText::new(crate::i18n::tf(e.clone())).color(bad(p))).wrap());
         }
@@ -1405,7 +1440,9 @@ impl Linux {
         let cols = proc_cols(ui.available_width() - 24.0, basic);
         let warn_c = warn(p);
         card(ui, p, |ui| {
-            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true);
+            // The table's own default stops at 800 px: on a tall window it fills the pane instead.
+            let avail = ui.available_height();
+            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true).max_scroll_height((avail - 36.0).max(120.0));
             for c in &cols {
                 tb = tb.column(match c {
                     PCol::Pid => Column::exact(64.0),
@@ -1545,15 +1582,18 @@ impl Linux {
         let mut act: Option<(String, &str)> = None;
         // The description is left out first when there is no room (it shows on hover instead).
         let wide = ui.available_width() >= 900.0;
+        // Five buttons need 250 px: a narrow pane gets one menu button instead of clipping them.
+        let compact = ui.available_width() < 640.0;
         let (good_c, bad_c, warn_c) = (good(p), bad(p), warn(p));
         card(ui, p, |ui| {
-            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true);
+            let avail = ui.available_height();
+            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true).max_scroll_height((avail - 36.0).max(120.0));
             tb = if wide { tb.column(Column::exact(230.0).clip(true)) } else { tb.column(Column::remainder().at_least(120.0).clip(true)) };
             tb = tb.column(Column::exact(80.0)).column(Column::exact(80.0));
             if wide {
                 tb = tb.column(Column::remainder().clip(true));
             }
-            tb.column(Column::exact(250.0))
+            tb.column(Column::exact(if compact { 40.0 } else { 250.0 }))
                 .header(28.0, |mut h| {
                     let mut titles = vec![crate::i18n::t("Dịch vụ"), "Active", crate::i18n::t("Trạng thái")];
                     if wide {
@@ -1602,7 +1642,7 @@ impl Linux {
                             });
                         }
                         row.col(|ui| {
-                            ui.horizontal(|ui| {
+                            let mut buttons = |ui: &mut egui::Ui| {
                                 for a in ["start", "stop", "restart", "status", "log"] {
                                     // Starting a running unit or stopping a stopped one does nothing.
                                     let why = svc_action_blocked(a, active);
@@ -1615,7 +1655,16 @@ impl Linux {
                                         act = Some((name.clone(), a));
                                     }
                                 }
-                            });
+                            };
+                            if compact {
+                                let more = ui.add(egui::Button::new("…").small()).on_hover_text(crate::i18n::t("Thao tác"));
+                                egui::Popup::menu(&more).show(|ui| {
+                                    ui.set_min_width(110.0);
+                                    buttons(ui);
+                                });
+                            } else {
+                                ui.horizontal(|ui| buttons(ui));
+                            }
                         });
                     });
                 });
@@ -1857,7 +1906,14 @@ impl Linux {
                         meta = if meta.is_empty() { m.host_name.clone() } else { format!("{meta} · {}", m.host_name) };
                     }
                     if !meta.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(p.fg3)).truncate());
+                        // A long server name must not push the run-again, copy and save buttons
+                        // and the filter (about 330 px) off the row.
+                        let room = (ui.available_width() - 330.0).max(40.0);
+                        let short = crate::kit::elide(ui, &meta, room, 12.0);
+                        let r = ui.label(RichText::new(&short).size(12.0).color(p.fg3));
+                        if short != meta {
+                            r.on_hover_text(&meta);
+                        }
                     }
                 }
                 let busy = self.cmd_req.is_some();
@@ -1888,8 +1944,9 @@ impl Linux {
                 crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép kết quả"));
             }
             if save {
-                let host = self.cmd_meta.as_ref().map(|m| m.host_name.clone()).unwrap_or_default();
-                save_text(ctx, &save_name(&host, &self.cmd, "txt"), text);
+                // Named after the command shown, not what has been typed in the field since.
+                let (host, ran) = self.cmd_meta.as_ref().map(|m| (m.host_name.clone(), m.cmd.clone())).unwrap_or_else(|| (String::new(), self.cmd.clone()));
+                save_text(ctx, &save_name(&host, &ran, "txt"), text);
             }
             if filtered == Some("") {
                 ui.label(RichText::new(crate::i18n::t("Không có dòng nào khớp bộ lọc.")).size(12.5).color(p.fg2));
@@ -1899,9 +1956,19 @@ impl Linux {
             if clipped {
                 ui.label(RichText::new(crate::i18n::tf(format!("Kết quả quá dài: chỉ hiện {} cuối. Sao chép hoặc lưu để lấy toàn bộ.", crate::onedrive::fmt_size(tail.len() as u64)))).size(12.0).color(warn(p)));
             }
+            // While filtering, the hits are marked in the lines shown.
+            let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                let mut job = output_job(buf.as_str(), &q, false, egui::TextStyle::Monospace.resolve(ui.style()), p);
+                job.wrap.max_width = wrap;
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
             card(ui, p, |ui| {
                 egui::ScrollArea::both().id_salt("linux-cmd-out").auto_shrink(false).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut tail).font(egui::TextStyle::Monospace).text_color(p.fg).desired_width(f32::INFINITY).frame(egui::Frame::NONE));
+                    let mut te = egui::TextEdit::multiline(&mut tail).font(egui::TextStyle::Monospace).text_color(p.fg).desired_width(f32::INFINITY).frame(egui::Frame::NONE);
+                    if !q.is_empty() {
+                        te = te.layouter(&mut layouter);
+                    }
+                    ui.add(te);
                 });
             });
         } else if self.cmd_req.is_none() {
@@ -1964,6 +2031,26 @@ impl Linux {
                 }
             });
             ui.label(crate::i18n::t("dòng"));
+            // A time window: the journal and docker logs can filter by time, a file cannot.
+            let timed = self.log_kind != LogKind::File;
+            let before_since = self.log_since;
+            let label = LOG_SINCE.iter().find(|(m, _)| *m == self.log_since).map_or("", |(_, l)| crate::i18n::t(l));
+            let r = ui.add_enabled_ui(timed, |ui| {
+                egui::ComboBox::from_id_salt("linux-log-since").width(100.0).selected_text(if timed { label } else { crate::i18n::t("Mọi lúc") }).show_ui(ui, |ui| {
+                    for (m, l) in LOG_SINCE {
+                        ui.selectable_value(&mut self.log_since, m, crate::i18n::t(l));
+                    }
+                });
+            });
+            if timed {
+                r.response.on_hover_text(crate::i18n::t("Chỉ đọc nhật ký trong khoảng thời gian này"));
+            } else {
+                r.response.on_disabled_hover_text(crate::i18n::t("File log được đọc theo số dòng, không lọc theo thời gian"));
+            }
+            // A new window is read at once (when there is something to read).
+            if timed && self.log_since != before_since && log_cmd(self.log_kind, &self.log_targets[k], self.log_lines).is_some() {
+                go = true;
+            }
             ui.checkbox(&mut self.log_sudo, "sudo");
             ui.checkbox(&mut self.log_follow, crate::i18n::t("Theo dõi")).on_hover_text(crate::i18n::t("Đọc lại mỗi 3 giây"));
             let ready = log_cmd(self.log_kind, &self.log_targets[k], self.log_lines).is_some();
@@ -2011,11 +2098,16 @@ impl Linux {
                 pause |= ui.add_enabled_ui(has || self.log_paused, |ui| crate::kit::btn(ui, p, icon, "")).inner.on_hover_text(tip).clicked();
                 if self.log_paused {
                     let text = if self.log_pending.is_some() { crate::i18n::t("Đã tạm dừng · có dữ liệu mới") } else { crate::i18n::t("Đã tạm dừng") };
-                    ui.label(RichText::new(text).size(12.0).color(warn(p)));
+                    // Elided in a narrow pane rather than drawn over the filter on its left.
+                    let short = crate::kit::elide(ui, text, (ui.available_width() - 8.0).max(0.0), 12.0);
+                    let r = ui.label(RichText::new(&short).size(12.0).color(warn(p)));
+                    if short != text {
+                        r.on_hover_text(text);
+                    }
                 }
             });
         });
-        if let Some(cmd) = log_cmd(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines) {
+        if let Some(cmd) = log_cmd_since(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines, self.log_since) {
             ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if self.log_sudo { "sudo " } else { "" })).monospace().size(11.5).color(p.fg3)).truncate());
         }
         if copy {
@@ -2053,17 +2145,9 @@ impl Linux {
             ui.label(RichText::new(crate::i18n::t("Không có dòng nào khớp bộ lọc.")).size(12.5).color(p.fg2));
             return;
         }
-        // Errors red, warnings amber; selectable so lines can be copied.
+        // Errors red, warnings amber, filter hits marked; selectable so lines can be copied.
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-            let mut job = egui::text::LayoutJob::default();
-            for line in buf.as_str().split_inclusive('\n') {
-                let c = match line_level(line) {
-                    2 => bad(p),
-                    1 => warn(p),
-                    _ => p.fg,
-                };
-                job.append(line, 0.0, egui::text::TextFormat::simple(egui::FontId::monospace(12.0), c));
-            }
+            let mut job = output_job(buf.as_str(), &q, true, egui::FontId::monospace(12.0), p);
             job.wrap.max_width = wrap;
             ui.fonts_mut(|f| f.layout_job(job))
         };
@@ -2347,15 +2431,18 @@ fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
 fn meter(ui: &mut egui::Ui, p: &Palette, title: &str, pct: f32, big: Option<String>, detail: String, spark: Option<&[f32]>) -> egui::Response {
     egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
         ui.set_width(220.0);
-        ui.label(RichText::new(title.to_uppercase()).size(11.5).color(p.fg3));
-        ui.label(RichText::new(big.unwrap_or_else(|| format!("{pct:.0}%"))).size(24.0).family(crate::theme::semibold()));
-        let color = if pct > 90.0 { bad(p) } else if pct > 70.0 { warn(p) } else { p.accent };
-        ui.add(egui::ProgressBar::new((pct / 100.0).clamp(0.0, 1.0)).fill(color).desired_height(6.0));
-        if let Some(vals) = spark {
-            ui.add_space(4.0);
-            sparkline(ui, p, vals);
-        }
-        ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p.fg3)).truncate());
+        // The frame sits in a wrapped row and would lay its lines out side by side.
+        ui.vertical(|ui| {
+            ui.label(RichText::new(title.to_uppercase()).size(11.5).color(p.fg3));
+            ui.label(RichText::new(big.unwrap_or_else(|| format!("{pct:.0}%"))).size(24.0).family(crate::theme::semibold()));
+            let color = if pct > 90.0 { bad(p) } else if pct > 70.0 { warn(p) } else { p.accent };
+            ui.add(egui::ProgressBar::new((pct / 100.0).clamp(0.0, 1.0)).fill(color).desired_height(6.0));
+            if let Some(vals) = spark {
+                ui.add_space(4.0);
+                sparkline(ui, p, vals);
+            }
+            ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p.fg3)).truncate());
+        });
     })
     .response
 }
@@ -2478,14 +2565,17 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]], tit
             // System card, as in the WebView app's overview.
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
                 ui.set_width(300.0);
-                ui.label(RichText::new(crate::i18n::t("HỆ THỐNG")).size(11.5).color(p.fg3));
-                egui::Grid::new("linux-sys").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
-                    for (k, v) in [("Hostname", text_or_dash(o, "hostname")), ("OS", text_or_dash(o, "os")), ("Kernel", kernel_line(o)), ("Uptime", fmt_uptime(o["uptime"].as_f64().unwrap_or(0.0)))] {
-                        ui.label(RichText::new(k).size(12.5).color(p.fg2));
-                        // Long OS names end in "…"; the whole value shows on hover.
-                        ui.add(egui::Label::new(RichText::new(&v).size(12.5)).truncate()).on_hover_text(&v);
-                        ui.end_row();
-                    }
+                // The grid goes under the title, not beside it (the row around is wrapped).
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(crate::i18n::t("HỆ THỐNG")).size(11.5).color(p.fg3));
+                    egui::Grid::new("linux-sys").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
+                        for (k, v) in [("Hostname", text_or_dash(o, "hostname")), ("OS", text_or_dash(o, "os")), ("Kernel", kernel_line(o)), ("Uptime", fmt_uptime(o["uptime"].as_f64().unwrap_or(0.0)))] {
+                            ui.label(RichText::new(k).size(12.5).color(p.fg2));
+                            // Long OS names end in "…"; the whole value shows on hover.
+                            ui.add(egui::Label::new(RichText::new(&v).size(12.5)).truncate()).on_hover_text(&v);
+                            ui.end_row();
+                        }
+                    });
                 });
             });
             let cpu_hist: Vec<f32> = hist.iter().map(|s| s[0]).collect();
@@ -2605,17 +2695,22 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
                         let w = ui.available_width();
                         let acts = docker_actions(&state);
                         let acts_w = 42.0 * (acts.len() + 3) as f32;
-                        let rest = (w - acts_w).max(120.0);
-                        let name_w = (rest * 0.3).clamp(80.0, 220.0);
-                        let status_w = (rest * 0.3).clamp(70.0, 200.0);
-                        let image_w = rest - name_w - status_w - 24.0;
+                        // What the dot and buttons leave; a narrow pane drops the status column (it
+                        // shows on the name's hover) rather than pushing the buttons off the edge.
+                        let rest = (w - acts_w - 18.0).max(60.0);
+                        let status_w = if rest >= 240.0 { (rest * 0.3).clamp(70.0, 200.0) } else { 0.0 };
+                        let name_w = if status_w > 0.0 { (rest * 0.3).clamp(80.0, 220.0) } else { rest.min(220.0) };
+                        let image_w = rest - name_w - status_w - 16.0;
                         let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 4.0, color);
-                        ui.add_sized([name_w, 20.0], egui::Label::new(RichText::new(&name).family(crate::theme::semibold())).truncate()).on_hover_text(format!("{name}\n{}", d["id"].as_str().unwrap_or("")));
+                        let tip = if status_w > 0.0 { format!("{name}\n{}", d["id"].as_str().unwrap_or("")) } else { format!("{name}\n{}\n{status}", d["id"].as_str().unwrap_or("")) };
+                        ui.add_sized([name_w, 20.0], egui::Label::new(RichText::new(&name).family(crate::theme::semibold())).truncate()).on_hover_text(tip);
                         if image_w >= 50.0 {
                             ui.add_sized([image_w, 20.0], egui::Label::new(RichText::new(d["image"].as_str().unwrap_or("")).color(p.fg2)).truncate());
                         }
-                        ui.add_sized([status_w, 20.0], egui::Label::new(RichText::new(status).color(color)).truncate()).on_hover_text(format!("{state}\n{status}"));
+                        if status_w > 0.0 {
+                            ui.add_sized([status_w, 20.0], egui::Label::new(RichText::new(status).color(color)).truncate()).on_hover_text(format!("{state}\n{status}"));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("rm").on_hover_text(crate::i18n::t("Xoá container")).clicked() {
                                 act = Some(("rm", name.clone()));
@@ -2822,7 +2917,18 @@ fn host_rows(hosts: &[Value], pinned: &[String], collapsed: &HashSet<String>, q:
         out.push(HostRow::Pinned(pins.len()));
         out.extend(pins.iter().map(|&i| HostRow::Host(i, true)));
     }
-    let rest: Vec<usize> = (0..hosts.len()).filter(|&i| !is_pinned(&hosts[i]) && host_matches(&hosts[i], q)).collect();
+    let mut rest: Vec<usize> = (0..hosts.len()).filter(|&i| !is_pinned(&hosts[i]) && host_matches(&hosts[i], q)).collect();
+    // A hand-edited hosts file can list a group's servers apart: keep each group together (in the
+    // order groups first appear), or it would get two headers. Servers without a group come
+    // first, as the backend sorts them: below a group, with no header, they would look in it.
+    let mut order: Vec<&str> = vec![""];
+    for &i in &rest {
+        let g = hosts[i]["group"].as_str().unwrap_or("");
+        if !order.contains(&g) {
+            order.push(g);
+        }
+    }
+    rest.sort_by_key(|&i| order.iter().position(|g| *g == hosts[i]["group"].as_str().unwrap_or("")));
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for &i in &rest {
         *counts.entry(hosts[i]["group"].as_str().unwrap_or("")).or_insert(0) += 1;
@@ -2906,14 +3012,19 @@ fn risky(cmd: &str) -> Option<String> {
     ];
     for seg in cmd.split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`')) {
         let seg_t = seg.trim();
-        // Writing straight onto a disk.
-        if [">/dev/sd", "> /dev/sd", ">/dev/nvme", "> /dev/nvme"].iter().any(|t| seg_t.contains(t)) {
+        // Writing straight onto a disk (cloud VMs name theirs vda / xvda).
+        if seg_t.contains('>') && ["sd", "nvme", "vd", "xvd", "hd", "mmcblk"].iter().any(|d| [">/dev/", "> /dev/"].iter().any(|r| seg_t.contains(&format!("{r}{d}")))) {
             return Some("> /dev/…".into());
         }
         let words: Vec<&str> = seg_t.split_whitespace().collect();
         let mut i = 0;
         while i < words.len() {
             let w = words[i];
+            // Shell keywords before a command: `for f in *; do rm "$f"; done`, `if …; then reboot; fi`.
+            if matches!(w, "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{") {
+                i += 1;
+                continue;
+            }
             let is_assign = w.find('=').is_some_and(|e| e > 0 && !w[..e].contains('/') && !w.starts_with('-'));
             if matches!(w, "sudo" | "doas" | "nohup" | "time" | "exec" | "command" | "nice" | "ionice" | "xargs" | "env" | "stdbuf" | "timeout") || is_assign {
                 let wrapper = if is_assign { "" } else { w };
@@ -3069,16 +3180,31 @@ fn service_cmd(verb: &str, name: &str) -> String {
 /// The read-only command printing the last `n` lines of a log; None while a file or container
 /// name is missing. An empty unit reads the whole journal.
 fn log_cmd(kind: LogKind, target: &str, n: u32) -> Option<String> {
+    log_cmd_since(kind, target, n, 0)
+}
+
+/// [`log_cmd`] limited to the last `mins` minutes (0: no limit) for the journal and Docker; a
+/// file has no time to filter on and reads its last lines as before.
+fn log_cmd_since(kind: LogKind, target: &str, n: u32, mins: u32) -> Option<String> {
     let t = target.trim();
+    let since = |s: String| if mins == 0 { String::new() } else { s };
     match kind {
         LogKind::File if !t.is_empty() => Some(format!("tail -n {n} -- {}", sh_quote(t))),
-        LogKind::Journal if t.is_empty() => Some(format!("journalctl --no-pager -n {n}")),
-        LogKind::Journal => Some(format!("journalctl --no-pager -n {n} -u {}", sh_quote(t))),
+        LogKind::Journal => {
+            let since = since(format!(" --since '{mins} min ago'"));
+            match t {
+                "" => Some(format!("journalctl --no-pager -n {n}{since}")),
+                _ => Some(format!("journalctl --no-pager -n {n}{since} -u {}", sh_quote(t))),
+            }
+        }
         // docker logs writes the container's stderr to stderr: merge to keep the order.
-        LogKind::Docker if !t.is_empty() => Some(format!("docker logs --tail {n} -- {} 2>&1", sh_quote(t))),
+        LogKind::Docker if !t.is_empty() => Some(format!("docker logs{} --tail {n} -- {} 2>&1", since(format!(" --since {mins}m")), sh_quote(t))),
         _ => None,
     }
 }
+
+/// Time windows offered for the journal and Docker logs, in minutes (0: all).
+const LOG_SINCE: [(u32, &str); 5] = [(0, "Mọi lúc"), (15, "15 phút qua"), (60, "1 giờ qua"), (360, "6 giờ qua"), (1440, "24 giờ qua")];
 
 /// Choices under the target field: common log files, or this server's services / containers.
 fn log_suggestions(kind: LogKind, o: &Value) -> Vec<String> {
@@ -3100,6 +3226,117 @@ fn line_level(line: &str) -> u8 {
     } else {
         0
     }
+}
+
+/// `s` without terminal escape codes (colours, cursor moves, window titles, links), CRLF line
+/// ends as LF, and a line redrawn with `\r` (progress bars) as its last state. Borrowed when
+/// there is nothing to change.
+fn clean_output(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(['\x1b', '\r']) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut t = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            t.push(c);
+            continue;
+        }
+        match it.next() {
+            // CSI: parameters up to a final byte `@`…`~` ("\x1b[1;32m").
+            Some('[') => {
+                for c in it.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: up to BEL or ESC \ (titles, hyperlinks).
+            Some(']') => {
+                while let Some(c) = it.next() {
+                    if c == '\x07' {
+                        break;
+                    }
+                    if c == '\x1b' {
+                        if it.peek() == Some(&'\\') {
+                            it.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            // Character set choice: ESC ( B.
+            Some('('..='/') => {
+                it.next();
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(t.len());
+    for (i, line) in t.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        out.push_str(line.rsplit('\r').find(|part| !part.is_empty()).unwrap_or(""));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Byte ranges of `line` holding `q` (lowercase), case-insensitively and without overlaps;
+/// always on character boundaries, also where lowercasing changes a character's length.
+fn match_ranges(line: &str, q: &str) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    if q.is_empty() {
+        return out;
+    }
+    // The length of the hit at the start of `rest`, if there is one.
+    let hit = |rest: &str| -> Option<usize> {
+        let mut want = q.chars().peekable();
+        for (off, c) in rest.char_indices() {
+            if want.peek().is_none() {
+                return Some(off);
+            }
+            if !c.to_lowercase().all(|l| want.next() == Some(l)) {
+                return None;
+            }
+        }
+        want.peek().is_none().then_some(rest.len())
+    };
+    let mut start = 0;
+    while let Some(c) = line[start..].chars().next() {
+        match hit(&line[start..]) {
+            Some(n) => {
+                out.push(start..start + n);
+                start += n;
+            }
+            None => start += c.len_utf8(),
+        }
+    }
+    out
+}
+
+/// A log or command output laid out for the viewer: lines coloured by level when `levels`
+/// (errors red, warnings amber), and every hit of the filter `q` (lowercase) marked.
+fn output_job(text: &str, q: &str, levels: bool, font: egui::FontId, p: &Palette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let hit_bg = Color32::from_rgba_unmultiplied(0xea, 0x5c, 0x00, if p.dark { 90 } else { 70 });
+    for line in text.split_inclusive('\n') {
+        let c = match if levels { line_level(line) } else { 0 } {
+            2 => bad(p),
+            1 => warn(p),
+            _ => p.fg,
+        };
+        let plain = egui::text::TextFormat::simple(font.clone(), c);
+        let mut at = 0;
+        for r in match_ranges(line, q) {
+            job.append(&line[at..r.start], 0.0, plain.clone());
+            job.append(&line[r.clone()], 0.0, egui::text::TextFormat { background: hit_bg, ..plain.clone() });
+            at = r.end;
+        }
+        job.append(&line[at..], 0.0, plain);
+    }
+    job
 }
 
 /// Bytes of command output drawn at most; the rest is cut from the start.
@@ -3393,6 +3630,19 @@ fn proc_matches(x: &Proc, q: &str) -> bool {
 /// CPU %, memory % and RSS bytes of `rows` added up (a missing value counts as 0).
 fn proc_totals(rows: &[&Proc]) -> (f32, f32, u64) {
     rows.iter().fold((0.0, 0.0, 0), |(c, m, r), x| (c + x.cpu.unwrap_or(0.0), m + x.mem.unwrap_or(0.0), r.saturating_add(x.rss.unwrap_or(0))))
+}
+
+/// `rows` as tab-separated text with a header line: CPU and memory with one decimal, RSS in KiB
+/// (as ps prints it), a missing value empty; tabs and line breaks inside a field become spaces.
+fn procs_tsv(rows: &[&Proc]) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let num = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.1}"));
+    let mut out = String::from("PID\tUSER\tCPU%\tMEM%\tRSS KiB\tELAPSED\tCOMMAND\n");
+    for x in rows {
+        let rss = x.rss.map_or(String::new(), |b| (b / 1024).to_string());
+        out += &format!("{}\t{}\t{}\t{}\t{rss}\t{}\t{}\n", x.pid, clean(&x.user), num(x.cpu), num(x.mem), clean(&x.time), clean(&x.cmd));
+    }
+    out
 }
 
 /// Sorts by `by`, ties by PID so rows do not jump between refreshes.
@@ -3810,6 +4060,45 @@ mod tests {
     }
 
     #[test]
+    fn split_groups_get_one_header() {
+        use HostRow::*;
+        let hosts = vec![
+            json!({ "id": "a", "group": "Prod" }),
+            json!({ "id": "b", "group": "Dev" }),
+            json!({ "id": "c", "group": "Prod" }),
+            json!({ "id": "d", "group": "" }),
+            json!({ "id": "e", "group": "Dev" }),
+        ];
+        let none = HashSet::new();
+        // The ungrouped one first (no header), then each group once, in the order they appear.
+        assert_eq!(host_rows(&hosts, &[], &none, ""), vec![Host(3, false), Group("Prod".into(), 2, false), Host(0, false), Host(2, false), Group("Dev".into(), 2, false), Host(1, false), Host(4, false)]);
+        let folded: HashSet<String> = ["Prod".to_string()].into();
+        assert_eq!(host_rows(&hosts, &[], &folded, ""), vec![Host(3, false), Group("Prod".into(), 2, true), Group("Dev".into(), 2, false), Host(1, false), Host(4, false)]);
+    }
+
+    #[test]
+    fn processes_as_tsv() {
+        let a = Proc { pid: 7, user: "www".into(), cpu: Some(12.5), mem: Some(2.0), rss: Some(2048 * 1024), time: "01:02".into(), cmd: "php-fpm: pool\tweb".into() };
+        let b = Proc { pid: 9, user: "root".into(), cpu: None, mem: None, rss: None, time: String::new(), cmd: "init".into() };
+        assert_eq!(procs_tsv(&[&a, &b]), "PID\tUSER\tCPU%\tMEM%\tRSS KiB\tELAPSED\tCOMMAND\n7\twww\t12.5\t2.0\t2048\t01:02\tphp-fpm: pool web\n9\troot\t\t\t\t\tinit\n");
+        assert_eq!(procs_tsv(&[]), "PID\tUSER\tCPU%\tMEM%\tRSS KiB\tELAPSED\tCOMMAND\n");
+    }
+
+    #[test]
+    fn log_commands_in_a_time_window() {
+        assert_eq!(log_cmd_since(LogKind::Journal, "", 200, 60).as_deref(), Some("journalctl --no-pager -n 200 --since '60 min ago'"));
+        assert_eq!(log_cmd_since(LogKind::Journal, "nginx", 500, 15).as_deref(), Some("journalctl --no-pager -n 500 --since '15 min ago' -u 'nginx'"));
+        assert_eq!(log_cmd_since(LogKind::Docker, "web", 100, 1440).as_deref(), Some("docker logs --since 1440m --tail 100 -- 'web' 2>&1"));
+        // A file has no time to filter on; no window is the plain command.
+        assert_eq!(log_cmd_since(LogKind::File, "/var/log/syslog", 100, 60), log_cmd(LogKind::File, "/var/log/syslog", 100));
+        for k in [LogKind::File, LogKind::Journal, LogKind::Docker] {
+            assert_eq!(log_cmd_since(k, "x", 100, 0), log_cmd(k, "x", 100));
+        }
+        assert_eq!(log_cmd_since(LogKind::Docker, " ", 100, 60), None);
+        assert!(LOG_SINCE.iter().any(|(m, _)| *m == 0));
+    }
+
+    #[test]
     fn pins_and_ssh_commands() {
         let mut v = Vec::new();
         toggle_pin(&mut v, "a");
@@ -3881,6 +4170,13 @@ mod tests {
         assert_eq!(r("su -c 'reboot' root").as_deref(), Some("reboot"));
         assert_eq!(r("sudo su - root -c 'shutdown -h now'").as_deref(), Some("shutdown"));
         assert_eq!(r("busybox rm x").as_deref(), Some("rm"));
+        // After shell keywords, and onto a cloud VM's disk.
+        assert_eq!(r("for f in *.log; do rm \"$f\"; done").as_deref(), Some("rm"));
+        assert_eq!(r("if true; then reboot; fi").as_deref(), Some("reboot"));
+        assert_eq!(r("while true; do sleep 1; done").as_deref(), None);
+        assert_eq!(r("cat img > /dev/vda").as_deref(), Some("> /dev/…"));
+        assert_eq!(r("echo x >/dev/xvdf").as_deref(), Some("> /dev/…"));
+        assert_eq!(r("echo hi > /dev/null").as_deref(), None);
         for c in ["sudo -n true", "timeout 5 ping -c 1 host", "bash -c 'echo hi'", "sh script.sh", "nice -n 5 tar czf a.tgz dir", "su - deploy", "xargs -I {} echo {}", "bash", "timeout"] {
             assert_eq!(r(c), None, "{c}");
         }
@@ -3903,6 +4199,33 @@ mod tests {
         // The kept part ending right after a line break keeps that tail.
         assert_eq!(clip_tail("aaaa\nbb\n", 3), ("bb\n", true));
         assert_eq!(clip_tail("", 0), ("", false));
+    }
+
+    #[test]
+    fn terminal_codes_are_cleaned() {
+        let c = |s: &str| clean_output(s).into_owned();
+        assert_eq!(c("\x1b[32mINFO\x1b[0m ok\r\nnext"), "INFO ok\nnext");
+        assert_eq!(c("10%\r50%\r100%\ndone"), "100%\ndone");
+        assert_eq!(c("a\r\r\nb"), "a\nb");
+        assert_eq!(c("\x1b]0;title\x07hi"), "hi");
+        assert_eq!(c("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\ end"), "link end");
+        assert_eq!(c("\x1b(Bx\x1b[1;31;40mé\x1b[K"), "xé");
+        // A code cut off at the end is dropped, not kept half.
+        assert_eq!(c("abc\x1b"), "abc");
+        assert_eq!(c("abc\x1b["), "abc");
+        assert!(matches!(clean_output("Tiếng Việt\nok"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn filter_hits_are_found_on_char_boundaries() {
+        assert_eq!(match_ranges("Error: an ERROR", "error"), vec![0..5, 10..15]);
+        assert_eq!(match_ranges("aaaa", "aa"), vec![0..2, 2..4]);
+        assert!(match_ranges("abc", "").is_empty());
+        assert!(match_ranges("ab", "abc").is_empty());
+        assert_eq!(match_ranges("Lỗi KẾT NỐI", "kết nối"), vec![6..17]);
+        // "İ" lowercases to two characters: only a whole one is a hit.
+        assert!(match_ranges("İx", "i").is_empty());
+        assert_eq!(match_ranges("xİ", "i\u{307}"), vec![1..3]);
     }
 
     #[test]

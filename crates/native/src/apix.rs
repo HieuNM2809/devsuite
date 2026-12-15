@@ -1,5 +1,6 @@
 //! Extras for the native API tool (Relay): import of Postman collections and environments,
-//! OpenAPI / Swagger files (JSON or YAML), Insomnia exports, browser HAR files and `.env` files;
+//! OpenAPI / Swagger files (JSON or YAML), Insomnia and Hoppscotch exports, browser HAR files,
+//! `.http` files and `.env` files;
 //! Postman export; a request history kept on disk and grouped by day, a line diff of two
 //! responses, request timing phases, and live WebSocket / Server-Sent Events sessions.
 
@@ -78,13 +79,14 @@ pub enum Imported {
 }
 
 /// Reads a Postman collection (v2.0 / v2.1), a Postman environment or globals file, or an
-/// OpenAPI 3 / Swagger 2 document, as JSON or YAML.
+/// OpenAPI 3 / Swagger 2 document, as JSON or YAML; also Insomnia, Hoppscotch, HAR, `.http`
+/// and `.env` files.
 pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     let text = text.trim().trim_start_matches('\u{feff}');
     if text.is_empty() {
         return Err(tr("Không có gì để nhập").into());
     }
-    let stem = file_name.trim_end_matches(".json").trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".har").trim_end_matches(".http").trim_end_matches(".rest").trim_end_matches(".postman_collection").trim_end_matches(".postman_environment");
+    let stem = import_stem(file_name);
     let ext = file_name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
     // A VS Code REST Client / JetBrains HTTP Client file.
     if ext == "http" || ext == "rest" {
@@ -142,7 +144,25 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     if j["openapi"].is_string() || j["swagger"].is_string() || j["openapi"].is_number() || j["swagger"].is_number() {
         return Ok(Imported::Collection(openapi(&j)));
     }
+    if is_hopp_collection(&j) || j.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(is_hopp_collection)) {
+        return hoppscotch(&j, stem).map(Imported::Collection);
+    }
+    // Insomnia 10+ exports (`type: collection.insomnia.rest/5.0`, YAML).
+    if j["type"].as_str().is_some_and(|t| t.starts_with("collection.insomnia.rest/") || t.starts_with("spec.insomnia.rest/")) {
+        return insomnia_v5(&j, stem).map(Imported::Collection);
+    }
     Err(tr("Không nhận ra tệp: cần một collection hoặc môi trường Postman, hay một tài liệu OpenAPI / Swagger").into())
+}
+
+/// A file name without the import extensions it may carry (in any case: `Shop.JSON` → `Shop`).
+fn import_stem(file_name: &str) -> &str {
+    const EXTS: [&str; 9] = [".json", ".yaml", ".yml", ".har", ".http", ".rest", ".postman_collection", ".postman_environment", ".insomnia"];
+    let mut stem = file_name;
+    // `x.postman_collection.json` loses both.
+    while let Some(e) = EXTS.iter().find(|e| stem.len() >= e.len() && stem.get(stem.len() - e.len()..).is_some_and(|t| t.eq_ignore_ascii_case(e))) {
+        stem = &stem[..stem.len() - e.len()];
+    }
+    stem
 }
 
 /// The variables of a `.env` file (`KEY=value`, `export KEY=value`, `# comments`, single- or
@@ -222,8 +242,15 @@ const HTTP_METHODS: [&str; 9] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"
 fn http_request_line(line: &str, bare: bool) -> Option<(String, String)> {
     let l = line.trim();
     let (first, rest) = l.split_once(char::is_whitespace).map_or((l, ""), |(a, b)| (a, b.trim()));
-    let (method, url) = if HTTP_METHODS.contains(&first) {
-        (first, rest)
+    let upper = first.to_ascii_uppercase();
+    // REST Client reads `get https://…` too; a lower-case word counts only before a full URL
+    // or a {{variable}}, so prose ("delete this", "get /a") is not taken for a request.
+    let url_next = || {
+        let r = rest.to_ascii_lowercase();
+        r.starts_with("http://") || r.starts_with("https://") || r.starts_with("{{")
+    };
+    let (method, url) = if HTTP_METHODS.contains(&first) || (HTTP_METHODS.contains(&upper.as_str()) && url_next()) {
+        (upper.as_str(), rest)
     } else {
         let lower = l.to_ascii_lowercase();
         if !(bare && (lower.starts_with("http://") || lower.starts_with("https://") || l.starts_with("{{"))) {
@@ -572,6 +599,8 @@ fn insomnia_request(q: &Value) -> Value {
             if p["type"] == "file" {
                 row["type"] = json!("file");
                 row["fileName"] = json!(text_of(&p["fileName"]));
+                // Insomnia keeps the file's full path; Relay sends the file at `src`.
+                row["src"] = json!(text_of(&p["fileName"]));
             } else {
                 row["type"] = json!("text");
             }
@@ -589,6 +618,15 @@ fn insomnia_request(q: &Value) -> Value {
         r["body"]["mode"] = json!("raw");
         r["body"]["raw"] = json!(insomnia_vars(text));
         r["body"]["rawLang"] = json!(if mime.contains("json") { "json" } else if mime.contains("xml") { "xml" } else if mime.contains("html") { "html" } else { "text" });
+    } else if let Some(f) = b["fileName"].as_str().filter(|f| !f.is_empty()) {
+        // A "Binary File" body.
+        r["body"]["mode"] = json!("binary");
+        r["body"]["file"] = json!(f);
+    }
+    // Values Insomnia keeps for the URL's `:name` path parameters.
+    let known = rows(&q["pathParameters"]);
+    if !known.is_empty() {
+        r["pathVars"] = Value::Array(path_vars(&url, &known));
     }
     r["auth"] = insomnia_auth(&q["authentication"]);
     r
@@ -645,6 +683,178 @@ fn insomnia(j: &Value, stem: &str) -> Result<Value, String> {
         return Err(tr("Tệp Insomnia không có request HTTP nào để nhập").into());
     }
     c["items"] = Value::Array(items);
+    Ok(c)
+}
+
+/// An Insomnia 10+ export (`type: collection.insomnia.rest/5.0`): a tree under `collection`
+/// (folders hold `children`), the base environment under `environments`. Requests read as in
+/// the older format; WebSocket and gRPC requests are left out.
+fn insomnia_v5(j: &Value, stem: &str) -> Result<Value, String> {
+    let name = j["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(if stem.trim().is_empty() { "Insomnia import" } else { stem });
+    let mut c = collection(name);
+    c["description"] = json!(text_of(&j["meta"]["description"]));
+    // One base environment (an object); a list is read as its first entry.
+    let env = if j["environments"].is_array() { &j["environments"][0] } else { &j["environments"] };
+    let mut vars = vec![];
+    insomnia_env_rows(&env["data"], "", &mut vars, 0);
+    c["variables"] = Value::Array(vars);
+    fn node(n: &Value, depth: usize) -> Option<Value> {
+        let id = text_of(&n["meta"]["id"]);
+        if n["children"].is_array() || id.starts_with("fld_") {
+            let mut f = folder(n["name"].as_str().filter(|x| !x.trim().is_empty()).unwrap_or("Folder"));
+            f["description"] = json!(text_of(&n["meta"]["description"]));
+            f["auth"] = insomnia_auth(&n["authentication"]);
+            let kids = if depth < 64 { n["children"].as_array().map(Vec::as_slice).unwrap_or(&[]) } else { &[][..] };
+            f["items"] = Value::Array(kids.iter().filter_map(|k| node(k, depth + 1)).collect());
+            return Some(f);
+        }
+        if !n["url"].is_string() || id.starts_with("ws-req") || id.starts_with("greq") || !n["protoMethodName"].is_null() {
+            return None;
+        }
+        let mut q = n.clone();
+        if q["description"].is_null() {
+            q["description"] = n["meta"]["description"].clone();
+        }
+        Some(insomnia_request(&q))
+    }
+    let items: Vec<Value> = j["collection"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter_map(|n| node(n, 0)).collect();
+    if count_requests(&Value::Array(items.clone())) == 0 {
+        return Err(tr("Tệp Insomnia không có request HTTP nào để nhập").into());
+    }
+    c["items"] = Value::Array(items);
+    Ok(c)
+}
+
+/// Hoppscotch's older `<<name>>` variables as Relay's `{{name}}` (newer exports already use it).
+fn hopp_vars(s: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"<<\s*([A-Za-z0-9_.\-]+)\s*>>").unwrap()).replace_all(s, "{{$1}}").into_owned()
+}
+
+/// A Hoppscotch collection: `{ name, folders: [...], requests: [...] }`.
+fn is_hopp_collection(v: &Value) -> bool {
+    v.is_object() && v["folders"].is_array() && v["requests"].is_array()
+}
+
+/// Hoppscotch's `[{ key, value, active }]` rows.
+fn hopp_rows(list: &Value) -> Vec<Value> {
+    list.as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|p| !text_of(&p["key"]).is_empty()).map(|p| kv(&hopp_vars(&text_of(&p["key"])), &hopp_vars(&text_of(&p["value"])), &text_of(&p["description"]), p["active"].as_bool() != Some(false))).collect()
+}
+
+fn hopp_auth(a: &Value) -> Value {
+    if !a.is_object() {
+        return json!({ "type": "inherit" });
+    }
+    let s = |k: &str| hopp_vars(&text_of(&a[k]));
+    let kind = a["authType"].as_str().unwrap_or("inherit");
+    if kind != "inherit" && a["authActive"].as_bool() == Some(false) {
+        return json!({ "type": "none" });
+    }
+    match kind {
+        "inherit" => json!({ "type": "inherit" }),
+        "bearer" => json!({ "type": "bearer", "bearer": { "token": s("token") } }),
+        "basic" => json!({ "type": "basic", "basic": { "username": s("username"), "password": s("password") } }),
+        "api-key" => json!({ "type": "apikey", "apikey": { "key": s("key"), "value": s("value"), "in": if a["addTo"] == "QUERY_PARAMS" { "query" } else { "header" } } }),
+        // OAuth 2 is sent as the token it already holds.
+        "oauth-2" => json!({ "type": "bearer", "bearer": { "token": hopp_vars(&text_of(if a["grantTypeInfo"]["token"].is_string() { &a["grantTypeInfo"]["token"] } else { &a["token"] })) } }),
+        // "none", and kinds Relay has no form for (digest, AWS, Hawk…).
+        _ => json!({ "type": "none" }),
+    }
+}
+
+fn hopp_request(q: &Value) -> Value {
+    let base = hopp_vars(&text_of(&q["endpoint"]));
+    let method = q["method"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or("GET").trim().to_uppercase();
+    let params = hopp_rows(&q["params"]);
+    // Hoppscotch keeps params apart from the endpoint (as Insomnia does); Relay's URL carries them.
+    let url = if params.iter().any(|p| p["enabled"] == true) { url_with_params(&base, &[query_rows(&base), params.clone()].concat()) } else { base.clone() };
+    let name = q["name"].as_str().filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| har_name(&method, &url));
+    let mut r = request(&name, &method, &url);
+    r["params"] = Value::Array([query_rows(&base), params].concat());
+    r["pathVars"] = Value::Array(path_vars(&url, &[]));
+    r["headers"] = Value::Array(hopp_rows(&q["headers"]));
+    let b = &q["body"];
+    let ct = b["contentType"].as_str().unwrap_or("").to_ascii_lowercase();
+    if ct.contains("multipart/form-data") {
+        r["body"]["mode"] = json!("formdata");
+        r["body"]["formdata"] = Value::Array(b["body"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|p| !text_of(&p["key"]).is_empty()).map(|p| {
+            let file = p["isFile"].as_bool() == Some(true);
+            // A file's bytes are not in the export: the row asks for the file again.
+            let mut row = kv(&hopp_vars(&text_of(&p["key"])), if file { "" } else { p["value"].as_str().unwrap_or("") }, "", p["active"].as_bool() != Some(false));
+            row["value"] = json!(hopp_vars(row["value"].as_str().unwrap_or("")));
+            row["type"] = json!(if file { "file" } else { "text" });
+            if file {
+                row["fileName"] = json!("");
+            }
+            row
+        }).collect());
+    } else if ct.contains("x-www-form-urlencoded") {
+        // `key: value` lines; a line starting with # is a disabled row.
+        r["body"]["mode"] = json!("urlencoded");
+        r["body"]["urlencoded"] = Value::Array(text_of(&b["body"]).lines().map(str::trim).filter(|l| !l.is_empty()).filter_map(|l| {
+            let (off, l) = l.strip_prefix('#').map_or((false, l), |x| (true, x.trim_start()));
+            let (k, v) = l.split_once(':').map_or((l, ""), |(k, v)| (k.trim(), v.trim()));
+            (!k.is_empty()).then(|| kv(&hopp_vars(k), &hopp_vars(v), "", !off))
+        }).collect());
+    } else if let Some(text) = b["body"].as_str().filter(|t| !t.is_empty()) {
+        r["body"]["mode"] = json!("raw");
+        r["body"]["raw"] = json!(hopp_vars(text));
+        r["body"]["rawLang"] = json!(if ct.contains("json") { "json" } else if ct.contains("xml") { "xml" } else if ct.contains("html") { "html" } else { "text" });
+    }
+    r["auth"] = hopp_auth(&q["auth"]);
+    r
+}
+
+/// A Hoppscotch collection or folder as a Relay folder: its folders first, then its requests
+/// (as Hoppscotch lists them).
+fn hopp_folder(c: &Value, depth: usize) -> Value {
+    let mut f = folder(c["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Folder"));
+    f["description"] = json!(text_of(&c["description"]));
+    f["auth"] = hopp_auth(&c["auth"]);
+    let mut items: Vec<Value> = if depth < 64 { c["folders"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|x| is_hopp_collection(x)).map(|x| hopp_folder(x, depth + 1)).collect() } else { vec![] };
+    items.extend(c["requests"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|q| q.is_object()).map(hopp_request));
+    f["items"] = Value::Array(items);
+    f
+}
+
+/// A Hoppscotch export ("Export as JSON"): one collection, or a list of them (each a folder).
+/// Collection variables (`{ key, value }` or `{ key, initialValue, currentValue }`) come along.
+fn hoppscotch(j: &Value, stem: &str) -> Result<Value, String> {
+    let list: Vec<&Value> = match j {
+        Value::Array(a) => a.iter().collect(),
+        o => vec![o],
+    };
+    let mut c = if let [one] = list.as_slice() {
+        let f = hopp_folder(one, 0);
+        let mut c = collection(one["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(if stem.trim().is_empty() { "Hoppscotch import" } else { stem }));
+        c["description"] = f["description"].clone();
+        // A collection that inherits has nothing above it.
+        c["auth"] = if f["auth"]["type"] == "inherit" { json!({ "type": "none" }) } else { f["auth"].clone() };
+        c["items"] = f["items"].clone();
+        c
+    } else {
+        let mut c = collection(if stem.trim().is_empty() { "Hoppscotch import" } else { stem });
+        c["items"] = Value::Array(list.iter().map(|x| hopp_folder(x, 0)).collect());
+        c
+    };
+    let vars: Vec<Value> = list
+        .iter()
+        .copied()
+        .flat_map(|x| x["variables"].as_array().map(Vec::as_slice).unwrap_or(&[]))
+        .filter(|v| !text_of(&v["key"]).is_empty())
+        .map(|v| {
+            let val = ["currentValue", "value", "initialValue"].iter().map(|k| text_of(&v[*k])).find(|s| !s.is_empty()).unwrap_or_default();
+            let mut r = kv(&text_of(&v["key"]), &hopp_vars(&val), "", true);
+            if v["secret"].as_bool() == Some(true) || is_secret_key(&text_of(&v["key"])) {
+                r["type"] = json!("secret");
+            }
+            r
+        })
+        .collect();
+    c["variables"] = Value::Array(vars);
+    if count_requests(&c["items"]) == 0 {
+        return Err(tr("Tệp Hoppscotch không có request nào để nhập").into());
+    }
     Ok(c)
 }
 
@@ -778,8 +988,11 @@ fn postman_item(it: &Value) -> Value {
             r["body"]["formdata"] = Value::Array(b["formdata"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().map(|x| {
                 let mut row = kv(x["key"].as_str().unwrap_or(""), &text_of(&x["value"]), "", x["disabled"].as_bool() != Some(true));
                 if x["type"] == "file" {
+                    let src = x["src"].as_array().and_then(|a| a.first()).map(text_of).unwrap_or_else(|| text_of(&x["src"]));
                     row["type"] = json!("file");
-                    row["fileName"] = json!(x["src"].as_array().and_then(|a| a.first()).map(text_of).unwrap_or_else(|| text_of(&x["src"])));
+                    // Relay sends the file at `src`; `fileName` is kept for older readers.
+                    row["src"] = json!(src);
+                    row["fileName"] = json!(src);
                 } else {
                     row["type"] = json!("text");
                 }
@@ -789,6 +1002,10 @@ fn postman_item(it: &Value) -> Value {
         "graphql" => {
             r["body"]["mode"] = json!("graphql");
             r["body"]["graphql"] = json!({ "query": text_of(&b["graphql"]["query"]), "variables": text_of(&b["graphql"]["variables"]) });
+        }
+        "file" => {
+            r["body"]["mode"] = json!("binary");
+            r["body"]["file"] = json!(text_of(&b["file"]["src"]));
         }
         _ => {}
     }
@@ -919,7 +1136,9 @@ fn pm_item(node: &Value, skipped: &mut usize) -> Option<Value> {
                         .iter()
                         .filter(|x| x["key"].as_str().is_some_and(|k| !k.is_empty()))
                         .map(|x| {
-                            let mut o = if x["type"] == "file" { json!({ "key": text_of(&x["key"]), "type": "file", "src": text_of(&x["fileName"]) }) } else { json!({ "key": text_of(&x["key"]), "value": text_of(&x["value"]), "type": "text" }) };
+                            // Relay keeps a file part's path at `src` (`fileName` in older imports).
+                            let src = Some(text_of(&x["src"])).filter(|s| !s.is_empty()).unwrap_or_else(|| text_of(&x["fileName"]));
+                            let mut o = if x["type"] == "file" { json!({ "key": text_of(&x["key"]), "type": "file", "src": src }) } else { json!({ "key": text_of(&x["key"]), "value": text_of(&x["value"]), "type": "text" }) };
                             if x["enabled"].as_bool() == Some(false) {
                                 o["disabled"] = json!(true);
                             }
@@ -929,6 +1148,8 @@ fn pm_item(node: &Value, skipped: &mut usize) -> Option<Value> {
                     r["body"] = json!({ "mode": "formdata", "formdata": rows });
                 }
                 "graphql" => r["body"] = json!({ "mode": "graphql", "graphql": { "query": text_of(&b["graphql"]["query"]), "variables": text_of(&b["graphql"]["variables"]) } }),
+                // A binary body was dropped from exports before.
+                "binary" => r["body"] = json!({ "mode": "file", "file": { "src": text_of(&b["file"]) } }),
                 _ => {}
             }
             Some(json!({ "name": name, "request": r }))
@@ -1078,6 +1299,22 @@ fn example_in(spec: &Value, schema: &Value, depth: usize, left: &mut usize) -> V
     }
 }
 
+/// The value a schema (or a Swagger 2 parameter) states itself: its example, `x-example`,
+/// default or first enum value; None when it only has a type.
+fn given_example(spec: &Value, schema: &Value) -> Option<Value> {
+    let s = deref(spec, schema);
+    ["example", "x-example", "default"].iter().map(|k| &s[*k]).find(|v| !v.is_null()).or_else(|| s["examples"].as_array().and_then(|a| a.first())).or_else(|| s["enum"].as_array().and_then(|a| a.first())).cloned()
+}
+
+/// An example value as the text of a query parameter or form field: a list as comma-separated
+/// values (`a,b`), not JSON (`["a","b"]`).
+fn example_text(v: &Value) -> String {
+    match v {
+        Value::Array(a) => a.iter().map(text_of).collect::<Vec<_>>().join(","),
+        o => text_of(o),
+    }
+}
+
 /// The first server's URL with its variables filled in.
 fn server_url(spec: &Value) -> String {
     if let Some(s) = spec["servers"].as_array().and_then(|a| a.first()) {
@@ -1155,7 +1392,8 @@ fn openapi(spec: &Value) -> Value {
             for p in &params {
                 let p = deref(spec, p);
                 let pname = p["name"].as_str().unwrap_or("");
-                let ex = if !p["example"].is_null() { text_of(&p["example"]) } else if p["schema"].is_object() { text_of(&example(spec, &p["schema"], 0)).trim_matches('"').to_string() } else { String::new() };
+                // Swagger 2 puts a non-body parameter's type, default and enum on the parameter itself.
+                let ex = if !p["example"].is_null() { example_text(&p["example"]) } else if p["schema"].is_object() { example_text(&example(spec, &p["schema"], 0)).trim_matches('"').to_string() } else { given_example(spec, p).map(|v| example_text(&v)).unwrap_or_default() };
                 let ex = if ex == "string" || ex == "0" && !p["required"].as_bool().unwrap_or(false) { String::new() } else { ex };
                 let d = p["description"].as_str().unwrap_or("");
                 match p["in"].as_str().unwrap_or("") {
@@ -1163,7 +1401,7 @@ fn openapi(spec: &Value) -> Value {
                     "header" => hs.push(kv(pname, &ex, d, true)),
                     "path" => pv.push(kv(pname, &ex, d, true)),
                     "formData" => {
-                        let mut row = kv(pname, "", d, true);
+                        let mut row = kv(pname, if p["type"] == "file" { "" } else { ex.as_str() }, d, true);
                         row["type"] = json!(if p["type"] == "file" { "file" } else { "text" });
                         form.push(row);
                     }
@@ -1195,8 +1433,11 @@ fn openapi(spec: &Value) -> Value {
                     if ct.contains("x-www-form-urlencoded") || ct.contains("multipart/form-data") {
                         let rows: Vec<Value> = deref(spec, &mt["schema"])["properties"].as_object().into_iter().flatten().map(|(k, s)| {
                             let s = deref(spec, s);
-                            let mut row = kv(k, "", s["description"].as_str().unwrap_or(""), true);
-                            row["type"] = json!(if s["format"] == "binary" { "file" } else { "text" });
+                            let file = s["format"] == "binary";
+                            // A field gets the value the spec gives (example, default, enum), not a placeholder.
+                            let val = if file { String::new() } else { given_example(spec, s).map(|v| example_text(&v)).unwrap_or_default() };
+                            let mut row = kv(k, &val, s["description"].as_str().unwrap_or(""), true);
+                            row["type"] = json!(if file { "file" } else { "text" });
                             row
                         }).collect();
                         if ct.contains("multipart") {
@@ -1300,19 +1541,52 @@ struct Line<'a> {
     raw: &'a str,
 }
 
+/// Whether a quote at byte `i` starts a quoted scalar. In YAML a quote only opens at the start
+/// of a token: the `'` of a plain `don't` is a letter (taking it for a quote hid the rest of the
+/// line's comment, or ran a flow list on to the end of the file).
+fn opens_quote(b: &[u8], i: usize) -> bool {
+    i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'[' | b'{' | b',' | b':')
+}
+
+/// Walks YAML text by quoting state: `f(i, byte)` sees every byte outside quoted scalars and
+/// returns true to stop there (its index is returned). `''` inside single quotes and `\x`
+/// inside double quotes stay inside.
+fn yaml_scan(s: &str, mut f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut sq, mut dq) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if dq => i += 1,
+            b'"' if dq => dq = false,
+            b'\'' if sq => {
+                if b.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    sq = false;
+                }
+            }
+            _ if sq || dq => {}
+            b'"' if opens_quote(b, i) => dq = true,
+            b'\'' if opens_quote(b, i) => sq = true,
+            c => {
+                if f(i, c) {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Cuts a ` #` comment outside quotes.
 fn strip_comment(s: &str) -> &str {
-    let (mut sq, mut dq) = (false, false);
     let b = s.as_bytes();
-    for i in 0..b.len() {
-        match b[i] {
-            b'\'' if !dq => sq = !sq,
-            b'"' if !sq && (i == 0 || b[i - 1] != b'\\') => dq = !dq,
-            b'#' if !sq && !dq && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t') => return s[..i].trim_end(),
-            _ => {}
-        }
+    match yaml_scan(s, |i, c| c == b'#' && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t')) {
+        Some(i) => s[..i].trim_end(),
+        None => s.trim_end(),
     }
-    s.trim_end()
 }
 
 pub fn yaml(text: &str) -> Result<Value, String> {
@@ -1357,8 +1631,9 @@ fn key_split(s: &str) -> Option<(String, &str)> {
     if b.first().is_some_and(|c| *c == b'"' || *c == b'\'') {
         let q = b[0];
         let mut i = 1;
-        while i < b.len() && b[i] != q {
-            i += if b[i] == b'\\' && q == b'"' { 2 } else { 1 };
+        while i < b.len() && (b[i] != q || (q == b'\'' && b.get(i + 1) == Some(&b'\''))) {
+            // `''` inside single quotes is a quote, `\x` inside double quotes an escape.
+            i += if (b[i] == b'\\' && q == b'"') || (b[i] == b'\'' && q == b'\'') { 2 } else { 1 };
         }
         let rest = s.get(i + 1..)?.trim_start();
         let rest = rest.strip_prefix(':')?;
@@ -1567,16 +1842,15 @@ fn strip_anchor(s: &str) -> &str {
 }
 
 fn balanced(s: &str) -> bool {
-    let (mut depth, mut sq, mut dq) = (0i32, false, false);
-    for c in s.chars() {
+    let mut depth = 0i32;
+    yaml_scan(s, |_, c| {
         match c {
-            '\'' if !dq => sq = !sq,
-            '"' if !sq => dq = !dq,
-            '[' | '{' if !sq && !dq => depth += 1,
-            ']' | '}' if !sq && !dq => depth -= 1,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
             _ => {}
         }
-    }
+        false
+    });
     depth <= 0
 }
 
@@ -1701,7 +1975,18 @@ impl Flow<'_> {
         let start = self.i;
         if let Some(&q) = self.b.get(self.i).filter(|c| **c == b'"' || **c == b'\'') {
             self.i += 1;
-            while self.i < self.b.len() && self.b[self.i] != q {
+            loop {
+                if self.i >= self.b.len() {
+                    break;
+                }
+                if self.b[self.i] == q {
+                    // `''` is a quote inside a single-quoted scalar, not its end.
+                    if q == b'\'' && self.b.get(self.i + 1) == Some(&b'\'') {
+                        self.i += 2;
+                        continue;
+                    }
+                    break;
+                }
                 self.i += if self.b[self.i] == b'\\' && q == b'"' { 2 } else { 1 };
             }
             self.i = (self.i + 1).min(self.b.len());
@@ -1717,6 +2002,7 @@ impl Flow<'_> {
 // ---------------------------------------------------------------------------------------------
 // History on disk.
 
+#[derive(Clone)]
 pub struct Hist {
     /// Unix time in ms.
     pub at: i64,
@@ -2116,14 +2402,17 @@ pub fn save_history(h: &[Hist]) {
     if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || HIST_BLOCKED.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let v = history_json(h);
+    // Masking parses every kept body (up to 300 x 64 KB): done on the worker, not in the frame
+    // that sent the request, and skipped for a save a newer one replaced.
+    let h = h.to_vec();
     let n = HIST_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let _guard = HIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if HIST_SEQ.load(std::sync::atomic::Ordering::SeqCst) != n {
             return;
         }
-        let _ = crate::theme::write_atomic(&hist_path(), &v.to_string());
+        let v = history_json(&h);
+        let _ =crate::theme::write_atomic(&hist_path(), &v.to_string());
     });
 }
 
@@ -2595,6 +2884,8 @@ impl SseParser {
     }
 
     fn line(&mut self, line: &str, out: &mut Vec<(String, String)>) {
+        // A stream may start with a byte order mark; it is not part of the first field's name.
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         if line.is_empty() {
             if !self.data.is_empty() {
                 out.push((if self.event.is_empty() { "message".into() } else { self.event.clone() }, self.data.join("\n")));
@@ -3212,6 +3503,42 @@ enum Step {
     All,
     /// `..name` (None = `..*`): at any depth.
     Deep(Option<String>),
+    /// `[start:end:step]`, each part optional, negatives counting from the end (as in Python).
+    Slice(Option<i64>, Option<i64>, i64),
+    /// `['a','b']` or `[0,2]`: names and indices, in the order written.
+    Union(Vec<Step>),
+}
+
+/// The indices a slice picks from a list of `len`, at most `limit` of them.
+fn slice_indices(len: usize, start: Option<i64>, end: Option<i64>, step: i64, limit: usize) -> Vec<usize> {
+    let n = i64::try_from(len).unwrap_or(i64::MAX);
+    let norm = |x: i64| if x < 0 { x + n } else { x };
+    let mut out = vec![];
+    if step > 0 {
+        let (lo, hi) = (start.map_or(0, norm).clamp(0, n), end.map_or(n, norm).clamp(0, n));
+        let mut i = lo;
+        while i < hi && out.len() < limit {
+            out.push(i as usize);
+            let Some(next) = i.checked_add(step) else { break };
+            i = next;
+        }
+    } else if step < 0 {
+        // Down from start to just above end; the default end is past the first item.
+        let (hi, lo) = (start.map_or(n - 1, norm).clamp(-1, n - 1), end.map_or(-1, norm).clamp(-1, n - 1));
+        let mut i = hi;
+        while i > lo && out.len() < limit {
+            out.push(i as usize);
+            let Some(next) = i.checked_add(step) else { break };
+            i = next;
+        }
+    }
+    out
+}
+
+/// The item at `n` of a list (negative counts from the end).
+fn at_index(a: &[Value], n: i64) -> Option<&Value> {
+    let i = if n < 0 { a.len() as i64 + n } else { n };
+    usize::try_from(i).ok().and_then(|i| a.get(i))
 }
 
 fn path_name(b: &[char], mut i: usize) -> (String, usize) {
@@ -3222,42 +3549,67 @@ fn path_name(b: &[char], mut i: usize) -> (String, usize) {
     (b[start..i].iter().collect::<String>().trim().to_string(), i)
 }
 
-/// `[…]` at `i`: `['name']`, `["name"]`, `[2]`, `[-1]` or `[*]`.
+/// `[…]` at `i`: `['name']`, `["name"]`, `[2]`, `[-1]`, `[*]`, a slice (`[1:3]`, `[-2:]`,
+/// `[::2]`) or a union of names and indices (`['a','b']`, `[0,2]`).
 fn path_bracket(b: &[char], i: usize) -> Result<(Step, usize), String> {
-    let mut j = i + 1;
-    while b.get(j) == Some(&' ') {
-        j += 1;
-    }
-    if let Some(&q) = b.get(j).filter(|c| **c == '\'' || **c == '"') {
-        let (mut k, mut key) = (j + 1, String::new());
-        while k < b.len() && b[k] != q {
-            if b[k] == '\\' && k + 1 < b.len() {
+    // The parts between commas, each quoted (a name) or not, up to the closing ].
+    let mut parts: Vec<(String, bool)> = vec![];
+    let (mut cur, mut quoted) = (String::new(), false);
+    let mut k = i + 1;
+    let close = loop {
+        let Some(&c) = b.get(k) else { return Err(tr("Thiếu dấu ]").into()) };
+        match c {
+            '\'' | '"' if cur.trim().is_empty() && !quoted => {
+                let mut key = String::new();
                 k += 1;
+                while k < b.len() && b[k] != c {
+                    if b[k] == '\\' && k + 1 < b.len() {
+                        k += 1;
+                    }
+                    key.push(b[k]);
+                    k += 1;
+                }
+                if k >= b.len() {
+                    return Err(tr("Có dấu nháy chưa đóng").into());
+                }
+                (cur, quoted) = (key, true);
             }
-            key.push(b[k]);
-            k += 1;
-        }
-        if k >= b.len() {
-            return Err(tr("Có dấu nháy chưa đóng").into());
+            ',' => parts.push((std::mem::take(&mut cur), std::mem::take(&mut quoted))),
+            ']' => break k,
+            c if quoted && !c.is_whitespace() => return Err(tr("Cần ] sau tên").into()),
+            _ if quoted => {}
+            c => cur.push(c),
         }
         k += 1;
-        while b.get(k) == Some(&' ') {
-            k += 1;
-        }
-        if b.get(k) != Some(&']') {
-            return Err(tr("Cần ] sau tên").into());
-        }
-        return Ok((Step::Key(key), k + 1));
-    }
-    let close = (j..b.len()).find(|&k| b[k] == ']').ok_or_else(|| tr("Thiếu dấu ]").to_string())?;
-    let inner = b[j..close].iter().collect::<String>().trim().to_string();
-    let step = if inner == "*" {
-        Step::All
-    } else if let Ok(n) = inner.parse::<i64>() {
-        Step::Index(n)
-    } else {
-        return Err(tf(format!("[{inner}] chưa được hỗ trợ: dùng [0], [-1], [*] hoặc ['name']")));
     };
+    parts.push((cur, quoted));
+    let unsupported = || -> String {
+        let inner = b[i + 1..close].iter().collect::<String>().trim().to_string();
+        tf(format!("[{inner}] chưa được hỗ trợ: dùng [0], [-1], [*], [0:5], [0,2] hoặc ['name']"))
+    };
+    let one = |(t, q): &(String, bool)| -> Option<Step> {
+        if *q {
+            return Some(Step::Key(t.clone()));
+        }
+        t.trim().parse::<i64>().ok().map(Step::Index)
+    };
+    if let [(t, false)] = parts.as_slice() {
+        let t = t.trim();
+        if t == "*" {
+            return Ok((Step::All, close + 1));
+        }
+        if t.contains(':') {
+            let n: Vec<&str> = t.split(':').map(str::trim).collect();
+            let num = |s: &str| if s.is_empty() { Ok(None) } else { s.parse::<i64>().map(Some).map_err(|_| unsupported()) };
+            if n.len() > 3 {
+                return Err(unsupported());
+            }
+            let step = num(n.get(2).copied().unwrap_or(""))?.unwrap_or(1);
+            return Ok((Step::Slice(num(n[0])?, num(n[1])?, step), close + 1));
+        }
+    }
+    let steps = parts.iter().map(one).collect::<Option<Vec<Step>>>().ok_or_else(unsupported)?;
+    let step = if steps.len() == 1 { steps.into_iter().next().ok_or_else(unsupported)? } else { Step::Union(steps) };
     Ok((step, close + 1))
 }
 
@@ -3360,7 +3712,8 @@ fn weight(v: &Value, budget: usize) -> usize {
 }
 
 /// A small JSONPath: `$`, `.name`, `['name']`, `[n]` (negative counts from the end), `[*]` /
-/// `.*`, and `..name` / `..*` at any depth. The `$.` may be left out.
+/// `.*`, slices `[1:3]` / `[-2:]` / `[::2]`, unions `['a','b']` / `[0,2]`, and `..name` /
+/// `..*` at any depth. The `$.` may be left out.
 #[cfg(test)]
 pub fn json_query(root: &Value, path: &str) -> Result<Vec<Value>, String> {
     json_query_capped(root, path, usize::MAX, usize::MAX).map(|(v, _)| v)
@@ -3379,10 +3732,19 @@ pub fn json_query_capped(root: &Value, path: &str, max: usize, nodes: usize) -> 
         for v in cur {
             match st {
                 Step::Key(k) => next.extend(v.as_object().and_then(|o| o.get(k))),
-                Step::Index(n) => {
-                    if let Some(a) = v.as_array() {
-                        let i = if *n < 0 { a.len() as i64 + n } else { *n };
-                        next.extend(usize::try_from(i).ok().and_then(|i| a.get(i)));
+                Step::Index(n) => next.extend(v.as_array().and_then(|a| at_index(a, *n))),
+                Step::Slice(a, e, s) => {
+                    if let Some(list) = v.as_array() {
+                        next.extend(slice_indices(list.len(), *a, *e, *s, limit).into_iter().map(|i| &list[i]));
+                    }
+                }
+                Step::Union(parts) => {
+                    for p in parts {
+                        match p {
+                            Step::Key(k) => next.extend(v.as_object().and_then(|o| o.get(k))),
+                            Step::Index(n) => next.extend(v.as_array().and_then(|a| at_index(a, *n))),
+                            _ => {}
+                        }
                     }
                 }
                 Step::All => match v {
@@ -3480,7 +3842,10 @@ pub fn tree_rows<'a>(v: &'a Value, path: &str, depth: usize, open: &HashSet<Stri
         }
     }
     if total > TREE_CAP {
-        out.push(TreeRow { depth, key: format!("… {} more (use the filter to see them)", total - TREE_CAP), index: false, path: String::new(), v: None });
+        let n = total - TREE_CAP;
+        // An array's rest is one slice filter away.
+        let key = if v.is_array() { tf(format!("… còn {n} mục nữa: lọc {path}[{TREE_CAP}:] để xem")) } else { tf(format!("… còn {n} mục nữa (dùng bộ lọc để xem)")) };
+        out.push(TreeRow { depth, key, index: false, path: String::new(), v: None });
     }
 }
 
@@ -3600,7 +3965,8 @@ pub fn body_view_with(key: String, raw: &str, content_type: &str, filter: &str, 
                 }
                 let shown = if one { got.pop().unwrap_or(Value::Null) } else { Value::Array(got) };
                 // A single value from a plain path: its own path is the tree's root.
-                v.base = (one && !filter.contains('*') && !filter.contains("..")).then(|| {
+                // Not after a slice or a union: one match of `[0:1]` is not at that path.
+                v.base = (one && !filter.contains(['*', ':', ',']) && !filter.contains("..")).then(|| {
                     let f = filter.strip_prefix('$').unwrap_or(filter);
                     if f.starts_with(['.', '[']) { format!("${f}") } else { format!("$.{f}") }
                 });
@@ -3804,7 +4170,11 @@ pub fn html_to_text(html: &str) -> String {
                 }
                 // <title> lives in <head>: keep it as the first line.
                 if name == "head" && !closing && !inner.ends_with('/') {
-                    let end = html[i..].to_ascii_lowercase().find("</head").map_or(html.len(), |e| i + e);
+                    // HTML5 lets a page leave out </head> (minified pages do): the head then ends
+                    // where <body> starts. With neither, the head is read like the rest (its
+                    // title is a line, scripts and styles are skipped), not dropped with the page.
+                    let lower_rest = html[i..].to_ascii_lowercase();
+                    let Some(end) = [lower_rest.find("</head"), lower_rest.find("<body")].into_iter().flatten().min().map(|e| i + e) else { continue };
                     let head = &html[i..end];
                     let lower = head.to_ascii_lowercase();
                     if let (Some(a), Some(b)) = (lower.find("<title"), lower.find("</title")) {
@@ -5148,6 +5518,130 @@ mod import_more_tests {
     }
 
     #[test]
+    fn html_head_without_its_end_tag_keeps_the_page() {
+        assert_eq!(html_to_text("<html><head><title>T</title><meta charset=utf-8><body><p>Hi</p>"), "T\n\nHi");
+        assert_eq!(html_to_text("<head><title>T</title><style>p{}</style><p>Hi"), "T\n\nHi");
+    }
+
+    #[test]
+    fn jsonpath_slices_and_unions() {
+        let v = json!({ "a": [0, 1, 2, 3, 4, 5], "o": { "x": 1, "y": 2, "z": 3 } });
+        let q = |p: &str| json_query(&v, p).unwrap();
+        let nums = |xs: &[i64]| xs.iter().map(|x| json!(x)).collect::<Vec<_>>();
+        assert_eq!(q("$.a[1:3]"), nums(&[1, 2]));
+        assert_eq!(q("a[:2]"), nums(&[0, 1]));
+        assert_eq!(q("$.a[-2:]"), nums(&[4, 5]));
+        assert_eq!(q("$.a[::2]"), nums(&[0, 2, 4]));
+        assert_eq!(q("$.a[::-1]"), nums(&[5, 4, 3, 2, 1, 0]));
+        assert_eq!(q("$.a[4:1:-1]"), nums(&[4, 3, 2]));
+        assert_eq!(q("$.a[5:-10:-2]"), nums(&[5, 3, 1]));
+        assert_eq!(q("$.a[0:100]").len(), 6);
+        assert!(q("$.a[::0]").is_empty());
+        assert!(q("$.o[0:1]").is_empty(), "a slice of an object picks nothing");
+        assert_eq!(q("$.a[0, -1]"), nums(&[0, 5]));
+        assert_eq!(q("$.o['z','x']"), nums(&[3, 1]));
+        assert_eq!(q("$.o['x', 'nope']"), nums(&[1]));
+        assert_eq!(q("$['o'].y"), nums(&[2]));
+        for bad in ["$.a[1:2:3:4]", "$.a[x:1]", "$.a[0,]", "$.a[?(@>1)]", "$.a[]"] {
+            assert!(json_query(&v, bad).is_err(), "{bad}");
+        }
+        assert_eq!(json_query_capped(&v, "$.a[::-1]", 2, usize::MAX).unwrap(), (nums(&[5, 4]), true));
+        assert_eq!(slice_indices(3, Some(i64::MIN), Some(i64::MAX), i64::MAX, 10), [0]);
+        assert_eq!(slice_indices(3, None, None, i64::MIN, 10), [2]);
+        assert!(slice_indices(0, None, None, -1, 10).is_empty());
+        // One value from a slice is not at the filter's path.
+        assert_eq!(body_view("k".into(), &v.to_string(), "", "$.a[1:2]").base, None);
+        // The tree's "more" row names the slice that shows the rest.
+        let big = Value::Array((0..1005).map(|i| json!(i)).collect());
+        let mut rows = vec![];
+        tree_rows(&big, "$", 0, &HashSet::new(), &mut rows);
+        assert_eq!(rows[1000].key, "… còn 5 mục nữa: lọc $[1000:] để xem");
+        assert_eq!(json_query(&big, "$[1000:]").unwrap().len(), 5);
+    }
+
+    #[test]
+    fn swagger2_defaults_and_form_examples() {
+        let spec = json!({ "swagger": "2.0", "host": "h.test", "info": { "title": "S2" }, "consumes": ["application/x-www-form-urlencoded"],
+            "paths": { "/list": {
+                "get": { "summary": "List", "parameters": [
+                    { "name": "limit", "in": "query", "type": "integer", "default": 20 },
+                    { "name": "sort", "in": "query", "type": "string", "enum": ["asc", "desc"] },
+                    { "name": "q", "in": "query", "type": "string" },
+                    { "name": "ids", "in": "query", "type": "array", "items": { "type": "integer" }, "x-example": [1, 2] } ] },
+                "post": { "summary": "Add", "parameters": [{ "name": "name", "in": "formData", "type": "string", "default": "Lan" }] } } } });
+        let c = openapi(&spec);
+        let vals: Vec<(String, String)> = c["items"][0]["params"].as_array().unwrap().iter().map(|p| (text_of(&p["key"]), text_of(&p["value"]))).collect();
+        assert_eq!(vals, vec![("limit".into(), "20".into()), ("sort".into(), "asc".into()), ("q".into(), String::new()), ("ids".into(), "1,2".into())]);
+        assert_eq!(c["items"][1]["body"]["mode"], "urlencoded");
+        assert_eq!(c["items"][1]["body"]["urlencoded"][0]["value"], "Lan");
+        let o3 = json!({ "openapi": "3.0.0", "info": {}, "paths": { "/f": { "post": { "requestBody": { "content": { "application/x-www-form-urlencoded": { "schema": {
+            "type": "object", "properties": { "grant_type": { "type": "string", "enum": ["password"] }, "user": { "type": "string" } } } } } } } } } });
+        let c = openapi(&o3);
+        let rows: Vec<(String, String)> = c["items"][0]["body"]["urlencoded"].as_array().unwrap().iter().map(|p| (text_of(&p["key"]), text_of(&p["value"]))).collect();
+        assert_eq!(rows, vec![("grant_type".into(), "password".into()), ("user".into(), String::new())]);
+    }
+
+    #[test]
+    fn sse_stream_may_start_with_a_bom() {
+        let mut p = SseParser::default();
+        let (ev, _) = p.feed("\u{feff}data: x\n\n".as_bytes());
+        assert_eq!(ev, vec![("message".to_string(), "x".to_string())]);
+    }
+
+    #[test]
+    fn hoppscotch_exports_become_collections() {
+        let j = json!([{ "v": 2, "name": "Shop",
+            "folders": [{ "v": 2, "name": "Users", "folders": [], "auth": { "authType": "inherit", "authActive": true }, "requests": [
+                { "v": "1", "name": "Create", "method": "POST", "endpoint": "<<base>>/users", "params": [],
+                  "headers": [{ "key": "X-A", "value": "<<tok>>", "active": true }, { "key": "X-Off", "value": "0", "active": false }],
+                  "auth": { "authType": "bearer", "authActive": true, "token": "<<tok>>" },
+                  "body": { "contentType": "application/json", "body": "{\"n\":\"<<name>>\"}" } }] }],
+            "requests": [
+                { "name": "List", "method": "GET", "endpoint": "{{base}}/items?a=1", "params": [{ "key": "page", "value": "2", "active": true }, { "key": "off", "value": "x", "active": false }],
+                  "headers": [], "auth": { "authType": "api-key", "authActive": true, "key": "X-Key", "value": "k", "addTo": "QUERY_PARAMS" }, "body": { "contentType": null, "body": null } },
+                { "name": "Login", "method": "POST", "endpoint": "{{base}}/login", "params": [], "headers": [], "auth": { "authType": "basic", "authActive": false },
+                  "body": { "contentType": "application/x-www-form-urlencoded", "body": "user: bob\n#pw: 1\n\n" } },
+                { "name": "Up", "method": "PUT", "endpoint": "{{base}}/up", "params": [], "headers": [], "auth": { "authType": "none", "authActive": true },
+                  "body": { "contentType": "multipart/form-data", "body": [{ "key": "f", "value": [], "active": true, "isFile": true }, { "key": "n", "value": "1", "active": true, "isFile": false }] } } ],
+            "auth": { "authType": "bearer", "authActive": true, "token": "<<tok>>" },
+            "variables": [{ "key": "base", "initialValue": "https://api.test", "currentValue": "", "secret": false }, { "key": "tok", "initialValue": "t", "currentValue": "t2", "secret": true }] }]);
+        let Ok(Imported::Collection(c)) = import_text(&j.to_string(), "hopp.json") else { panic!() };
+        assert_eq!(c["name"], "Shop");
+        assert_eq!(c["auth"]["bearer"]["token"], "{{tok}}");
+        let vars: Vec<(String, String)> = c["variables"].as_array().unwrap().iter().map(|v| (text_of(&v["key"]), text_of(&v["value"]))).collect();
+        assert_eq!(vars, vec![("base".into(), "https://api.test".into()), ("tok".into(), "t2".into())]);
+        assert_eq!(c["variables"][1]["type"], "secret");
+        let items = c["items"].as_array().unwrap();
+        assert_eq!((items[0]["type"].as_str(), items[0]["name"].as_str(), items[0]["auth"]["type"].as_str()), (Some("folder"), Some("Users"), Some("inherit")));
+        let create = &items[0]["items"][0];
+        assert_eq!(create["url"], "{{base}}/users");
+        assert_eq!(create["headers"][0]["value"], "{{tok}}");
+        assert_eq!(create["headers"][1]["enabled"], false);
+        assert_eq!((create["body"]["raw"].as_str(), create["body"]["rawLang"].as_str()), (Some("{\"n\":\"{{name}}\"}"), Some("json")));
+        assert_eq!(create["auth"]["bearer"]["token"], "{{tok}}");
+        let list = &items[1];
+        assert_eq!(list["url"], "{{base}}/items?a=1&page=2");
+        let pk: Vec<(&str, bool)> = list["params"].as_array().unwrap().iter().map(|p| (p["key"].as_str().unwrap(), p["enabled"] == true)).collect();
+        assert_eq!(pk, vec![("a", true), ("page", true), ("off", false)]);
+        assert_eq!(list["body"]["mode"], "none");
+        assert_eq!(list["auth"]["apikey"]["in"], "query");
+        let login = &items[2];
+        assert_eq!(login["auth"]["type"], "none");
+        let form: Vec<(&str, &str, bool)> = login["body"]["urlencoded"].as_array().unwrap().iter().map(|p| (p["key"].as_str().unwrap(), p["value"].as_str().unwrap(), p["enabled"] == true)).collect();
+        assert_eq!(form, vec![("user", "bob", true), ("pw", "1", false)]);
+        let up = &items[3];
+        assert_eq!((up["body"]["formdata"][0]["type"].as_str(), up["body"]["formdata"][0]["value"].as_str()), (Some("file"), Some("")));
+        assert_eq!(up["body"]["formdata"][1]["value"], "1");
+        // Several collections: a folder each.
+        let two = json!([{ "name": "A", "folders": [], "requests": [{ "endpoint": "http://a.test/x" }] }, { "name": "B", "folders": [], "requests": [] }]);
+        let Ok(Imported::Collection(c)) = import_text(&two.to_string(), "") else { panic!() };
+        assert_eq!(c["name"], "Hoppscotch import");
+        assert_eq!(c["items"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!((c["items"][0]["items"][0]["method"].as_str(), c["items"][0]["items"][0]["name"].as_str()), (Some("GET"), Some("GET /x")));
+        assert!(import_text(&json!({ "name": "E", "folders": [], "requests": [] }).to_string(), "").is_err());
+    }
+
+    #[test]
     fn closing_while_connecting_stops_at_once() {
         // A local server that accepts and never answers the WebSocket handshake.
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5172,5 +5666,119 @@ mod import_more_tests {
         live.close();
         assert_eq!(live.log.iter().filter(|m| m.text == "Đã ngắt kết nối").count(), 1, "a second close adds nothing");
         let _ = hold.join();
+    }
+}
+
+#[cfg(test)]
+mod pass11_tests {
+    use super::*;
+
+    #[test]
+    fn import_stems_ignore_case() {
+        assert_eq!(import_stem("Shop.JSON"), "Shop");
+        assert_eq!(import_stem("a.postman_collection.json"), "a");
+        assert_eq!(import_stem("Api.Yml"), "Api");
+        assert_eq!(import_stem("naïve.json"), "naïve");
+        assert_eq!(import_stem(".json"), "");
+        assert_eq!(import_stem("x.txt"), "x.txt");
+    }
+
+    #[test]
+    fn http_files_take_lower_case_methods() {
+        let Ok(Imported::Collection(c)) = import_text("post https://a.example/x\nContent-Type: application/json\n\n{\"a\":1}\n", "t.http") else { panic!("not read") };
+        assert_eq!((c["items"][0]["method"].as_str(), c["items"][0]["url"].as_str()), (Some("POST"), Some("https://a.example/x")));
+        assert_eq!(c["items"][0]["body"]["raw"], "{\"a\":1}");
+        // A word that is a method, not followed by a URL, is not a request line.
+        assert!(http_request_line("delete this", false).is_none());
+        assert!(http_request_line("get {{host}}/a", false).is_some());
+    }
+
+    #[test]
+    fn file_bodies_survive_postman_export_and_import() {
+        let mut col = collection("Files");
+        let mut bin = request("Upload", "PUT", "https://h/u");
+        bin["body"]["mode"] = json!("binary");
+        bin["body"]["file"] = json!("C:/data/a.bin");
+        let mut form = request("Form", "POST", "https://h/f");
+        form["body"]["mode"] = json!("formdata");
+        form["body"]["formdata"] = json!([{ "key": "f", "type": "file", "src": "C:/data/b.png", "value": "", "enabled": true }]);
+        col["items"] = json!([bin, form]);
+        let (pm, _) = export_postman(&col);
+        assert_eq!(pm["item"][0]["request"]["body"], json!({ "mode": "file", "file": { "src": "C:/data/a.bin" } }));
+        assert_eq!(pm["item"][1]["request"]["body"]["formdata"][0]["src"], "C:/data/b.png");
+        let Ok(Imported::Collection(back)) = import_text(&pm.to_string(), "") else { panic!("does not read back") };
+        assert_eq!((back["items"][0]["body"]["mode"].as_str(), back["items"][0]["body"]["file"].as_str()), (Some("binary"), Some("C:/data/a.bin")));
+        assert_eq!(back["items"][1]["body"]["formdata"][0]["src"], "C:/data/b.png");
+    }
+
+    #[test]
+    fn insomnia_v5_yaml_becomes_a_collection() {
+        let y = r#"type: collection.insomnia.rest/5.0
+name: Shop API
+meta:
+  id: wrk_1
+  description: The shop
+collection:
+  - name: Users
+    meta:
+      id: fld_1
+    authentication:
+      type: bearer
+      token: "{{ _.token }}"
+    children:
+      - url: "{{ _.base }}/users/:id"
+        name: Get user
+        meta:
+          id: req_1
+          description: One user
+        method: GET
+        headers:
+          - name: Accept
+            value: application/json
+        pathParameters:
+          - name: id
+            value: "7"
+      - url: wss://h/feed
+        name: Feed
+        meta:
+          id: ws-req_1
+  - url: https://h/upload
+    name: Upload
+    meta:
+      id: req_2
+    method: post
+    body:
+      mimeType: application/octet-stream
+      fileName: C:/data/a.bin
+environments:
+  name: Base Environment
+  meta:
+    id: env_1
+  data:
+    base: https://api.example.com
+    token: abc
+"#;
+        let Ok(Imported::Collection(c)) = import_text(y, "shop.yaml") else { panic!("{:?}", yaml(y)) };
+        assert_eq!(c["name"], "Shop API");
+        assert_eq!(c["description"], "The shop");
+        assert_eq!(c["variables"][0], json!({ "key": "base", "value": "https://api.example.com", "description": "", "enabled": true }));
+        assert_eq!(c["variables"][1]["type"], "secret");
+        let users = &c["items"][0];
+        assert_eq!((users["type"].as_str(), users["auth"]["bearer"]["token"].as_str()), (Some("folder"), Some("{{token}}")));
+        assert_eq!(users["items"].as_array().unwrap().len(), 1, "the WebSocket request is left out");
+        let g = &users["items"][0];
+        assert_eq!((g["url"].as_str(), g["description"].as_str()), (Some("{{base}}/users/:id"), Some("One user")));
+        assert_eq!(g["headers"][0]["key"], "Accept");
+        assert_eq!(g["pathVars"][0]["value"], "7");
+        let up = &c["items"][1];
+        assert_eq!((up["method"].as_str(), up["body"]["mode"].as_str(), up["body"]["file"].as_str()), (Some("POST"), Some("binary"), Some("C:/data/a.bin")));
+    }
+
+    #[test]
+    fn yaml_quotes_open_only_at_a_token_start() {
+        let v = yaml("a: don't # note\nb: [it's, 'x''y', \"q\\\"r\"]\nc: 1\n'it''s': 2\n").unwrap();
+        assert_eq!(v, json!({ "a": "don't", "b": ["it's", "x'y", "q\"r"], "c": 1, "it's": 2 }));
+        assert_eq!(strip_comment("k: 'a # b' # c"), "k: 'a # b'");
+        assert_eq!(strip_comment("k: \"a\\\" # b\" # c"), "k: \"a\\\" # b\"");
     }
 }

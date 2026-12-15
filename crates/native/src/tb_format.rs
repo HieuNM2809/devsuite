@@ -409,6 +409,25 @@ impl SqlOut<'_> {
     }
 }
 
+/// The error for a bracket still open at a ";" or at the end.
+fn sql_unclosed(src: &[char], lv: &Level) -> FmtError {
+    FmtError::at(src, lv.pos, if lv.clause == "[" { t("Dấu [ chưa đóng") } else { t("Dấu ( chưa đóng") })
+}
+
+/// A `-- comment` that follows token `next - 1` on the same source line is written there, before
+/// the formatter breaks the line (else "a, -- why" would put the comment above the next item).
+fn sql_keep_trailing(toks: &[STok], next: usize, w: &mut SqlOut) -> bool {
+    match toks.get(next) {
+        Some(STok { k: Tk::LineCom(c), own_line: false, .. }) => {
+            w.space = true;
+            w.put(c, true);
+            w.force_nl = true;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Formats SQL: clauses on their own lines, subqueries indented, keywords in the chosen case.
 /// Strings, quoted names, dollar quotes and comments are copied as they are.
 pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
@@ -511,6 +530,10 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                                 }
                             }
                             st.last_mut().unwrap().clause = "select".into();
+                            if sql_keep_trailing(&toks, i, &mut w) {
+                                i += 1;
+                                line_com = true;
+                            }
                             if o.one_col {
                                 w.nl(base + 1);
                             }
@@ -528,6 +551,10 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                                 w.nl(base);
                                 w.put(&shown, true);
                                 st.last_mut().unwrap().clause = l.clone();
+                                if sql_keep_trailing(&toks, i + 1, &mut w) {
+                                    i += 1;
+                                    line_com = true;
+                                }
                                 if o.one_col && matches!(l.as_str(), "set" | "values") {
                                     w.nl(base + 1);
                                 }
@@ -645,11 +672,28 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 i += 1;
             }
             Tk::Op(op) => {
-                if op == "::" {
+                if op == "[" {
+                    // An array subscript or literal (a[1], ARRAY['x']): no spaces inside, and its
+                    // commas never break the line.
+                    let tight = matches!(prev, Some(Tk::Word(_) | Tk::Close | Tk::Lit(_) | Tk::Param(_))) || matches!(&prev, Some(Tk::Op(x)) if x == "]");
+                    w.put("[", !tight);
+                    w.space = false;
+                    st.push(Level { kind: PKind::Inline, base, ret: w.cur, clause: "[".into(), pos: tk.pos });
+                } else if op == "]" {
+                    if st.len() > 1 && st.last().is_some_and(|l| l.clause == "[") {
+                        st.pop();
+                    }
+                    w.put("]", false);
+                } else if op == ":" && st.last().is_some_and(|l| l.clause == "[") {
+                    // A slice: a[1:2].
+                    w.put(":", false);
+                    w.space = false;
+                } else if op == "::" {
                     w.put("::", false);
                     w.space = false;
                 } else if (op == "-" || op == "+") && match &prev {
-                    None | Some(Tk::Op(_)) | Some(Tk::Open) | Some(Tk::Comma) | Some(Tk::Semi) => true,
+                    None | Some(Tk::Open) | Some(Tk::Comma) | Some(Tk::Semi) => true,
+                    Some(Tk::Op(x)) => x != "]",
                     Some(Tk::Word(x)) => is_kw(&x.to_lowercase()) && !SQL_FUNCS.contains(&x.to_lowercase().as_str()),
                     _ => false,
                 } {
@@ -668,6 +712,10 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
             }
             Tk::Comma => {
                 w.put(",", false);
+                if sql_keep_trailing(&toks, i + 1, &mut w) {
+                    i += 1;
+                    line_com = true;
+                }
                 match kind {
                     PKind::Block if clause == "with" => w.nl(base),
                     PKind::Block if o.one_col && matches!(clause.as_str(), "select" | "set" | "values") => w.nl(base + 1),
@@ -699,8 +747,18 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 w.space = false;
                 if sub {
                     st.push(Level { kind: PKind::Block, base: ret + 1, ret, clause: String::new(), pos: tk.pos });
-                } else if stmt == "create" && st.len() == 1 && matches!(prev, Some(Tk::Word(_)) | Some(Tk::Lit(_))) && !matches!(&prev, Some(Tk::Word(x)) if SQL_FUNCS.contains(&x.to_lowercase().as_str())) {
+                } else if stmt == "create"
+                    && st.len() == 1
+                    && matches!(prev, Some(Tk::Word(_)) | Some(Tk::Lit(_)))
+                    && !matches!(&prev, Some(Tk::Word(x)) if SQL_FUNCS.contains(&x.to_lowercase().as_str()))
+                    // "CREATE FUNCTION f()": an empty list stays "()".
+                    && !matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Close))
+                {
                     st.push(Level { kind: PKind::List, base: ret + 1, ret, clause: String::new(), pos: tk.pos });
+                    if sql_keep_trailing(&toks, i + 1, &mut w) {
+                        i += 1;
+                        line_com = true;
+                    }
                     w.nl(ret + 1);
                 } else {
                     st.push(Level { kind: PKind::Inline, base, ret, clause: String::new(), pos: tk.pos });
@@ -711,6 +769,9 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 if st.len() == 1 {
                     return Err(FmtError::at(&chars, tk.pos, t("Dấu ) thừa, không có ( tương ứng")));
                 }
+                if st.last().is_some_and(|l| l.clause == "[") {
+                    return Err(sql_unclosed(&chars, st.last().unwrap()));
+                }
                 let lv = st.pop().unwrap();
                 if lv.kind != PKind::Inline {
                     w.nl(lv.ret);
@@ -720,7 +781,7 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
             }
             Tk::Semi => {
                 if st.len() > 1 {
-                    return Err(FmtError::at(&chars, st.last().unwrap().pos, t("Dấu ( chưa đóng")));
+                    return Err(sql_unclosed(&chars, st.last().unwrap()));
                 }
                 w.force_nl = false;
                 while w.out.ends_with(' ') || w.out.ends_with('\t') || w.out.ends_with('\n') {
@@ -742,7 +803,7 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
         prev = Some(this);
     }
     if st.len() > 1 {
-        return Err(FmtError::at(&chars, st.last().unwrap().pos, t("Dấu ( chưa đóng")));
+        return Err(sql_unclosed(&chars, st.last().unwrap()));
     }
     let mut out = w.out.trim_end().to_string();
     if !out.is_empty() {
@@ -1030,18 +1091,23 @@ fn leaf_str(e: &El) -> Option<String> {
     None
 }
 
-/// An element's children on one line, when they are only text (and, in HTML, inline elements).
-fn compact_inner(e: &El, html: bool) -> Option<String> {
+/// Marks a space of the text in `inline_run`: a place a long run may break, unlike a space inside
+/// a tag or an attribute value.
+const TEXT_SP: char = '\u{1}';
+
+/// An element's children as one run, when they are only text (and, in HTML, inline elements);
+/// the text's spaces are `TEXT_SP`.
+fn inline_run(e: &El, html: bool) -> Option<String> {
     let mut s = String::new();
     for k in &e.kids {
         match k {
-            XN::Text(x) => s.push_str(&collapse_ws(x)),
+            XN::Text(x) => s.push_str(&collapse_ws(x).replace(' ', "\u{1}")),
             XN::CData(x) | XN::Comment(x) if !x.contains('\n') => s.push_str(x),
             XN::El(c) if html && HTML_INLINE.contains(&c.name.to_lowercase().as_str()) => {
                 let one = match leaf_str(c) {
                     Some(l) => l,
                     None if c.kids.is_empty() => format!("{}></{}>", open_tag(c), c.name),
-                    None => format!("{}>{}</{}>", open_tag(c), compact_inner(c, html)?, c.name),
+                    None => format!("{}>{}</{}>", open_tag(c), inline_run(c, html)?, c.name),
                 };
                 if one.contains('\n') {
                     return None;
@@ -1051,8 +1117,40 @@ fn compact_inner(e: &El, html: bool) -> Option<String> {
             _ => return None,
         }
     }
-    let s = s.trim_matches(' ').to_string();
-    (s.chars().count() <= 100).then_some(s)
+    Some(s.trim_matches(TEXT_SP).to_string())
+}
+
+/// An element's children on one line: text and inline elements up to 100 chars. In XML text
+/// always stays on the tag's line, as space added around it would change the value.
+fn compact_inner(e: &El, html: bool) -> Option<String> {
+    let s = inline_run(e, html)?.replace(TEXT_SP, " ");
+    let text_only = !html && e.kids.iter().all(|k| !matches!(k, XN::El(_)));
+    (text_only || s.chars().count() <= 100).then_some(s)
+}
+
+/// A long run cut into lines of about `width` chars, only where the text had a space: there a
+/// line break shows the same as the space did (breaking next to a tag could add a space).
+fn wrap_run(run: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut len = 0;
+    for word in run.split(TEXT_SP).filter(|w| !w.is_empty()) {
+        let wl = word.chars().count();
+        if len > 0 && len + 1 + wl > width {
+            lines.push(std::mem::take(&mut cur));
+            len = 0;
+        }
+        if len > 0 {
+            cur.push(' ');
+            len += 1;
+        }
+        cur.push_str(word);
+        len += wl;
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 fn markup_pp(nodes: &[XN], depth: usize, unit: &str, html: bool, out: &mut String) {
@@ -1084,6 +1182,18 @@ fn markup_pp(nodes: &[XN], depth: usize, unit: &str, html: bool, out: &mut Strin
                     out.push_str(&format!("{}></{}>", open_tag(e), e.name));
                 } else if let Some(inner) = compact_inner(e, html) {
                     out.push_str(&format!("{}>{}</{}>", open_tag(e), inner, e.name));
+                } else if let Some(run) = inline_run(e, html).filter(|_| html) {
+                    // Long text with inline tags: wrapped at its spaces, never split at a tag.
+                    out.push_str(&open_tag(e));
+                    out.push('>');
+                    for l in wrap_run(&run, 100) {
+                        out.push('\n');
+                        push_indent(out, unit, depth + 1);
+                        out.push_str(&l);
+                    }
+                    out.push('\n');
+                    push_indent(out, unit, depth);
+                    out.push_str(&format!("</{}>", e.name));
                 } else {
                     out.push_str(&open_tag(e));
                     out.push('>');
@@ -1387,6 +1497,10 @@ pub fn css_minify(src: &str) -> Result<String, FmtError> {
                 pending = false;
                 if c == '}' && out.ends_with(';') {
                     out.pop();
+                }
+                // An empty declaration ("a;;b", "{;") is dropped.
+                if c == ';' && (out.ends_with(';') || out.ends_with('{')) {
+                    continue;
                 }
                 out.push(c);
             }
@@ -2995,7 +3109,11 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 || matches!(tk.k, Tk::Close | Tk::Comma | Tk::Semi | Tk::Dot)
                 || (matches!(tk.k, Tk::Open) && matches!(p, Tk::Word(_) | Tk::Lit(_)))
                 || cast(p)
-                || cast(&tk.k);
+                || cast(&tk.k)
+                // Array brackets: a[1], ARRAY['x'].
+                || matches!(p, Tk::Op(s) if s == "[")
+                || matches!(&tk.k, Tk::Op(s) if s == "]")
+                || (matches!(&tk.k, Tk::Op(s) if s == "[") && (matches!(p, Tk::Word(_) | Tk::Close | Tk::Lit(_) | Tk::Param(_)) || matches!(p, Tk::Op(s) if s == "]")));
             if !tight {
                 out.push(' ');
             }
@@ -3592,6 +3710,8 @@ pub struct Opts {
     pub yaml_docs: bool,
     /// A paste into an empty input switches to the mode the text looks like.
     pub auto_detect: bool,
+    /// Both panes wrap long lines to their width (a view setting: it does not re-run the job).
+    pub wrap: bool,
 }
 
 impl Default for Opts {
@@ -3614,6 +3734,7 @@ impl Default for Opts {
             sort_keys: false,
             yaml_docs: false,
             auto_detect: true,
+            wrap: false,
         }
     }
 }
@@ -3870,6 +3991,39 @@ pub fn size_delta_pct(input: usize, output: usize) -> Option<i64> {
     Some(((output as f64 - input as f64) / input as f64 * 100.0).round() as i64)
 }
 
+/// Lines and characters of a pane's text, as the pane header shows them (0 lines when empty;
+/// a final newline does not start a line). Counts bytes for the lines: fast on 20 MB.
+pub fn text_stats(s: &str) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let nl = s.bytes().filter(|&b| b == b'\n').count();
+    (nl + usize::from(!s.ends_with('\n')), s.chars().count())
+}
+
+/// `text_stats` of a pane, recounted only when its text changed: the header is drawn every
+/// frame and a 20 MB text took milliseconds to count each time.
+#[derive(Default)]
+struct Counts {
+    rev: u64,
+    len: usize,
+    val: Option<(usize, usize)>,
+}
+
+impl Counts {
+    fn get(&mut self, rev: u64, s: &str) -> (usize, usize) {
+        match self.val {
+            // The length too, in case an edit ever slips past the revision.
+            Some(v) if self.rev == rev && self.len == s.len() => v,
+            _ => {
+                let v = text_stats(s);
+                (self.rev, self.len, self.val) = (rev, s.len(), Some(v));
+                v
+            }
+        }
+    }
+}
+
 /// The line of an error for showing under it: at most `width` chars around the column (a
 /// minified file is one long line), tabs as one space, with "…" where it was cut; and how many
 /// chars in the caret goes.
@@ -3971,6 +4125,11 @@ pub struct State {
     excerpt: Option<(String, usize)>,
     /// Text was just pasted into a blank input (see `paste_mode`).
     pasted: bool,
+    /// Bumped on every change of the input / output, so per-frame work need not rescan them.
+    in_rev: u64,
+    out_rev: u64,
+    in_counts: Counts,
+    out_counts: Counts,
 }
 
 /// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
@@ -3989,8 +4148,33 @@ fn read_text(path: &std::path::Path) -> Result<String, String> {
         return Err(tf(format!("Tệp quá lớn ({} MB, tối đa 20 MB)", len / (1024 * 1024))));
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let text = String::from_utf8(bytes).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string())?;
-    Ok(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+    decode_text(bytes).ok_or_else(|| t("Tệp không phải văn bản UTF-8 hoặc UTF-16").to_string())
+}
+
+/// UTF-8, or UTF-16 with its BOM (SQL Server Management Studio and Windows tools save scripts
+/// so), without the BOM. None for anything else: a UTF-16 decode must still look like text.
+fn decode_text(bytes: Vec<u8>) -> Option<String> {
+    let utf16 = |be: bool| -> Option<String> {
+        let body = &bytes[2..];
+        if body.len() % 2 != 0 {
+            return None;
+        }
+        let units = body.chunks_exact(2).map(|p| if be { u16::from_be_bytes([p[0], p[1]]) } else { u16::from_le_bytes([p[0], p[1]]) });
+        let s = char::decode_utf16(units).collect::<Result<String, _>>().ok()?;
+        let n = s.chars().count();
+        let ascii = s.chars().filter(char::is_ascii).count();
+        let controls = s.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{c}'));
+        // Code is mostly ASCII; binary read as UTF-16 rarely is.
+        (!controls && ascii * 4 >= n && n > 0).then_some(s)
+    };
+    match bytes.get(..2) {
+        Some([0xff, 0xfe]) => utf16(false),
+        Some([0xfe, 0xff]) => utf16(true),
+        _ => {
+            let text = String::from_utf8(bytes).ok()?;
+            Some(text.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(text))
+        }
+    }
 }
 
 /// The suggested name of the saved output: the opened file's name with the output's extension.
@@ -4042,6 +4226,10 @@ impl Default for State {
             undo_input: None,
             excerpt: None,
             pasted: false,
+            in_rev: 0,
+            out_rev: 0,
+            in_counts: Counts::default(),
+            out_counts: Counts::default(),
         }
     }
 }
@@ -4095,6 +4283,7 @@ impl State {
             match d.res {
                 Ok(s) => {
                     self.output = s;
+                    self.out_rev += 1;
                     self.error = None;
                     self.diff = None;
                 }
@@ -4195,8 +4384,9 @@ impl State {
     fn kick(&mut self, ctx: &egui::Context) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.input.hash(&mut h);
-        self.opts.hash(&mut h);
+        // The revision, not the text: hashing a 20 MB input every frame cost milliseconds.
+        (self.in_rev, self.input.len()).hash(&mut h);
+        Opts { wrap: false, ..self.opts }.hash(&mut h);
         let key = h.finish();
         if self.key == Some(key) {
             return;
@@ -4205,6 +4395,7 @@ impl State {
         self.gen += 1;
         if self.input.trim().is_empty() {
             self.output.clear();
+            self.out_rev += 1;
             self.error = None;
             self.pending = false;
             return;
@@ -4241,6 +4432,7 @@ impl State {
             return;
         }
         let old = std::mem::replace(&mut self.input, text);
+        self.in_rev += 1;
         if !old.trim().is_empty() {
             self.undo_input = Some(old);
         }
@@ -4250,6 +4442,7 @@ impl State {
     fn undo_input(&mut self, ctx: &egui::Context) {
         let Some(old) = self.undo_input.take() else { return };
         let cur = std::mem::replace(&mut self.input, old);
+        self.in_rev += 1;
         if !cur.trim().is_empty() {
             self.undo_input = Some(cur);
         }
@@ -4274,6 +4467,7 @@ impl State {
             return;
         }
         let out = std::mem::take(&mut self.output);
+        self.out_rev += 1;
         self.replace_input(out);
         match self.opts.fmt {
             Fmt::Yaml => self.opts.yaml_dir = self.opts.yaml_dir.flip(),
@@ -4291,7 +4485,7 @@ impl State {
         self.poll_files(&ctx);
         // Ctrl+Z belongs to the text field while it has the keys (it keeps its own undo).
         let can_undo = self.undo_input.is_some() && !ctx.egui_wants_keyboard_input();
-        let (copy, open, save, diff, find, undo) = ctx.input_mut(|i| {
+        let (copy, open, save, diff, find, undo, wrap) = ctx.input_mut(|i| {
             let sc = |m: egui::Modifiers, k: egui::Key| egui::KeyboardShortcut::new(m, k);
             (
                 i.consume_shortcut(&sc(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)),
@@ -4300,8 +4494,12 @@ impl State {
                 i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::D)),
                 i.consume_shortcut(&sc(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::F)),
                 can_undo && i.consume_shortcut(&sc(egui::Modifiers::COMMAND, egui::Key::Z)),
+                i.consume_shortcut(&sc(egui::Modifiers::ALT, egui::Key::Z)),
             )
         });
+        if wrap {
+            self.opts.wrap = !self.opts.wrap;
+        }
         if undo {
             self.undo_input(&ctx);
         }
@@ -4383,9 +4581,13 @@ impl State {
                 if ui.add_enabled_ui(!busy && has_out, |ui| kit::btn(ui, p, "save", t("Lưu kết quả…"))).inner.on_hover_text(t("Lưu kết quả ra tệp (Ctrl+S)")).on_disabled_hover_text(if busy { t("Đang mở hoặc lưu một tệp") } else { t("Chưa có kết quả để lưu") }).clicked() {
                     self.save_file(&ctx);
                 }
+                let wrap_tip = if self.opts.wrap { t("Bỏ ngắt dòng (Alt+Z)") } else { t("Ngắt dòng dài theo bề rộng khung (Alt+Z)") };
+                if kit::icon_btn_on(ui, p, "wrap", wrap_tip, self.opts.wrap).clicked() {
+                    self.opts.wrap = !self.opts.wrap;
+                }
                 kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
                     ui.label(RichText::new(t("Phím tắt")).strong());
-                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay"))] {
+                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay")), ("Alt+Z", t("Ngắt dòng"))] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).monospace().color(p.accent));
                             ui.label(what);
@@ -4531,8 +4733,7 @@ impl State {
     }
 
     fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
-        let lines = if self.input.is_empty() { 0 } else { self.input.lines().count().max(1) };
-        let chars = self.input.chars().count();
+        let (lines, chars) = self.in_counts.get(self.in_rev, &self.input);
         let file = self.file_name.clone();
         let body = Self::pane_frame(ui, p, rect, t("Đầu vào"), lang, |ui| {
             ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự"))).size(11.5).color(p.fg3));
@@ -4553,14 +4754,15 @@ impl State {
         let font = egui::FontId::monospace(12.5);
         let (dark, fg) = (p.dark, p.fg);
         let cache = &mut self.hl_in;
-        let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+        let wrap = self.opts.wrap;
+        let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
             let mut job = cache.get(buf.as_str(), lang, dark, fg, &font);
-            job.wrap.max_width = f32::INFINITY;
+            job.wrap.max_width = if wrap { wrap_w } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let size = inner.available_size();
         let was_blank = self.input.trim().is_empty();
-        let resp = egui::ScrollArea::both().id_salt("tb-format-in").auto_shrink(false).show(&mut inner, |ui| {
+        let resp = egui::ScrollArea::new([!wrap, true]).id_salt("tb-format-in").auto_shrink(false).show(&mut inner, |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut self.input)
                     .id(id)
@@ -4572,6 +4774,9 @@ impl State {
                     .layouter(&mut lay),
             )
         });
+        if resp.inner.changed() {
+            self.in_rev += 1;
+        }
         // A paste into the blank input picks the mode (see `paste_mode`, run in `ui`).
         if was_blank && resp.inner.changed() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
             self.pasted = true;
@@ -4581,8 +4786,7 @@ impl State {
     fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
         let ctx = ui.ctx().clone();
         let ok = self.has_output();
-        let lines = self.output.lines().count();
-        let chars = self.output.chars().count();
+        let (lines, chars) = self.out_counts.get(self.out_rev, &self.output);
         let (pending, ms) = (self.pending, self.ms);
         let (in_bytes, out_bytes) = (self.input.len(), self.output.len());
         let mut copy = false;
@@ -4668,14 +4872,15 @@ impl State {
         let font = egui::FontId::monospace(12.5);
         let (dark, fg, dim) = (p.dark, p.fg, p.fg3);
         let cache = &mut self.hl_out;
-        let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+        let wrap = self.opts.wrap;
+        let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
             let mut job = if stale { egui::text::LayoutJob::simple(buf.as_str().to_string(), font.clone(), dim, f32::INFINITY) } else { cache.get(buf.as_str(), lang, dark, fg, &font) };
-            job.wrap.max_width = f32::INFINITY;
+            job.wrap.max_width = if wrap { wrap_w } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let size = inner.available_size();
         let mut text = self.output.as_str();
-        egui::ScrollArea::both().id_salt("tb-format-out").auto_shrink(false).show(&mut inner, |ui| {
+        egui::ScrollArea::new([!wrap, true]).id_salt("tb-format-out").auto_shrink(false).show(&mut inner, |ui| {
             ui.add(egui::TextEdit::multiline(&mut text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(size - egui::vec2(12.0, 12.0)).layouter(&mut lay));
         });
     }
@@ -5465,5 +5670,82 @@ a: 1"), Some("YAML → JSON"));
             }
             let _ = detect(&s, &Opts::default());
         }
+    }
+
+    #[test]
+    fn sql_trailing_comments_arrays_and_empty_lists() {
+        // A -- comment after a comma or an opening keyword stays on its line.
+        assert_eq!(sql("select id, -- the id\n name from t"), "SELECT\n  id, -- the id\n  name\nFROM t\n");
+        assert_eq!(sql("create table t ( -- users\n id int, -- pk\n name text\n)"), "CREATE TABLE t ( -- users\n  id INT, -- pk\n  name text\n)\n");
+        assert_eq!(sql("update t set -- why\n a = 1, -- one\n b = 2;"), "UPDATE t\nSET -- why\n  a = 1, -- one\n  b = 2;\n");
+        assert_eq!(sql("select a, -- c\n;"), "SELECT\n  a, -- c\n;\n");
+        // PostgreSQL arrays: no spaces inside, commas keep the line, slices stay tight.
+        let pg = sql_d("select arr[1], array['a', 'b'], x[1:2], y[1] - 2 from t", Dialect::Postgres).unwrap();
+        assert_eq!(pg, "SELECT\n  arr[1],\n  array['a', 'b'],\n  x[1:2],\n  y[1] - 2\nFROM t\n");
+        let e = sql_d("select a[1", Dialect::Postgres).unwrap_err();
+        assert_eq!((e.col, e.msg.as_str()), (9, t("Dấu [ chưa đóng")));
+        assert_eq!(sql_d("select (a[1)", Dialect::Postgres).unwrap_err().col, 10);
+        let o = SqlOpts { dialect: Dialect::Postgres, case: KwCase::Upper, indent: Indent::Two, one_col: true };
+        assert_eq!(sql_minify("select a [ 1 ], array[1, 2] from t", &o).unwrap(), "SELECT a[1],array[1,2] FROM t\n");
+        // An empty list after CREATE stays "()".
+        assert_eq!(sql_d("create function f() returns int", Dialect::Postgres).unwrap(), "CREATE FUNCTION f() returns INT\n");
+    }
+
+    #[test]
+    fn markup_long_inline_text_wraps_at_spaces_only() {
+        let src = "<div><p>This is a <strong>long</strong> paragraph with <a href=\"#\">a link</a>, some <em>emphasis</em>, and enough text to go past one hundred chars.</p></div>";
+        let out = markup_pretty(src, true, Indent::Two).unwrap();
+        assert_eq!(out, "<div>\n  <p>\n    This is a <strong>long</strong> paragraph with <a href=\"#\">a link</a>, some <em>emphasis</em>, and\n    enough text to go past one hundred chars.\n  </p>\n</div>\n");
+        // Nothing but spaces changed: the same text once whitespace is collapsed.
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(flat(&out), flat(src).replace("<div><p>", "<div> <p> ").replace("</p></div>", " </p> </div>"));
+        // An attribute value with spaces is never cut.
+        let attr = format!("<p><span title=\"{}\">x</span> {}</p>", "a b ".repeat(30), "word ".repeat(30));
+        let out = markup_pretty(&attr, true, Indent::Two).unwrap();
+        assert!(out.lines().any(|l| l.contains(&format!("title=\"{}\"", "a b ".repeat(30)))), "{out}");
+        assert!(out.lines().all(|l| l.chars().count() <= 102 || l.contains("title=")), "{out}");
+        // XML text never gets space added around it, however long.
+        let long = "x ".repeat(80);
+        let xml = format!("<a><d>{}</d></a>", long.trim());
+        assert_eq!(markup_pretty(&xml, false, Indent::Two).unwrap(), format!("<a>\n  <d>{}</d>\n</a>\n", long.trim()));
+        assert_eq!(wrap_run("aa\u{1}bb\u{1}cc", 5), vec!["aa bb", "cc"]);
+        assert_eq!(wrap_run("toolongword\u{1}x", 3), vec!["toolongword", "x"]);
+    }
+
+    #[test]
+    fn css_minify_drops_empty_declarations() {
+        assert_eq!(css_minify("a { ; color : red ;; }").unwrap(), "a{color:red}");
+        assert_eq!(css_minify("a{color:red;;b:c}").unwrap(), "a{color:red;b:c}");
+    }
+
+    #[test]
+    fn utf16_files_with_a_bom_are_read() {
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain("select N'Hà Nội'\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(decode_text(le).as_deref(), Some("select N'Hà Nội'\r\n"));
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain("<a/>".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(decode_text(be).as_deref(), Some("<a/>"));
+        assert_eq!(decode_text(b"\xef\xbb\xbfx = 1".to_vec()).as_deref(), Some("x = 1"));
+        // Binary behind a BOM, an odd length or a lone surrogate is refused.
+        assert_eq!(decode_text(vec![0xff, 0xfe, 0x00, 0x80]), None);
+        assert_eq!(decode_text(vec![0xff, 0xfe, 0x61, 0x00, 0x62]), None);
+        assert_eq!(decode_text(vec![0xff, 0xfe, 0x00, 0xd8, 0x61, 0x00]), None);
+        assert_eq!(decode_text(vec![0xff, 0xfe, 0x01, 0x00, 0x61, 0x00]), None);
+        assert_eq!(decode_text(vec![0x80]), None);
+    }
+
+    #[test]
+    fn text_stats_match_lines_and_chars() {
+        for s in ["", "a", "a\n", "\n", "\n\n", "a\nb", "a\r\nb\r\n", "é😀\nx", "  \n  "] {
+            assert_eq!(text_stats(s), (s.lines().count(), s.chars().count()), "{s:?}");
+        }
+        // Recounted only when the revision or the length changes.
+        let mut c = Counts::default();
+        assert_eq!(c.get(1, "ab\nc"), (2, 4));
+        assert_eq!(c.get(1, "xy\nz"), (2, 4));
+        assert_eq!(c.get(2, "xyz"), (1, 3));
+        assert_eq!(c.get(2, "xyzw"), (1, 4));
+        // 20 MB of short lines.
+        let big = "select 1;\n".repeat(2 * 1024 * 1024);
+        assert_eq!(text_stats(&big), (2 * 1024 * 1024, 20 * 1024 * 1024));
     }
 }

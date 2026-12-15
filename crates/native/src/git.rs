@@ -79,6 +79,83 @@ fn scroll_for_row(offset: f32, view_h: f32, top: f32, h: f32) -> Option<f32> {
     }
 }
 
+/// How many columns a line takes in the monospace views, where a tab is drawn as 4 spaces.
+fn text_cols(s: &str) -> usize {
+    s.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
+}
+
+/// A path cut from the front so its end (the file name) stays readable: "…/src/git.rs". When
+/// not even "…/name" fits, the name itself is cut at its end.
+fn path_tail_with(path: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    if measure(path) <= width {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    for k in 1..parts.len() {
+        let tail = parts[k..].join("/");
+        if tail.trim_matches('/').is_empty() {
+            break;
+        }
+        let t = format!("…/{tail}");
+        if measure(&t) <= width {
+            return t;
+        }
+    }
+    let name = parts.iter().rev().find(|s| !s.is_empty()).copied().unwrap_or(path);
+    kit::elide_with(name, width, measure)
+}
+
+/// `path_tail_with` in the body font (semibold for headers), for file rows and diff headers.
+fn path_tail(ui: &egui::Ui, path: &str, width: f32, semibold: bool) -> String {
+    let mut font = egui::TextStyle::Body.resolve(ui.style());
+    if semibold {
+        font.family = crate::theme::semibold();
+    }
+    path_tail_with(path, width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
+}
+
+/// A dialog is open (this tool's or the app's): its keys are not the Git tool's shortcuts.
+/// egui keeps the top modal layer of the last frame, which is soon enough for key handling.
+fn modal_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.top_modal_layer().is_some())
+}
+
+/// The commit message being written in a repository, kept in native-git.json so closing the
+/// app (or the tab) does not lose it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Draft {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    description: String,
+}
+
+/// At most this many repositories keep a draft.
+const DRAFT_MAX: usize = 50;
+/// Seconds a changed message waits before it is written (at most one write a second while typing).
+const DRAFT_DELAY: f64 = 1.0;
+
+/// Records `repo`'s message in `drafts` (an empty one removes it); true when the map changed.
+fn store_draft(drafts: &mut std::collections::BTreeMap<String, Draft>, repo: &str, summary: &str, description: &str) -> bool {
+    let changed = if summary.trim().is_empty() && description.trim().is_empty() {
+        drafts.remove(repo).is_some()
+    } else {
+        let d = Draft { summary: summary.to_string(), description: description.to_string() };
+        drafts.insert(repo.to_string(), d.clone()).as_ref() != Some(&d)
+    };
+    while drafts.len() > DRAFT_MAX {
+        let Some(k) = drafts.keys().find(|k| k.as_str() != repo).cloned() else { break };
+        drafts.remove(&k);
+    }
+    changed
+}
+
+/// The saved active tab among the repositories still there: the same one by path, else the
+/// first (an index alone would point at another repository once an earlier one is gone).
+fn kept_active(saved: &[String], active: usize, kept: &[&str]) -> usize {
+    saved.get(active).and_then(|a| kept.iter().position(|k| k == a)).unwrap_or(0)
+}
+
 /// Why undoing the last commit needs a confirmation, if it does: it is already on the upstream,
 /// and / or it is a merge (`reset --soft HEAD~1` keeps only the first parent, so the merged
 /// branch's changes come back as staged changes and the merge itself is gone).
@@ -942,6 +1019,8 @@ enum Shortcut {
     NewBranch,
     NewTag,
     Changes,
+    /// Pick HEAD's commit in the graph.
+    Head,
 }
 
 /// The shortcut for a key press, if any. Keys the app uses itself (Ctrl+Alt+…, Ctrl+digits,
@@ -960,6 +1039,7 @@ fn shortcut_of(ctrl: bool, shift: bool, alt: bool, key: egui::Key) -> Option<Sho
         (false, K::B) => Shortcut::NewBranch,
         (true, K::T) => Shortcut::NewTag,
         (true, K::U) => Shortcut::Changes,
+        (true, K::H) => Shortcut::Head,
         _ => return None,
     })
 }
@@ -978,6 +1058,7 @@ fn shortcut_help() -> Vec<(&'static str, &'static str)> {
         ("↑ ↓  PgUp PgDn  Home End", crate::i18n::t("Chọn commit trong đồ thị")),
         ("Ctrl+Click", crate::i18n::t("So sánh commit được nhấp với commit đang chọn")),
         ("Ctrl+Shift+U", crate::i18n::t("Thay đổi chưa commit")),
+        ("Ctrl+Shift+H", crate::i18n::t("Đến commit HEAD")),
         ("Ctrl+Enter", crate::i18n::t("Commit (khi đang gõ message)")),
         ("Ctrl+Shift+F", "Fetch"),
         ("Ctrl+Shift+L", crate::i18n::t("Pull (chỉ fast-forward)")),
@@ -1065,7 +1146,7 @@ fn diff_rows(hunks: &[Value]) -> (Vec<DiffRow>, usize) {
         let (mut o, mut n) = (h["old"].as_u64().unwrap_or(0), h["new"].as_u64().unwrap_or(0));
         for (li, l) in h["lines"].as_array().into_iter().flatten().enumerate() {
             let l = l.as_str().unwrap_or("");
-            longest = longest.max(l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>() + 1);
+            longest = longest.max(text_cols(l) + 1);
             let (old, new) = match l.chars().next() {
                 Some('+') => {
                     n += 1;
@@ -1253,6 +1334,9 @@ struct Repo {
     /// each snapshot), so leaving it can warn first.
     orphans: Option<usize>,
     orphan_req: Option<Pending>,
+    /// The message as last written to the drafts, and when it first differed since (egui time).
+    draft_seen: (String, String),
+    draft_at: Option<f64>,
 }
 
 /// A small dialog asking for a name / mode / confirmation before running git.
@@ -1674,6 +1758,8 @@ impl Repo {
             tpl_ask: None,
             orphans: None,
             orphan_req: None,
+            draft_seen: (String::new(), String::new()),
+            draft_at: None,
         };
         r.git_dir = git_dir(&r.path);
         r.refresh(ctx);
@@ -1940,6 +2026,23 @@ impl Repo {
         if scroll_for_row(off, h, k as f32 * ROW_H, ROW_H).is_some() {
             self.graph_scroll = Some((k as f32 * ROW_H - h / 2.0).max(0.0));
         }
+    }
+
+    /// Picks HEAD's commit and scrolls the graph to it, back from a review, comparison or file
+    /// view. A filter is cleared first: it could hide HEAD's row.
+    fn goto_head(&mut self, ctx: &egui::Context) {
+        if self.refuse(ctx, HeadOp::NewRef) {
+            return;
+        }
+        let Some(oid) = self.snap.as_ref().and_then(|s| s["status"]["oid"].as_str()).filter(|o| o.len() == 40).map(str::to_string) else { return };
+        self.review = None;
+        self.compare = None;
+        self.view = None;
+        self.filter.clear();
+        if self.selected.as_deref() != Some(oid.as_str()) {
+            self.select(ctx, &oid);
+        }
+        self.reveal(&oid);
     }
 
     fn rerun_compare(&mut self, ctx: &egui::Context) {
@@ -2478,6 +2581,8 @@ pub struct Git {
     had_focus: bool,
     /// The saved file could not be read or kept aside: it is not written this run.
     save_blocked: bool,
+    /// Commit messages being written, by repository path (see `Draft`).
+    drafts: std::collections::BTreeMap<String, Draft>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2499,6 +2604,9 @@ struct Saved {
     diff_context: u32,
     #[serde(default)]
     diff_ignore_ws: bool,
+    /// Unfinished commit messages, by repository path.
+    #[serde(default)]
+    drafts: std::collections::BTreeMap<String, Draft>,
 }
 
 fn default_diff_ctx() -> u32 {
@@ -2508,8 +2616,20 @@ fn default_diff_ctx() -> u32 {
 // By hand: a derived default would give 0 context lines, which means the whole file.
 impl Default for Saved {
     fn default() -> Self {
-        Self { open: Vec::new(), active: 0, recent: Vec::new(), templates: Vec::new(), conventional: false, diff_context: default_diff_ctx(), diff_ignore_ws: false }
+        Self { open: Vec::new(), active: 0, recent: Vec::new(), templates: Vec::new(), conventional: false, diff_context: default_diff_ctx(), diff_ignore_ws: false, drafts: Default::default() }
     }
+}
+
+/// Puts the saved draft of the repository, if any, in its commit box.
+fn restore_draft(drafts: &std::collections::BTreeMap<String, Draft>, r: &mut Repo) {
+    if let Some(d) = drafts.get(&r.path) {
+        r.message = d.summary.clone();
+        r.description = d.description.clone();
+        if let Some(h) = parse_cc(&r.message) {
+            r.cc = h;
+        }
+    }
+    r.draft_seen = (r.message.clone(), r.description.clone());
 }
 
 /// A saved context-lines value, when it is one the pane offers.
@@ -2530,11 +2650,16 @@ impl Git {
         }
         let save_blocked = loaded.blocked;
         let s = loaded.value;
-        let repos: Vec<Repo> = s.open.into_iter().filter(|p| PathBuf::from(p).join(".git").exists()).map(|p| Repo::new(ctx, p)).collect();
-        let active = s.active.min(repos.len().saturating_sub(1));
+        let saved_open = s.open.clone();
+        let mut repos: Vec<Repo> = s.open.into_iter().filter(|p| PathBuf::from(p).join(".git").exists()).map(|p| Repo::new(ctx, p)).collect();
+        let active = kept_active(&saved_open, s.active, &repos.iter().map(|r| r.path.as_str()).collect::<Vec<_>>());
+        let drafts = s.drafts;
+        for r in &mut repos {
+            restore_draft(&drafts, r);
+        }
         let clone_dir = s.recent.first().and_then(|r| PathBuf::from(r).parent().map(|p| p.to_string_lossy().into_owned())).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().to_string_lossy().into_owned());
         let prefs = CommitPrefs { templates: s.templates, conventional: s.conventional, diff_ctx: diff_ctx_or_default(s.diff_context), diff_ws: s.diff_ignore_ws, dirty: false };
-        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None, prefs, close_ask: None, had_focus: true, save_blocked };
+        let mut g = Self { opening: repos.is_empty(), repos, active, recent: s.recent, open_path: String::new(), clone_url: String::new(), clone_dir, clone_req: None, open_err: None, prefs, close_ask: None, had_focus: true, save_blocked, drafts };
         // Test switch: DEVSUITE_NATIVE_GIT_REPO=<path> shows that repository without saving the list.
         if let Ok(path) = std::env::var("DEVSUITE_NATIVE_GIT_REPO") {
             g.repos.push(Repo::new(ctx, path));
@@ -2570,7 +2695,7 @@ impl Git {
         if self.save_blocked || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { open: self.repos.iter().map(|r| r.path.clone()).collect(), active: self.active, recent: self.recent.clone(), templates: self.prefs.templates.clone(), conventional: self.prefs.conventional, diff_context: self.prefs.diff_ctx, diff_ignore_ws: self.prefs.diff_ws };
+        let s = Saved { open: self.repos.iter().map(|r| r.path.clone()).collect(), active: self.active, recent: self.recent.clone(), templates: self.prefs.templates.clone(), conventional: self.prefs.conventional, diff_context: self.prefs.diff_ctx, diff_ignore_ws: self.prefs.diff_ws, drafts: self.drafts.clone() };
         let _ = crate::theme::write_atomic(&saved_path(), &serde_json::to_string_pretty(&s).unwrap_or_default());
     }
 
@@ -2587,7 +2712,9 @@ impl Git {
         if let Some(i) = self.repos.iter().position(|r| r.path.eq_ignore_ascii_case(&top)) {
             self.active = i;
         } else {
-            self.repos.push(Repo::new(ctx, top.clone()));
+            let mut r = Repo::new(ctx, top.clone());
+            restore_draft(&self.drafts, &mut r);
+            self.repos.push(r);
             self.active = self.repos.len() - 1;
         }
         self.recent.retain(|r| !r.eq_ignore_ascii_case(&top));
@@ -2596,6 +2723,29 @@ impl Git {
         self.opening = false;
         self.save();
         Ok(())
+    }
+
+    /// Writes changed commit messages to the drafts once they have rested `DRAFT_DELAY`.
+    fn sync_drafts(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let mut changed = false;
+        for r in &mut self.repos {
+            if r.message == r.draft_seen.0 && r.description == r.draft_seen.1 {
+                r.draft_at = None;
+                continue;
+            }
+            let wait = DRAFT_DELAY - (now - *r.draft_at.get_or_insert(now));
+            if wait > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                continue;
+            }
+            changed |= store_draft(&mut self.drafts, &r.path, &r.message, &r.description);
+            r.draft_seen = (r.message.clone(), r.description.clone());
+            r.draft_at = None;
+        }
+        if changed {
+            self.save();
+        }
     }
 
     /// Recently opened repositories (command palette).
@@ -2628,6 +2778,7 @@ impl Git {
                 Err(e) => self.open_err = Some(crate::i18n::tf(format!("Clone thất bại: {e}"))),
             }
         }
+        self.sync_drafts(&ctx);
         // Repository tabs
         let mut close = None;
         let mut pick = None;
@@ -2738,7 +2889,9 @@ impl Git {
         if i >= self.repos.len() {
             return;
         }
-        self.repos.remove(i);
+        // The message being written stays for when the repository is opened again.
+        let r = self.repos.remove(i);
+        store_draft(&mut self.drafts, &r.path, &r.message, &r.description);
         self.active = tab_after_close(self.active, i, self.repos.len());
         self.opening = self.repos.is_empty();
         self.save();
@@ -2983,7 +3136,8 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 // The current branch, laid out like the toolbar buttons beside it: an 18 px icon
                 // over an 11 px label in a 42 px tall cell.
                 let font = egui::FontId::proportional(11.0);
-                let text = kit::elide(ui, &text, 220.0, 11.0);
+                // No wider than the room the toolbar buttons leave, so it never draws over them.
+                let text = kit::elide(ui, &text, (ui.available_width() - 20.0).clamp(40.0, 220.0), 11.0);
                 let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), p.fg2).size().x);
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(tw.max(30.0) + 16.0, 42.0), egui::Sense::hover());
                 icons::paint(ui, egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 14.0), egui::Vec2::splat(18.0)), "branch", 18.0, p.fg2);
@@ -2999,7 +3153,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         ui.horizontal(|ui| {
             icons::show(ui, "search", 14.0, p.fg3);
             let hint = if repo.deep { crate::i18n::t("Tìm trong tiêu đề, nội dung message, tác giả, SHA…") } else { crate::i18n::t("Lọc theo tiêu đề, tác giả, SHA…") };
-            let fr = ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text(hint).desired_width(320.0));
+            let fr = ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text(hint).desired_width((ui.available_width() * 0.4).clamp(160.0, 320.0)));
             if std::mem::take(&mut repo.focus_filter) {
                 fr.request_focus();
             }
@@ -3013,6 +3167,13 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             }
             if !repo.filter.is_empty() && kit::icon_btn(ui, p, "x", crate::i18n::t("Xoá bộ lọc")).clicked() {
                 repo.filter.clear();
+            }
+            let no_head = repo.blocker(HeadOp::NewRef);
+            let hb = ui.add_enabled_ui(no_head.is_none(), |ui| kit::icon_btn(ui, p, "home", crate::i18n::t("Đến commit HEAD (Ctrl+Shift+H). Xoá bộ lọc nếu đang lọc."))).inner;
+            if let Some(w) = no_head {
+                hb.on_disabled_hover_text(w);
+            } else if hb.clicked() {
+                repo.goto_head(ctx);
             }
             let was = repo.deep;
             kit::seg(ui, p, &mut repo.deep, &[(false, crate::i18n::t("Tiêu đề")), (true, crate::i18n::t("Cả nội dung"))]);
@@ -3066,9 +3227,10 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         } else if let Some((name, cmd)) = op_state(&repo.git_dir) {
             let conflicts = repo.snap.as_ref().and_then(|s| s["status"]["conflicts"].as_u64()).unwrap_or(0);
             egui::Frame::new().fill(Color32::from_rgb(0xd2, 0x99, 0x22).gamma_multiply(0.18)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let text = if conflicts > 0 { crate::i18n::tf(format!("Đang {name} — {conflicts} file xung đột. Giải quyết, stage rồi tiếp tục.")) } else { crate::i18n::tf(format!("Đang {name} — sẵn sàng tiếp tục.")) };
-                    ui.label(RichText::new(text).family(crate::theme::semibold()));
+                    // Buttons first, from the right: a long message is cut instead of pushing them out.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if btn_if(ui, p, !busy, crate::i18n::t("Huỷ bỏ")).clicked() {
                             repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Huỷ {} và quay về trạng thái trước?", name.to_lowercase())), crate::i18n::t("Huỷ bỏ"), &[cmd, "--abort"]));
@@ -3081,13 +3243,16 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                         if cmd == "rebase" && btn_if(ui, p, !busy, "Skip").clicked() {
                             repo.git(ctx, "Rebase skip", &["rebase", "--skip"]);
                         }
-                        if primary_if(ui, p, !busy && conflicts == 0, crate::i18n::t("Tiếp tục")).clicked() {
+                        let go = primary_if(ui, p, !busy && conflicts == 0, crate::i18n::t("Tiếp tục"));
+                        let go = if conflicts > 0 { go.on_disabled_hover_text(crate::i18n::t("Còn file xung đột: giải quyết và stage chúng trước")) } else { go };
+                        if go.clicked() {
                             if cmd == "merge" {
                                 repo.git(ctx, "Merge", &["commit", "--no-edit"]);
                             } else {
                                 repo.git(ctx, name, &["-c", "core.editor=true", cmd, "--continue"]);
                             }
                         }
+                        bar_label(ui, &text);
                     });
                 });
             });
@@ -3185,6 +3350,18 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| graph_ui(ui, p, repo, &snap, ctx));
 }
 
+/// A bar's message in the room its buttons left: one line, cut with "…", whole on hover.
+fn bar_label(ui: &mut egui::Ui, text: &str) {
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let font = egui::FontId::new(13.0, crate::theme::semibold());
+        let shown = kit::elide_with(text, ui.available_width() - 4.0, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x));
+        let r = ui.label(RichText::new(&shown).family(crate::theme::semibold()));
+        if shown != text {
+            r.on_hover_text(text);
+        }
+    });
+}
+
 /// The bar shown on a detached HEAD: where HEAD is, how many of its commits are on no branch, and
 /// the two ways out (a new branch here keeps them; going back to the last branch asks first when
 /// it would leave them behind).
@@ -3224,7 +3401,7 @@ fn detached_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
 /// The Git tool's keyboard shortcuts (see `shortcut_of`). Not while a dialog, a menu or the
 /// three-way merge editor is open.
 fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
-    if repo.prompt.is_some() || repo.drop_menu.is_some() || repo.merge.is_some() || egui::Popup::is_any_open(ctx) {
+    if repo.prompt.is_some() || repo.drop_menu.is_some() || repo.merge.is_some() || egui::Popup::is_any_open(ctx) || modal_open(ctx) {
         return;
     }
     // A focused text field keeps its keys (Ctrl+Shift+S while typing a commit message must not stash).
@@ -3252,6 +3429,7 @@ fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
             repo.select(ctx, "WIP");
             repo.reveal("WIP");
         }
+        Shortcut::Head => repo.goto_head(ctx),
         // A command already running: `git` says so with a toast.
         Shortcut::Fetch => repo.git(ctx, "Fetch", &["fetch", "--all", "--prune"]),
         // HEAD cannot do it (no commit yet, detached, no upstream): a toast says why.
@@ -3758,7 +3936,7 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     // typing, in a dialog or in a file view (it has its own list).
     let sel_pos = repo.selected.as_deref().and_then(|s| idx.iter().position(|&i| rows[i]["sha"] == s));
     let page = ((repo.graph_view.1 / ROW_H).floor() as i64 - 1).max(1);
-    let keys_free = ctx.memory(|m| m.focused().is_none()) && repo.prompt.is_none() && repo.drop_menu.is_none() && repo.view.is_none() && repo.drag.is_none();
+    let keys_free = ctx.memory(|m| m.focused().is_none()) && repo.prompt.is_none() && repo.drop_menu.is_none() && repo.view.is_none() && repo.drag.is_none() && !modal_open(ctx);
     let delta = if keys_free {
         ui.input_mut(|i| {
             [(egui::Key::ArrowDown, 1), (egui::Key::ArrowUp, -1), (egui::Key::PageDown, page), (egui::Key::PageUp, -page), (egui::Key::End, i64::MAX / 4), (egui::Key::Home, -(i64::MAX / 4))]
@@ -4033,9 +4211,12 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
             });
         }
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        if ctx.input(|i| i.pointer.any_released()) {
+        // A release outside the window may never be reported: no button held ends the drag too.
+        // Only a real release over a row drops.
+        let (released, held) = ctx.input(|i| (i.pointer.any_released(), i.pointer.any_down()));
+        if released || !held {
             repo.drag = None;
-            if let (Some(t), Some(pos)) = (drop_target, ctx.pointer_hover_pos()) {
+            if let (true, Some(t), Some(pos)) = (released, drop_target, ctx.pointer_hover_pos()) {
                 if t != src {
                     repo.drop_menu = Some((src, t, pos));
                 }
@@ -4150,7 +4331,8 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     if !body.is_empty() {
         ui.label(RichText::new(body).color(p.fg2));
     }
-    ui.horizontal(|ui| {
+    // Wrapped: a long name and e-mail go to a second line in the narrow files pane.
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("{} <{}>", d["author"].as_str().unwrap_or(""), d["email"].as_str().unwrap_or(""))).size(12.0).color(p.fg2));
         ui.label(RichText::new(fmt_date(d["time"].as_i64().unwrap_or(0))).size(12.0).color(p.fg3));
         if ui.small_button(&sha[..sha.len().min(10)]).on_hover_text(crate::i18n::t("Sao chép SHA")).clicked() {
@@ -4179,8 +4361,15 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
             ui.horizontal(|ui| {
                 ui.set_min_height(row_h);
                 status_badge(ui, if untracked.is_some() { "?" } else { f["st"].as_str().unwrap_or("M") });
-                let r = ui.selectable_label(sel, &path);
-                let r = if untracked.is_some() { r.on_hover_text(crate::i18n::t("File chưa track được cất trong stash")) } else { r };
+                let shown = path_tail(ui, &path, ui.available_width() - 2.0 * ui.spacing().button_padding.x - 4.0, false);
+                let r = ui.selectable_label(sel, &shown);
+                let note = untracked.is_some().then(|| crate::i18n::t("File chưa track được cất trong stash"));
+                let r = match (shown != path, note) {
+                    (true, Some(n)) => r.on_hover_text(format!("{path}\n{n}")),
+                    (true, None) => r.on_hover_text(&path),
+                    (false, Some(n)) => r.on_hover_text(n),
+                    (false, None) => r,
+                };
                 if r.clicked() {
                     pick = Some((path.clone(), untracked.clone()));
                 }
@@ -4289,7 +4478,10 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
                     if conflict && ui.small_button(crate::i18n::t("Gộp…")).on_hover_text(crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
                         merge_open = Some(path.clone());
                     }
-                    let r = ui.selectable_label(repo.diff_sel.as_ref() == Some(&me), &path);
+                    // A long path is cut from the front (the file name stays), whole on hover.
+                    let shown = path_tail(ui, &path, ui.available_width() - 2.0 * ui.spacing().button_padding.x - 4.0, false);
+                    let r = ui.selectable_label(repo.diff_sel.as_ref() == Some(&me), &shown);
+                    let r = if shown != path { r.on_hover_text(&path) } else { r };
                     if r.clicked() {
                         sel = Some(me.clone());
                     }
@@ -4821,13 +5013,13 @@ fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
     let mut cont = false;
     let mut back = false;
     egui::Frame::new().fill(Color32::from_rgb(0xd2, 0x99, 0x22).gamma_multiply(0.18)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             let text = if conflicts > 0 {
                 crate::i18n::tf(format!("Viết lại {branch} dừng giữa chừng — {conflicts} file xung đột. Giải quyết, stage rồi tiếp tục; {branch} chưa bị đổi."))
             } else {
                 crate::i18n::tf(format!("Viết lại {branch} dừng giữa chừng ({} lệnh còn lại); {branch} chưa bị đổi.", rest.len()))
             };
-            ui.label(RichText::new(text).family(crate::theme::semibold()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 back = btn_if(ui, p, !busy, &crate::i18n::tf(format!("Huỷ, quay về {branch}…"))).clicked();
                 if conflicts > 0 && btn_if(ui, p, !busy, crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
@@ -4835,7 +5027,9 @@ fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
                         repo.open_merge(&f);
                     }
                 }
-                cont = primary_if(ui, p, !busy && conflicts == 0, crate::i18n::t("Tiếp tục")).clicked();
+                let go = primary_if(ui, p, !busy && conflicts == 0, crate::i18n::t("Tiếp tục"));
+                cont = (if conflicts > 0 { go.on_disabled_hover_text(crate::i18n::t("Còn file xung đột: giải quyết và stage chúng trước")) } else { go }).clicked();
+                bar_label(ui, &text);
             });
         });
     });
@@ -5087,7 +5281,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if kit::btn(ui, p, "chevron-left", crate::i18n::t("Quay lại")).on_hover_text(crate::i18n::t("Về chi tiết commit (Esc)")).clicked() || (ctx.memory(|m| m.focused().is_none()) && repo.prompt.is_none() && !egui::Popup::is_any_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            if kit::btn(ui, p, "chevron-left", crate::i18n::t("Quay lại")).on_hover_text(crate::i18n::t("Về chi tiết commit (Esc)")).clicked() || (ctx.memory(|m| m.focused().is_none()) && repo.prompt.is_none() && !egui::Popup::is_any_open(ctx) && !modal_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                 close = true;
             }
             icons::show(ui, if kind == ViewKind::History { "commits" } else { "branch" }, 15.0, p.accent);
@@ -5109,7 +5303,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     reopen = Some((ViewKind::Blame, None));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let shown = kit::elide(ui, &path, ui.available_width() - 4.0, 13.0);
+                    let shown = path_tail(ui, &path, ui.available_width() - 4.0, false);
                     let r = ui.label(RichText::new(&shown).color(p.fg2));
                     if shown != path {
                         r.on_hover_text(&path);
@@ -5147,7 +5341,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             let mut pick: Option<usize> = if cur.is_none() { Some(0) } else { None };
             let mut scroll_to: Option<usize> = None;
             // ↑ / ↓ move through the file's commits; the diff follows.
-            if ctx.memory(|m| m.focused().is_none()) && repo.prompt.is_none() {
+            if ctx.memory(|m| m.focused().is_none()) && repo.prompt.is_none() && !modal_open(ctx) {
                 let delta = ui.input_mut(|i| if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) { 1 } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) { -1 } else { 0 });
                 if let Some(k) = (delta != 0).then(|| step_row(commits.len(), cur, delta)).flatten() {
                     pick = Some(k);
@@ -5304,7 +5498,8 @@ fn blame_ui(ui: &mut egui::Ui, p: &Palette, d: &Value, select: &mut Option<Strin
             let text = lines[i][1].as_str().unwrap_or("");
             let c = &commits[ci];
             let off = offsets[i];
-            let w = (ann_w + 60.0 + text.len() as f32 * 7.6).max(ui.available_width());
+            // Tabs are drawn as 4 spaces: counted the same, so a tab-indented line scrolls to its end.
+            let w = (ann_w + 60.0 + text_cols(text) as f32 * 7.6).max(ui.available_width());
             let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
             let gutter = egui::Rect::from_min_size(rect.min, egui::vec2(ann_w, row_h));
             let painter = ui.painter_at(rect);
@@ -5660,7 +5855,8 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         let rv = repo.review.as_mut().unwrap();
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // Wrapped: in a narrow window the pickers go to a second line instead of pushing Close out.
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 icons::show(ui, "review", 16.0, p.accent);
                 ui.label(RichText::new(if rv.head.is_empty() { "Review" } else { crate::i18n::t("So sánh") }).family(crate::theme::bold()).size(14.0));
@@ -5787,10 +5983,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                     x += 22.0;
                     let (dir, name) = path.rsplit_once('/').map(|(d, n)| (d.to_string(), n.to_string())).unwrap_or((String::new(), path.clone()));
                     let fg = if viewed { p.fg3 } else { p.fg };
-                    let g = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), fg);
-                    let gw = g.size().x;
-                    ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, fg);
-                    // right side: findings + stats
+                    // right side first (findings + stats): the name and folder take the room left.
                     let mut rx = rect.right() - 6.0;
                     let stat = if f["binary"].as_bool().unwrap_or(false) { "bin".to_string() } else { format!("+{} −{}", f["add"].as_u64().unwrap_or(0), f["del"].as_u64().unwrap_or(0)) };
                     let sg = ui.painter().layout_no_wrap(stat, egui::FontId::proportional(11.5), p.fg3);
@@ -5803,9 +5996,17 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, n_find.to_string(), egui::FontId::proportional(10.5), Color32::WHITE);
                         rx -= 34.0;
                     }
-                    if !dir.is_empty() && x + gw + 8.0 < rx - 20.0 {
-                        let dg = ui.painter().layout(dir, egui::FontId::proportional(11.5), p.fg3, rx - (x + gw + 8.0) - 6.0);
-                        ui.painter().with_clip_rect(egui::Rect::from_x_y_ranges(x + gw + 8.0..=rx - 6.0, rect.y_range())).galley(egui::pos2(x + gw + 8.0, rect.center().y - 7.0), dg, p.fg3);
+                    let mut job = egui::text::LayoutJob::simple_singleline(name, egui::FontId::proportional(13.0), fg);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width((rx - x - 8.0).max(20.0));
+                    let g = ui.painter().layout_job(job);
+                    let gw = g.size().x;
+                    ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, fg);
+                    // The folder on one line after the name, cut with "…" (it used to wrap under it).
+                    if !dir.is_empty() && x + gw + 8.0 < rx - 30.0 {
+                        let mut dj = egui::text::LayoutJob::simple_singleline(dir, egui::FontId::proportional(11.5), p.fg3);
+                        dj.wrap = egui::text::TextWrapping::truncate_at_width(rx - x - gw - 16.0);
+                        let dg = ui.painter().layout_job(dj);
+                        ui.painter().galley(egui::pos2(x + gw + 8.0, rect.center().y - dg.size().y / 2.0), dg, p.fg3);
                     }
                     let resp = resp.on_hover_text(match f["orig"].as_str() { Some(o) => format!("{o} → {path}"), None => path.clone() });
                     if resp.clicked() {
@@ -5870,7 +6071,6 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         if let Some(path) = &sel_path {
             let idx = files.iter().position(|f| f["path"].as_str() == Some(path.as_str()));
             ui.horizontal(|ui| {
-                ui.label(RichText::new(path).family(crate::theme::semibold()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if kit::btn(ui, p, "brackets", crate::i18n::t("Mở trong Code")).clicked() {
@@ -5900,6 +6100,14 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                             rv.viewed.remove(path);
                         }
                     }
+                    // The path in the room the buttons left: a long one is cut, whole on hover.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let shown = path_tail(ui, path, ui.available_width() - 4.0, true);
+                        let r = ui.label(RichText::new(&shown).family(crate::theme::semibold()));
+                        if shown != *path {
+                            r.on_hover_text(path.as_str());
+                        }
+                    });
                 });
             });
             ui.add_space(4.0);
@@ -6000,7 +6208,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                     ui.label(RichText::new(format!("−{del}")).color(kit::bad_text(p)));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::btn(ui, p, "x", crate::i18n::t("Đóng")).on_hover_text("Esc").clicked() || (ctx.memory(|m| m.focused().is_none()) && !prompt_open && !egui::Popup::is_any_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+                    if kit::btn(ui, p, "x", crate::i18n::t("Đóng")).on_hover_text("Esc").clicked() || (ctx.memory(|m| m.focused().is_none()) && !prompt_open && !egui::Popup::is_any_open(ctx) && !modal_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                         close = true;
                     }
                 });
@@ -6035,7 +6243,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
     let commits = c.commits.clone().unwrap_or_default();
     let idx = c.sel.as_deref().and_then(|s| files.iter().position(|f| f.path == s));
     // ↑ / ↓ move through the files.
-    if c.tab == 0 && ctx.memory(|m| m.focused().is_none()) && !prompt_open {
+    if c.tab == 0 && ctx.memory(|m| m.focused().is_none()) && !prompt_open && !modal_open(ctx) {
         let delta = ui.input_mut(|i| if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) { 1 } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) { -1 } else { 0 });
         if let Some(k) = (delta != 0).then(|| step_row(files.len(), idx, delta)).flatten() {
             open_file = Some((files[k].path.clone(), files[k].orig.clone()));
@@ -6163,8 +6371,12 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                     }
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let shown = kit::elide(ui, path, ui.available_width() - 4.0, 13.0);
-                    ui.label(RichText::new(shown).family(crate::theme::semibold()));
+                    // Cut from the front: the file name stays.
+                    let shown = path_tail(ui, path, ui.available_width() - 4.0, true);
+                    let r = ui.label(RichText::new(&shown).family(crate::theme::semibold()));
+                    if shown != *path {
+                        r.on_hover_text(path.as_str());
+                    }
                 });
             });
         });
@@ -6801,6 +7013,62 @@ mod tests {
         assert_eq!(append_ignore_bytes(ansi, "*.log").unwrap().unwrap(), b"caf\xE9/\n*.log\n");
         assert_eq!(append_ignore_bytes(ansi, "/é"), Err(()));
         assert_eq!(decode_ignore(ansi).map(|(t, _)| t.lines().count()), Some(1));
+    }
+
+    #[test]
+    fn columns_and_path_tails() {
+        assert_eq!(text_cols("\tab"), 6);
+        assert_eq!(text_cols("ẞé"), 2);
+        assert_eq!(text_cols(""), 0);
+        // One unit per char: the front goes first, a part at a time, the file name stays.
+        let m = |t: &str| t.chars().count() as f32;
+        let p = "crates/native/src/git.rs";
+        assert_eq!(path_tail_with(p, 30.0, m), p);
+        assert_eq!(path_tail_with(p, 20.0, m), "…/native/src/git.rs");
+        assert_eq!(path_tail_with(p, 12.0, m), "…/src/git.rs");
+        assert_eq!(path_tail_with(p, 8.0, m), "…/git.rs");
+        assert_eq!(path_tail_with(p, 5.0, m), "git.…");
+        assert_eq!(path_tail_with("verylongname.rs", 5.0, m), "very…");
+        assert_eq!(path_tail_with("thư-mục/tệp-dài.txt", 13.0, m), "…/tệp-dài.txt");
+        // An untracked folder ("dir/") keeps its last name.
+        assert_eq!(path_tail_with("a/b/", 3.0, m), "b");
+    }
+
+    #[test]
+    fn commit_message_drafts() {
+        let mut d = std::collections::BTreeMap::new();
+        assert!(store_draft(&mut d, "R", "fix", ""));
+        assert!(!store_draft(&mut d, "R", "fix", ""), "same text: nothing to write");
+        assert_eq!(d["R"], Draft { summary: "fix".into(), description: String::new() });
+        assert!(store_draft(&mut d, "R", "fix", "body"));
+        // An emptied message is no draft.
+        assert!(store_draft(&mut d, "R", "  ", "\n"));
+        assert!(d.is_empty());
+        assert!(!store_draft(&mut d, "R", "", ""));
+        // A cap, and the repository just written keeps its draft.
+        for i in 0..DRAFT_MAX + 5 {
+            store_draft(&mut d, &format!("r{i}"), "x", "");
+        }
+        assert_eq!(d.len(), DRAFT_MAX);
+        assert!(d.contains_key(&format!("r{}", DRAFT_MAX + 4)));
+        // Saved and read back; an old file without drafts still reads.
+        let s: Saved = serde_json::from_str("{\"drafts\":{\"D:\\\\r\":{\"summary\":\"s\"}}}").unwrap();
+        assert_eq!(s.drafts["D:\\r"], Draft { summary: "s".into(), description: String::new() });
+        assert!(serde_json::from_str::<Saved>("{}").unwrap().drafts.is_empty());
+    }
+
+    #[test]
+    fn saved_active_tab_follows_its_repository() {
+        let saved: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(kept_active(&saved, 2, &["a", "b", "c"]), 2);
+        assert_eq!(kept_active(&saved, 2, &["a", "c"]), 1, "b is gone: c is still the active one");
+        assert_eq!(kept_active(&saved, 1, &["a", "c"]), 0, "the active one is gone");
+        assert_eq!(kept_active(&saved, 9, &["a"]), 0);
+        assert_eq!(kept_active(&saved, 0, &[]), 0);
+        // Go to HEAD.
+        assert_eq!(shortcut_of(true, true, false, egui::Key::H), Some(Shortcut::Head));
+        assert!(!shortcut_while_typing(Shortcut::Head));
+        assert!(shortcut_help().iter().any(|x| x.0 == "Ctrl+Shift+H"));
     }
 
     #[test]

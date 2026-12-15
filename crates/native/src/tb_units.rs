@@ -583,6 +583,19 @@ pub fn fmt_num(x: f64, dp: usize, group: Group) -> String {
     out
 }
 
+/// A value put back into a field: the shown rounding when that reads back as the same number,
+/// else 15 significant digits, so "5 ft 11 in" opens as 5.91666666666667 ft (not 5.916667, which
+/// gives 180.340010 cm) and swapping a pin back and forth does not drift by the display rounding.
+pub fn value_text(x: f64, dp: usize) -> String {
+    let short = fmt_num(x, dp, Group::None);
+    if parse_number(&short) == Some(x) { short } else { crate::tb_calc::engine::fmt_float(x) }
+}
+
+/// The quick box text for the opposite conversion: "180.34 cm in ft" for "5 ft 11 in to cm".
+pub fn swapped_query(cat: Cat, from: usize, to: usize, result: f64, dp: usize) -> String {
+    format!("{} {} in {}", value_text(result, dp), cat.units()[to].sym, cat.units()[from].sym)
+}
+
 /// A duration for people: "850 ms", "42.5 s", "6 min 40 s", "1 d 2 h 3 min" (the three largest
 /// parts).
 pub fn fmt_duration(secs: f64) -> String {
@@ -1179,7 +1192,9 @@ impl Default for State {
 
 fn copy(ctx: &egui::Context, text: String) {
     ctx.copy_text(text.clone());
-    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {text}")));
+    // A long value is cut in the toast (the clipboard has all of it).
+    let shown = kit::elide_with(&text, 40.0, |s| s.chars().count() as f32);
+    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {shown}")));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1288,19 +1303,19 @@ impl State {
         match *q {
             Quick::Convert { cat, from, value, to, .. } => {
                 self.cat = cat;
-                self.src.insert(cat, Source { unit: from, text: self.raw(value) });
+                self.src.insert(cat, Source { unit: from, text: value_text(value, self.dp) });
                 self.focus_row = Some(to);
             }
             Quick::Show { cat, unit, value } => {
                 self.cat = cat;
-                self.src.insert(cat, Source { unit, text: self.raw(value) });
+                self.src.insert(cat, Source { unit, text: value_text(value, self.dp) });
                 self.focus_row = Some(unit);
             }
             Quick::Download { size, size_unit, rate, rate_unit, .. } => {
                 self.cat = Cat::Rate;
-                self.dl_size = self.raw(size);
+                self.dl_size = value_text(size, self.dp);
                 self.dl_size_unit = size_unit;
-                self.dl_rate = self.raw(rate);
+                self.dl_rate = value_text(rate, self.dp);
                 self.dl_rate_unit = rate_unit;
             }
         }
@@ -1429,12 +1444,16 @@ impl State {
                             self.touch();
                             copy(&ctx, copy_text);
                         }
-                        if let Quick::Convert { cat, from, to, value, .. } = *q {
+                        if let Quick::Convert { cat, from, to, value, result } = *q {
+                            if kit::icon_btn(ui, p, "swap", t("Đổi chiều: đổi kết quả ngược về đơn vị ban đầu")).clicked() {
+                                self.quick = swapped_query(cat, from, to, result, self.dp);
+                                self.focus_quick = true;
+                            }
                             let pin = kit::icon_btn(ui, p, "pin", t("Ghim phép đổi này lên đầu trang (Ctrl+Enter)"));
                             if pin.clicked() || (enter && cmd) {
                                 let entry = self.quick.clone();
                                 push_history(&mut self.history, &entry);
-                                let text = self.raw(value);
+                                let text = value_text(value, self.dp);
                                 self.pin(&ctx, Pin { cat, from, to, text });
                             }
                         }
@@ -1519,15 +1538,22 @@ impl State {
                     crate::icons::show(ui, cat.icon(), 18.0, p.accent);
                     ui.label(RichText::new(t(cat.name())).family(crate::theme::semibold()).size(16.0).color(p.fg));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Too little room beside the title (narrow layout): icon buttons, so they
+                        // do not paint over it.
+                        let compact = ui.available_width() < 230.0;
+                        let copy_tip = t("Sao chép giá trị ở mọi đơn vị (dạng TSV, dán được vào bảng tính)");
+                        let reset_tip = t("Đưa loại này về giá trị mặc định");
                         let src = self.src.get(&cat).cloned();
                         if let Some(v) = src.as_ref().and_then(|s| read_value(&s.text).map(|v| (s.unit, v))) {
-                            if kit::btn(ui, p, "copy", t("Sao chép bảng")).on_hover_text(t("Sao chép giá trị ở mọi đơn vị (dạng TSV, dán được vào bảng tính)")).clicked() {
+                            let r = if compact { kit::icon_btn(ui, p, "copy", copy_tip) } else { kit::btn(ui, p, "copy", t("Sao chép bảng")).on_hover_text(copy_tip) };
+                            if r.clicked() {
                                 let rows = all_rows(cat, v.0, v.1, &self.css);
                                 ui.ctx().copy_text(rows_tsv(cat, &rows, self.dp, |n| t(n).to_string()));
                                 kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", rows.len())));
                             }
                         }
-                        if kit::btn(ui, p, "refresh", t("Đặt lại")).on_hover_text(t("Đưa loại này về giá trị mặc định")).clicked() {
+                        let r = if compact { kit::icon_btn(ui, p, "refresh", reset_tip) } else { kit::btn(ui, p, "refresh", t("Đặt lại")).on_hover_text(reset_tip) };
+                        if r.clicked() {
                             let (sym, val) = cat.default_value();
                             self.src.insert(cat, Source { unit: cat.index_of(sym).unwrap_or(0), text: val.to_string() });
                             if cat == Cat::Css {
@@ -1727,7 +1753,16 @@ impl State {
                         if k > 0 && kit::icon_btn(ui, p, "arrow-up", t("Đưa lên trên")).clicked() {
                             act = Some(Act::Up(k));
                         }
-                        ui.label(RichText::new(t(pin.cat.name())).size(11.5).color(p.fg3));
+                        // Only in the room left: in the narrow layout the full name painted over
+                        // the result.
+                        let name = t(pin.cat.name());
+                        let shown = kit::elide(ui, name, ui.available_width() - 4.0, 11.5);
+                        if !shown.is_empty() {
+                            let r = ui.label(RichText::new(&shown).size(11.5).color(p.fg3));
+                            if shown != name {
+                                r.on_hover_text(name);
+                            }
+                        }
                     });
                 });
                 if k + 1 < n {
@@ -1744,7 +1779,7 @@ impl State {
                 let res = pin.result(&css);
                 std::mem::swap(&mut pin.from, &mut pin.to);
                 if let Some(x) = res {
-                    pin.text = fmt_num(x, dp, Group::None);
+                    pin.text = value_text(x, dp);
                 }
                 self.touch();
             }
@@ -2293,6 +2328,40 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert_eq!(back.pins, saved.pins);
         assert_eq!(back.history, saved.history);
+    }
+
+    #[test]
+    fn field_values_keep_precision() {
+        // The rounded text when it reads back exactly, else the full value.
+        assert_eq!(value_text(5.0, 6), "5");
+        assert_eq!(value_text(1234.5, 2), "1234.5");
+        assert_eq!(value_text(-90.0, 0), "-90");
+        assert_eq!(value_text(5.0 + 11.0 / 12.0, 6), "5.91666666666667");
+        assert_eq!(value_text(2.0 / 3.0, 2), "0.666666666666667");
+        assert!(close(read_value(&value_text(1.0 / 3.0, 0)).unwrap(), 1.0 / 3.0));
+        // A compound quantity opened in the table converts to the right value.
+        let (c, f, t, v, _) = qconv("5 ft 11 in to cm");
+        let back = convert(c, idx(c, f), idx(c, t), read_value(&value_text(v, 6)).unwrap(), &css());
+        assert!(close(back, 180.34), "{back}");
+    }
+
+    #[test]
+    fn swapping_the_quick_box() {
+        let (c, f, t, _, r) = qconv("5 ft 11 in to cm");
+        let s = swapped_query(c, idx(c, f), idx(c, t), r, 6);
+        assert_eq!(s, "180.34 cm in ft");
+        let (c2, f2, t2, _, r2) = qconv(&s);
+        assert_eq!((c2, f2, t2), (Cat::Length, "cm", "ft"));
+        assert!(close(r2, 5.0 + 11.0 / 12.0));
+        // "in" is both the keyword and the inch.
+        let (c, f, t, _, r) = qconv("5 in in cm");
+        let (c2, f2, t2, _, r2) = qconv(&swapped_query(c, idx(c, f), idx(c, t), r, 6));
+        assert_eq!((c2, f2, t2), (Cat::Length, "cm", "in"));
+        assert!(close(r2, 5.0));
+        let (c, f, t, _, r) = qconv("72 F to C");
+        let (_, f2, t2, _, r2) = qconv(&swapped_query(c, idx(c, f), idx(c, t), r, 6));
+        assert_eq!((f2, t2), ("°C", "°F"));
+        assert!(close(r2, 72.0));
     }
 
     #[test]

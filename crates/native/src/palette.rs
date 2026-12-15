@@ -20,6 +20,8 @@ use std::path::PathBuf;
 const ROW_H: f32 = 32.0;
 const HEAD_H: f32 = 24.0;
 const RECENT_MAX: usize = 10;
+/// Entries listed per group for a query (a folder of files must not make every frame slow).
+const SEARCH_MAX: usize = 50;
 
 /// The palette's keys (also listed in the F1 sheet): (keys, what), translated when drawn.
 pub const KEYS: &[(&str, &str)] = &[
@@ -417,7 +419,8 @@ fn prep(s: &str) -> Prep {
             Some(x) if (x.is_lowercase() && c.is_uppercase()) || (!x.is_numeric() && c.is_numeric()) => B_CAMEL,
             _ => 0,
         };
-        p.t.push(fold(c));
+        // A backslash as "/", as in the query: a description holding a Windows path shows "src/main".
+        p.t.push(if c == '\\' { '/' } else { fold(c) });
         p.at.push(i);
         p.bonus.push(b);
         prev = Some(c);
@@ -561,6 +564,27 @@ fn score_item(words: &[Vec<char>], title: &str, others: &[&str]) -> Option<(i32,
     Some((total, hits))
 }
 
+/// Where the query words that the title does not explain match the description (positions in
+/// chars), so an entry found by its folder or connection details shows why it is listed.
+fn desc_hits(ws: &[Vec<char>], title: &str, desc: &str) -> Vec<usize> {
+    if ws.is_empty() || desc.is_empty() {
+        return vec![];
+    }
+    let (tp, dp) = (prep(title), prep(desc));
+    let mut hits = vec![];
+    for w in ws {
+        let t = match_word(w, &tp).map(|(s, _)| s).filter(|s| *s >= MATCH * w.len() as i32);
+        // As in `score_item`: tight or one run, worth half.
+        let Some((s, pos)) = match_word(w, &dp).filter(|(_, pos)| tight(&dp, pos)).or_else(|| run_match(w, &dp)) else { continue };
+        if t.is_none_or(|t| s / 2 > t) {
+            hits.extend(pos.iter().map(|j| dp.at[*j]));
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    hits
+}
+
 /// Entries matching `q`, best first: (index in `items`, score, matched title positions).
 /// Recently run entries get a lift; ties go to the shorter title, then to the list order.
 fn rank(q: &str, items: &[Item], recent: &[String]) -> Vec<(usize, i32, Vec<usize>)> {
@@ -577,6 +601,12 @@ fn rank(q: &str, items: &[Item], recent: &[String]) -> Vec<(usize, i32, Vec<usiz
         .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| items[a.0].title.chars().count().cmp(&items[b.0].title.chars().count())).then(a.0.cmp(&b.0)));
     out
+}
+
+/// A group title; a group cut short tells how many of its entries are shown ("Tệp  ·  50 / 230").
+fn head(g: &'static str, show: usize, total: usize) -> String {
+    let extra = if show < total { format!("  ·  {show} / {total}") } else { String::new() };
+    format!("{}{extra}", crate::i18n::t(g))
 }
 
 /// Group names in order of first appearance.
@@ -663,8 +693,7 @@ impl PaletteUi {
                 // every command.
                 let show = if cmds || list.len() <= 12 { list.len() } else { 8 };
                 if !g.is_empty() {
-                    let extra = if show < list.len() { format!("  ·  {show} / {}", list.len()) } else { String::new() };
-                    rows.push(Row::Head(format!("{}{extra}", crate::i18n::t(g))));
+                    rows.push(Row::Head(head(g, show, list.len())));
                 }
                 rows.extend(list.into_iter().take(show).map(|it| Row::Item(it, vec![], false)));
             }
@@ -676,10 +705,12 @@ impl PaletteUi {
             // Grouped, the group holding the best match first: Enter still runs the best match.
             let ranked: Vec<_> = rank(q, items, &self.recent).into_iter().filter(|(i, _, _)| keep(&items[*i])).collect();
             for g in groups(ranked.iter().map(|(i, _, _)| &items[*i])) {
+                let list: Vec<_> = ranked.iter().filter(|(i, _, _)| items[*i].group == g).collect();
+                let show = list.len().min(SEARCH_MAX);
                 if !g.is_empty() {
-                    rows.push(Row::Head(crate::i18n::t(g).to_string()));
+                    rows.push(Row::Head(head(g, show, list.len())));
                 }
-                rows.extend(ranked.iter().filter(|(i, _, _)| items[*i].group == g).take(50).map(|(i, _, h)| Row::Item(&items[*i], h.clone(), false)));
+                rows.extend(list.into_iter().take(show).map(|(i, _, h)| Row::Item(&items[*i], h.clone(), false)));
             }
         }
         rows
@@ -724,7 +755,15 @@ impl PaletteUi {
         // Ctrl+Shift+C copies; Delete drops a recent entry, only while the query is empty (there
         // it has nothing to delete).
         let q_empty = self.q.is_empty();
-        let (copy, forget) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::C), q_empty && i.consume_key(egui::Modifiers::NONE, Key::Delete)));
+        let (copy, forget) = ctx.input_mut(|i| {
+            let copy = i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::C);
+            if copy {
+                // The same keys also send a Copy event: the query field would then put its
+                // selected text on the clipboard over the entry's path.
+                i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            }
+            (copy, q_empty && i.consume_key(egui::Modifiers::NONE, Key::Delete))
+        });
         // Esc clears the query first, then closes.
         if esc {
             if self.q.trim().is_empty() {
@@ -740,6 +779,8 @@ impl PaletteUi {
             _ => None,
         };
         let rows = self.rows_with(items, calc_entry.as_ref());
+        // The query words, for the description's highlight.
+        let ws = words(scope(&self.q).1);
         // Where each group starts (entry index), for Tab.
         let mut starts = vec![];
         let mut n = 0;
@@ -858,7 +899,9 @@ impl PaletteUi {
                                 ui.vertical_centered(|ui| {
                                     icons::show(ui, "search", 26.0, p.fg3);
                                     ui.add_space(6.0);
-                                    ui.label(RichText::new(crate::i18n::tf(format!("Không có kết quả cho “{}”", self.q.trim()))).size(14.0).color(p.fg2));
+                                    // A long pasted query is cut, not wrapped over many lines.
+                                    let q = crate::kit::elide(ui, self.q.trim(), w * 0.6, 14.0);
+                                    ui.label(RichText::new(crate::i18n::tf(format!("Không có kết quả cho “{q}”"))).size(14.0).color(p.fg2));
                                     ui.add_space(2.0);
                                     ui.label(RichText::new(crate::i18n::t("Thử từ khác hoặc ngắn hơn. Gõ không dấu cũng được.")).size(12.0).color(p.fg3));
                                 });
@@ -886,7 +929,8 @@ impl PaletteUi {
                                         // A recent entry under the pointer shows an × that drops it.
                                         let closable = *recent && ui.rect_contains_pointer(r);
                                         // A title or description cut short shows whole under the pointer.
-                                        let cut = paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, on, resp.hovered() || closable, closable);
+                                        // Rows scrolled out of view are not laid out (hundreds of files).
+                                        let cut = ui.is_rect_visible(r) && paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, &ws, on, resp.hovered() || closable, closable);
                                         let resp = if cut { resp.on_hover_text(if it.desc.is_empty() { it.title.clone() } else { format!("{}\n{}", it.title, it.desc) }) } else { resp };
                                         if closable {
                                             let xr = egui::Rect::from_center_size(egui::pos2(r.right() - 24.0, r.center().y), egui::vec2(22.0, 22.0));
@@ -912,12 +956,16 @@ impl PaletteUi {
                         // Footer: keys and count.
                         ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
                         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                            // The count first, from the right; the key hints take what is left and
+                            // are cut (not pushed past the edge) when the window is narrow.
                             ui.horizontal(|ui| {
-                                // Every key in the tooltip.
-                                ui.label(RichText::new(crate::i18n::t("↑↓ chọn   Tab đổi nhóm   Enter mở   Esc đóng")).size(11.5).color(p.fg3)).on_hover_ui(|ui| keys_tip(ui, p));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let count = if self.q.trim().is_empty() { crate::i18n::tf(format!("{} mục", items.len())) } else { crate::i18n::tf(format!("{n} kết quả")) };
-                                    ui.label(RichText::new(count).size(11.5).color(p.fg3));
+                                    ui.add(egui::Label::new(RichText::new(count).size(11.5).color(p.fg3)).wrap_mode(egui::TextWrapMode::Extend));
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        // Every key in the tooltip.
+                                        ui.add(egui::Label::new(RichText::new(crate::i18n::t("↑↓ chọn   Tab đổi nhóm   Enter mở   Esc đóng")).size(11.5).color(p.fg3)).truncate()).on_hover_ui(|ui| keys_tip(ui, p));
+                                    });
                                 });
                             });
                         });
@@ -966,7 +1014,9 @@ impl PaletteUi {
 /// right its state and shortcut.
 /// `bare`: the right side is left empty (an × is drawn there). True when the title or the
 /// description was cut short.
-fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize], on: bool, hovered: bool, bare: bool) -> bool {
+/// `ws`: the query words, whose matches in the description are highlighted too.
+#[allow(clippy::too_many_arguments)]
+fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize], ws: &[Vec<char>], on: bool, hovered: bool, bare: bool) -> bool {
     let painter = ui.painter();
     let c = row_colors(p, on, hovered);
     if let Some(fill) = c.fill {
@@ -1008,7 +1058,8 @@ fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize
     painter.galley(egui::pos2(left, cy - g.size().y / 2.0), g, p.fg);
     if !it.desc.is_empty() {
         if room - tw > 30.0 {
-            let mut dj = egui::text::LayoutJob::simple_singleline(it.desc.clone(), egui::FontId::proportional(12.0), c.desc);
+            let mut dj = hl_job(&it.desc, &desc_hits(ws, &it.title, &it.desc), 12.0, c.desc, c.hit);
+            dj.break_on_newline = false;
             dj.wrap = egui::text::TextWrapping::truncate_at_width(room - tw - 10.0);
             let dg = ui.fonts_mut(|f| f.layout_job(dj));
             cut |= dg.elided;
@@ -1064,11 +1115,16 @@ fn row_colors(p: &Palette, on: bool, hovered: bool) -> RowColors {
 
 /// The title with the matched characters (positions in chars) semibold in the accent colour.
 fn title_job(title: &str, hits: &[usize], fg: egui::Color32, accent: egui::Color32) -> egui::text::LayoutJob {
-    let fmt = |hit: bool| egui::TextFormat { font_id: egui::FontId::new(13.5, if hit { theme::semibold() } else { egui::FontFamily::Proportional }), color: if hit { accent } else { fg }, ..Default::default() };
+    hl_job(title, hits, 13.5, fg, accent)
+}
+
+/// A line at `size` with the characters at `hits` (positions in chars) semibold in `accent`.
+fn hl_job(text: &str, hits: &[usize], size: f32, fg: egui::Color32, accent: egui::Color32) -> egui::text::LayoutJob {
+    let fmt = |hit: bool| egui::TextFormat { font_id: egui::FontId::new(size, if hit { theme::semibold() } else { egui::FontFamily::Proportional }), color: if hit { accent } else { fg }, ..Default::default() };
     let mut job = egui::text::LayoutJob::default();
     let mut run = String::new();
     let mut hit = false;
-    for (i, c) in title.chars().enumerate() {
+    for (i, c) in text.chars().enumerate() {
         // A combining mark stays with its letter.
         let h = if is_mark(c) { hit } else { hits.binary_search(&i).is_ok() };
         if h != hit && !run.is_empty() {
@@ -1076,7 +1132,8 @@ fn title_job(title: &str, hits: &[usize], fg: egui::Color32, accent: egui::Color
             run.clear();
         }
         hit = h;
-        run.push(c);
+        // A tab or line break (a pasted name) would break the one-line row: a space, same position.
+        run.push(if c.is_control() { ' ' } else { c });
     }
     if !run.is_empty() {
         job.append(&run, 0.0, fmt(hit));
@@ -1130,6 +1187,48 @@ mod tests {
         let job = title_job("Mở Git", &[3, 4, 5], fg, acc);
         let colours: Vec<_> = job.sections.iter().map(|s| s.format.color).collect();
         assert_eq!(colours, [fg, acc]);
+    }
+
+    #[test]
+    fn description_shows_what_the_title_does_not_explain() {
+        // Found by its description: those letters are highlighted there.
+        assert_eq!(desc_hits(&words("postgres"), "prod", "postgres · team"), (0..8).collect::<Vec<_>>());
+        // A word in the title is not highlighted again in the description.
+        assert!(desc_hits(&words("git"), "Mở Git", "git repo").is_empty());
+        // Each word where it fits: "mo" in the title, "src" in the folder.
+        assert_eq!(desc_hits(&words("mo src"), "Mở Code", "D:/w/src"), vec![5, 6, 7]);
+        // Marks are ignored, positions are those of the text.
+        assert_eq!(desc_hits(&words("ket"), "x", "Kết nối"), vec![0, 1, 2]);
+        assert!(desc_hits(&words("zzz"), "x", "abc").is_empty());
+        assert!(desc_hits(&[], "x", "abc").is_empty());
+        let (fg, acc) = (egui::Color32::from_gray(20), egui::Color32::from_rgb(0, 90, 200));
+        let job = hl_job("a src", &[2, 3, 4], 12.0, fg, acc);
+        assert_eq!(job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>(), [fg, acc]);
+        assert_eq!(job.sections[0].format.font_id.size, 12.0);
+    }
+
+    #[test]
+    fn windows_paths_and_line_breaks_in_rows() {
+        // A query with "/" lights the Windows path in the description.
+        assert_eq!(desc_hits(&words("src/main"), "x", "C:\\w\\src\\main.rs"), (5..13).collect::<Vec<_>>());
+        // A line break keeps its position but shows as a space: the row stays one line.
+        let (fg, acc) = (egui::Color32::from_gray(20), egui::Color32::from_rgb(0, 90, 200));
+        let job = hl_job("a\nb\tc", &[2], 12.0, fg, acc);
+        assert_eq!(job.text, "a b c");
+        assert_eq!(job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>(), [fg, acc, fg]);
+    }
+
+    #[test]
+    fn a_long_group_says_how_much_is_shown() {
+        let items: Vec<Item> = (0..SEARCH_MAX + 10).map(|i| entry(&format!("file{i}.rs")).group("G")).collect();
+        let pal = PaletteUi { q: "file".into(), ..Default::default() };
+        let rows = pal.rows(&items);
+        assert!(matches!(&rows[0], Row::Head(h) if h.ends_with("  ·  50 / 60")));
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item(..))).count(), SEARCH_MAX);
+        let pal = PaletteUi { q: "file1".into(), ..Default::default() };
+        // file1, file10..19, file21, file31…: fewer than 50, all shown, no count.
+        assert!(matches!(&pal.rows(&items)[0], Row::Head(h) if !h.contains(" / ")));
+        assert_eq!(head("G", 3, 3), crate::i18n::t("G"));
     }
 
     #[test]

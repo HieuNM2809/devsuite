@@ -116,8 +116,11 @@ pub struct EsView {
     idx_sort: (String, bool),
     idx_health: HealthF,
     selected: BTreeSet<String>,
-    /// An index action running: (label, request, show the JSON answer).
-    op: Option<(String, Pending, bool)>,
+    /// The index action running, and the ones waiting (a bulk action on many indices is several
+    /// requests; a new action waits instead of dropping the one in flight).
+    op: Option<(OpStep, Pending)>,
+    op_queue: std::collections::VecDeque<OpStep>,
+    op_group: u64,
     modal: Option<Modal>,
     note: Option<(String, bool)>,
     s_index: String,
@@ -149,6 +152,8 @@ pub struct EsView {
     s_field_filter: String,
     /// The document open in the side pane.
     s_doc: Option<usize>,
+    /// The open document moved by ↑ / ↓: the hits table scrolls to its row once.
+    s_doc_jump: bool,
     /// The index whose mapping is loading for the mapping tree.
     map_req: Option<(String, Pending)>,
     /// The index whose settings are loading for the settings tree.
@@ -171,6 +176,8 @@ pub struct EsView {
     r_line: LineComplete,
     r_hist: Vec<HistItem>,
     r_hist_filter: String,
+    /// "Clear history" clicked once: it asks before the history goes.
+    r_hist_clear: bool,
     s_pending_demo: bool,
     r_complete: crate::dbx::Complete,
     /// Completion words, and the index they were loaded for.
@@ -288,6 +295,75 @@ fn field(te: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
 
 fn size(n: u64) -> String {
     crate::onedrive::fmt_size(n)
+}
+
+/// A dialog's width: what it wants, narrower in a small window so it is not cut off (never
+/// under 280).
+fn fit_width(want: f32, screen: f32) -> f32 {
+    want.min(screen - 80.0).max(280.0)
+}
+
+/// Below this width a toolbar wraps and its right-hand group gets a row of its own, instead of
+/// drawing over the controls on the left.
+const NARROW: f32 = 900.0;
+
+/// Which Discover panes fit `w` points: (fields, hits, document). Narrow, an open document takes
+/// the whole width (its × goes back to the hits) and the field list gives way first.
+fn discover_panes(w: f32, doc_open: bool) -> (bool, bool, bool) {
+    if doc_open && w < 760.0 {
+        (false, false, true)
+    } else if w < 560.0 {
+        (false, true, false)
+    } else {
+        (true, true, doc_open)
+    }
+}
+
+/// The row `delta` away from `cur` among `len` rows; None past either end.
+fn doc_step(cur: usize, len: usize, delta: isize) -> Option<usize> {
+    cur.checked_add_signed(delta).filter(|&to| to < len)
+}
+
+/// The index list shown, as TSV for a spreadsheet: a header, then one row per index (sizes in
+/// bytes, aliases comma-separated; tabs and line breaks inside values become spaces).
+fn indices_tsv(rows: &[Value], aliases: &std::collections::HashMap<String, Vec<String>>) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+    let mut out = String::from("health\tstatus\tindex\tdocs.count\tstore.size.bytes\tpri\trep\tcreation.date\taliases\n");
+    for i in rows {
+        let name = i["index"].as_str().unwrap_or("");
+        let s = |k: &str| clean(i[k].as_str().unwrap_or(""));
+        let al = aliases.get(name).map(|a| a.join(",")).unwrap_or_default();
+        out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", s("health"), s("status"), clean(name), num(&i["docs.count"]), num(&i["store.size"]), s("pri"), s("rep"), s("creation.date.string"), clean(&al)));
+    }
+    out
+}
+
+/// Discover's pager, right to left (last, next, page / pages, previous, first): the page
+/// (0-based) to go to. Elasticsearch pages through the first 10 000 hits only.
+fn pager(ui: &mut egui::Ui, p: &Palette, from: u64, size: u64, total: u64, busy: bool) -> Option<u64> {
+    let size = size.max(1);
+    let mut to = None;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let last = last_page(total, size);
+        let page = from / size;
+        if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).inner.clicked() {
+            to = Some(last);
+        }
+        if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).inner.clicked() {
+            to = Some(page + 1);
+        }
+        let pl = ui.label(RichText::new(format!("{} / {}", page + 1, last + 1)).size(12.0));
+        if total > RESULT_WINDOW {
+            pl.on_hover_text(crate::i18n::t("Chỉ duyệt được 10 000 kết quả đầu: thu hẹp truy vấn hoặc khoảng thời gian để xem phần còn lại."));
+        }
+        if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).inner.clicked() {
+            to = Some(page - 1);
+        }
+        if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).inner.clicked() {
+            to = Some(0);
+        }
+    });
+    to
 }
 
 fn pill(ui: &mut egui::Ui, text: &str, c: Color32) -> egui::Response {
@@ -1601,6 +1677,61 @@ fn prune_selected(sel: &mut BTreeSet<String>, list: &Value) {
     sel.retain(|n| names.contains(n.as_str()));
 }
 
+/// One request of an index action; a bulk action on many indices is several (`part` k of n, one
+/// `group`).
+struct OpStep {
+    group: u64,
+    label: String,
+    method: String,
+    path: String,
+    body: Option<String>,
+    show: bool,
+    part: (usize, usize),
+}
+
+/// The longest path a bulk index action sends at once: Elasticsearch refuses a request line over
+/// 4 KB (`http.max_initial_line_length`); this leaves room for the method and the protocol.
+const PATH_MAX: usize = 3000;
+
+/// The length of a path on the wire: bytes outside ASCII are percent-encoded (3 each).
+fn wire_len(s: &str) -> usize {
+    s.bytes().map(|b| if b.is_ascii() { 1 } else { 3 }).sum()
+}
+
+/// A path naming indices (`/a,b,c/_refresh?x`) split into paths of at most `max` on the wire,
+/// each with a part of the list, in order. A path that fits, or names a single index, stays whole.
+fn split_index_path(path: &str, max: usize) -> Vec<String> {
+    if wire_len(path) <= max {
+        return vec![path.to_string()];
+    }
+    let rest = path.strip_prefix('/').unwrap_or(path);
+    let (list, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let names: Vec<&str> = list.split(',').filter(|n| !n.is_empty()).collect();
+    if names.len() < 2 {
+        return vec![path.to_string()];
+    }
+    let fixed = 1 + wire_len(tail);
+    let mut out = vec![];
+    let mut cur = String::new();
+    for n in names {
+        if !cur.is_empty() && fixed + wire_len(&cur) + 1 + wire_len(n) > max {
+            out.push(format!("/{cur}{tail}"));
+            cur.clear();
+        }
+        if !cur.is_empty() {
+            cur.push(',');
+        }
+        cur.push_str(n);
+    }
+    out.push(format!("/{cur}{tail}"));
+    out
+}
+
+/// The first `n` characters of a text, with `…` when it was longer (a long path in a toast).
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() > n { s.chars().take(n).collect::<String>() + "…" } else { s.to_string() }
+}
+
 /// Documents and bytes of some `_cat/indices` rows.
 fn index_totals<'a>(rows: impl IntoIterator<Item = &'a Value>) -> (u64, u64) {
     rows.into_iter().fold((0, 0), |(d, b), i| (d.saturating_add(num(&i["docs.count"])), b.saturating_add(num(&i["store.size"]))))
@@ -2574,6 +2705,8 @@ impl EsView {
             idx_health: HealthF::All,
             selected: BTreeSet::new(),
             op: None,
+            op_queue: Default::default(),
+            op_group: 0,
             modal: None,
             note: None,
             s_index: String::new(),
@@ -2597,6 +2730,7 @@ impl EsView {
             s_cols: vec![],
             s_field_filter: String::new(),
             s_doc: None,
+            s_doc_jump: false,
             map_req: None,
             set_req: None,
             doc_req: None,
@@ -2612,6 +2746,7 @@ impl EsView {
             r_line: Default::default(),
             r_hist,
             r_hist_filter: String::new(),
+            r_hist_clear: false,
             s_pending_demo: false,
             r_complete: Default::default(),
             r_words: vec![],
@@ -2850,14 +2985,17 @@ impl EsView {
                 }
             }
         }
-        let done = self.op.as_ref().and_then(|(l, p, show)| p.poll().map(|r| (l.clone(), r, *show)));
-        if let Some((label, r, show)) = done {
-            self.op = None;
+        // Taken only once its answer is in (`take` before the check would drop a request in flight).
+        let done = self.op.as_ref().and_then(|(_, p)| p.poll()).and_then(|r| self.op.take().map(|(s, _)| (s, r)));
+        if let Some((step, r)) = done {
+            let label = step.label;
+            // More parts of the same bulk action: the reload waits for the last one.
+            let more = self.op_queue.front().is_some_and(|s| s.group == step.group);
             match r {
                 Ok(v) => {
-                    if show {
+                    if step.show {
                         self.modal = Some(json_modal(label, &raw(&v)));
-                    } else {
+                    } else if !more {
                         kit::toast(ctx, kit::Kind::Ok, format!("{label}: OK"));
                         self.mg_loaded = None;
                         self.snaps = None;
@@ -2869,13 +3007,45 @@ impl EsView {
                         }
                     }
                 }
+                Err(e) if step.part.1 > 1 => {
+                    // The parts after a failure are not sent; the ones before did their work.
+                    let before = self.op_queue.len();
+                    self.op_queue.retain(|s| s.group != step.group);
+                    let left = before - self.op_queue.len();
+                    let (k, n) = step.part;
+                    kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("{label}: lô {k}/{n} lỗi, {left} lô sau không chạy: {e}")));
+                    if k > 1 {
+                        self.reload_indices(ctx);
+                    }
+                }
                 Err(e) => kit::toast(ctx, kit::Kind::Error, format!("{label}: {e}")),
             }
+            self.op_next(ctx);
         }
     }
 
+    /// Queues an index action; a bulk one whose path would be too long for one request is split
+    /// into several, sent one after the other.
     fn run(&mut self, ctx: &egui::Context, label: impl Into<String>, method: &str, path: &str, body: Option<&str>, show: bool) {
-        self.op = Some((label.into(), es(ctx, &self.conn, method, path, body), show));
+        let label = label.into();
+        self.op_group += 1;
+        // Only body-less actions name indices in their path (refresh, close, delete…).
+        let paths = if body.is_none() { split_index_path(path, PATH_MAX) } else { vec![path.to_string()] };
+        let n = paths.len();
+        for (k, path) in paths.into_iter().enumerate() {
+            self.op_queue.push_back(OpStep { group: self.op_group, label: label.clone(), method: method.to_string(), path, body: body.map(str::to_string), show, part: (k + 1, n) });
+        }
+        if self.op.is_none() {
+            self.op_next(ctx);
+        }
+    }
+
+    /// Sends the next queued index action, if any.
+    fn op_next(&mut self, ctx: &egui::Context) {
+        if let Some(s) = self.op_queue.pop_front() {
+            let req = es(ctx, &self.conn, &s.method, &s.path, s.body.as_deref());
+            self.op = Some((s, req));
+        }
     }
 
     fn busy(&self) -> bool {
@@ -2979,57 +3149,40 @@ impl EsView {
         }
         // Header: cluster name, health, version, then the views.
         let cluster = self.info.as_ref().and_then(|i| i["cluster_name"].as_str()).or_else(|| self.health.as_ref().and_then(|h| h["cluster_name"].as_str())).unwrap_or("Elasticsearch").to_string();
-        ui.horizontal(|ui| {
+        // Narrow: the row wraps and the actions get a row of their own, under the views (in one
+        // row they would be drawn over the tabs).
+        let narrow = ui.available_width() < NARROW;
+        let head = |this: &mut Self, ui: &mut egui::Ui| {
             ui.label(RichText::new(&cluster).family(crate::theme::bold()).size(16.0));
-            if let Some(h) = self.health.as_ref().and_then(|h| h["status"].as_str()) {
+            if let Some(h) = this.health.as_ref().and_then(|h| h["status"].as_str()) {
                 pill(ui, h, health_color(p, h));
             }
-            if let Some(v) = self.info.as_ref().and_then(|i| i["version"]["number"].as_str()) {
-                let dist = self.info.as_ref().and_then(|i| i["version"]["distribution"].as_str()).unwrap_or("Elasticsearch");
+            if let Some(v) = this.info.as_ref().and_then(|i| i["version"]["number"].as_str()) {
+                let dist = this.info.as_ref().and_then(|i| i["version"]["distribution"].as_str()).unwrap_or("Elasticsearch");
                 ui.label(RichText::new(format!("{dist} {v}")).size(12.0).color(p.fg3));
             }
             ui.add_space(12.0);
-            let mut view = self.view;
+            let mut view = this.view;
             kit::tabs(ui, p, &mut view, &[(View::Cluster, crate::i18n::t("Tổng quan")), (View::Nodes, "Node"), (View::Indices, "Index"), (View::Search, crate::i18n::t("Tìm kiếm")), (View::Rest, "Console"), (View::Manage, crate::i18n::t("Quản lý"))]);
-            self.view = view;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
-                    self.reload(ctx);
-                }
-                kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt:\nF5 — tải lại\nCtrl+B — bộ dựng truy vấn (Tìm kiếm)\nEnter — tìm (ô index / truy vấn)\nCtrl+Enter — chạy request (Console)\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
-                if live {
-                    let cur = AUTO_REFRESH.iter().find(|a| a.0 == self.auto_secs).map_or("", |a| a.1);
-                    let mut picked = false;
-                    let r = egui::ComboBox::from_id_salt("es-auto").width(96.0).selected_text(crate::i18n::t(cur)).show_ui(ui, |ui| {
-                        for &(secs, label) in AUTO_REFRESH {
-                            if ui.selectable_label(self.auto_secs == secs, crate::i18n::t(label)).clicked() {
-                                picked = self.auto_secs != secs;
-                                self.auto_secs = secs;
-                                self.auto_last = std::time::Instant::now();
-                            }
-                        }
-                    });
-                    if picked {
-                        // Kept per connection for the next time this cluster is opened.
-                        self.prefs_save(ctx);
-                    }
-                    r.response.on_hover_text(crate::i18n::t("Tự làm mới sức khoẻ, thống kê và node (chỉ đọc, chỉ khi đang xem Tổng quan hoặc Node)"));
-                    crate::icons::show(ui, "timer", 14.0, if self.auto_secs > 0 { p.accent } else { p.fg3 });
-                    if let Some(at) = self.health_at {
-                        ui.label(RichText::new(crate::i18n::tf(format!("Cập nhật {}", at.format("%H:%M:%S")))).size(11.5).color(p.fg3));
-                    }
-                }
-                if self.busy() {
-                    kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
-                }
+            this.view = view;
+        };
+        let rtl = egui::Layout::right_to_left(egui::Align::Center);
+        if narrow {
+            ui.horizontal_wrapped(|ui| head(self, ui));
+            ui.horizontal(|ui| ui.with_layout(rtl, |ui| self.header_actions(ui, p, ctx, live)));
+        } else {
+            ui.horizontal(|ui| {
+                head(self, ui);
+                ui.with_layout(rtl, |ui| self.header_actions(ui, p, ctx, live));
             });
-        });
+        }
         if let Some((m, e)) = self.note.clone() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(m).size(12.0).color(if e { health_color(p, "red") } else { p.fg2 }));
-                if kit::icon_btn(ui, p, "x", "").clicked() {
+                if kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng")).clicked() {
                     self.note = None;
                 }
+                // A long cluster error wraps instead of running past the edge.
+                ui.add(egui::Label::new(RichText::new(m).size(12.0).color(if e { health_color(p, "red") } else { p.fg2 })).wrap());
             });
         }
         ui.add_space(6.0);
@@ -3043,6 +3196,44 @@ impl EsView {
         }
         self.modal_ui(ctx, p);
         act
+    }
+
+    /// The header's actions, right to left: reload, shortcuts, the overview's auto refresh.
+    fn header_actions(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, live: bool) {
+        if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+            self.reload(ctx);
+        }
+        kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt:\nF5 — tải lại\nCtrl+B — bộ dựng truy vấn (Tìm kiếm)\nEnter — tìm (ô index / truy vấn)\nCtrl+Enter — chạy request (Console)\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
+        if live {
+            let cur = AUTO_REFRESH.iter().find(|a| a.0 == self.auto_secs).map_or("", |a| a.1);
+            let mut picked = false;
+            let r = egui::ComboBox::from_id_salt("es-auto").width(96.0).selected_text(crate::i18n::t(cur)).show_ui(ui, |ui| {
+                for &(secs, label) in AUTO_REFRESH {
+                    if ui.selectable_label(self.auto_secs == secs, crate::i18n::t(label)).clicked() {
+                        picked = self.auto_secs != secs;
+                        self.auto_secs = secs;
+                        self.auto_last = std::time::Instant::now();
+                    }
+                }
+            });
+            if picked {
+                // Kept per connection for the next time this cluster is opened.
+                self.prefs_save(ctx);
+            }
+            r.response.on_hover_text(crate::i18n::t("Tự làm mới sức khoẻ, thống kê và node (chỉ đọc, chỉ khi đang xem Tổng quan hoặc Node)"));
+            crate::icons::show(ui, "timer", 14.0, if self.auto_secs > 0 { p.accent } else { p.fg3 });
+            if let Some(at) = self.health_at {
+                ui.label(RichText::new(crate::i18n::tf(format!("Cập nhật {}", at.format("%H:%M:%S")))).size(11.5).color(p.fg3));
+            }
+        }
+        if self.busy() {
+            kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
+        }
+        // A bulk action sent in several requests: which one is running.
+        if let Some((s, _)) = self.op.as_ref().filter(|(s, _)| s.part.1 > 1) {
+            let (k, n) = s.part;
+            ui.label(RichText::new(crate::i18n::tf(format!("Lô {k}/{n}"))).size(11.5).color(p.fg3)).on_hover_text(s.label.as_str());
+        }
     }
 
     fn cluster_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
@@ -3066,7 +3257,8 @@ impl EsView {
             }
         }
         let mut explain_click: Option<ShardRow> = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        // Both ways: in a narrow window the node grid scrolls sideways instead of being cut off.
+        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             // Health: the status, what it means and the share of active shards.
             let hc = health_color(p, &st);
             egui::Frame::new().fill(hc.gamma_multiply(0.08)).stroke(Stroke::new(1.0, hc.gamma_multiply(0.45))).corner_radius(10).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
@@ -3281,6 +3473,8 @@ impl EsView {
             kit::empty_state(ui, p, "server", t("Chưa có thông tin node"), t("Nhấn F5 để tải lại."), |_| {});
             return;
         }
+        // The columns are wider than a narrow window: the table scrolls sideways.
+        egui::ScrollArea::horizontal().id_salt("es-nodes-h").show(ui, |ui| {
         TableBuilder::new(ui)
             .id_salt("es-nodes")
             .striped(true)
@@ -3324,6 +3518,7 @@ impl EsView {
                     });
                 });
             });
+        });
     }
 
     fn alias_map(&self) -> std::collections::HashMap<String, Vec<String>> {
@@ -3341,65 +3536,30 @@ impl EsView {
         let aliases = self.alias_map();
         let all: Vec<Value> = self.indices.as_ref().and_then(Value::as_array).cloned().unwrap_or_default();
         let list = index_rows(&all, &self.idx_filter, self.show_hidden, self.idx_health, &aliases, &self.idx_sort);
-        ui.horizontal(|ui| {
+        // Narrow: the filters wrap and the actions get a row of their own (in one row they
+        // would be drawn over the filters).
+        let narrow = ui.available_width() < NARROW;
+        let rtl = egui::Layout::right_to_left(egui::Align::Center);
+        let filters = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             crate::icons::show(ui, "search", 14.0, p.fg3);
-            ui.add(field(egui::TextEdit::singleline(&mut self.idx_filter)).hint_text(crate::i18n::t("Lọc index hoặc alias…")).desired_width(240.0));
-            kit::seg(ui, p, &mut self.idx_health, &[(HealthF::All, crate::i18n::t("Tất cả")), (HealthF::Green, "green"), (HealthF::Yellow, "yellow"), (HealthF::Red, "red")]);
-            ui.checkbox(&mut self.show_hidden, crate::i18n::t("Hiện index ẩn (.)"));
+            ui.add(field(egui::TextEdit::singleline(&mut this.idx_filter)).hint_text(crate::i18n::t("Lọc index hoặc alias…")).desired_width(240.0));
+            kit::seg(ui, p, &mut this.idx_health, &[(HealthF::All, crate::i18n::t("Tất cả")), (HealthF::Green, "green"), (HealthF::Yellow, "yellow"), (HealthF::Red, "red")]);
+            ui.checkbox(&mut this.show_hidden, crate::i18n::t("Hiện index ẩn (.)"));
             ui.label(RichText::new(crate::i18n::tf(format!("{} / {} index", list.len(), all.len()))).size(12.0).color(p.fg3));
             // What the shown indices hold together.
             let (docs, bytes) = index_totals(&list);
             ui.label(RichText::new(crate::i18n::tf(format!("· {} document · {}", group(docs), size(bytes)))).size(12.0).color(p.fg3)).on_hover_text(crate::i18n::t("Tổng của các index đang hiện (dung lượng gồm cả replica)"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(kit::primary(crate::i18n::t("+ Index mới"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
-                    self.modal = Some(Modal::Create { name: String::new(), shards: "1".into(), replicas: "1".into(), mappings: String::new() });
-                }
-                let n = self.selected.len();
-                if n > 0 {
-                    let sel = self.selected.iter().cloned().collect::<Vec<_>>().join(",");
-                    let (sd, sb) = index_totals(all.iter().filter(|i| i["index"].as_str().is_some_and(|x| self.selected.contains(x))));
-                    let b = kit::btn(ui, p, "chevron-down", &crate::i18n::tf(format!("{n} đã chọn")));
-                    let b = b.on_hover_text(crate::i18n::tf(format!("{} document · {}", group(sd), size(sb))));
-                    egui::Popup::menu(&b).show(|ui| {
-                        if ui.button(crate::i18n::t("Sao chép tên")).on_hover_text(crate::i18n::t("Tên các index đã chọn, mỗi tên một dòng")).clicked() {
-                            ui.ctx().copy_text(self.selected.iter().cloned().collect::<Vec<_>>().join("\n"));
-                            kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Đã sao chép"));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if n == 2 {
-                            let two: Vec<String> = self.selected.iter().cloned().collect();
-                            if ui.button(crate::i18n::t("So sánh 2 index")).on_hover_text(crate::i18n::t("Số document, dung lượng và khác biệt mapping (chỉ đọc)")).clicked() {
-                                self.compare_start(ctx, &two[0], &two[1]);
-                                ui.close();
-                            }
-                            ui.separator();
-                        }
-                        for (label, m, path) in [(crate::i18n::t("Refresh"), "POST", "_refresh"), ("Flush", "POST", "_flush"), (crate::i18n::t("Xoá cache"), "POST", "_cache/clear"), ("Force merge", "POST", "_forcemerge?max_num_segments=1"), (crate::i18n::t("Mở"), "POST", "_open"), (crate::i18n::t("Đóng"), "POST", "_close")] {
-                            if ui.button(label).clicked() {
-                                if path == "_close" {
-                                    // Closed indices cannot be read or written: asked first.
-                                    self.modal = Some(confirm_modal(crate::i18n::tf(format!("Đóng {n} index? Index đã đóng không đọc / ghi được cho tới khi mở lại.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Đóng"), "POST", format!("/{sel}/_close"), None));
-                                } else {
-                                    self.run(ctx, format!("{label} ({n})"), m, &format!("/{}/{path}", sel), None, false);
-                                }
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button(RichText::new(crate::i18n::tf(format!("Xoá {n} index…"))).color(health_color(p, "red"))).clicked() {
-                            // Several indices at once: their count is typed to confirm.
-                            self.modal = Some(confirm_modal(crate::i18n::tf(format!("Xoá các index này cùng mọi document của chúng? Không hoàn tác được.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Xoá"), "DELETE", format!("/{sel}"), Some(n.to_string())));
-                            ui.close();
-                        }
-                    });
-                    if kit::btn(ui, p, "x", "").on_hover_text(crate::i18n::t("Bỏ chọn")).clicked() {
-                        self.selected.clear();
-                    }
-                }
+        };
+        if narrow {
+            ui.horizontal_wrapped(|ui| filters(self, ui));
+            ui.horizontal(|ui| ui.with_layout(rtl, |ui| self.indices_actions(ui, p, ctx, &all, &list, &aliases)));
+        } else {
+            ui.horizontal(|ui| {
+                filters(self, ui);
+                ui.with_layout(rtl, |ui| self.indices_actions(ui, p, ctx, &all, &list, &aliases));
             });
-        });
+        }
         ui.add_space(4.0);
         if self.indices.is_none() && self.indices_req.is_some() {
             kit::skeleton(ui, p, 8);
@@ -3418,6 +3578,8 @@ impl EsView {
         let shown: Vec<String> = list.iter().filter_map(|i| i["index"].as_str().map(str::to_string)).collect();
         let picked = shown.iter().filter(|n| self.selected.contains(*n)).count();
         let mut select_all: Option<bool> = None;
+        // The columns are wider than a narrow window: the table scrolls sideways.
+        egui::ScrollArea::horizontal().id_salt("es-indices-h").show(ui, |ui| {
         TableBuilder::new(ui)
             .id_salt("es-indices")
             .striped(true)
@@ -3569,6 +3731,7 @@ impl EsView {
                     });
                 });
             });
+        });
         match select_all {
             Some(true) => self.selected.extend(shown.iter().cloned()),
             Some(false) => {
@@ -3601,6 +3764,63 @@ impl EsView {
             self.search_new(ctx);
         }
         act
+    }
+
+    /// The index list's actions, right to left: new index, copy the list, the selection's menu.
+    fn indices_actions(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, all: &[Value], list: &[Value], aliases: &std::collections::HashMap<String, Vec<String>>) {
+        if ui.add(kit::primary(crate::i18n::t("+ Index mới"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+            self.modal = Some(Modal::Create { name: String::new(), shards: "1".into(), replicas: "1".into(), mappings: String::new() });
+        }
+        if kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép danh sách đang hiện (TSV, dán được vào Excel)")).clicked() {
+            ui.ctx().copy_text(indices_tsv(list, aliases));
+            kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} index", list.len())));
+        }
+        let n = self.selected.len();
+        if n > 0 {
+            let sel = self.selected.iter().cloned().collect::<Vec<_>>().join(",");
+            let (sd, sb) = index_totals(all.iter().filter(|i| i["index"].as_str().is_some_and(|x| self.selected.contains(x))));
+            let b = kit::btn(ui, p, "chevron-down", &crate::i18n::tf(format!("{n} đã chọn")));
+            let b = b.on_hover_text(crate::i18n::tf(format!("{} document · {}", group(sd), size(sb))));
+            egui::Popup::menu(&b).show(|ui| {
+                if ui.button(crate::i18n::t("Sao chép tên")).on_hover_text(crate::i18n::t("Tên các index đã chọn, mỗi tên một dòng")).clicked() {
+                    ui.ctx().copy_text(self.selected.iter().cloned().collect::<Vec<_>>().join("\n"));
+                    kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Đã sao chép"));
+                    ui.close();
+                }
+                ui.separator();
+                if n == 2 {
+                    let two: Vec<String> = self.selected.iter().cloned().collect();
+                    if ui.button(crate::i18n::t("So sánh 2 index")).on_hover_text(crate::i18n::t("Số document, dung lượng và khác biệt mapping (chỉ đọc)")).clicked() {
+                        self.compare_start(ctx, &two[0], &two[1]);
+                        ui.close();
+                    }
+                    ui.separator();
+                }
+                // A closed index among the selection would fail the whole request: it is skipped.
+                for (label, m, path) in [(crate::i18n::t("Refresh"), "POST", "_refresh?ignore_unavailable=true"), ("Flush", "POST", "_flush?ignore_unavailable=true"), (crate::i18n::t("Xoá cache"), "POST", "_cache/clear?ignore_unavailable=true"), ("Force merge", "POST", "_forcemerge?max_num_segments=1&ignore_unavailable=true"), (crate::i18n::t("Mở"), "POST", "_open"), (crate::i18n::t("Đóng"), "POST", "_close")] {
+                    let b = ui.button(label);
+                    let b = if path.contains("ignore_unavailable") { b.on_hover_text(crate::i18n::t("Index đang đóng được bỏ qua")) } else { b };
+                    if b.clicked() {
+                        if path == "_close" {
+                            // Closed indices cannot be read or written: asked first.
+                            self.modal = Some(confirm_modal(crate::i18n::tf(format!("Đóng {n} index? Index đã đóng không đọc / ghi được cho tới khi mở lại.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Đóng"), "POST", format!("/{sel}/_close"), None));
+                        } else {
+                            self.run(ctx, format!("{label} ({n})"), m, &format!("/{}/{path}", sel), None, false);
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button(RichText::new(crate::i18n::tf(format!("Xoá {n} index…"))).color(health_color(p, "red"))).clicked() {
+                    // Several indices at once: their count is typed to confirm.
+                    self.modal = Some(confirm_modal(crate::i18n::tf(format!("Xoá các index này cùng mọi document của chúng? Không hoàn tác được.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Xoá"), "DELETE", format!("/{sel}"), Some(n.to_string())));
+                    ui.close();
+                }
+            });
+            if kit::btn(ui, p, "x", "").on_hover_text(crate::i18n::t("Bỏ chọn")).clicked() {
+                self.selected.clear();
+            }
+        }
     }
 
     fn search(&mut self, ctx: &egui::Context) {
@@ -3764,55 +3984,65 @@ impl EsView {
         aliases.sort();
         aliases.dedup();
         let mut go = false;
-        ui.horizontal(|ui| {
+        // Narrow: the row wraps (the query box keeps a usable width) instead of cutting off the
+        // buttons at the right.
+        let narrow = ui.available_width() < NARROW;
+        let bar = |this: &mut Self, ui: &mut egui::Ui| -> bool {
+            let mut go_now = false;
             ui.spacing_mut().item_spacing.x = 6.0;
             // An index, an alias, a data stream or a pattern (logs-*, a,b).
-            let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_index)).hint_text(crate::i18n::t("Mọi index · hoặc mẫu logs-*")).font(egui::TextStyle::Monospace).desired_width(190.0));
+            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_index)).hint_text(crate::i18n::t("Mọi index · hoặc mẫu logs-*")).font(egui::TextStyle::Monospace).desired_width(190.0));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = true;
+                go_now = true;
             }
             let b = kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Chọn index"));
             egui::Popup::menu(&b).show(|ui| {
                 ui.set_min_width(240.0);
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    if ui.selectable_label(self.s_index.is_empty(), crate::i18n::t("Mọi index")).clicked() {
-                        self.s_index.clear();
-                        go = true;
+                    if ui.selectable_label(this.s_index.is_empty(), crate::i18n::t("Mọi index")).clicked() {
+                        this.s_index.clear();
+                        go_now = true;
                     }
                     for n in &names {
-                        if ui.selectable_label(self.s_index == *n, n).clicked() {
-                            self.s_index = n.clone();
-                            go = true;
+                        if ui.selectable_label(this.s_index == *n, n).clicked() {
+                            this.s_index = n.clone();
+                            go_now = true;
                         }
                     }
                     if !aliases.is_empty() {
                         ui.separator();
                         ui.label(RichText::new(crate::i18n::t("ALIAS")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
                         for a in &aliases {
-                            if ui.selectable_label(self.s_index == *a, a).clicked() {
-                                self.s_index = a.clone();
-                                go = true;
+                            if ui.selectable_label(this.s_index == *a, a).clicked() {
+                                this.s_index = a.clone();
+                                go_now = true;
                             }
                         }
                     }
                 });
             });
-            let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_query)).hint_text(crate::i18n::t("Lucene: status:active AND price:>100   hoặc JSON: {\"match\": {\"name\": \"x\"}}")).font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 280.0));
+            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_query)).hint_text(crate::i18n::t("Lucene: status:active AND price:>100   hoặc JSON: {\"match\": {\"name\": \"x\"}}")).font(egui::TextStyle::Monospace).desired_width((ui.available_width() - 280.0).max(180.0)));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                go = true;
+                go_now = true;
             }
-            if kit::icon_btn_on(ui, p, "sliders", crate::i18n::t("Bộ dựng truy vấn: trường / toán tử / giá trị → truy vấn bool (Ctrl+B)"), self.s_qb_open).clicked() {
-                self.s_qb_open = !self.s_qb_open;
+            if kit::icon_btn_on(ui, p, "sliders", crate::i18n::t("Bộ dựng truy vấn: trường / toán tử / giá trị → truy vấn bool (Ctrl+B)"), this.s_qb_open).clicked() {
+                this.s_qb_open = !this.s_qb_open;
             }
-            if self.saved_menu(ui, p) {
-                go = true;
+            if this.saved_menu(ui, p) {
+                go_now = true;
             }
             ui.label(RichText::new(crate::i18n::t("cỡ")).color(p.fg3));
-            ui.add(field(egui::TextEdit::singleline(&mut self.s_size)).desired_width(44.0));
+            ui.add(field(egui::TextEdit::singleline(&mut this.s_size)).desired_width(44.0));
             if ui.add(kit::primary(crate::i18n::t("Tìm"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
-                go = true;
+                go_now = true;
             }
-        });
+            go_now
+        };
+        if narrow {
+            go |= ui.horizontal_wrapped(|ui| bar(self, ui)).inner;
+        } else {
+            go |= ui.horizontal(|ui| bar(self, ui)).inner;
+        }
         if self.s_qb_open && self.builder_ui(ui, p) {
             go = true;
         }
@@ -3829,18 +4059,18 @@ impl EsView {
         let mut export: Option<bool> = None;
         // The page's request: opened in the console (false) or copied as cURL (true).
         let mut share: Option<bool> = None;
-        ui.horizontal(|ui| {
+        let mut tools = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // Table or JSON view of the answer, the column picker and the export of this page.
-            kit::seg(ui, p, &mut self.s_json, &[(false, crate::i18n::t("Bảng")), (true, "JSON")]);
-            if !self.s_json {
-                self.columns_menu(ui, p);
+            kit::seg(ui, p, &mut this.s_json, &[(false, crate::i18n::t("Bảng")), (true, "JSON")]);
+            if !this.s_json {
+                this.columns_menu(ui, p);
             }
             let eb = kit::btn(ui, p, "download", crate::i18n::t("Xuất"));
             let eb = eb.on_hover_text(crate::i18n::t("Lưu các document của trang này ra tệp"));
             egui::Popup::menu(&eb).show(|ui| {
                 ui.set_min_width(220.0);
-                let has = !self.s_docs.is_empty();
+                let has = !this.s_docs.is_empty();
                 if ui.add_enabled(has, egui::Button::new(crate::i18n::t("CSV (trang này)…"))).clicked() {
                     export = Some(false);
                     ui.close();
@@ -3865,102 +4095,94 @@ impl EsView {
             kit::tb_sep(ui, p);
             if !dates.is_empty() {
                 let none = crate::i18n::t("(không theo thời gian)");
-                let r = egui::ComboBox::from_id_salt("es-s-time").width(160.0).selected_text(self.s_time.clone().unwrap_or_else(|| none.to_string())).show_ui(ui, |ui| {
-                    if ui.selectable_label(self.s_time.is_none(), none).clicked() {
-                        self.s_time = None;
-                        self.s_sort = None;
-                        self.s_from = 0;
-                        self.s_hist_want = true;
+                let r = egui::ComboBox::from_id_salt("es-s-time").width(160.0).selected_text(this.s_time.clone().unwrap_or_else(|| none.to_string())).show_ui(ui, |ui| {
+                    if ui.selectable_label(this.s_time.is_none(), none).clicked() {
+                        this.s_time = None;
+                        this.s_sort = None;
+                        this.s_from = 0;
+                        this.s_hist_want = true;
                         again = true;
                     }
                     for d in &dates {
-                        if ui.selectable_label(self.s_time.as_ref() == Some(d), d).clicked() {
-                            self.s_time = Some(d.clone());
-                            self.s_sort = Some((d.clone(), true));
-                            self.s_from = 0;
-                            self.s_hist_want = true;
+                        if ui.selectable_label(this.s_time.as_ref() == Some(d), d).clicked() {
+                            this.s_time = Some(d.clone());
+                            this.s_sort = Some((d.clone(), true));
+                            this.s_from = 0;
+                            this.s_hist_want = true;
                             again = true;
                         }
                     }
                 });
                 r.response.on_hover_text(crate::i18n::t("Trường thời gian: mới nhất trước, lọc theo khoảng thời gian"));
-                if self.s_time.is_some() {
-                    let cur = RANGES.get(self.s_range).map_or("", |r| r.0);
+                if this.s_time.is_some() {
+                    let cur = RANGES.get(this.s_range).map_or("", |r| r.0);
                     egui::ComboBox::from_id_salt("es-s-range").width(130.0).selected_text(crate::i18n::t(cur)).show_ui(ui, |ui| {
                         for (i, &(label, _)) in RANGES.iter().enumerate() {
-                            if ui.selectable_label(self.s_range == i, crate::i18n::t(label)).clicked() {
-                                self.s_range = i;
-                                self.s_from = 0;
-                                self.s_hist_want = true;
+                            if ui.selectable_label(this.s_range == i, crate::i18n::t(label)).clicked() {
+                                this.s_range = i;
+                                this.s_from = 0;
+                                this.s_hist_want = true;
                                 again = true;
                             }
                         }
                     });
                     let tip = crate::i18n::t("Biểu đồ số document theo thời gian (một request date_histogram chỉ đọc, gửi khi bạn tìm)");
-                    if kit::icon_btn_on(ui, p, "activity", tip, self.s_hist_on).clicked() {
-                        self.s_hist_on = !self.s_hist_on;
-                        self.prefs_save(ctx);
-                        if self.s_hist_on && self.s_res.is_some() {
-                            self.hist_refresh(ctx);
-                        } else if !self.s_hist_on {
-                            self.s_hist = None;
-                            self.s_hist_req = None;
+                    if kit::icon_btn_on(ui, p, "activity", tip, this.s_hist_on).clicked() {
+                        this.s_hist_on = !this.s_hist_on;
+                        this.prefs_save(ctx);
+                        if this.s_hist_on && this.s_res.is_some() {
+                            this.hist_refresh(ctx);
+                        } else if !this.s_hist_on {
+                            this.s_hist = None;
+                            this.s_hist_req = None;
                         }
                     }
                 }
             }
             // Live tail: the first page searched again on an interval (read-only _search).
-            let paused = self.s_from > 0 || self.s_doc.is_some();
-            let tail_c = if self.s_auto == 0 { p.fg3 } else if paused { health_color(p, "yellow") } else { p.accent };
+            let paused = this.s_from > 0 || this.s_doc.is_some();
+            let tail_c = if this.s_auto == 0 { p.fg3 } else if paused { health_color(p, "yellow") } else { p.accent };
             crate::icons::show(ui, "timer", 14.0, tail_c);
-            let cur = AUTO_REFRESH.iter().find(|a| a.0 == self.s_auto).map_or("", |a| a.1);
+            let cur = AUTO_REFRESH.iter().find(|a| a.0 == this.s_auto).map_or("", |a| a.1);
             let r = egui::ComboBox::from_id_salt("es-s-auto").width(84.0).selected_text(crate::i18n::t(cur)).show_ui(ui, |ui| {
                 for &(secs, label) in AUTO_REFRESH {
-                    if ui.selectable_label(self.s_auto == secs, crate::i18n::t(label)).clicked() {
-                        self.s_auto = secs;
-                        self.s_auto_last = std::time::Instant::now();
+                    if ui.selectable_label(this.s_auto == secs, crate::i18n::t(label)).clicked() {
+                        this.s_auto = secs;
+                        this.s_auto_last = std::time::Instant::now();
                     }
                 }
             });
-            let tip = if self.s_auto > 0 && paused {
+            let tip = if this.s_auto > 0 && paused {
                 crate::i18n::t("Tự tìm lại đang tạm dừng: về trang đầu và đóng document đang mở để chạy tiếp.")
             } else {
                 crate::i18n::t("Tự tìm lại trang đầu theo chu kỳ, như theo dõi log (chỉ đọc; tạm dừng ở trang sau hoặc khi mở một document)")
             };
             r.response.on_hover_text(tip);
-            if self.s_req.is_some() || self.s_fields_req.is_some() {
+            if this.s_req.is_some() || this.s_fields_req.is_some() {
                 kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
             }
             ui.label(RichText::new(&msg).size(12.0).color(p.fg2));
+            if total > 0 && !narrow {
+                if let Some(pg) = pager(ui, p, this.s_from, size, total, this.s_req.is_some()) {
+                    this.s_from = pg * size;
+                    again = true;
+                }
+            }
+        };
+        if narrow {
+            ui.horizontal_wrapped(|ui| tools(self, ui));
+            // The pager on a row of its own, at the right.
             if total > 0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Elasticsearch pages through the first 10 000 hits only.
-                    let last = last_page(total, size);
-                    let page = self.s_from / size;
-                    let busy = self.s_req.is_some();
-                    let mut go = |to: u64| {
-                        self.s_from = to * size;
+                ui.horizontal(|ui| {
+                    if let Some(pg) = pager(ui, p, self.s_from, size, total, self.s_req.is_some()) {
+                        self.s_from = pg * size;
                         again = true;
-                    };
-                    if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).inner.clicked() {
-                        go(last);
-                    }
-                    if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).inner.clicked() {
-                        go(page + 1);
-                    }
-                    let pl = ui.label(RichText::new(format!("{} / {}", page + 1, last + 1)).size(12.0));
-                    if total > RESULT_WINDOW {
-                        pl.on_hover_text(crate::i18n::t("Chỉ duyệt được 10 000 kết quả đầu: thu hẹp truy vấn hoặc khoảng thời gian để xem phần còn lại."));
-                    }
-                    if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).inner.clicked() {
-                        go(page - 1);
-                    }
-                    if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).inner.clicked() {
-                        go(0);
                     }
                 });
             }
-        });
+        } else {
+            ui.horizontal(|ui| tools(self, ui));
+        }
         if again {
             self.search(ctx);
         }
@@ -3997,17 +4219,35 @@ impl EsView {
             return;
         }
         // Fields | hits | the open document.
+        // ↑ / ↓ step through the documents while one is open (not while typing in a field).
+        if let Some(i) = self.s_doc.filter(|_| self.modal.is_none() && !ctx.memory(|m| m.focused().is_some())) {
+            let (up, down) = ctx.input_mut(|k| (k.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), k.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)));
+            let delta = if up { -1 } else if down { 1 } else { 0 };
+            if let Some(to) = doc_step(i, self.s_docs.len(), delta).filter(|_| delta != 0) {
+                self.s_doc = Some(to);
+                self.s_doc_jump = true;
+            }
+        }
         let avail = ui.available_size();
-        let fw = 210.0_f32.min(avail.x * 0.25);
-        let dw = if self.s_doc.is_some() { (avail.x * 0.36).clamp(300.0, 480.0) } else { 0.0 };
-        let tw = (avail.x - fw - dw - if dw > 0.0 { 24.0 } else { 12.0 }).max(200.0);
+        // Narrow: the open document takes the whole width, and the field list gives way first.
+        let (show_fields, show_hits, show_doc) = discover_panes(avail.x, self.s_doc.is_some());
+        let fw = if show_fields { 210.0_f32.min(avail.x * 0.25) } else { 0.0 };
+        let dw = if !show_doc { 0.0 } else if show_hits { (avail.x * 0.36).clamp(300.0, 480.0) } else { avail.x };
+        let seps = show_fields as u8 + (show_doc && show_hits) as u8;
+        let tw = (avail.x - fw - dw - 12.0 * seps as f32).max(200.0_f32.min(avail.x));
         let top_down = egui::Layout::top_down(egui::Align::Min);
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(egui::vec2(fw, avail.y), top_down, |ui| self.fields_ui(ui, p));
-            ui.separator();
-            ui.allocate_ui_with_layout(egui::vec2(tw, avail.y), top_down, |ui| self.hits_ui(ui, p, ctx));
-            if let Some(i) = self.s_doc {
+            if show_fields {
+                ui.allocate_ui_with_layout(egui::vec2(fw, avail.y), top_down, |ui| self.fields_ui(ui, p));
                 ui.separator();
+            }
+            if show_hits {
+                ui.allocate_ui_with_layout(egui::vec2(tw, avail.y), top_down, |ui| self.hits_ui(ui, p, ctx));
+            }
+            if let (true, Some(i)) = (show_doc, self.s_doc) {
+                if show_hits {
+                    ui.separator();
+                }
                 ui.allocate_ui_with_layout(egui::vec2(dw, avail.y), top_down, |ui| self.doc_ui(ui, p, ctx, i));
             }
         });
@@ -4325,7 +4565,8 @@ impl EsView {
         if self.s_docs.is_empty() {
             return;
         }
-        let base = self.s_index.trim().replace(['*', ',', '/', '\\', ':'], "_");
+        // Every character Windows refuses in a file name (a typed pattern may hold any of them).
+        let base = self.s_index.trim().replace(['*', ',', '/', '\\', ':', '?', '"', '<', '>', '|'], "_");
         let base = if base.is_empty() { "all".to_string() } else { base };
         let size: u64 = self.s_size.trim().parse().unwrap_or(50).max(1);
         let name = format!("{base}-page{}.{}", self.s_from / size + 1, if json { "json" } else { "csv" });
@@ -4431,6 +4672,9 @@ impl EsView {
         let mut sort_click: Option<String> = None;
         let mut open: Option<usize> = None;
         let mut tb = TableBuilder::new(ui).id_salt(("es-hits", heads.len(), time.is_some())).striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+        if let (true, Some(i)) = (std::mem::take(&mut self.s_doc_jump), sel) {
+            tb = tb.scroll_to_row(i, None);
+        }
         for i in 0..heads.len() {
             tb = tb.column(if i + 1 == heads.len() {
                 Column::remainder().at_least(80.0).clip(true)
@@ -4514,8 +4758,20 @@ impl EsView {
         let can_delete = !idx.is_empty() && idx != "_all" && !idx.contains('*') && !idx.contains(',');
         let edit_in = self.concrete_index();
         let mut close = false;
+        let n = self.s_docs.len();
+        let mut step: Option<usize> = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::t("DOCUMENT")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+            // Previous / next document of the page, as Kibana's document flyout.
+            let prev = doc_step(i, n, -1);
+            let next = doc_step(i, n, 1);
+            if ui.add_enabled_ui(prev.is_some(), |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Document trước (↑)"))).inner.clicked() {
+                step = prev;
+            }
+            ui.label(RichText::new(format!("{} / {n}", i + 1)).size(11.5).color(p.fg3));
+            if ui.add_enabled_ui(next.is_some(), |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Document sau (↓)"))).inner.clicked() {
+                step = next;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng")).clicked() {
                     close = true;
@@ -4562,11 +4818,14 @@ impl EsView {
         }
         ui.separator();
         let mut act = None;
-        egui::ScrollArea::vertical().id_salt("es-doc").auto_shrink(false).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("es-doc", &id)).auto_shrink(false).show(ui, |ui| {
             json_root(ui, &TreeOpts { p, open: 2, discover: true }, egui::Id::NULL.with(("es-doc", &id)), &src, &mut act);
         });
         if close {
             self.s_doc = None;
+        } else if let Some(to) = step {
+            self.s_doc = Some(to);
+            self.s_doc_jump = true;
         }
         match act {
             Some(TreeAct::Filter(f, v, negate)) => {
@@ -4619,7 +4878,7 @@ impl EsView {
         let mut clear = false;
         // A history entry right-clicked: (its index, 0 run again / 1 copy as cURL / 2 remove).
         let mut hist_act: Option<(usize, u8)> = None;
-        ui.horizontal(|ui| {
+        let mut bar = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let run_label = if chosen.len() > 1 { crate::i18n::tf(format!("Chạy {} request", chosen.len())) } else { crate::i18n::t("Chạy").to_string() };
             if kit::btn(ui, p, "play", &run_label).on_hover_text(crate::i18n::t("Chạy các request trong vùng chọn, theo thứ tự, hoặc request tại con trỏ (Ctrl+Enter)")).clicked() {
@@ -4628,8 +4887,8 @@ impl EsView {
             if reqs.len() > 1 && kit::btn(ui, p, "", crate::i18n::t("Chạy tất cả")).on_hover_text(crate::i18n::t("Chạy mọi request của console, từ trên xuống")).clicked() {
                 send_all = true;
             }
-            if running && !self.r_queue.is_empty() && kit::btn(ui, p, "x", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Không gửi các request còn lại (request đang chạy vẫn chạy hết)")).clicked() {
-                self.r_queue.clear();
+            if running && !this.r_queue.is_empty() && kit::btn(ui, p, "x", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Không gửi các request còn lại (request đang chạy vẫn chạy hết)")).clicked() {
+                this.r_queue.clear();
             }
             kit::tb_sep(ui, p);
             let ex = kit::btn(ui, p, "chevron-down", crate::i18n::t("Ví dụ"));
@@ -4655,20 +4914,20 @@ impl EsView {
                     }
                 }
             });
-            let hb = kit::btn(ui, p, "history", &crate::i18n::tf(format!("Lịch sử ({})", self.r_hist.len())));
+            let hb = kit::btn(ui, p, "history", &crate::i18n::tf(format!("Lịch sử ({})", this.r_hist.len())));
             egui::Popup::menu(&hb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_min_width(380.0);
-                if self.r_hist.is_empty() {
+                if this.r_hist.is_empty() {
                     ui.label(RichText::new(crate::i18n::t("Chưa chạy request nào.")).color(p.fg3));
                     return;
                 }
-                ui.add(field(egui::TextEdit::singleline(&mut self.r_hist_filter)).hint_text(crate::i18n::t("Lọc lịch sử…")).desired_width(f32::INFINITY));
+                ui.add(field(egui::TextEdit::singleline(&mut this.r_hist_filter)).hint_text(crate::i18n::t("Lọc lịch sử…")).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
-                let f = self.r_hist_filter.trim().to_lowercase();
+                let f = this.r_hist_filter.trim().to_lowercase();
                 let now = chrono::Utc::now().timestamp();
                 let mut shown = 0usize;
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for (k, h) in self.r_hist.iter().enumerate().rev().filter(|(_, h)| f.is_empty() || format!("{} {} {}", h.method, h.path, h.body).to_lowercase().contains(&f)) {
+                    for (k, h) in this.r_hist.iter().enumerate().rev().filter(|(_, h)| f.is_empty() || format!("{} {} {}", h.method, h.path, h.body).to_lowercase().contains(&f)) {
                         shown += 1;
                         let mut job = egui::text::LayoutJob::default();
                         job.append(&format!("{} {}", h.method, h.path), 0.0, egui::text::TextFormat { font_id: egui::FontId::monospace(12.5), color: p.fg, ..Default::default() });
@@ -4703,11 +4962,24 @@ impl EsView {
                 });
                 ui.label(RichText::new(crate::i18n::t("Nhấp: chèn vào Console · chuột phải: chạy lại, cURL, xoá")).size(11.0).color(p.fg3));
                 ui.separator();
-                if ui.button(crate::i18n::t("Xoá lịch sử")).clicked() {
-                    clear = true;
-                    ui.close();
+                // The whole history goes at once: asked on a second click.
+                if this.r_hist_clear {
+                    ui.horizontal(|ui| {
+                        if kit::danger_btn(ui, p, "trash", crate::i18n::tf(format!("Xoá {} request?", this.r_hist.len())).as_str()).clicked() {
+                            clear = true;
+                            this.r_hist_clear = false;
+                        }
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                            this.r_hist_clear = false;
+                        }
+                    });
+                } else if ui.button(crate::i18n::t("Xoá lịch sử")).clicked() {
+                    this.r_hist_clear = true;
                 }
             });
+            if hb.clicked() {
+                this.r_hist_clear = false;
+            }
             kit::tb_sep(ui, p);
             if kit::btn(ui, p, "braces", crate::i18n::t("Định dạng")).on_hover_text(crate::i18n::t("Định dạng body JSON của các request được chọn, giữ thứ tự khoá (Ctrl+I)")).clicked() {
                 fmt = true;
@@ -4719,14 +4991,22 @@ impl EsView {
             match chosen.as_slice() {
                 [] => {}
                 [c] => {
-                    ui.label(RichText::new(format!("{} {}", c.method, c.path)).monospace().size(12.0).color(p.fg3)).on_hover_text(crate::i18n::t("Request tại con trỏ"));
+                    // A long path is cut at the edge; the whole of it is in the tooltip.
+                    let line = format!("{} {}", c.method, c.path);
+                    ui.add(egui::Label::new(RichText::new(&line).monospace().size(12.0).color(p.fg3)).truncate()).on_hover_text(format!("{}\n{line}", crate::i18n::t("Request tại con trỏ")));
                 }
                 many => {
                     let list = many.iter().map(|c| format!("{} {}", c.method, c.path)).collect::<Vec<_>>().join("\n");
                     ui.label(RichText::new(crate::i18n::tf(format!("{} request được chọn", many.len()))).size(12.0).color(p.fg3)).on_hover_text(RichText::new(list).monospace());
                 }
             }
-        });
+        };
+        // Narrow: the toolbar wraps instead of cutting off its right end.
+        if ui.available_width() < NARROW {
+            ui.horizontal_wrapped(|ui| bar(self, ui));
+        } else {
+            ui.horizontal(|ui| bar(self, ui));
+        }
         if clear {
             self.r_hist.clear();
             history_save(&self.conn, &self.r_hist);
@@ -4858,65 +5138,75 @@ impl EsView {
         ui.add_space(4.0);
         let avail = ui.available_size();
         let top_down = egui::Layout::top_down(egui::Align::Min);
-        ui.horizontal_top(|ui| {
-            let w = (avail.x - 12.0) / 2.0;
-            ui.allocate_ui_with_layout(egui::vec2(w, avail.y), top_down, |ui| {
-                self.r_line.keys(ctx, id, &mut self.r_text);
-                self.r_complete.keys(ctx, id, &mut self.r_text);
-                // Enter keeps the indent of the line (one level more after { or [).
-                if ctx.memory(|m| m.has_focus(id)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                    let (a, b) = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()).map_or(self.r_sel, |r| (r.primary.index.into(), r.secondary.index.into()));
-                    let (t, c) = enter_indent(&self.r_text, a, b);
-                    self.r_text = t;
-                    set_cursor(ctx, id, c);
-                    self.r_cursor = c;
-                    self.r_sel = (c, c);
-                    self.r_dirty = Some(std::time::Instant::now());
-                }
-                let out = egui::ScrollArea::vertical()
-                    .id_salt("es-r-body")
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        let out = egui::TextEdit::multiline(&mut self.r_text)
-                            .id(id)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("GET /_cat/indices?v")
-                            .code_editor()
-                            .min_size(egui::vec2(w, avail.y - 8.0))
-                            .desired_width(w)
-                            .show(ui);
-                        if let Some(at) = scroll_to {
-                            // Ctrl+↑/↓ brings the request it jumped to into view.
-                            let r = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(out.galley_pos.to_vec2());
-                            ui.scroll_to_rect(r, Some(egui::Align::TOP));
-                        }
-                        if let Some(cr) = out.cursor_range {
-                            self.r_cursor = cr.primary.index.into();
-                            self.r_sel = (cr.primary.index.into(), cr.secondary.index.into());
-                        }
-                        // A bar in the left margin marks the requests Ctrl+Enter runs.
-                        let reqs = console_requests(&self.r_text);
-                        for c in requests_in(&reqs, line_of(&self.r_text, self.r_sel.0), line_of(&self.r_text, self.r_sel.1)) {
-                            let top = out.galley.pos_from_cursor(egui::text::CCursor::new(line_start(&self.r_text, c.first))).min.y;
-                            let bot = out.galley.pos_from_cursor(egui::text::CCursor::new(line_start(&self.r_text, c.last))).max.y;
-                            let x = out.galley_pos.x - 3.0;
-                            ui.painter().rect_filled(egui::Rect::from_x_y_ranges(x - 1.0..=x + 1.0, out.galley_pos.y + top..=out.galley_pos.y + bot), 1.0, p.accent);
-                        }
-                        out
-                    })
-                    .inner;
-                if out.response.changed() {
-                    self.r_dirty = Some(std::time::Instant::now());
-                }
-                // The request line completes methods and paths; the body completes the DSL and fields.
-                let ls = line_start(&self.r_text, line_of(&self.r_text, self.r_cursor));
-                let before: String = self.r_text.chars().skip(ls).take(self.r_cursor.saturating_sub(ls)).collect();
-                let words: &[(String, &'static str)] = if on_request_line(&before) { &[] } else { &self.r_words };
-                self.r_complete.after(ui, p, &out, id, &mut self.r_text, &[], words);
-                self.r_line.after(ui, p, &out, id, &mut self.r_text, &names);
+        // Narrow: the answer goes under the editor instead of two columns too thin to read.
+        let stack = avail.x < 720.0;
+        let (w, h) = if stack { (avail.x, (avail.y * 0.55).max(160.0)) } else { ((avail.x - 12.0) / 2.0, avail.y) };
+        let editor = |this: &mut Self, ui: &mut egui::Ui| {
+            this.r_line.keys(ctx, id, &mut this.r_text);
+            this.r_complete.keys(ctx, id, &mut this.r_text);
+            // Enter keeps the indent of the line (one level more after { or [).
+            if ctx.memory(|m| m.has_focus(id)) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                let (a, b) = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()).map_or(this.r_sel, |r| (r.primary.index.into(), r.secondary.index.into()));
+                let (t, c) = enter_indent(&this.r_text, a, b);
+                this.r_text = t;
+                set_cursor(ctx, id, c);
+                this.r_cursor = c;
+                this.r_sel = (c, c);
+                this.r_dirty = Some(std::time::Instant::now());
+            }
+            let out = egui::ScrollArea::vertical()
+                .id_salt("es-r-body")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    let out = egui::TextEdit::multiline(&mut this.r_text)
+                        .id(id)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("GET /_cat/indices?v")
+                        .code_editor()
+                        .min_size(egui::vec2(w, h - 8.0))
+                        .desired_width(w)
+                        .show(ui);
+                    if let Some(at) = scroll_to {
+                        // Ctrl+↑/↓ brings the request it jumped to into view.
+                        let r = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(out.galley_pos.to_vec2());
+                        ui.scroll_to_rect(r, Some(egui::Align::TOP));
+                    }
+                    if let Some(cr) = out.cursor_range {
+                        this.r_cursor = cr.primary.index.into();
+                        this.r_sel = (cr.primary.index.into(), cr.secondary.index.into());
+                    }
+                    // A bar in the left margin marks the requests Ctrl+Enter runs.
+                    let reqs = console_requests(&this.r_text);
+                    for c in requests_in(&reqs, line_of(&this.r_text, this.r_sel.0), line_of(&this.r_text, this.r_sel.1)) {
+                        let top = out.galley.pos_from_cursor(egui::text::CCursor::new(line_start(&this.r_text, c.first))).min.y;
+                        let bot = out.galley.pos_from_cursor(egui::text::CCursor::new(line_start(&this.r_text, c.last))).max.y;
+                        let x = out.galley_pos.x - 3.0;
+                        ui.painter().rect_filled(egui::Rect::from_x_y_ranges(x - 1.0..=x + 1.0, out.galley_pos.y + top..=out.galley_pos.y + bot), 1.0, p.accent);
+                    }
+                    out
+                })
+                .inner;
+            if out.response.changed() {
+                this.r_dirty = Some(std::time::Instant::now());
+            }
+            // The request line completes methods and paths; the body completes the DSL and fields.
+            let ls = line_start(&this.r_text, line_of(&this.r_text, this.r_cursor));
+            let before: String = this.r_text.chars().skip(ls).take(this.r_cursor.saturating_sub(ls)).collect();
+            let words: &[(String, &'static str)] = if on_request_line(&before) { &[] } else { &this.r_words };
+            this.r_complete.after(ui, p, &out, id, &mut this.r_text, &[], words);
+            this.r_line.after(ui, p, &out, id, &mut this.r_text, &names);
+        };
+        if stack {
+            ui.allocate_ui_with_layout(egui::vec2(w, h), top_down, |ui| editor(self, ui));
+            ui.add_space(6.0);
+            let rest = ui.available_height().max(120.0);
+            ui.allocate_ui_with_layout(egui::vec2(w, rest), top_down, |ui| self.response_ui(ui, p));
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(egui::vec2(w, h), top_down, |ui| editor(self, ui));
+                ui.allocate_ui_with_layout(egui::vec2(w, h), top_down, |ui| self.response_ui(ui, p));
             });
-            ui.allocate_ui_with_layout(egui::vec2(w, avail.y), top_down, |ui| self.response_ui(ui, p));
-        });
+        }
     }
 
     /// The console's answers: one tab per request of the last run, then the answer shown.
@@ -5010,36 +5300,18 @@ impl EsView {
     /// Manage: aliases, index templates, ILM policies and snapshots.
     fn manage_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let before = self.mg;
+        // Narrow: the actions get a row of their own, under the sections.
+        let narrow = ui.available_width() < 700.0;
+        let rtl = egui::Layout::right_to_left(egui::Align::Center);
         ui.horizontal(|ui| {
             kit::tabs(ui, p, &mut self.mg, &[(Mg::Aliases, "Alias"), (Mg::Templates, "Template"), (Mg::Ilm, "ILM"), (Mg::Snapshots, "Snapshot"), (Mg::Streams, "Data stream")]);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới")).clicked() {
-                    self.mg_loaded = None;
-                    self.snaps = None;
-                }
-                let new = match self.mg {
-                    Mg::Aliases => None,
-                    Mg::Templates => Some((crate::i18n::t("Template mới"), "PUT", "/_index_template/my-template", "{\n  \"index_patterns\": [\"logs-*\"],\n  \"priority\": 100,\n  \"template\": {\n    \"settings\": { \"number_of_shards\": 1 },\n    \"mappings\": { \"properties\": { \"@timestamp\": { \"type\": \"date\" } } }\n  }\n}")),
-                    Mg::Ilm => Some((crate::i18n::t("Policy ILM mới"), "PUT", "/_ilm/policy/my-policy", "{\n  \"policy\": {\n    \"phases\": {\n      \"hot\": { \"actions\": { \"rollover\": { \"max_age\": \"7d\", \"max_size\": \"50gb\" } } },\n      \"delete\": { \"min_age\": \"30d\", \"actions\": { \"delete\": {} } }\n    }\n  }\n}")),
-                    Mg::Snapshots => Some((crate::i18n::t("Repository mới"), "PUT", "/_snapshot/my-repo", "{\n  \"type\": \"fs\",\n  \"settings\": { \"location\": \"my-repo\" }\n}")),
-                    Mg::Streams => None,
-                };
-                if let Some((title, m, path, body)) = new {
-                    if ui.add(kit::primary(format!("+ {title}"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
-                        self.modal = Some(Modal::Editor { title: title.to_string(), method: m.into(), path: path.into(), body: body.into() });
-                    }
-                }
-                if self.mg == Mg::Snapshots && !self.snap_repo.is_empty() && ui.button(crate::i18n::t("Tạo snapshot")).clicked() {
-                    let name = format!("snap-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-                    self.modal = Some(Modal::Editor {
-                        title: crate::i18n::t("Tạo snapshot").to_string(),
-                        method: "PUT".into(),
-                        path: format!("/_snapshot/{}/{name}?wait_for_completion=false", self.snap_repo),
-                        body: "{\n  \"indices\": \"*\",\n  \"ignore_unavailable\": true,\n  \"include_global_state\": false\n}".into(),
-                    });
-                }
-            });
+            if !narrow {
+                ui.with_layout(rtl, |ui| self.manage_actions(ui, p));
+            }
         });
+        if narrow {
+            ui.horizontal(|ui| ui.with_layout(rtl, |ui| self.manage_actions(ui, p)));
+        }
         ui.add_space(6.0);
         if self.mg != before {
             self.mg_loaded = None;
@@ -5103,7 +5375,8 @@ impl EsView {
                 *modal = Some(json_modal(title, v));
             }
         };
-        egui::ScrollArea::vertical().id_salt("es-mg").auto_shrink(false).show(ui, |ui| match self.mg {
+        // Both ways: the wide grids (data streams, snapshots) scroll sideways in a narrow window.
+        egui::ScrollArea::both().id_salt("es-mg").auto_shrink(false).show(ui, |ui| match self.mg {
             Mg::Aliases => {
                 let mut rows: Vec<(String, String, bool, Value)> = vec![];
                 for (index, v) in data.as_object().into_iter().flatten() {
@@ -5327,6 +5600,35 @@ impl EsView {
         }
     }
 
+    /// Manage's actions, right to left: reload, the section's "new" editor, a snapshot.
+    fn manage_actions(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới")).clicked() {
+            self.mg_loaded = None;
+            self.snaps = None;
+        }
+        let new = match self.mg {
+            Mg::Aliases => None,
+            Mg::Templates => Some((crate::i18n::t("Template mới"), "PUT", "/_index_template/my-template", "{\n  \"index_patterns\": [\"logs-*\"],\n  \"priority\": 100,\n  \"template\": {\n    \"settings\": { \"number_of_shards\": 1 },\n    \"mappings\": { \"properties\": { \"@timestamp\": { \"type\": \"date\" } } }\n  }\n}")),
+            Mg::Ilm => Some((crate::i18n::t("Policy ILM mới"), "PUT", "/_ilm/policy/my-policy", "{\n  \"policy\": {\n    \"phases\": {\n      \"hot\": { \"actions\": { \"rollover\": { \"max_age\": \"7d\", \"max_size\": \"50gb\" } } },\n      \"delete\": { \"min_age\": \"30d\", \"actions\": { \"delete\": {} } }\n    }\n  }\n}")),
+            Mg::Snapshots => Some((crate::i18n::t("Repository mới"), "PUT", "/_snapshot/my-repo", "{\n  \"type\": \"fs\",\n  \"settings\": { \"location\": \"my-repo\" }\n}")),
+            Mg::Streams => None,
+        };
+        if let Some((title, m, path, body)) = new {
+            if ui.add(kit::primary(format!("+ {title}"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                self.modal = Some(Modal::Editor { title: title.to_string(), method: m.into(), path: path.into(), body: body.into() });
+            }
+        }
+        if self.mg == Mg::Snapshots && !self.snap_repo.is_empty() && kit::btn(ui, p, "", crate::i18n::t("Tạo snapshot")).clicked() {
+            let name = format!("snap-{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+            self.modal = Some(Modal::Editor {
+                title: crate::i18n::t("Tạo snapshot").to_string(),
+                method: "PUT".into(),
+                path: format!("/_snapshot/{}/{name}?wait_for_completion=false", self.snap_repo),
+                body: "{\n  \"indices\": \"*\",\n  \"ignore_unavailable\": true,\n  \"include_global_state\": false\n}".into(),
+            });
+        }
+    }
+
     fn modal_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(mut m) = self.modal.take() else { return };
         let mut close = false;
@@ -5341,7 +5643,7 @@ impl EsView {
         let r = egui::Modal::new(egui::Id::NULL.with("es-modal")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             match &mut m {
                 Modal::Json { title, text, value, tree, open, gen } => {
-                    ui.set_width(720.0);
+                    ui.set_width(fit_width(720.0, ctx.content_rect().width()));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title.as_str()).family(crate::theme::semibold()).size(16.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5387,7 +5689,7 @@ impl EsView {
                     });
                 }
                 Modal::Compare { a, b, rows, only_diff, filter } => {
-                    ui.set_width(780.0);
+                    ui.set_width(fit_width(780.0, ctx.content_rect().width()));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(crate::i18n::t("So sánh index")).family(crate::theme::semibold()).size(16.0));
                         ui.label(RichText::new(crate::i18n::t("chỉ đọc")).size(11.5).color(p.fg3));
@@ -5484,7 +5786,7 @@ impl EsView {
                     });
                 }
                 Modal::Create { name, shards, replicas, mappings } => {
-                    ui.set_width(520.0);
+                    ui.set_width(fit_width(520.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::t("Index mới")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(8.0);
                     egui::Grid::new("es-create").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -5523,7 +5825,7 @@ impl EsView {
                     });
                 }
                 Modal::Confirm { text, label, method, path, need, typed } => {
-                    ui.set_width(460.0);
+                    ui.set_width(fit_width(460.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::t("Xác nhận")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -5549,7 +5851,8 @@ impl EsView {
                         let b = ui.add_enabled_ui(ok, |ui| kit::danger_btn(ui, p, "", label.as_str())).inner;
                         let b = b.on_disabled_hover_text(crate::i18n::tf(format!("Gõ \"{need}\" để xác nhận:")));
                         if ok && (b.clicked() || enter) {
-                            run = Some((format!("{label} {path}"), method.clone(), path.clone(), None));
+                            // A bulk path names every index: the toast shows its start.
+                            run = Some((format!("{label} {}", clip(path, 60)), method.clone(), path.clone(), None));
                             close = true;
                         }
                         if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -5558,7 +5861,7 @@ impl EsView {
                     });
                 }
                 Modal::Editor { title, method, path, body } => {
-                    ui.set_width(680.0);
+                    ui.set_width(fit_width(680.0, ctx.content_rect().width()));
                     ui.label(RichText::new(title.as_str()).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -5598,7 +5901,7 @@ impl EsView {
                     });
                 }
                 Modal::Mapping { index, rows, json, show_json, filter } => {
-                    ui.set_width(760.0);
+                    ui.set_width(fit_width(760.0, ctx.content_rect().width()));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{index} · Mapping")).family(crate::theme::semibold()).size(16.0));
                         ui.label(RichText::new(crate::i18n::tf(format!("{} trường", rows.len()))).size(12.0).color(p.fg3));
@@ -5668,7 +5971,7 @@ impl EsView {
                     });
                 }
                 Modal::ConfirmBody { text, method, path, body } => {
-                    ui.set_width(460.0);
+                    ui.set_width(fit_width(460.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::t("Xác nhận")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
                     ui.label(text.as_str());
@@ -5684,7 +5987,7 @@ impl EsView {
                     });
                 }
                 Modal::Settings { index, rows, defaults, json, show_json, show_defaults, filter, edit } => {
-                    ui.set_width(760.0);
+                    ui.set_width(fit_width(760.0, ctx.content_rect().width()));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{index} · Settings")).family(crate::theme::semibold()).size(16.0));
                         ui.label(RichText::new(crate::i18n::tf(format!("{} khoá", rows.iter().filter(|r| r.value.is_some()).count()))).size(12.0).color(p.fg3));
@@ -5761,7 +6064,7 @@ impl EsView {
                     });
                 }
                 Modal::DocEdit { index, id, text, seq, confirm } => {
-                    ui.set_width(720.0);
+                    ui.set_width(fit_width(720.0, ctx.content_rect().width()));
                     let parsed = parse_doc(text);
                     let path = doc_put_path(index, id, *seq);
                     ui.horizontal(|ui| {
@@ -5820,7 +6123,7 @@ impl EsView {
                     }
                 }
                 Modal::ConsoleConfirm { reqs } => {
-                    ui.set_width(520.0);
+                    ui.set_width(fit_width(520.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::t("Xác nhận")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
                     ui.label(crate::i18n::t("Các request này xoá hoặc ghi đè dữ liệu. Chạy chúng?"));
@@ -5846,7 +6149,7 @@ impl EsView {
                     });
                 }
                 Modal::Alias { index, alias } => {
-                    ui.set_width(420.0);
+                    ui.set_width(fit_width(420.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::tf(format!("Thêm alias cho {index}"))).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
                     ui.add(field(egui::TextEdit::singleline(alias)).hint_text(crate::i18n::t("tên alias")).desired_width(f32::INFINITY));
@@ -6787,5 +7090,70 @@ mod tests {
         let a = fmt_time(&json!(1714979289123u64));
         assert_eq!(fmt_time(&json!(1714979289123.0f64)), a);
         assert_eq!(fmt_time(&json!(1.0e300)), "1e+300", "out of range: the number as written");
+    }
+
+    #[test]
+    fn narrow_layout_helpers() {
+        assert_eq!(fit_width(720.0, 1600.0), 720.0);
+        assert_eq!(fit_width(720.0, 600.0), 520.0);
+        assert_eq!(fit_width(720.0, 300.0), 280.0);
+        assert_eq!(discover_panes(1200.0, true), (true, true, true));
+        assert_eq!(discover_panes(1200.0, false), (true, true, false));
+        assert_eq!(discover_panes(700.0, true), (false, false, true));
+        assert_eq!(discover_panes(700.0, false), (true, true, false));
+        assert_eq!(discover_panes(500.0, false), (false, true, false));
+        assert_eq!(discover_panes(500.0, true), (false, false, true));
+    }
+
+    #[test]
+    fn doc_steps_stay_on_the_page() {
+        assert_eq!(doc_step(0, 3, -1), None);
+        assert_eq!(doc_step(0, 3, 1), Some(1));
+        assert_eq!(doc_step(1, 3, -1), Some(0));
+        assert_eq!(doc_step(2, 3, 1), None);
+        assert_eq!(doc_step(0, 0, 1), None);
+        assert_eq!(doc_step(4, 3, -1), None, "a row past the end (the page shrank) goes nowhere");
+    }
+
+    #[test]
+    fn bulk_paths_fit_the_request_line() {
+        assert_eq!(split_index_path("/a,b/_refresh", PATH_MAX), ["/a,b/_refresh"]);
+        // One name, however long, is not split.
+        let long = format!("/{}/_close", "x".repeat(50));
+        assert_eq!(split_index_path(&long, 20), [long.clone()]);
+        assert_eq!(split_index_path("/aa,bb,cc/_x", 9), ["/aa,bb/_x", "/cc/_x"]);
+        assert_eq!(split_index_path("/aa,bb,cc?x=1", 8), ["/aa?x=1", "/bb?x=1", "/cc?x=1"]);
+        assert_eq!(split_index_path("/a,b", 3), ["/a", "/b"]);
+        // Non-ASCII names count as percent-encoded.
+        assert_eq!(wire_len("aé"), 7);
+        assert_eq!(split_index_path("/é,é", 6), ["/é", "/é"]);
+        // 500 indices: three requests, each within the limit, every name once and in order.
+        let names: Vec<String> = (0..500).map(|i| format!("logs-2024.01.{i:03}")).collect();
+        let tail = "_forcemerge?max_num_segments=1&ignore_unavailable=true";
+        let parts = split_index_path(&format!("/{}/{tail}", names.join(",")), PATH_MAX);
+        assert_eq!(parts.len(), 3);
+        let mut back: Vec<String> = vec![];
+        for p in &parts {
+            assert!(wire_len(p) <= PATH_MAX);
+            let (list, t) = p[1..].split_once('/').unwrap();
+            assert_eq!(t, tail);
+            back.extend(list.split(',').map(str::to_string));
+        }
+        assert_eq!(back, names);
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("ạbcdef", 3), "ạbc…");
+    }
+
+    #[test]
+    fn index_list_as_tsv() {
+        let rows = vec![
+            json!({ "health": "green", "status": "open", "index": "logs", "docs.count": "12", "store.size": "2048", "pri": "1", "rep": "0", "creation.date.string": "2024-01-02T03:04:05.000Z" }),
+            json!({ "health": "red", "status": "close", "index": "old" }),
+        ];
+        let mut al = std::collections::HashMap::new();
+        al.insert("logs".to_string(), vec!["a".to_string(), "b\tc".to_string()]);
+        let t = indices_tsv(&rows, &al);
+        assert_eq!(t, "health\tstatus\tindex\tdocs.count\tstore.size.bytes\tpri\trep\tcreation.date\taliases\ngreen\topen\tlogs\t12\t2048\t1\t0\t2024-01-02T03:04:05.000Z\ta,b c\nred\tclose\told\t0\t0\t\t\t\t\n");
+        assert_eq!(indices_tsv(&[], &al).lines().count(), 1);
     }
 }

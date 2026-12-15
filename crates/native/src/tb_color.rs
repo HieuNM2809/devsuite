@@ -421,7 +421,8 @@ fn parse_0x(h: &str) -> Option<Rgba> {
 /// Reads a colour as CSS writes it: #rgb, #rgba, #rrggbb, #rrggbbaa (the # may be left out),
 /// rgb()/rgba(), hsl()/hsla(), hsv()/hsb(), oklch(), a CSS name, `transparent`, or three bare
 /// numbers ("255, 128, 0") as RGB. Case and a trailing ";" do not matter. Also 0xRRGGBB,
-/// 0xAARRGGBB and Color(0xAARRGGBB) as Android / Flutter / Compose write them.
+/// 0xAARRGGBB and Color(0xAARRGGBB) as Android / Flutter / Compose write them, and GLSL
+/// vec3(r, g, b) / vec4(r, g, b, a) with 0..1 channels.
 pub fn parse(s: &str) -> Option<Rgba> {
     let s = s.trim().trim_end_matches([';', ',']).trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -450,6 +451,7 @@ pub fn parse(s: &str) -> Option<Rgba> {
         let a = alpha(a)?;
         return match name {
             "rgb" | "rgba" => Some(Rgba::new(channel(x)?, channel(y)?, channel(z)?, a)),
+            "vec3" | "vec4" => Some(Rgba::new(unit_channel(x)?, unit_channel(y)?, unit_channel(z)?, a)),
             "hsl" | "hsla" => {
                 let (r, g, b) = hsl_to_rgb(angle(x)?, percent(y)?, percent(z)?);
                 Some(Rgba::new(r, g, b, a))
@@ -611,6 +613,25 @@ pub fn fmt_swiftui(c: Rgba) -> String {
     let q = c.quantized();
     let body = format!("red: {}, green: {}, blue: {}", num(q.r, 3), num(q.g, 3), num(q.b, 3));
     if q.a < 1.0 { format!("Color({body}, opacity: {})", alpha_str(q.a)) } else { format!("Color({body})") }
+}
+
+/// GLSL / shaders: `vec3(0.118, 0.565, 1.0)`, or `vec4(…)` when see-through. Channels 0..1,
+/// always with a decimal point so the literal is a float in every shading language.
+pub fn fmt_glsl(c: Rgba) -> String {
+    let q = c.quantized();
+    let f = |x: f64| {
+        let s = num(x, 3);
+        if s.contains('.') { s } else { format!("{s}.0") }
+    };
+    if q.a < 1.0 { format!("vec4({}, {}, {}, {})", f(q.r), f(q.g), f(q.b), f(q.a)) } else { format!("vec3({}, {}, {})", f(q.r), f(q.g), f(q.b)) }
+}
+
+/// A 0..1 float channel (GLSL vec3 / vec4).
+fn unit_channel(tok: &str) -> Option<f64> {
+    match parse_num(tok)? {
+        (v, Unit::None) => Some(clamp01(v)),
+        _ => None,
+    }
 }
 
 /// The colour nearest to `fg` (smallest OKLCH lightness change, same hue and chroma where sRGB
@@ -1001,8 +1022,9 @@ pub fn spread_stops(stops: &mut Vec<Stop>) {
 }
 
 /// Every colour written in a piece of text (CSS, SCSS, a Tailwind config, JSON, a list of hex
-/// codes): `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` and rgb() / hsl() / hsv() / oklch(), in order,
-/// without repeats, at most `max`. Names are left out (too many false hits in prose).
+/// codes, Flutter or shader code): `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, rgb() / hsl() / hsv() /
+/// oklch(), Color(0xAARRGGBB) and vec3() / vec4(), in order, without repeats, at most `max`.
+/// Names are left out (too many false hits in prose).
 pub fn extract_colors(text: &str, max: usize) -> Vec<Rgba> {
     let lower = text.to_ascii_lowercase();
     let b = lower.as_bytes();
@@ -1021,10 +1043,13 @@ pub fn extract_colors(text: &str, max: usize) -> Vec<Rgba> {
                 end = Some(j);
             }
         } else if b[i].is_ascii_alphabetic() && before_ok(b'-') {
-            for f in ["rgba(", "rgb(", "hsla(", "hsl(", "hsva(", "hsv(", "oklch("] {
+            // Also Flutter / Compose Color(0x…) and GLSL vec3() / vec4(): what parse() reads.
+            for f in ["rgba(", "rgb(", "hsla(", "hsl(", "hsva(", "hsv(", "hsba(", "hsb(", "oklch(", "color(", "vec3(", "vec4("] {
                 if lower[i..].starts_with(f) {
-                    // A ")" far away is not this call's: skip the word, keep scanning.
-                    end = lower[i..].find(')').filter(|k| *k < 80).map(|k| i + k + 1);
+                    // A ")" far away is not this call's: skip the word, keep scanning. Only the
+                    // next 80 bytes are searched, so many unclosed calls in a big paste stay linear.
+                    let lim = (i + 80).min(b.len());
+                    end = b[i..lim].iter().position(|&c| c == b')').map(|k| i + k + 1);
                     break;
                 }
             }
@@ -1125,7 +1150,9 @@ fn load_saved() -> Saved {
     load_kept(&saved_path(), &KEEP_SAVED)
 }
 
-fn store_saved(s: &Saved) {
+/// Saves on a thread, or on this one with `wait` (when the page goes away, so the write lands
+/// before the app exits).
+fn store_saved(s: &Saved, wait: bool) {
     // A screenshot run never writes the user's settings, nor is a broken file written over.
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(Ordering::Relaxed) {
         return;
@@ -1138,13 +1165,18 @@ fn store_saved(s: &Saved) {
         static WRITE: Mutex<u64> = Mutex::new(0);
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
-        std::thread::spawn(move || {
+        let write = move || {
             let mut last = WRITE.lock().unwrap_or_else(|e| e.into_inner());
             if seq > *last {
                 let _ = crate::theme::write_atomic(&saved_path(), &text);
                 *last = seq;
             }
-        });
+        };
+        if wait {
+            write();
+        } else {
+            std::thread::spawn(write);
+        }
     }
 }
 
@@ -1280,6 +1312,12 @@ pub struct State {
     /// The contrast foreground follows the picked colour.
     fg_link: bool,
     swatches: Vec<Rgba>,
+    /// The saved colours before the last delete or "clear all", for "Hoàn tác".
+    swatch_undo: Option<Vec<Rgba>>,
+    /// The last deleted palette and where it was, for "Hoàn tác".
+    pal_undo: Option<(usize, NamedPalette)>,
+    /// The palette was deleted after the swatches (Ctrl+Z undoes the newest first).
+    undo_pal_last: bool,
     dropper: Option<Dropper>,
     /// When something worth saving last changed (saved ~0.8 s later).
     dirty: Option<Instant>,
@@ -1310,6 +1348,8 @@ pub struct State {
     /// "Import from text": open, and the pasted text.
     import_open: bool,
     import_text: String,
+    /// The text last scanned and the colours found (a big paste is not scanned every frame).
+    import_cache: Option<(String, Vec<Rgba>)>,
 }
 
 /// What the export card turns into code.
@@ -1319,6 +1359,21 @@ enum ExportSrc {
     Harmony(Harmony),
     Swatches,
     Saved(usize),
+}
+
+/// `src` after a saved palette was put back at index `at` (later palettes move down one).
+fn shift_for_insert(src: ExportSrc, at: usize) -> ExportSrc {
+    match src {
+        ExportSrc::Saved(j) if j >= at => ExportSrc::Saved(j + 1),
+        other => other,
+    }
+}
+
+/// Puts a deleted palette back where it was (or at the end if the list got shorter); its index.
+fn reinsert_palette(list: &mut Vec<NamedPalette>, at: usize, pal: NamedPalette) -> usize {
+    let at = at.min(list.len());
+    list.insert(at, pal);
+    at
 }
 
 /// A destructive action waiting for a yes.
@@ -1336,6 +1391,11 @@ impl Default for State {
         let swatches = saved.swatches.iter().filter_map(|s| parse(s)).take(MAX_SWATCHES).collect();
         let mut palettes = saved.palettes;
         palettes.truncate(MAX_PALETTES);
+        // A hand-edited file with thousands of colours would draw them all every frame and
+        // overflow the colour-blindness rows; palettes are made from at most 64.
+        for pal in &mut palettes {
+            pal.colors.truncate(MAX_SWATCHES);
+        }
         let (grad_kind, grad_angle, grad_stops) = match &saved.gradient {
             Some(g) => {
                 let stops: Vec<Stop> = g.stops.iter().filter_map(|(c, p)| Some(Stop { color: parse(c)?, pos: p.clamp(0.0, 100.0) })).take(MAX_STOPS).collect();
@@ -1357,6 +1417,9 @@ impl Default for State {
             bg_bad: false,
             fg_link: true,
             swatches,
+            swatch_undo: None,
+            pal_undo: None,
+            undo_pal_last: false,
             dropper: None,
             dirty: None,
             suggest_cache: None,
@@ -1378,6 +1441,17 @@ impl Default for State {
             cvd_cache: None,
             import_open: false,
             import_text: String::new(),
+            import_cache: None,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A change still waiting out the save delay (the page was left or the app closed within
+        // 0.8 s) is written now, on this thread, so it lands before the app exits.
+        if self.dirty.is_some() {
+            self.save_now(true);
         }
     }
 }
@@ -1606,15 +1680,41 @@ impl State {
 
     fn save_swatch(&mut self, c: Rgba) {
         let c = c.quantized();
+        // An undo from before this save would drop the new colour.
+        self.swatch_undo = None;
         self.swatches.retain(|s| *s != c);
         self.swatches.insert(0, c);
         self.swatches.truncate(MAX_SWATCHES);
         self.touch();
     }
 
-    fn save_now(&mut self) {
+    fn undo_swatches(&mut self) {
+        if let Some(prev) = self.swatch_undo.take() {
+            self.swatches = prev;
+            self.touch();
+        }
+    }
+
+    /// Puts the last deleted palette back. False when there is none or the list is full.
+    fn undo_palette(&mut self) -> bool {
+        if self.palettes.len() >= MAX_PALETTES {
+            return false;
+        }
+        let Some((at, pal)) = self.pal_undo.take() else { return false };
+        let at = reinsert_palette(&mut self.palettes, at, pal);
+        self.export_src = shift_for_insert(self.export_src, at);
+        self.cvd_src = shift_for_insert(self.cvd_src, at);
+        self.touch();
+        true
+    }
+
+    fn save_now(&mut self, wait: bool) {
         self.dirty = None;
-        store_saved(&Saved {
+        store_saved(&self.to_saved(), wait);
+    }
+
+    fn to_saved(&self) -> Saved {
+        Saved {
             swatches: self.swatches.iter().map(|c| fmt_hex8(*c)).collect(),
             color: Some(fmt_hex8(self.color())),
             background: Some(fmt_hex8(self.bg)),
@@ -1626,7 +1726,7 @@ impl State {
                 angle: self.grad_angle,
                 stops: self.grad_stops.iter().map(|s| (fmt_hex8(s.color), s.pos)).collect(),
             }),
-        });
+        }
     }
 
     fn finish_dropper(&mut self, ctx: &egui::Context) {
@@ -1659,7 +1759,7 @@ impl State {
         }
         if let Some(at) = self.dirty {
             if at.elapsed() >= Duration::from_millis(800) {
-                self.save_now();
+                self.save_now(false);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(850));
             }
@@ -1749,6 +1849,21 @@ impl State {
             self.save_swatch(self.color());
             kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu màu {}", fmt_hex(self.color()))));
         }
+        // Ctrl+Z puts back the newest deleted saved colours or palette (only taken when there is one).
+        let can_undo = self.swatch_undo.is_some() || self.pal_undo.is_some();
+        if can_undo && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+            let pal_first = self.pal_undo.is_some() && (self.undo_pal_last || self.swatch_undo.is_none());
+            if pal_first {
+                if self.undo_palette() {
+                    kit::toast(ctx, kit::Kind::Ok, t("Đã khôi phục bảng màu"));
+                } else {
+                    kit::toast(ctx, kit::Kind::Info, t("Đã đủ 32 bảng màu; hãy xoá bớt"));
+                }
+            } else {
+                self.undo_swatches();
+                kit::toast(ctx, kit::Kind::Ok, t("Đã khôi phục màu đã lưu"));
+            }
+        }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1781,12 +1896,10 @@ impl State {
                 kit::tb_sep(ui, p);
                 let can_pick = cfg!(windows);
                 ui.add_enabled_ui(can_pick, |ui| {
-                    let hold = kit::btn(ui, p, "eye", t("Giữ để hút màu"));
-                    let hold = hold.on_hover_text(if can_pick {
-                        t("Giữ chuột trên nút này, kéo con trỏ tới điểm cần lấy trên màn hình rồi thả")
-                    } else {
-                        t("Chỉ có trên Windows")
-                    });
+                    // A disabled button only shows its disabled tooltip: the reason goes there.
+                    let hold = kit::btn(ui, p, "eye", t("Giữ để hút màu"))
+                        .on_hover_text(t("Giữ chuột trên nút này, kéo con trỏ tới điểm cần lấy trên màn hình rồi thả"))
+                        .on_disabled_hover_text(t("Chỉ có trên Windows"));
                     if hold.is_pointer_button_down_on() {
                         if self.dropper.is_none() {
                             self.dropper = Some(Dropper::start(&ctx, true));
@@ -1796,14 +1909,14 @@ impl State {
                         self.finish_dropper(&ctx);
                     }
                     let timed = kit::btn(ui, p, "history", t("Hút sau 3 giây"));
-                    if timed.on_hover_text(t("Đếm ngược 3 giây rồi lấy màu của điểm ảnh dưới con trỏ (Esc để huỷ)")).clicked() && self.dropper.is_none() {
+                    if timed.on_hover_text(t("Đếm ngược 3 giây rồi lấy màu của điểm ảnh dưới con trỏ (Esc để huỷ)")).on_disabled_hover_text(t("Chỉ có trên Windows")).clicked() && self.dropper.is_none() {
                         self.dropper = Some(Dropper::start(&ctx, false));
                     }
                 });
                 if kit::btn(ui, p, "plus", t("Lưu màu")).on_hover_text(t("Thêm màu đang chọn vào Màu đã lưu (Ctrl+Shift+S)")).clicked() {
                     self.save_swatch(cur);
                 }
-                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt (ngoài ô nhập)\nCtrl+V  dán màu; nhiều màu thì mở ô Nhập từ văn bản\nCtrl+Shift+C  sao chép mã hex\nCtrl+Shift+S  lưu màu đang chọn\nPhím mũi tên  chỉnh ô màu / thanh đang chọn (Shift: bước lớn)\nEsc  huỷ hút màu"));
+                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt (ngoài ô nhập)\nCtrl+V  dán màu; nhiều màu thì mở ô Nhập từ văn bản\nCtrl+Shift+C  sao chép mã hex\nCtrl+Shift+S  lưu màu đang chọn\nCtrl+Z  hoàn tác lần xoá màu / bảng màu\nPhím mũi tên  chỉnh ô màu / thanh đang chọn (Shift: bước lớn)\nEsc  huỷ hút màu"));
                 if let Some(d) = &self.dropper {
                     ui.add_space(6.0);
                     let s = d.latest();
@@ -1891,6 +2004,7 @@ impl State {
         rows.push(("Android", fmt_android(c)));
         rows.push(("Flutter", fmt_flutter(c)));
         rows.push(("SwiftUI", fmt_swiftui(c)));
+        rows.push(("GLSL", fmt_glsl(c)));
         for (label, value) in rows {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
@@ -1899,6 +2013,7 @@ impl State {
                 match label {
                     "Android" => drop(lresp.on_hover_text(t("Tài nguyên XML của Android: #AARRGGBB, độ trong suốt đứng đầu"))),
                     "Flutter" => drop(lresp.on_hover_text("Flutter / Jetpack Compose")),
+                    "GLSL" => drop(lresp.on_hover_text(t("GLSL / shader: các kênh từ 0 đến 1"))),
                     _ => {}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2043,7 +2158,8 @@ impl State {
         let mut apply = None;
         for (label, s) in [("AA 4.5:1", aa), ("AAA 7:1", aaa)] {
             let Some(s) = s else { continue };
-            ui.horizontal(|ui| {
+            // Wrapped: in a narrow window the buttons go to the next line instead of past the card.
+            ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(30.0);
                 ui.label(RichText::new(label).size(12.0).color(p.fg3));
                 if swatch(ui, p, s, 24.0).on_hover_text(t("Dùng màu này")).clicked() {
@@ -2122,7 +2238,8 @@ impl State {
         if self.swatches.is_empty() {
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "palette", 16.0, p.fg3);
-                ui.label(small(t("Chưa có màu nào. Bấm “Lưu màu” để giữ màu đang chọn."), p));
+                // A label in a plain row does not wrap: it ran past the 300 px card.
+                ui.add(egui::Label::new(small(t("Chưa có màu nào. Bấm “Lưu màu” để giữ màu đang chọn."), p)).wrap());
             });
         } else {
             let mut load = None;
@@ -2153,6 +2270,9 @@ impl State {
                 self.set_color(s);
             }
             if let Some(i) = remove {
+                // A single colour goes without asking (Delete key, menu), so it can be undone.
+                self.swatch_undo = Some(self.swatches.clone());
+                self.undo_pal_last = false;
                 self.swatches.remove(i);
                 self.touch();
             }
@@ -2166,6 +2286,11 @@ impl State {
             }
             if !self.swatches.is_empty() && kit::btn(ui, p, "trash", t("Xoá tất cả")).on_hover_text(t("Xoá mọi màu đã lưu (có hỏi lại)")).clicked() {
                 self.confirm = Some(Confirm::ClearSwatches);
+            }
+            if let Some(prev) = &self.swatch_undo {
+                if kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(tf(format!("Đưa lại {} màu đã lưu như trước lần xoá gần nhất (Ctrl+Z)", prev.len()))).clicked() {
+                    self.undo_swatches();
+                }
             }
         });
     }
@@ -2217,7 +2342,11 @@ impl State {
                     lresp.on_hover_text(format!("{label}\n{tip}"));
                 }
                 let n = colors.len() as f32;
-                let w = ((ui.available_width() - (n - 1.0) * 2.0) / n).clamp(6.0, 40.0);
+                // Up to 64 colours must fit the card: thinner cells and gaps rather than cells
+                // pushed past the right edge.
+                let gap = if (ui.available_width() - (n - 1.0) * 2.0) / n < 6.0 { 1.0 } else { 2.0 };
+                ui.spacing_mut().item_spacing.x = gap;
+                let w = ((ui.available_width() - (n - 1.0) * gap) / n).clamp(2.0, 40.0);
                 for (i, c) in colors.iter().enumerate() {
                     let shown = kind.map_or(*c, |kd| simulate(*c, kd));
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
@@ -2248,7 +2377,7 @@ impl State {
         if pairs.iter().all(|v| v.is_empty()) {
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "ok", 14.0, kit::GREEN);
-                ui.label(small(t("Mọi cặp màu vẫn phân biệt được với cả bốn kiểu mù màu"), p));
+                ui.add(egui::Label::new(small(t("Mọi cặp màu vẫn phân biệt được với cả bốn kiểu mù màu"), p)).wrap());
             });
         }
         ui.add(egui::Label::new(small(t("Ô màu đánh số từ trái sang. Bấm một ô để chọn màu gốc. Mô phỏng theo Machado (2009), mức nặng nhất."), p)).wrap());
@@ -2435,7 +2564,7 @@ impl State {
             }
             let can_remove = self.grad_stops.len() > 2;
             ui.add_enabled_ui(can_remove, |ui| {
-                if kit::btn(ui, p, "trash", "").on_hover_text(if can_remove { t("Xoá điểm này (Delete)") } else { t("Cần ít nhất 2 điểm màu") }).clicked() {
+                if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá điểm này (Delete)")).on_disabled_hover_text(t("Cần ít nhất 2 điểm màu")).clicked() {
                     remove = true;
                 }
             });
@@ -2449,7 +2578,7 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             let full = self.grad_stops.len() >= MAX_STOPS;
             ui.add_enabled_ui(!full, |ui| {
-                if kit::btn(ui, p, "plus", t("Thêm điểm")).on_hover_text(if full { tf(format!("Tối đa {MAX_STOPS} điểm màu")) } else { t("Thêm một điểm vào khoảng trống rộng nhất").to_string() }).clicked() {
+                if kit::btn(ui, p, "plus", t("Thêm điểm")).on_hover_text(t("Thêm một điểm vào khoảng trống rộng nhất")).on_disabled_hover_text(tf(format!("Tối đa {MAX_STOPS} điểm màu"))).clicked() {
                     let s = new_stop(&self.grad_stops);
                     self.grad_stops.push(s);
                     self.grad_sel = self.grad_stops.len() - 1;
@@ -2607,7 +2736,7 @@ impl State {
             field(ui, &mut self.pal_name, w, t("Tên bảng màu"), false);
             let full = self.palettes.len() >= MAX_PALETTES;
             let r = ui.add_enabled(!full, egui::Button::new(t("Lưu bảng màu")).min_size(vec2(0.0, 30.0)));
-            let r = r.on_hover_text(if full { t("Đã đủ 32 bảng màu; hãy xoá bớt") } else { t("Giữ các màu này trong Bảng màu đã lưu") });
+            let r = r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt"));
             if r.clicked() {
                 let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
                 self.palettes.insert(0, NamedPalette { name: name.clone(), colors: entries.iter().map(|(_, c)| fmt_hex8(*c)).collect() });
@@ -2629,7 +2758,7 @@ impl State {
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
             let r = kit::btn(ui, p, "import", if self.import_open { t("Đóng nhập") } else { t("Nhập từ văn bản…") });
-            if r.on_hover_text(t("Dán CSS, SCSS, Tailwind, JSON hoặc danh sách mã màu; mọi mã #hex, rgb(), hsl(), oklch() được lấy ra")).clicked() {
+            if r.on_hover_text(t("Dán CSS, SCSS, Tailwind, JSON, mã Flutter / GLSL hoặc danh sách mã màu; mọi mã #hex, rgb(), hsl(), oklch(), Color(0x…), vec3() được lấy ra")).clicked() {
                 self.import_open = !self.import_open;
             }
         });
@@ -2644,7 +2773,10 @@ impl State {
                 .desired_rows(4)
                 .desired_width(f32::INFINITY),
         );
-        let found = extract_colors(&self.import_text, MAX_SWATCHES);
+        if self.import_cache.as_ref().is_none_or(|c| c.0 != self.import_text) {
+            self.import_cache = Some((self.import_text.clone(), extract_colors(&self.import_text, MAX_SWATCHES)));
+        }
+        let found = self.import_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
         ui.add_space(4.0);
         if found.is_empty() {
             ui.label(small(if self.import_text.trim().is_empty() { t("Dán văn bản có mã màu vào ô trên.") } else { t("Không tìm thấy mã màu nào.") }, p));
@@ -2664,7 +2796,7 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             let full = self.palettes.len() >= MAX_PALETTES;
             let r = ui.add_enabled(!full, egui::Button::new(t("Lưu bảng màu")).min_size(vec2(0.0, 30.0)));
-            if r.on_hover_text(if full { t("Đã đủ 32 bảng màu; hãy xoá bớt") } else { t("Giữ các màu này trong Bảng màu đã lưu") }).clicked() {
+            if r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt")).clicked() {
                 let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
                 self.palettes.insert(0, NamedPalette { name: name.clone(), colors: found.iter().map(|c| fmt_hex8(*c)).collect() });
                 for src in [&mut self.export_src, &mut self.cvd_src] {
@@ -2693,6 +2825,20 @@ impl State {
 
     fn palettes_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.import_ui(ui, p);
+        if let Some((_, pal)) = &self.pal_undo {
+            let full = self.palettes.len() >= MAX_PALETTES;
+            let mut undo = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(!full, |ui| {
+                    let tip = tf(format!("Đưa lại bảng màu “{}” vừa xoá (Ctrl+Z)", pal.name));
+                    undo = kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(tip).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt")).clicked();
+                });
+            });
+            if undo {
+                self.undo_palette();
+            }
+            ui.add_space(6.0);
+        }
         if self.palettes.is_empty() {
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "palette", 16.0, p.fg3);
@@ -2741,9 +2887,9 @@ impl State {
     fn confirm_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(what) = self.confirm else { return };
         let (title, body) = match what {
-            Confirm::ClearSwatches => (t("Xoá mọi màu đã lưu?"), tf(format!("{} màu sẽ bị xoá. Không thể hoàn tác.", self.swatches.len()))),
+            Confirm::ClearSwatches => (t("Xoá mọi màu đã lưu?"), tf(format!("{} màu sẽ bị xoá. Nút Hoàn tác lấy lại được cho tới khi lưu màu mới hoặc đóng ứng dụng.", self.swatches.len()))),
             Confirm::DeletePalette(i) => match self.palettes.get(i) {
-                Some(pal) => (t("Xoá bảng màu?"), tf(format!("Bảng màu “{}” ({} màu) sẽ bị xoá. Không thể hoàn tác.", pal.name, pal.colors.len()))),
+                Some(pal) => (t("Xoá bảng màu?"), tf(format!("Bảng màu “{}” ({} màu) sẽ bị xoá. Nút Hoàn tác lấy lại được cho tới khi đóng ứng dụng.", pal.name, pal.colors.len()))),
                 None => {
                     self.confirm = None;
                     return;
@@ -2771,9 +2917,14 @@ impl State {
         match answer {
             Some(true) => {
                 match what {
-                    Confirm::ClearSwatches => self.swatches.clear(),
+                    Confirm::ClearSwatches => {
+                        self.swatch_undo = Some(std::mem::take(&mut self.swatches));
+                        self.undo_pal_last = false;
+                    }
                     Confirm::DeletePalette(i) => {
-                        self.palettes.remove(i);
+                        // Kept (one level) so the delete can be undone.
+                        self.pal_undo = Some((i, self.palettes.remove(i)));
+                        self.undo_pal_last = true;
                         let shift = |s: ExportSrc| match s {
                             ExportSrc::Saved(j) if j == i => ExportSrc::Scale,
                             ExportSrc::Saved(j) if j > i => ExportSrc::Saved(j - 1),
@@ -3193,6 +3344,53 @@ mod tests {
         assert!(parse("0x12345").is_none() && parse("Color(0xzz1E90FF)").is_none() && parse("color()").is_none());
         // Multibyte text after 0x never panics.
         assert!(parse("0xé123456").is_none());
+    }
+
+    #[test]
+    fn glsl_format_round_trips() {
+        assert_eq!(fmt_glsl(rgb(30, 144, 255)), "vec3(0.118, 0.565, 1.0)");
+        assert_eq!(fmt_glsl(BLACK.with_alpha(0.5)), "vec4(0.0, 0.0, 0.0, 0.502)");
+        for s in SAMPLES {
+            let c = Rgba::from_u8(s[0], s[1], s[2], s[3]);
+            assert_eq!(parse(&fmt_glsl(c)).unwrap().to_u8(), s, "{}", fmt_glsl(c));
+        }
+        assert_eq!(parse("vec3(1, 0.5, 0)").unwrap().to_u8(), [255, 128, 0, 255]);
+        // Channels are 0..1 numbers: percentages and too few values are not read.
+        assert!(parse("vec3(100%, 0, 0)").is_none() && parse("vec3(1, 0)").is_none());
+    }
+
+    #[test]
+    fn many_unclosed_calls_do_not_stall_the_scan() {
+        let text = format!("{} #abc", "rgb(".repeat(50_000));
+        let t0 = std::time::Instant::now();
+        assert_eq!(extract_colors(&text, 64).len(), 1);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        // A ")" within reach still closes the call.
+        assert_eq!(extract_colors(&format!("rgb(1, 2, 3{})", " ".repeat(60)), 64).len(), 1);
+    }
+
+    #[test]
+    fn flutter_glsl_and_hsb_are_found_in_pasted_text() {
+        let code = "const primary = Color(0xFF1E90FF);\nvec3 c = vec3(1.0, 0.5, 0.0);\nhsb(0 0% 50%)";
+        let found: Vec<[u8; 4]> = extract_colors(code, 64).into_iter().map(|c| c.to_u8()).collect();
+        assert_eq!(found, vec![[30, 144, 255, 255], [255, 128, 0, 255], [128, 128, 128, 255]]);
+        // CSS color() spaces are not read, and a word ending in "color(" is not a call.
+        assert!(extract_colors("color(display-p3 1 0 0) mycolor(0xFF000000)", 64).is_empty());
+    }
+
+    #[test]
+    fn undone_palette_goes_back_in_place() {
+        let pal = |n: &str| NamedPalette { name: n.into(), colors: vec![] };
+        let mut list = vec![pal("a"), pal("c")];
+        assert_eq!(reinsert_palette(&mut list, 1, pal("b")), 1);
+        assert_eq!(list.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        // The list got shorter meanwhile: it goes at the end.
+        let mut short = vec![pal("a")];
+        assert_eq!(reinsert_palette(&mut short, 5, pal("z")), 1);
+        // Sources pointing at later palettes follow them.
+        assert_eq!(shift_for_insert(ExportSrc::Saved(1), 1), ExportSrc::Saved(2));
+        assert_eq!(shift_for_insert(ExportSrc::Saved(0), 1), ExportSrc::Saved(0));
+        assert_eq!(shift_for_insert(ExportSrc::Swatches, 0), ExportSrc::Swatches);
     }
 
     #[test]

@@ -173,11 +173,19 @@ fn hash_comment(c: &[char], i: usize, engine: &str) -> bool {
     bs_escapes(engine) && c[i] == '#'
 }
 
+/// A `--` comment starts here. MySQL / MariaDB need a space or control character after the
+/// dashes: there `1--1` is 1 - -1, and a `;` after it still ends the statement (so a DROP after
+/// it is seen).
+fn dash_comment(c: &[char], i: usize, engine: &str) -> bool {
+    c[i] == '-' && c.get(i + 1) == Some(&'-') && (!bs_escapes(engine) || c.get(i + 2).is_none_or(|x| x.is_whitespace() || x.is_control()))
+}
+
 /// The end (exclusive) of the quoted text starting at `c[i]` (a quote); `None` when it is never
-/// closed. Backslash escapes: MySQL, and PostgreSQL `E'…'` strings.
+/// closed. Backslash escapes: MySQL, and PostgreSQL `E'…'` strings (only PostgreSQL has them:
+/// elsewhere reading `e'a\'` as one string would hide the statements after it).
 fn quote_end(c: &[char], i: usize, engine: &str) -> Option<usize> {
     let q = c[i];
-    let e_str = q == '\'' && i > 0 && matches!(c[i - 1], 'e' | 'E') && (i < 2 || !(c[i - 2].is_alphanumeric() || c[i - 2] == '_'));
+    let e_str = engine.starts_with("postgres") && q == '\'' && i > 0 && matches!(c[i - 1], 'e' | 'E') && (i < 2 || !(c[i - 2].is_alphanumeric() || c[i - 2] == '_'));
     let bs = q != '`' && (bs_escapes(engine) || e_str);
     let mut j = i + 1;
     while j < c.len() {
@@ -202,7 +210,7 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
     // Inside a MySQL executable comment `/*! … */`.
     let mut exec = false;
     while i < c.len() {
-        if c[i] == '-' && c.get(i + 1) == Some(&'-') || hash_comment(&c, i, engine) {
+        if dash_comment(&c, i, engine) || hash_comment(&c, i, engine) {
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }
@@ -260,6 +268,14 @@ fn strip(sql: &str, engine: &str) -> String {
 /// write (which runs it). A quote left open counts as a write: what follows it cannot be read
 /// safely.
 pub fn is_write(sql: &str, engine: &str) -> bool {
+    // Redis runs a command per line and MongoDB shell calls: read with their own rules, any
+    // command not known to only read counts as a write.
+    if engine == "redis" {
+        return range_texts(sql, &redis_ranges(sql)).iter().any(|l| redis_write(l));
+    }
+    if is_mongo(engine) {
+        return range_texts(sql, &mongo_ranges(sql)).iter().any(|s| mongo_write(s));
+    }
     let (s, open) = strip_open(sql, engine);
     open || s.split(';').any(|st| {
         let words: Vec<String> = st.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
@@ -269,8 +285,10 @@ pub fn is_write(sql: &str, engine: &str) -> bool {
 
 /// `is_write` for one statement, as lower-case words without strings and comments.
 fn words_write(words: &[String]) -> bool {
-    const W: [&str; 35] = [
-        "insert", "update", "delete", "drop", "truncate", "alter", "create", "replace", "rename", "grant", "revoke", "merge", "upsert", "call", "exec", "execute", "do", "copy", "load", "import", "lock", "vacuum", "reindex", "cluster", "comment", "refresh", "attach", "detach", "optimize", "repair", "flush", "kill", "purge", "reassign", "discard",
+    // `bulk`: SQL Server BULK INSERT; `shutdown`, `restore`, `install` / `uninstall` (MySQL plugins).
+    const W: [&str; 40] = [
+        "insert", "update", "delete", "drop", "truncate", "alter", "create", "replace", "rename", "grant", "revoke", "merge", "upsert", "call", "exec", "execute", "do", "copy", "load", "import", "lock", "vacuum", "reindex", "cluster", "comment", "refresh", "attach", "detach", "optimize", "repair", "flush", "kill", "purge", "reassign", "discard", "bulk",
+        "shutdown", "restore", "install", "uninstall",
     ];
     let Some(first) = words.first().map(String::as_str) else { return false };
     if first == "explain" {
@@ -291,6 +309,326 @@ fn words_write(words: &[String]) -> bool {
     }
     // WITH … (DELETE|UPDATE|INSERT|MERGE) counts too.
     W.contains(&first) || (first == "with" && words.iter().any(|w| matches!(w.as_str(), "delete" | "update" | "insert" | "merge")))
+}
+
+// ---------- MongoDB shell and Redis commands ----------
+
+fn is_mongo(engine: &str) -> bool {
+    matches!(engine, "mongodb" | "mongo")
+}
+
+/// Reason of a Mongo deleteMany / remove that matches every document (Vietnamese, for `i18n::t`).
+const MONGO_DELETE_ALL: &str = "deleteMany / remove với bộ lọc rỗng: xoá mọi document";
+/// Reason of a Mongo updateMany that matches every document.
+const MONGO_UPDATE_ALL: &str = "updateMany với bộ lọc rỗng: sửa mọi document";
+
+/// The texts of char ranges of `s`.
+fn range_texts(s: &str, ranges: &[(usize, usize)]) -> Vec<String> {
+    let c: Vec<char> = s.chars().collect();
+    ranges.iter().map(|&(a, b)| c[a.min(c.len())..b.min(c.len())].iter().collect()).collect()
+}
+
+/// `[a, b)` without surrounding whitespace; `None` when blank.
+fn ws_trim(c: &[char], mut a: usize, mut b: usize) -> Option<(usize, usize)> {
+    while a < b && c[a].is_whitespace() {
+        a += 1;
+    }
+    while b > a && c[b - 1].is_whitespace() {
+        b -= 1;
+    }
+    (a < b).then_some((a, b))
+}
+
+/// The end (exclusive) of a JavaScript string starting at `c[i]` (a quote), a backslash escaping
+/// the next character; never closed: the end.
+fn js_quote_end(c: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < c.len() {
+        if c[j] == '\\' {
+            j += 2;
+        } else if c[j] == c[i] {
+            return j + 1;
+        } else {
+            j += 1;
+        }
+    }
+    c.len()
+}
+
+/// The `)` closing the bracket at `c[open]`, skipping strings and nested brackets; the end when
+/// it is never closed.
+fn js_close(c: &[char], open: usize) -> usize {
+    let mut depth = 0i32;
+    let mut j = open;
+    while j < c.len() {
+        match c[j] {
+            '"' | '\'' => {
+                j = js_quote_end(c, j);
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    c.len()
+}
+
+/// Char ranges of the statements of a MongoDB shell script, split the way Strata runs them: on
+/// `;` or a line break outside strings and brackets; a part starting with `.` continues the call
+/// before it (`db.t.find()` then `.limit(5)` on the next line); `//` lines are skipped.
+fn mongo_ranges(src: &str) -> Vec<(usize, usize)> {
+    let c: Vec<char> = src.chars().collect();
+    let n = c.len();
+    let mut parts = vec![];
+    let (mut start, mut depth, mut i) = (0usize, 0i32, 0usize);
+    while i < n {
+        match c[i] {
+            '"' | '\'' => {
+                i = js_quote_end(&c, i);
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' | '\n' if depth <= 0 => {
+                parts.extend(ws_trim(&c, start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.extend(ws_trim(&c, start.min(n), n));
+    let mut out: Vec<(usize, usize)> = vec![];
+    for (a, b) in parts {
+        if c[a] == '.' {
+            if let Some(last) = out.last_mut() {
+                last.1 = b;
+                continue;
+            }
+        }
+        if c[a] == '/' && c.get(a + 1) == Some(&'/') {
+            continue;
+        }
+        out.push((a, b));
+    }
+    out
+}
+
+/// The chained calls of a Mongo shell statement as (method, argument text):
+/// `db.users.find({a: 1}).limit(5)` gives `find` and `limit`. Text inside strings and arguments
+/// is not read, so `find({n: "x.drop()"})` is one `find`.
+fn mongo_calls(st: &str) -> Vec<(String, String)> {
+    let c: Vec<char> = st.chars().collect();
+    let n = c.len();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        match c[i] {
+            '"' | '\'' => {
+                i = js_quote_end(&c, i);
+                continue;
+            }
+            '(' | '[' | '{' => {
+                // Arguments without a method before them (`db.x.find` is no call): skipped whole.
+                i = js_close(&c, i) + 1;
+                continue;
+            }
+            '.' => {
+                let mut j = i + 1;
+                while j < n && c[j].is_whitespace() {
+                    j += 1;
+                }
+                let s = j;
+                while j < n && (c[j].is_alphanumeric() || c[j] == '_' || c[j] == '$') {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < n && c[k].is_whitespace() {
+                    k += 1;
+                }
+                if j > s && k < n && c[k] == '(' {
+                    let end = js_close(&c, k);
+                    out.push((c[s..j].iter().collect(), c[k + 1..end.min(n)].iter().collect()));
+                    i = end + 1;
+                } else {
+                    i = j.max(i + 1);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The first argument of an argument list (up to a comma outside brackets and strings), trimmed.
+fn js_first_arg(a: &str) -> String {
+    let c: Vec<char> = a.chars().collect();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < c.len() {
+        match c[i] {
+            '"' | '\'' => {
+                i = js_quote_end(&c, i);
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => return c[..i].iter().collect::<String>().trim().to_string(),
+            _ => {}
+        }
+        i += 1;
+    }
+    a.trim().to_string()
+}
+
+/// No filter, or `{}`: the call matches every document.
+fn empty_filter(args: &str) -> bool {
+    let f = js_first_arg(args);
+    f.is_empty() || f.starts_with('{') && f.ends_with('}') && f[1..f.len() - 1].trim().is_empty()
+}
+
+/// The first key of a command document (`{ "drop": "t" }` → `drop`), lower case.
+fn mongo_cmd_key(doc: &str) -> Option<String> {
+    let rest = doc.trim().strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix(['"', '\'']).unwrap_or(rest);
+    let key: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+    (!key.is_empty()).then(|| key.to_lowercase())
+}
+
+/// An aggregation stage that writes (`$out`, `$merge`) appears in the text.
+fn writes_stage(text: &str) -> bool {
+    let l = text.to_lowercase();
+    l.contains("$out") || l.contains("$merge")
+}
+
+/// A database command (`{ … }` alone, or the argument of runCommand) may write: anything but the
+/// commands known to only read.
+fn mongo_cmd_write(doc: &str) -> bool {
+    const READ: [&str; 17] = ["find", "count", "aggregate", "distinct", "listcollections", "listindexes", "listdatabases", "dbstats", "collstats", "serverstatus", "buildinfo", "hello", "ismaster", "ping", "explain", "hostinfo", "connectionstatus"];
+    match mongo_cmd_key(doc) {
+        Some(k) if READ.contains(&k.as_str()) => k == "aggregate" && writes_stage(doc),
+        _ => true,
+    }
+}
+
+/// A Mongo shell statement may change data: any call but the ones known to only read (`find`,
+/// `aggregate` without `$out` / `$merge`, `countDocuments`…). `show dbs` / `show collections` read.
+fn mongo_write(st: &str) -> bool {
+    const READ: [&str; 23] = [
+        "find", "findone", "aggregate", "countdocuments", "count", "estimateddocumentcount", "distinct", "getindexes", "stats", "getcollectionnames", "getcollection", "getcollectioninfos", "getsiblingdb", "sort", "limit", "skip", "pretty", "toarray", "explain", "hint", "batchsize", "itcount", "getname",
+    ];
+    let t = st.trim();
+    if t.to_lowercase().starts_with("show ") {
+        return false;
+    }
+    if t.starts_with('{') {
+        return mongo_cmd_write(t);
+    }
+    mongo_calls(t).iter().any(|(m, a)| {
+        let m = m.to_lowercase();
+        match m.as_str() {
+            "runcommand" | "admincommand" => mongo_cmd_write(&js_first_arg(a)),
+            "aggregate" => writes_stage(a),
+            _ => !READ.contains(&m.as_str()),
+        }
+    })
+}
+
+/// Why a Mongo shell statement deserves a confirmation: a drop, or a deleteMany / remove /
+/// updateMany that matches every document.
+fn mongo_danger(st: &str) -> Option<&'static str> {
+    const DROP: &str = "DROP không hoàn tác được";
+    let drop_cmd = |d: &str| matches!(mongo_cmd_key(d).as_deref(), Some("drop" | "dropdatabase"));
+    let t = st.trim();
+    if t.starts_with('{') {
+        return drop_cmd(t).then_some(DROP);
+    }
+    for (m, a) in mongo_calls(t) {
+        match m.to_lowercase().as_str() {
+            "drop" | "dropdatabase" => return Some(DROP),
+            "runcommand" | "admincommand" if drop_cmd(&js_first_arg(&a)) => return Some(DROP),
+            "deletemany" | "remove" if empty_filter(&a) => return Some(MONGO_DELETE_ALL),
+            "updatemany" if empty_filter(&a) => return Some(MONGO_UPDATE_ALL),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Char ranges of the commands of a Redis script: one per line, as Strata runs them (blank lines
+/// and `#` / `//` comment lines skipped).
+fn redis_ranges(src: &str) -> Vec<(usize, usize)> {
+    let c: Vec<char> = src.chars().collect();
+    let mut out = vec![];
+    let mut start = 0;
+    for i in 0..=c.len() {
+        if i == c.len() || c[i] == '\n' {
+            if let Some((a, b)) = ws_trim(&c, start, i) {
+                if !(c[a] == '#' || c[a] == '/' && c.get(a + 1) == Some(&'/')) {
+                    out.push((a, b));
+                }
+            }
+            start = i + 1;
+        }
+    }
+    out
+}
+
+/// The first `max` words of a Redis command line, lower case (a quoted word without its quotes).
+fn redis_words(line: &str, max: usize) -> Vec<String> {
+    let c: Vec<char> = line.chars().collect();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < c.len() && out.len() < max {
+        if c[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let (a, b, next) = if c[i] == '"' || c[i] == '\'' {
+            let e = js_quote_end(&c, i);
+            let closed = e >= i + 2 && c[e - 1] == c[i];
+            (i + 1, if closed { e - 1 } else { e }, e)
+        } else {
+            let mut j = i;
+            while j < c.len() && !c[j].is_whitespace() {
+                j += 1;
+            }
+            (i, j, j)
+        };
+        out.push(c[a..b.min(c.len())].iter().collect::<String>().to_lowercase());
+        i = next;
+    }
+    out
+}
+
+/// A Redis command may change data: anything but the commands known to only read.
+fn redis_write(line: &str) -> bool {
+    const READ: [&str; 87] = [
+        "get", "mget", "getrange", "substr", "strlen", "exists", "type", "ttl", "pttl", "expiretime", "pexpiretime", "keys", "scan", "randomkey", "dbsize", "dump", "hget", "hmget", "hgetall", "hkeys", "hvals", "hlen", "hexists", "hstrlen", "hscan", "hrandfield", "lrange", "llen", "lindex", "lpos", "smembers", "scard", "sismember", "smismember", "srandmember", "sscan", "sunion", "sinter",
+        "sdiff", "sintercard", "zrange", "zrangebyscore", "zrangebylex", "zrevrange", "zrevrangebyscore", "zrevrangebylex", "zcard", "zscore", "zmscore", "zrank", "zrevrank", "zcount", "zlexcount", "zscan", "zrandmember", "zunion", "zinter", "zdiff", "xrange", "xrevrange", "xlen", "xread", "xpending", "pfcount", "bitcount", "bitpos", "getbit", "bitfield_ro", "geopos",
+        "geodist", "geohash", "georadius_ro", "georadiusbymember_ro", "geosearch", "info", "ping", "echo", "time", "lastsave", "role", "select", "lcs", "sort_ro", "json.get", "json.mget", "json.type", "ft.search",
+    ];
+    // Commands with a subcommand: only these subcommands read (`CONFIG GET`, not `CONFIG SET`).
+    const READ_SUB: [&str; 29] = [
+        "", "get", "list", "info", "getname", "id", "len", "whoami", "users", "cat", "nodes", "slots", "shards", "myid", "exists", "stats", "help", "getuser", "keyslot", "countkeysinslot", "usage", "doctor", "encoding", "freq", "idletime", "refcount", "stream", "groups", "consumers",
+    ];
+    let w = redis_words(line, 2);
+    let cmd = w.first().map_or("", String::as_str);
+    let sub = w.get(1).map_or("", String::as_str);
+    match cmd {
+        "" => false,
+        "config" | "client" | "slowlog" | "acl" | "cluster" | "script" | "function" | "memory" | "object" | "xinfo" | "pubsub" | "command" => !(READ_SUB.contains(&sub) || matches!(sub, "channels" | "numsub" | "numpat" | "count" | "docs" | "getkeys")),
+        c => !READ.contains(&c),
+    }
 }
 
 // ---------- statements ----------
@@ -315,7 +653,7 @@ fn split(sql: &str, engine: &str) -> (Vec<(usize, usize)>, bool) {
     let (mut start, mut i, mut open) = (0, 0, false);
     while i < n {
         let ch = c[i];
-        if ch == '-' && c.get(i + 1) == Some(&'-') || hash_comment(&c, i, engine) {
+        if dash_comment(&c, i, engine) || hash_comment(&c, i, engine) {
             while i < n && c[i] != '\n' {
                 i += 1;
             }
@@ -365,8 +703,15 @@ fn split(sql: &str, engine: &str) -> (Vec<(usize, usize)>, bool) {
 /// Char ranges `[start, end)` of the statements of a script, split on `;` outside strings, quoted
 /// names, comments and PostgreSQL `$tag$` bodies, read the way `engine` reads them (backslash
 /// escapes and `#` comments only for MySQL / MariaDB). Trimmed; parts with only comments are
-/// dropped. A quote left open runs to the end.
+/// dropped. A quote left open runs to the end. Redis: one command per line; MongoDB: the shell
+/// statements as Strata splits them (so Ctrl+Enter runs the one at the cursor, not the script).
 pub fn statements(sql: &str, engine: &str) -> Vec<(usize, usize)> {
+    if engine == "redis" {
+        return redis_ranges(sql);
+    }
+    if is_mongo(engine) {
+        return mongo_ranges(sql);
+    }
     split(sql, engine).0
 }
 
@@ -388,25 +733,24 @@ pub fn statement_at(sql: &str, cursor: usize, engine: &str) -> Option<(usize, us
 }
 
 /// Why running `sql` deserves a confirmation, per risky statement: UPDATE or DELETE without WHERE,
-/// DROP, TRUNCATE, ALTER … DROP, Redis FLUSHALL / FLUSHDB (Redis: one command per line too), and a
-/// quote left open (the script cannot be split safely, so it is held). Returns (reason, statement);
-/// the reasons are Vietnamese source texts for `i18n::t`.
+/// DROP, TRUNCATE, ALTER … DROP, Redis FLUSHALL / FLUSHDB (one command per line), MongoDB drops
+/// and deleteMany / updateMany with an empty filter, and a quote left open (the script cannot be
+/// split safely, so it is held). Returns (reason, statement); the reasons are Vietnamese source
+/// texts for `i18n::t`.
 pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
+    if engine == "redis" {
+        return range_texts(sql, &redis_ranges(sql)).into_iter().filter(|l| matches!(redis_words(l, 1).first().map(String::as_str), Some("flushall" | "flushdb"))).map(|l| ("FLUSH xoá mọi khoá", l)).collect();
+    }
+    if is_mongo(engine) {
+        return range_texts(sql, &mongo_ranges(sql)).into_iter().filter_map(|s| mongo_danger(&s).map(|why| (why, s))).collect();
+    }
     let chars: Vec<char> = sql.chars().collect();
     let (ranges, open) = split(sql, engine);
     let mut out = vec![];
     if open {
         out.push(("Có dấu nháy chưa đóng: không tách được câu lệnh an toàn", sql.trim().to_string()));
     }
-    let mut texts: Vec<String> = vec![];
-    for (a, b) in ranges {
-        let text: String = chars[a..b].iter().collect();
-        if engine == "redis" {
-            texts.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
-        } else {
-            texts.push(text);
-        }
-    }
+    let texts: Vec<String> = ranges.into_iter().map(|(a, b)| chars[a..b].iter().collect()).collect();
     for text in texts {
         // Words outside parentheses, so a WHERE in a subquery does not count.
         let mut top: Vec<String> = vec![];
@@ -548,10 +892,12 @@ pub enum CopyAs {
     Json,
     Insert,
     Markdown,
+    /// The distinct values as `IN (1, 2, 'x')`, to paste after `WHERE id`.
+    InList,
 }
 
 /// The "Copy as" menu of the result grid (labels are Vietnamese source texts for `i18n::t`).
-pub const COPY_AS: [(CopyAs, &str); 5] = [(CopyAs::Tsv, "TSV kèm tiêu đề"), (CopyAs::Csv, "CSV"), (CopyAs::Json, "JSON"), (CopyAs::Insert, "SQL INSERT"), (CopyAs::Markdown, "Bảng Markdown")];
+pub const COPY_AS: [(CopyAs, &str); 6] = [(CopyAs::Tsv, "TSV kèm tiêu đề"), (CopyAs::Csv, "CSV"), (CopyAs::Json, "JSON"), (CopyAs::Insert, "SQL INSERT"), (CopyAs::Markdown, "Bảng Markdown"), (CopyAs::InList, "Danh sách IN (…)")];
 
 fn ident(engine: &str, s: &str) -> String {
     match engine {
@@ -633,6 +979,13 @@ pub fn copy_as(fmt: CopyAs, engine: &str, table: &str, cols: &[String], rows: &[
                 out += &format!("\n| {} |", r.iter().map(|v| if v.is_null() { "NULL".to_string() } else { cell(sv(v).as_str()) }).collect::<Vec<_>>().join(" | "));
             }
             out
+        }
+        CopyAs::InList => {
+            // Row by row, each value once, NULL left out (`IN (NULL)` matches nothing, and
+            // stays valid SQL when every cell is NULL).
+            let mut seen = std::collections::HashSet::new();
+            let vals: Vec<String> = rows.iter().flatten().filter(|v| !v.is_null()).map(|v| sql_literal(engine, v)).filter(|l| seen.insert(l.clone())).collect();
+            format!("IN ({})", if vals.is_empty() { "NULL".to_string() } else { vals.join(", ") })
         }
     }
 }
@@ -2158,7 +2511,8 @@ pub fn plan_ui(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize) {
     let id = ui.scope_id().with("plan-tree");
     if depth == 0 {
         let (steps, scans, notes) = plan_stats(n);
-        ui.horizontal(|ui| {
+        // Wrapped: in a narrow pane the buttons go under the summary instead of past the edge.
+        ui.horizontal_wrapped(|ui| {
             ui.set_min_height(30.0);
             let mut parts = vec![crate::i18n::tf(format!("{steps} bước"))];
             if scans > 0 {
@@ -2259,24 +2613,33 @@ fn plan_node(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize, id: egu
         }
     });
     if !n.detail.is_empty() {
-        ui.horizontal_wrapped(|ui| {
+        // The indent is a column of its own, so wrapped details stay under their step instead of
+        // going back to the left edge.
+        ui.horizontal_top(|ui| {
             ui.add_space(depth as f32 * 18.0 + 26.0);
-            for (k, v) in &n.detail {
-                // A long condition is cut; the whole of it shows on hover (and in the copied plan).
-                let line = format!("{k}: {}", v.replace('\n', " "));
-                let short: String = if line.chars().count() > 140 { line.chars().take(139).chain(['…']).collect() } else { line.clone() };
-                let r = ui.label(RichText::new(&short).size(11.5).monospace().color(p.fg2));
-                if short != line {
-                    r.on_hover_text(&line);
-                }
-                ui.add_space(6.0);
-            }
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| plan_details(ui, p, n));
+            });
         });
     }
     if open {
         for (k, c) in n.children.iter().enumerate() {
             plan_node(ui, p, c, depth + 1, id.with(k));
         }
+    }
+}
+
+/// The details of a plan step, side by side.
+fn plan_details(ui: &mut egui::Ui, p: &Palette, n: &PlanNode) {
+    for (k, v) in &n.detail {
+        // A long condition is cut; the whole of it shows on hover (and in the copied plan).
+        let line = format!("{k}: {}", v.replace('\n', " "));
+        let short: String = if line.chars().count() > 140 { line.chars().take(139).chain(['…']).collect() } else { line.clone() };
+        let r = ui.label(RichText::new(&short).size(11.5).monospace().color(p.fg2));
+        if short != line {
+            r.on_hover_text(&line);
+        }
+        ui.add_space(6.0);
     }
 }
 
@@ -2936,6 +3299,90 @@ mod tests {
         ] {
             assert!(!is_write(sql, engine), "{sql}");
         }
+    }
+
+    #[test]
+    fn mysql_dash_needs_a_space() {
+        // MySQL: `1--1` is 1 - -1, so the DROP after the `;` runs and must be seen.
+        let s = "select 1--1; drop table t";
+        assert_eq!(texts(s, "mysql"), vec!["select 1--1", "drop table t"]);
+        assert!(is_write(s, "mysql"));
+        assert_eq!(dangers(s, "mysql").len(), 1);
+        // Elsewhere `--` always starts a comment.
+        assert_eq!(texts(s, "postgres"), vec![s]);
+        assert!(!is_write(s, "postgres"));
+        // With a space (or at a line end) it is a comment in MySQL too.
+        assert_eq!(texts("select 1; -- a; b\nselect 2", "mysql"), vec!["select 1", "-- a; b\nselect 2"]);
+        assert!(!is_write("select 1 --\n", "mysql"));
+        // E'…' escapes are PostgreSQL's only: in SQLite `\'` ends the string, the DROP is seen.
+        let e = "select 1 e'a\\'; drop table t -- '";
+        assert_eq!(dangers(e, "sqlite").first().map(|d| d.0), Some("DROP không hoàn tác được"));
+        assert!(dangers(e, "postgres").is_empty());
+        assert!(is_write("BULK INSERT t FROM 'f.csv'", "mssql"));
+    }
+
+    #[test]
+    fn redis_commands() {
+        assert!(!is_write("GET a\nHGETALL h\n  ttl a", "redis"));
+        assert!(is_write("GET a\nDEL a", "redis"));
+        assert!(is_write("set k v", "redis"));
+        assert!(!is_write("CONFIG GET maxmemory", "redis"));
+        assert!(is_write("config set maxmemory 1", "redis"));
+        assert!(!is_write("client list", "redis"));
+        assert!(is_write("CLIENT KILL ID 5", "redis"));
+        // Comment lines do not run; a quoted command is still that command.
+        assert!(!is_write("# DEL x\n// DEL y\nGET a", "redis"));
+        assert!(is_write("\"DEL\" a", "redis"));
+        assert!(!is_write("", "redis"));
+        assert_eq!(redis_words("\"my key\" x y", 2), vec!["my key", "x"]);
+        assert_eq!(redis_words("'open", 1), vec!["open"]);
+        // A quote in a value is no open SQL string.
+        assert!(dangers("SET k it's\nGET a", "redis").is_empty());
+        assert_eq!(dangers("GET a\n\"FLUSHALL\"", "redis"), vec![("FLUSH xoá mọi khoá", "\"FLUSHALL\"".to_string())]);
+        // One command per line: Ctrl+Enter runs the line at the cursor.
+        assert_eq!(statements("GET a\n\n  DEL b  \n# c", "redis"), vec![(0, 5), (9, 14)]);
+        assert_eq!(statement_at("GET a\nDEL b", 7, "redis"), Some((6, 11)));
+    }
+
+    #[test]
+    fn mongo_statements() {
+        let w = |s: &str| is_write(s, "mongodb");
+        assert!(!w("db.users.find({a: 1}).sort({b: -1}).limit(5)"));
+        assert!(!w("db.users.find({n: \"x.drop()\"})"));
+        assert!(!w("db.users.countDocuments({})\ndb.users.distinct(\"city\")"));
+        assert!(w("db.users.deleteOne({_id: 1})"));
+        assert!(w("db.getCollection(\"a b\").insertOne({x: 1})"));
+        assert!(w("db.t.aggregate([{$match: {}}, {$out: \"x\"}])"));
+        assert!(!w("db.t.aggregate([{$match: {}}])"));
+        assert!(!w("show collections"));
+        assert!(!w("{ \"ping\": 1 }"));
+        assert!(w("{ \"drop\": \"t\" }"));
+        assert!(!w("db.runCommand({dbStats: 1})"));
+        assert!(w("db.runCommand({delete: \"t\", deletes: []})"));
+        assert!(w("db.t.find()\n  .limit(1)\ndb.t.drop()"));
+        assert!(!w("// db.t.drop()\ndb.t.find()"));
+        // Statements as Strata splits them: a line starting with `.` continues the call.
+        let s = "db.a.find()\n  .limit(2)\n\ndb.b.count()";
+        assert_eq!(statements(s, "mongodb"), vec![(0, 23), (25, 37)]);
+        assert_eq!(range_texts(s, &statements(s, "mongodb"))[0], "db.a.find()\n  .limit(2)");
+        let why = |s: &str| dangers(s, "mongodb").into_iter().map(|d| d.0).collect::<Vec<_>>();
+        assert_eq!(why("db.t.deleteMany({})"), vec![MONGO_DELETE_ALL]);
+        assert!(why("db.t.deleteMany({ a: 1 })").is_empty());
+        assert_eq!(why("db.t.updateMany( { } , {$set: {a: 1}})"), vec![MONGO_UPDATE_ALL]);
+        assert!(why("db.t.updateMany({a: 1}, {$set: {a: 2}})").is_empty());
+        assert_eq!(why("db.t.remove()"), vec![MONGO_DELETE_ALL]);
+        assert_eq!(why("db.t.drop()\ndb.dropDatabase()\ndb.runCommand({drop: 't'})").len(), 3);
+        assert!(why("db.drop.find()").is_empty());
+        assert_eq!(dangers("db.a.find()\ndb.t.deleteMany({})", "mongodb")[0].1, "db.t.deleteMany({})");
+    }
+
+    #[test]
+    fn copies_in_list() {
+        let cols = vec!["id".to_string(), "name".to_string()];
+        let rows = vec![vec![json!(1), json!("O'x")], vec![json!(1), Value::Null], vec![json!(2.5), json!("a\\b")]];
+        assert_eq!(copy_as(CopyAs::InList, "mysql", "t", &cols, &rows, true), "IN (1, 'O''x', 2.5, 'a\\\\b')");
+        assert_eq!(copy_as(CopyAs::InList, "postgres", "t", &cols[..1], &[vec![Value::Null]], true), "IN (NULL)");
+        assert!(COPY_AS.iter().any(|(f, _)| *f == CopyAs::InList));
     }
 
     #[test]

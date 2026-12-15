@@ -2588,13 +2588,49 @@ struct Saved {
     /// How the result is shown: thousands separator, and decimals (-1: shortest form).
     sep: engine::Sep,
     dp: i8,
+    /// The converter and percentage fields, so they survive a restart.
+    data_in: String,
+    time_in: String,
+    base_in: String,
+    pct_a: String,
+    pct_b: String,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { tab: Tab::Calc, word: 64, signed: true, primary: Radix::Dec, history: Vec::new(), data_unit: 9, time_unit: 3, base_from: 10, base_to: 36, vars: Vec::new(), funcs_open: false, fl_single: false, sep: engine::Sep::None, dp: -1 }
+        Saved {
+            tab: Tab::Calc,
+            word: 64,
+            signed: true,
+            primary: Radix::Dec,
+            history: Vec::new(),
+            data_unit: 9,
+            time_unit: 3,
+            base_from: 10,
+            base_to: 36,
+            vars: Vec::new(),
+            funcs_open: false,
+            fl_single: false,
+            sep: engine::Sep::None,
+            dp: -1,
+            data_in: "1".into(),
+            time_in: "90".into(),
+            base_in: "255".into(),
+            pct_a: "45".into(),
+            pct_b: "60".into(),
+        }
     }
 }
+
+/// Whether a history entry matches the filter: every word of `q` is in its expression or its
+/// result, ignoring case.
+fn hist_matches(h: &HistItem, q: &str) -> bool {
+    let hay = format!("{}\n{}", h.expr, h.result).to_lowercase();
+    q.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
+}
+
+/// Above this many entries the history shows a filter field.
+const HIST_FILTER_MIN: usize = 6;
 
 /// What an armed "clear all" button would clear.
 #[derive(Clone, Copy, PartialEq)]
@@ -2669,9 +2705,8 @@ pub struct State {
     assign: Option<String>,
     /// The units of the input (`5 MB + 300 KB`), when it has some.
     unit: Option<engine::UnitInfo>,
-    /// Percentage tab: the two numbers (expressions).
-    pct_a: String,
-    pct_b: String,
+    /// The history filter (not saved).
+    hist_filter: String,
     vars: engine::Vars,
     vars_rev: u64,
     confirm: Option<Confirm>,
@@ -2686,9 +2721,6 @@ pub struct State {
     /// Focus the input (and put the cursor at its end) next frame.
     focus_input: bool,
     dirty: bool,
-    data_in: String,
-    time_in: String,
-    base_in: String,
 }
 
 impl Default for State {
@@ -2701,8 +2733,7 @@ impl Default for State {
             result: None,
             assign: None,
             unit: None,
-            pct_a: "45".into(),
-            pct_b: "60".into(),
+            hist_filter: String::new(),
             vars: engine::Vars::new(),
             vars_rev: 0,
             confirm: None,
@@ -2714,9 +2745,6 @@ impl Default for State {
             hist_cursor: None,
             focus_input: true,
             dirty: false,
-            data_in: "1".into(),
-            time_in: "90".into(),
-            base_in: "255".into(),
         }
     }
 }
@@ -2851,6 +2879,9 @@ impl State {
             self.focus_input = self.s.tab == Tab::Calc;
         }
 
+        // The converter fields are saved too: a change to any of them marks the settings dirty.
+        let fields = |s: &Saved| [s.data_in.clone(), s.time_in.clone(), s.base_in.clone(), s.pct_a.clone(), s.pct_b.clone()];
+        let fields_before = fields(&self.s);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2865,6 +2896,9 @@ impl State {
                 }
             });
         });
+        if fields(&self.s) != fields_before {
+            self.dirty = true;
+        }
 
         if self.dirty {
             self.dirty = false;
@@ -3107,7 +3141,8 @@ impl State {
                     caption(ui, p, t("Gán biến bằng x = 5 rồi dùng x trong biểu thức · Danh sách hàm ở bên dưới"));
                 }
                 Some(Err(e)) => {
-                    ui.horizontal(|ui| {
+                    // Wrapped: a long message in the narrow layout goes on below, not past the edge.
+                    ui.horizontal_wrapped(|ui| {
                         let ir = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover()).0;
                         crate::icons::paint(ui, ir, "alert", 16.0, kit::RED);
                         ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)));
@@ -3133,7 +3168,13 @@ impl State {
                 None => "=".into(),
             };
             ui.label(RichText::new(lead).font(mono(22.0)).color(p.fg3));
-            ui.add(egui::Label::new(RichText::new(&main).font(mono(22.0)).color(p.fg)).wrap());
+            // A long result wraps in the room left of the badge and the IEEE-754 button, which a
+            // full-width wrap would push past the right edge.
+            let reserve = 150.0;
+            let w = (ui.available_width() - reserve).max(80.0);
+            ui.allocate_ui_with_layout(Vec2::new(w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&main).font(mono(22.0)).color(p.fg)).wrap());
+            });
             if matches!(v, Val::Float(_)) {
                 kit::badge(ui, p, "f64");
             } else {
@@ -3372,8 +3413,36 @@ impl State {
                 });
                 return;
             }
+            let filtering = self.s.history.len() > HIST_FILTER_MIN;
+            if filtering {
+                ui.horizontal(|ui| {
+                    let te = egui::TextEdit::singleline(&mut self.hist_filter)
+                        .id(egui::Id::NULL.with("tb-calc-hist-filter"))
+                        .hint_text(t("Lọc lịch sử…"))
+                        .desired_width((ui.available_width() - 30.0).max(60.0))
+                        .min_size(egui::vec2(0.0, 26.0))
+                        .align(egui::Align2::LEFT_CENTER);
+                    let r = ui.add(te).on_hover_text(t("Mỗi từ phải có trong biểu thức hoặc kết quả"));
+                    // egui drops the focus on Escape before the field runs: check lost_focus too.
+                    if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.hist_filter.clear();
+                    }
+                    if !self.hist_filter.is_empty() && kit::icon_btn(ui, p, "close", t("Bỏ lọc")).clicked() {
+                        self.hist_filter.clear();
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            let q = if filtering { self.hist_filter.trim().to_string() } else { String::new() };
+            if !q.is_empty() && !self.s.history.iter().any(|h| hist_matches(h, &q)) {
+                caption(ui, p, t("Không có phép tính nào khớp bộ lọc."));
+                return;
+            }
             egui::ScrollArea::vertical().id_salt("tb-calc-hist").max_height(520.0).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, h) in self.s.history.iter().enumerate() {
+                    if !q.is_empty() && !hist_matches(h, &q) {
+                        continue;
+                    }
                     let w = ui.available_width();
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
                     let (hv, _) = kit::anim(ui, &resp);
@@ -3697,7 +3766,7 @@ impl State {
             if let Some(u) = engine::float_ulp(bits, single) {
                 rows.push(("ULP".to_string(), format!("{u:e}"), false));
             }
-            Self::rows_ui(ui, p, "tb-calc-fl-rows", &rows);
+            Self::rows_ui(ui, p, &rows);
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if kit::btn(ui, p, "arrow-left", t("Số liền dưới")).on_hover_text(t("Giảm tới số biểu diễn được liền trước")).clicked() {
@@ -3728,7 +3797,9 @@ impl State {
     fn float_grid(ui: &mut egui::Ui, p: &Palette, bits: u64, ff: engine::FloatFields) -> Option<u32> {
         let n = 1 + ff.exp_bits + ff.frac_bits;
         let w = ui.available_width();
-        let per_row: u32 = if n == 32 || w >= 32.0 * 20.0 + 7.0 * 8.0 { 32 } else { 16 };
+        // An f32 keeps one row while its 10 px minimum cells fit; narrower, it takes two rows
+        // instead of running past the right edge.
+        let per_row: u32 = if w >= 32.0 * 20.0 + 7.0 * 8.0 || (n == 32 && w >= 32.0 * 10.0 + 7.0 * 8.0 + 24.0 * 2.0) { 32 } else { 16 };
         let (nib_gap, gap) = (8.0, 2.0);
         let groups = (per_row / 4) as f32;
         let cell = ((w - (groups - 1.0) * nib_gap - (per_row as f32 - groups) * gap) / per_row as f32).clamp(10.0, 26.0);
@@ -3795,17 +3866,38 @@ impl State {
     }
 
     /// A table of label / value rows with a copy button each.
-    fn rows_ui(ui: &mut egui::Ui, p: &Palette, id: &str, rows: &[(String, String, bool)]) {
-        egui::Grid::new(id).num_columns(3).spacing([12.0, 4.0]).min_row_height(28.0).show(ui, |ui| {
-            for (label, value, strong) in rows {
-                ui.label(RichText::new(label).color(if *strong { p.accent } else { p.fg2 }).family(if *strong { crate::theme::semibold() } else { egui::FontFamily::Proportional }));
-                ui.add(egui::Label::new(RichText::new(value).font(mono(13.5)).color(p.fg)).wrap());
+    ///
+    /// Not a Grid: a wrapping label in a Grid's middle column only gets the column's width from
+    /// the frame before (first time: 40 px), so the values were wrapped into a sliver.
+    fn rows_ui(ui: &mut egui::Ui, p: &Palette, rows: &[(String, String, bool)]) {
+        let size = egui::TextStyle::Body.resolve(ui.style()).size;
+        let font = |strong: bool| egui::FontId::new(size, if strong { crate::theme::semibold() } else { egui::FontFamily::Proportional });
+        let measure = |ui: &egui::Ui, s: &str, f: &egui::FontId| ui.fonts_mut(|fs| fs.layout_no_wrap(s.to_string(), f.clone(), p.fg).size().x);
+        let gap = 12.0;
+        let widest = rows.iter().map(|(l, _, s)| measure(ui, l, &font(*s))).fold(0.0, f32::max);
+        let label_w = widest.min(ui.available_width() * 0.4).ceil().max(40.0);
+        for (label, value, strong) in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.set_min_height(28.0);
+                let f = font(*strong);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(label_w, 24.0), Sense::hover());
+                let shown = kit::elide_with(label, label_w, |s| measure(ui, s, &f));
+                ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, &shown, f, if *strong { p.accent } else { p.fg2 });
+                if shown != *label {
+                    resp.on_hover_text(label);
+                }
+                let vw = (ui.available_width() - 24.0 - gap).max(60.0);
+                ui.allocate_ui_with_layout(Vec2::new(vw, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // Full width, so the copy buttons line up on the right.
+                    ui.set_min_width(vw);
+                    ui.add(egui::Label::new(RichText::new(value).font(mono(13.5)).color(p.fg)).wrap());
+                });
                 if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                     copy(ui, value);
                 }
-                ui.end_row();
-            }
-        });
+            });
+        }
     }
 
     /// A unit picker: `order` lists the indexes of `units` in the order shown.
@@ -3831,7 +3923,7 @@ impl State {
             caption(ui, p, t("KB, MB… theo hệ 10 (1000); KiB, MiB… theo hệ 2 (1024); 1 byte = 8 bit."));
             ui.add_space(8.0);
             let mut unit = self.s.data_unit;
-            let v = Self::value_input(ui, p, &mut self.data_in, "tb-calc-data", |ui| {
+            let v = Self::value_input(ui, p, &mut self.s.data_in, "tb-calc-data", |ui| {
                 Self::unit_combo(ui, "tb-calc-data-unit", &mut unit, engine::DATA, &order, label);
             });
             if unit != self.s.data_unit {
@@ -3848,7 +3940,7 @@ impl State {
                 let (k, f) = engine::DATA[i];
                 rows.push((k.to_string(), engine::fmt_float(engine::convert(v, engine::DATA[unit].1, f)), i == unit));
             }
-            Self::rows_ui(ui, p, "tb-calc-data-rows", &rows);
+            Self::rows_ui(ui, p, &rows);
         });
     }
 
@@ -3874,7 +3966,7 @@ impl State {
             caption(ui, p, t("Một năm tính là 365 ngày. Có thể nhập biểu thức, vd. 3 * 24 + 5."));
             ui.add_space(8.0);
             let mut unit = self.s.time_unit;
-            let v = Self::value_input(ui, p, &mut self.time_in, "tb-calc-time", |ui| {
+            let v = Self::value_input(ui, p, &mut self.s.time_in, "tb-calc-time", |ui| {
                 Self::unit_combo(ui, "tb-calc-time-unit", &mut unit, engine::TIME, &(0..engine::TIME.len()).collect::<Vec<_>>(), Self::time_label);
             });
             if unit != self.s.time_unit {
@@ -3890,7 +3982,7 @@ impl State {
             for (i, (k, f)) in engine::TIME.iter().enumerate() {
                 rows.push((Self::time_label(k), engine::fmt_float(engine::convert(v, engine::TIME[unit].1, *f)), i == unit));
             }
-            Self::rows_ui(ui, p, "tb-calc-time-rows", &rows);
+            Self::rows_ui(ui, p, &rows);
         });
     }
 
@@ -3902,7 +3994,7 @@ impl State {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 caption(ui, p, t("Số"));
-                ui.add(egui::TextEdit::singleline(&mut self.base_in).id(egui::Id::NULL.with("tb-calc-base")).font(mono(14.0)).desired_width(260.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER));
+                ui.add(egui::TextEdit::singleline(&mut self.s.base_in).id(egui::Id::NULL.with("tb-calc-base")).font(mono(14.0)).desired_width(260.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER));
                 caption(ui, p, t("Từ hệ"));
                 let mut from = self.s.base_from;
                 let named = [(2u32, "2"), (8, "8"), (10, "10"), (16, "16")];
@@ -3919,13 +4011,13 @@ impl State {
                 }
             });
             ui.add_space(8.0);
-            match engine::parse_in_base(&self.base_in, self.s.base_from) {
+            match engine::parse_in_base(&self.s.base_in, self.s.base_from) {
                 Err(e) if e.kind == engine::ErrKind::Empty => {
                     caption(ui, p, t("Nhập một số để đổi."));
                 }
                 Err(e) => {
                     ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)).size(12.5));
-                    ui.add(egui::Label::new(error_job(&self.base_in, e.pos, p)).wrap());
+                    ui.add(egui::Label::new(error_job(&self.s.base_in, e.pos, p)).wrap());
                 }
                 Ok((v, used)) => {
                     if used != self.s.base_from {
@@ -3941,7 +4033,7 @@ impl State {
                         }
                         rows.push((name.to_string(), s, r == used));
                     }
-                    Self::rows_ui(ui, p, "tb-calc-base-rows", &rows);
+                    Self::rows_ui(ui, p, &rows);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         caption(ui, p, t("Sang hệ khác"));
@@ -3949,7 +4041,12 @@ impl State {
                             self.dirty = true;
                         }
                         let s = engine::signed_radix(v, self.s.base_to);
-                        ui.add(egui::Label::new(RichText::new(&s).font(mono(13.5)).color(p.fg)).wrap());
+                        // Wrapped in the room left of the copy button (a 128-digit binary would
+                        // push it past the edge).
+                        let w = (ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(60.0);
+                        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&s).font(mono(13.5)).color(p.fg)).wrap());
+                        });
                         if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                             copy(ui, &s);
                         }
@@ -3979,22 +4076,23 @@ impl State {
             caption(ui, p, t("Nhập hai số A và B (có thể là biểu thức). Trong máy tính cũng có pct(a, b), pctof(p, x), pctchg(a, b)."));
             ui.add_space(8.0);
             let mut vals = [None, None];
-            for (k, (label, text)) in [("A", &mut self.pct_a), ("B", &mut self.pct_b)].into_iter().enumerate() {
+            for (k, (label, text)) in [("A", &mut self.s.pct_a), ("B", &mut self.s.pct_b)].into_iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(label).font(mono(14.0)).color(p.accent));
-                    ui.add(egui::TextEdit::singleline(text).id(egui::Id::NULL.with(("tb-calc-pct", k))).font(mono(14.0)).desired_width(220.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER).hint_text(t("số hoặc biểu thức")));
-                    match engine::eval(text, None) {
-                        Ok(v) => vals[k] = Some(v.as_f64()),
-                        Err(e) if e.kind == engine::ErrKind::Empty => {}
-                        Err(e) => {
-                            ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)).size(12.5));
-                        }
-                    }
+                    ui.add(egui::TextEdit::singleline(&mut *text).id(egui::Id::NULL.with(("tb-calc-pct", k))).font(mono(14.0)).desired_width(220.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER).hint_text(t("số hoặc biểu thức")));
                 });
+                // The error goes under the field: beside it, it ran past the edge when narrow.
+                match engine::eval(text, None) {
+                    Ok(v) => vals[k] = Some(v.as_f64()),
+                    Err(e) if e.kind == engine::ErrKind::Empty => {}
+                    Err(e) => {
+                        ui.label(RichText::new(tf(format!("Lỗi ở vị trí {}: {}", e.pos + 1, e.message()))).color(kit::bad_text(p)).size(12.5));
+                    }
+                }
             }
             ui.horizontal(|ui| {
                 if kit::btn(ui, p, "swap", t("Đổi A ↔ B")).clicked() {
-                    std::mem::swap(&mut self.pct_a, &mut self.pct_b);
+                    std::mem::swap(&mut self.s.pct_a, &mut self.s.pct_b);
                 }
             });
             ui.add_space(8.0);
@@ -4003,7 +4101,7 @@ impl State {
                 return;
             };
             let rows: Vec<(String, String, bool)> = engine::pct_rows(a, b).into_iter().enumerate().map(|(i, (label, value))| (t(label).to_string(), value, i == 0)).collect();
-            Self::rows_ui(ui, p, "tb-calc-pct-rows", &rows);
+            Self::rows_ui(ui, p, &rows);
         });
     }
 }
@@ -4068,5 +4166,24 @@ mod page_tests {
         let s: Saved = serde_json::from_str(r#"{"vars":[["x","5"],["y","0.5"]],"tab":"Float"}"#).unwrap();
         assert_eq!(s.vars.len(), 2);
         assert!(s.tab == Tab::Float);
+        // The converter fields: defaults in an old file, kept when saved.
+        assert_eq!((s.data_in.as_str(), s.time_in.as_str(), s.base_in.as_str(), s.pct_a.as_str(), s.pct_b.as_str()), ("1", "90", "255", "45", "60"));
+        let s: Saved = serde_json::from_str(r#"{"base_in":"0xff","pct_b":"80"}"#).unwrap();
+        assert_eq!((s.base_in.as_str(), s.pct_b.as_str(), s.pct_a.as_str()), ("0xff", "80", "45"));
+    }
+
+    #[test]
+    fn history_filter() {
+        let h = HistItem { expr: "5 MB + 300 KB".into(), result: "5.3 MB".into() };
+        assert!(hist_matches(&h, ""));
+        assert!(hist_matches(&h, "   "));
+        assert!(hist_matches(&h, "mb"));
+        assert!(hist_matches(&h, "300 kb"));
+        assert!(hist_matches(&h, "5.3"));
+        assert!(!hist_matches(&h, "300 gb"));
+        // Words are not matched across the expression and the result.
+        assert!(!hist_matches(&h, "kb5.3"));
+        let v = HistItem { expr: "Tốc_ĐỘ * 2".into(), result: "10".into() };
+        assert!(hist_matches(&v, "tốc_độ"));
     }
 }
