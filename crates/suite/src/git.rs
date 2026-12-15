@@ -71,6 +71,10 @@ const MAX_STDERR: usize = 1 << 20;
 /// U+FFFD replacement characters made the patch fail or, for added lines, wrote U+FFFD into
 /// the index. Real characters in that private-use range are carried as escaped bytes too, so
 /// the round trip is exact for every input.
+///
+/// Only the patch round trip uses it ([`run_git_patch`] output, `apply` input): elsewhere a
+/// real U+F780..U+F7FF character (a Nerd Font icon in a commit message or a file name) would be
+/// shown as three escapes, or typed into a commit message and written to git as a stray byte.
 const ESC_BASE: u32 = 0xF700;
 
 fn is_escape(c: char) -> bool {
@@ -175,12 +179,36 @@ pub struct RawOut {
     pub truncated: bool,
 }
 
+/// Runs git; stdout is UTF-8 with invalid bytes as U+FFFD, like any text shown to the user.
 pub fn run_git(repo: &str, args: &[String], input: Option<&str>) -> std::io::Result<Out> {
+    let o = run_git_full(repo, args, input)?;
+    Ok(Out { code: o.code, stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: o.stderr })
+}
+
+/// [`run_git`] for a diff whose hunks go back to `git apply`: bytes that are not UTF-8 are
+/// kept as escapes (see [`ESC_BASE`]).
+pub fn run_git_patch(repo: &str, args: &[String]) -> std::io::Result<Out> {
+    let o = run_git_full(repo, args, None)?;
+    Ok(Out { code: o.code, stdout: decode_lossless(o.stdout), stderr: o.stderr })
+}
+
+fn run_git_full(repo: &str, args: &[String], input: Option<&str>) -> std::io::Result<RawOut> {
     let o = run_git_raw(repo, args, input, MAX_STDOUT)?;
     if o.truncated {
         return Err(std::io::Error::other(format!("git output is larger than {} MiB", MAX_STDOUT >> 20)));
     }
-    Ok(Out { code: o.code, stdout: decode_lossless(o.stdout), stderr: o.stderr })
+    Ok(o)
+}
+
+/// What is written to git's stdin: a patch for `git apply` (built from [`run_git_patch`]
+/// hunks) gets its escaped bytes back; any other input (a commit message) is plain UTF-8.
+fn stdin_bytes(args: &[String], input: &str) -> Vec<u8> {
+    let apply = subcommand_index(args).is_ok_and(|i| args[i] == "apply");
+    if apply {
+        encode_lossless(input)
+    } else {
+        input.as_bytes().to_vec()
+    }
 }
 
 /// [`run_git`] with the bytes of stdout, cut at `max_stdout` (git is then killed).
@@ -217,7 +245,7 @@ pub fn run_git_raw(repo: &str, args: &[String], input: Option<&str>, max_stdout:
     }
     let mut child = cmd.spawn()?;
     if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
-        let data = encode_lossless(data);
+        let data = stdin_bytes(args, data);
         std::thread::spawn(move || {
             let _ = stdin.write_all(&data);
         });
@@ -912,6 +940,18 @@ mod tests {
         let s = decode_lossless(b"caf\xe9".to_vec());
         assert_eq!(s, "caf\u{F7E9}");
         assert_eq!(encode_lossless("plain é"), "plain é".as_bytes());
+    }
+
+    #[test]
+    fn only_patches_are_byte_escaped() {
+        // A Nerd Font icon in a commit message stays the same character.
+        let icon = "fix \u{F7A0} build";
+        assert_eq!(stdin_bytes(&v(&["commit", "-F", "-"]), icon), icon.as_bytes());
+        assert_eq!(stdin_bytes(&v(&["-c", "core.editor=true", "commit", "--amend", "-F", "-"]), icon), icon.as_bytes());
+        // A hunk of a Windows-1252 file goes back to git as the original bytes.
+        let patch = decode_lossless(b"+caf\xe9\n".to_vec());
+        assert_eq!(stdin_bytes(&v(&["apply", "--cached", "-"]), &patch), b"+caf\xe9\n");
+        assert_eq!(stdin_bytes(&v(&["--no-pager", "apply", "-R", "-"]), &patch), b"+caf\xe9\n");
     }
 
     #[test]

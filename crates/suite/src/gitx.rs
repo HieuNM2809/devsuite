@@ -105,7 +105,7 @@ fn parse_status(out: &str) -> Status {
         } else if line.starts_with("1 ") || line.starts_with("2 ") {
             let renamed = line.starts_with('2');
             let f: Vec<&str> = line.splitn(if renamed { 10 } else { 9 }, ' ').collect();
-            let xy = f.get(1).copied().unwrap_or("..").as_bytes();
+            let xy = f.get(1).copied().filter(|x| !x.is_empty()).unwrap_or("..").as_bytes();
             let path = f.last().copied().unwrap_or("").to_string();
             let orig = if renamed { it.next().map(str::to_string) } else { None };
             if xy[0] != b'.' {
@@ -511,7 +511,8 @@ struct DiffOut {
 fn parse_hunk_head(l: &str) -> (u32, u32) {
     // @@ -a[,b] +c[,d] @@
     let mut it = l.split_whitespace().skip(1);
-    let num = |x: Option<&str>| x.and_then(|v| v[1..].split(',').next()?.parse().ok()).unwrap_or(0);
+    // `get`: a line of a `show --format` message may start with "@@ é", not a hunk head.
+    let num = |x: Option<&str>| x.and_then(|v| v.get(1..)?.split(',').next()?.parse().ok()).unwrap_or(0);
     (num(it.next()), num(it.next()))
 }
 
@@ -573,7 +574,8 @@ struct DiffReq {
 async fn diff(Json(r): Json<DiffReq>) -> Response {
     blocking(move || {
         crate::git::check_diff_args(&r.args)?;
-        let o = run_git(&r.repo, &crate::git::harden_diff(r.args), None).map_err(|e| format!("cannot run git: {e}"))?;
+        // Bytes that are not UTF-8 stay exact, so a hunk of a legacy 8-bit file can be staged.
+        let o = crate::git::run_git_patch(&r.repo, &crate::git::harden_diff(r.args)).map_err(|e| format!("cannot run git: {e}"))?;
         diff_result(o.code, &o.stdout, &o.stderr)
     })
     .await
@@ -618,7 +620,7 @@ async fn gutter(Json(r): Json<GutterReq>) -> Response {
             for l in out.lines().filter(|l| l.starts_with("@@")) {
                 let mut it = l.split_whitespace().skip(1);
                 let range = |x: Option<&str>| -> (u32, u32) {
-                    let x = x.unwrap_or("+0")[1..].to_string();
+                    let x = x.unwrap_or("+0").get(1..).unwrap_or("").to_string();
                     let mut p = x.split(',');
                     (p.next().and_then(|a| a.parse().ok()).unwrap_or(0), p.next().map(|b| b.parse().unwrap_or(1)).unwrap_or(1))
                 };
@@ -986,7 +988,8 @@ async fn show_file(Json(r): Json<ShowReq>) -> Response {
         rev_arg(rev)?;
         let spec = format!("{rev}:{}", r.path.replace('\\', "/"));
         // Read at most LIMIT + 1 bytes: a huge blob is not loaded whole just to be refused.
-        let o = crate::git::run_git_raw(&r.repo, &["show".to_string(), spec.clone()], None, LIMIT + 1).map_err(|e| format!("cannot run git: {e}"))?;
+        // --no-textconv: the stored bytes, as the working file is read, and no filter program runs.
+        let o = crate::git::run_git_raw(&r.repo, &["show".to_string(), "--no-textconv".to_string(), spec.clone()], None, LIMIT + 1).map_err(|e| format!("cannot run git: {e}"))?;
         if o.truncated {
             let size = git_ok(&r.repo, vec!["cat-file".into(), "-s".into(), spec]).ok().and_then(|s| s.trim().parse::<u64>().ok());
             return Ok(json!({ "missing": false, "binary": false, "tooLarge": true, "content": "", "size": size }));
@@ -1087,6 +1090,18 @@ mod tests {
         assert_eq!(d.hunks.len(), 1);
         assert_eq!(d.hunks[0].header.len(), 3);
         assert_eq!(d.hunks[0].lines, vec!["-a", "+b"]);
+    }
+
+    #[test]
+    fn odd_hunk_heads_do_not_panic() {
+        assert_eq!(parse_hunk_head("@@ -3,2 +5,4 @@ fn x"), (3, 5));
+        assert_eq!(parse_hunk_head("@@ éé ñ"), (0, 0));
+        assert_eq!(parse_hunk_head("@@"), (0, 0));
+        let d = parse_diff("commit abc\n@@ é message line\n");
+        assert_eq!((d.hunks.len(), d.hunks[0].old), (1, 0));
+        // A malformed status record is skipped, not indexed.
+        let s = parse_status("1 \0");
+        assert!(s.staged.is_empty() && s.unstaged.is_empty());
     }
 
     #[test]

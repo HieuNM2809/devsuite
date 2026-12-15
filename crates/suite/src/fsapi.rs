@@ -29,6 +29,8 @@ const MAX_SEARCH_FILE: u64 = 4 * 1024 * 1024;
 const MAX_LIST: usize = 50_000;
 /// Most files "/fs/files" returns, whatever the client asks for.
 const MAX_FILES: usize = 200_000;
+/// Most matches one "search in folder" returns.
+const MAX_MATCHES: usize = 5000;
 /// Longest search pattern and the compiled regex size limit.
 const MAX_PATTERN: usize = 4096;
 const REGEX_SIZE_LIMIT: usize = 8 * 1024 * 1024;
@@ -383,6 +385,37 @@ struct WriteReq {
     content: String,
     #[serde(default)]
     encoding: Option<String>,
+    /// The `mtime` the client read the file with: the write is refused (409) when the file
+    /// changed on disk since, so an edit made in another program is not silently overwritten.
+    #[serde(default, rename = "expectMtime")]
+    expect_mtime: Option<u64>,
+}
+
+/// Bytes for `/fs/write` and the encoding they are in. Text Windows-1252 cannot store (e.g.
+/// Vietnamese typed into a legacy file) is written as UTF-8 instead of being turned into
+/// "&#7871;" entities, which would lose the user's text.
+fn encode_for_write(text: &str, encoding: &str) -> (Vec<u8>, &'static str) {
+    if encoding == "windows-1252" {
+        let (bytes, _, unmappable) = encoding_rs::WINDOWS_1252.encode(text);
+        return if unmappable { (text.as_bytes().to_vec(), "utf-8") } else { (bytes.into_owned(), "windows-1252") };
+    }
+    let enc = match encoding {
+        "utf-8-bom" => "utf-8-bom",
+        "utf-16le" => "utf-16le",
+        "utf-16be" => "utf-16be",
+        "base64" => "base64",
+        _ => "utf-8",
+    };
+    (encode(text, enc), enc)
+}
+
+/// Whether a file last read at `expected` may be overwritten now (`current` = its mtime, None
+/// when it no longer exists: writing creates it again).
+fn unchanged_since(expected: Option<u64>, current: Option<u64>) -> bool {
+    match (expected, current) {
+        (Some(e), Some(c)) => e == c,
+        _ => true,
+    }
 }
 
 async fn write(Json(r): Json<WriteReq>) -> Response {
@@ -391,14 +424,22 @@ async fn write(Json(r): Json<WriteReq>) -> Response {
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
     blocking(move || {
-        let bytes = encode(&r.content, r.encoding.as_deref().unwrap_or("utf-8"));
+        let asked = r.encoding.as_deref().unwrap_or("utf-8");
+        let (bytes, enc) = encode_for_write(&r.content, asked);
         if path.is_dir() {
             return err(StatusCode::BAD_REQUEST, "is a folder");
+        }
+        if !unchanged_since(r.expect_mtime, std::fs::metadata(&path).ok().as_ref().map(mtime)) {
+            return err(StatusCode::CONFLICT, "the file was changed on disk since it was opened");
         }
         match write_atomic(&path, &bytes) {
             Ok(()) => {
                 let m = std::fs::metadata(&path).ok();
-                Json(json!({ "ok": true, "mtime": m.as_ref().map(mtime) })).into_response()
+                let mut body = json!({ "ok": true, "mtime": m.as_ref().map(mtime), "encoding": enc });
+                if enc != asked && asked == "windows-1252" {
+                    body["converted"] = json!(true);
+                }
+                Json(body).into_response()
             }
             Err(e) => err(StatusCode::BAD_REQUEST, e),
         }
@@ -721,7 +762,7 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
                     let preview: String = line.chars().take(300).collect();
                     matches.push(json!({ "line": i + 1, "col": col + 1, "len": len, "text": preview }));
                     total += 1;
-                    if total >= 5000 {
+                    if total >= MAX_MATCHES {
                         out.push(json!({ "path": e.path(), "matches": matches }));
                         break 'outer;
                     }
@@ -735,7 +776,8 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
     })
     .await
     .unwrap_or_default();
-    Json(json!({ "results": res.0, "total": res.1 })).into_response()
+    // The scan stops at MAX_MATCHES: tell the UI the list is not complete.
+    Json(json!({ "results": res.0, "total": res.1, "truncated": res.1 >= MAX_MATCHES })).into_response()
 }
 
 #[cfg(test)]
@@ -896,13 +938,13 @@ mod tests {
         let res = replace(Json(req("alpha", "gamma", &path))).await;
         assert!(res.status().is_success());
         assert_eq!(decode(&std::fs::read(&f).unwrap()), Some(("gamma beta gamma".to_string(), "utf-16le")), "encoding kept");
-        let res = write(Json(WriteReq { path: path.clone(), content: "done".into(), encoding: None })).await;
+        let res = write(Json(WriteReq { path: path.clone(), content: "done".into(), encoding: None, expect_mtime: None })).await;
         assert!(res.status().is_success());
         assert_eq!(std::fs::read(&f).unwrap(), b"done");
         assert!(others(&dir, &["c.txt"]).is_empty(), "no temporary file left");
         // A read-only file is refused by both and keeps its content.
         set_read_only(&f, true);
-        let res = write(Json(WriteReq { path: path.clone(), content: "lost".into(), encoding: None })).await;
+        let res = write(Json(WriteReq { path: path.clone(), content: "lost".into(), encoding: None, expect_mtime: None })).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let res = replace(Json(req("done", "lost", &path))).await;
         assert!(res.status().is_success());
@@ -976,6 +1018,36 @@ mod tests {
         assert_eq!(v["files"], 0);
         assert_eq!(v["errors"][0], path.as_str());
         assert_eq!(std::fs::read(&f).unwrap(), original, "file left untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_keeps_text_windows_1252_cannot_store() {
+        assert_eq!(encode_for_write("café", "windows-1252"), (vec![b'c', b'a', b'f', 0xE9], "windows-1252"));
+        // "ơ" is not in Windows-1252 ("à" is).
+        assert_eq!(encode_for_write("cơm", "windows-1252"), ("cơm".as_bytes().to_vec(), "utf-8"));
+        assert_eq!(encode_for_write("a", "utf-16le"), (vec![0xFF, 0xFE, b'a', 0], "utf-16le"));
+        assert_eq!(encode_for_write("a", "latin-9?"), (b"a".to_vec(), "utf-8"));
+        assert!(unchanged_since(None, Some(5)));
+        assert!(unchanged_since(Some(5), None));
+        assert!(unchanged_since(Some(5), Some(5)));
+        assert!(!unchanged_since(Some(5), Some(6)));
+    }
+
+    #[tokio::test]
+    async fn write_refuses_a_file_changed_on_disk() {
+        let dir = temp_dir("stale");
+        let f = dir.join("s.txt");
+        std::fs::write(&f, b"theirs").unwrap();
+        let now = mtime(&std::fs::metadata(&f).unwrap());
+        let path = f.to_string_lossy().into_owned();
+        let req = |m: u64| WriteReq { path: path.clone(), content: "mine".into(), encoding: None, expect_mtime: Some(m) };
+        let res = write(Json(req(now.wrapping_sub(1)))).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&f).unwrap(), b"theirs");
+        let res = write(Json(req(now))).await;
+        assert!(res.status().is_success());
+        assert_eq!(std::fs::read(&f).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
