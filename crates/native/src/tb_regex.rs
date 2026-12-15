@@ -275,6 +275,38 @@ pub mod engine {
         Some((out, spans, n, cut))
     }
 
+    /// The "list" form of Replace (regex101's List): only the template expanded for each match,
+    /// one per line, the text between matches dropped. An empty template lists the matches
+    /// themselves ($0). Same return shape and limits as [`replace_capped`].
+    pub fn list_capped(re: &Regex, text: &str, tpl: &str, keep: usize, max_out: usize, stop: &dyn Fn() -> bool) -> Option<(String, Vec<(usize, usize)>, usize, bool)> {
+        let tpl = if tpl.is_empty() { "$0" } else { tpl };
+        let mut out = String::new();
+        let mut spans = Vec::new();
+        let mut n = 0;
+        let mut cut = false;
+        for caps in re.captures_iter(text) {
+            if n % STOP_EVERY == STOP_EVERY - 1 && stop() {
+                return None;
+            }
+            n += 1;
+            if cut {
+                continue;
+            }
+            if n > 1 {
+                out.push('\n');
+            }
+            let a = out.len();
+            caps.expand(tpl, &mut out);
+            if spans.len() < keep {
+                spans.push((a, out.len()));
+            }
+            if out.len() > max_out {
+                cut = true;
+            }
+        }
+        Some((out, spans, n, cut))
+    }
+
     /// The kept matches as a tab-separated table (for a spreadsheet): a header row ("#", "match",
     /// then each group by number and name), one row per match. Tabs and line breaks inside a
     /// value are written as \t, \r and \n so every match stays on one row; a group that took no
@@ -1417,6 +1449,8 @@ struct Job {
     text: String,
     tpl: String,
     mode: Mode,
+    /// Replace mode lists the expanded template per match instead of replacing in the text.
+    list: bool,
     /// Test line by line: None = no, Some(whole line).
     lines: Option<bool>,
 }
@@ -1462,6 +1496,7 @@ fn work(j: Job) -> Option<Done> {
             let names = re.capture_names().skip(1).map(|n| n.map(str::to_string)).collect();
             let (hits, total, capped) = find_all_stop(&re, &j.text, MAX_KEEP, MAX_COUNT, &stop)?;
             let replaced = match j.mode {
+                Mode::Replace if j.list => Some(Arc::new(list_capped(&re, &j.text, &j.tpl, MAX_KEEP, MAX_OUT, &stop)?)),
                 Mode::Replace => Some(Arc::new(replace_capped(&re, &j.text, &j.tpl, MAX_KEEP, MAX_OUT, &stop)?)),
                 _ => None,
             };
@@ -1553,6 +1588,11 @@ pub struct State {
     rep_gal: Option<((u64, bool), f32, Arc<egui::Galley>)>,
     /// The unit tests running on a worker: for which (version, tests version).
     case_job: Option<((u64, u64), mpsc::Receiver<Result<Vec<bool>, String>>)>,
+    /// Replace mode shows only the expanded template per match (one per line).
+    list_out: bool,
+    /// The pattern field lost focus: the pattern goes into the recent list once the worker says
+    /// it builds (building it on the UI thread could take long for a huge pattern).
+    remember_pending: bool,
 }
 
 type TextKey = (u64, Option<usize>, bool);
@@ -1647,6 +1687,8 @@ impl Default for State {
             text_gal: None,
             rep_gal: None,
             case_job: None,
+            list_out: false,
+            remember_pending: false,
             pattern: String::new(),
             flags: Flags::default(),
             text: String::new(),
@@ -1749,6 +1791,7 @@ impl State {
             self.tx = Some(tx);
             self.rx = Some(rx);
         }
+        let mut remember = false;
         if let Some(rx) = &self.rx {
             while let Ok(d) = rx.try_recv() {
                 if d.gen == self.gen {
@@ -1759,8 +1802,12 @@ impl State {
                     if self.sel.is_some_and(|s| s >= n) || old.is_none() {
                         self.sel = None;
                     }
+                    remember |= self.remember_pending;
                 }
             }
+        }
+        if remember {
+            self.remember_pattern();
         }
         let now = ctx.input(|i| i.time);
         let Some(at) = self.dirty_at else { return };
@@ -1791,7 +1838,7 @@ impl State {
         self.in_flight.store(true, Ordering::SeqCst);
         let flight = Busy(self.in_flight.clone());
         let lines = (self.side == Side::Lines).then_some(self.saved.whole_line);
-        let job = Job { gen: self.gen, latest: self.latest.clone(), pat: self.pattern.clone(), flags: self.flags, text: self.text.clone(), tpl: self.tpl.clone(), mode: self.mode, lines };
+        let job = Job { gen: self.gen, latest: self.latest.clone(), pat: self.pattern.clone(), flags: self.flags, text: self.text.clone(), tpl: self.tpl.clone(), mode: self.mode, list: self.list_out, lines };
         let tx = self.tx.clone().expect("channel");
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -2109,11 +2156,19 @@ impl State {
 
     /// Keeps the current pattern (when it builds) at the top of the recent list.
     fn remember_pattern(&mut self) {
-        if self.pattern.is_empty() || self.pattern.len() > 20_000 || build(&self.pattern, self.flags).is_err() {
+        if self.pattern.is_empty() || self.pattern.len() > 20_000 {
+            self.remember_pending = false;
             return;
         }
-        if push_recent(&mut self.saved.recent, &self.pattern, &self.flags.letters()) {
-            store_saved(&self.saved);
+        // The worker's verdict on the current inputs, when it is in; else wait for it (`pump`).
+        match self.done.as_ref().filter(|d| d.gen == self.gen).map(|d| d.res.is_ok()) {
+            Some(ok) => {
+                self.remember_pending = false;
+                if ok && push_recent(&mut self.saved.recent, &self.pattern, &self.flags.letters()) {
+                    store_saved(&self.saved);
+                }
+            }
+            None => self.remember_pending = true,
         }
     }
 
@@ -2221,6 +2276,7 @@ impl State {
                 );
                 if r.changed() {
                     self.sel = None;
+                    self.remember_pending = false;
                     self.mark();
                 }
                 if r.lost_focus() {
@@ -2610,7 +2666,9 @@ impl State {
             // Only results of the current text can replace it.
             let current = !self.busy();
             let cut = rep.as_ref().is_some_and(|r| r.3);
-            Self::panel_head(ui, p, t("Kết quả thay thế"), "", |ui| {
+            let mut list = self.list_out;
+            let title = if list { t("Danh sách") } else { t("Kết quả thay thế") };
+            Self::panel_head(ui, p, title, "", |ui| {
                 if rep.is_some() {
                     let tip = if cut { t("Sao chép kết quả (phần đầu, đã bị cắt)") } else { t("Sao chép kết quả") };
                     if kit::icon_btn(ui, p, "copy", tip).clicked() {
@@ -2624,12 +2682,22 @@ impl State {
                         apply = true;
                     }
                 }
+                // Right to left: the switch sits left of the buttons.
+                kit::seg(ui, p, &mut list, &[(false, t("Thay trong văn bản")), (true, t("Liệt kê"))]);
             });
+            if list != self.list_out {
+                self.list_out = list;
+                self.mark();
+            }
+            if list {
+                ui.label(RichText::new(t("Mỗi kết quả một dòng theo chuỗi thay thế (để trống = cả kết quả); phần còn lại của văn bản bị bỏ.")).size(11.5).color(p.fg3));
+            }
             if let (true, false, Some(r)) = (apply, cut, &rep) {
                 self.text_undo = Some(std::mem::replace(&mut self.text, r.0.clone()));
                 self.sel = None;
                 self.mark();
-                kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã thay {} chỗ trong văn bản thử", r.2)));
+                let msg = if self.list_out { tf(format!("Văn bản thử giờ là danh sách {} kết quả", r.2)) } else { tf(format!("Đã thay {} chỗ trong văn bản thử", r.2)) };
+                kit::toast(ui.ctx(), kit::Kind::Ok, msg);
                 return;
             }
             let Some(rep) = rep else {
@@ -4070,6 +4138,21 @@ mod tests {
         let (out, _, n, cut) = replace_capped(&re("x"), "axbx", "[$0]", 10, 100, &|| false).unwrap();
         assert_eq!((out.as_str(), n, cut), ("a[x]b[x]", 2, false));
         assert_eq!(replace_preview(&re("x"), "axbx", "[$0]", 10).0, re("x").replace_all("axbx", "[$0]"));
+    }
+
+    #[test]
+    fn list_output_has_one_expansion_per_line() {
+        let r = re(r"(\w+)@(\w+)");
+        let (out, spans, n, cut) = list_capped(&r, "a@b, cc@dd!", "$2", 10, 100, &|| false).unwrap();
+        assert_eq!((out.as_str(), n, cut), ("b\ndd", 2, false));
+        assert_eq!(spans, vec![(0, 1), (2, 4)]);
+        // An empty template lists the matches themselves.
+        assert_eq!(list_capped(&r, "a@b, cc@dd!", "", 10, 100, &|| false).unwrap().0, "a@b\ncc@dd");
+        assert_eq!(list_capped(&re(r"(\w+)@"), "Đỗ@hà", "<$1>", 10, 100, &|| false).unwrap().0, "<Đỗ>");
+        assert_eq!(list_capped(&r, "none", "$1", 10, 100, &|| false).unwrap(), (String::new(), Vec::new(), 0, false));
+        // Cut past the cap, still all counted.
+        let (out, spans, n, cut) = list_capped(&re("x"), &"x".repeat(1000), "$0", 3, 10, &|| false).unwrap();
+        assert_eq!((out.as_str(), spans.len(), n, cut), ("x\nx\nx\nx\nx\nx", 3, 1000, true));
     }
 
     #[test]

@@ -997,6 +997,9 @@ pub struct State {
     undo: [Option<Side>; 2],
     /// Spaces and tabs drawn as · and → in the comparison.
     show_ws: bool,
+    /// The side (right?) the last copied change went into: Ctrl+Z in the comparison puts back
+    /// what it held before.
+    last_apply: Option<bool>,
 }
 
 impl Default for State {
@@ -1029,6 +1032,7 @@ impl Default for State {
             failed_gen: None,
             undo: [None, None],
             show_ws: s.show_ws,
+            last_apply: None,
         }
     }
 }
@@ -1280,6 +1284,7 @@ impl State {
     }
 
     fn touch_typed(&mut self, now: f64) {
+        self.last_apply = None;
         self.gen += 1;
         self.edited_at = Some(now);
     }
@@ -1301,6 +1306,8 @@ impl State {
     /// Keeps what a side holds (when it is not empty) as its undo step and leaves it empty:
     /// called before clearing it, pasting over it or opening a file into it.
     fn stash(&mut self, right: bool) {
+        // The undo slot now holds something else than the copied change replaced.
+        self.last_apply = None;
         let old = std::mem::take(self.side_mut(right));
         if !old.text.is_empty() {
             self.undo[right as usize] = Some(old);
@@ -1352,6 +1359,7 @@ impl State {
     fn swap(&mut self) {
         std::mem::swap(&mut self.left, &mut self.right);
         self.undo.swap(0, 1);
+        self.last_apply = self.last_apply.map(|r| !r);
         self.touch();
     }
 
@@ -1558,6 +1566,15 @@ impl State {
         if self.ready() && sc(Modifiers::COMMAND, Key::S) {
             self.save_patch(ctx);
         }
+        if self.view != View::Input && sc(Modifiers::COMMAND, Key::Z) {
+            match self.last_apply.take() {
+                Some(right) if self.undo[right as usize].is_some() => {
+                    self.undo_side(right);
+                    kit::toast(ctx, kit::Kind::Ok, t("Đã hoàn tác lần sao chép thay đổi"));
+                }
+                _ => kit::toast(ctx, kit::Kind::Info, t("Không có gì để hoàn tác")),
+            }
+        }
         if sc(Modifiers::NONE, Key::F5) {
             self.ask_reload(ctx);
         }
@@ -1585,15 +1602,21 @@ impl State {
         let (own_nl, other_nl) = if into_left { (d.left_nl, d.right_nl) } else { (d.right_nl, d.left_nl) };
         let nl = if at_end { other_nl } else { own_nl };
         let source_crlf = if into_left { self.right.text.contains("\r\n") } else { self.left.text.contains("\r\n") };
-        let target = self.side_mut(!into_left);
-        let crlf = if target.text.is_empty() { source_crlf } else { target.text.contains("\r\n") };
+        let into_right = !into_left;
+        // What the target held is kept as its undo step: copying a change over replaces that
+        // part of it, and it could not be got back otherwise.
+        let old = std::mem::take(self.side_mut(into_right));
+        let crlf = if old.text.is_empty() { source_crlf } else { old.text.contains("\r\n") };
         let text = engine::join_lines(&lines, nl, crlf);
-        let (name, path, enc) = (target.name.clone(), target.path.clone(), target.enc);
+        let (name, path, enc) = (old.name.clone(), old.path.clone(), old.enc);
+        self.undo[into_right as usize] = Some(old);
+        let target = self.side_mut(into_right);
         target.set(text, name, path);
         target.enc = enc;
         target.edited = true;
+        self.last_apply = Some(into_right);
         self.touch();
-        let msg = if into_left { t("Đã sao chép thay đổi sang bên trái") } else { t("Đã sao chép thay đổi sang bên phải") };
+        let msg = if into_left { t("Đã sao chép thay đổi sang bên trái (Ctrl+Z để hoàn tác)") } else { t("Đã sao chép thay đổi sang bên phải (Ctrl+Z để hoàn tác)") };
         kit::toast(ctx, kit::Kind::Ok, msg);
     }
 
@@ -1643,6 +1666,7 @@ impl State {
     }
 
     fn reload(&mut self, ctx: &egui::Context) {
+        self.last_apply = None;
         let mut n = 0;
         for right in [false, true] {
             let Some(path) = self.side_mut(right).path.clone() else { continue };
@@ -1791,7 +1815,7 @@ impl State {
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
                     }
                 }
-                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — sao chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"));
+                kit::icon_btn(ui, p, "keyboard", &format!("{}\n{}", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — sao chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"), t("Ctrl+Z (khi đang so sánh) — hoàn tác lần sao chép thay đổi gần nhất")));
             });
         });
     }
