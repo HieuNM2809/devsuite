@@ -1072,7 +1072,7 @@ pub mod engine {
     }
 
     /// For a /…/ literal: free "/" escaped, raw newlines as \n.
-    fn slashed(pat: &str) -> String {
+    pub fn slashed(pat: &str) -> String {
         walk(pat, |out, s, _| match s {
             "/" => out.push_str("\\/"),
             "\n" => out.push_str("\\n"),
@@ -1191,10 +1191,44 @@ pub mod engine {
     pub struct SavedFile {
         pub patterns: Vec<SavedPat>,
         pub whole_line: bool,
+        /// Patterns tried lately (pattern and flags only), newest first.
+        pub recent: Vec<SavedPat>,
     }
 
     /// The most patterns kept.
     pub const MAX_SAVED: usize = 200;
+    /// The most recent patterns kept.
+    pub const MAX_RECENT: usize = 15;
+
+    /// Puts a pattern at the top of the recent list (an equal one, same flags, moves up; the
+    /// list is cut at `MAX_RECENT`). Returns false when nothing changed (empty, or already first).
+    pub fn push_recent(list: &mut Vec<SavedPat>, pattern: &str, flags: &str) -> bool {
+        if pattern.is_empty() || list.first().is_some_and(|x| x.pattern == pattern && x.flags == flags) {
+            return false;
+        }
+        list.retain(|x| !(x.pattern == pattern && x.flags == flags));
+        list.insert(0, SavedPat { name: String::new(), pattern: pattern.to_string(), flags: flags.to_string(), ..Default::default() });
+        list.truncate(MAX_RECENT);
+        true
+    }
+
+    /// Text to insert into a pattern so it matches itself literally: the `regex` metacharacters
+    /// escaped, line breaks and tabs written as \n, \r, \t (the pattern field is one line), and
+    /// with `x` on the other whitespace escaped too (x would ignore it).
+    pub fn escape_literal(s: &str, x: bool) -> String {
+        let mut out = String::with_capacity(s.len() + 8);
+        for c in regex::escape(s).chars() {
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                ' ' if x => out.push_str("\\ "),
+                c if x && c.is_whitespace() => out.push_str(&format!("\\x{{{:X}}}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
 
     /// A default name for a pattern: its first 40 chars on one line.
     pub fn default_name(pat: &str) -> String {
@@ -1230,6 +1264,8 @@ pub mod engine {
     pub fn tidy_saved(mut s: SavedFile) -> SavedFile {
         s.patterns.retain(|p| !p.pattern.is_empty());
         s.patterns.truncate(MAX_SAVED);
+        s.recent.retain(|p| !p.pattern.is_empty());
+        s.recent.truncate(MAX_RECENT);
         for p in &mut s.patterns {
             p.tests.truncate(MAX_CASES);
         }
@@ -1934,7 +1970,8 @@ impl State {
                 egui::Popup::close_all(ui.ctx());
             }
             self.saved_menu(ui, p);
-            let cheat =kit::btn(ui, p, "info", t("Tra cứu")).on_hover_text(t("Bảng cú pháp: bấm một mục để chèn vào mẫu"));
+            self.recent_menu(ui, p);
+            let cheat = kit::btn(ui, p, "info", t("Tra cứu")).on_hover_text(t("Bảng cú pháp: bấm một mục để chèn vào mẫu"));
             let mut ins = None;
             egui::Popup::from_toggle_button_response(&cheat).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_width(440.0);
@@ -1975,7 +2012,7 @@ impl State {
                     (t("Mẫu nguyên văn"), self.pattern.clone()),
                     (t("Mẫu kèm cờ nội tuyến"), format!("{}{}", inline, self.pattern)),
                     (t("Mã Rust"), format!("regex::Regex::new(r{h}\"{}{}\"{h})", inline, self.pattern)),
-                    (t("Dạng /mẫu/cờ"), format!("/{}/{}", self.pattern.replace('/', "\\/"), self.flags.letters().replace(['U', 'x'], ""))),
+                    (t("Dạng /mẫu/cờ"), format!("/{}/{}", slashed(&self.pattern),self.flags.letters().replace(['U', 'x'], ""))),
                 ];
                 for (label, v) in items {
                     if ui.button(label).clicked() {
@@ -2070,6 +2107,61 @@ impl State {
         }
     }
 
+    /// Keeps the current pattern (when it builds) at the top of the recent list.
+    fn remember_pattern(&mut self) {
+        if self.pattern.is_empty() || self.pattern.len() > 20_000 || build(&self.pattern, self.flags).is_err() {
+            return;
+        }
+        if push_recent(&mut self.saved.recent, &self.pattern, &self.flags.letters()) {
+            store_saved(&self.saved);
+        }
+    }
+
+    /// The "Recent" button: the last patterns tried (kept when the pattern field loses focus),
+    /// a click puts one back with its flags.
+    fn recent_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let has = !self.saved.recent.is_empty();
+        let b = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "history", "")).inner;
+        let b = b.on_hover_text(t("Mẫu dùng gần đây")).on_disabled_hover_text(t("Chưa có mẫu gần đây: mẫu hợp lệ được ghi lại khi bạn rời ô nhập mẫu"));
+        let mut load = None;
+        let mut del = None;
+        egui::Popup::from_toggle_button_response(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new(t("Mẫu dùng gần đây")).family(crate::theme::semibold()));
+            ui.add_space(4.0);
+            let font = egui::FontId::monospace(12.0);
+            for (k, sp) in self.saved.recent.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let w = ui.available_width() - 30.0;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+                    let (h, _) = kit::anim(ui, &resp);
+                    if h > 0.0 {
+                        ui.painter().rect_filled(rect, 6.0, p.bg3.gamma_multiply(h));
+                    }
+                    let one: String = sp.pattern.chars().take(300).map(|c| if c == '\n' { '↵' } else { c }).collect();
+                    let shown = format!("/{}/{}", one, sp.flags);
+                    let s = kit::elide_with(&shown, w - 16.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x));
+                    ui.painter_at(rect).text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, s, font.clone(), p.fg);
+                    if resp.on_hover_text(sp.pattern.chars().take(2000).collect::<String>()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        load = Some(k);
+                    }
+                    if kit::icon_btn(ui, p, "x", t("Bỏ khỏi danh sách")).clicked() {
+                        del = Some(k);
+                    }
+                });
+            }
+        });
+        if let Some(k) = load {
+            let sp = self.saved.recent[k].clone();
+            self.set_pattern(&sp.pattern, &sp.flags);
+            egui::Popup::close_all(ui.ctx());
+        }
+        if let Some(k) = del {
+            self.saved.recent.remove(k);
+            store_saved(&self.saved);
+        }
+    }
+
     /// Selects bytes `s..e` of the pattern in its editor and focuses it.
     fn select_in_pattern(&self, ctx: &egui::Context, s: usize, e: usize) {
         let pat = &self.pattern;
@@ -2130,6 +2222,9 @@ impl State {
                 if r.changed() {
                     self.sel = None;
                     self.mark();
+                }
+                if r.lost_focus() {
+                    self.remember_pattern();
                 }
                 ui.label(RichText::new("/").font(egui::FontId::monospace(15.0)).color(p.fg3));
                 let mut changed = false;
@@ -2355,6 +2450,13 @@ impl State {
             let mut copy = false;
             let mut undo = false;
             let can_undo = self.text_undo.is_some();
+            // The selected part of the test text (char range), for "insert as a literal".
+            let text_sel = egui::TextEdit::load_state(ui.ctx(), wid("tbre-text")).and_then(|st| st.cursor.char_range()).map(|r| {
+                let (a, b) = (r.primary.index.0, r.secondary.index.0);
+                (a.min(b), a.max(b))
+            });
+            let text_sel = text_sel.filter(|(a, b)| a < b && *b <= n);
+            let mut esc = false;
             Self::panel_head(ui, p, t("Văn bản thử"), &info, |ui| {
                 if kit::icon_btn(ui, p, "trash", t("Xoá văn bản (có thể hoàn tác)")).clicked() {
                     clear = true;
@@ -2364,6 +2466,10 @@ impl State {
                 }
                 if kit::icon_btn(ui, p, "copy", t("Sao chép văn bản")).clicked() {
                     copy = true;
+                }
+                let r = ui.add_enabled_ui(text_sel.is_some(), |ui| kit::icon_btn(ui, p, "regex", t("Chèn đoạn đang bôi đen vào mẫu, các ký tự đặc biệt đã được thoát")));
+                if r.inner.on_disabled_hover_text(t("Bôi đen một đoạn trong văn bản thử để chèn nó vào mẫu")).clicked() {
+                    esc = true;
                 }
                 let has = self.found().is_some_and(|f| !f.hits.is_empty());
                 if has {
@@ -2390,6 +2496,16 @@ impl State {
             if copy {
                 ui.ctx().copy_text(self.text.clone());
                 kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
+            }
+            if let (true, Some((a, b))) = (esc, text_sel) {
+                const MAX_LIT: usize = 5_000;
+                let piece: String = self.text.chars().skip(a).take((b - a).min(MAX_LIT)).collect();
+                let lit = escape_literal(&piece, self.flags.x);
+                let ctx = ui.ctx().clone();
+                self.insert_in_pattern(&ctx, &lit);
+                if b - a > MAX_LIT {
+                    kit::toast(&ctx, kit::Kind::Info, tf(format!("Chỉ chèn {} ký tự đầu của đoạn đã chọn", MAX_LIT)));
+                }
             }
             if self.text.len() > 2_000_000 {
                 ui.label(RichText::new(t("Văn bản lớn: gõ có thể chậm; chỉ tô màu các kết quả đầu tiên.")).size(11.5).color(p.fg3));
@@ -2613,6 +2729,10 @@ impl State {
     }
 
     fn right(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // The pattern may have changed earlier in this frame (typed into, a cheat-sheet item or
+        // a selection inserted): the explanation's byte spans must follow it before the panels
+        // slice the pattern with them (a shorter pattern made the Explain tab panic).
+        self.ensure_toks();
         let h = ui.available_height();
         Self::panel_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3221,12 +3341,7 @@ impl State {
             }
         });
         if let Some((s, e)) = pick {
-            let (a, b) = (self.pattern[..s.min(self.pattern.len())].chars().count(), self.pattern[..e.min(self.pattern.len())].chars().count());
-            let id = wid("tbre-pat");
-            let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
-            egui::TextEdit::store_state(ui.ctx(), id, st);
-            ui.memory_mut(|m| m.request_focus(id));
+            self.select_in_pattern(ui.ctx(), s, e);
         }
     }
 
@@ -3245,8 +3360,7 @@ impl State {
                 if tk.kind == Tk::Space {
                     continue;
                 }
-                let src = &self.pattern[tk.start..tk.end];
-                let src: String = src.chars().take(60).collect();
+                let src: String = self.pattern.get(tk.start..tk.end).unwrap_or("").chars().take(60).collect();
                 let col = tok_color(p, tk.kind);
                 let resp = ui
                     .horizontal(|ui| {
@@ -3272,14 +3386,8 @@ impl State {
             }
         });
         self.hover_tok = hover;
-        if let Some(k) = pick {
-            let tk = &self.toks[k];
-            let (a, b) = (self.pattern[..tk.start].chars().count(), self.pattern[..tk.end].chars().count());
-            let id = wid("tbre-pat");
-            let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
-            egui::TextEdit::store_state(ui.ctx(), id, st);
-            ui.memory_mut(|m| m.request_focus(id));
+        if let Some(tk) = pick.and_then(|k| self.toks.get(k)) {
+            self.select_in_pattern(ui.ctx(), tk.start, tk.end);
         }
     }
 }
@@ -3830,7 +3938,7 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].name.as_str(), list[0].pattern.as_str()), ("email", "y"));
         assert!(default_name(&"x".repeat(50)).ends_with('…'));
-        let f = SavedFile { patterns: list.clone(), whole_line: true };
+        let f = SavedFile { patterns: list.clone(), whole_line: true, ..Default::default() };
         let back = saved_from_json(&serde_json::to_string(&f).unwrap());
         assert_eq!(back, f);
         assert_eq!(saved_from_json("\u{feff}{\"patterns\":[{\"name\":\"e\",\"pattern\":\"\"}]}"), SavedFile::default());
@@ -3850,7 +3958,7 @@ mod tests {
         let many: String = (0..MAX_CASES + 10).map(|i| format!("{}\n", i)).collect();
         assert_eq!(cases_from_lines("1", Flags::default(), false, &many, &cases).unwrap().len(), MAX_CASES - cases.len());
         // Saved with the pattern.
-        let f = SavedFile { patterns: vec![SavedPat { name: "n".into(), pattern: "a".into(), tests: cases.clone(), tests_whole: true, ..Default::default() }], whole_line: false };
+        let f = SavedFile { patterns: vec![SavedPat { name: "n".into(), pattern: "a".into(), tests: cases.clone(), tests_whole: true, ..Default::default() }], whole_line: false, ..Default::default() };
         assert_eq!(saved_from_json(&serde_json::to_string(&f).unwrap()), f);
         // Older files without tests still load.
         let old = saved_from_json(r#"{"patterns":[{"name":"e","pattern":"x","flags":"i","tpl":""}]}"#);
@@ -4002,5 +4110,53 @@ mod tests {
         for w in toks.windows(2) {
             assert!(w[0].end <= w[1].start, "{:?}", &w[..]);
         }
+    }
+    #[test]
+    fn recent_patterns_move_up_and_stay_short() {
+        let mut list = Vec::new();
+        assert!(!push_recent(&mut list, "", ""));
+        assert!(push_recent(&mut list, "a+", ""));
+        assert!(!push_recent(&mut list, "a+", ""), "already first: no write");
+        assert!(push_recent(&mut list, "a+", "i"), "other flags are another entry");
+        assert!(push_recent(&mut list, "b", ""));
+        assert!(push_recent(&mut list, "a+", ""));
+        let v: Vec<(&str, &str)> = list.iter().map(|x| (x.pattern.as_str(), x.flags.as_str())).collect();
+        assert_eq!(v, vec![("a+", ""), ("b", ""), ("a+", "i")]);
+        for k in 0..40 {
+            push_recent(&mut list, &format!("p{k}"), "");
+        }
+        assert_eq!(list.len(), MAX_RECENT);
+        assert_eq!(list[0].pattern, "p39");
+        // Older files without the list still load; a hand-edited one is tidied.
+        assert!(saved_from_json(r#"{"patterns":[],"whole_line":true}"#).recent.is_empty());
+        let many: Vec<String> = (0..30).map(|k| format!(r#"{{"pattern":"x{k}"}}"#)).collect();
+        let s = saved_from_json(&format!(r#"{{"recent":[{{"pattern":""}},{}]}}"#, many.join(",")));
+        assert_eq!(s.recent.len(), MAX_RECENT);
+        assert_eq!(s.recent[0].pattern, "x0");
+    }
+
+    #[test]
+    fn selection_is_escaped_into_a_literal_pattern() {
+        let src = "a.b (c)\t[1]*$\nx#y";
+        let lit = escape_literal(src, false);
+        assert!(!lit.contains('\n') && !lit.contains('\t'));
+        let r = re(&format!("^{lit}$"));
+        assert!(r.is_match(src));
+        assert!(!r.is_match("aXb (c)\t[1]*$\nx#y"));
+        // With x on, spaces and the comment sign must not be ignored.
+        let x = Flags { x: true, ..Default::default() };
+        let src = "a b # c\u{a0}d";
+        let lit = escape_literal(src, true);
+        let r = build(&format!("^{lit}$"), x).unwrap();
+        assert!(r.is_match(src));
+        assert!(!r.is_match("ab # c\u{a0}d"));
+        // Unicode stays as it is.
+        assert_eq!(escape_literal("Đỗ", false), "Đỗ");
+    }
+
+    #[test]
+    fn slash_form_keeps_escaped_slashes() {
+        assert_eq!(slashed(r"a/b\/c"), r"a\/b\/c");
+        assert_eq!(slashed("a\nb"), r"a\nb");
     }
 }

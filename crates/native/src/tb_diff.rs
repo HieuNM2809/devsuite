@@ -798,6 +798,12 @@ pub mod engine {
         s
     }
 
+    /// The change (index in `blocks`, which are sorted and apart) that contains item `i`.
+    pub fn block_at(blocks: &[Range<u32>], i: u32) -> Option<usize> {
+        let k = blocks.partition_point(|b| b.end <= i);
+        blocks.get(k).filter(|b| b.start <= i).map(|_| k)
+    }
+
     /// Whether side-by-side row `row` is a changed line on its own: a `Mod` row whose change
     /// is just that one row (the "auto" highlight then goes down to characters).
     pub fn single_line_change(d: &Diff, row: u32) -> bool {
@@ -894,6 +900,14 @@ impl Side {
     }
 }
 
+/// What the right-click menu of a changed row asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RowAct {
+    IntoLeft,
+    IntoRight,
+    Patch,
+}
+
 /// A shown row: an item (side-by-side row or unified line) or a fold of unchanged items.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Disp {
@@ -924,6 +938,8 @@ struct Saved {
     chars: bool,
     fold: bool,
     gran: Option<Gran>,
+    /// Spaces and tabs drawn as · and →.
+    show_ws: bool,
 }
 
 const ROW_H: f32 = 19.0;
@@ -976,6 +992,11 @@ pub struct State {
     confirm_reload: bool,
     /// The comparison of these inputs (`gen`) failed: not tried again until they change.
     failed_gen: Option<u64>,
+    /// What each side (left, right) held before it was cleared, pasted over or replaced by an
+    /// opened file: one step of undo (undoing swaps, so it can be redone).
+    undo: [Option<Side>; 2],
+    /// Spaces and tabs drawn as · and → in the comparison.
+    show_ws: bool,
 }
 
 impl Default for State {
@@ -1006,6 +1027,8 @@ impl Default for State {
             ed_rects: [Rect::NOTHING; 2],
             confirm_reload: false,
             failed_gen: None,
+            undo: [None, None],
+            show_ws: s.show_ws,
         }
     }
 }
@@ -1144,8 +1167,30 @@ fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, tip: &str, on: &mut bool) -
     false
 }
 
-/// A line as a layout job: tabs as four spaces, `spans` on a coloured background.
-fn line_job(text: &str, spans: &[Range<usize>], font: &FontId, fg: Color32, hl: Color32) -> egui::text::LayoutJob {
+/// A piece of a line cut into runs of whitespace and of other text, the whitespace made
+/// visible: a space as "·", a tab as "→" and three spaces, any other blank as "␣". The bool says
+/// whether a run is whitespace.
+fn ws_runs(s: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    for c in s.chars() {
+        let ws = c.is_whitespace();
+        if out.last().is_none_or(|l| l.0 != ws) {
+            out.push((ws, String::new()));
+        }
+        let run = &mut out.last_mut().expect("pushed").1;
+        match c {
+            ' ' => run.push('·'),
+            '\t' => run.push_str("→   "),
+            _ if ws => run.push('␣'),
+            c => run.push(c),
+        }
+    }
+    out
+}
+
+/// A line as a layout job: tabs as four spaces, `spans` on a coloured background. With
+/// `ws_col`, spaces and tabs are drawn visibly (see [`ws_runs`]) in that colour.
+fn line_job(text: &str, spans: &[Range<usize>], font: &FontId, fg: Color32, hl: Color32, ws_col: Option<Color32>) -> egui::text::LayoutJob {
     // Very long lines are cut for drawing.
     let mut text = text;
     if text.len() > 4000 {
@@ -1159,8 +1204,17 @@ fn line_job(text: &str, spans: &[Range<usize>], font: &FontId, fg: Color32, hl: 
     let normal = egui::TextFormat { font_id: font.clone(), color: fg, ..Default::default() };
     let marked = egui::TextFormat { font_id: font.clone(), color: fg, background: hl, ..Default::default() };
     let mut add = |s: &str, f: &egui::TextFormat| {
-        if !s.is_empty() {
-            job.append(&s.replace('\t', "    "), 0.0, f.clone());
+        if s.is_empty() {
+            return;
+        }
+        match ws_col {
+            None => job.append(&s.replace('\t', "    "), 0.0, f.clone()),
+            Some(c) => {
+                let faint = egui::TextFormat { color: c, ..f.clone() };
+                for (ws, run) in ws_runs(s) {
+                    job.append(&run, 0.0, if ws { faint.clone() } else { f.clone() });
+                }
+            }
         }
     };
     let mut pos = 0;
@@ -1234,7 +1288,7 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { view: self.view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.gran == Gran::Char, fold: self.fold, gran: Some(self.gran) };
+        let s = Saved { view: self.view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.gran == Gran::Char, fold: self.fold, gran: Some(self.gran), show_ws: self.show_ws };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
@@ -1244,10 +1298,30 @@ impl State {
         if right { &mut self.right } else { &mut self.left }
     }
 
+    /// Keeps what a side holds (when it is not empty) as its undo step and leaves it empty:
+    /// called before clearing it, pasting over it or opening a file into it.
+    fn stash(&mut self, right: bool) {
+        let old = std::mem::take(self.side_mut(right));
+        if !old.text.is_empty() {
+            self.undo[right as usize] = Some(old);
+        }
+    }
+
+    /// Puts back what a side held before; what it holds now becomes the step to redo.
+    fn undo_side(&mut self, right: bool) {
+        let Some(old) = self.undo[right as usize].take() else { return };
+        let now = std::mem::replace(self.side_mut(right), old);
+        if !now.text.is_empty() {
+            self.undo[right as usize] = Some(now);
+        }
+        self.touch();
+    }
+
     fn open_into(&mut self, ctx: &egui::Context, right: bool, path: PathBuf) {
         match read_text(&path) {
             Ok((text, enc)) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.stash(right);
                 self.side_mut(right).set(text, name, Some(path));
                 self.side_mut(right).enc = enc;
                 self.touch();
@@ -1277,6 +1351,7 @@ impl State {
 
     fn swap(&mut self) {
         std::mem::swap(&mut self.left, &mut self.right);
+        self.undo.swap(0, 1);
         self.touch();
     }
 
@@ -1300,6 +1375,7 @@ impl State {
                 kit::toast(ctx, kit::Kind::Info, t("Bộ nhớ tạm không có văn bản"));
                 return;
             }
+            self.stash(right);
             self.side_mut(right).set(s, String::new(), None);
             self.touch();
             if open {
@@ -1653,6 +1729,9 @@ impl State {
                         self.relayout();
                         self.save();
                     }
+                    if chip(ui, p, "·→", t("Hiện dấu cách (·) và tab (→): thấy được khác biệt vô hình như tab thay cho dấu cách, khoảng trắng cuối dòng"), &mut self.show_ws) {
+                        self.save();
+                    }
                 }
                 kit::tb_sep(ui, p);
                 let nb = self.diff.as_ref().map_or(0, |d| d.blocks.len());
@@ -1804,6 +1883,8 @@ impl State {
         let mut clear = false;
         let mut edit_big = false;
         let mut save = false;
+        let mut undo = false;
+        let can_undo = self.undo[right as usize].is_some();
         ui.horizontal(|ui| {
             ui.set_height(30.0);
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1811,7 +1892,11 @@ impl State {
             let title = if right { t("Văn bản mới (phải)") } else { t("Văn bản gốc (trái)") };
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0).color(p.fg));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                clear = kit::icon_btn(ui, p, "x", t("Xoá")).clicked();
+                let r = ui.add_enabled_ui(!side.text.is_empty(), |ui| kit::icon_btn(ui, p, "x", t("Xoá (có thể hoàn tác)"))).inner;
+                clear = r.on_disabled_hover_text(t("Ô này đang trống")).clicked();
+                if can_undo {
+                    undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm lần nữa để làm lại)")).clicked();
+                }
                 if side.path.is_some() && side.edited {
                     save = kit::btn(ui, p, "save", t("Lưu")).on_hover_text(t("Ghi đè nội dung đã sửa lên tệp trên đĩa")).clicked();
                 }
@@ -1886,8 +1971,11 @@ impl State {
             ctx.request_repaint();
         }
         if clear {
-            self.side_mut(right).set(String::new(), String::new(), None);
+            self.stash(right);
             self.touch();
+        }
+        if undo {
+            self.undo_side(right);
         }
     }
 
@@ -2000,6 +2088,11 @@ impl State {
         let mut max_w = 0.0f32;
         let cur_block = self.cur.and_then(|c| if uni { d.ublocks.get(c).cloned() } else { d.blocks.get(c).cloned() });
         let hscroll = self.hscroll;
+        let ready = self.ready();
+        // A click on a changed row makes its change the current one; the right-click menu copies
+        // a line, or copies that change over / as a patch.
+        let mut pick: Option<usize> = None;
+        let mut act: Option<(usize, RowAct)> = None;
         let out = sa.show_rows(ui, ROW_H, n, |ui, range| {
             let w = ui.available_width();
             for di in range {
@@ -2016,10 +2109,43 @@ impl State {
                         }
                     }
                     Disp::Item(i) => {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::hover());
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
                         if !ui.is_rect_visible(r) {
                             continue;
                         }
+                        let blk = engine::block_at(if uni { &d.ublocks } else { &d.blocks }, i);
+                        let resp = if blk.is_some() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                        if let Some(b) = blk.filter(|_| resp.clicked() || resp.secondary_clicked()) {
+                            pick = Some(b);
+                        }
+                        let (lt, rt) = if uni {
+                            let u = d.ulines[i as usize];
+                            let line = if u.sign == b'+' { u.r.map(|x| &d.right[x as usize]) } else { u.l.map(|x| &d.left[x as usize]) };
+                            (line, None)
+                        } else {
+                            let row = d.rows[i as usize];
+                            (row.l.map(|x| &d.left[x as usize]), row.r.map(|x| &d.right[x as usize]))
+                        };
+                        resp.context_menu(|ui| {
+                            let (l_label, r_label) = if uni { (t("Sao chép dòng"), "") } else { (t("Sao chép dòng bên trái"), t("Sao chép dòng bên phải")) };
+                            for (line, label) in [(lt, l_label), (rt, r_label)] {
+                                if let Some(text) = line {
+                                    if ui.button(label).clicked() {
+                                        ui.ctx().copy_text(text.clone());
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            let Some(b) = blk else { return };
+                            ui.separator();
+                            for (a, label) in [(RowAct::IntoLeft, t("Sao chép thay đổi này sang trái (Alt+←)")), (RowAct::IntoRight, t("Sao chép thay đổi này sang phải (Alt+→)")), (RowAct::Patch, t("Sao chép patch chỉ của thay đổi đang chọn"))] {
+                                let r = ui.add_enabled(ready, egui::Button::new(label)).on_disabled_hover_text(t("Đang so sánh lại, chờ một chút"));
+                                if r.clicked() {
+                                    act = Some((b, a));
+                                    ui.close();
+                                }
+                            }
+                        });
                         let w_line = if uni { self.paint_uline(ui, p, d, i, r, gw, &font, &num_font, hscroll) } else { self.paint_row(ui, p, d, i, r, gw, &font, &num_font, hscroll) };
                         max_w = max_w.max(w_line);
                         if cur_block.as_ref().is_some_and(|b| b.contains(&i)) {
@@ -2043,6 +2169,23 @@ impl State {
         self.hscroll = self.hscroll.clamp(0.0, (self.max_w - text_w + 24.0).max(0.0));
         if self.max_w <= text_w {
             self.hscroll = 0.0;
+        }
+        if let Some(b) = pick {
+            self.cur = Some(b);
+        }
+        if let Some((b, a)) = act {
+            self.cur = Some(b);
+            let ctx = ui.ctx().clone();
+            match a {
+                RowAct::IntoLeft => self.apply_change(&ctx, true),
+                RowAct::IntoRight => self.apply_change(&ctx, false),
+                RowAct::Patch => {
+                    if let Some(s) = self.patch_one() {
+                        ctx.copy_text(s);
+                        kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
+                    }
+                }
+            }
         }
         if let Some(s) = fold_click {
             if uni { self.uni_lay.expanded.insert(s) } else { self.side_lay.expanded.insert(s) };
@@ -2069,7 +2212,7 @@ impl State {
 
     /// Paints one half (gutter + text) of a row; returns the text width.
     #[allow(clippy::too_many_arguments)]
-    fn paint_text(ui: &egui::Ui, p: &Palette, r: Rect, num: Option<u32>, text: &str, spans: &[Range<usize>], bg: Option<(Color32, Color32)>, gw: f32, font: &FontId, num_font: &FontId, hscroll: f32) -> f32 {
+    fn paint_text(ui: &egui::Ui, p: &Palette, r: Rect, num: Option<u32>, text: &str, spans: &[Range<usize>], bg: Option<(Color32, Color32)>, gw: f32, font: &FontId, num_font: &FontId, hscroll: f32, ws_col: Option<Color32>) -> f32 {
         let painter = ui.painter();
         if let Some((line_bg, _)) = bg {
             painter.rect_filled(r, 0.0, line_bg);
@@ -2080,7 +2223,7 @@ impl State {
         }
         let tr = Rect::from_min_max(egui::pos2(g.right() + 4.0, r.top()), r.max);
         let hl = bg.map_or(Color32::TRANSPARENT, |b| b.1);
-        let galley = painter.layout_job(line_job(text, if bg.is_some() { spans } else { &[] }, font, p.fg, hl));
+        let galley = painter.layout_job(line_job(text, if bg.is_some() { spans } else { &[] }, font, p.fg, hl, ws_col));
         let w = galley.size().x;
         let pos = egui::pos2(tr.left() + 4.0 - hscroll, tr.center().y - galley.size().y / 2.0);
         painter.with_clip_rect(tr.intersect(painter.clip_rect())).galley(pos, galley, p.fg);
@@ -2108,7 +2251,7 @@ impl State {
                 Some(n) => {
                     let text = &lines[n as usize];
                     let faint = row.kind == Kind::Ign;
-                    let tw = Self::paint_text(ui, p, rect, Some(n), text, spans, bg, gw, font, num_font, hscroll);
+                    let tw = Self::paint_text(ui, p, rect, Some(n), text, spans, bg, gw, font, num_font, hscroll, self.show_ws.then_some(p.fg3));
                     if faint {
                         ui.painter().rect_filled(rect, 0.0, p.bg.gamma_multiply(0.35));
                     }
@@ -2170,7 +2313,7 @@ impl State {
         };
         ui.painter().text(egui::pos2(g2.right() + 8.0, r.center().y), egui::Align2::CENTER_CENTER, (u.sign as char).to_string(), font.clone(), sign_c);
         let tr = Rect::from_min_max(egui::pos2(g2.right() + 10.0, r.top()), r.max);
-        let tw = Self::paint_text(ui, p, tr, None, text, &ref_spans, bg.map(|b| (Color32::TRANSPARENT, b.1)), 6.0, font, num_font, hscroll);
+        let tw = Self::paint_text(ui, p, tr, None, text, &ref_spans, bg.map(|b| (Color32::TRANSPARENT, b.1)), 6.0, font, num_font, hscroll, self.show_ws.then_some(p.fg3));
         if !u.change && u.sign != b' ' {
             ui.painter().rect_filled(r, 0.0, p.bg.gamma_multiply(0.35));
         }
@@ -2649,5 +2792,33 @@ mod tests {
         // Ignored blank lines do not count.
         let x = diff_texts("a\n\nb\n", "a\nb\n", Opts { blank: true, ..Default::default() });
         assert_eq!(similarity(&x), 1.0);
+    }
+    #[test]
+    fn a_row_finds_its_change() {
+        let x = d("a\nb\nc\nd\ne\n", "a\nB\nc\nd\nE\nf\n");
+        assert_eq!(x.blocks, vec![1..2, 4..6]);
+        assert_eq!(block_at(&x.blocks, 0), None);
+        assert_eq!(block_at(&x.blocks, 1), Some(0));
+        assert_eq!(block_at(&x.blocks, 3), None);
+        assert_eq!(block_at(&x.blocks, 5), Some(1));
+        assert_eq!(block_at(&x.blocks, 6), None);
+        assert_eq!(block_at(&[], 0), None);
+        // The unified view's changes line up one to one with the side-by-side ones.
+        assert_eq!(x.ublocks.len(), x.blocks.len());
+        for (k, ub) in x.ublocks.iter().enumerate() {
+            for i in ub.clone() {
+                assert_eq!(block_at(&x.ublocks, i), Some(k));
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_is_made_visible_in_runs() {
+        let v = super::ws_runs("a b\t\tc \u{a0}");
+        let v: Vec<(bool, &str)> = v.iter().map(|(w, s)| (*w, s.as_str())).collect();
+        assert_eq!(v, vec![(false, "a"), (true, "·"), (false, "b"), (true, "→   →   "), (false, "c"), (true, "·␣")]);
+        assert!(super::ws_runs("").is_empty());
+        let old: Saved = serde_json::from_str(r#"{"fold":true}"#).unwrap();
+        assert!(!old.show_ws);
     }
 }
