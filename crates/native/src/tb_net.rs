@@ -562,7 +562,7 @@ pub fn parse_ports(s: &str) -> Result<Vec<u16>, String> {
     let num = |x: &str| -> Result<u16, String> {
         match x.trim().parse::<u32>() {
             Ok(n) if (1..=65535).contains(&n) => Ok(n as u16),
-            _ => Err(tf(format!("'{}' không phải cổng hợp lệ (1–65535)", x.trim()))),
+            _ => Err(tf(format!("'{}' không phải cổng hợp lệ (1–65535)", clip(x.trim(), 30)))),
         }
     };
     for tok in s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|x| !x.is_empty()) {
@@ -808,6 +808,80 @@ pub fn parse_range(item: &str) -> Option<Result<Vec<Net>, String>> {
 /// How many addresses `nets` cover, per family (IPv4, IPv6); None when it passes u128.
 pub fn address_total(nets: &[Net], v6: bool) -> Option<u128> {
     nets.iter().filter(|n| n.v6() == v6).try_fold(0u128, |acc, n| acc.checked_add(n.total()?))
+}
+
+/// The entries of a list that lie inside another entry (or repeat one), as (inner, outer) in
+/// address order. CIDR blocks either nest or do not touch, so this is every overlap.
+pub fn overlaps(nets: &[Net]) -> Vec<(Net, Net)> {
+    let mut v: Vec<Net> = nets.iter().map(|n| Net { addr: n.network(), prefix: n.prefix }).collect();
+    v.sort_by_key(|n| (n.v6(), ip_to_u128(n.addr), n.prefix));
+    let mut out = Vec::new();
+    // The blocks still open at this point of the sweep, widest at the bottom.
+    let mut open: Vec<Net> = Vec::new();
+    for n in v {
+        while open.last().is_some_and(|o| !o.contains_net(&n)) {
+            open.pop();
+        }
+        if let Some(o) = open.last() {
+            out.push((n, *o));
+        }
+        open.push(n);
+    }
+    out
+}
+
+/// Reads the host counts of a VLSM plan: "50, 20 10" (numbers split by commas, semicolons or
+/// spaces), at most `MAX_SPLIT_ROWS`.
+pub fn parse_host_counts(s: &str) -> Result<Vec<u128>, String> {
+    let mut out = Vec::new();
+    for tok in s.split(|c: char| c == ',' || c == ';' || c.is_whitespace()).filter(|x| !x.is_empty()) {
+        match tok.parse::<u128>() {
+            Ok(n) if n > 0 => out.push(n),
+            _ => {
+                let tok = clip(tok, 30);
+                return Err(tf(format!("'{tok}' không phải số host (số nguyên dương)")));
+            }
+        }
+        if out.len() > MAX_SPLIT_ROWS {
+            return Err(tf(format!("Tối đa {MAX_SPLIT_ROWS} mạng con mỗi lần")));
+        }
+    }
+    if out.is_empty() {
+        return Err(t("Nhập số host của từng mạng con, ví dụ 50, 20, 10").to_string());
+    }
+    Ok(out)
+}
+
+/// A VLSM plan: each host count gets the smallest subnet that holds it (IPv4 adds the network
+/// and broadcast addresses), biggest first, packed from the start of `net`. Gives (index in
+/// `needs`, hosts asked, subnet) in address order, or an error naming the first that does not fit.
+pub fn vlsm(net: &Net, needs: &[u128]) -> Result<Vec<(usize, u128, Net)>, String> {
+    let w = net.width() as u32;
+    let mut order: Vec<(usize, u128, u32)> = Vec::new();
+    for (i, &n) in needs.iter().enumerate() {
+        let want = if net.v6() { Some(n) } else { n.checked_add(2) };
+        // Bits for `want` addresses: ceil(log2(want)); u128::MAX + 2 has no answer.
+        let bits = want.map(|x| if x <= 1 { 0 } else { 128 - (x - 1).leading_zeros() });
+        match bits {
+            Some(b) if b <= net.host_bits() as u32 => order.push((i, n, b)),
+            _ => return Err(tf(format!("{} host không vừa trong {}", group_digits(n), net.cidr()))),
+        }
+    }
+    // Biggest first: each block then starts on a boundary of its own size.
+    order.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let end = ip_to_u128(net.last());
+    let mut cur = Some(ip_to_u128(net.network()));
+    let mut out = Vec::new();
+    for (i, n, b) in order {
+        let size_m1 = if b >= 128 { u128::MAX } else { (1u128 << b) - 1 };
+        let start = match cur {
+            Some(c) if c.checked_add(size_m1).is_some_and(|last| last <= end) => c,
+            _ => return Err(tf(format!("Hết chỗ trong {} khi cấp mạng cho {} host", net.cidr(), group_digits(n)))),
+        };
+        out.push((i, n, Net { addr: u128_to_ip(start, net.v6()), prefix: (w - b) as u8 }));
+        cur = (start + size_m1).checked_add(1);
+    }
+    Ok(out)
 }
 
 // ---------- HTTP status codes ----------
@@ -1056,6 +1130,7 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
     if let Some(i) = rest.find("://") {
         let sc = &rest[..i];
         if sc.is_empty() || !sc.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !sc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            let sc = clip(sc, 40);
             return Err(tf(format!("'{sc}' không phải scheme hợp lệ")));
         }
         u.scheme = sc.to_ascii_lowercase();
@@ -1097,8 +1172,12 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
         let (h, tail) = r.split_once(']').ok_or_else(|| t("Thiếu dấu ] sau địa chỉ IPv6").to_string())?;
         u.host = h.to_string();
         if let Some(p) = tail.strip_prefix(':') {
-            u.port = Some(p.parse().map_err(|_| tf(format!("'{p}' không phải cổng hợp lệ")))?);
+            u.port = Some(p.parse().map_err(|_| {
+                let p = clip(p, 30);
+                tf(format!("'{p}' không phải cổng hợp lệ"))
+            })?);
         } else if !tail.is_empty() {
+            let tail = clip(tail, 30);
             return Err(tf(format!("Thừa '{tail}' sau địa chỉ IPv6")));
         }
     } else {
@@ -1106,7 +1185,10 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
             Some((h, p)) if !h.contains(':') => {
                 u.host = h.to_string();
                 if !p.is_empty() {
-                    u.port = Some(p.parse().map_err(|_| tf(format!("'{p}' không phải cổng hợp lệ")))?);
+                    u.port = Some(p.parse().map_err(|_| {
+                        let p = clip(p, 30);
+                        tf(format!("'{p}' không phải cổng hợp lệ"))
+                    })?);
                 }
             }
             Some(_) => u.host = hostport.to_string(),
@@ -1214,7 +1296,7 @@ pub fn punycode_encode(label: &str) -> Option<String> {
                 h += 1;
             }
         }
-        delta += 1;
+        delta = delta.checked_add(1)?;
         n += 1;
     }
     Some(out)
@@ -1418,6 +1500,8 @@ struct Saved {
     merge: String,
     url: String,
     http_q: String,
+    /// The host counts of the VLSM plan on the CIDR tab ("50, 20, 10").
+    vlsm: String,
 }
 
 impl Default for Saved {
@@ -1439,6 +1523,7 @@ impl Default for Saved {
             merge: String::new(),
             url: String::new(),
             http_q: String::new(),
+            vlsm: String::new(),
         }
     }
 }
@@ -1870,12 +1955,12 @@ pub struct State {
     /// The merge list before "clear" or "replace with result", for undo.
     merge_undo: Option<String>,
     /// The merge tab's result for the list as it was last read: (list, networks, errors, merged,
-/// how many blocks were excluded with "!").
+    /// how many blocks were excluded with "!", entries inside another entry).
     /// A pasted list of many thousand lines is parsed once, not on every frame.
     merge_cache: Option<MergeCache>,
 }
 
-type MergeCache = (String, Arc<(Vec<Net>, Vec<String>, Vec<Net>, usize)>);
+type MergeCache = (String, Arc<(Vec<Net>, Vec<String>, Vec<Net>, usize, Vec<(Net, Net)>)>);
 
 impl Default for State {
     fn default() -> Self {
@@ -1928,6 +2013,20 @@ fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::
             .align(egui::Align2::LEFT_CENTER)
             .hint_text(hint),
     )
+}
+
+/// The width `kit::btn` gives a button with an icon and `label`.
+fn btn_w(ui: &egui::Ui, label: &str) -> f32 {
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), Color32::WHITE).size().x);
+    tw + 15.0 + 7.0 + 24.0
+}
+
+/// In a `horizontal_wrapped` header: starts a new row when the right-aligned buttons that follow
+/// (`need` px) would not fit, so they do not slide over the title and badges.
+fn wrap_if_narrow(ui: &mut egui::Ui, need: f32) {
+    if ui.available_width() < need {
+        ui.end_row();
+    }
 }
 
 fn enter(ui: &egui::Ui, r: &egui::Response) -> bool {
@@ -2084,17 +2183,17 @@ impl State {
                     if kit::seg(ui, p, &mut self.s.tab, &items) {
                         self.focus_once = true;
                     }
-                    // Ctrl+1…7 switch tabs while no text field has the focus.
-                    if !ctx.text_edit_focused() {
-                        let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7];
-                        for (k, (tab, _)) in keys.iter().zip(items.iter()) {
-                            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, *k)) {
-                                self.s.tab = *tab;
-                                self.focus_once = true;
-                            }
+                    // Alt+1…7 switch tabs, also from a text field (each tab focuses its field, so a
+                    // "no field focused" rule made the keys work once). Ctrl+digits belong to the
+                    // app's tool switcher, which used to switch away at the same time.
+                    let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7];
+                    for (k, (tab, _)) in keys.iter().zip(items.iter()) {
+                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, *k)) {
+                            self.s.tab = *tab;
+                            self.focus_once = true;
                         }
                     }
-                    crate::icons::show(ui, "keyboard", 15.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+1…7: chuyển thẻ\nEnter trong ô nhập: chạy\nEsc: huỷ tra DNS / dừng kiểm tra cổng\nAlt+↑ / Alt+↓: mạng liền trước / kế tiếp (thẻ IP / CIDR)\nTra DNS và kiểm tra cổng chỉ chạy khi bạn bấm."));
+                    crate::icons::show(ui, "keyboard", 15.0, p.fg3).on_hover_text(t("Phím tắt:\nAlt+1…7: chuyển thẻ\nEnter trong ô nhập: chạy\nEsc: huỷ tra DNS / dừng kiểm tra cổng / xoá ô tìm mã HTTP\nAlt+↑ / Alt+↓: mạng liền trước / kế tiếp (thẻ IP / CIDR)\nTra DNS và kiểm tra cổng chỉ chạy khi bạn bấm."));
                 });
             });
             ui.add_space(3.0);
@@ -2230,6 +2329,7 @@ impl State {
                 egui::Frame::new().fill(col.gamma_multiply(0.15)).corner_radius(9).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
                     ui.label(RichText::new(label).size(11.5).color(col));
                 });
+                wrap_if_narrow(ui, 3.0 * 24.0 + 3.0 * ui.spacing().item_spacing.x);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for (n, icon, tip) in [(next, "arrow-down", t("Mạng kế tiếp cùng cỡ (Alt+↓)")), (prev, "arrow-up", t("Mạng liền trước cùng cỡ (Alt+↑)"))] {
                         let r = ui.add_enabled_ui(n.is_some(), |ui| kit::icon_btn(ui, p, icon, tip)).inner;
@@ -2344,8 +2444,9 @@ impl State {
             }
             let shown = count.map(|c| c.min(MAX_SPLIT_ROWS as u128)).unwrap_or(MAX_SPLIT_ROWS as u128) as usize;
             let rows: Vec<Net> = (0..shown as u128).map(|i| net.subnet(np, i)).collect();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(info).size(12.5).color(p.fg2));
+                wrap_if_narrow(ui, btn_w(ui, t("Sao chép danh sách")) + 4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, rows.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
@@ -2375,6 +2476,62 @@ impl State {
                 hint(ui, p, &tf(format!("Hiện {shown} mạng con đầu.")));
             }
         });
+
+        // VLSM: subnets sized to host counts.
+        card(ui, p, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                title(ui, t("Chia theo số host (VLSM)"));
+                ui.label(RichText::new(t("số host từng mạng con, ví dụ 50, 20, 10")).size(11.5).color(p.fg3));
+            });
+            field(ui, &mut self.s.vlsm, "50, 20, 10, 2", ui.available_width().min(320.0));
+            if self.s.vlsm.trim().is_empty() {
+                return;
+            }
+            let plan = parse_host_counts(&self.s.vlsm).and_then(|needs| vlsm(&net, &needs));
+            let plan = match plan {
+                Ok(v) => v,
+                Err(e) => {
+                    ui.label(RichText::new(e).color(red(p)));
+                    return;
+                }
+            };
+            let used: u128 = plan.iter().map(|x| x.2.total().unwrap_or(0)).fold(0u128, |a, b| a.saturating_add(b));
+            let free = net.total().map(|all| all.saturating_sub(used));
+            let rows_text = || plan.iter().map(|(i, n, s)| format!("{}\t{n}\t{}\t{} – {}", i + 1, s.cidr(), s.first_host(), s.last_host())).collect::<Vec<_>>().join("\n");
+            ui.horizontal_wrapped(|ui| {
+                let info = match free {
+                    Some(f) => tf(format!("{} mạng con, còn trống {} địa chỉ", plan.len(), group_digits(f))),
+                    None => tf(format!("{} mạng con", plan.len())),
+                };
+                ui.label(RichText::new(info).size(12.5).color(p.fg2));
+                wrap_if_narrow(ui, btn_w(ui, t("Sao chép bảng")) + 4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "table", t("Sao chép bảng")).on_hover_text(t("Sao chép dạng bảng (TSV), dán được vào Excel")).clicked() {
+                        copy(ctx, rows_text());
+                    }
+                });
+            });
+            egui::Grid::new("tb-net-vlsm").striped(true).num_columns(4).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                for h in ["#", t("Cần"), t("Mạng"), t("Dải host")] {
+                    ui.label(RichText::new(h).size(12.0).color(p.fg3));
+                }
+                ui.end_row();
+                for (i, n, s) in &plan {
+                    ui.label(RichText::new((i + 1).to_string()).size(12.0).color(p.fg3));
+                    let room = fmt_count(s.hosts(), s.host_bits());
+                    ui.label(RichText::new(group_digits(*n)).size(12.0).color(p.fg2)).on_hover_text(tf(format!("Dùng được {room} host")));
+                    let c = ui.add(egui::Label::new(RichText::new(s.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
+                    if c.clicked() {
+                        copy(ctx, s.cidr());
+                    }
+                    ui.label(RichText::new(format!("{} – {}", s.first_host(), s.last_host())).monospace().color(p.fg2));
+                    ui.end_row();
+                }
+            });
+            if !net.v6() {
+                hint(ui, p, t("Mỗi mạng IPv4 cộng thêm địa chỉ mạng và broadcast rồi làm tròn lên lũy thừa của 2; mạng lớn được cấp trước để không lệch ranh giới."));
+            }
+        });
     }
 
     /// An address range typed in the CIDR field: the CIDR blocks that cover it exactly.
@@ -2395,6 +2552,7 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 title(ui, t("Khoảng địa chỉ"));
                 kit::badge(ui, p, if v6 { "IPv6" } else { "IPv4" });
+                wrap_if_narrow(ui, btn_w(ui, t("Sao chép danh sách")) + 4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, blocks.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
@@ -2436,6 +2594,8 @@ impl State {
         // as "xn--bcher-kva.example".
         push_recent(&mut self.s.recent_dns, &host);
         let host = resolver_host(&host);
+        // A cancelled lookup must not leave the answer for the previous name on show.
+        self.dns = None;
         let (tx, rx) = mpsc::channel();
         let (h, cx) = (host.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -2504,6 +2664,7 @@ impl State {
                     kit::badge(ui, p, &format!("AAAA {}", r.addrs.len() - v4));
                 }
                 if !r.addrs.is_empty() {
+                    wrap_if_narrow(ui, btn_w(ui, t("Sao chép tất cả")) + 4.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if kit::btn(ui, p, "copy", t("Sao chép tất cả")).clicked() {
                             copy(ctx, r.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join("\n"));
@@ -2667,8 +2828,9 @@ impl State {
                 let what = if cancelled { t("Đã dừng") } else { t("Xong") };
                 ui.label(RichText::new(tf(format!("{what}: {done} / {} cổng trong {:.1} s", rows.len(), elapsed.as_secs_f32()))).size(12.0).color(p.fg3));
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.s.open_only, t("Chỉ hiện cổng mở"));
+                wrap_if_narrow(ui, btn_w(ui, t("Sao chép bảng")) + btn_w(ui, t("Sao chép cổng mở")) + 12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if done > 0 && kit::btn(ui, p, "table", t("Sao chép bảng")).on_hover_text(t("Sao chép toàn bộ kết quả dạng bảng (TSV), dán được vào Excel")).clicked() {
                         copy(ctx, ports_tsv(&host, ip, &rows, cancelled));
@@ -2715,8 +2877,9 @@ impl State {
 
     fn merge_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 title(ui, t("Danh sách mạng"));
+                wrap_if_narrow(ui, 30.0 + btn_w(ui, t("Ví dụ")) + btn_w(ui, t("Hoàn tác")) + 16.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.s.merge.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá danh sách")).clicked() {
                         self.merge_undo = Some(std::mem::take(&mut self.s.merge));
@@ -2761,12 +2924,13 @@ impl State {
             _ => {
                 let (nets, minus, errs) = parse_net_list_ex(&self.s.merge);
                 let merged = if minus.is_empty() { merge_nets(&nets) } else { exclude_nets(&nets, &minus) };
-                let r = Arc::new((nets, errs, merged, minus.len()));
+                let ov = overlaps(&nets);
+                let r = Arc::new((nets, errs, merged, minus.len(), ov));
                 self.merge_cache = Some((self.s.merge.clone(), r.clone()));
                 r
             }
         };
-        let (nets, errs, merged, excluded) = (&cached.0, &cached.1, &cached.2, cached.3);
+        let (nets, errs, merged, excluded, ov) = (&cached.0, &cached.1, &cached.2, cached.3, &cached.4);
         if !errs.is_empty() {
             card(ui, p, |ui| {
                 ui.label(RichText::new(tf(format!("{} dòng không đọc được", errs.len()))).color(red(p)));
@@ -2776,6 +2940,22 @@ impl State {
                 if errs.len() > 6 {
                     hint(ui, p, &tf(format!("… và {} dòng nữa", errs.len() - 6)));
                 }
+            });
+        }
+        if !ov.is_empty() {
+            card(ui, p, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    crate::icons::show(ui, "alert", 15.0, amber(p));
+                    ui.label(RichText::new(tf(format!("{} mạng nằm trong mạng khác hoặc lặp lại", ov.len()))).color(amber(p)));
+                });
+                for (inner, outer) in ov.iter().take(6) {
+                    let msg = if inner == outer { tf(format!("{} lặp lại", inner.cidr())) } else { tf(format!("{} nằm trong {}", inner.cidr(), outer.cidr())) };
+                    ui.add(egui::Label::new(RichText::new(&msg).monospace().size(12.0).color(p.fg2)).truncate()).on_hover_text(&msg);
+                }
+                if ov.len() > 6 {
+                    hint(ui, p, &tf(format!("… và {} mạng nữa", ov.len() - 6)));
+                }
+                hint(ui, p, t("Thường là tuyến hoặc luật tường lửa thừa; kết quả gộp bên dưới đã bỏ chúng."));
             });
         }
         if nets.is_empty() {
@@ -2788,6 +2968,7 @@ impl State {
                 if excluded > 0 {
                     ui.label(RichText::new(tf(format!("(đã trừ {excluded} khối)"))).size(12.0).color(amber(p)));
                 }
+                wrap_if_narrow(ui, btn_w(ui, t("Sao chép danh sách")) + btn_w(ui, t("Thay danh sách")) + 12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
@@ -2895,6 +3076,14 @@ impl State {
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 title(ui, t("Các phần"));
+                let mut need = 4.0;
+                if has_host {
+                    need += btn_w(ui, t("Kiểm tra cổng…")) + btn_w(ui, t("Tra DNS")) + 16.0;
+                }
+                if clean.is_some() {
+                    need += btn_w(ui, t("Link sạch")) + 8.0;
+                }
+                wrap_if_narrow(ui, need);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if has_host {
                         go_port = kit::btn(ui, p, "zap", t("Kiểm tra cổng…")).on_hover_text(t("Điền sẵn sang thẻ Kiểm tra cổng; chỉ chạy khi bạn bấm Kiểm tra")).clicked();
@@ -2968,7 +3157,9 @@ impl State {
             if self.focus_once {
                 r.request_focus();
             }
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // egui drops the focus on Escape before the field is drawn, so has_focus() is
+            // already false in that frame: lost_focus() is what sees the key.
+            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.s.http_q.clear();
             }
             if !self.s.http_q.is_empty() && kit::btn(ui, p, "close", "").on_hover_text(t("Xoá (Esc)")).clicked() {
@@ -3077,7 +3268,7 @@ impl State {
                                 Some(pfx) => format!("{ip}/{pfx}"),
                                 None => ip.clone(),
                             };
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.set_min_height(26.0);
                                 let lw = (ui.available_width() * 0.34).clamp(88.0, 170.0);
                                 ui.allocate_ui_with_layout(egui::vec2(lw, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3088,6 +3279,7 @@ impl State {
                                 if let Ok(ipa) = ip.parse::<IpAddr>() {
                                     ui.label(RichText::new(classify(ipa).label()).size(11.5).color(p.fg3));
                                 }
+                                wrap_if_narrow(ui, 2.0 * 24.0 + 2.0 * ui.spacing().item_spacing.x);
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                                         copy(ctx, ip.clone());
@@ -3112,7 +3304,7 @@ impl State {
                 }
             }
         }
-        hint(ui, p, t("Danh sách lấy từ GetAdaptersInfo nên chỉ có IPv4. IPv6 của từng card cần GetAdaptersAddresses, mà bản build này chưa bật tính năng Win32_Networking_WinSock và Win32_NetworkManagement_Ndis của crate windows."));
+        hint(ui, p, t("Chỉ liệt kê địa chỉ IPv4 của từng card (theo GetAdaptersInfo của Windows); IPv6 ra Internet ở khung trên."));
         if let Some(c) = open_cidr {
             push_recent(&mut self.s.recent_cidr, &c);
             self.s.cidr = c;
@@ -3688,5 +3880,42 @@ mod tests {
         assert_eq!(s.lines().count(), net_rows(&n("192.168.1.77/24")).len() + 1);
         assert_eq!(resolver_host("Bücher.example"), "xn--bcher-kva.example");
         assert_eq!(resolver_host("Example.com"), "Example.com");
+    }
+
+    #[test]
+    fn vlsm_plans() {
+        let plan = |net: &str, needs: &[u128]| vlsm(&n(net), needs).map(|v| v.into_iter().map(|(i, k, s)| (i, k, s.cidr())).collect::<Vec<_>>());
+        assert_eq!(plan("192.168.1.0/24", &[50, 20, 10, 2]), Ok(vec![(0, 50, "192.168.1.0/26".to_string()), (1, 20, "192.168.1.64/27".into()), (2, 10, "192.168.1.96/28".into()), (3, 2, "192.168.1.112/30".into())]));
+        assert_eq!(plan("192.168.1.0/24", &[2, 50]), Ok(vec![(1, 50, "192.168.1.0/26".to_string()), (0, 2, "192.168.1.64/30".into())]));
+        assert_eq!(plan("192.168.1.0/24", &[126, 126]), Ok(vec![(0, 126, "192.168.1.0/25".to_string()), (1, 126, "192.168.1.128/25".into())]));
+        assert!(plan("192.168.1.0/24", &[126, 126, 1]).unwrap_err().contains("Hết chỗ"));
+        assert!(plan("192.168.1.0/24", &[300]).unwrap_err().contains("không vừa"));
+        assert_eq!(plan("192.168.1.0/24", &[254]), Ok(vec![(0, 254, "192.168.1.0/24".to_string())]));
+        assert_eq!(plan("10.1.2.3/24", &[1]), Ok(vec![(0, 1, "10.1.2.0/30".to_string())]));
+        assert_eq!(plan("2001:db8::/64", &[1, 1u128 << 63]), Ok(vec![(1, 1u128 << 63, "2001:db8::/65".to_string()), (0, 1, "2001:db8:0:0:8000::/128".into())]));
+        assert_eq!(plan("::/0", &[u128::MAX]), Ok(vec![(0, u128::MAX, "::/0".to_string())]));
+        assert!(plan("::/0", &[u128::MAX, 1]).is_err());
+        assert!(plan("0.0.0.0/0", &[u128::MAX]).is_err());
+        assert!(plan("10.0.0.1", &[1]).is_err());
+    }
+    #[test]
+    fn host_counts() {
+        assert_eq!(parse_host_counts("50, 20 10;2"), Ok(vec![50, 20, 10, 2]));
+        assert!(parse_host_counts("0").is_err());
+        assert!(parse_host_counts("abc").is_err());
+        assert!(parse_host_counts(" ").is_err());
+        assert!(parse_host_counts(&"1 ".repeat(257)).is_err());
+        assert_eq!(parse_host_counts(&"1 ".repeat(256)).map(|v| v.len()), Ok(256));
+        assert!(parse_host_counts(&"x".repeat(500)).unwrap_err().chars().count() < 80);
+    }
+    #[test]
+    fn overlapping_entries_and_clipped_errors() {
+        let v: Vec<Net> = ["10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "192.168.0.0/24", "10.1.0.5/16", "11.0.0.0/8", "::/0"].iter().map(|s| n(s)).collect();
+        let o: Vec<(String, String)> = overlaps(&v).into_iter().map(|(a, b)| (a.cidr(), b.cidr())).collect();
+        assert_eq!(o, vec![("10.1.0.0/16".to_string(), "10.0.0.0/8".to_string()), ("10.1.0.0/16".into(), "10.1.0.0/16".into()), ("10.1.2.0/24".into(), "10.1.0.0/16".into())]);
+        assert!(overlaps(&[n("10.0.0.0/25"), n("10.0.0.128/25"), n("::1")]).is_empty());
+        assert!(parse_ports(&"9".repeat(1000)).unwrap_err().chars().count() < 80);
+        assert!(parse_url(&format!("http://a.com:{}", "x".repeat(1000))).unwrap_err().chars().count() < 80);
+        assert!(parse_url(&format!("{}://a.com", "é".repeat(1000))).unwrap_err().chars().count() < 80);
     }
 }
