@@ -276,11 +276,19 @@ pub fn is_write(sql: &str, engine: &str) -> bool {
     if is_mongo(engine) {
         return range_texts(sql, &mongo_ranges(sql)).iter().any(|s| mongo_write(s));
     }
-    let (s, open) = strip_open(sql, engine);
-    open || s.split(';').any(|st| {
-        let words: Vec<String> = st.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-        words_write(&words)
-    })
+    // The statements as they are sent (a routine body or a `DELIMITER //` script stays whole),
+    // each also cut at every `;` of its code, so a `/*! …; DROP … */` part is judged too.
+    let (_, open) = strip_open(sql, engine);
+    let (ranges, open2) = split(sql, engine);
+    let c: Vec<char> = sql.chars().collect();
+    open || open2
+        || ranges.iter().any(|&(a, b)| {
+            strip(&c[a..b].iter().collect::<String>(), engine).split(';').any(|st| {
+                let words: Vec<String> = st.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+                // SQLite `PRAGMA foreign_keys = OFF` changes the database; `PRAGMA table_info(t)` reads.
+                words_write(&words) || words.first().is_some_and(|w| w == "pragma") && st.contains('=')
+            })
+        })
 }
 
 /// `is_write` for one statement, as lower-case words without strings and comments.
@@ -307,6 +315,16 @@ fn words_write(words: &[String]) -> bool {
     if words.iter().any(|w| w == "into") {
         return true;
     }
+    // MySQL SET GLOBAL / PERSIST changes the server for everyone, SET PASSWORD an account; a
+    // plain SET only the session.
+    if first == "set" && words.get(1).is_some_and(|w| matches!(w.as_str(), "global" | "persist" | "persist_only" | "password")) {
+        return true;
+    }
+    // PostgreSQL functions that act when selected: end sessions, move sequences, files.
+    const ACTS: [&str; 11] = ["pg_terminate_backend", "pg_cancel_backend", "setval", "nextval", "pg_reload_conf", "lo_unlink", "lo_import", "lo_export", "pg_drop_replication_slot", "pg_switch_wal", "dblink_exec"];
+    if words.iter().any(|w| ACTS.contains(&w.as_str())) {
+        return true;
+    }
     // WITH … (DELETE|UPDATE|INSERT|MERGE) counts too.
     W.contains(&first) || (first == "with" && words.iter().any(|w| matches!(w.as_str(), "delete" | "update" | "insert" | "merge")))
 }
@@ -321,6 +339,8 @@ fn is_mongo(engine: &str) -> bool {
 const MONGO_DELETE_ALL: &str = "deleteMany / remove với bộ lọc rỗng: xoá mọi document";
 /// Reason of a Mongo updateMany that matches every document.
 const MONGO_UPDATE_ALL: &str = "updateMany với bộ lọc rỗng: sửa mọi document";
+/// Reason of a command that stops the server (SQL SHUTDOWN, Redis SHUTDOWN, Mongo shutdownServer).
+const SHUTDOWN: &str = "SHUTDOWN dừng máy chủ";
 
 /// The texts of char ranges of `s`.
 fn range_texts(s: &str, ranges: &[(usize, usize)]) -> Vec<String> {
@@ -547,15 +567,20 @@ fn mongo_write(st: &str) -> bool {
 /// updateMany that matches every document.
 fn mongo_danger(st: &str) -> Option<&'static str> {
     const DROP: &str = "DROP không hoàn tác được";
-    let drop_cmd = |d: &str| matches!(mongo_cmd_key(d).as_deref(), Some("drop" | "dropdatabase"));
+    let cmd = |d: &str| match mongo_cmd_key(d).as_deref() {
+        Some("drop" | "dropdatabase") => Some(DROP),
+        Some("shutdown") => Some(SHUTDOWN),
+        _ => None,
+    };
     let t = st.trim();
     if t.starts_with('{') {
-        return drop_cmd(t).then_some(DROP);
+        return cmd(t);
     }
     for (m, a) in mongo_calls(t) {
         match m.to_lowercase().as_str() {
             "drop" | "dropdatabase" => return Some(DROP),
-            "runcommand" | "admincommand" if drop_cmd(&js_first_arg(&a)) => return Some(DROP),
+            "shutdownserver" => return Some(SHUTDOWN),
+            "runcommand" | "admincommand" if cmd(&js_first_arg(&a)).is_some() => return cmd(&js_first_arg(&a)),
             "deletemany" | "remove" if empty_filter(&a) => return Some(MONGO_DELETE_ALL),
             "updatemany" if empty_filter(&a) => return Some(MONGO_UPDATE_ALL),
             _ => {}
@@ -648,34 +673,107 @@ fn trim_range(c: &[char], mut a: usize, mut b: usize, engine: &str) -> Option<(u
 /// Statements of a script (see `statements`) and whether a quote is left open at the end.
 fn split(sql: &str, engine: &str) -> (Vec<(usize, usize)>, bool) {
     let c: Vec<char> = sql.chars().collect();
-    let n = c.len();
     let mut out = vec![];
-    let (mut start, mut i, mut open) = (0, 0, false);
+    let (mut from, mut blocks) = (0, true);
+    loop {
+        match split_scan(&c, from, engine, blocks, &mut out) {
+            Ok(open) => return (out, open),
+            // A routine whose BEGIN never closes: read again from its start on plain `;`, so a
+            // statement after it (a DROP) is never hidden inside it.
+            Err(start) => (from, blocks) = (start, false),
+        }
+    }
+}
+
+/// PostgreSQL reads `$tag$ … $tag$` bodies; elsewhere `$a$` is a name (MySQL) or a parameter
+/// (SQLite), and reading it as a body would hide the statements after it.
+fn dollar_quotes(engine: &str) -> bool {
+    engine.starts_with("postgres") || engine.is_empty()
+}
+
+/// The end (exclusive) of the word (letters, digits, `_`) starting at `c[i]`.
+fn word_end(c: &[char], i: usize) -> usize {
+    i + c[i.min(c.len())..].iter().take_while(|x| x.is_alphanumeric() || **x == '_').count()
+}
+
+/// The word starting at `c[i]`, lower case.
+fn word_at(c: &[char], i: usize) -> String {
+    c[i.min(c.len())..word_end(c, i)].iter().collect::<String>().to_lowercase()
+}
+
+/// Scans `c` from `from` (a statement start) and pushes the statements' ranges: `Ok(quote left
+/// open)` at the end, or `Err(start)` when `blocks` and the last statement is a routine whose
+/// BEGIN … END never closes. With `blocks`, a CREATE PROCEDURE / FUNCTION / TRIGGER / EVENT keeps
+/// the `;` of its BEGIN … END body (MySQL routines, SQLite triggers, PostgreSQL BEGIN ATOMIC).
+/// MySQL scripts may also change the statement end with the client command `DELIMITER //`; those
+/// lines are no statements.
+fn split_scan(c: &[char], from: usize, engine: &str, blocks: bool, out: &mut Vec<(usize, usize)>) -> Result<bool, usize> {
+    let n = c.len();
+    let ident = |x: char| x.is_alphanumeric() || x == '_';
+    let (mut start, mut i, mut open) = (from, from, false);
+    let mut delim: Vec<char> = vec![';'];
+    // The statement so far: code seen (a DELIMITER line must come first), words read, a `(`
+    // seen, it is a routine, and the BEGIN / CASE … END depth of its body.
+    let (mut code, mut words, mut paren, mut routine, mut depth) = (false, 0usize, false, false, 0i32);
+    let mut create = false;
     while i < n {
         let ch = c[i];
-        if dash_comment(&c, i, engine) || hash_comment(&c, i, engine) {
+        if dash_comment(c, i, engine) || hash_comment(c, i, engine) {
             while i < n && c[i] != '\n' {
                 i += 1;
             }
-        } else if ch == '/' && c.get(i + 1) == Some(&'*') {
+            continue;
+        }
+        if ch == '/' && c.get(i + 1) == Some(&'*') {
             i += 2;
             while i < n && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
                 i += 1;
             }
             i += 2;
-        } else if ch == '\'' || ch == '"' || ch == '`' {
-            match quote_end(&c, i, engine) {
+            continue;
+        }
+        if bs_escapes(engine) && !code && matches!(ch, 'd' | 'D') && word_at(c, i) == "delimiter" && c.get(word_end(c, i)).is_some_and(|x| *x == ' ' || *x == '\t') {
+            // `DELIMITER //`: a command of the mysql client, never sent to the server.
+            let mut j = word_end(c, i);
+            while j < n && (c[j] == ' ' || c[j] == '\t') {
+                j += 1;
+            }
+            let mut k = j;
+            while k < n && !c[k].is_whitespace() {
+                k += 1;
+            }
+            if k > j {
+                delim = c[j..k].to_vec();
+            }
+            while k < n && c[k] != '\n' {
+                k += 1;
+            }
+            (i, start) = (k, k);
+            continue;
+        }
+        let end = if delim == [';'] { ch == ';' && depth == 0 } else { c[i..].starts_with(&delim) };
+        if end {
+            out.extend(trim_range(c, start, i, engine));
+            i += delim.len();
+            start = i;
+            (code, words, paren, routine, depth, create) = (false, 0, false, false, 0, false);
+            continue;
+        }
+        if !ch.is_whitespace() {
+            code = true;
+        }
+        if ch == '\'' || ch == '"' || ch == '`' {
+            match quote_end(c, i, engine) {
                 Some(e) => i = e,
                 None => {
                     open = true;
                     i = n;
                 }
             }
-        } else if ch == '$' && !bs_escapes(engine) && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) {
-            // `$$ … $$` or `$body$ … $body$`, but not a `$1` parameter. Not in MySQL, where `$a$`
-            // is a plain name: reading it as a body would hide the statements after it.
+        } else if ch == '$' && dollar_quotes(engine) && (i == 0 || !ident(c[i - 1])) {
+            // `$$ … $$` or `$body$ … $body$`, but not a `$1` parameter.
             let mut j = i + 1;
-            while j < n && (c[j].is_alphanumeric() || c[j] == '_') {
+            while j < n && ident(c[j]) {
                 j += 1;
             }
             if j < n && c[j] == '$' && !c.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
@@ -688,22 +786,62 @@ fn split(sql: &str, engine: &str) -> (Vec<(usize, usize)>, bool) {
             } else {
                 i += 1;
             }
-        } else if ch == ';' {
-            out.extend(trim_range(&c, start, i, engine));
-            i += 1;
-            start = i;
+        } else if ident(ch) && (i == 0 || !ident(c[i - 1])) {
+            let w = word_at(c, i);
+            let mut j = word_end(c, i);
+            // `new.end` is a column, not the end of a block.
+            let named = i > 0 && c[i - 1] == '.';
+            if blocks && delim == [';'] && !named {
+                if words == 0 {
+                    create = w == "create";
+                } else if create && !routine && !paren && words < 8 && matches!(w.as_str(), "procedure" | "function" | "trigger" | "event") {
+                    routine = true;
+                } else if matches!(w.as_str(), "as" | "select" | "on") {
+                    create &= routine;
+                }
+                if routine {
+                    match w.as_str() {
+                        "begin" | "case" => depth += 1,
+                        "end" => {
+                            let mut k = j;
+                            while k < n && c[k].is_whitespace() {
+                                k += 1;
+                            }
+                            let next = if k < n { word_at(c, k) } else { String::new() };
+                            // END IF / LOOP / WHILE / REPEAT close blocks that were not counted.
+                            if !matches!(next.as_str(), "if" | "loop" | "while" | "repeat" | "for") {
+                                depth = (depth - 1).max(0);
+                                if next == "case" {
+                                    j = word_end(c, k);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            words += 1;
+            i = j;
         } else {
+            if ch == '(' {
+                paren = true;
+            }
             i += 1;
         }
     }
-    out.extend(trim_range(&c, start.min(n), n, engine));
-    (out, open)
+    if blocks && routine && depth > 0 {
+        return Err(start);
+    }
+    out.extend(trim_range(c, start.min(n), n, engine));
+    Ok(open)
 }
 
 /// Char ranges `[start, end)` of the statements of a script, split on `;` outside strings, quoted
 /// names, comments and PostgreSQL `$tag$` bodies, read the way `engine` reads them (backslash
 /// escapes and `#` comments only for MySQL / MariaDB). Trimmed; parts with only comments are
-/// dropped. A quote left open runs to the end. Redis: one command per line; MongoDB: the shell
+/// dropped. A quote left open runs to the end. The BEGIN … END body of a CREATE PROCEDURE /
+/// TRIGGER… stays in its statement, and MySQL `DELIMITER //` lines change the statement end
+/// (see `split_scan`). Redis: one command per line; MongoDB: the shell
 /// statements as Strata splits them (so Ctrl+Enter runs the one at the cursor, not the script).
 pub fn statements(sql: &str, engine: &str) -> Vec<(usize, usize)> {
     if engine == "redis" {
@@ -733,13 +871,21 @@ pub fn statement_at(sql: &str, cursor: usize, engine: &str) -> Option<(usize, us
 }
 
 /// Why running `sql` deserves a confirmation, per risky statement: UPDATE or DELETE without WHERE,
-/// DROP, TRUNCATE, ALTER … DROP, Redis FLUSHALL / FLUSHDB (one command per line), MongoDB drops
+/// DROP, TRUNCATE, ALTER … DROP, SHUTDOWN, EXPLAIN ANALYZE of such an UPDATE / DELETE (it runs),
+/// Redis FLUSHALL / FLUSHDB (one command per line), MongoDB drops
 /// and deleteMany / updateMany with an empty filter, and a quote left open (the script cannot be
 /// split safely, so it is held). Returns (reason, statement); the reasons are Vietnamese source
 /// texts for `i18n::t`.
 pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
     if engine == "redis" {
-        return range_texts(sql, &redis_ranges(sql)).into_iter().filter(|l| matches!(redis_words(l, 1).first().map(String::as_str), Some("flushall" | "flushdb"))).map(|l| ("FLUSH xoá mọi khoá", l)).collect();
+        return range_texts(sql, &redis_ranges(sql))
+            .into_iter()
+            .filter_map(|l| match redis_words(&l, 1).first().map(String::as_str) {
+                Some("flushall" | "flushdb") => Some(("FLUSH xoá mọi khoá", l)),
+                Some("shutdown") => Some((SHUTDOWN, l)),
+                _ => None,
+            })
+            .collect();
     }
     if is_mongo(engine) {
         return range_texts(sql, &mongo_ranges(sql)).into_iter().filter_map(|s| mongo_danger(&s).map(|why| (why, s))).collect();
@@ -770,8 +916,14 @@ pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
                 _ => {}
             }
         }
-        // WITH … AS (…) DELETE: the statement after the CTEs.
-        let k = if top.first().is_some_and(|w| w == "with") { top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")) } else { Some(0) };
+        // WITH … AS (…) DELETE: the statement after the CTEs. EXPLAIN ANALYZE runs the
+        // statement it explains (ANALYZE may sit in `(…)` options, hence every word).
+        let analyze = || strip(&text, engine).split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("analyze") || w.eq_ignore_ascii_case("analyse"));
+        let k = match top.first().map(String::as_str) {
+            Some("with") => top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")),
+            Some("explain") if analyze() => top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")),
+            _ => Some(0),
+        };
         let Some(k) = k.filter(|k| *k < top.len()) else { continue };
         let rest = &top[k + 1..];
         let no_where = !rest.iter().any(|w| w == "where");
@@ -783,6 +935,7 @@ pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
             // Not DROP DEFAULT / NOT NULL / EXPRESSION / IDENTITY, which only change a column.
             "alter" if rest.windows(2).any(|p| p[0] == "drop" && !matches!(p[1].as_str(), "default" | "not" | "expression" | "identity")) => "ALTER … DROP xoá một cột hoặc một khoá",
             "flushall" | "flushdb" => "FLUSH xoá mọi khoá",
+            "shutdown" => SHUTDOWN,
             _ => continue,
         };
         out.push((why, text));
@@ -1514,6 +1667,22 @@ fn dollar_end(c: &[char], i: usize) -> Option<usize> {
     Some(c.len())
 }
 
+/// The delimiter a mysql client `DELIMITER //` line starting at `c[i]` sets: the line holds only
+/// spaces before it, and the word is followed by a space and the new end.
+fn delimiter_line(c: &[char], i: usize) -> Option<String> {
+    // The cheap tests first: this runs at every token.
+    if !matches!(c.get(i), Some('d' | 'D')) || word_at(c, i) != "delimiter" {
+        return None;
+    }
+    let e = word_end(c, i);
+    let line_start = c[..i].iter().rev().take_while(|x| **x != '\n').all(|x| *x == ' ' || *x == '\t');
+    if !line_start || !c.get(e).is_some_and(|x| *x == ' ' || *x == '\t') {
+        return None;
+    }
+    let d: String = c[e..].iter().skip_while(|x| **x == ' ' || **x == '\t').take_while(|x| !x.is_whitespace()).collect();
+    (!d.is_empty()).then_some(d)
+}
+
 /// Tokens of SQL for the formatter, each with whether whitespace came before it in the source.
 /// Strings, quoted names, comments and `$tag$` bodies are kept whole and verbatim.
 fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
@@ -1555,6 +1724,13 @@ fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
             let st = i;
             i = dollar_end(&c, i).unwrap_or(n);
             push(&mut out, Tok::Str(c[st..i].iter().collect()), &mut gap);
+        } else if delimiter_line(&c, i).is_some() {
+            // A mysql client `DELIMITER //` line stays whole, on a line of its own.
+            let st = i;
+            while i < n && c[i] != '\n' {
+                i += 1;
+            }
+            push(&mut out, Tok::Comment(c[st..i].iter().collect::<String>().trim_end().to_string()), &mut gap);
         } else if ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '@' || ch == ':' && c.get(i + 1).is_some_and(|x| x.is_alphabetic()) {
             let st = i;
             i += 1;
@@ -1606,6 +1782,8 @@ pub fn format_sql(sql: &str) -> String {
     let mut clause = String::new();
     let mut i = 0;
     let mut need_space = false;
+    // The statement end set by a mysql client `DELIMITER` line.
+    let mut delim = ";".to_string();
     // Text that would start a comment if written right after `out` (`-` then `-1`, `/` then `*`).
     let would_comment = |out: &str, s: &str| out.ends_with('-') && s.starts_with('-') || out.ends_with('/') && s.starts_with('*');
     let nl = |out: &mut String| {
@@ -1691,6 +1869,14 @@ pub fn format_sql(sql: &str) -> String {
                     out.push(' ');
                 }
                 out.push_str(s);
+                if delim != ";" && *s == delim {
+                    // The end of a statement under `DELIMITER //`.
+                    out.push_str("\n\n");
+                    clause.clear();
+                    need_space = false;
+                    i += 1;
+                    continue;
+                }
                 // A sign (`= -1`, `(-x`): the number follows it directly.
                 let sign = matches!(&toks[i], Tok::Op(o) if o == "-" || o == "+")
                     && match i.checked_sub(1).map(|k| &toks[k]) {
@@ -1699,6 +1885,15 @@ pub fn format_sql(sql: &str) -> String {
                         _ => false,
                     };
                 need_space = !sign;
+            }
+            Tok::Comment(s) if s.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("delimiter")) => {
+                // `DELIMITER //` on a line of its own; the statements after it end with `//`.
+                nl(&mut out);
+                out.push_str(s);
+                out.push('\n');
+                delim = s[9..].split_whitespace().next().unwrap_or(";").to_string();
+                clause.clear();
+                need_space = false;
             }
             Tok::Comment(s) => {
                 if need_space || would_comment(&out, s) {
@@ -1734,6 +1929,11 @@ pub fn format_sql(sql: &str) -> String {
                 } else {
                     need_space = true;
                 }
+            }
+            // Part of a delimiter like `;;`: written as it is, no statement ends here.
+            Tok::Punct(';') if delim.contains(';') && delim != ";" => {
+                out.push(';');
+                need_space = true;
             }
             Tok::Punct(';') => {
                 while out.ends_with(' ') {
@@ -3131,7 +3331,9 @@ fn parse_csv(text: &str, sep: char) -> Sheet {
             } else {
                 cell.push(c);
             }
-        } else if c == '"' && cell.is_empty() {
+        } else if c == '"' && cell.trim().is_empty() {
+            // `a, "b, c"`: the spaces before an opening quote go (as Excel and LibreOffice read it).
+            cell.clear();
             quoted = true;
         } else if c == sep {
             row.push(std::mem::take(&mut cell));
@@ -3204,6 +3406,10 @@ pub fn read_file(path: &std::path::Path) -> Result<Sheet, String> {
                 Ok(v @ Value::Object(_)) => vec![v],
                 _ => text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>().map_err(|e| e.to_string())?,
             };
+            // `[1, 2]` or `["a"]` have no fields to import.
+            if items.iter().any(|it| !it.is_object()) {
+                return Err(crate::i18n::t("File JSON phải là một mảng các object (hoặc mỗi dòng một object)").to_string());
+            }
             let mut columns: Vec<String> = vec![];
             for it in &items {
                 for k in it.as_object().into_iter().flat_map(|o| o.keys()) {
@@ -4248,5 +4454,89 @@ mod tests {
         assert!(p.children[0].children[0].children.is_empty());
         // An empty plan: no steps.
         assert_eq!(plan_stats(&parse_plan("sqlite", &json!({"columns": cols, "rows": []})).unwrap()), (0, 0, 0));
+    }
+
+    #[test]
+    fn routine_bodies_stay_whole() {
+        // SQLite triggers and MySQL routines keep the `;` of their BEGIN … END body.
+        let trg = "create trigger t after insert on a begin update b set n = n + 1; insert into c values (new.x); end; select 1";
+        assert_eq!(texts(trg, "sqlite"), vec!["create trigger t after insert on a begin update b set n = n + 1; insert into c values (new.x); end", "select 1"]);
+        let proc = "CREATE PROCEDURE p(x INT) BEGIN IF x > 0 THEN SELECT CASE WHEN x = 1 THEN 'a' ELSE 'b' END; END IF; CASE x WHEN 2 THEN SELECT 2; END CASE; END; DROP TABLE t";
+        assert_eq!(texts(proc, "mysql").len(), 2);
+        assert_eq!(texts(proc, "mysql")[1], "DROP TABLE t");
+        assert_eq!(dangers(proc, "mysql").len(), 1);
+        // `new.end` is a column; a DEFINER before the kind is read.
+        let t2 = "create definer=`root`@`%` trigger t before update on a for each row begin set new.end = 1; end; select 2";
+        assert_eq!(texts(t2, "mysql").len(), 2);
+        // PostgreSQL BEGIN ATOMIC bodies.
+        assert_eq!(texts("create function f() returns int language sql begin atomic select 1; end; select f()", "postgres").len(), 2);
+        // A transaction and a view with an `event` column are no routines.
+        assert_eq!(texts("begin; update t set a = 1 where id = 1; commit;", "mysql").len(), 3);
+        assert_eq!(texts("create view v as select event, begin from t; select 1", "mysql").len(), 2);
+        // A body never closed: split on every `;` again, so the DROP after it is seen.
+        let open = "create procedure p() begin select 1; drop table t";
+        assert_eq!(texts(open, "mysql"), vec!["create procedure p() begin select 1", "drop table t"]);
+        assert_eq!(dangers(open, "mysql").len(), 1);
+        // Batch runs the routine as one statement.
+        assert_eq!(Batch::new(0, trg, "sqlite").stmts.len(), 2);
+    }
+
+    #[test]
+    fn mysql_delimiter_scripts() {
+        let s = "DELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND//\nDELIMITER ;\nCALL p();\nDROP TABLE t";
+        assert_eq!(texts(s, "mysql"), vec!["CREATE PROCEDURE p()\nBEGIN\n  SELECT 1;\nEND", "CALL p()", "DROP TABLE t"]);
+        assert!(is_write(s, "mysql"));
+        assert_eq!(dangers(s, "mysql").len(), 1);
+        // The DELIMITER line itself is no statement, and does not hide what follows it.
+        assert!(is_write("DELIMITER $$\nDROP TABLE t$$", "mysql"));
+        assert_eq!(dangers("delimiter $$\ndrop table t $$\n", "mysql").len(), 1);
+        assert_eq!(texts("delimiter ;;\nselect 1;; select 2;;", "mysql"), vec!["select 1", "select 2"]);
+        // Only the mysql client has it.
+        assert_eq!(texts("delimiter //\nselect 1", "postgres"), vec!["delimiter //\nselect 1"]);
+        // The formatter keeps those lines whole, on lines of their own.
+        let f = format_sql(s);
+        assert!(f.lines().any(|l| l == "DELIMITER //") && f.lines().any(|l| l == "DELIMITER ;"), "{f}");
+        let st = texts(&f, "mysql");
+        assert_eq!(st.len(), 3, "{f}");
+        assert!(st[0].starts_with("CREATE PROCEDURE p()") && st[0].ends_with("END"), "{f}");
+    }
+
+    #[test]
+    fn more_writes_and_risks() {
+        // SQLite: `$a$` is a parameter, not a body that hides the DROP.
+        let sql = "select $a$; drop table t; select $a$";
+        assert_eq!(texts(sql, "sqlite").len(), 3);
+        assert_eq!(dangers(sql, "sqlite").len(), 1);
+        for (sql, engine) in [("SET GLOBAL read_only = 0", "mysql"), ("select pg_terminate_backend(123)", "postgres"), ("SELECT setval('s', 1)", "postgres"), ("PRAGMA foreign_keys = OFF", "sqlite")] {
+            assert!(is_write(sql, engine), "{sql}");
+        }
+        for (sql, engine) in [("set names utf8mb4", "mysql"), ("SET search_path TO app", "postgres"), ("PRAGMA table_info(t)", "sqlite")] {
+            assert!(!is_write(sql, engine), "{sql}");
+        }
+        // EXPLAIN ANALYZE runs the statement: an UPDATE / DELETE without WHERE is held.
+        let why = |s: &str| dangers(s, "postgres").into_iter().map(|d| d.0).collect::<Vec<_>>();
+        assert_eq!(why("explain analyze delete from t"), vec!["DELETE không có WHERE: xoá mọi dòng"]);
+        assert_eq!(why("EXPLAIN (ANALYZE, BUFFERS) UPDATE t SET a = 1"), vec!["UPDATE không có WHERE: sửa mọi dòng"]);
+        assert!(why("explain delete from t").is_empty());
+        assert!(why("explain analyze select * from t where a for update").is_empty());
+        // Stopping the server.
+        assert_eq!(dangers("shutdown", "mysql")[0].0, SHUTDOWN);
+        assert_eq!(dangers("GET a\nSHUTDOWN NOSAVE", "redis"), vec![(SHUTDOWN, "SHUTDOWN NOSAVE".to_string())]);
+        assert_eq!(dangers("db.shutdownServer()\ndb.adminCommand({shutdown: 1})\ndb.t.find()", "mongodb").len(), 2);
+    }
+
+    #[test]
+    fn import_quotes_and_json_shapes() {
+        // Spaces before an opening quote: the quoted value, comma and all.
+        let s = parse_csv("a,b\n1, \"x, y\"\n", ',');
+        assert_eq!(s.rows[0], vec![json!("1"), json!("x, y")]);
+        let d = scratch_dir("import2");
+        std::fs::write(d.join("n.json"), "[1, 2]").unwrap();
+        assert!(read_file(&d.join("n.json")).is_err());
+        std::fs::write(d.join("o.jsonl"), "{\"a\": 1}\n{\"b\": \"x\"}\n").unwrap();
+        let s = read_file(&d.join("o.jsonl")).unwrap();
+        assert_eq!(s.columns, vec!["a", "b"]);
+        assert_eq!(s.rows[1], vec![Value::Null, json!("x")]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
