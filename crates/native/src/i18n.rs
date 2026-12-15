@@ -7691,6 +7691,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Lọc bảng: orders, user…", "Filter tables: orders, user…"),
             ("đang vẽ", "drawing"),
             ("Sơ đồ chỉ vẽ tối đa 40 bảng: gõ tên để chọn bảng (kèm các bảng nối khoá ngoại)", "The diagram draws at most 40 tables: type names to pick tables (with the tables their foreign keys link)"),
+            ("Tự thử lại sau khoảng {s} s.", "Retrying automatically in about {s} s."),
+            ("Server được bỏ khỏi danh sách cùng mật khẩu và lịch sử lệnh đã lưu. Không có gì thay đổi trên server.", "The server is removed from the list with its saved password and command history. Nothing changes on the server."),
+            ("Lệnh này đã chạy trên server khác", "This command ran on another server"),
+            ("Chạy lại lệnh này", "Run this command again"),
+            ("Tổng của các tiến trình đang hiện (theo bộ lọc)", "Total of the processes shown (by the filter)"),
+            ("Đã tách địa chỉ thành máy chủ, người dùng và cổng.", "Split the address into server, user and port."),
+            ("Có thể dán user@host:port hoặc cả lệnh ssh", "You can paste user@host:port or a whole ssh command"),
         ])
     })
 }
