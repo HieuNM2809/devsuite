@@ -8275,6 +8275,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Công cụ trên thanh bên (kéo hoặc dùng mũi tên để đổi thứ tự):", "Tools on the sidebar (drag, or use the arrows to reorder):"),
             ("Kéo để đổi độ rộng · bấm đúp: chia đều", "Drag to resize · double-click: split evenly"),
             ("Cổng SSH phải từ 1 đến 65535", "SSH port must be between 1 and 65535"),
+            ("Editor: Đảo ngược thứ tự dòng", "Editor: Reverse lines"),
+            ("File: Sao chép đường dẫn của file hiện tại", "File: Copy path of active file"),
+            ("File: Sao chép đường dẫn tương đối của file hiện tại", "File: Copy relative path of active file"),
+            ("Chọn ít nhất hai dòng khác nhau để đảo", "Select at least two different lines to reverse"),
+            ("Tab này chưa được lưu thành file", "This tab has not been saved to a file yet"),
+            ("File có ký tự Windows-1252 không có: đã lưu dạng UTF-8", "The file has characters Windows-1252 lacks: saved as UTF-8"),
         ])
     })
 }
