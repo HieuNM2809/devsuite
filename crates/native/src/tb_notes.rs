@@ -363,12 +363,23 @@ pub(crate) enum UndoAct {
     Close,
 }
 
+/// When the undo bar closes, given the pointer is on it now or not: never within 2 s of the
+/// pointer leaving it, so it does not vanish while the user reaches for "Hoàn tác".
+pub(crate) fn undo_until(until: f64, now: f64, hovered: bool) -> f64 {
+    if hovered {
+        until.max(now + 2.0)
+    } else {
+        until
+    }
+}
+
 /// A small floating bar at the bottom centre of `area` with `msg` and a "Hoàn tác" button, until
-/// egui time `until`. Ctrl+Z undoes too while no text field has the focus (a focused field keeps
-/// its own undo). Shared by the notes, snippets and cheat sheet pages.
-pub(crate) fn undo_bar(ctx: &egui::Context, p: &Palette, area: egui::Rect, key: &str, msg: &str, until: f64) -> UndoAct {
+/// egui time `until` (pushed back while the pointer is on the bar). Ctrl+Z undoes too while no
+/// text field has the focus (a focused field keeps its own undo). Shared by the notes, snippets
+/// and cheat sheet pages.
+pub(crate) fn undo_bar(ctx: &egui::Context, p: &Palette, area: egui::Rect, key: &str, msg: &str, until: &mut f64) -> UndoAct {
     let now = ctx.input(|i| i.time);
-    if now >= until {
+    if now >= *until {
         return UndoAct::Close;
     }
     let mut act = UndoAct::Keep;
@@ -376,12 +387,18 @@ pub(crate) fn undo_bar(ctx: &egui::Context, p: &Palette, area: egui::Rect, key: 
         act = UndoAct::Undo;
     }
     let text_w = (area.width() - 200.0).clamp(80.0, 380.0);
-    egui::Area::new(egui::Id::NULL.with(("tb-undo-bar", key)))
+    let shown_bar = egui::Area::new(egui::Id::NULL.with(("tb-undo-bar", key)))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(area.center().x, area.bottom() - 12.0))
         .show(ctx, |ui| {
-            egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin { left: 12, right: 6, top: 5, bottom: 5 }).show(ui, |ui| {
+            egui::Frame::new()
+                .fill(p.bg)
+                .stroke(Stroke::new(1.0, crate::theme::border2(p)))
+                .corner_radius(8)
+                // A shadow lifts the bar off a page of the same colour.
+                .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(if p.dark { 100 } else { 32 }) })
+                .inner_margin(egui::Margin { left: 12, right: 6, top: 5, bottom: 5 }).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let shown = kit::elide(ui, msg, text_w, 13.0);
@@ -398,8 +415,10 @@ pub(crate) fn undo_bar(ctx: &egui::Context, p: &Palette, area: egui::Rect, key: 
                 });
             });
         });
+    let hovered = ctx.pointer_hover_pos().is_some_and(|pos| shown_bar.response.rect.contains(pos));
+    *until = undo_until(*until, now, hovered);
     if act == UndoAct::Keep {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.05)));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((*until - now).max(0.05)));
     }
     act
 }
@@ -486,6 +505,16 @@ pub fn md_file_name(n: &Note) -> String {
     name = name.trim_matches(['.', ' ']).chars().take(80).collect::<String>().trim_end_matches(['.', ' ']).to_string();
     if name.is_empty() {
         name = "ghi-chu".into();
+    }
+    // Windows keeps device names for itself whatever the extension ("Con.md" is the console):
+    // a note titled "Con" (a common Vietnamese word) would fail to export.
+    // Only the part before the first dot counts ("nul.tar", "Con .x"), so "_" goes right after it.
+    let head = name.split('.').next().unwrap_or_default().trim_end().len();
+    let upper = name[..head].to_ascii_uppercase();
+    let device = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) && upper.as_bytes()[3].is_ascii_digit());
+    if device {
+        name.insert(head, '_');
     }
     format!("{name}.md")
 }
@@ -1777,8 +1806,8 @@ impl State {
         ui.allocate_rect(body, Sense::hover());
         self.status_ui(ui, p);
         let asking = self.confirm_empty || self.purge_one.is_some();
-        if let Some((msg, _, until)) = self.undo.as_ref().filter(|_| !asking) {
-            let (msg, until) = (msg.clone(), *until);
+        if let Some((msg, _, until)) = self.undo.as_mut().filter(|_| !asking) {
+            let msg = msg.clone();
             match undo_bar(&ctx, p, body, "notes", &msg, until) {
                 UndoAct::Undo => self.undo_delete(&ctx),
                 UndoAct::Close => self.undo = None,
@@ -2783,6 +2812,13 @@ mod tests {
         assert_eq!(md_file_name(&note("a/b: c?*", "")), "a b c.md");
         assert_eq!(md_file_name(&note("", "")), "ghi-chu.md");
         assert_eq!(md_file_name(&note("...", "")), "ghi-chu.md");
+        // Windows device names get a "_" (a note titled "Con" is common in Vietnamese).
+        assert_eq!(md_file_name(&note("Con", "")), "Con_.md");
+        assert_eq!(md_file_name(&note("nul.tar", "")), "nul_.tar.md");
+        assert_eq!(md_file_name(&note("com1", "")), "com1_.md");
+        assert_eq!(md_file_name(&note("Con mèo", "")), "Con mèo.md");
+        assert_eq!(md_file_name(&note("COM", "")), "COM.md");
+        assert_eq!(md_file_name(&note("Comá", "")), "Comá.md");
         assert_eq!(md_file_name(&note(&"x".repeat(200), "")).chars().count(), 83);
     }
 
@@ -3081,6 +3117,15 @@ mod tests {
         assert_eq!(note_from_markdown("a", "# T\n#một ## hai\nbody"), ("T".to_string(), vec![], "#một ## hai\nbody".to_string()));
         assert_eq!(note_from_markdown("", ""), (String::new(), vec![], String::new()));
         assert_eq!(note_from_markdown("run", "#!/bin/sh\necho"), ("run".to_string(), vec![], "#!/bin/sh\necho".to_string()));
+    }
+
+    #[test]
+    fn undo_bar_stays_while_the_pointer_is_on_it() {
+        assert_eq!(undo_until(10.0, 5.0, false), 10.0);
+        assert_eq!(undo_until(10.0, 5.0, true), 10.0, "never shortened");
+        assert_eq!(undo_until(10.0, 9.5, true), 11.5);
+        // Pointer gone: the pushed-back time stands, then the bar closes.
+        assert_eq!(undo_until(11.5, 10.0, false), 11.5);
     }
 
     #[test]

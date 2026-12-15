@@ -783,9 +783,11 @@ impl State {
         }
         if let Some(at) = self.retry_at {
             if now >= at {
+                // Saving can be off (a file that could not be read): then stop retrying.
+                let can = !shot() && !self.save_blocked;
                 self.save();
                 // Keep the failure state until the new result is in (no second toast).
-                self.retry_at = Some(f64::INFINITY);
+                self.retry_at = can.then_some(f64::INFINITY);
                 ctx.request_repaint_after(std::time::Duration::from_millis(300));
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64((at - now).clamp(0.05, 5.0)));
@@ -1009,14 +1011,13 @@ impl State {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 10))).show(ui, |ui| self.entries(ui, p, now, false));
         }
         self.confirm_dialog(&ctx, p);
-        if let Some((c, _, _, until)) = &self.undo {
-            let (msg, until) = (tf(format!("Đã xoá mục riêng: {}", short(&c.code))), *until);
-            if self.confirm_del.is_none() {
-                match crate::tb_notes::undo_bar(&ctx, p, page, "cheat", &msg, until) {
-                    crate::tb_notes::UndoAct::Undo => self.undo_delete(&ctx),
-                    crate::tb_notes::UndoAct::Close => self.undo = None,
-                    crate::tb_notes::UndoAct::Keep => {}
-                }
+        let busy = self.confirm_del.is_some();
+        if let Some((c, _, _, until)) = self.undo.as_mut().filter(|_| !busy) {
+            let msg = tf(format!("Đã xoá mục riêng: {}", short(&c.code)));
+            match crate::tb_notes::undo_bar(&ctx, p, page, "cheat", &msg, until) {
+                crate::tb_notes::UndoAct::Undo => self.undo_delete(&ctx),
+                crate::tb_notes::UndoAct::Close => self.undo = None,
+                crate::tb_notes::UndoAct::Keep => {}
             }
         }
         // Last, so a message set this frame (a load problem, a form kept) shows now.

@@ -1110,14 +1110,13 @@ impl State {
 
         self.fill_ui(&ctx, p);
         self.delete_ui(&ctx, p, now);
-        if let Some((s, _, until)) = &self.undo {
-            let (msg, until) = (tf(format!("Đã xoá \"{}\"", display_title(&s.title))), *until);
-            if self.fill.is_none() && self.confirm_delete.is_none() {
-                match crate::tb_notes::undo_bar(&ctx, p, page, "snippets", &msg, until) {
-                    crate::tb_notes::UndoAct::Undo => self.undo_delete(now),
-                    crate::tb_notes::UndoAct::Close => self.undo = None,
-                    crate::tb_notes::UndoAct::Keep => {}
-                }
+        let busy = self.fill.is_some() || self.confirm_delete.is_some();
+        if let Some((s, _, until)) = self.undo.as_mut().filter(|_| !busy) {
+            let msg = tf(format!("Đã xoá \"{}\"", display_title(&s.title)));
+            match crate::tb_notes::undo_bar(&ctx, p, page, "snippets", &msg, until) {
+                crate::tb_notes::UndoAct::Undo => self.undo_delete(now),
+                crate::tb_notes::UndoAct::Close => self.undo = None,
+                crate::tb_notes::UndoAct::Keep => {}
             }
         }
     }
