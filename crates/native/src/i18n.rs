@@ -8186,6 +8186,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mẫu ghép quá dài (tối đa 500)", "Template too long (max 500)"),
             ("{tên_cột} chèn giá trị cột ấy của cùng dòng, {#} là số thứ tự dòng, {{ và }} viết dấu ngoặc", "{column_name} inserts that column's value from the same row, {#} is the row number, {{ and }} write braces"),
             ("Kết quả này làm từ các cột trước khi đổi; bấm Tạo dữ liệu để cập nhật", "This output is from the columns before your edits; press Generate to update"),
+            ("Sao chép bảng đang hiện (TSV, dán vào Excel)", "Copy the rows shown (TSV, paste into Excel)"),
+            ("Đã sao chép {} tiến trình", "Copied {} processes"),
+            ("Mọi lúc", "Any time"),
+            ("6 giờ qua", "Last 6 hours"),
+            ("Chỉ đọc nhật ký trong khoảng thời gian này", "Read only the log from this time span"),
+            ("File log được đọc theo số dòng, không lọc theo thời gian", "A log file is read by line count, not filtered by time"),
         ])
     })
 }
