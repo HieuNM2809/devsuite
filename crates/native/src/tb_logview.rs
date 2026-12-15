@@ -344,14 +344,30 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                 continue;
             }
         };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        // A head that cannot be read (a range locked by the writer) would look like a new file
+        // and restart the index with a wrong encoding guess: wait and look again instead.
+        let head = match read_at(&mut f, 0, len.min(4096)) {
+            Ok(h) => h,
+            Err(e) => {
+                // Never read yet: say why instead of "loading" for ever.
+                let mut w = sh.index.write().unwrap();
+                if ix.is_none() && w.error.is_none() {
+                    w.error = Some(e.to_string());
+                    w.indexing = false;
+                    ctx.request_repaint();
+                }
+                drop(w);
+                sh.idle(MISSING_POLL);
+                continue;
+            }
+        };
         // The file is back (it could not be opened before): drop the error even when nothing
         // else changed, or the page would keep showing it.
         if sh.index.read().unwrap().error.is_some() {
             sh.index.write().unwrap().error = None;
             ctx.request_repaint();
         }
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        let head = read_at(&mut f, 0, len.min(4096)).unwrap_or_default();
         let scanned = sh.index.read().unwrap().scanned;
         let reset = ix.is_none() || len < scanned || !head.starts_with(&head_sig);
         if reset {
@@ -625,6 +641,17 @@ pub fn ts_in(t: Ts, from: Option<Ts>, to: Option<Ts>) -> bool {
     from.is_none_or(|f| ts_cmp(t, f) != std::cmp::Ordering::Less) && to.is_none_or(|e| ts_cmp(t, e) != std::cmp::Ordering::Greater)
 }
 
+/// The stamp that holds after a line whose own stamp is `found`: a time of day alone after a dated
+/// stamp takes that date (a log that prints the date once, then times), so it neither lands in
+/// year 1 in the histogram nor matches a date range of another day.
+pub fn next_stamp(last: Option<Ts>, found: Option<Ts>) -> Option<Ts> {
+    match (last, found) {
+        (Some(Ts { day: Some(d), .. }), Some(Ts { day: None, ms })) => Some(Ts { day: Some(d), ms }),
+        (_, Some(f)) => Some(f),
+        (l, None) => l,
+    }
+}
+
 /// `n` digits at `i`, exactly.
 fn digits(b: &[u8], i: usize, n: usize) -> Option<u32> {
     let s = b.get(i..i + n)?;
@@ -807,6 +834,35 @@ pub fn fmt_ts(t: Ts) -> String {
         Some(d) => format!("{} {time}", d.format("%Y-%m-%d")),
         None => time,
     }
+}
+
+/// The time from `a` to `b` in ms: both dated, or both times of day (then a later line with an
+/// earlier time is taken as the next day). None when one has a date and the other does not.
+pub fn ts_delta(a: Ts, b: Ts) -> Option<i64> {
+    match (a.day, b.day) {
+        (Some(_), Some(_)) => Some(b.key() - a.key()),
+        (None, None) => Some((b.ms as i64 - a.ms as i64).rem_euclid(DAY_MS as i64)),
+        _ => None,
+    }
+}
+
+/// A duration, short: `850 ms`, `12.345 s`, `3 min 05 s`, `2 h 07 min`, `3 d 04 h` (a minus sign
+/// before it when negative).
+pub fn fmt_dur(ms: i64) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let a = ms.unsigned_abs();
+    let body = if a < 1000 {
+        format!("{a} ms")
+    } else if a < 60_000 {
+        format!("{}.{:03} s", a / 1000, a % 1000)
+    } else if a < 3_600_000 {
+        format!("{} min {:02} s", a / 60_000, a / 1000 % 60)
+    } else if a < 86_400_000 {
+        format!("{} h {:02} min", a / 3_600_000, a / 60_000 % 60)
+    } else {
+        format!("{} d {:02} h", a / 86_400_000, a / 3_600_000 % 24)
+    };
+    format!("{sign}{body}")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -998,9 +1054,7 @@ impl Matcher {
         };
         let mut time_ok = true;
         if self.from.is_some() || self.to.is_some() {
-            if let Some(t) = parse_ts(line) {
-                self.last_ts = Some(t);
-            }
+            self.last_ts = next_stamp(self.last_ts, parse_ts(line));
             // Lines before the first stamp are left out once a range is set.
             time_ok = self.last_ts.is_some_and(|t| ts_in(t, self.from, self.to));
         }
@@ -1300,9 +1354,7 @@ fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc
                 if lv.is_some() {
                     last_lv = lv;
                 }
-                if let Some(t) = parse_ts(text) {
-                    last_ts = Some(t);
-                }
+                last_ts = next_stamp(last_ts, parse_ts(text));
                 match last_ts {
                     Some(t) => part.add(t, lv.or(last_lv)),
                     None => part.no_ts += 1,
@@ -1352,6 +1404,31 @@ struct Saved {
     /// Context lines around the filter matches.
     #[serde(default)]
     context: u64,
+    /// Filter texts used before, most recent first.
+    #[serde(default)]
+    queries: Vec<SavedQuery>,
+}
+
+/// A filter text from the history, with its regex switch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedQuery {
+    pub q: String,
+    #[serde(default)]
+    pub regex: bool,
+}
+
+/// Filter texts kept in the history.
+const MAX_QUERIES: usize = 20;
+
+/// Puts `q` first in the history (the same text is kept once, with the latest regex switch).
+pub fn push_query(list: &mut Vec<SavedQuery>, q: &str, regex: bool) {
+    // Spaces are kept: "ERROR " is a different filter from "ERROR".
+    if q.trim().is_empty() {
+        return;
+    }
+    list.retain(|s| s.q != q);
+    list.insert(0, SavedQuery { q: q.to_string(), regex });
+    list.truncate(MAX_QUERIES);
 }
 
 /// A highlight rule: every match of `pattern` (a regex, case-insensitive) gets `color` behind it.
@@ -1740,6 +1817,13 @@ impl Doc {
         line
     }
 
+    /// The stamp of line `l`, or of the nearest stamped line above it, looking at most 20 lines up
+    /// and not above `floor`.
+    fn stamp_near(&mut self, ix: &Index, l: u64, floor: u64) -> Option<Ts> {
+        let lo = l.saturating_sub(20).max(floor);
+        (lo..=l).rev().find_map(|i| parse_ts(&self.line(ix, i).text))
+    }
+
     /// Restarts the filter worker when the filter changed. Gives the regex error, if any.
     fn sync_filter(&mut self, spec: &FilterSpec, ctx: &egui::Context) -> Option<String> {
         if self.job_spec.as_ref() == Some(spec) {
@@ -1839,6 +1923,10 @@ pub struct State {
     time_to: String,
     time_bad: (bool, bool),
     hist_open: bool,
+    /// The bookmarks menu's "clear all" was clicked once and waits for the second click.
+    marks_clear_armed: bool,
+    /// The filter history.
+    queries: Vec<SavedQuery>,
 }
 
 impl Default for State {
@@ -1866,6 +1954,8 @@ impl Default for State {
             time_to: String::new(),
             time_bad: (false, false),
             hist_open: s.hist,
+            marks_clear_armed: false,
+            queries: s.queries,
         }
     }
 }
@@ -1964,9 +2054,12 @@ impl State {
                 self.export(&ctx);
             }
         }
-        // The workers poll the files only while the page shows them (or follows the current one).
+        // The workers poll a file only while the page shows it (or follows it): the tabs in the
+        // background park too, and are woken when their tab is picked.
         for (i, d) in self.docs.iter().enumerate() {
-            d.shared.mark_seen();
+            if i == self.cur {
+                d.shared.mark_seen();
+            }
             d.shared.follow.store(self.follow && i == self.cur, Ordering::Relaxed);
         }
         // The time range, parsed as typed.
@@ -2026,7 +2119,7 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone(), hist: self.hist_open, context: self.spec.context };
+        let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone(), hist: self.hist_open, context: self.spec.context, queries: self.queries.clone() };
         if let Ok(t) = serde_json::to_string_pretty(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
@@ -2331,7 +2424,8 @@ impl State {
                                 forget = Some(i);
                             }
                             let name = Path::new(r).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
-                            if ui.selectable_label(false, name).on_hover_text(r).clicked() {
+                            // A very long name would stretch the menu across the window.
+                            if ui.selectable_label(false, kit::elide(ui, &name, 420.0, 13.0)).on_hover_text(r).clicked() {
                                 open = Some(PathBuf::from(r));
                             }
                         });
@@ -2412,11 +2506,15 @@ impl State {
         let mut jump = None;
         let mut clear = false;
         let mut toggle = false;
-        egui::Popup::menu(&rb).show(|ui| {
+        // Clearing every bookmark has no undo: the first click only arms it.
+        let mut armed = self.marks_clear_armed;
+        // Stays open on a click inside, so the second click of the clear lands in it.
+        let shown = egui::Popup::menu(&rb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(360.0);
             ui.set_max_width(520.0);
             if kit::btn(ui, p, "pin", t("Đánh dấu / bỏ dòng đang chọn")).on_hover_text("Ctrl+F2").clicked() {
                 toggle = true;
+                ui.close();
             }
             ui.separator();
             if doc.marks.is_empty() {
@@ -2435,15 +2533,25 @@ impl State {
                     });
                     if r.inner.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         jump = Some(l);
+                        ui.close();
                     }
                 }
             });
             drop(ix);
             ui.separator();
-            if ui.button(t("Xoá mọi dấu trang của file này")).clicked() {
-                clear = true;
+            if armed {
+                let b = egui::Button::new(RichText::new(tf(format!("Bấm lần nữa để xoá {n} dấu trang"))).color(kit::RED));
+                if ui.add(b).on_hover_text(t("Không hoàn tác được")).clicked() {
+                    clear = true;
+                    armed = false;
+                    ui.close();
+                }
+            } else if ui.button(t("Xoá mọi dấu trang của file này")).clicked() {
+                armed = true;
             }
         });
+        // Closing the menu disarms the clear.
+        self.marks_clear_armed = armed && shown.is_some();
         if let Some(l) = jump {
             doc.sel = Some((l, l));
             doc.reveal = true;
@@ -2485,6 +2593,44 @@ impl State {
                 // Escape takes the focus away before the widget runs: look at lost_focus.
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     self.spec.query.clear();
+                }
+                // A text the user settled on (Enter, or left the box) goes to the history.
+                if r.lost_focus() && !bad_query && !self.spec.query.trim().is_empty() && self.queries.first().is_none_or(|s| s.q != self.spec.query || s.regex != self.spec.regex) {
+                    push_query(&mut self.queries, &self.spec.query, self.spec.regex);
+                    self.save();
+                }
+                let hb = ui.add_enabled_ui(!self.queries.is_empty(), |ui| kit::icon_btn(ui, p, "history", t("Bộ lọc đã dùng"))).inner.on_disabled_hover_text(t("Chưa có bộ lọc nào: nhập văn bản rồi bấm Enter"));
+                let mut pick_q: Option<SavedQuery> = None;
+                let mut forget_q = false;
+                egui::Popup::menu(&hb).show(|ui| {
+                    ui.set_min_width(260.0);
+                    ui.set_max_width(460.0);
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for s in &self.queries {
+                            let mut text = RichText::new(kit::elide(ui, &s.q, 400.0, 12.5)).monospace().size(12.5);
+                            if s.regex {
+                                text = text.color(p.accent);
+                            }
+                            let tip = if s.regex { tf(format!("Regex: {}", s.q)) } else { s.q.clone() };
+                            if ui.selectable_label(s.q == self.spec.query && s.regex == self.spec.regex, text).on_hover_text(tip).clicked() {
+                                pick_q = Some(s.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if ui.button(t("Xoá lịch sử lọc")).clicked() {
+                        forget_q = true;
+                        ui.close();
+                    }
+                });
+                if let Some(s) = pick_q {
+                    self.spec.query = s.q;
+                    self.spec.regex = s.regex;
+                }
+                if forget_q {
+                    self.queries.clear();
+                    self.save();
                 }
                 let mut te = egui::TextEdit::singleline(&mut self.spec.exclude).hint_text(t("Loại trừ…")).desired_width((w * 0.6).max(120.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
                 if bad_ex {
@@ -2800,13 +2946,29 @@ impl State {
     }
 
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let Some(doc) = self.docs.get(self.cur) else { return };
-        let ix = doc.shared.index.read().unwrap();
-        let mut left = vec![tf(format!("{} dòng", fmt_count(ix.lines()))), fmt_size(ix.len), ix.enc.label().to_string()];
+        // The bar is one line: a narrow page leaves out the encoding and the tab number, which
+        // would otherwise run under the items on the right.
+        let narrow = ui.available_width() < 640.0;
+        let tabs = self.docs.len();
+        let Some(doc) = self.docs.get_mut(self.cur) else { return };
+        let shared = doc.shared.clone();
+        let ix = shared.index.read().unwrap();
+        let mut left = vec![tf(format!("{} dòng", fmt_count(ix.lines()))), fmt_size(ix.len)];
+        if !narrow {
+            left.push(ix.enc.label().to_string());
+        }
         if ix.indexing && ix.len > 0 {
             left.push(tf(format!("Đang lập chỉ mục {:.0}%", ix.scanned as f64 * 100.0 / ix.len as f64)));
         }
         let total = ix.lines();
+        // The time spanned by a selection of several lines (each end takes the stamp of its line,
+        // or of the nearest stamped line above it inside the selection).
+        let span = doc.sel.filter(|(a, b)| a != b).and_then(|(a, b)| {
+            let (a, b) = (a.min(b), a.max(b));
+            let ta = doc.stamp_near(&ix, a, 0)?;
+            let tb = doc.stamp_near(&ix, b, a)?;
+            ts_delta(ta, tb)
+        });
         drop(ix);
         if let Some(j) = &doc.job {
             let o = j.out.lock().unwrap();
@@ -2824,11 +2986,14 @@ impl State {
             let n = a.abs_diff(b) + 1;
             right.push(if n == 1 { tf(format!("Dòng {}", fmt_count(b + 1))) } else { tf(format!("Đã chọn {} dòng", fmt_count(n))) });
         }
+        if let Some(ms) = span {
+            right.push(tf(format!("Khoảng thời gian {}", fmt_dur(ms))));
+        }
         if !doc.marks.is_empty() {
             right.push(tf(format!("{} dấu trang", doc.marks.len())));
         }
-        if self.docs.len() > 1 {
-            right.push(tf(format!("Thẻ {} / {}", self.cur + 1, self.docs.len())));
+        if tabs > 1 && !narrow {
+            right.push(tf(format!("Thẻ {} / {}", self.cur + 1, tabs)));
         }
         if self.follow {
             right.push(t("Đang theo dõi").to_string());
@@ -4006,6 +4171,61 @@ mod tests {
         let b = line_bound("2024-05-01 10:00:30 ERROR x").unwrap();
         let line = parse_ts("2024-05-01 10:00:30.700 x").unwrap();
         assert!(ts_in(line, parse_bound(&b, false).unwrap(), parse_bound(&b, true).unwrap()));
+    }
+
+    #[test]
+    fn a_time_of_day_after_a_dated_stamp_takes_its_date() {
+        let d = day(2024, 5, 1);
+        let dated = Ts { day: d, ms: 36_000_000 };
+        let tod = Ts { day: None, ms: 5_000 };
+        assert_eq!(next_stamp(Some(dated), Some(tod)), Some(Ts { day: d, ms: 5_000 }));
+        assert_eq!(next_stamp(None, Some(tod)), Some(tod));
+        assert_eq!(next_stamp(Some(tod), Some(dated)), Some(dated));
+        assert_eq!(next_stamp(Some(dated), None), Some(dated));
+        assert_eq!(next_stamp(None, None), None);
+        // A log that prints the date once: its times belong to that day, not to every day.
+        let log = ["Log opened 2024-05-01", "10:00:01 INFO a", "11:30:00 INFO b"];
+        let next_day = FilterSpec { from: parse_bound("2024-05-02", false).unwrap(), ..Default::default() };
+        assert_eq!(filter_lines(&log, &next_day).unwrap(), Vec::<u64>::new());
+        let late = FilterSpec { from: parse_bound("2024-05-01 11:00", false).unwrap(), to: parse_bound("2024-05-01 12:00", true).unwrap(), ..Default::default() };
+        assert_eq!(filter_lines(&log, &late).unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn time_between_two_stamps() {
+        let (d1, d2) = (day(2024, 5, 1), day(2024, 5, 2));
+        assert_eq!(ts_delta(Ts { day: d1, ms: 36_000_000 }, Ts { day: d2, ms: 1_000 }), Some(50_401_000));
+        assert_eq!(ts_delta(Ts { day: d2, ms: 0 }, Ts { day: d1, ms: 0 }), Some(-86_400_000));
+        // Times of day: past midnight counts as the next day.
+        assert_eq!(ts_delta(Ts { day: None, ms: 86_399_500 }, Ts { day: None, ms: 250 }), Some(750));
+        assert_eq!(ts_delta(Ts { day: None, ms: 1_000 }, Ts { day: d1, ms: 2_000 }), None);
+        assert_eq!(fmt_dur(0), "0 ms");
+        assert_eq!(fmt_dur(850), "850 ms");
+        assert_eq!(fmt_dur(12_345), "12.345 s");
+        assert_eq!(fmt_dur(-1_500), "-1.500 s");
+        assert_eq!(fmt_dur(185_000), "3 min 05 s");
+        assert_eq!(fmt_dur(7_650_000), "2 h 07 min");
+        assert_eq!(fmt_dur(3 * 86_400_000 + 4 * 3_600_000), "3 d 04 h");
+    }
+
+    #[test]
+    fn filter_history_keeps_recent_texts_once() {
+        let mut h = Vec::new();
+        push_query(&mut h, "timeout", false);
+        push_query(&mut h, "user_id=\\d+", true);
+        push_query(&mut h, "timeout", true);
+        assert_eq!(h, vec![SavedQuery { q: "timeout".into(), regex: true }, SavedQuery { q: "user_id=\\d+".into(), regex: true }]);
+        push_query(&mut h, "   ", false);
+        assert_eq!(h.len(), 2, "blank text is not kept");
+        push_query(&mut h, "ERROR ", false);
+        assert_eq!(h[0].q, "ERROR ", "spaces are part of the filter");
+        for i in 0..(MAX_QUERIES + 5) {
+            push_query(&mut h, &format!("q{i}"), false);
+        }
+        assert_eq!(h.len(), MAX_QUERIES);
+        assert_eq!(h[0].q, format!("q{}", MAX_QUERIES + 4));
+        let old: Saved = serde_json::from_str(r#"{"recent":[]}"#).unwrap();
+        assert!(old.queries.is_empty());
     }
 
     #[test]
