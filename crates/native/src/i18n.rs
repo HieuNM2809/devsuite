@@ -8111,6 +8111,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("[{inner}] chưa được hỗ trợ: dùng [0], [-1], [*], [0:5], [0,2] hoặc ['name']", "[{inner}] is not supported: use [0], [-1], [*], [0:5], [0,2] or ['name']"),
             ("Tệp Hoppscotch không có request nào để nhập", "The Hoppscotch file has no request to import"),
             ("Tiến trình: {name}", "Process: {name}"),
+            ("Mở tệp JSON (Ctrl+O)", "Open a JSON file (Ctrl+O)"),
+            ("Sao chép toàn bộ nội dung ô soạn thảo", "Copy the whole editor content"),
+            ("Xoá nội dung ô soạn thảo (có thể hoàn tác)", "Clear the editor (can be undone)"),
+            ("Đưa lại nội dung vừa hoàn tác", "Bring back the content that was just undone"),
+            ("Hiện trong ô soạn thảo", "Show in editor"),
+            ("Xem trong cây", "Show in tree"),
+            ("Nội dung đã đổi hoặc đang có lỗi: không tìm được vị trí trong ô soạn thảo", "The content changed or has an error: cannot find the place in the editor"),
         ])
     })
 }
