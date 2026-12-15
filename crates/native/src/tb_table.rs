@@ -61,6 +61,7 @@ Shift+di chuyển, Shift+nhấp, kéo chuột   Chọn vùng; Ctrl+A chọn tấ
 Nhấp số dòng   Chọn cả dòng\n\
 Enter, F2 hoặc gõ phím   Sửa ô (Enter lưu, Esc huỷ)\n\
 Delete   Xoá nội dung ô / vùng chọn\n\
+Ctrl+D   Điền xuống: chép dòng đầu của vùng chọn (hoặc dòng phía trên) xuống\n\
 Ctrl+C / Ctrl+X   Sao chép / cắt ô hoặc vùng chọn (TSV, dán được vào Excel)\n\
 Ctrl+Z / Ctrl+Y   Hoàn tác / làm lại\n\
 Ctrl+Enter   Nạp văn bản nguồn vào bảng\n\
@@ -97,6 +98,134 @@ pub fn decode_bytes(b: Vec<u8>) -> String {
     match String::from_utf8(b) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+/// How a file's bytes are read: by BOM, else as UTF-8, else (Auto) as the legacy code page the
+/// bytes look like. Excel on Windows saves "CSV" in the ANSI code page, not UTF-8.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum InEnc {
+    Auto,
+    Utf8,
+    Win1258,
+    Win1252,
+}
+
+impl InEnc {
+    pub fn label(self) -> &'static str {
+        match self {
+            InEnc::Auto => t("Tự động"),
+            InEnc::Utf8 => "UTF-8",
+            InEnc::Win1258 => "Windows-1258",
+            InEnc::Win1252 => "Windows-1252",
+        }
+    }
+}
+
+/// Bytes 0x80..=0x9F of Windows-1252 (0: not defined, kept as the same code point).
+const CP1252_HI: [u16; 32] = [
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0, //
+    0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+];
+
+/// One byte of Windows-1252 (`vn`: Windows-1258, which puts Vietnamese letters and tone marks
+/// where 1252 has a few Latin letters).
+fn legacy_char(b: u8, vn: bool) -> char {
+    let cp: u32 = match b {
+        0..=0x7F => b as u32,
+        0x80..=0x9F => {
+            let v = if vn && matches!(b, 0x8A | 0x8E | 0x9A | 0x9E) { 0 } else { CP1252_HI[(b - 0x80) as usize] };
+            if v == 0 { b as u32 } else { v as u32 }
+        }
+        _ if vn => match b {
+            0xC3 => 0x0102,
+            0xCC => 0x0300,
+            0xD0 => 0x0110,
+            0xD2 => 0x0309,
+            0xD5 => 0x01A0,
+            0xDD => 0x01AF,
+            0xDE => 0x0303,
+            0xE3 => 0x0103,
+            0xEC => 0x0301,
+            0xF0 => 0x0111,
+            0xF2 => 0x0323,
+            0xF5 => 0x01A1,
+            0xFD => 0x01B0,
+            0xFE => 0x20AB,
+            _ => b as u32,
+        },
+        _ => b as u32,
+    };
+    char::from_u32(cp).unwrap_or('\u{FFFD}')
+}
+
+/// Vietnamese vowels and, per vowel, its five toned forms (grave, hook, tilde, acute, dot).
+const VN_BASES: &str = "aăâeêioôơuưyAĂÂEÊIOÔƠUƯY";
+const VN_TONED: [&str; 24] = [
+    "àảãáạ", "ằẳẵắặ", "ầẩẫấậ", "èẻẽéẹ", "ềểễếệ", "ìỉĩíị", "òỏõóọ", "ồổỗốộ", "ờởỡớợ", "ùủũúụ", "ừửữứự", "ỳỷỹýỵ", //
+    "ÀẢÃÁẠ", "ẰẲẴẮẶ", "ẦẨẪẤẬ", "ÈẺẼÉẸ", "ỀỂỄẾỆ", "ÌỈĨÍỊ", "ÒỎÕÓỌ", "ỒỔỖỐỘ", "ỜỞỠỚỢ", "ÙỦŨÚỤ", "ỪỬỮỨỰ", "ỲỶỸÝỴ",
+];
+
+/// A vowel and a combining tone mark as one precomposed letter (Windows-1258 writes most toned
+/// letters as letter + mark, which draws and searches badly).
+fn vn_compose(base: char, mark: char) -> Option<char> {
+    let k = match mark {
+        '\u{300}' => 0,
+        '\u{309}' => 1,
+        '\u{303}' => 2,
+        '\u{301}' => 3,
+        '\u{323}' => 4,
+        _ => return None,
+    };
+    let i = VN_BASES.chars().position(|c| c == base)?;
+    VN_TONED[i].chars().nth(k)
+}
+
+/// Bytes in a legacy code page as text (Windows-1258 with tone marks composed).
+pub fn decode_legacy(b: &[u8], vn: bool) -> String {
+    let mut out = String::with_capacity(b.len() + b.len() / 8);
+    for &x in b {
+        let ch = legacy_char(x, vn);
+        if vn && matches!(ch, '\u{300}' | '\u{301}' | '\u{303}' | '\u{309}' | '\u{323}') {
+            if let Some(c) = out.chars().next_back().and_then(|last| vn_compose(last, ch)) {
+                out.pop();
+                out.push(c);
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Which legacy code page bytes that are not UTF-8 look like: Windows-1258 when its tone-mark
+/// bytes (Ò ò Þ Ì ì in Windows-1252, rare in Western text) make up a fair share of the high bytes.
+pub fn guess_legacy(b: &[u8]) -> InEnc {
+    let high = b.iter().filter(|&&c| c >= 0x80).count();
+    let marks = b.iter().filter(|&&c| matches!(c, 0xCC | 0xD2 | 0xDE | 0xEC | 0xF2)).count();
+    if marks > 0 && marks * 10 >= high { InEnc::Win1258 } else { InEnc::Win1252 }
+}
+
+/// File bytes to text with `enc`, and the name of the encoding used. A BOM always wins.
+pub fn decode_with(b: Vec<u8>, enc: InEnc) -> (String, &'static str) {
+    if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return (decode_bytes(b), "UTF-8 BOM");
+    }
+    if b.starts_with(&[0xFF, 0xFE]) {
+        return (decode_bytes(b), "UTF-16 LE");
+    }
+    if b.starts_with(&[0xFE, 0xFF]) {
+        return (decode_bytes(b), "UTF-16 BE");
+    }
+    let enc = match enc {
+        InEnc::Auto if std::str::from_utf8(&b).is_ok() => InEnc::Utf8,
+        InEnc::Auto => guess_legacy(&b),
+        e => e,
+    };
+    match enc {
+        InEnc::Win1258 => (decode_legacy(&b, true), "Windows-1258"),
+        InEnc::Win1252 => (decode_legacy(&b, false), "Windows-1252"),
+        _ => (decode_bytes(b), "UTF-8"),
     }
 }
 
@@ -761,14 +890,20 @@ pub struct ColStats {
     pub max: String,
     pub sum: Option<f64>,
     pub mean: Option<f64>,
+    /// The most frequent filled values (as written) with their counts, most frequent first, at
+    /// most `TOP_VALUES`; only values seen more than once.
+    pub top: Vec<(String, usize)>,
 }
+
+/// How many frequent values the column statistics keep.
+pub const TOP_VALUES: usize = 5;
 
 /// Statistics of column `c` over `rows`. Min / max follow the column's kind: numbers by value,
 /// dates by date, anything else as text (digit runs as numbers).
 pub fn col_stats(t: &Table, rows: &[u32], c: usize) -> ColStats {
     let mut kind = CellKind::Empty;
     let (mut filled, mut empty) = (0usize, 0usize);
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
     let (mut nmin, mut nmax): (Option<(f64, &str)>, Option<(f64, &str)>) = (None, None);
     let (mut dmin, mut dmax): (Option<(String, &str)>, Option<(String, &str)>) = (None, None);
     let (mut smin, mut smax): (Option<&str>, Option<&str>) = (None, None);
@@ -781,7 +916,7 @@ pub fn col_stats(t: &Table, rows: &[u32], c: usize) -> ColStats {
             continue;
         }
         filled += 1;
-        seen.insert(s);
+        *seen.entry(s).or_default() += 1;
         if smin.is_none_or(|m| natural_cmp(tr, m) == Ordering::Less) {
             smin = Some(tr);
         }
@@ -819,6 +954,13 @@ pub fn col_stats(t: &Table, rows: &[u32], c: usize) -> ColStats {
         }
     }
     let numeric = matches!(kind, CellKind::Int | CellKind::Float);
+    let mut top: Vec<(&str, usize)> = seen.iter().filter(|e| *e.1 > 1).map(|(k, v)| (*k, *v)).collect();
+    let by_count = |a: &(&str, usize), b: &(&str, usize)| b.1.cmp(&a.1).then_with(|| natural_cmp(a.0, b.0));
+    if top.len() > TOP_VALUES {
+        top.select_nth_unstable_by(TOP_VALUES - 1, by_count);
+        top.truncate(TOP_VALUES);
+    }
+    top.sort_by(by_count);
     let (min, max) = match kind {
         CellKind::Int | CellKind::Float => (nmin.map(|m| m.1), nmax.map(|m| m.1)),
         CellKind::Date => (dmin.as_ref().map(|m| m.1), dmax.as_ref().map(|m| m.1)),
@@ -833,6 +975,7 @@ pub fn col_stats(t: &Table, rows: &[u32], c: usize) -> ColStats {
         max: max.unwrap_or("").to_string(),
         sum: (numeric && filled > 0).then_some(sum),
         mean: (numeric && filled > 0).then(|| sum / filled as f64),
+        top: top.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
     }
 }
 
@@ -1490,6 +1633,12 @@ pub fn save_delim(path: &Path, cur: u8) -> u8 {
     }
 }
 
+/// Whether saving writes a header row: with "first row is header" on, or when a column has a
+/// name the user gave it (a made-up colN is not written, a renamed column would be lost).
+pub fn writes_header(header: bool, headers: &[String]) -> bool {
+    header || headers.iter().any(|h| !h.strip_prefix("col").is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())))
+}
+
 fn push_recent(list: &mut Vec<String>, path: &str) {
     list.retain(|p| !p.eq_ignore_ascii_case(path));
     list.insert(0, path.to_string());
@@ -1552,12 +1701,13 @@ struct Saved {
     out: OutOpts,
     header: bool,
     in_delim: InDelim,
+    in_enc: InEnc,
     recent: Vec<String>,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { out: OutOpts::default(), header: true, in_delim: InDelim::Auto, recent: Vec::new() }
+        Saved { out: OutOpts::default(), header: true, in_delim: InDelim::Auto, in_enc: InEnc::Auto, recent: Vec::new() }
     }
 }
 
@@ -1690,6 +1840,7 @@ enum Act {
     ClearCell,
     CopySel,
     Paste,
+    FillDown,
 }
 
 struct Loaded {
@@ -1702,6 +1853,8 @@ struct Loaded {
     /// The file began with a UTF-8 BOM / used CRLF line breaks (kept when saving back).
     bom: bool,
     crlf: bool,
+    /// The encoding the bytes were read with ("" for typed or pasted text).
+    enc: &'static str,
 }
 
 struct ViewJob {
@@ -1760,6 +1913,9 @@ pub struct State {
     delim: u8,
     parse_ms: u128,
     in_delim: InDelim,
+    in_enc: InEnc,
+    /// The encoding the loaded file was read with ("" for typed or pasted text).
+    enc: &'static str,
     header: bool,
     src: String,
     src_err: Option<String>,
@@ -1829,6 +1985,8 @@ impl State {
             delim: b',',
             parse_ms: 0,
             in_delim: s.in_delim,
+            in_enc: s.in_enc,
+            enc: "",
             header: s.header,
             src: String::new(),
             src_err: None,
@@ -1911,7 +2069,7 @@ impl State {
     }
 
     fn persist(&mut self) {
-        let s = Saved { out: self.opts.clone(), header: self.header, in_delim: self.in_delim, recent: self.recent.clone() };
+        let s = Saved { out: self.opts.clone(), header: self.header, in_delim: self.in_delim, in_enc: self.in_enc, recent: self.recent.clone() };
         if s == self.saved {
             return;
         }
@@ -1955,6 +2113,7 @@ impl State {
         self.clean_len = 0;
         self.src_bom = false;
         self.src_crlf = false;
+        self.enc = "";
         self.name = name;
         self.path = path;
         self.delim = delim;
@@ -1980,15 +2139,20 @@ impl State {
         self.set_table(l.table, l.name, l.path, Some(l.raw), l.delim, l.ms);
         self.src_bom = l.bom;
         self.src_crlf = l.crlf;
+        self.enc = l.enc;
         if self.tab == Tab::Source {
             self.tab = Tab::Grid;
         }
         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nạp {} dòng × {} cột", fmt_count(rows), cols)));
+        if l.enc.starts_with("Windows") {
+            kit::toast(ctx, kit::Kind::Info, tf(format!("File không phải UTF-8, đã đọc theo bảng mã {}; khi lưu sẽ ghi UTF-8 có BOM. Đổi bảng mã ở tab Văn bản nguồn nếu chữ bị sai.", l.enc)));
+        }
     }
 
     fn start_open(&mut self, ctx: &egui::Context, path: PathBuf) {
         let header = self.header;
         let forced = self.in_delim.byte();
+        let in_enc = self.in_enc;
         self.load_job = Some(spawn(ctx, "csv-load", move || {
             let t0 = Instant::now();
             let err = |e: String| (Some(path.clone()), e);
@@ -2001,10 +2165,12 @@ impl State {
             }
             let bytes = std::fs::read(&path).map_err(|e| err(e.to_string()))?;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            // A UTF-16 file is written back as UTF-8, with a BOM so Excel still reads it right.
-            let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]);
-            let mut l = build(Arc::new(decode_bytes(bytes)), forced, header, name, Some(path.clone()), t0).map_err(err)?;
-            l.bom = bom;
+            // A UTF-16 or legacy code page file is written back as UTF-8, with a BOM so Excel still
+            // reads it right (UTF-8 without one would garble every accented letter in Excel).
+            let (text, enc) = decode_with(bytes, in_enc);
+            let mut l = build(Arc::new(text), forced, header, name, Some(path.clone()), t0).map_err(err)?;
+            l.bom = enc != "UTF-8";
+            l.enc = enc;
             Ok(l)
         }));
     }
@@ -2176,6 +2342,7 @@ impl State {
         self.delim = d.delim;
         self.src = if d.text.len() <= SRC_MAX { d.text.to_string() } else { String::new() };
         self.raw = Some(d.text);
+        self.enc = if self.src_bom { "UTF-8 BOM" } else { "UTF-8" };
         self.clean_len = d.undo_len;
         self.dirty = d.rev != self.rev && self.undo.len() != self.clean_len;
         if !self.dirty {
@@ -2209,7 +2376,8 @@ impl State {
             }
         };
         let delim = save_delim(&path, self.delim);
-        let (tbl, header, crlf, bom) = (self.table.clone(), self.header, self.src_crlf, self.src_bom);
+        let header = writes_header(self.header, &self.table.headers);
+        let (tbl, crlf, bom) = (self.table.clone(), self.src_crlf, self.src_bom);
         let (rev, undo_len) = (self.rev, self.undo.len());
         let rx = spawn(ctx, "csv-save", move || {
             let rows: Vec<u32> = (0..tbl.rows.len() as u32).collect();
@@ -2805,6 +2973,44 @@ impl State {
         }
     }
 
+    /// Ctrl+D: copies the top row of the selected block into the rows below it; with one row
+    /// selected, copies the row shown above it. One undo step; returns how many cells changed.
+    fn fill_down(&mut self) -> usize {
+        self.commit_edit();
+        let Some((v0, v1, c0, c1)) = self.sel_range() else { return 0 };
+        let (src, first) = if v1 > v0 {
+            (v0, v0 + 1)
+        } else if v0 > 0 {
+            (v0 - 1, v0)
+        } else {
+            return 0;
+        };
+        let sr = self.view[src] as usize;
+        let vals: Vec<String> = (c0..=c1).map(|c| self.table.cell(sr, c).to_string()).collect();
+        let mut batch = Vec::new();
+        for vi in first..=v1 {
+            let r = self.view[vi] as usize;
+            for (k, c) in (c0..=c1).enumerate() {
+                if self.table.cell(r, c) != vals[k] {
+                    let old = self.set_cell_raw(r, c, vals[k].clone());
+                    batch.push((r, c, old));
+                }
+            }
+        }
+        let n = batch.len();
+        if n > 0 {
+            self.push(Op::Cells(batch));
+        }
+        n
+    }
+
+    fn fill_down_toast(&mut self, ctx: &egui::Context) {
+        match self.fill_down() {
+            0 => kit::toast(ctx, kit::Kind::Info, t("Không có ô nào để điền")),
+            n => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã điền xuống {} ô (Ctrl+Z để hoàn tác)", fmt_count(n)))),
+        }
+    }
+
     /// The selected block as TSV (one cell: its text as is).
     fn sel_text(&self) -> Option<String> {
         let (v0, v1, c0, c1) = self.sel_range()?;
@@ -3037,6 +3243,7 @@ impl State {
                 Act::DelCol(c) => self.delete_col(&ctx, c),
                 Act::ClearCell => self.clear_sel(),
                 Act::CopySel => self.copy_sel(&ctx),
+                Act::FillDown => self.fill_down_toast(&ctx),
                 Act::Paste => {
                     self.paste_wait = Some((ctx.input(|i| i.time), true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -3149,7 +3356,7 @@ impl State {
         // (rows, cols, Tab-like wrap) moves and (view row, column) jumps, each with "extend".
         let mut mv: Option<(i32, i32, bool, bool)> = None;
         let mut jump: Option<(Option<usize>, Option<usize>, bool)> = None;
-        let (mut edit, mut clear, mut copy, mut cut, mut all) = (false, false, false, false, false);
+        let (mut edit, mut clear, mut copy, mut cut, mut all, mut fill) = (false, false, false, false, false, false);
         let mut typed: Option<String> = None;
         ctx.input_mut(|i| {
             // Shifted and Ctrl variants first: a plain pattern also matches an extra Shift.
@@ -3176,6 +3383,8 @@ impl State {
             if jump.is_some() {
             } else if i.consume_key(cmd, Key::A) {
                 all = true;
+            } else if i.consume_key(cmd, Key::D) {
+                fill = true;
             } else if i.consume_key(shift, Key::Tab) {
                 mv = Some((0, -1, true, false));
             } else if i.consume_key(none, Key::Tab) {
@@ -3242,6 +3451,9 @@ impl State {
         if all {
             self.select_all();
         }
+        if fill {
+            self.fill_down_toast(ctx);
+        }
         if edit {
             self.begin_edit(None);
         } else if let Some(s) = typed {
@@ -3286,7 +3498,7 @@ impl State {
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {name}")));
                 // Only a CSV of every row with its header keeps all the edits; a filtered subset,
                 // JSON, SQL and the like do not count as saving the table.
-                let whole = self.opts.fmt == Fmt::Csv && (!self.opts.only_view || self.view.len() == self.table.rows.len()) && (self.opts.csv_header || !self.header);
+                let whole = self.opts.fmt == Fmt::Csv && (!self.opts.only_view || self.view.len() == self.table.rows.len()) && (self.opts.csv_header || !writes_header(self.header, &self.table.headers));
                 if whole && key.rev == self.rev {
                     self.dirty = false;
                     self.clean_len = self.undo.len();
@@ -3541,6 +3753,20 @@ impl State {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new(t("Phân cách")).color(p.fg2));
             kit::seg(ui, p, &mut self.in_delim, &[(InDelim::Auto, t("Tự động")), (InDelim::Comma, ","), (InDelim::Semi, ";"), (InDelim::Tab, "Tab"), (InDelim::Pipe, "|")]);
+            kit::tb_sep(ui, p);
+            ui.label(RichText::new(t("Bảng mã")).color(p.fg2)).on_hover_text(t("Cách đọc byte của file khi mở. Tự động: UTF-8, nếu không phải thì đoán Windows-1258 (tiếng Việt) hoặc Windows-1252. File có BOM luôn đọc theo BOM."));
+            let before = self.in_enc;
+            egui::ComboBox::from_id_salt("tbt-enc").width(130.0).selected_text(self.in_enc.label()).show_ui(ui, |ui| {
+                for e in [InEnc::Auto, InEnc::Utf8, InEnc::Win1258, InEnc::Win1252] {
+                    ui.selectable_value(&mut self.in_enc, e, e.label());
+                }
+            });
+            if self.in_enc != before {
+                // Read the open file again with the new encoding (asks first if edits would be lost).
+                if let Some(path) = self.path.clone().filter(|_| self.has_data()) {
+                    self.guard(ctx, Pending::Open(path));
+                }
+            }
             let mut hdr = self.header;
             if ui.checkbox(&mut hdr, t("Dòng đầu là tiêu đề")).changed() {
                 self.toggle_header();
@@ -3733,6 +3959,7 @@ impl State {
         let mut acts: Vec<Act> = Vec::new();
         let mut reveal = std::mem::take(&mut self.reveal);
         let eid = edit_id();
+        let mut end_hidden_edit = false;
 
         if n == 0 {
             ui.add_space(4.0);
@@ -3940,6 +4167,10 @@ impl State {
                     if r.lost_focus() {
                         acts.push(edit_end(ui));
                     }
+                } else if evp.is_none() || !self.edit_focus {
+                    // Scrolled away (or filtered out) after it was shown: its editor is gone and
+                    // would never report losing focus, leaving the grid's keys blocked.
+                    end_hidden_edit = true;
                 }
             }
 
@@ -3972,6 +4203,8 @@ impl State {
                     if r.lost_focus() {
                         acts.push(edit_end(ui));
                     }
+                } else if !self.edit_focus {
+                    end_hidden_edit = true;
                 }
             }
 
@@ -4016,6 +4249,9 @@ impl State {
             let r = ui.min_rect();
             ui.painter().text(egui::pos2(r.center().x, r.top() + HEAD_H + 40.0), egui::Align2::CENTER_CENTER, t("Không có dòng nào khớp bộ lọc"), FontId::proportional(13.5), p.fg2);
         }
+        if end_hidden_edit && acts.is_empty() {
+            self.commit_edit();
+        }
         self.apply_acts(ui, acts);
     }
 
@@ -4039,6 +4275,7 @@ impl State {
                 }
                 item(ui, t("Sao chép dòng (TSV)"), Act::CopyRow(r));
                 item(ui, t("Dán vào đây  (Ctrl+V)"), Act::Paste);
+                item(ui, t("Điền xuống  (Ctrl+D)"), Act::FillDown);
                 let v = self.table.cell(r, c).to_string();
                 if !v.trim().is_empty() {
                     item(ui, t("Lọc theo giá trị này"), Act::FilterBy(c, v));
@@ -4089,9 +4326,10 @@ impl State {
             return;
         }
         let mut goto: Option<usize> = None;
+        let mut filter: Option<(usize, String)> = None;
         egui::ScrollArea::both().id_salt("tbt-stats").auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("tbt-stats-grid").striped(true).spacing([18.0, 8.0]).min_row_height(24.0).show(ui, |ui| {
-                for h in [t("Cột"), t("Kiểu"), t("Có giá trị"), t("Trống"), t("Khác nhau"), t("Nhỏ nhất"), t("Lớn nhất"), t("Trung bình"), t("Tổng")] {
+                for h in [t("Cột"), t("Kiểu"), t("Có giá trị"), t("Trống"), t("Khác nhau"), t("Nhỏ nhất"), t("Lớn nhất"), t("Trung bình"), t("Tổng"), t("Hay gặp nhất")] {
                     ui.label(RichText::new(h).color(p.fg2).family(crate::theme::semibold()));
                 }
                 ui.end_row();
@@ -4117,10 +4355,31 @@ impl State {
                             None => ui.label(RichText::new("—").color(p.fg3)),
                         };
                     }
+                    match s.top.first() {
+                        Some((v, n)) => {
+                            let mut tip = t("Các giá trị hay gặp (nhấp để lọc theo giá trị đầu):").to_string();
+                            for (tv, tn) in &s.top {
+                                let _ = write!(tip, "\n{}  ×{}", short(tv, 60), fmt_count(*tn));
+                            }
+                            if ui.link(RichText::new(format!("{}  ×{}", short(v, 24), fmt_count(*n))).monospace()).on_hover_text(tip).clicked() {
+                                filter = Some((c, v.clone()));
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("—").color(p.fg3)).on_hover_text(t("Không có giá trị nào lặp lại"));
+                        }
+                    }
                     ui.end_row();
                 }
             });
         });
+        if let Some((c, v)) = filter {
+            self.commit_edit();
+            self.spec.query = format!("={}", v.trim());
+            self.spec.col = Some(c);
+            self.spec_at = -1.0;
+            self.tab = Tab::Grid;
+        }
         if let Some(c) = goto {
             let r = self.sel.map(|s| s.0).or_else(|| self.view.first().map(|&x| x as usize));
             self.sel = r.map(|r| (r, c));
@@ -4240,6 +4499,9 @@ impl State {
                 right.push(short(&self.name, 40));
             }
             if self.raw.is_some() {
+                if !self.enc.is_empty() {
+                    right.push(self.enc.to_string());
+                }
                 right.push(tf(format!("Phân cách: {}", delim_label(self.delim))));
                 right.push(tf(format!("Phân tích {} ms", self.parse_ms)));
             }
@@ -4342,7 +4604,7 @@ fn build(raw: Arc<String>, forced: Option<u8>, header: bool, name: String, path:
     }
     let table = Table::from_records(parse_records(text, delim), header);
     let crlf = uses_crlf(text);
-    Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf })
+    Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf, enc: "" })
 }
 
 /// Whether the first line break of `text` (in its first 64 KB) is CRLF.
@@ -4929,5 +5191,80 @@ mod tests {
         let e = estimate_cells(&text, b',') as f64;
         assert!((e - 400_000.0).abs() < 4_000.0, "{e}");
         assert!(build(Arc::new("a,b\n1,2\n".into()), None, true, "t".into(), None, Instant::now()).is_ok());
+    }
+
+    #[test]
+    fn reads_legacy_code_pages() {
+        // "Hà Nội,Đà Nẵng" as Excel on a Vietnamese Windows saves it (Windows-1258).
+        let vn = vec![b'H', 0xE0, b' ', b'N', 0xF4, 0xF2, b'i', b',', 0xD0, 0xE0, b' ', b'N', 0xE3, 0xDE, b'n', b'g'];
+        assert_eq!(guess_legacy(&vn), InEnc::Win1258);
+        assert_eq!(decode_with(vn.clone(), InEnc::Auto), ("Hà Nội,Đà Nẵng".to_string(), "Windows-1258"));
+        // Letters 1258 has its own: ă ơ ư Ư, and ₫.
+        assert_eq!(decode_legacy(&[0xE3, 0xF5, 0xFD, 0xDD, 0xFE], true), "ăơưƯ₫");
+        // A mark after a letter that has no toned form stays a combining mark.
+        assert_eq!(decode_legacy(&[b'x', 0xEC], true), "x\u{301}");
+        let fr = vec![b'c', b'a', b'f', 0xE9, b' ', 0x80];
+        assert_eq!(decode_with(fr.clone(), InEnc::Auto), ("café €".to_string(), "Windows-1252"));
+        assert_eq!(decode_with(fr.clone(), InEnc::Utf8).0, "caf\u{FFFD} \u{FFFD}");
+        assert_eq!(decode_with(vn.clone(), InEnc::Win1252).0, "Hà Nôòi,Ðà NãÞng");
+        assert_eq!(decode_with("Hà Nội".as_bytes().to_vec(), InEnc::Auto), ("Hà Nội".to_string(), "UTF-8"));
+        // A forced code page does not override a BOM.
+        assert_eq!(decode_with(b"\xEF\xBB\xBFx".to_vec(), InEnc::Win1258), ("x".to_string(), "UTF-8 BOM"));
+        assert_eq!(decode_with(vec![0xFF, 0xFE, b'a', 0], InEnc::Auto), ("a".to_string(), "UTF-16 LE"));
+        assert_eq!(decode_legacy(&[0x81, 0x8A], true), "\u{81}\u{8A}");
+        assert_eq!(decode_legacy(&[0x8A], false), "Š");
+    }
+
+    #[test]
+    fn saves_user_named_headers_even_without_a_header_row() {
+        let h = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(writes_header(true, &h(&["col1"])));
+        assert!(!writes_header(false, &h(&["col1", "col2", "col17"])));
+        assert!(writes_header(false, &h(&["col1", "Name"])));
+        assert!(writes_header(false, &h(&["col"])));
+        assert!(writes_header(false, &h(&["col1x"])));
+    }
+
+    #[test]
+    fn fills_down_a_block_or_from_the_row_above() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a,b
+1,x
+2,
+3,y
+");
+        // One cell: copies the cell above.
+        s.select(1, 0);
+        assert_eq!(s.fill_down(), 1);
+        assert_eq!(col0(&s), vec!["1", "1", "3"]);
+        // A block: the top row goes down to every row of it.
+        s.anchor = Some((0, 0));
+        s.sel = Some((2, 1));
+        assert_eq!(s.fill_down(), 3);
+        assert_eq!(s.table.rows, vec![vec!["1", "x"], vec!["1", "x"], vec!["1", "x"]]);
+        s.undo_last(&ctx);
+        assert_eq!(s.table.rows, vec![vec!["1", "x"], vec!["1", ""], vec!["3", "y"]]);
+        s.undo_last(&ctx);
+        assert_eq!(col0(&s), vec!["1", "2", "3"]);
+        // The first shown row has nothing above it.
+        s.select(0, 0);
+        assert_eq!(s.fill_down(), 0);
+        // In a sorted view, "above" is the row shown above.
+        s.view = Arc::new(compute_view(&s.table, &Spec { sort: Some((0, true)), ..Default::default() }));
+        s.select(1, 0);
+        assert_eq!(s.fill_down(), 1);
+        assert_eq!(col0(&s), vec!["1", "3", "3"]);
+    }
+
+    #[test]
+    fn column_stats_keep_the_most_frequent_values() {
+        let t = tbl("k\nb\na\nb\nc\na\nb\n\"\"\nd\n");
+        let s = col_stats(&t, &all(&t), 0);
+        assert_eq!(s.top, vec![("b".to_string(), 3), ("a".to_string(), 2)]);
+        let many = Table { headers: vec!["n".into()], rows: (0..100).map(|i| vec![(i % 9).to_string()]).collect() };
+        let s = col_stats(&many, &all(&many), 0);
+        assert_eq!(s.top.len(), TOP_VALUES);
+        assert_eq!(s.top[0], ("0".to_string(), 12));
+        assert_eq!(s.top.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["0", "1", "2", "3", "4"]);
     }
 }
