@@ -678,18 +678,59 @@ fn net_range(n: &Net) -> (u128, u128) {
 pub fn merge_nets(nets: &[Net]) -> Vec<Net> {
     let mut out = Vec::new();
     for v6 in [false, true] {
-        let mut ranges: Vec<(u128, u128)> = nets.iter().filter(|n| n.v6() == v6).map(net_range).collect();
-        ranges.sort();
-        let mut merged: Vec<(u128, u128)> = Vec::new();
-        for (a, b) in ranges {
-            match merged.last_mut() {
-                // Overlapping or touching (b + 1 == a) ranges join.
-                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
-                _ => merged.push((a, b)),
-            }
-        }
-        for (a, b) in merged {
+        for (a, b) in merged_ranges(nets, v6) {
             out.extend(range_to_cidrs(a, b, v6));
+        }
+    }
+    out
+}
+
+/// The address ranges of one family of `nets`, sorted, overlaps and neighbours joined.
+fn merged_ranges(nets: &[Net], v6: bool) -> Vec<(u128, u128)> {
+    let mut ranges: Vec<(u128, u128)> = nets.iter().filter(|n| n.v6() == v6).map(net_range).collect();
+    ranges.sort();
+    let mut merged: Vec<(u128, u128)> = Vec::new();
+    for (a, b) in ranges {
+        match merged.last_mut() {
+            // Overlapping or touching (b + 1 == a) ranges join.
+            Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    merged
+}
+
+/// The addresses of `nets` without those of `minus`, as the fewest CIDR blocks: "0.0.0.0/0"
+/// minus the private ranges is the classic VPN "AllowedIPs" list. IPv4 first, then IPv6.
+pub fn exclude_nets(nets: &[Net], minus: &[Net]) -> Vec<Net> {
+    let mut out = Vec::new();
+    for v6 in [false, true] {
+        let exc = merged_ranges(minus, v6);
+        let mut j = 0;
+        for (a, b) in merged_ranges(nets, v6) {
+            // Exclusions that end before this range starts are done with for good.
+            while j < exc.len() && exc[j].1 < a {
+                j += 1;
+            }
+            let mut start = a;
+            let mut left = true;
+            let mut k = j;
+            while k < exc.len() && exc[k].0 <= b {
+                let (ea, eb) = exc[k];
+                if ea > start {
+                    out.extend(range_to_cidrs(start, ea - 1, v6));
+                }
+                if eb >= b {
+                    left = false;
+                    break;
+                }
+                // eb < b, so eb + 1 cannot overflow.
+                start = start.max(eb + 1);
+                k += 1;
+            }
+            if left {
+                out.extend(range_to_cidrs(start, b, v6));
+            }
         }
     }
     out
@@ -714,23 +755,35 @@ pub fn supernet(nets: &[Net]) -> Option<Net> {
 /// bare addresses, masks ("10.0.0.0 255.0.0.0") and ranges ("10.0.0.1 - 10.0.0.9", turned
 /// into blocks). Gives the networks and one error per line it could not read.
 pub fn parse_net_list(text: &str) -> (Vec<Net>, Vec<String>) {
+    let (nets, _, errs) = parse_net_list_ex(text);
+    (nets, errs)
+}
+
+/// Like [`parse_net_list`], but an item written with a leading "!" ("!10.0.0.0/8") is a network
+/// to leave out: gives (networks, networks to exclude, errors).
+pub fn parse_net_list_ex(text: &str) -> (Vec<Net>, Vec<Net>, Vec<String>) {
     let mut nets = Vec::new();
+    let mut minus = Vec::new();
     let mut errs = Vec::new();
-    for item in text.split(['\n', ',', ';']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
-        let shown = clip(item, 60);
+    for raw in text.split(['\n', ',', ';']).map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+        let shown = clip(raw, 60);
+        let (item, out) = match raw.strip_prefix('!') {
+            Some(x) => (x.trim(), &mut minus),
+            None => (raw, &mut nets),
+        };
         if let Some(r) = parse_range(item) {
             match r {
-                Ok(v) => nets.extend(v),
+                Ok(v) => out.extend(v),
                 Err(e) => errs.push(format!("{shown}: {e}")),
             }
             continue;
         }
         match parse_net(item) {
-            Ok(n) => nets.push(Net { addr: n.network(), prefix: n.prefix }),
+            Ok(n) => out.push(Net { addr: n.network(), prefix: n.prefix }),
             Err(e) => errs.push(format!("{shown}: {e}")),
         }
     }
-    (nets, errs)
+    (nets, minus, errs)
 }
 
 /// Reads an address range, "10.0.0.1 - 10.0.0.9" (also with "–" or a bare "-"), as the fewest
@@ -881,6 +934,58 @@ pub struct UrlParts {
     /// The query, decoded, in order.
     pub query: Vec<(String, String)>,
     pub fragment: String,
+    /// A "\" before the query was read as "/", as browsers do for http(s), ws(s), ftp and file:
+    /// "https://good.com\@evil.com" goes to good.com.
+    pub backslash: bool,
+}
+
+/// Schemes whose "\" browsers read as "/" (WHATWG "special" schemes; "" is a URL typed without one).
+const SPECIAL_SCHEMES: [&str; 7] = ["", "http", "https", "ws", "wss", "ftp", "file"];
+
+/// Query keys that only track where a click came from ("utm_source", "fbclid"…).
+pub fn is_tracking_param(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    k.starts_with("utm_")
+        || matches!(
+            k.as_str(),
+            "fbclid" | "gclid" | "gclsrc" | "dclid" | "gbraid" | "wbraid" | "msclkid" | "yclid" | "twclid" | "ttclid" | "igshid" | "li_fat_id" | "mc_cid" | "mc_eid" | "_hsenc" | "_hsmi" | "mkt_tok" | "vero_id" | "oly_anon_id" | "oly_enc_id" | "_openstat"
+        )
+}
+
+/// The URL without its tracking parameters, and the keys taken out; None when it has none.
+/// Works on the text as typed, so the rest of the URL keeps its exact spelling and escapes.
+pub fn strip_tracking(input: &str) -> Option<(String, Vec<String>)> {
+    let s = input.trim();
+    let (before, frag) = match s.split_once('#') {
+        Some((a, f)) => (a, Some(f)),
+        None => (s, None),
+    };
+    let (base, query) = before.split_once('?')?;
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    for pair in query.split('&') {
+        let key = percent_decode(pair.split_once('=').map_or(pair, |x| x.0), true);
+        if !pair.is_empty() && is_tracking_param(&key) {
+            if !removed.contains(&key) {
+                removed.push(key);
+            }
+        } else if !pair.is_empty() {
+            kept.push(pair);
+        }
+    }
+    if removed.is_empty() {
+        return None;
+    }
+    let mut out = base.to_string();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some((out, removed))
 }
 
 /// The port a scheme uses when none is written.
@@ -966,6 +1071,12 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
             u.query.push((percent_decode(k, true), percent_decode(v, true)));
         }
         rest = &rest[..i];
+    }
+    let fixed: String;
+    if rest.contains('\\') && SPECIAL_SCHEMES.contains(&u.scheme.as_str()) {
+        u.backslash = true;
+        fixed = rest.replace('\\', "/");
+        rest = &fixed;
     }
     let (auth, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
@@ -1117,6 +1228,16 @@ pub fn host_to_ascii(host: &str) -> Option<String> {
         .map(|v| v.join("."))
 }
 
+/// The host as the resolver wants it: an internationalised name ("Bücher.example") in its
+/// lowercase "xn--" form; anything else unchanged.
+pub fn resolver_host(host: &str) -> String {
+    if host.is_ascii() {
+        return host.to_string();
+    }
+    let low = host.to_lowercase();
+    host_to_ascii(&low).unwrap_or(low)
+}
+
 /// The writing system of a letter, for the mixed-script check (None for digits, signs…).
 fn script_of(c: char) -> Option<&'static str> {
     if !c.is_alphabetic() {
@@ -1174,6 +1295,9 @@ pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
         out.sort_by_key(|x| level_rank(x.0));
         return out;
     }
+    if u.backslash {
+        out.push((Level::Warn, tf(format!("URL có dấu \\: trình duyệt đọc nó như dấu /, nên tên máy thật là {host}"))));
+    }
     if let (Some(p), Some(d)) = (u.port, default_port(&u.scheme)) {
         if p == d {
             out.push((Level::Info, tf(format!("Cổng {p} là cổng mặc định của {}, có thể bỏ", u.scheme))));
@@ -1181,7 +1305,8 @@ pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
             out.push((Level::Info, tf(format!("Cổng không mặc định: {p} (mặc định {d})"))));
         }
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    // parse_ip also takes an IPv6 zone ("fe80::1%eth0"), which is not a bad host name.
+    if let Ok(ip) = parse_ip(host) {
         let c = classify(ip);
         let lvl = if c.is_public() { Level::Info } else { Level::Warn };
         out.push((lvl, tf(format!("Tên máy là địa chỉ IP: {}", c.label()))));
@@ -1442,6 +1567,35 @@ struct PortRow {
     state: Option<PortState>,
     ms: u32,
     err: String,
+}
+
+/// How a port row reads ("mở", "hết giờ (bị lọc?)"…); a row with no answer yet was skipped when
+/// the check was stopped, else it is still waiting.
+fn port_state_label(state: Option<PortState>, cancelled: bool) -> &'static str {
+    match state {
+        None => {
+            if cancelled { t("bỏ qua") } else { t("đang chờ…") }
+        }
+        Some(PortState::Open) => t("mở"),
+        Some(PortState::Closed) => t("đóng"),
+        Some(PortState::Timeout) => t("hết giờ (bị lọc?)"),
+        Some(PortState::Error) => t("lỗi"),
+    }
+}
+
+/// The results as tab-separated text with a header row, for a spreadsheet or a ticket.
+fn ports_tsv(host: &str, ip: Option<IpAddr>, rows: &[PortRow], cancelled: bool) -> String {
+    let ip = ip.map(|a| a.to_string()).unwrap_or_default();
+    let mut out = format!("{}\t{}\t{}\t{}\t{}\t{}\n", t("Máy chủ"), "IP", t("Cổng"), t("Trạng thái"), "ms", t("Dịch vụ"));
+    for r in rows {
+        let ms = if r.state.is_some() { r.ms.to_string() } else { String::new() };
+        let mut state = port_state_label(r.state, cancelled).to_string();
+        if !r.err.is_empty() {
+            state = format!("{state}: {}", r.err.replace(['\t', '\n', '\r'], " "));
+        }
+        out.push_str(&format!("{host}\t{ip}\t{}\t{state}\t{ms}\t{}\n", r.port, service(r.port)));
+    }
+    out
 }
 
 #[derive(Default)]
@@ -1715,12 +1869,13 @@ pub struct State {
     focus_once: bool,
     /// The merge list before "clear" or "replace with result", for undo.
     merge_undo: Option<String>,
-    /// The merge tab's result for the list as it was last read: (list, networks, errors, merged).
+    /// The merge tab's result for the list as it was last read: (list, networks, errors, merged,
+/// how many blocks were excluded with "!").
     /// A pasted list of many thousand lines is parsed once, not on every frame.
     merge_cache: Option<MergeCache>,
 }
 
-type MergeCache = (String, Arc<(Vec<Net>, Vec<String>, Vec<Net>)>);
+type MergeCache = (String, Arc<(Vec<Net>, Vec<String>, Vec<Net>, usize)>);
 
 impl Default for State {
     fn default() -> Self {
@@ -1803,6 +1958,56 @@ fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, color: Option<Co
             copy(ui.ctx(), value);
         }
     });
+}
+
+/// The detail rows of a network, (label, value), as the CIDR tab shows and copies them.
+fn net_rows(net: &Net) -> Vec<(&'static str, String)> {
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    if net.addr != net.network() || net.prefix == net.width() {
+        rows.push((t("Địa chỉ"), net.addr.to_string()));
+    }
+    rows.push((t("Mạng"), net.network().to_string()));
+    rows.push((if net.v6() { t("Địa chỉ cuối") } else { t("Broadcast") }, net.last().to_string()));
+    rows.push((t("Host đầu tiên"), net.first_host().to_string()));
+    rows.push((t("Host cuối cùng"), net.last_host().to_string()));
+    rows.push((t("Số host dùng được"), fmt_count(net.hosts(), net.host_bits())));
+    rows.push((t("Tổng số địa chỉ"), fmt_count(net.total(), net.host_bits())));
+    rows.push((t("Mặt nạ mạng"), format!("{}  (/{})", net.mask(), net.prefix)));
+    rows.push((t("Wildcard mask"), net.wildcard().to_string()));
+    match net.addr {
+        IpAddr::V4(a) => {
+            let v = u32::from(a);
+            rows.push((t("Dạng số / hex"), format!("{v}  ·  0x{v:08X}")));
+        }
+        IpAddr::V6(a) => rows.push((t("Viết đầy đủ"), v6_expanded(a))),
+    }
+    rows.push((t("Tên PTR"), ptr_name(net.addr)));
+    match net.addr {
+        IpAddr::V6(a) => {
+            for (label, value) in v6_embedded(a) {
+                rows.push((t(label), value));
+            }
+        }
+        IpAddr::V4(a) if net.prefix == 32 || net.addr != net.network() => {
+            let (mapped, six) = v4_as_v6(a);
+            rows.push((t("Dạng IPv4-mapped"), mapped));
+            rows.push((t("Tiền tố 6to4"), six));
+        }
+        IpAddr::V4(_) => {}
+    }
+    rows
+}
+
+/// The whole detail card as plain text ("Mạng: 10.0.0.0" a line), for a ticket or a chat.
+fn net_summary(net: &Net) -> String {
+    let mut out = net.cidr();
+    if let Some(c) = classify_net(net) {
+        out.push_str(&format!(" · {}", c.label()));
+    }
+    for (label, value) in net_rows(net) {
+        out.push_str(&format!("\n{label}: {value}"));
+    }
+    out
 }
 
 /// "Gần đây:" and a chip per recent value; returns the one clicked.
@@ -1936,16 +2141,33 @@ impl State {
     }
 
     fn poll(&mut self) {
-        if let Some((_, rx, _)) = &self.dns_rx {
-            if let Ok(r) = rx.try_recv() {
-                self.dns = Some(r);
-                self.dns_rx = None;
+        // A worker that died without an answer (a panic in the resolver or the adapter walk)
+        // drops its sender: show an error instead of a spinner that never ends.
+        if let Some((host, rx, since)) = &self.dns_rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.dns = Some(r);
+                    self.dns_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let ms = since.elapsed().as_secs_f64() * 1000.0;
+                    self.dns = Some(DnsResult { host: host.clone(), addrs: Vec::new(), ms, err: Some(t("Tiến trình tra cứu dừng đột ngột").to_string()) });
+                    self.dns_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.local_rx {
-            if let Ok(r) = rx.try_recv() {
-                self.local = Some(r);
-                self.local_rx = None;
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.local = Some(r);
+                    self.local_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.local = Some(LocalInfo { hostname: String::new(), out_v4: None, out_v6: None, adapters: Err(t("Tiến trình tra cứu dừng đột ngột").to_string()) });
+                    self.local_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -2019,48 +2241,17 @@ impl State {
                             nav = n;
                         }
                     }
+                    if kit::icon_btn(ui, p, "copy", t("Sao chép toàn bộ thông tin dạng văn bản")).clicked() {
+                        copy(ctx, net_summary(&net));
+                    }
                 });
             });
             if net.has_host_bits() {
                 hint(ui, p, &tf(format!("{} là một địa chỉ trong mạng {}", net.addr, net.cidr())));
             }
             ui.add_space(2.0);
-            let w = net.width();
-            if net.addr != net.network() || net.prefix == w {
-                kv(ui, p, t("Địa chỉ"), &net.addr.to_string(), None);
-            }
-            kv(ui, p, t("Mạng"), &net.network().to_string(), None);
-            if net.v6() {
-                kv(ui, p, t("Địa chỉ cuối"), &net.last().to_string(), None);
-            } else {
-                kv(ui, p, t("Broadcast"), &net.last().to_string(), None);
-            }
-            kv(ui, p, t("Host đầu tiên"), &net.first_host().to_string(), None);
-            kv(ui, p, t("Host cuối cùng"), &net.last_host().to_string(), None);
-            kv(ui, p, t("Số host dùng được"), &fmt_count(net.hosts(), net.host_bits()), None);
-            kv(ui, p, t("Tổng số địa chỉ"), &fmt_count(net.total(), net.host_bits()), None);
-            kv(ui, p, t("Mặt nạ mạng"), &format!("{}  (/{})", net.mask(), net.prefix), None);
-            kv(ui, p, t("Wildcard mask"), &net.wildcard().to_string(), None);
-            match net.addr {
-                IpAddr::V4(a) => {
-                    let v = u32::from(a);
-                    kv(ui, p, t("Dạng số / hex"), &format!("{v}  ·  0x{v:08X}"), None);
-                }
-                IpAddr::V6(a) => kv(ui, p, t("Viết đầy đủ"), &v6_expanded(a), None),
-            }
-            kv(ui, p, t("Tên PTR"), &ptr_name(net.addr), None);
-            match net.addr {
-                IpAddr::V6(a) => {
-                    for (label, value) in v6_embedded(a) {
-                        kv(ui, p, t(label), &value, None);
-                    }
-                }
-                IpAddr::V4(a) if net.prefix == 32 || net.addr != net.network() => {
-                    let (mapped, six) = v4_as_v6(a);
-                    kv(ui, p, t("Dạng IPv4-mapped"), &mapped, None);
-                    kv(ui, p, t("Tiền tố 6to4"), &six, None);
-                }
-                IpAddr::V4(_) => {}
+            for (label, value) in net_rows(&net) {
+                kv(ui, p, label, &value, None);
             }
             if !net.v6() && net.prefix == 31 {
                 hint(ui, p, t("/31: cả hai địa chỉ dùng được cho liên kết điểm-điểm (RFC 3021)."));
@@ -2241,7 +2432,10 @@ impl State {
         if host.is_empty() {
             return;
         }
+        // The system resolver does not take Unicode names reliably: "bücher.example" goes out
+        // as "xn--bcher-kva.example".
         push_recent(&mut self.s.recent_dns, &host);
+        let host = resolver_host(&host);
         let (tx, rx) = mpsc::channel();
         let (h, cx) = (host.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -2354,6 +2548,7 @@ impl State {
         };
         push_recent(&mut self.s.recent_port_hosts, &host);
         push_recent(&mut self.s.recent_ports, &self.s.ports.clone());
+        let host = resolver_host(&host);
         let timeout = Duration::from_millis(self.s.timeout_ms.clamp(100, 10_000) as u64);
         if let Some(j) = &self.port {
             j.cancel.store(true, Ordering::SeqCst);
@@ -2409,7 +2604,9 @@ impl State {
                     }
                 } else {
                     let ok = !self.s.port_host.trim().is_empty();
-                    if ui.add_enabled(ok, kit::primary(t("Kiểm tra"), p).min_size(egui::vec2(96.0, 30.0))).clicked() {
+                    let go = ui.add_enabled(ok, kit::primary(t("Kiểm tra"), p).min_size(egui::vec2(96.0, 30.0)));
+                    let go = if ok { go } else { go.on_disabled_hover_text(t("Nhập máy chủ cần kiểm tra")) };
+                    if go.clicked() {
                         self.start_port_check(ctx);
                     }
                 }
@@ -2441,6 +2638,7 @@ impl State {
             let open = rows.iter().filter(|r| r.state == Some(PortState::Open)).count();
             let closed = rows.iter().filter(|r| r.state == Some(PortState::Closed)).count();
             let tout = rows.iter().filter(|r| r.state == Some(PortState::Timeout)).count();
+            let errs = rows.iter().filter(|r| r.state == Some(PortState::Error)).count();
             ui.horizontal_wrapped(|ui| {
                 title(ui, &host);
                 if let Some(ip) = ip {
@@ -2451,6 +2649,9 @@ impl State {
                 ui.label(RichText::new(tf(format!("{open} mở"))).color(green(p)));
                 ui.label(RichText::new(tf(format!("{closed} đóng"))).color(p.fg2));
                 ui.label(RichText::new(tf(format!("{tout} hết giờ"))).color(amber(p)));
+                if errs > 0 {
+                    ui.label(RichText::new(tf(format!("{errs} lỗi"))).color(red(p)));
+                }
             });
             if let Some(e) = &error {
                 ui.label(RichText::new(e).color(red(p)));
@@ -2469,6 +2670,9 @@ impl State {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.s.open_only, t("Chỉ hiện cổng mở"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if done > 0 && kit::btn(ui, p, "table", t("Sao chép bảng")).on_hover_text(t("Sao chép toàn bộ kết quả dạng bảng (TSV), dán được vào Excel")).clicked() {
+                        copy(ctx, ports_tsv(&host, ip, &rows, cancelled));
+                    }
                     if open > 0 && kit::btn(ui, p, "copy", t("Sao chép cổng mở")).clicked() {
                         copy(ctx, rows.iter().filter(|r| r.state == Some(PortState::Open)).map(|r| r.port.to_string()).collect::<Vec<_>>().join(", "));
                     }
@@ -2484,12 +2688,13 @@ impl State {
                         continue;
                     }
                     ui.label(RichText::new(r.port.to_string()).monospace());
-                    let (label, col) = match r.state {
-                        None => (if cancelled { t("bỏ qua") } else { t("đang chờ…") }, p.fg3),
-                        Some(PortState::Open) => (t("mở"), green(p)),
-                        Some(PortState::Closed) => (t("đóng"), p.fg2),
-                        Some(PortState::Timeout) => (t("hết giờ (bị lọc?)"), amber(p)),
-                        Some(PortState::Error) => (t("lỗi"), red(p)),
+                    let label = port_state_label(r.state, cancelled);
+                    let col = match r.state {
+                        None => p.fg3,
+                        Some(PortState::Open) => green(p),
+                        Some(PortState::Closed) => p.fg2,
+                        Some(PortState::Timeout) => amber(p),
+                        Some(PortState::Error) => red(p),
                     };
                     let l = ui.label(RichText::new(label).color(col));
                     if !r.err.is_empty() {
@@ -2545,6 +2750,7 @@ impl State {
                 self.merge_undo = None;
             }
             hint(ui, p, t("Mỗi dòng một mạng (hoặc cách nhau bởi dấu phẩy): CIDR, địa chỉ đơn, địa chỉ + mặt nạ, hoặc khoảng \"đầu - cuối\". Dòng bắt đầu bằng # bị bỏ qua."));
+            hint(ui, p, t("Thêm ! trước một dòng để loại trừ mạng đó, ví dụ 0.0.0.0/0 rồi !10.0.0.0/8 (danh sách AllowedIPs cho VPN)."));
         });
         if self.s.merge.trim().is_empty() {
             kit::empty_state(ui, p, "merge", t("Gộp và tóm tắt mạng"), t("Dán các dải IP để gộp thành ít khối CIDR nhất, hoặc đổi một khoảng địa chỉ thành CIDR."), |_| {});
@@ -2553,14 +2759,14 @@ impl State {
         let cached = match &self.merge_cache {
             Some((text, r)) if *text == self.s.merge => r.clone(),
             _ => {
-                let (nets, errs) = parse_net_list(&self.s.merge);
-                let merged = merge_nets(&nets);
-                let r = Arc::new((nets, errs, merged));
+                let (nets, minus, errs) = parse_net_list_ex(&self.s.merge);
+                let merged = if minus.is_empty() { merge_nets(&nets) } else { exclude_nets(&nets, &minus) };
+                let r = Arc::new((nets, errs, merged, minus.len()));
                 self.merge_cache = Some((self.s.merge.clone(), r.clone()));
                 r
             }
         };
-        let (nets, errs, merged) = (&cached.0, &cached.1, &cached.2);
+        let (nets, errs, merged, excluded) = (&cached.0, &cached.1, &cached.2, cached.3);
         if !errs.is_empty() {
             card(ui, p, |ui| {
                 ui.label(RichText::new(tf(format!("{} dòng không đọc được", errs.len()))).color(red(p)));
@@ -2579,6 +2785,9 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 title(ui, t("Sau khi gộp"));
                 ui.label(RichText::new(tf(format!("{} khối → {} khối", nets.len(), merged.len()))).size(12.0).color(p.fg3));
+                if excluded > 0 {
+                    ui.label(RichText::new(tf(format!("(đã trừ {excluded} khối)"))).size(12.0).color(amber(p)));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
@@ -2607,6 +2816,9 @@ impl State {
             });
             if merged.len() > MAX_SPLIT_ROWS {
                 hint(ui, p, &tf(format!("Hiện {MAX_SPLIT_ROWS} khối đầu, còn {} khối nữa.", merged.len() - MAX_SPLIT_ROWS)));
+            }
+            if merged.is_empty() {
+                hint(ui, p, t("Không còn địa chỉ nào sau khi loại trừ."));
             }
         });
         card(ui, p, |ui| {
@@ -2655,7 +2867,13 @@ impl State {
                 return;
             }
         };
-        let checks = url_checks(&u);
+        let mut checks = url_checks(&u);
+        let clean = strip_tracking(&self.s.url);
+        if let Some((_, keys)) = &clean {
+            let list = clip(&keys.join(", "), 120);
+            checks.push((Level::Info, tf(format!("Có tham số theo dõi ({list}): bấm \"Link sạch\" để sao chép link đã bỏ chúng"))));
+            checks.sort_by_key(|x| level_rank(x.0));
+        }
         card(ui, p, |ui| {
             title(ui, t("Kiểm tra"));
             for (lvl, msg) in &checks {
@@ -2677,12 +2895,18 @@ impl State {
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 title(ui, t("Các phần"));
-                if has_host {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if has_host {
                         go_port = kit::btn(ui, p, "zap", t("Kiểm tra cổng…")).on_hover_text(t("Điền sẵn sang thẻ Kiểm tra cổng; chỉ chạy khi bạn bấm Kiểm tra")).clicked();
                         go_dns = kit::btn(ui, p, "search", t("Tra DNS")).on_hover_text(t("Phân giải tên máy này qua DNS (gửi truy vấn ra mạng)")).clicked();
-                    });
-                }
+                    }
+                    if let Some((url, _)) = &clean {
+                        let tip = tf(format!("Sao chép link đã bỏ tham số theo dõi:\n{}", clip(url, 300)));
+                        if kit::btn(ui, p, "filter", t("Link sạch")).on_hover_text(tip).clicked() {
+                            copy(ctx, url.clone());
+                        }
+                    }
+                });
             });
             if !u.scheme.is_empty() {
                 kv(ui, p, "Scheme", &u.scheme, None);
@@ -3390,5 +3614,79 @@ mod tests {
         assert!(matches!(r("10.0.0.9 - 10.0.0.1"), Some(Err(_))));
         assert!(matches!(r("10.0.0.1 - ::1"), Some(Err(_))));
         assert!(matches!(r("abc - 10.0.0.1"), Some(Err(_))));
+    }
+    #[test]
+    fn backslash_is_a_slash() {
+        // Browsers read "\\" as "/" here: the real host is good.com, not evil.com.
+        let u = parse_url("https://good.com\\@evil.com/x").unwrap();
+        assert_eq!((u.host.as_str(), u.user.as_str(), u.backslash), ("good.com", "", true));
+        assert_eq!(u.path, "/@evil.com/x");
+        assert!(url_checks(&u).iter().any(|c| c.0 == Level::Warn && c.1.contains("good.com")));
+        // Not in the query, and not for schemes browsers do not treat that way.
+        let u = parse_url("https://a.com/p?x=a\\b").unwrap();
+        assert!(!u.backslash);
+        assert_eq!(u.query, vec![("x".into(), "a\\b".into())]);
+        assert!(!parse_url("ssh://h\\x").unwrap().backslash);
+        // An IPv6 host with a zone is an address, not a bad name.
+        let z = url_checks(&parse_url("http://[fe80::1%25eth0]/").unwrap());
+        assert!(!z.iter().any(|c| c.0 == Level::Bad), "{z:?}");
+    }
+
+    #[test]
+    fn tracking_params() {
+        let (u, keys) = strip_tracking("https://shop.vn/p?id=7&utm_source=fb&UTM_Medium=x&fbclid=abc#top").unwrap();
+        assert_eq!(u, "https://shop.vn/p?id=7#top");
+        assert_eq!(keys, vec!["utm_source", "UTM_Medium", "fbclid"]);
+        assert_eq!(strip_tracking("https://a.com/?gclid=1&gclid=2").unwrap().0, "https://a.com/");
+        // The kept part keeps its spelling, escapes included.
+        assert_eq!(strip_tracking("a.com/?q=a%20b+c&utm_x=1").unwrap().0, "a.com/?q=a%20b+c");
+        assert_eq!(strip_tracking("https://a.com/?id=1"), None);
+        assert_eq!(strip_tracking("https://a.com/#utm_source=x"), None);
+        assert_eq!(strip_tracking(""), None);
+        assert!(!is_tracking_param("utm"));
+    }
+
+    #[test]
+    fn exclusions() {
+        let v = |s: &[&str]| s.iter().map(|x| n(x)).collect::<Vec<_>>();
+        let r = exclude_nets(&v(&["0.0.0.0/0"]), &v(&["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]));
+        let total = address_total(&r, false).unwrap();
+        assert_eq!(total, (1u128 << 32) - (1 << 24) - (1 << 20) - (1 << 16));
+        assert!(r.iter().all(|x| classify_net(x) != Some(Class::Private)));
+        assert_eq!(cidrs(&r[..3]), vec!["0.0.0.0/5", "8.0.0.0/7", "11.0.0.0/8"]);
+        assert_eq!(r.last().map(|x| x.cidr()), Some("224.0.0.0/3".into()));
+        // Edges: the whole range, its first and last address, nothing, other family.
+        assert!(exclude_nets(&v(&["10.0.0.0/24"]), &v(&["10.0.0.0/16"])).is_empty());
+        assert_eq!(cidrs(&exclude_nets(&v(&["10.0.0.0/30"]), &v(&["10.0.0.0", "10.0.0.3"]))), vec!["10.0.0.1/32", "10.0.0.2/32"]);
+        assert_eq!(cidrs(&exclude_nets(&v(&["10.0.0.0/24"]), &v(&["::/0"]))), vec!["10.0.0.0/24"]);
+        assert_eq!(cidrs(&exclude_nets(&v(&["::/0"]), &v(&["8000::/1"]))), vec!["::/1"]);
+        assert_eq!(cidrs(&exclude_nets(&v(&["::/0"]), &v(&["ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"]))).len(), 128);
+        // One exclusion spanning two ranges.
+        assert_eq!(cidrs(&exclude_nets(&v(&["10.0.0.0/24", "10.0.2.0/24"]), &v(&["10.0.0.128/25", "10.0.1.0/24", "10.0.2.0/25"]))), vec!["10.0.0.0/25", "10.0.2.128/25"]);
+        let (inc, minus, errs) = parse_net_list_ex("0.0.0.0/0\n! 10.0.0.0/8\n!192.168.1.1 - 192.168.1.2\n!bad");
+        assert_eq!((cidrs(&inc), cidrs(&minus)), (vec!["0.0.0.0/0".to_string()], vec!["10.0.0.0/8".to_string(), "192.168.1.1/32".into(), "192.168.1.2/32".into()]));
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].starts_with("!bad"));
+    }
+
+    #[test]
+    fn port_table_and_summary() {
+        let rows = vec![
+            PortRow { port: 443, state: Some(PortState::Open), ms: 12, err: String::new() },
+            PortRow { port: 81, state: Some(PortState::Error), ms: 3, err: "x\ty".into() },
+            PortRow { port: 22, state: None, ms: 0, err: String::new() },
+        ];
+        let tsv = ports_tsv("h", Some(ip("10.0.0.1")), &rows, true);
+        let lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|l| l.split('\t').count() == 6), "{tsv}");
+        assert!(lines[1].starts_with("h\t10.0.0.1\t443\t") && lines[1].ends_with("\t12\tHTTPS"));
+        assert!(lines[3].contains("\t22\t") && lines[3].ends_with("\t\tSSH"));
+        let s = net_summary(&n("192.168.1.77/24"));
+        assert!(s.starts_with("192.168.1.0/24"));
+        assert!(s.contains(": 192.168.1.255") && s.contains(": 254") && s.contains(": 0.0.0.255"));
+        assert_eq!(s.lines().count(), net_rows(&n("192.168.1.77/24")).len() + 1);
+        assert_eq!(resolver_host("Bücher.example"), "xn--bcher-kva.example");
+        assert_eq!(resolver_host("Example.com"), "Example.com");
     }
 }
