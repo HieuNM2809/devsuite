@@ -8051,6 +8051,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Regex: {}", "Regex: {}"),
             ("Xoá lịch sử lọc", "Clear filter history"),
             ("Khoảng thời gian {}", "Time span {}"),
+            ("Xoá đầu vào (có thể hoàn tác)", "Clear input (can be undone)"),
+            ("Hoàn tác: trả lại văn bản trước lần xoá, chèn mẫu, mở tệp hoặc dùng kết quả gần nhất (bấm lần nữa để làm lại)", "Undo: bring back the text from before the last clear, sample, opened file or use of the result (click again to redo)"),
+            ("Mọi cách viết, mỗi dòng một cách: tên, Tab, giá trị", "Every notation, one per line: name, Tab, value"),
+            ("Đã sao chép mọi cách viết", "Copied every notation"),
+            ("Chỉ hiện phần đầu; nút sao chép lấy đủ {} ký tự", "Only the start is shown; the copy button takes all {} characters"),
         ])
     })
 }
