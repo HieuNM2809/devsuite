@@ -8265,6 +8265,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã sao chép \"{}\" dạng khối Markdown", "Copied \"{}\" as a Markdown block"),
             ("Đang mở trong cửa sổ riêng", "Open in its own window"),
             ("Khung nhìn (view)", "Views"),
+            ("Đang tạo ảnh PNG, đợi chút…", "Making the PNG, one moment…"),
+            ("Không tạo được ảnh PNG", "Could not make the PNG"),
+            ("Chuột phải: sao chép đường dẫn, mở thư mục chứa", "Right-click: copy path, show in folder"),
+            ("Đã copy đường dẫn", "Path copied"),
+            ("Mở Explorer và chọn file này", "Open Explorer with this file selected"),
         ])
     })
 }
