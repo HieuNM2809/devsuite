@@ -8100,6 +8100,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Danh sách IN (…)", "IN (…) list"),
             ("deleteMany / remove với bộ lọc rỗng: xoá mọi document", "deleteMany / remove with an empty filter: deletes every document"),
             ("updateMany với bộ lọc rỗng: sửa mọi document", "updateMany with an empty filter: changes every document"),
+            ("GLSL / shader: các kênh từ 0 đến 1", "GLSL / shader: channels from 0 to 1"),
+            ("Đưa lại {} màu đã lưu như trước lần xoá gần nhất", "Bring back the {} saved colours from before the last delete"),
+            ("{} màu sẽ bị xoá. Nút Hoàn tác lấy lại được cho tới khi lưu màu mới hoặc đóng ứng dụng.", "{} colours will be deleted. Undo brings them back until you save a new colour or close the app."),
         ])
     })
 }
