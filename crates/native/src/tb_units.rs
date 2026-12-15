@@ -1,7 +1,7 @@
 //! Toolbox page "Đổi đơn vị": a unit converter. Pick a category (data size, data rate, time,
 //! length, mass, temperature, area, volume, speed, CSS, angle, pressure, energy, frequency), type
 //! a value in any unit and every other unit of the category follows live. A quick box reads
-//! free text like "5 GiB in MB", "72 F to C", "1.5h in min" or "5 GB at 100 Mbps" (download
+//! free text like "5 GiB in MB", "72 F to C", "1.5h in min", "5 ft 11 in to cm" or "5 GB at 100 Mbps" (download
 //! time). Conversions can be pinned to the top of the page, each with its own value; the quick box
 //! remembers what was typed (Ctrl+K focuses it). The last category, the value of each category,
 //! the pins, the history and the settings are kept in native-tb-units.json (never written in a
@@ -696,6 +696,46 @@ fn split_quantity(s: &str) -> Option<(f64, &str)> {
     Some((v, s[i..].trim()))
 }
 
+/// "5 ft 11 in", "1 h 30 min", "2 lb 3 oz": several quantities of one kind side by side, added
+/// up. Returns the category, the first quantity's unit and the total in that unit; None for a
+/// single quantity or when the units do not share a category (temperatures do not add up). A
+/// leading minus covers the whole: "-1 h 30 min" is −90 min.
+pub fn compound_quantity(s: &str, css: &CssCtx) -> Option<(Cat, usize, f64)> {
+    let mut parts: Vec<(f64, &str)> = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        let (v, after) = split_quantity(rest)?;
+        // The unit runs up to the next number: a space followed by a digit (so "fl oz" and
+        // "m2" stay whole).
+        let b = after.as_bytes();
+        let end = (1..b.len()).find(|&k| b[k - 1].is_ascii_whitespace() && (b[k].is_ascii_digit() || (b[k] == b'.' && b.get(k + 1).is_some_and(u8::is_ascii_digit)))).unwrap_or(b.len());
+        let name = after[..end].trim();
+        if name.is_empty() {
+            return None;
+        }
+        parts.push((v, name));
+        rest = after[end..].trim();
+        if parts.len() > 8 {
+            return None;
+        }
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let sign = if parts[0].0 < 0.0 { -1.0 } else { 1.0 };
+    for (cat, _) in lookup(parts[0].1) {
+        if cat == Cat::Temp {
+            continue;
+        }
+        let units: Option<Vec<usize>> = parts.iter().map(|(_, n)| lookup(n).into_iter().find(|c| c.0 == cat).map(|c| c.1)).collect();
+        let Some(units) = units else { continue };
+        let base: f64 = parts.iter().zip(&units).enumerate().map(|(k, ((v, _), &un))| to_base(cat, un, if k == 0 { *v } else { sign * v.abs() }, css)).sum();
+        let total = from_base(cat, units[0], base, css);
+        return total.is_finite().then_some((cat, units[0], total));
+    }
+    None
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Quick {
     /// "5 GiB in MB".
@@ -793,6 +833,15 @@ pub fn quick(input: &str, css: &CssCtx) -> Option<Result<Quick, QErr>> {
     // A conversion: <value><unit> in <unit>.
     for (a, b) in separators(&padded, &CONVERT_WORDS, &CONVERT_SYMBOLS) {
         let (left, right) = (padded[..a].trim(), padded[b..].trim());
+        if let Some((cat, from, value)) = compound_quantity(left, css) {
+            let tos = lookup(right);
+            match tos.iter().find(|t| t.0 == cat) {
+                Some(&(_, to)) => return Some(Ok(Quick::Convert { cat, from, to, value, result: convert(cat, from, to, value, css) })),
+                None if tos.is_empty() => first_err.get_or_insert(QErr::Unknown(right.to_string())),
+                None => first_err.get_or_insert(QErr::Mismatch(left.to_string(), right.to_string())),
+            };
+            continue;
+        }
         let Some((value, from_name)) = split_quantity(left) else {
             first_err.get_or_insert(QErr::NoNumber);
             continue;
@@ -823,7 +872,10 @@ pub fn quick(input: &str, css: &CssCtx) -> Option<Result<Quick, QErr>> {
         }
     }
 
-    // Just a quantity.
+    // Just a quantity ("5 GiB"), or several of one kind ("5 ft 11 in").
+    if let Some((cat, unit, value)) = compound_quantity(s, css) {
+        return Some(Ok(Quick::Show { cat, unit, value }));
+    }
     match split_quantity(s) {
         Some((value, name)) if !name.is_empty() => match lookup(name).first() {
             Some(&(cat, unit)) => Some(Ok(Quick::Show { cat, unit, value })),
@@ -1333,9 +1385,12 @@ impl State {
                 if std::mem::take(&mut self.focus_quick) {
                     r.request_focus();
                 }
-                let r = r.on_hover_text(t("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô\nAlt+↑ / Alt+↓: đổi loại đơn vị"));
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                let r = r.on_hover_text(t("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Nhiều số cùng loại được cộng lại: 5 ft 11 in to cm, 1 h 30 min in min. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô\nAlt+↑ / Alt+↓: đổi loại đơn vị"));
+                // egui drops the focus on Escape before the field runs, so `has_focus` alone
+                // never saw it: the box was not cleared.
+                if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.quick.clear();
+                    self.focus_quick = true;
                 }
                 let (enter, cmd) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.command));
                 let enter = enter && r.lost_focus();
@@ -1716,11 +1771,11 @@ impl State {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(t("Tải")).size(12.0).color(p.fg2));
-            let bad = read_value(&self.dl_size).is_none() && !self.dl_size.trim().is_empty();
+            let bad = read_value(&self.dl_size).map_or(!self.dl_size.trim().is_empty(), |v| v < 0.0);
             changed |= field(ui, p, "tbu-dl-size", &mut self.dl_size, 90.0, "4", bad, false).changed();
             changed |= unit_combo(ui, "tbu-dl-size-unit", Cat::Data, &mut self.dl_size_unit);
             ui.label(RichText::new(t("ở tốc độ")).size(12.0).color(p.fg2));
-            let bad = read_value(&self.dl_rate).is_none() && !self.dl_rate.trim().is_empty();
+            let bad = read_value(&self.dl_rate).map_or(!self.dl_rate.trim().is_empty(), |v| v <= 0.0);
             changed |= field(ui, p, "tbu-dl-rate", &mut self.dl_rate, 90.0, "100", bad, false).changed();
             changed |= unit_combo(ui, "tbu-dl-rate-unit", Cat::Rate, &mut self.dl_rate_unit);
         });
@@ -1745,6 +1800,9 @@ impl State {
             }
             (_, Some(r)) if r <= 0.0 => {
                 ui.label(RichText::new(t("Tốc độ phải lớn hơn 0")).size(12.0).color(p.fg2));
+            }
+            (Some(s), _) if s < 0.0 => {
+                ui.label(RichText::new(t("Dung lượng không được âm")).size(12.0).color(p.fg2));
             }
             _ => {
                 ui.label(RichText::new(t("Nhập dung lượng và tốc độ để tính thời gian tải")).size(12.0).color(p.fg2));
@@ -2096,6 +2154,44 @@ mod tests {
             Quick::Show { cat, value, .. } => assert_eq!((cat, value), (Cat::Energy, 5.0)),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn quick_compound_quantities() {
+        let (c, f, t, v, r) = qconv("5 ft 11 in to cm");
+        assert_eq!((c, f, t), (Cat::Length, "ft", "cm"));
+        assert!(close(v, 5.0 + 11.0 / 12.0));
+        assert!(close(r, 180.34));
+        let (c, f, _, _, r) = qconv("1 h 30 min in min");
+        assert_eq!((c, f), (Cat::Time, "h"));
+        assert!(close(r, 90.0));
+        assert!(close(qconv("1h 30min in min").4, 90.0));
+        assert!(close(qconv("-1 h 30 min in min").4, -90.0));
+        assert!(close(qconv("2 lb 3 oz to g").4, 2.0 * 453.59237 + 3.0 * 28.349523125));
+        // "m" is a minute next to seconds, as for a single quantity.
+        assert!(close(qconv("2 m 30 s in s").4, 150.0));
+        // What the download time shows reads back.
+        assert!(close(qconv(&format!("{} to s", fmt_duration(93_784.0))).4, 93_780.0));
+        match q("5 ft 11 in") {
+            Quick::Show { cat, unit, value } => {
+                assert_eq!((cat, cat.units()[unit].sym), (Cat::Length, "ft"));
+                assert!(close(value, 5.0 + 11.0 / 12.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Units that are not of one kind, temperatures, and a bare trailing number do not add up.
+        assert_eq!(compound_quantity("5 kg 3 m", &css()), None);
+        assert_eq!(compound_quantity("5 C 3 F", &css()), None);
+        assert_eq!(compound_quantity("5 ft 11", &css()), None);
+        assert_eq!(compound_quantity("5 ft", &css()), None);
+        assert!(matches!(quick("5 ft 11 in to kg", &css()), Some(Err(QErr::Mismatch(_, _)))));
+        // Units written with spaces or digits stay whole.
+        let (_, f, _, _, r) = qconv("1 fl oz 2 tbsp in mL");
+        assert_eq!(f, "fl oz");
+        assert!(close(r, 29.5735295625 + 2.0 * 14.78676478125));
+        // Old single-quantity lines are unchanged.
+        assert_eq!(qconv("1,024 MiB = GiB").3, 1024.0);
+        assert_eq!(qconv("5 in in cm").1, "in");
     }
 
     #[test]

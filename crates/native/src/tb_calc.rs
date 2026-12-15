@@ -1,7 +1,7 @@
 //! Toolbox page: a programmer calculator. A hand-written expression parser (integers in i128 with
 //! overflow reported, floats in f64), the result live in DEC / HEX / BIN / OCT for a chosen word
 //! size, a clickable 64-bit grid, a history, and converters for data sizes, durations and bases.
-//! A line may carry data-size or time units ("5 MB + 300 KB", "2h + 45min in min"); results can be
+//! A line may carry data-size or time units ("5 MB + 300 KB", "2h + 45min in min", "1h 30m"); results can be
 //! shown with a thousands separator and a fixed precision; a percentage tab does the usual
 //! "x % of y", change and ratio sums.
 
@@ -62,6 +62,8 @@ pub mod engine {
         UnitMix,
         /// A unit raised to a power (MB × MB): neither a size nor a duration.
         UnitPower,
+        /// Brackets or prefix operators nested deeper than `MAX_DEPTH`.
+        TooDeep,
     }
 
     /// An error at a character position (0-based, in chars) of the input.
@@ -106,6 +108,7 @@ pub mod engine {
                 Reserved(n) => tf(format!("'{n}' là tên dành sẵn, không gán được")),
                 UnitMix => t("Không trộn được dung lượng với thời gian trong một biểu thức").into(),
                 UnitPower => t("Kết quả không còn là dung lượng hay thời gian (vd. MB × MB)").into(),
+                TooDeep => tf(format!("Lồng nhau quá sâu: tối đa {MAX_DEPTH} tầng ngoặc")),
             }
         }
     }
@@ -400,7 +403,13 @@ pub mod engine {
         i: usize,
         ans: Option<Val>,
         vars: &'a Vars,
+        /// How deep the recursive descent is (every nesting goes through `unary`).
+        depth: usize,
     }
+
+    /// The most nested brackets / prefix operators a line may have: a pasted "((((…" or
+    /// "-----…" thousands deep would otherwise overflow the stack and abort the app.
+    pub const MAX_DEPTH: usize = 64;
 
     impl Parser<'_> {
         fn peek(&self) -> &Token {
@@ -440,6 +449,16 @@ pub mod engine {
         }
 
         fn unary(&mut self) -> Result<Val, CalcError> {
+            if self.depth >= MAX_DEPTH {
+                return err(self.peek().pos, ErrKind::TooDeep);
+            }
+            self.depth += 1;
+            let r = self.unary_inner();
+            self.depth -= 1;
+            r
+        }
+
+        fn unary_inner(&mut self) -> Result<Val, CalcError> {
             if let Some(op) = self.peek_op(&["-", "+", "~"]) {
                 let pos = self.bump().pos;
                 let v = self.unary()?;
@@ -538,7 +557,7 @@ pub mod engine {
             return err(0, ErrKind::Empty);
         }
         let toks = lex(src)?;
-        let mut p = Parser { toks: &toks, i: 0, ans, vars };
+        let mut p = Parser { toks: &toks, i: 0, ans, vars, depth: 0 };
         let v = p.expr()?;
         let t = p.peek();
         match t.tok {
@@ -1365,7 +1384,8 @@ pub mod engine {
         let time = match name {
             "us" => Some("µs"),
             "sec" | "secs" | "second" | "seconds" => Some("s"),
-            "mins" | "minute" | "minutes" => Some("min"),
+            // "m" as `humanize` writes it ("2h 45m"), so a shown duration reads back.
+            "m" | "mins" | "minute" | "minutes" => Some("min"),
             "hr" | "hrs" | "hour" | "hours" => Some("h"),
             "day" | "days" => Some("d"),
             "w" | "week" | "weeks" => Some("wk"),
@@ -1465,39 +1485,74 @@ pub mod engine {
             Ok(())
         };
         let factor = |d: Dim, i: usize| format!("{:?}", scale * if d == Dim::Data { DATA[i].1 } else { TIME[i].1 });
-        let mut i = 0;
-        while i < body_end {
-            let ch = c[i];
-            if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
-                let start = i;
-                let mut j = i;
-                if ch == '0' && matches!(c.get(i + 1), Some('x' | 'X' | 'b' | 'B' | 'o' | 'O')) && c.get(i + 2).is_some_and(|d| d.is_ascii_alphanumeric() || *d == '_') {
-                    j = ident_end(&c, i + 2);
-                } else {
-                    while j < body_end && (c[j].is_ascii_digit() || c[j] == '_' || c[j] == '.') {
-                        j += 1;
+        let is_num_start = |i: usize| i < body_end && (c[i].is_ascii_digit() || (c[i] == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())));
+        // Where the number starting at `i` ends.
+        let num_end = |i: usize| -> usize {
+            let mut j = i;
+            if c[i] == '0' && matches!(c.get(i + 1), Some('x' | 'X' | 'b' | 'B' | 'o' | 'O')) && c.get(i + 2).is_some_and(|d| d.is_ascii_alphanumeric() || *d == '_') {
+                j = ident_end(&c, i + 2);
+            } else {
+                while j < body_end && (c[j].is_ascii_digit() || c[j] == '_' || c[j] == '.') {
+                    j += 1;
+                }
+                if j < body_end && (c[j] == 'e' || c[j] == 'E') {
+                    let mut k = j + 1;
+                    if k < body_end && (c[k] == '+' || c[k] == '-') {
+                        k += 1;
                     }
-                    if j < body_end && (c[j] == 'e' || c[j] == 'E') {
-                        let mut k = j + 1;
-                        if k < body_end && (c[k] == '+' || c[k] == '-') {
-                            k += 1;
-                        }
-                        if k < body_end && c[k].is_ascii_digit() {
-                            j = k;
-                            while j < body_end && (c[j].is_ascii_digit() || c[j] == '_') {
-                                j += 1;
-                            }
+                    if k < body_end && c[k].is_ascii_digit() {
+                        j = k;
+                        while j < body_end && (c[j].is_ascii_digit() || c[j] == '_') {
+                            j += 1;
                         }
                     }
                 }
-                let j = j.min(body_end);
+            }
+            j.min(body_end)
+        };
+        let mut i = 0;
+        while i < body_end {
+            let ch = c[i];
+            if is_num_start(i) {
+                let start = i;
+                let j = num_end(i);
                 match unit_after(j) {
                     Some((us, ue, d, ui)) => {
-                        note(d, ui, us)?;
-                        out.push(('(', start));
-                        out.extend((start..j).map(|p| (c[p], p)));
-                        push_str(&mut out, &format!(" * {})", factor(d, ui)), us);
-                        i = ue;
+                        // "1h 30min", "1d 2h 3m 4.5s", "5 MB 300 KB": quantities of one kind
+                        // written side by side add up, bracketed so "2 * 1h 30min" is 3 h.
+                        let mut parts = vec![(start, j, us, ue, d, ui)];
+                        loop {
+                            let mut s = parts[parts.len() - 1].3;
+                            while s < body_end && c[s].is_whitespace() {
+                                s += 1;
+                            }
+                            if !is_num_start(s) {
+                                break;
+                            }
+                            let e = num_end(s);
+                            match unit_after(e) {
+                                Some((us2, ue2, d2, ui2)) if d2 == d => parts.push((s, e, us2, ue2, d2, ui2)),
+                                _ => break,
+                            }
+                        }
+                        let many = parts.len() > 1;
+                        if many {
+                            out.push(('(', start));
+                        }
+                        for (n, &(ps, pe, us, _, d, ui)) in parts.iter().enumerate() {
+                            note(d, ui, us)?;
+                            if n > 0 {
+                                push_str(&mut out, " + ", ps);
+                            }
+                            out.push(('(', ps));
+                            out.extend((ps..pe).map(|p| (c[p], p)));
+                            push_str(&mut out, &format!(" * {})", factor(d, ui)), us);
+                        }
+                        let last_end = parts[parts.len() - 1].3;
+                        if many {
+                            out.push((')', last_end - 1));
+                        }
+                        i = last_end;
                     }
                     None => {
                         out.extend((start..j).map(|p| (c[p], p)));
@@ -1976,6 +2031,40 @@ pub mod engine {
             assert_eq!(run("x = 5 MB +").unwrap_err().pos, 10);
             assert_eq!(unit_of("Mb"), None);
             assert_eq!(unit_of("mb"), Some((Dim::Data, 3)));
+        }
+
+        #[test]
+        fn compound_quantities() {
+            let vars = Vars::new();
+            let secs = |s: &str| run_units(s, None, &vars).unwrap_or_else(|e| panic!("{s}: {e:?}")).1.as_f64();
+            assert_eq!(secs("1h 30min"), 5400.0);
+            assert_eq!(secs("1h 30min in min"), 5400.0);
+            assert_eq!(secs("2 * 1h 30m"), 10800.0);
+            assert_eq!(secs("-1m 30s"), -90.0);
+            assert_eq!(secs("1h 30min + 15 min"), 6300.0);
+            assert_eq!(secs("5 MB 300 KB"), 5_300_000.0);
+            // What the calculator shows reads back.
+            for v in [93784.5, 90.0, -90.0, 3600.0, 0.25] {
+                let u = UnitInfo { dim: Dim::Time, iec: false, target: None };
+                assert_eq!(secs(&unit_text(v, &u)), v, "{}", unit_text(v, &u));
+            }
+            assert_eq!(unit_of("m"), Some((Dim::Time, TIME.iter().position(|t| t.0 == "min").unwrap())));
+            // Kinds do not mix, and a bare number after a unit is still an error.
+            assert_eq!(run_units("1h 5 MB", None, &vars).unwrap_err().kind, ErrKind::UnitMix);
+            assert!(run_units("1h 30", None, &vars).is_err());
+            // Errors still point into the typed text.
+            assert_eq!(run_units("1h 30min +", None, &vars).unwrap_err().pos, 10);
+        }
+
+        #[test]
+        fn deep_nesting_is_an_error_not_a_crash() {
+            let deep = format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000));
+            assert_eq!(e(&deep).1, ErrKind::TooDeep);
+            assert_eq!(e(&"-".repeat(100_000)).1, ErrKind::TooDeep);
+            assert_eq!(e(&format!("{}1", "~".repeat(5000))).1, ErrKind::TooDeep);
+            let ok = format!("{}1{}", "(".repeat(MAX_DEPTH - 1), ")".repeat(MAX_DEPTH - 1));
+            assert_eq!(int(&ok), 1);
+            assert!(!CalcError { pos: 0, kind: ErrKind::TooDeep }.message().is_empty());
         }
 
         #[test]
@@ -2525,7 +2614,8 @@ fn insert_func(input: &str, name: &str, valid: bool) -> String {
     }
 }
 
-/// The input after picking a constant or a variable: appended, with ` * ` after a value.
+/// The input after picking a constant, a variable or a history result: appended, with ` * `
+/// after a value.
 fn insert_name(input: &str, name: &str) -> String {
     format!("{}{}{name}", input, if input.ends_with(|c: char| c.is_alphanumeric() || c == ')' || c == '_' || c == '.') { " * " } else { "" })
 }
@@ -3006,7 +3096,7 @@ impl State {
                     caption(ui, p, t("Thử một ví dụ:"));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "max(3, 7, 5) ** 2", "~0", "-1 // 3", "5 MB + 300 KB", "2h + 45min in min", "pct(45, 60)", "ncr(52, 5)", "rol(0x81, 1, 8)"] {
+                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "max(3, 7, 5) ** 2", "~0", "-1 // 3", "5 MB + 300 KB", "2h + 45min in min", "1d 2h 30m in h", "pct(45, 60)", "ncr(52, 5)", "rol(0x81, 1, 8)"] {
                             if kit::btn(ui, p, "", ex).clicked() {
                                 self.input = ex.to_string();
                                 self.focus_input = true;
@@ -3293,23 +3383,32 @@ impl State {
                     } else if hv > 0.0 {
                         ui.painter().rect_filled(rect, 6.0, p.bg2.gamma_multiply(hv.max(0.6)));
                     }
-                    let tw = w - 40.0;
+                    // Room on the right for the copy and remove buttons shown on hover.
+                    let tw = w - 66.0;
                     let expr = kit::elide_with(&h.expr, tw, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), mono(12.0), p.fg).size().x));
                     let res = kit::elide_with(&format!("= {}", h.result), tw, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), mono(13.5), p.fg).size().x));
                     ui.painter().text(rect.left_top() + egui::vec2(8.0, 5.0), egui::Align2::LEFT_TOP, expr, mono(12.0), p.fg2);
                     ui.painter().text(rect.left_top() + egui::vec2(8.0, 22.0), egui::Align2::LEFT_TOP, res, mono(13.5), p.fg);
+                    let mut copied = false;
                     if resp.hovered() {
                         let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), Vec2::splat(24.0));
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
                         if kit::icon_btn(&mut child, p, "close", t("Xoá dòng này")).clicked() {
                             remove = Some(i);
                         }
+                        let cr = cr.translate(egui::vec2(-26.0, 0.0));
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
+                        if kit::icon_btn(&mut child, p, "copy", t("Sao chép kết quả")).clicked() {
+                            copy(&child, &h.result);
+                            copied = true;
+                        }
                     }
                     let resp = resp.on_hover_text(t("Nhấn để dùng lại biểu thức; chuột phải để chèn kết quả"));
-                    if remove.is_none() && resp.clicked() {
+                    if remove.is_none() && !copied && resp.clicked() {
                         load = Some(h.expr.clone());
-                    } else if remove.is_none() && resp.secondary_clicked() {
-                        load = Some(format!("{}{}", self.input, h.result));
+                    } else if remove.is_none() && !copied && resp.secondary_clicked() {
+                        // After a number, "* result" rather than gluing digits together.
+                        load = Some(insert_name(&self.input, &h.result));
                     }
                 }
             });
@@ -3923,6 +4022,9 @@ mod page_tests {
         assert_eq!(insert_name("", "pi"), "pi");
         assert_eq!(insert_name("2", "pi"), "2 * pi");
         assert_eq!(insert_name("2 + ", "x"), "2 + x");
+        // A history result put after a number (right click) is multiplied, not glued on.
+        assert_eq!(insert_name("12", "5.3 MB"), "12 * 5.3 MB");
+        assert_eq!(insert_name("", "1h 30m"), "1h 30m");
         assert_eq!(hex_bits(0x3FF0_0000_0000_0000, false), "3FF0 0000 0000 0000");
         assert_eq!(hex_bits(0x3F80_0000, true), "3F80 0000");
     }
