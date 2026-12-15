@@ -402,6 +402,8 @@ enum Job {
     Save { id: u64, text: String },
     Gutter { id: u64 },
     Reload { id: u64 },
+    /// File: Revert File: the text on disk replaces the unsaved edits (as one undo step).
+    Revert { id: u64 },
     /// seq: the search it answers; an answer to an older one is dropped.
     Search { seq: u64 },
     Replace,
@@ -430,6 +432,8 @@ enum Modal {
     /// Source control: throw away one file's changes.
     Discard { rel: String, full: PathBuf, kind: DiscardKind },
     CloseDirty { id: u64 },
+    /// Revert File on a tab too big for its edits to be undone.
+    Revert { id: u64 },
     ReplaceAll { plan: Result<Vec<PlanFile>, String>, on: Vec<bool> },
 }
 
@@ -586,6 +590,12 @@ enum Cmd {
     IndentToSpaces,
     IndentToTabs,
     Encoding(&'static str),
+    /// Alt+←: back to where the caret was before the last jump.
+    NavBack,
+    /// Alt+→: forward again.
+    NavForward,
+    /// Reads the file again, dropping the unsaved edits.
+    Revert,
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -602,6 +612,9 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("File: Lưu với encoding UTF-8 with BOM", "", Cmd::Encoding("utf-8-bom")),
     ("File: Lưu với encoding UTF-16 LE", "", Cmd::Encoding("utf-16le")),
     ("File: Lưu với encoding Windows 1252", "", Cmd::Encoding("windows-1252")),
+    ("File: Hoàn nguyên file (bỏ thay đổi chưa lưu)", "", Cmd::Revert),
+    ("Go: Quay lại vị trí trước", "Alt+←", Cmd::NavBack),
+    ("Go: Tới vị trí sau", "Alt+→", Cmd::NavForward),
     ("View: Đóng editor", "Ctrl+W", Cmd::CloseEditor),
     ("View: Đóng tất cả editor", "", Cmd::CloseAll),
     ("View: Đóng các editor đã lưu", "", Cmd::CloseSaved),
@@ -744,6 +757,8 @@ pub struct Code {
     no_persist: bool,
     /// Documents shown in their own windows, in the order they were popped out.
     pops: Vec<Pop>,
+    /// Go Back / Go Forward places.
+    nav: Nav,
 }
 
 fn enc(s: &str) -> String {
@@ -909,6 +924,54 @@ fn neighbor(list: &[u64], id: u64) -> Option<u64> {
     match list.iter().position(|x| *x == id) {
         Some(i) => list.get(i + 1).or(i.checked_sub(1).and_then(|j| list.get(j))).copied(),
         None => list.first().copied(),
+    }
+}
+
+/// A caret move of at least this many lines counts as a jump (Go Back returns before it).
+const NAV_JUMP_LINES: usize = 10;
+/// Places kept for Go Back.
+const NAV_MAX: usize = 50;
+
+/// Go Back / Go Forward (Alt+← / Alt+→), as in VS Code: places (doc, char index) the caret
+/// left by a jump: another tab, or a move of `NAV_JUMP_LINES` lines or more.
+#[derive(Default)]
+struct Nav {
+    back: Vec<(u64, usize)>,
+    fwd: Vec<(u64, usize)>,
+    /// Where the caret was last frame: (doc, 1-based line, char index).
+    last: Option<(u64, usize, usize)>,
+}
+
+impl Nav {
+    /// Where the caret is now; a jump from the last place records that place.
+    fn observe(&mut self, doc: u64, line: usize, at: usize) {
+        if let Some((d, l, c)) = self.last {
+            if d != doc || l.abs_diff(line) >= NAV_JUMP_LINES {
+                self.back.retain(|x| *x != (d, c));
+                self.back.push((d, c));
+                if self.back.len() > NAV_MAX {
+                    self.back.remove(0);
+                }
+                self.fwd.clear();
+            }
+        }
+        self.last = Some((doc, line, at));
+    }
+
+    /// One step back (`fwd`: forward) from `cur`, skipping places whose document is gone. The
+    /// move it causes is not recorded again.
+    fn step(&mut self, cur: Option<(u64, usize)>, fwd: bool, alive: impl Fn(u64) -> bool) -> Option<(u64, usize)> {
+        let (from, to) = if fwd { (&mut self.fwd, &mut self.back) } else { (&mut self.back, &mut self.fwd) };
+        while let Some(x) = from.pop() {
+            if alive(x.0) && Some(x) != cur {
+                if let Some(c) = cur {
+                    to.push(c);
+                }
+                self.last = None;
+                return Some(x);
+            }
+        }
+        None
     }
 }
 
@@ -1552,6 +1615,7 @@ impl Code {
             window_focused: true,
             no_persist: open_env.is_some() || loaded.blocked,
             pops: vec![],
+            nav: Nav::default(),
         };
         if let Some(p) = open_env {
             if p.is_dir() {
@@ -2291,7 +2355,7 @@ impl Code {
             Job::Open { id, sel, draft } => {
                 let Some(d) = self.doc_mut(id) else { return };
                 match r {
-                    Ok(v) if v["binary"].as_bool() == Some(true) => d.body = Body::Binary("Binary file".into()),
+                    Ok(v) if v["binary"].as_bool() == Some(true) => d.body = Body::Binary(crate::i18n::t("File nhị phân: không mở được trong editor.").into()),
                     Ok(v) => {
                         let content = v["content"].as_str().unwrap_or("");
                         d.crlf = v["eol"].as_str() == Some("CRLF");
@@ -2386,18 +2450,62 @@ impl Code {
                 }
             }
             Job::Reload { id } => {
+                let mut changed = None;
                 if let (Some(d), Ok(v)) = (self.doc_mut(id), r) {
-                    if !d.dirty {
+                    if !d.dirty && v["binary"].as_bool() != Some(true) {
                         if let Some(content) = v["content"].as_str() {
+                            // The file may have changed its line breaks or encoding too: the next save keeps what is on disk.
+                            d.crlf = v["eol"].as_str().map_or(d.crlf, |e| e == "CRLF");
+                            if let Some(e) = v["encoding"].as_str() {
+                                d.encoding = e.to_string();
+                            }
                             let t = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
                             if t != d.text {
                                 d.text = t.clone();
+                                // They pointed into the old text.
+                                d.extra.clear();
+                                changed = d.path.clone();
                             }
                             d.saved = t;
                             d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
                         }
                     }
                 }
+                // A pull or checkout outside: the change bars follow the new text.
+                if let Some(p) = changed {
+                    self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
+                }
+            }
+            Job::Revert { id } => {
+                let fg = self.ed_group(id);
+                let Some(d) = self.doc_mut(id) else { return };
+                let v = match r {
+                    Ok(v) if v["binary"].as_bool() != Some(true) && v["content"].is_string() => v,
+                    Ok(_) => return self.toast(crate::i18n::t("Không hoàn nguyên được: file không còn là văn bản"), false),
+                    Err(e) => return self.toast(crate::i18n::tf(format!("Không hoàn nguyên được: {e}")), false),
+                };
+                let content = v["content"].as_str().unwrap_or("");
+                d.crlf = v["eol"].as_str() == Some("CRLF");
+                d.encoding = v["encoding"].as_str().unwrap_or("utf-8").to_string();
+                d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
+                let t = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
+                d.saved = t.clone();
+                if t != d.text {
+                    // One undo step: Ctrl+Z brings the discarded edits back.
+                    let ed = ed_key(id, fg);
+                    let before = cursor_of(ctx, ed).or(d.last_cursor.map(|(h, a)| (a, h))).unwrap_or((0, 0));
+                    let n = t.chars().count();
+                    let sel = (before.0.min(n), before.1.min(n));
+                    commit_edit(ctx, ed, d, before, t, sel);
+                }
+                d.dirty = false;
+                d.edited = None;
+                let path = d.path.clone();
+                if let Some(p) = path {
+                    self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
+                }
+                self.toast(crate::i18n::t("Đã hoàn nguyên theo file trên đĩa (Ctrl+Z để lấy lại)"), true);
+                self.persist();
             }
             Job::Search { seq } if seq != self.s_seq => {}
             Job::Search { .. } => match r {
@@ -2621,6 +2729,13 @@ impl Code {
             Ok(r.map(|p| json!(p)).unwrap_or(Value::Null))
         });
         self.jobs.push((if folder { Job::PickFolder } else { Job::PickFile }, p));
+    }
+
+    /// File: Revert File: reads the tab's file again; Job::Revert puts it in place of the edits.
+    fn revert(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(path) = self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()) else { return };
+        let p = backend::get(ctx, &format!("/fs/read?path={}", enc(&path.to_string_lossy())));
+        self.jobs.push((Job::Revert { id }, p));
     }
 
     /// Reloads open files that changed on disk (only those without unsaved edits).
@@ -2900,6 +3015,36 @@ impl Code {
                     self.toast(crate::i18n::tf(format!("Sẽ lưu với encoding {name}")), true);
                 }
             }
+            Cmd::NavBack | Cmd::NavForward => {
+                let cur = self.active_doc().filter(|d| d.is_text() && !d.popped).map(|d| (d.id, d.last_cursor.map_or(0, |c| c.0)));
+                let docs = &self.docs;
+                let alive = |id: u64| docs.iter().any(|d| d.id == id && d.is_text() && !d.popped);
+                match self.nav.step(cur, matches!(c, Cmd::NavForward), alive) {
+                    Some((id, at)) => {
+                        self.active = Some(id);
+                        if let Some(d) = self.doc_mut(id) {
+                            let at = at.min(d.text.chars().count());
+                            d.reveal = Some((at, at, true));
+                            d.extra.clear();
+                        }
+                        self.normalize_groups();
+                    }
+                    None => {
+                        let msg = if matches!(c, Cmd::NavForward) { crate::i18n::t("Không còn vị trí phía sau") } else { crate::i18n::t("Không còn vị trí phía trước") };
+                        self.toast(msg, true);
+                    }
+                }
+            }
+            Cmd::Revert => {
+                let doc = self.active_doc().filter(|d| d.is_text()).map(|d| (d.id, d.path.clone(), d.dirty && d.text.len() > UNDO_STEP_MAX));
+                match doc {
+                    // Too big for one undo step: the edits could not be brought back, so ask first.
+                    Some((id, Some(_), true)) => self.modal = Some(Modal::Revert { id }),
+                    Some((id, Some(_), false)) => self.revert(ctx, id),
+                    Some((_, None, _)) => self.toast(crate::i18n::t("File chưa lưu lần nào: không có gì để hoàn nguyên"), false),
+                    None => {}
+                }
+            }
             Cmd::AutoSave => {
                 self.auto_save = self.auto_save.next();
                 let l = self.auto_save.label();
@@ -3009,6 +3154,8 @@ impl Code {
         let mut cycle = 0;
         // Esc leaves zen mode when nothing else wants it (find bar, pickers, extra cursors).
         let zen_esc = self.zen && self.find.is_none() && self.quick.is_none() && !self.active_doc().is_some_and(|d| !d.extra.is_empty());
+        let focused = ctx.memory(|m| m.focused());
+        let nav_keys = self.quick.is_none() && (focused.is_none() || self.active.is_some_and(|a| focused == Some(ed_key(a, self.fg))));
         ctx.input_mut(|i| {
             let ctrl = Modifiers::COMMAND;
             let cs = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -3061,6 +3208,12 @@ impl Code {
             }
             if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::S) {
                 cmds.push(Some(Cmd::SaveAll));
+            }
+            // Exactly Alt: Shift+Alt+arrows belong to the editor; a terminal or text box keeps its keys.
+            if nav_keys && take_key(i, Modifiers::ALT, Key::ArrowLeft) {
+                cmds.push(Some(Cmd::NavBack));
+            } else if nav_keys && take_key(i, Modifiers::ALT, Key::ArrowRight) {
+                cmds.push(Some(Cmd::NavForward));
             }
             if i.consume_key(ctrl, Key::S) {
                 cmds.push(Some(Cmd::Save));
@@ -3186,6 +3339,10 @@ impl Code {
                 self.center_ui(ui, p, &ctx, actions);
             }
         });
+        // Go Back: where the caret of the main editor is now (a jump records where it was).
+        if let Some((id, line, at)) = self.active_doc().filter(|d| d.is_text() && !d.popped).and_then(|d| d.last_cursor.map(|c| (d.id, d.pos.0, c.0))) {
+            self.nav.observe(id, line, at);
+        }
 
         self.quick_ui(&ctx, p, actions);
         self.modal_ui(&ctx, p);
@@ -3410,7 +3567,9 @@ impl Code {
         let mut create: Option<(PathBuf, bool)> = None;
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new(file_name(&root).to_uppercase()).size(11.5).family(crate::theme::semibold()).color(p.fg2)).on_hover_text(root.display().to_string());
+            // Cut before the five buttons on its right (they would be pushed out of a narrow sidebar).
+            let name = crate::kit::elide(ui, &file_name(&root).to_uppercase(), ui.available_width() - 184.0, 12.0);
+            ui.label(RichText::new(name).size(11.5).family(crate::theme::semibold()).color(p.fg2)).on_hover_text(root.display().to_string());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
                 if Self::icon_btn(ui, "📂", crate::i18n::t("Mở thư mục…")) {
@@ -3666,6 +3825,10 @@ impl Code {
         if replace && !self.s_results.is_empty() {
             self.modal = Some(self.replace_modal());
         }
+        if self.s_results.is_empty() && self.s_info.is_empty() {
+            crate::kit::empty_state(ui, p, "search", crate::i18n::t("Tìm trong thư mục"), crate::i18n::t("Gõ từ cần tìm rồi nhấn Enter. Aa: phân biệt hoa/thường, ab: nguyên từ, .*: regex."), |_| {});
+            return;
+        }
         let mut open: Option<(PathBuf, usize, usize, usize)> = None;
         let root = self.root.clone();
         egui::ScrollArea::vertical().id_salt("code-search").auto_shrink(false).show(ui, |ui| {
@@ -3753,7 +3916,11 @@ impl Code {
             ui.add_space(8.0);
             ui.label(RichText::new(crate::i18n::t("QUẢN LÝ MÃ NGUỒN")).size(11.5).family(crate::theme::semibold()).color(p.fg2));
             if !self.branch.is_empty() {
-                ui.label(RichText::new(format!("⑂ {}", self.branch)).size(11.5).color(p.fg3));
+                // A long branch name is cut before the two buttons.
+                let b = crate::kit::elide(ui, &format!("⑂ {}", self.branch), ui.available_width() - 72.0, 11.5);
+                if !b.is_empty() {
+                    ui.label(RichText::new(b).size(11.5).color(p.fg3)).on_hover_text(self.branch.as_str());
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
@@ -4453,10 +4620,17 @@ impl Code {
         let is_svg = path.as_ref().and_then(|x| x.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         let mut env = crate::preview::Env { p, base: base.clone(), images: &mut self.images, click: None, size: 14.5 };
         egui::ScrollArea::vertical().id_salt(("code-preview", src, g)).auto_shrink(false).show(ui, |ui| {
-            let w = ui.available_width().min(940.0);
-            let pad = ((ui.available_width() - w) / 2.0).max(24.0);
-            egui::Frame::new().inner_margin(egui::Margin { left: pad as i8, right: 24, top: 20, bottom: 40 }).show(ui, |ui| {
-                ui.set_max_width(w);
+            // A centred column with 24 px on each side at least. The left room is a space, not a
+            // Margin: those are i8 and stop at 127 px, which left wide windows off centre.
+            let avail = ui.available_width();
+            let w = (avail - 48.0).clamp(80.0, 940.0);
+            let pad = ((avail - w) / 2.0).max(24.0);
+            ui.horizontal_top(|ui| {
+            ui.add_space(pad);
+            // A column of its own: in the row its blocks would sit side by side.
+            ui.vertical(|ui| {
+                ui.set_width(w);
+                ui.add_space(20.0);
                 if is_svg {
                     let key = crate::preview::key_of(("svg", &text));
                     let t2 = text.clone();
@@ -4477,6 +4651,8 @@ impl Code {
                 } else {
                     crate::preview::markdown(ui, &text, &mut env);
                 }
+                ui.add_space(40.0);
+            });
             });
         });
         if let Some(crate::preview::Click::Link(url)) = env.click {
@@ -5122,7 +5298,9 @@ impl Code {
         let ed_id = ed_key(doc.id, g);
         // Narrow popped-out windows get a narrower bar.
         let w = 500.0_f32.min(area.width() - 48.0).max(300.0);
-        let pos = egui::pos2(area.right() - w - 24.0, area.top() + 2.0);
+        let pos = egui::pos2((area.right() - w - 24.0).max(area.left() + 4.0), area.top() + 2.0);
+        // The two boxes take what the buttons leave, so a narrow bar keeps its buttons inside.
+        let box_w = (w - 300.0).clamp(70.0, 180.0);
         let seed_ok = f.seed.is_some_and(|(a, b)| a < b);
         egui::Area::new(egui::Id::NULL.with(("code-find", g))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
@@ -5131,7 +5309,7 @@ impl Code {
                     if ui.small_button(if f.replace { "⏷" } else { "⏵" }).on_hover_text(crate::i18n::t("Bật/tắt thay thế")).clicked() {
                         f.replace = !f.replace;
                     }
-                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text(crate::i18n::t("Tìm")).desired_width(180.0)).on_hover_text(crate::i18n::t("Enter / Shift+Enter: kết quả sau / trước\nAlt+Enter: đặt con trỏ ở mọi kết quả\nAlt+L: tìm trong vùng chọn\nEsc: đóng"));
+                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text(crate::i18n::t("Tìm")).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter / Shift+Enter: kết quả sau / trước\nAlt+Enter: đặt con trỏ ở mọi kết quả\nAlt+L: tìm trong vùng chọn\nEsc: đóng"));
                     if std::mem::take(&mut f.focus) {
                         r.request_focus();
                         if let Some(mut st) = egui::TextEdit::load_state(ctx, r.id) {
@@ -5200,7 +5378,7 @@ impl Code {
                     ui.horizontal(|ui| {
                         ui.add_space(22.0);
                         let hint = if f.regex { crate::i18n::t("Thay thế ($1, \\n…)") } else { crate::i18n::t("Thay thế") };
-                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text(hint).desired_width(180.0)).on_hover_text(crate::i18n::t("Enter: thay thế\nCtrl+Alt+Enter: thay tất cả\nVới .*: $1 là nhóm 1, $& là cả chỗ khớp, \\n xuống dòng, \\t tab"));
+                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text(hint).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter: thay thế\nCtrl+Alt+Enter: thay tất cả\nVới .*: $1 là nhóm 1, $& là cả chỗ khớp, \\n xuống dòng, \\t tab"));
                         if r.has_focus() && ui.input_mut(|i| take_key(i, Modifiers::COMMAND | Modifiers::ALT, Key::Enter)) {
                             replace_all = true;
                         }
@@ -5225,7 +5403,9 @@ impl Code {
                 }
             });
         });
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        // Esc closes the quick-open list or a dialog over the editor first (drawn after this bar).
+        let over = g != POP_G && (self.quick.is_some() || self.modal.is_some());
+        if !over && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             close = true;
         }
         if toggle_scope {
@@ -5305,7 +5485,11 @@ impl Code {
             } else {
                 crate::i18n::t("Chưa mở thư mục").into()
             };
-            if item(ui, left, crate::i18n::t("Mở trong Git")) {
+            // A long branch name leaves room for the caret, encoding and the rest on the right.
+            let left_full = left.clone();
+            let left = crate::kit::elide(ui, &left, (ui.available_width() * 0.3).max(80.0), 12.0);
+            let tip = if left == left_full { crate::i18n::t("Mở trong Git").to_string() } else { format!("{left_full}\n{}", crate::i18n::t("Mở trong Git")) };
+            if item(ui, left, &tip) {
                 if let Some(r) = &self.root {
                     actions.push(Action::OpenInGit(r.clone()));
                 }
@@ -5396,8 +5580,19 @@ impl Code {
         match q.mode {
             QMode::Files if text.starts_with('@') => match self.active_doc().filter(|d| d.is_text()) {
                 None => items.push((crate::i18n::t("Không có editor đang mở").into(), String::new(), String::new(), It::Line(0, 0))),
+                Some(d) if d.text.len() > 1 << 20 => items.push((crate::i18n::t("File quá lớn để lập outline (trên 1 MB).").into(), String::new(), String::new(), It::Line(0, 0))),
                 Some(d) => {
-                    let syms = symbols(&d.text, d.lang);
+                    // The breadcrumbs' symbols of this text (made this frame); parsing the file on
+                    // every frame the list is open would stall on big files.
+                    let key = text_hash(&[&d.text, d.lang.name()]);
+                    let fresh;
+                    let syms: &[Sym] = match self.crumb_syms.iter().find(|c| c.0 == d.id && c.1 == key) {
+                        Some(c) => &c.2,
+                        None => {
+                            fresh = symbols(&d.text, d.lang);
+                            &fresh
+                        }
+                    };
                     let f = text[1..].trim();
                     let mut v: Vec<(i32, &Sym)> = syms.iter().filter_map(|s| fuzzy(f, &s.name).map(|k| (k, s))).collect();
                     if !f.is_empty() {
@@ -5478,14 +5673,16 @@ impl Code {
         let mut chosen: Option<It> = None;
         let mut close = false;
         let r = ctx.content_rect();
-        let w = 620.0_f32.min(r.width() - 120.0);
+        // Narrow windows: still 240 px wide and inside the window.
+        let w = 620.0_f32.min(r.width() - 120.0).max(240.0);
+        let x = (r.center().x - w / 2.0 + 34.0).min(r.right() - w - 24.0).max(r.left() + 8.0);
         let placeholder = match q.mode {
             QMode::Files if q.q.starts_with('@') => crate::i18n::t("@ Đi tới symbol trong file…"),
             QMode::Files => crate::i18n::t("Tìm file theo tên… (gõ : để đi tới dòng, @ để đi tới symbol)"),
             QMode::Commands => crate::i18n::t("> Lệnh…"),
             QMode::Lang => crate::i18n::t("Chọn ngôn ngữ"),
         };
-        let area = egui::Area::new(egui::Id::NULL.with("code-quick")).order(egui::Order::Foreground).fixed_pos(egui::pos2(r.center().x - w / 2.0 + 34.0, r.top() + 46.0)).show(ctx, |ui| {
+        let area = egui::Area::new(egui::Id::NULL.with("code-quick")).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, r.top() + 46.0)).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(8).shadow(ui.visuals().window_shadow).show(ui, |ui| {
                 ui.set_width(w);
                 let te = ui.add(egui::TextEdit::singleline(&mut q.q).hint_text(placeholder).desired_width(f32::INFINITY).font(egui::FontId::proportional(14.0)));
@@ -5620,7 +5817,9 @@ impl Code {
         let mut result: Option<bool> = None;
         let mut dont_save = false;
         let resp = egui::Modal::new(egui::Id::NULL.with("code-modal")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(if matches!(modal, Modal::ReplaceAll { .. }) { 680.0_f32.min(ctx.content_rect().width() - 80.0) } else { 420.0 });
+            // Never wider than the window (narrow layouts).
+            let room = (ctx.content_rect().width() - 80.0).max(240.0);
+            ui.set_width(if matches!(modal, Modal::ReplaceAll { .. }) { 680.0_f32.min(room) } else { 420.0_f32.min(room) });
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
             match modal {
                 Modal::Create { dir, is_dir, name } => {
@@ -5679,6 +5878,13 @@ impl Code {
                     ui.add_space(6.0);
                     ui.label(crate::i18n::tf(format!("Lưu thay đổi của \"{name}\"?")));
                     ui.label(RichText::new(crate::i18n::t("Thay đổi sẽ mất nếu không lưu.")).color(p.fg2));
+                }
+                Modal::Revert { id } => {
+                    let name = self.docs.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
+                    ui.label(RichText::new(crate::i18n::t("Hoàn nguyên file")).size(16.0).family(crate::theme::semibold()));
+                    ui.add_space(6.0);
+                    ui.label(crate::i18n::tf(format!("Bỏ mọi thay đổi chưa lưu của \"{name}\" và đọc lại file trên đĩa?")));
+                    ui.label(RichText::new(crate::i18n::t("File lớn: không thể hoàn tác (Ctrl+Z) việc này.")).color(crate::kit::bad_text(p)));
                 }
                 Modal::ReplaceAll { plan, on } => {
                     ui.label(RichText::new(crate::i18n::t("Thay thế trong thư mục")).size(16.0).family(crate::theme::semibold()));
@@ -5749,6 +5955,7 @@ impl Code {
                         Modal::Delete { .. } => (crate::i18n::t("Chuyển vào Thùng rác"), true),
                         Modal::Discard { .. } => (crate::i18n::t("Huỷ thay đổi"), true),
                         Modal::CloseDirty { .. } => (crate::i18n::t("Lưu"), false),
+                        Modal::Revert { .. } => (crate::i18n::t("Hoàn nguyên"), true),
                         Modal::ReplaceAll { .. } => (crate::i18n::t("Thay tất cả"), true),
                     };
                     let can = match modal {
@@ -5866,6 +6073,7 @@ impl Code {
                     self.save(ctx, id);
                 }
             }
+            Modal::Revert { id } => self.revert(ctx, id),
             Modal::ReplaceAll { plan, on } => {
                 if let Ok(plan) = plan {
                     let paths = replace_targets(&plan, &on);
@@ -9143,5 +9351,60 @@ mod pass9_tests {
         assert_eq!(change_case("ß", (0, 1), Case::Upper), Some(("SS".into(), (0, 2))));
         assert!(change_case("ABC", (0, 3), Case::Upper).is_none());
         assert!(change_case("  ", (1, 1), Case::Upper).is_none());
+    }
+}
+
+#[cfg(test)]
+mod pass10_tests {
+    use super::*;
+
+    #[test]
+    fn go_back_records_jumps_not_small_moves() {
+        let mut n = Nav::default();
+        n.observe(1, 1, 0);
+        // Four lines down: typing, not a jump.
+        n.observe(1, 5, 40);
+        assert!(n.back.is_empty());
+        n.observe(1, 30, 300);
+        assert_eq!(n.back, vec![(1, 40)]);
+        // Another tab.
+        n.observe(2, 1, 0);
+        assert_eq!(n.back, vec![(1, 40), (1, 300)]);
+        assert_eq!(n.step(Some((2, 0)), false, |_| true), Some((1, 300)));
+        assert_eq!(n.fwd, vec![(2, 0)]);
+        // The move Go Back made is not recorded again.
+        n.observe(1, 30, 300);
+        assert_eq!(n.back, vec![(1, 40)]);
+        assert_eq!(n.step(Some((1, 300)), true, |_| true), Some((2, 0)));
+        assert_eq!(n.back, vec![(1, 40), (1, 300)]);
+        assert!(n.fwd.is_empty());
+    }
+
+    #[test]
+    fn go_back_skips_closed_tabs_and_a_new_jump_drops_forward() {
+        let mut n = Nav::default();
+        n.observe(1, 1, 0);
+        n.observe(2, 1, 0);
+        n.observe(3, 1, 0);
+        // Tab 2 was closed.
+        assert_eq!(n.step(Some((3, 0)), false, |id| id != 2), Some((1, 0)));
+        assert!(n.back.is_empty());
+        assert_eq!(n.fwd, vec![(3, 0)]);
+        n.observe(1, 1, 0);
+        n.observe(4, 1, 0);
+        assert_eq!(n.back, vec![(1, 0)]);
+        assert!(n.fwd.is_empty());
+        assert_eq!(n.step(None, true, |_| true), None);
+    }
+
+    #[test]
+    fn go_back_keeps_the_newest_places() {
+        let mut n = Nav::default();
+        for i in 0..NAV_MAX as u64 + 10 {
+            n.observe(i, 1, 0);
+        }
+        assert_eq!(n.back.len(), NAV_MAX);
+        assert_eq!(n.back[0], (9, 0));
+        assert_eq!(n.back.last(), Some(&(NAV_MAX as u64 + 8, 0)));
     }
 }
