@@ -170,8 +170,8 @@ const CP1252_HIGH: [u16; 32] = [
     0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
 ];
 
-/// `text` in the encoding the file was read with (the names `/fs/read` gives), byte for byte what
-/// the backend's `/fs/write` would write: a character Windows-1252 lacks becomes `&#n;`, as there.
+/// `text` in the encoding the file was read with (the names `/fs/read` gives). A character
+/// Windows-1252 lacks would become `&#n;`: saving never gets there, see `save_encoding`.
 fn encode_text(text: &str, encoding: &str) -> Vec<u8> {
     match encoding {
         "utf-8-bom" => [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat(),
@@ -267,10 +267,24 @@ fn replace_keeping(tmp: &Path, target: &Path, old: &std::fs::Metadata) -> std::i
     crate::theme::replace_file(tmp, target)
 }
 
-/// Encodes and saves an editor's text (see `save_file`); returns the new modified time.
+/// The encoding `text` is saved in: the file's own, except Windows-1252 when the text has a
+/// character it lacks, which is saved as UTF-8 instead of being changed (as the backend's
+/// `/fs/write` does).
+fn save_encoding<'a>(text: &str, encoding: &'a str) -> &'a str {
+    let fits = |c: char| matches!(c as u32, 0..=0x7F | 0xA0..=0xFF) || CP1252_HIGH.iter().any(|&x| x as u32 == c as u32);
+    if encoding == "windows-1252" && !text.chars().all(fits) {
+        "utf-8"
+    } else {
+        encoding
+    }
+}
+
+/// Encodes and saves an editor's text (see `save_file`); returns the new modified time, and
+/// `"converted": true` with the encoding used when it is not the file's (`save_encoding`).
 fn write_text(path: &Path, text: &str, encoding: &str) -> Result<Value, String> {
-    save_file(path, &encode_text(text, encoding)).map_err(|e| e.to_string())?;
-    Ok(json!({ "ok": true, "mtime": mtime_ms(path) }))
+    let enc = save_encoding(text, encoding);
+    save_file(path, &encode_text(text, enc)).map_err(|e| e.to_string())?;
+    Ok(json!({ "ok": true, "mtime": mtime_ms(path), "encoding": enc, "converted": enc != encoding }))
 }
 
 enum Body {
@@ -317,6 +331,8 @@ struct Doc {
     hl: syntax::Cache,
     /// Bumped on every change of `text` (edit, undo, reload): lets the highlighter skip comparing it.
     ver: u64,
+    /// Line count and the `ver` it was counted at (the gutter width needs it every frame).
+    nl: Option<(u64, usize)>,
     edited: Option<Instant>,
     /// Select this char range and scroll to it on the next frame; `bool`: also focus the editor.
     reveal: Option<(usize, usize, bool)>,
@@ -356,6 +372,7 @@ impl Doc {
             body: Body::Loading,
             hl: syntax::Cache::default(),
             ver: 0,
+            nl: None,
             edited: None,
             reveal: None,
             pos: (1, 1, 0),
@@ -370,6 +387,17 @@ impl Doc {
     }
     fn is_text(&self) -> bool {
         matches!(self.body, Body::Text)
+    }
+    /// Lines in `text`, counted again only after an edit.
+    fn line_count(&mut self) -> usize {
+        match self.nl {
+            Some((v, n)) if v == self.ver => n,
+            _ => {
+                let n = self.text.bytes().filter(|b| *b == b'\n').count() + 1;
+                self.nl = Some((self.ver, n));
+                n
+            }
+        }
     }
 }
 
@@ -479,6 +507,68 @@ struct Find {
     /// The document's length in chars when `scope` was last placed: an edit since then moves
     /// or stretches the scope.
     scope_len: usize,
+    /// The document's edit counter when `scope` was last placed; None: not placed yet.
+    scope_ver: Option<u64>,
+    /// The text then (up to `SCOPE_COPY_MAX`): the exact edit since, even one that keeps the
+    /// length (typing over a selection, a moved line), is found by comparing with it.
+    scope_text: Option<String>,
+    /// The scope's lines to shade in the editor, and the (scope, version) they were made for.
+    shade: Option<(usize, usize)>,
+    shade_key: Option<((usize, usize), u64)>,
+}
+
+/// Texts up to this size are copied when find-in-selection is placed (see `Find::scope_text`).
+const SCOPE_COPY_MAX: usize = 8 << 20;
+
+impl Find {
+    /// Remembers `d` as the text `scope` belongs to.
+    fn snap(&mut self, d: &Doc) {
+        if self.scope.is_none() {
+            self.scope_ver = None;
+            self.scope_text = None;
+            return;
+        }
+        self.scope_ver = Some(d.ver);
+        self.scope_len = d.text.chars().count();
+        self.scope_text = (d.text.len() <= SCOPE_COPY_MAX).then(|| d.text.clone());
+    }
+
+    /// The scope after the edits made to `d` since `snap`.
+    fn follow_edits(&mut self, d: &Doc) {
+        let Some(s) = self.scope else { return };
+        if self.scope_ver == Some(d.ver) {
+            return;
+        }
+        if self.scope_ver.is_some() {
+            self.scope = Some(match &self.scope_text {
+                Some(old) => scope_after_edit(s, old, &d.text),
+                None => {
+                    let n = d.text.chars().count();
+                    let caret = d.last_cursor.map(|c| c.0).unwrap_or(n);
+                    shift_scope(s, self.scope_len, n, caret)
+                }
+            });
+        }
+        self.snap(d);
+    }
+
+    /// Updates `shade` for `d`: the scope's lines, a scope ending at the start of a line
+    /// not taking that line.
+    fn update_shade(&mut self, d: &Doc) {
+        let Some((a, b)) = self.scope.filter(|(a, b)| a < b) else {
+            self.shade = None;
+            self.shade_key = None;
+            return;
+        };
+        if self.shade_key == Some(((a, b), d.ver)) {
+            return;
+        }
+        let n = d.text.chars().count();
+        let (a, b) = (a.min(n), b.min(n));
+        let b = if b > a && d.text[byte_of(&d.text, b - 1)..].starts_with('\n') { b - 1 } else { b };
+        self.shade = Some((a, b));
+        self.shade_key = Some((self.scope.unwrap_or_default(), d.ver));
+    }
 }
 
 /// At most this many matches are listed in the find bar.
@@ -564,6 +654,9 @@ enum Cmd {
     SortAsc,
     SortDesc,
     UniqueLines,
+    ReverseLines,
+    CopyPath,
+    CopyRelPath,
     Upper,
     Lower,
     Title,
@@ -659,6 +752,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Sắp xếp dòng tăng dần", "", Cmd::SortAsc),
     ("Editor: Sắp xếp dòng giảm dần", "", Cmd::SortDesc),
     ("Editor: Xoá dòng trùng lặp", "", Cmd::UniqueLines),
+    ("Editor: Đảo ngược thứ tự dòng", "", Cmd::ReverseLines),
     ("Editor: Chuyển sang CHỮ HOA", "", Cmd::Upper),
     ("Editor: Chuyển sang chữ thường", "", Cmd::Lower),
     ("Editor: Viết Hoa Chữ Đầu Mỗi Từ", "", Cmd::Title),
@@ -678,6 +772,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Git: Mở thay đổi của file (so với HEAD)", "", Cmd::OpenChanges),
     ("Git: Mở repository trong Git", "", Cmd::OpenInGit),
     ("Explorer: Hiện file hiện tại", "", Cmd::Reveal),
+    ("File: Sao chép đường dẫn của file hiện tại", "Shift+Alt+C", Cmd::CopyPath),
+    ("File: Sao chép đường dẫn tương đối của file hiện tại", "", Cmd::CopyRelPath),
     ("Markdown: Mở preview", "Ctrl+Shift+V", Cmd::Preview),
 ];
 
@@ -997,6 +1093,12 @@ fn text_hash(parts: &[&str]) -> u64 {
         p.hash(&mut h);
     }
     h.finish()
+}
+
+/// Key of a document's symbols (breadcrumbs, outline, sticky scroll): its edit counter and
+/// language, not a hash of the whole text every frame.
+fn sym_key(d: &Doc) -> u64 {
+    text_hash(&[&d.ver.to_string(), d.lang.name()])
 }
 
 fn byte_of(t: &str, ci: usize) -> usize {
@@ -2416,6 +2518,10 @@ impl Code {
                         d.dirty = d.text != d.saved;
                         d.preview = false;
                         d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
+                        let converted = v["converted"].as_bool() == Some(true);
+                        if let (true, Some(e)) = (converted, v["encoding"].as_str()) {
+                            d.encoding = e.to_string();
+                        }
                         // Typed again while it was saving: the tab stays, with its dot.
                         let close_now = close_now && !d.dirty;
                         let path = d.path.clone();
@@ -2430,6 +2536,9 @@ impl Code {
                         }
                         if close_now {
                             self.close(id, true);
+                        }
+                        if converted {
+                            self.toast(crate::i18n::t("File có ký tự Windows-1252 không có: đã lưu dạng UTF-8"), true);
                         }
                         self.persist();
                     }
@@ -2636,6 +2745,8 @@ impl Code {
                 // The files written before a failure are saved; the others keep their changes.
                 for (id, text) in saved.into_iter().take(written) {
                     if let Some(d) = self.doc_mut(id) {
+                        // Written as UTF-8 when Windows-1252 could not hold it (`write_text`).
+                        d.encoding = save_encoding(&text, &d.encoding).to_string();
                         d.saved = text;
                         d.dirty = d.text != d.saved;
                         d.preview = false;
@@ -2887,7 +2998,7 @@ impl Code {
                     }
                 }
             }
-            Cmd::Comment | Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines | Cmd::SortAsc | Cmd::SortDesc | Cmd::UniqueLines | Cmd::Upper | Cmd::Lower | Cmd::Title => {
+            Cmd::Comment | Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines | Cmd::SortAsc | Cmd::SortDesc | Cmd::UniqueLines | Cmd::ReverseLines | Cmd::Upper | Cmd::Lower | Cmd::Title => {
                 if let Some(a) = self.active {
                     let fg = self.fg;
                     if let Some(d) = self.doc_mut(a) {
@@ -2900,6 +3011,7 @@ impl Code {
                             let why = match c {
                                 Cmd::SortAsc | Cmd::SortDesc => Some(crate::i18n::t("Các dòng đã đúng thứ tự")),
                                 Cmd::UniqueLines => Some(crate::i18n::t("Không có dòng trùng lặp")),
+                                Cmd::ReverseLines => Some(crate::i18n::t("Chọn ít nhất hai dòng khác nhau để đảo")),
                                 _ => None,
                             };
                             if let (false, Some(why)) = (done, why) {
@@ -2937,6 +3049,14 @@ impl Code {
                     self.reveal_in_tree(&p);
                 }
             }
+            Cmd::CopyPath | Cmd::CopyRelPath => match self.active_doc().and_then(|d| d.path.clone()) {
+                Some(p) => {
+                    let local = if matches!(c, Cmd::CopyRelPath) { self.rel(&p) } else { p.display().to_string() };
+                    ctx.copy_text(local.clone());
+                    self.toast(crate::i18n::tf(format!("Đã sao chép: {local}")), true);
+                }
+                None => self.toast(crate::i18n::t("Tab này chưa được lưu thành file"), false),
+            },
             Cmd::Preview => self.open_preview(),
             Cmd::TrimOnSave => {
                 self.trim_ws = !self.trim_ws;
@@ -3090,12 +3210,12 @@ impl Code {
                     // Find in selection already on: it moves to the new selection.
                     if f.scope.is_some() {
                         f.scope = scope_seed;
-                        f.scope_len = d.text.chars().count();
+                        f.snap(d);
                     }
                 }
                 f
             }
-            None => Find { q: seed.unwrap_or_default(), replace, focus: true, seed: scope_seed, scope_doc: Some(d.id), scope_len: d.text.chars().count(), ..Default::default() },
+            None => Find { q: seed.unwrap_or_default(), replace, focus: true, seed: scope_seed, scope_doc: Some(d.id), ..Default::default() },
         })
     }
 
@@ -3203,6 +3323,10 @@ impl Code {
             }
             if i.consume_key(cs, Key::T) {
                 cmds.push(Some(Cmd::ReopenClosed));
+            }
+            // Exactly Shift+Alt: with Ctrl it would be AltGr+Shift on some keyboards.
+            if take_key(i, Modifiers::SHIFT | Modifiers::ALT, Key::C) {
+                cmds.push(Some(Cmd::CopyPath));
             }
             if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::O) {
                 cmds.push(Some(Cmd::OutlinePane));
@@ -3478,7 +3602,7 @@ impl Code {
         }
         // Same cache as the breadcrumbs.
         if let Some(d) = self.active_doc() {
-            let key = text_hash(&[&d.text, d.lang.name()]);
+            let key = sym_key(d);
             if !self.crumb_syms.iter().any(|c| c.0 == id && c.1 == key) {
                 let syms = symbols(&d.text, d.lang);
                 self.crumb_syms.retain(|c| c.0 != id);
@@ -4141,7 +4265,7 @@ impl Code {
         if !(doc.is_text() && doc.text.len() <= 1 << 20 && (doc.lang == Lang::Markdown || sym_rules(doc.lang).is_some())) {
             return;
         }
-        let key = text_hash(&[&doc.text, doc.lang.name()]);
+        let key = sym_key(doc);
         if !self.crumb_syms.iter().any(|c| c.0 == id && c.1 == key) {
             let syms = symbols(&doc.text, doc.lang);
             self.crumb_syms.retain(|c| c.0 != id);
@@ -4887,7 +5011,7 @@ impl Code {
         }
         let doc = &mut self.docs[idx];
         let ed_id = ed_key(doc.id, g);
-        let lines = doc.text.bytes().filter(|b| *b == b'\n').count() + 1;
+        let lines = doc.line_count();
         let gutter_w = 30.0 + 8.0 * (self.font / 13.0) * lines.to_string().len().max(3) as f32;
 
         // Our keys (line commands, multi-cursor, bracket pairs, indent, auto-indent) before the
@@ -4944,7 +5068,7 @@ impl Code {
         let find_ranges: Vec<(usize, usize)> = self.find.as_ref().filter(|_| is_fg).map(|f| f.matches.clone()).unwrap_or_default();
         let find_cur = self.find.as_ref().map(|f| f.cur);
         // Find in selection: its lines are shaded.
-        let find_scope = self.find.as_ref().filter(|f| is_fg && f.scope_doc == Some(doc.id)).and_then(|f| f.scope).filter(|(a, b)| a < b);
+        let find_scope = self.find.as_ref().filter(|f| is_fg && f.scope_doc == Some(doc.id) && f.scope.is_some()).and_then(|f| f.shade);
         // Sticky scroll uses the symbols the breadcrumbs found (same text, same cache).
         let doc_id = doc.id;
         let sticky_syms: &[Sym] = if self.sticky { self.crumb_syms.iter().find(|c| c.0 == doc_id).map(|c| c.2.as_slice()).unwrap_or(&[]) } else { &[] };
@@ -5024,11 +5148,9 @@ impl Code {
                 }
             }
             if let Some((a, b)) = find_scope {
-                let n = text.chars().count();
-                // A scope ending at the start of a line does not take that line.
-                let b = if text.chars().nth(b.saturating_sub(1)) == Some('\n') { b - 1 } else { b };
-                let ra = galley.pos_from_cursor(CCursor::new(a.min(n))).translate(gp.to_vec2());
-                let rb = galley.pos_from_cursor(CCursor::new(b.min(n))).translate(gp.to_vec2());
+                // Made by the find bar (`Find::update_shade`), not counted here every frame.
+                let ra = galley.pos_from_cursor(CCursor::new(a)).translate(gp.to_vec2());
+                let rb = galley.pos_from_cursor(CCursor::new(b)).translate(gp.to_vec2());
                 let r = egui::Rect::from_min_max(egui::pos2(clip.left(), ra.top()), egui::pos2(clip.right(), rb.top() + row_h)).intersect(clip);
                 if r.is_positive() {
                     under.push(egui::Shape::rect_filled(r, 0.0, if dark { Color32::from_rgba_unmultiplied(0x4c, 0x8b, 0xf5, 22) } else { Color32::from_rgba_unmultiplied(0x1a, 0x6f, 0xe0, 18) }));
@@ -5237,12 +5359,16 @@ impl Code {
                 let mut li = 0usize;
                 let mut last_b = 0usize;
                 let mut last_line = usize::MAX;
+                let mut last_c = 0usize;
                 for (a, _) in find_ranges.iter().take(5000) {
-                    let b = byte_of(text, *a);
-                    if b >= last_b {
-                        li += text[last_b..b].bytes().filter(|x| *x == b'\n').count();
-                        last_b = b;
+                    // From the last match on (they are in order): from the top each time was
+                    // quadratic, every frame, on a big file with many matches.
+                    if *a < last_c {
+                        continue;
                     }
+                    let b = last_b + byte_of(&text[last_b..], *a - last_c);
+                    li += text[last_b..b].bytes().filter(|x| *x == b'\n').count();
+                    (last_b, last_c) = (b, *a);
                     if li != last_line {
                         last_line = li;
                         let y = top + li as f32 * scale;
@@ -5297,21 +5423,16 @@ impl Code {
             f.seed = None;
             f.scope_doc = Some(doc.id);
         }
-        // Typing since the scope was placed: it moves with the text before it and stretches
-        // with the text inside it.
-        if let Some(s) = f.scope {
-            let n = doc.text.chars().count();
-            if n != f.scope_len {
-                let caret = doc.last_cursor.map(|c| c.0).unwrap_or(n);
-                f.scope = Some(shift_scope(s, f.scope_len, n, caret));
-                f.scope_len = n;
-            }
-        }
+        // Edits since the scope was placed: it moves with the text before it and stretches
+        // with the text inside it. Only on an edit, not every frame.
+        f.follow_edits(doc);
+        f.update_shade(doc);
         // Recompute matches when the query, options or text change.
         {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&f.q, f.case, f.word, f.regex, f.scope, doc.id, &doc.text).hash(&mut h);
+            // The edit counter, not the text: hashing a big file every frame was the cost.
+            (&f.q, f.case, f.word, f.regex, f.scope, doc.id, doc.ver).hash(&mut h);
             let key = h.finish();
             if key != f.key {
                 f.key = key;
@@ -5460,7 +5581,7 @@ impl Code {
                 Some(_) => None,
                 None => f.seed.filter(|(a, b)| a < b),
             };
-            f.scope_len = doc.text.chars().count();
+            f.snap(doc);
         }
         if step != 0 && !f.matches.is_empty() {
             let n = f.matches.len() as i32;
@@ -5472,7 +5593,6 @@ impl Code {
             if let Ok(re) = find_regex(&f.q, f.regex, f.case, f.word) {
                 let tpl = if f.regex { rep_template(&f.rep) } else { f.rep.clone() };
                 let before = cursor_of(ctx, ed_id).or(doc.last_cursor.map(|(h, a)| (a, h))).unwrap_or((0, 0));
-                let old_chars = doc.text.chars().count();
                 if replace_all {
                     let scope = f.scope.map(|(a, b)| (byte_of(&doc.text, a), byte_of(&doc.text, b)));
                     let (out, n) = replace_matches(&doc.text, &re, &tpl, f.regex, f.keep_case, scope);
@@ -5482,10 +5602,7 @@ impl Code {
                         // One undo step; the caret stays (clamped) and the view does not jump.
                         commit_edit(ctx, ed_id, doc, before, out, (caret, caret));
                         doc.follow = false;
-                        if let Some((a, b)) = f.scope {
-                            f.scope = Some((a, (b + new_chars).saturating_sub(old_chars).max(a)));
-                        }
-                        f.scope_len = new_chars;
+                        // The scope follows by itself (`Find::follow_edits`) on the next frame.
                     }
                     self.toast = Some((crate::i18n::tf(format!("Đã thay {n} chỗ")), true, Instant::now()));
                 } else {
@@ -5495,13 +5612,8 @@ impl Code {
                         let mut out = doc.text.clone();
                         out.replace_range(ba..bb, &rep);
                         let e = a + rep.chars().count();
-                        let new_chars = out.chars().count();
                         commit_edit(ctx, ed_id, doc, before, out, (e, e));
                         doc.reveal = Some((e, e, false));
-                        if let Some((sa, sb)) = f.scope {
-                            f.scope = Some((sa, (sb + new_chars).saturating_sub(old_chars).max(sa)));
-                        }
-                        f.scope_len = new_chars;
                     }
                 }
             }
@@ -5634,7 +5746,7 @@ impl Code {
                 Some(d) => {
                     // The breadcrumbs' symbols of this text (made this frame); parsing the file on
                     // every frame the list is open would stall on big files.
-                    let key = text_hash(&[&d.text, d.lang.name()]);
+                    let key = sym_key(d);
                     let fresh;
                     let syms: &[Sym] = match self.crumb_syms.iter().find(|c| c.0 == d.id && c.1 == key) {
                         Some(c) => &c.2,
@@ -6815,6 +6927,20 @@ fn unique_lines(text: &str, sel: (usize, usize)) -> Option<(String, (usize, usiz
     Some((out, (c, c)))
 }
 
+/// Reverses the order of the selected lines (every line when nothing spans lines). Selection
+/// as in `sort_lines`. None: nothing would change.
+fn reverse_lines(text: &str, sel: (usize, usize)) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let (i, j, whole) = block_lines(text, &spans, sel);
+    let lines: Vec<&str> = (i..=j).rev().map(|l| &text[spans[l].0..spans[l].1]).collect();
+    let (out, block) = put_lines(text, &spans, i, j, &lines);
+    if out == text {
+        return None;
+    }
+    let n = out.chars().count();
+    Some((out, if whole { (sel.0.min(n), sel.1.min(n)) } else { block }))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Case {
     Upper,
@@ -7248,6 +7374,7 @@ fn line_cmd(ctx: &egui::Context, id: egui::Id, d: &mut Doc, c: Cmd, sel: (usize,
         Cmd::SortAsc => sort_lines(t, sel, false),
         Cmd::SortDesc => sort_lines(t, sel, true),
         Cmd::UniqueLines => unique_lines(t, sel),
+        Cmd::ReverseLines => reverse_lines(t, sel),
         Cmd::Upper => change_case(t, sel, Case::Upper),
         Cmd::Lower => change_case(t, sel, Case::Lower),
         Cmd::Title => change_case(t, sel, Case::Title),
@@ -7920,6 +8047,37 @@ fn shift_scope((a, b): (usize, usize), old_n: usize, new_n: usize, caret: usize)
         (f(a), f(b))
     };
     let b = b.min(new_n);
+    (a.min(b), b)
+}
+
+/// The one changed span between two texts, in bytes on char boundaries: (start, end in
+/// `old`, end in `new`). Equal texts give an empty span at the end.
+fn edit_span(old: &str, new: &str) -> (usize, usize, usize) {
+    let (o, n) = (old.as_bytes(), new.as_bytes());
+    let mut p = o.iter().zip(n).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(p) {
+        p -= 1;
+    }
+    let room = o.len().min(n.len()) - p;
+    let mut s = o.iter().rev().zip(n.iter().rev()).take(room).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(o.len() - s) || !new.is_char_boundary(n.len() - s) {
+        s -= 1;
+    }
+    (p, o.len() - s, n.len() - s)
+}
+
+/// The find-in-selection char range `(a, b)` of `old` in `new`: text changed before it moves
+/// it, text changed inside it or added at either end stretches or shrinks it, text after it
+/// leaves it. Works for edits that keep the length too (typing over a selection, a moved line).
+fn scope_after_edit((a, b): (usize, usize), old: &str, new: &str) -> (usize, usize) {
+    let (s, oe, ne) = edit_span(old, new);
+    let sc = old[..s].chars().count();
+    let (oc, nc) = (sc + old[s..oe].chars().count(), sc + new[s..ne].chars().count());
+    // Text added right at either end joins the scope: `a` keeps its place, `b` moves.
+    let a = if a <= sc { a } else if a >= oc { a - oc + nc } else { sc };
+    let b = if b >= oc { b - oc + nc } else if b <= sc { b } else { nc };
+    let n = new.chars().count();
+    let b = b.min(n);
     (a.min(b), b)
 }
 
@@ -9618,5 +9776,92 @@ mod hl_version_tests {
         mark_edit(&mut d);
         assert_ne!(d.ver, v);
         assert_eq!(d.hl.get_versioned(d.ver, &d.text, Lang::Rust, true, fg, &font).text, "xyz");
+    }
+}
+
+#[cfg(test)]
+mod scope_edit_tests {
+    use super::*;
+
+    #[test]
+    fn scope_follows_any_edit() {
+        let s = |sc, o: &str, n: &str| scope_after_edit(sc, o, n);
+        // Typed before it: moves; typed at its end: stretches.
+        assert_eq!(s((5, 10), "0123456789abcdefghij", "01XY23456789abcdefghij"), (7, 12));
+        assert_eq!(s((1, 3), "abcdef", "abcXdef"), (1, 4));
+        // Typed over one char inside it: stays.
+        assert_eq!(s((5, 10), "0123456789abcdefghij", "0123456Z89abcdefghij"), (5, 10));
+        // A line moved up across its start (same length): it takes both lines.
+        assert_eq!(s((4, 8), "aaa\nbbb\nccc\n", "bbb\naaa\nccc\n"), (0, 8));
+        // Deleted across its start, everything deleted, nothing changed.
+        assert_eq!(s((4, 8), "0123456789", "016789"), (2, 4));
+        assert_eq!(s((2, 6), "abcdef", ""), (0, 0));
+        assert_eq!(s((1, 3), "abcdef", "abcdef"), (1, 3));
+        // Multi-byte chars: the span stays on char boundaries.
+        assert_eq!(edit_span("ăâê", "đăâê"), (0, 0, 2));
+        assert_eq!(edit_span("é", "è"), (0, 2, 2));
+        assert_eq!(s((1, 3), "ăâê", "đăâê"), (2, 4));
+    }
+
+    #[test]
+    fn find_bar_scope_follows_a_moved_line() {
+        let mut d = Doc::new(1, None, "a".into());
+        d.body = Body::Text;
+        d.text = "aaa\nbbb\nccc\n".into();
+        let mut f = Find { scope: Some((4, 8)), scope_doc: Some(1), ..Default::default() };
+        f.snap(&d);
+        f.update_shade(&d);
+        // A scope ending at the start of a line does not shade that line.
+        assert_eq!(f.shade, Some((4, 7)));
+        d.text = "bbb\naaa\nccc\n".into();
+        mark_edit(&mut d);
+        f.follow_edits(&d);
+        f.update_shade(&d);
+        assert_eq!((f.scope, f.shade), (Some((0, 8)), Some((0, 7))));
+        // No edit since: nothing moves.
+        f.follow_edits(&d);
+        assert_eq!(f.scope, Some((0, 8)));
+    }
+
+    #[test]
+    fn line_count_follows_edits() {
+        let mut d = Doc::new(1, None, "a".into());
+        d.text = "a\nb".into();
+        assert_eq!(d.line_count(), 2);
+        d.text = "a\nb\nc\n".into();
+        mark_edit(&mut d);
+        assert_eq!(d.line_count(), 4);
+    }
+}
+
+#[cfg(test)]
+mod save_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn cp1252_without_room_saves_utf8() {
+        assert_eq!(save_encoding("aé€Ÿ", "windows-1252"), "windows-1252");
+        assert_eq!(save_encoding("ơ", "windows-1252"), "utf-8");
+        assert_eq!(save_encoding("ơ", "utf-16le"), "utf-16le");
+        let d = std::env::temp_dir().join(format!("devsuite-code-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.txt");
+        let v = write_text(&f, "é", "windows-1252").unwrap();
+        assert_eq!((v["converted"].as_bool(), std::fs::read(&f).unwrap()), (Some(false), vec![0xE9]));
+        let v = write_text(&f, "ơé", "windows-1252").unwrap();
+        assert_eq!((v["converted"].as_bool(), v["encoding"].as_str()), (Some(true), Some("utf-8")));
+        assert_eq!(std::fs::read(&f).unwrap(), "ơé".as_bytes());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reverse_lines_of_a_block_or_file() {
+        // Whole file (no selection across lines): the caret stays.
+        assert_eq!(reverse_lines("a\nb\nc", (0, 0)), Some(("c\nb\na".to_string(), (0, 0))));
+        // Lines one and two of three (selection from "b" into "c"): block selected.
+        assert_eq!(reverse_lines("a\nb\nc\n", (2, 5)), Some(("a\nc\nb\n".to_string(), (2, 5))));
+        assert_eq!(reverse_lines("x", (0, 0)), None);
+        assert_eq!(reverse_lines("x\nx", (0, 0)), None);
     }
 }
