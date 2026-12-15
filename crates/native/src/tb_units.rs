@@ -1,5 +1,5 @@
 //! Toolbox page "Đổi đơn vị": a unit converter. Pick a category (data size, data rate, time,
-//! length, mass, temperature, area, volume, speed, CSS, angle, pressure, energy, frequency), type
+//! length, mass, temperature, area, volume, speed, CSS, angle, pressure, energy, power, frequency), type
 //! a value in any unit and every other unit of the category follows live. A quick box reads
 //! free text like "5 GiB in MB", "72 F to C", "1.5h in min", "5 ft 11 in to cm" or "5 GB at 100 Mbps" (download
 //! time). Conversions can be pinned to the top of the page, each with its own value; the quick box
@@ -35,11 +35,12 @@ pub enum Cat {
     Angle,
     Pressure,
     Energy,
+    Power,
     Freq,
 }
 
 /// Every category, in list order (also the order ambiguous unit names are resolved in).
-pub const CATS: [Cat; 14] = [
+pub const CATS: [Cat; 15] = [
     Cat::Data,
     Cat::Rate,
     Cat::Time,
@@ -53,6 +54,7 @@ pub const CATS: [Cat; 14] = [
     Cat::Angle,
     Cat::Pressure,
     Cat::Energy,
+    Cat::Power,
     Cat::Freq,
 ];
 
@@ -247,6 +249,19 @@ static ENERGY: [Unit; 10] = [
     u("ft·lbf", "Foot-pound", 1.355_817_948_3, &["ft-lbf", "ftlbf", "ft lbf"]),
 ];
 
+// Base: watt. hp is the mechanical horsepower, PS (CV in Vietnam) the metric one.
+static POWER: [Unit; 9] = [
+    u("mW", "Milioát", 1e-3, &["milliwatt", "milliwatts"]),
+    u("W", "Oát", 1.0, &["watt", "watts", "oát"]),
+    u("kW", "Kilôoát", 1e3, &["kilowatt", "kilowatts"]),
+    u("MW", "Megaoát", 1e6, &["megawatt", "megawatts"]),
+    u("hp", "Mã lực (hp)", 745.699_871_582_270_2, &["HP", "horsepower", "bhp"]),
+    u("PS", "Mã lực mét (PS, CV)", 735.498_75, &["CV", "cv", "metric horsepower", "mã lực"]),
+    u("BTU/h", "BTU/giờ", 1055.055_852_62 / 3600.0, &["BTU/hr", "btu/h", "BTUh"]),
+    u("kcal/h", "Kilocalo/giờ", 4184.0 / 3600.0, &["kcal/hr"]),
+    u("ft·lbf/s", "Foot-pound/giây", 1.355_817_948_331_400_4, &["ft-lbf/s", "ftlbf/s"]),
+];
+
 // Base: hertz.
 static FREQ: [Unit; 6] = [
     u("Hz", "Hertz", 1.0, &["hz", "hertz"]),
@@ -273,6 +288,7 @@ impl Cat {
             Cat::Angle => &ANGLE,
             Cat::Pressure => &PRESSURE,
             Cat::Energy => &ENERGY,
+            Cat::Power => &POWER,
             Cat::Freq => &FREQ,
         }
     }
@@ -293,6 +309,7 @@ impl Cat {
             Cat::Angle => "angle",
             Cat::Pressure => "pressure",
             Cat::Energy => "energy",
+            Cat::Power => "power",
             Cat::Freq => "freq",
         }
     }
@@ -317,6 +334,7 @@ impl Cat {
             Cat::Angle => "Góc",
             Cat::Pressure => "Áp suất",
             Cat::Energy => "Năng lượng",
+            Cat::Power => "Công suất",
             Cat::Freq => "Tần số",
         }
     }
@@ -336,6 +354,7 @@ impl Cat {
             Cat::Angle => "compare",
             Cat::Pressure => "cloud",
             Cat::Energy => "zap",
+            Cat::Power => "cpu",
             Cat::Freq => "refresh",
         }
     }
@@ -348,6 +367,7 @@ impl Cat {
             Cat::Time => "Tháng và năm lấy trung bình theo lịch Gregory (30,436875 và 365,2425 ngày).",
             Cat::Volume => "Thìa, cốc, pint, quart và gallon theo đơn vị Mỹ (US), trừ gallon Anh.",
             Cat::Css => "rem, em và % tính theo cỡ chữ gốc; vw và vh theo khung nhìn. 1 in = 96 px.",
+            Cat::Power => "Mã lực cơ học (hp) = 745,7 W; mã lực mét (PS, CV) = 735,5 W.",
             _ => "",
         }
     }
@@ -368,6 +388,7 @@ impl Cat {
             Cat::Angle => ("deg", "90"),
             Cat::Pressure => ("atm", "1"),
             Cat::Energy => ("kWh", "1"),
+            Cat::Power => ("kW", "1"),
             Cat::Freq => ("MHz", "1"),
         }
     }
@@ -634,6 +655,15 @@ pub fn below_absolute_zero(cat: Cat, unit: usize, v: f64, css: &CssCtx) -> bool 
     cat == Cat::Temp && to_base(cat, unit, v, css) < -1e-9
 }
 
+/// True when a quick-box temperature (typed or converted) is colder than absolute zero.
+pub fn quick_below_zero(q: &Quick, css: &CssCtx) -> bool {
+    match *q {
+        Quick::Convert { cat, from, value, .. } => below_absolute_zero(cat, from, value, css),
+        Quick::Show { cat, unit, value } => below_absolute_zero(cat, unit, value, css),
+        Quick::Download { .. } => false,
+    }
+}
+
 /// How long `bytes` take at `bps` bits per second.
 pub fn download_secs(bytes: f64, bps: f64) -> f64 {
     if bps <= 0.0 { f64::INFINITY } else { bytes * 8.0 / bps }
@@ -765,6 +795,8 @@ pub enum QErr {
     NoUnit,
     Unknown(String),
     Mismatch(String, String),
+    /// The result does not fit a float ("1e300 PB in bit").
+    TooLarge,
 }
 
 impl QErr {
@@ -774,6 +806,7 @@ impl QErr {
             QErr::NoUnit => t("Thiếu đơn vị sau số").into(),
             QErr::Unknown(u) => tf(format!("Không biết đơn vị “{u}”")),
             QErr::Mismatch(a, b) => tf(format!("Không đổi được {a} sang {b}: khác loại đại lượng")),
+            QErr::TooLarge => t("Kết quả quá lớn để tính").into(),
         }
     }
 }
@@ -849,7 +882,7 @@ pub fn quick(input: &str, css: &CssCtx) -> Option<Result<Quick, QErr>> {
         if let Some((cat, from, value)) = compound_quantity(left, css) {
             let tos = lookup(right);
             match tos.iter().find(|t| t.0 == cat) {
-                Some(&(_, to)) => return Some(Ok(Quick::Convert { cat, from, to, value, result: convert(cat, from, to, value, css) })),
+                Some(&(_, to)) => return Some(converted(cat, from, to, value, css)),
                 None if tos.is_empty() => first_err.get_or_insert(QErr::Unknown(right.to_string())),
                 None => first_err.get_or_insert(QErr::Mismatch(left.to_string(), right.to_string())),
             };
@@ -875,10 +908,7 @@ pub fn quick(input: &str, css: &CssCtx) -> Option<Result<Quick, QErr>> {
         }
         let pair = froms.iter().find_map(|f| tos.iter().find(|t| t.0 == f.0).map(|t| (f.0, f.1, t.1)));
         match pair {
-            Some((cat, from, to)) => {
-                let result = convert(cat, from, to, value, css);
-                return Some(Ok(Quick::Convert { cat, from, to, value, result }));
-            }
+            Some((cat, from, to)) => return Some(converted(cat, from, to, value, css)),
             None => {
                 first_err.get_or_insert(QErr::Mismatch(from_name.to_string(), right.to_string()));
             }
@@ -897,6 +927,13 @@ pub fn quick(input: &str, css: &CssCtx) -> Option<Result<Quick, QErr>> {
         Some(_) => Some(Err(first_err.unwrap_or(QErr::NoUnit))),
         None => Some(Err(first_err.unwrap_or(QErr::NoNumber))),
     }
+}
+
+/// A conversion read from the quick box; an error when the result overflows (it showed "—" and
+/// its swap button wrote "inf" into the box).
+fn converted(cat: Cat, from: usize, to: usize, value: f64, css: &CssCtx) -> Result<Quick, QErr> {
+    let result = convert(cat, from, to, value, css);
+    if result.is_finite() { Ok(Quick::Convert { cat, from, to, value, result }) } else { Err(QErr::TooLarge) }
 }
 
 /// For "5 GiB" alone: the value in up to three other units where it reads best (1 ≤ |v| < 10 000).
@@ -1407,8 +1444,15 @@ impl State {
                     self.quick.clear();
                     self.focus_quick = true;
                 }
-                let (enter, cmd) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.command));
-                let enter = enter && r.lost_focus();
+                // A single-line field keeps the focus on Ctrl+Enter (egui only ends input on a
+                // plain Enter), so the pin shortcut is read while it still has the focus.
+                let (enter_key, cmd) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.command));
+                let pin_key = enter_key && cmd && r.has_focus();
+                let enter = enter_key && !cmd && r.lost_focus();
+                if enter && !matches!(result, Some(Ok(_))) {
+                    // Nothing to open: stay in the box to fix the text.
+                    self.focus_quick = true;
+                }
                 if !self.history.is_empty() {
                     let h = kit::icon_btn(ui, p, "history", t("Phép đổi đã dùng"));
                     let mut pick: Option<String> = None;
@@ -1436,13 +1480,16 @@ impl State {
                 }
                 match &result {
                     Some(Ok(q)) => {
-                        let (text, copy_text) = self.quick_text(q);
+                        let (text, copy_text, copy_unit) = self.quick_text(q);
                         ui.label(RichText::new(&text).monospace().size(12.5).color(p.accent));
-                        if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả")).clicked() {
+                        if quick_below_zero(q, &self.css) {
+                            crate::icons::show(ui, "alert", 15.0, kit::RED).on_hover_text(t("Lạnh hơn độ không tuyệt đối (0 K = −273,15 °C = −459,67 °F): nhiệt độ này không tồn tại."));
+                        }
+                        if kit::icon_btn(ui, p, "copy", t("Sao chép số (Shift: kèm đơn vị)")).clicked() {
                             let entry = self.quick.clone();
                             push_history(&mut self.history, &entry);
                             self.touch();
-                            copy(&ctx, copy_text);
+                            copy(&ctx, if ui.input(|i| i.modifiers.shift) { copy_unit } else { copy_text });
                         }
                         if let Quick::Convert { cat, from, to, value, result } = *q {
                             if kit::icon_btn(ui, p, "swap", t("Đổi chiều: đổi kết quả ngược về đơn vị ban đầu")).clicked() {
@@ -1450,7 +1497,7 @@ impl State {
                                 self.focus_quick = true;
                             }
                             let pin = kit::icon_btn(ui, p, "pin", t("Ghim phép đổi này lên đầu trang (Ctrl+Enter)"));
-                            if pin.clicked() || (enter && cmd) {
+                            if pin.clicked() || pin_key {
                                 let entry = self.quick.clone();
                                 push_history(&mut self.history, &entry);
                                 let text = value_text(value, self.dp);
@@ -1458,7 +1505,7 @@ impl State {
                             }
                         }
                         let open = kit::btn(ui, p, "table", t("Mở trong bảng")).on_hover_text(t("Đưa giá trị này vào bảng đổi đơn vị (Enter)"));
-                        if open.clicked() || (enter && !cmd) {
+                        if open.clicked() || enter {
                             let q = q.clone();
                             self.apply_quick(&q);
                         }
@@ -1488,22 +1535,28 @@ impl State {
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
     }
 
-    /// The quick result as shown, and as copied.
-    fn quick_text(&self, q: &Quick) -> (String, String) {
+    /// The quick result as shown, as copied, and as copied with its unit (Shift).
+    fn quick_text(&self, q: &Quick) -> (String, String, String) {
         match *q {
             Quick::Convert { cat, from, to, value, result } => {
                 let (fu, tu) = (cat.units()[from].sym, cat.units()[to].sym);
-                (format!("{} {fu} = {} {tu}", self.fmt(value), self.fmt(result)), self.raw(result))
+                let raw = self.raw(result);
+                (format!("{} {fu} = {} {tu}", self.fmt(value), self.fmt(result)), raw.clone(), format!("{raw} {tu}"))
             }
             Quick::Show { cat, unit, value } => {
-                let parts: Vec<String> = nice_units(cat, unit, value, &self.css).into_iter().map(|(i, x)| format!("{} {}", self.fmt(x), cat.units()[i].sym)).collect();
-                let first = parts.first().cloned().unwrap_or_default();
-                (format!("{} {} = {}", self.fmt(value), cat.units()[unit].sym, parts.join(" · ")), first)
+                let nice = nice_units(cat, unit, value, &self.css);
+                let parts: Vec<String> = nice.iter().map(|&(i, x)| format!("{} {}", self.fmt(x), cat.units()[i].sym)).collect();
+                let (first, first_unit) = match nice.first() {
+                    Some(&(i, x)) => (self.raw(x), format!("{} {}", self.raw(x), cat.units()[i].sym)),
+                    None => (String::new(), String::new()),
+                };
+                (format!("{} {} = {}", self.fmt(value), cat.units()[unit].sym, parts.join(" · ")), first, first_unit)
             }
             Quick::Download { size, size_unit, rate, rate_unit, secs } => {
                 let d = fmt_duration(secs);
                 (
                     tf(format!("{} {} ở {} {} ≈ {d}", self.fmt(size), DATA[size_unit].sym, self.fmt(rate), RATE[rate_unit].sym)),
+                    d.clone(),
                     d,
                 )
             }
@@ -1727,21 +1780,17 @@ impl State {
                 let units = pin.cat.units();
                 let res = pin.result(&css);
                 let bad = !pin.text.trim().is_empty() && res.is_none();
-                ui.horizontal(|ui| {
-                    let r = field(ui, p, ("tbu-pin", k), &mut pin.text, 110.0, "0", bad, false);
-                    changed |= r.changed();
-                    ui.label(RichText::new(units[pin.from].sym).monospace().size(12.5).color(p.fg3));
-                    ui.label(RichText::new("=").color(p.fg3));
-                    let shown = res.map(|x| fmt_num(x, dp, group)).unwrap_or_else(|| "—".into());
-                    ui.add(egui::Label::new(RichText::new(&shown).monospace().size(13.0).color(p.accent)).selectable(true));
-                    ui.label(RichText::new(units[pin.to].sym).monospace().size(12.5).color(p.fg2));
+                let (cat, to_sym) = (pin.cat, units[pin.to].sym);
+                // The buttons (and the category name) at the right of the row.
+                let mut buttons = |ui: &mut egui::Ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if kit::icon_btn(ui, p, "close", t("Bỏ ghim")).clicked() {
                             act = Some(Act::Unpin(k));
                         }
-                        if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả")).clicked() {
+                        if kit::icon_btn(ui, p, "copy", t("Sao chép số (Shift: kèm đơn vị)")).clicked() {
                             if let Some(x) = res {
-                                copy(ui.ctx(), fmt_num(x, dp, Group::None));
+                                let s = fmt_num(x, dp, Group::None);
+                                copy(ui.ctx(), if ui.input(|i| i.modifiers.shift) { format!("{s} {to_sym}") } else { s });
                             }
                         }
                         if kit::icon_btn(ui, p, "table", t("Mở trong bảng")).clicked() {
@@ -1755,7 +1804,7 @@ impl State {
                         }
                         // Only in the room left: in the narrow layout the full name painted over
                         // the result.
-                        let name = t(pin.cat.name());
+                        let name = t(cat.name());
                         let shown = kit::elide(ui, name, ui.available_width() - 4.0, 11.5);
                         if !shown.is_empty() {
                             let r = ui.label(RichText::new(&shown).size(11.5).color(p.fg3));
@@ -1764,7 +1813,29 @@ impl State {
                             }
                         }
                     });
-                });
+                };
+                let room = ui
+                    .horizontal(|ui| {
+                        let r = field(ui, p, ("tbu-pin", k), &mut pin.text, 110.0, "0", bad, false);
+                        changed |= r.changed();
+                        ui.label(RichText::new(units[pin.from].sym).monospace().size(12.5).color(p.fg3));
+                        ui.label(RichText::new("=").color(p.fg3));
+                        let shown = res.map(|x| fmt_num(x, dp, group)).unwrap_or_else(|| "—".into());
+                        ui.add(egui::Label::new(RichText::new(&shown).monospace().size(13.0).color(p.accent)).selectable(true));
+                        ui.label(RichText::new(to_sym).monospace().size(12.5).color(p.fg2));
+                        // Too little room left for the buttons (narrow layout): they go on a line
+                        // of their own instead of painting past the right edge.
+                        let need = (if k > 0 { 5.0 } else { 4.0 }) * (24.0 + ui.spacing().item_spacing.x);
+                        let room = ui.available_width() >= need;
+                        if room {
+                            buttons(ui);
+                        }
+                        room
+                    })
+                    .inner;
+                if !room {
+                    ui.horizontal(|ui| buttons(ui));
+                }
                 if k + 1 < n {
                     ui.add_space(2.0);
                 }
@@ -2362,6 +2433,35 @@ mod tests {
         let (_, f2, t2, _, r2) = qconv(&swapped_query(c, idx(c, f), idx(c, t), r, 6));
         assert_eq!((f2, t2), ("°C", "°F"));
         assert!(close(r2, 72.0));
+    }
+
+    #[test]
+    fn power_units() {
+        assert!(close(conv(Cat::Power, 1.0, "hp", "W"), 745.6998715822702));
+        assert!(close(conv(Cat::Power, 100.0, "PS", "kW"), 73.549875));
+        assert!(close(conv(Cat::Power, 1.0, "kW", "BTU/h"), 3_600_000.0 / 1055.05585262));
+        assert!(close(conv(Cat::Power, 1.0, "kcal/h", "W"), 4184.0 / 3600.0));
+        assert!(close(conv(Cat::Power, 1.0, "hp", "ft·lbf/s"), 550.0));
+        let (c, f, t, _, r) = qconv("150 CV to kW");
+        assert_eq!((c, f, t), (Cat::Power, "PS", "kW"));
+        assert!(close(r, 110.3248125));
+        assert_eq!(qconv("5 W in hp").0, Cat::Power);
+        // "w" stays a week, as before Power existed.
+        assert_eq!(qconv("2 w in d").0, Cat::Time);
+        // Frequency is still the last category.
+        assert_eq!(step_cat(Cat::Power, 1), Cat::Freq);
+    }
+
+    #[test]
+    fn quick_overflow_and_absolute_zero() {
+        // 1e300 PB is 8e315 bits: past f64, an error instead of "—" (and "inf" on swap).
+        assert_eq!(quick("1e300 PB in bit", &css()), Some(Err(QErr::TooLarge)));
+        assert!(matches!(quick("1e290 PB in GB", &css()), Some(Ok(Quick::Convert { .. }))));
+        assert!(quick_below_zero(&q("-300 C in F"), &css()));
+        assert!(quick_below_zero(&q("-500 F"), &css()));
+        assert!(!quick_below_zero(&q("-40 C in F"), &css()));
+        assert!(!quick_below_zero(&q("-5 m in ft"), &css()));
+        assert!(!quick_below_zero(&q("5 GB at 100 Mbps"), &css()));
     }
 
     #[test]
