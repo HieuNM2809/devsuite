@@ -408,11 +408,22 @@ fn parse_hex(h: &str) -> Option<Rgba> {
     Some(Rgba::from_u8(r, g, b, a))
 }
 
+/// A code after "0x": RRGGBB, or AARRGGBB with the alpha first (Android, Flutter, Compose).
+fn parse_0x(h: &str) -> Option<Rgba> {
+    let h = h.trim();
+    match h.len() {
+        6 => parse_hex(h),
+        8 if h.is_ascii() => parse_hex(&format!("{}{}", &h[2..], &h[..2])),
+        _ => None,
+    }
+}
+
 /// Reads a colour as CSS writes it: #rgb, #rgba, #rrggbb, #rrggbbaa (the # may be left out),
 /// rgb()/rgba(), hsl()/hsla(), hsv()/hsb(), oklch(), a CSS name, `transparent`, or three bare
-/// numbers ("255, 128, 0") as RGB. Case and a trailing ";" do not matter.
+/// numbers ("255, 128, 0") as RGB. Case and a trailing ";" do not matter. Also 0xRRGGBB,
+/// 0xAARRGGBB and Color(0xAARRGGBB) as Android / Flutter / Compose write them.
 pub fn parse(s: &str) -> Option<Rgba> {
-    let s = s.trim().trim_end_matches(';').trim().to_ascii_lowercase();
+    let s = s.trim().trim_end_matches([';', ',']).trim().to_ascii_lowercase();
     if s.is_empty() {
         return None;
     }
@@ -425,9 +436,16 @@ pub fn parse(s: &str) -> Option<Rgba> {
     if let Some(h) = s.strip_prefix('#') {
         return parse_hex(h.trim());
     }
+    if let Some(h) = s.strip_prefix("0x") {
+        return parse_0x(h);
+    }
     if let Some(open) = s.find('(') {
         let name = s[..open].trim();
         let inner = s[open + 1..].trim_end().strip_suffix(')')?;
+        // Flutter / Compose: Color(0xAARRGGBB), as code writes it ("const Color(…),").
+        if name.strip_prefix("const ").unwrap_or(name).trim() == "color" {
+            return parse_0x(inner.trim().strip_prefix("0x")?);
+        }
         let ([x, y, z], a) = split_args(inner)?;
         let a = alpha(a)?;
         return match name {
@@ -536,6 +554,63 @@ pub fn contrast(fg: Rgba, bg: Rgba) -> f64 {
     let fg = fg.over(bg);
     let (a, b) = (luminance(fg), luminance(bg));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// APCA lightness contrast (Lc, APCA-W3 0.0.98G-4g, the candidate for WCAG 3) of text `fg` on
+/// `bg`, see-through colours composited as in [`contrast`]. Positive for dark text on a light
+/// background, negative for light on dark; about -108..=106, 0 when too close to tell.
+pub fn apca(fg: Rgba, bg: Rgba) -> f64 {
+    let bg = bg.over(WHITE);
+    let fg = fg.over(bg);
+    let y = |c: Rgba| {
+        let y = 0.2126729 * c.r.powf(2.4) + 0.7151522 * c.g.powf(2.4) + 0.0721750 * c.b.powf(2.4);
+        // Soft clamp near black.
+        if y < 0.022 { y + (0.022 - y).powf(1.414) } else { y }
+    };
+    let (yt, yb) = (y(fg), y(bg));
+    if (yb - yt).abs() < 0.0005 {
+        return 0.0;
+    }
+    let lc = if yb > yt {
+        let s = (yb.powf(0.56) - yt.powf(0.57)) * 1.14;
+        if s < 0.1 { 0.0 } else { s - 0.027 }
+    } else {
+        let s = (yb.powf(0.65) - yt.powf(0.62)) * 1.14;
+        if s > -0.1 { 0.0 } else { s + 0.027 }
+    };
+    lc * 100.0
+}
+
+/// What an APCA Lc (its size, either polarity) is enough for, from the APCA bronze guidelines.
+pub fn apca_use(lc: f64) -> &'static str {
+    match lc.abs() {
+        x if x >= 90.0 => crate::i18n::t("Mọi cỡ chữ, kể cả đoạn văn dài"),
+        x if x >= 75.0 => crate::i18n::t("Chữ đoạn văn (từ 18px, hoặc 14px đậm)"),
+        x if x >= 60.0 => crate::i18n::t("Chữ nội dung từ 24px, hoặc 16px đậm"),
+        x if x >= 45.0 => crate::i18n::t("Tiêu đề lớn (từ 36px, hoặc 24px đậm)"),
+        x if x >= 30.0 => crate::i18n::t("Chữ phụ, nhãn, biểu tượng"),
+        x if x >= 15.0 => crate::i18n::t("Chỉ đường viền, vật trang trí"),
+        _ => crate::i18n::t("Không đủ để đọc"),
+    }
+}
+
+/// Android XML: `#AARRGGBB` (alpha first), upper case.
+pub fn fmt_android(c: Rgba) -> String {
+    let [r, g, b, a] = c.to_u8();
+    format!("#{a:02X}{r:02X}{g:02X}{b:02X}")
+}
+
+/// Flutter and Jetpack Compose: `Color(0xAARRGGBB)`.
+pub fn fmt_flutter(c: Rgba) -> String {
+    let [r, g, b, a] = c.to_u8();
+    format!("Color(0x{a:02X}{r:02X}{g:02X}{b:02X})")
+}
+
+/// SwiftUI: `Color(red: 0.118, green: 0.565, blue: 1)`, with `opacity:` when see-through.
+pub fn fmt_swiftui(c: Rgba) -> String {
+    let q = c.quantized();
+    let body = format!("red: {}, green: {}, blue: {}", num(q.r, 3), num(q.g, 3), num(q.b, 3));
+    if q.a < 1.0 { format!("Color({body}, opacity: {})", alpha_str(q.a)) } else { format!("Color({body})") }
 }
 
 /// The colour nearest to `fg` (smallest OKLCH lightness change, same hue and chroma where sRGB
@@ -829,7 +904,12 @@ pub fn sorted_stops(stops: &[Stop]) -> Vec<Stop> {
 
 /// The gradient's colour at `t` (0..=100 %), mixed in premultiplied sRGB as browsers do.
 pub fn grad_at(stops: &[Stop], t: f64) -> Rgba {
-    let s = sorted_stops(stops);
+    grad_at_sorted(&sorted_stops(stops), t)
+}
+
+/// [`grad_at`] for stops already in position order (no copy and sort per call: the preview
+/// texture asks for every one of its pixels).
+fn grad_at_sorted(s: &[Stop], t: f64) -> Rgba {
     let (Some(first), Some(last)) = (s.first(), s.last()) else { return Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } };
     if t <= first.pos {
         return first.color;
@@ -1807,11 +1887,20 @@ impl State {
         if let Some(n) = name_of(c) {
             rows.push((t("Tên CSS"), n.to_string()));
         }
+        // Code for app platforms (alpha first on Android and Flutter / Compose).
+        rows.push(("Android", fmt_android(c)));
+        rows.push(("Flutter", fmt_flutter(c)));
+        rows.push(("SwiftUI", fmt_swiftui(c)));
         for (label, value) in rows {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
-                let (lr, _) = ui.allocate_exact_size(vec2(64.0, 30.0), Sense::hover());
+                let (lr, lresp) = ui.allocate_exact_size(vec2(64.0, 30.0), Sense::hover());
                 ui.painter().text(pos2(lr.left(), lr.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::new(11.5, crate::theme::semibold()), p.fg3);
+                match label {
+                    "Android" => drop(lresp.on_hover_text(t("Tài nguyên XML của Android: #AARRGGBB, độ trong suốt đứng đầu"))),
+                    "Flutter" => drop(lresp.on_hover_text("Flutter / Jetpack Compose")),
+                    _ => {}
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                         copy(ui, value.clone());
@@ -1919,6 +2008,21 @@ impl State {
             }
         });
         ui.label(small(t("Chữ lớn: từ 18pt (24px), hoặc 14pt (18.66px) đậm."), p));
+        // APCA: the perceptual contrast proposed for WCAG 3, signed by polarity.
+        let lc = apca(fg, bg);
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(24.0);
+            let col = match lc.abs() {
+                x if x >= 60.0 => kit::GREEN,
+                x if x >= 45.0 => AMBER,
+                _ => kit::RED,
+            };
+            crate::icons::show(ui, if lc.abs() >= 45.0 { "check" } else { "alert" }, 13.0, col);
+            ui.label(RichText::new(format!("APCA Lc {}", num(lc, 1))).family(crate::theme::semibold()).size(13.0).color(p.fg))
+                .on_hover_text(t("Độ tương phản APCA (dự thảo WCAG 3): dương là chữ tối trên nền sáng, âm là chữ sáng trên nền tối. Lc 75 cho đoạn văn, 60 cho chữ nội dung, 45 cho tiêu đề lớn, 30 cho chữ phụ."));
+            ui.label(small(apca_use(lc), p));
+        });
 
         if ratio >= 7.0 {
             ui.add_space(4.0);
@@ -2172,10 +2276,11 @@ impl State {
         }
         let (w, hh) = (size.x.max(1.0) as f64, size.y.max(1.0) as f64);
         let mut px = Vec::with_capacity(tw * th * 4);
+        let sorted = sorted_stops(&self.grad_stops);
         for y in 0..th {
             for x in 0..tw {
                 let (fx, fy) = ((x as f64 + 0.5) * w / tw as f64, (y as f64 + 0.5) * hh / th as f64);
-                px.extend_from_slice(&grad_at(&self.grad_stops, grad_t(self.grad_kind, self.grad_angle, w, hh, fx, fy)).to_u8());
+                px.extend_from_slice(&grad_at_sorted(&sorted, grad_t(self.grad_kind, self.grad_angle, w, hh, fx, fy)).to_u8());
             }
         }
         let img = egui::ColorImage::from_rgba_unmultiplied([tw, th], &px);
@@ -3055,6 +3160,39 @@ mod tests {
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.gradient, s.gradient);
         assert_eq!(default_stops(rgb(0x3b, 0x82, 0xf6)).len(), 2);
+    }
+
+    #[test]
+    fn apca_known_values() {
+        // Reference values of the APCA-W3 0.0.98G-4g calculator.
+        assert!(close(apca(BLACK, WHITE), 106.04, 0.05), "{}", apca(BLACK, WHITE));
+        assert!(close(apca(WHITE, BLACK), -107.88, 0.05), "{}", apca(WHITE, BLACK));
+        assert!(close(apca(rgb(0x88, 0x88, 0x88), WHITE), 63.06, 0.1), "{}", apca(rgb(0x88, 0x88, 0x88), WHITE));
+        assert!(apca(WHITE, rgb(0x88, 0x88, 0x88)) < -45.0);
+        assert_eq!(apca(WHITE, WHITE), 0.0);
+        assert_eq!(apca(rgb(0x77, 0x77, 0x77), rgb(0x78, 0x78, 0x78)), 0.0);
+        // See-through text is composited first: transparent text has no contrast.
+        assert_eq!(apca(BLACK.with_alpha(0.0), WHITE), 0.0);
+        assert_eq!(apca_use(-95.0), apca_use(95.0));
+    }
+
+    #[test]
+    fn platform_formats_round_trip() {
+        let c = rgb(30, 144, 255);
+        assert_eq!(fmt_android(c), "#FF1E90FF");
+        assert_eq!(fmt_flutter(c.with_alpha(128.0 / 255.0)), "Color(0x801E90FF)");
+        assert_eq!(fmt_swiftui(c), "Color(red: 0.118, green: 0.565, blue: 1)");
+        assert_eq!(fmt_swiftui(BLACK.with_alpha(0.5)), "Color(red: 0, green: 0, blue: 0, opacity: 0.502)");
+        for s in SAMPLES {
+            let c = Rgba::from_u8(s[0], s[1], s[2], s[3]);
+            assert_eq!(parse(&fmt_flutter(c)).unwrap().to_u8(), s, "{}", fmt_flutter(c));
+        }
+        assert_eq!(parse("0x1e90ff").unwrap().to_u8(), [30, 144, 255, 255]);
+        assert_eq!(parse("0x801E90FF").unwrap().to_u8(), [30, 144, 255, 128]);
+        assert_eq!(parse("const Color(0xFF1E90FF),").unwrap().to_u8(), [30, 144, 255, 255]);
+        assert!(parse("0x12345").is_none() && parse("Color(0xzz1E90FF)").is_none() && parse("color()").is_none());
+        // Multibyte text after 0x never panics.
+        assert!(parse("0xé123456").is_none());
     }
 
     #[test]
