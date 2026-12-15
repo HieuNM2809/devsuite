@@ -2392,6 +2392,12 @@ impl Yp {
 /// scalars, | and > blocks, comments. Anchors, aliases, tags, several documents, complex keys
 /// and multi-line plain scalars are reported as not supported.
 pub fn parse_yaml(src: &str) -> Result<J, FmtError> {
+    let (ls, starts) = yaml_lines(src);
+    Yp { ls, i: 0, starts, depth: 0 }.document()
+}
+
+/// The lines of a YAML text and the char offset each starts at.
+fn yaml_lines(src: &str) -> (Vec<YLine>, Vec<usize>) {
     // The error index counts in the text as given, BOM included.
     let bom = src.chars().take_while(|&c| c == '\u{feff}').count();
     let src = src.trim_start_matches('\u{feff}');
@@ -2405,21 +2411,56 @@ pub fn parse_yaml(src: &str) -> Result<J, FmtError> {
         let ind = raw.chars().take_while(|&c| c == ' ').count();
         ls.push(YLine { no: k + 1, ind, text: raw[ind..].to_string() });
     }
-    let mut y = Yp { ls, i: 0, starts, depth: 0 };
-    y.prepare()?;
-    y.skip();
-    if y.i >= y.ls.len() {
-        return Ok(J::Null);
+    (ls, starts)
+}
+
+impl Yp {
+    /// Reads the lines as one document.
+    fn document(mut self) -> Result<J, FmtError> {
+        self.prepare()?;
+        self.skip();
+        if self.i >= self.ls.len() {
+            return Ok(J::Null);
+        }
+        let ind = self.ls[self.i].ind;
+        let v = self.node(ind)?;
+        self.skip();
+        if self.i < self.ls.len() {
+            self.no_tab()?;
+            let l = &self.ls[self.i];
+            return Err(self.err(l.no, l.ind + 1, t("Thụt lề không đúng")));
+        }
+        Ok(v)
     }
-    let ind = y.ls[y.i].ind;
-    let v = y.node(ind)?;
-    y.skip();
-    if y.i < y.ls.len() {
-        y.no_tab()?;
-        let l = &y.ls[y.i];
-        return Err(y.err(l.no, l.ind + 1, t("Thụt lề không đúng")));
+}
+
+/// Like `parse_yaml`, but a stream of several documents ("---" between them, as in Kubernetes
+/// manifests) becomes a JSON list with one item per document. One document reads as itself.
+pub fn parse_yaml_stream(src: &str) -> Result<J, FmtError> {
+    let (ls, starts) = yaml_lines(src);
+    // Split at "---" and "..." in column 1; the marker lines stay with their document, where
+    // `prepare` clears them (and reports "--- value" as before).
+    let mut docs: Vec<(bool, Vec<YLine>)> = vec![(false, Vec::new())];
+    for l in ls {
+        let tt = l.text.trim_end();
+        let start = l.ind == 0 && (tt == "---" || tt.starts_with("--- ") || tt.starts_with("---\t"));
+        let end = l.ind == 0 && tt == "...";
+        if start {
+            docs.push((true, vec![l]));
+        } else if end {
+            docs.last_mut().unwrap().1.push(l);
+            docs.push((false, Vec::new()));
+        } else {
+            docs.last_mut().unwrap().1.push(l);
+        }
     }
-    Ok(v)
+    // A document is there when a "---" opened it or it has content.
+    docs.retain(|(explicit, ls)| *explicit || ls.iter().any(|l| !insignificant(&l.text) && !(l.ind == 0 && l.text.trim_end() == "...")));
+    if docs.len() <= 1 {
+        let ls = docs.pop().map(|d| d.1).unwrap_or_default();
+        return Yp { ls, i: 0, starts, depth: 0 }.document();
+    }
+    docs.into_iter().map(|(_, ls)| Yp { ls, i: 0, starts: starts.clone(), depth: 0 }.document()).collect::<Result<Vec<_>, _>>().map(J::Arr)
 }
 
 fn yaml_needs_quote(s: &str) -> bool {
@@ -2525,6 +2566,15 @@ pub fn to_yaml_with(v: &J, step: usize) -> String {
     yaml_node(v, 0, step.max(1), &mut out);
     out.push('\n');
     out
+}
+
+/// YAML for a value; with `docs`, a top-level list is written as a stream of documents, one per
+/// item, with "---" between them (what `parse_yaml_stream` reads back).
+pub fn to_yaml_docs(v: &J, step: usize, docs: bool) -> String {
+    match v {
+        J::Arr(a) if docs && !a.is_empty() => a.iter().map(|x| to_yaml_with(x, step)).collect::<Vec<_>>().join("---\n"),
+        _ => to_yaml_with(v, step),
+    }
 }
 
 /// The YAML indentation for an indent option: YAML has no tabs, so a tab means 2.
@@ -3538,6 +3588,10 @@ pub struct Opts {
     pub json_min: bool,
     /// The converters write every object's keys in order.
     pub sort_keys: bool,
+    /// JSON → YAML: a top-level list becomes one document per item ("---" between them).
+    pub yaml_docs: bool,
+    /// A paste into an empty input switches to the mode the text looks like.
+    pub auto_detect: bool,
 }
 
 impl Default for Opts {
@@ -3558,6 +3612,8 @@ impl Default for Opts {
             toml_dir: Dir::A2B,
             json_min: false,
             sort_keys: false,
+            yaml_docs: false,
+            auto_detect: true,
         }
     }
 }
@@ -3635,8 +3691,8 @@ pub fn run(src: &str, o: &Opts) -> Result<String, FmtError> {
             if o.css_min { css_minify(src) } else { css_pretty(src, ind) }
         }
         Fmt::Yaml => match o.yaml_dir {
-            Dir::A2B => json(parse_yaml(src)),
-            Dir::B2A => conv(parse_json(src)).map(|v| to_yaml_with(&v, yaml_step(ind))),
+            Dir::A2B => json(parse_yaml_stream(src)),
+            Dir::B2A => conv(parse_json(src)).map(|v| to_yaml_docs(&v, yaml_step(ind), o.yaml_docs)),
         },
         Fmt::Query => match o.qs_dir {
             Dir::A2B => json(qs_parse(src)),
@@ -3797,6 +3853,23 @@ pub fn detect(src: &str, cur: &Opts) -> Option<Opts> {
     None
 }
 
+/// The mode for a paste into an input that was blank: what the pasted text looks like, when the
+/// option is on and that differs from the current mode.
+pub fn paste_mode(was_blank: bool, after: &str, cur: &Opts) -> Option<Opts> {
+    if !cur.auto_detect || !was_blank || after.trim().is_empty() {
+        return None;
+    }
+    detect(after, cur).filter(|o| o != cur)
+}
+
+/// How the output's size differs from the input's, in whole percent (-42: 42 % smaller).
+pub fn size_delta_pct(input: usize, output: usize) -> Option<i64> {
+    if input == 0 {
+        return None;
+    }
+    Some(((output as f64 - input as f64) / input as f64 * 100.0).round() as i64)
+}
+
 /// The line of an error for showing under it: at most `width` chars around the column (a
 /// minified file is one long line), tabs as one space, with "…" where it was cut; and how many
 /// chars in the caret goes.
@@ -3896,6 +3969,8 @@ pub struct State {
     undo_input: Option<String>,
     /// The line of the current error, cut around the column, and where its caret goes.
     excerpt: Option<(String, usize)>,
+    /// Text was just pasted into a blank input (see `paste_mode`).
+    pasted: bool,
 }
 
 /// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
@@ -3966,6 +4041,7 @@ impl Default for State {
             files: None,
             undo_input: None,
             excerpt: None,
+            pasted: false,
         }
     }
 }
@@ -4135,7 +4211,15 @@ impl State {
         }
         let job = Job { gen: self.gen, src: self.input.clone(), opts: self.opts, ctx: ctx.clone() };
         self.pending = true;
-        let _ = self.worker().send(job);
+        if self.worker().send(job).is_err() {
+            // The worker thread could not start or is gone: say so instead of spinning forever,
+            // and start a new one on the next edit.
+            self.tx = None;
+            self.rx = None;
+            self.pending = false;
+            self.excerpt = None;
+            self.error = Some(FmtError { line: 1, col: 1, index: 0, msg: t("Không chạy được bộ định dạng, hãy thử sửa đầu vào lần nữa").to_string() });
+        }
     }
 
     fn copy_output(&self, ctx: &egui::Context) {
@@ -4243,6 +4327,12 @@ impl State {
         }
         self.toolbar(ui, p);
         self.panes(ui, p);
+        if std::mem::take(&mut self.pasted) {
+            if let Some(o) = paste_mode(true, &self.input, &self.opts) {
+                self.opts = o;
+                kit::toast(&ctx, kit::Kind::Info, tf(format!("Đã tự chuyển sang {} theo nội dung vừa dán", fmt_name(&o))));
+            }
+        }
         self.kick(&ctx);
         if self.opts != self.saved {
             save_opts(&self.opts);
@@ -4263,9 +4353,10 @@ impl State {
                 }
                 kit::tb_sep(ui, p);
                 let has_out = self.has_output();
-                if ui.add_enabled_ui(!self.input.trim().is_empty(), |ui| kit::btn(ui, p, "search", t("Nhận dạng"))).inner.on_hover_text(t("Chọn chế độ theo nội dung đầu vào (Ctrl+Shift+F)")).clicked() {
+                if ui.add_enabled_ui(!self.input.trim().is_empty(), |ui| kit::btn(ui, p, "search", t("Nhận dạng"))).inner.on_hover_text(t("Chọn chế độ theo nội dung đầu vào (Ctrl+Shift+F)")).on_disabled_hover_text(t("Đầu vào đang trống")).clicked() {
                     self.detect_mode(&ctx);
                 }
+                ui.checkbox(&mut self.opts.auto_detect, t("Tự nhận dạng khi dán")).on_hover_text(t("Dán vào ô đầu vào trống sẽ tự chọn chế độ theo nội dung"));
                 if kit::btn(ui, p, "snippet", t("Ví dụ")).on_hover_text(t("Nạp một đoạn mẫu cho chế độ này")).clicked() {
                     self.replace_input(sample(&self.opts).to_string());
                     self.file_name = None;
@@ -4274,10 +4365,10 @@ impl State {
                     Fmt::Yaml | Fmt::Query | Fmt::Toml => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
                     Fmt::Markup | Fmt::Css | Fmt::Sql => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
                 };
-                if ui.add_enabled_ui(has_out, |ui| kit::btn(ui, p, "swap", t("Đảo"))).inner.on_hover_text(swap_tip).clicked() {
+                if ui.add_enabled_ui(has_out, |ui| kit::btn(ui, p, "swap", t("Đảo"))).inner.on_hover_text(swap_tip).on_disabled_hover_text(t("Chưa có kết quả để đảo")).clicked() {
                     self.swap();
                 }
-                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "x", t("Xoá"))).inner.on_hover_text(t("Xoá ô đầu vào (Ctrl+Z để hoàn tác)")).clicked() {
+                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "x", t("Xoá"))).inner.on_hover_text(t("Xoá ô đầu vào (Ctrl+Z để hoàn tác)")).on_disabled_hover_text(t("Đầu vào đang trống")).clicked() {
                     self.replace_input(String::new());
                     self.file_name = None;
                 }
@@ -4286,10 +4377,10 @@ impl State {
                 }
                 kit::tb_sep(ui, p);
                 let busy = self.files.is_some();
-                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", t("Mở tệp…"))).inner.on_hover_text(t("Mở tệp vào ô đầu vào, hoặc kéo thả tệp vào cửa sổ; chế độ theo đuôi tệp (Ctrl+O)")).clicked() {
+                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", t("Mở tệp…"))).inner.on_hover_text(t("Mở tệp vào ô đầu vào, hoặc kéo thả tệp vào cửa sổ; chế độ theo đuôi tệp (Ctrl+O)")).on_disabled_hover_text(t("Đang mở hoặc lưu một tệp")).clicked() {
                     self.open_file(&ctx, None);
                 }
-                if ui.add_enabled_ui(!busy && has_out, |ui| kit::btn(ui, p, "save", t("Lưu kết quả…"))).inner.on_hover_text(t("Lưu kết quả ra tệp (Ctrl+S)")).clicked() {
+                if ui.add_enabled_ui(!busy && has_out, |ui| kit::btn(ui, p, "save", t("Lưu kết quả…"))).inner.on_hover_text(t("Lưu kết quả ra tệp (Ctrl+S)")).on_disabled_hover_text(if busy { t("Đang mở hoặc lưu một tệp") } else { t("Chưa có kết quả để lưu") }).clicked() {
                     self.save_file(&ctx);
                 }
                 kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
@@ -4363,7 +4454,11 @@ impl State {
                     }
                 }
                 self.sort_check(ui);
-                small(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích"));
+                if self.opts.yaml_dir == Dir::B2A {
+                    ui.checkbox(&mut self.opts.yaml_docs, t("Mảng → nhiều tài liệu (---)")).on_hover_text(t("Mỗi phần tử của mảng gốc thành một tài liệu YAML, ngăn bằng ---, như tệp manifest Kubernetes"));
+                } else {
+                    small(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích; nhiều tài liệu --- thành mảng"));
+                }
             }
             Fmt::Toml => {
                 kit::seg(ui, p, &mut o.toml_dir, &[(Dir::A2B, "TOML → JSON"), (Dir::B2A, "JSON → TOML")]);
@@ -4464,7 +4559,8 @@ impl State {
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let size = inner.available_size();
-        egui::ScrollArea::both().id_salt("tb-format-in").auto_shrink(false).show(&mut inner, |ui| {
+        let was_blank = self.input.trim().is_empty();
+        let resp = egui::ScrollArea::both().id_salt("tb-format-in").auto_shrink(false).show(&mut inner, |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut self.input)
                     .id(id)
@@ -4474,8 +4570,12 @@ impl State {
                     .min_size(size - egui::vec2(12.0, 12.0))
                     .hint_text(t("Dán hoặc gõ mã vào đây…"))
                     .layouter(&mut lay),
-            );
+            )
         });
+        // A paste into the blank input picks the mode (see `paste_mode`, run in `ui`).
+        if was_blank && resp.inner.changed() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+            self.pasted = true;
+        }
     }
 
     fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
@@ -4484,12 +4584,13 @@ impl State {
         let lines = self.output.lines().count();
         let chars = self.output.chars().count();
         let (pending, ms) = (self.pending, self.ms);
+        let (in_bytes, out_bytes) = (self.input.len(), self.output.len());
         let mut copy = false;
         let mut show_diff = self.show_diff;
         let title = if show_diff { t("Khác biệt") } else { t("Kết quả") };
         let body = Self::pane_frame(ui, p, rect, title, if show_diff { syntax::Lang::Diff } else { lang }, |ui| {
             ui.add_enabled_ui(ok, |ui| {
-                if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).clicked() {
+                if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).on_disabled_hover_text(t("Chưa có kết quả để sao chép")).clicked() {
                     copy = true;
                 }
             });
@@ -4500,6 +4601,12 @@ impl State {
                 ui.add(egui::Spinner::new().size(13.0).color(p.accent));
             } else if ok {
                 ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự · {ms:.1} ms"))).size(11.5).color(p.fg3));
+                // How much smaller (or bigger) the output is than the input.
+                if let Some(pct) = size_delta_pct(in_bytes, out_bytes).filter(|&x| x != 0) {
+                    let txt = format!("{}{}%", if pct < 0 { "−" } else { "+" }, pct.abs());
+                    let col = if pct < 0 { crate::theme::readable(kit::GREEN, p.bg, p.fg, 4.5) } else { p.fg3 };
+                    ui.label(RichText::new(txt).size(11.5).color(col)).on_hover_text(tf(format!("Kích thước: {} → {}", crate::tb_json::human_bytes(in_bytes), crate::tb_json::human_bytes(out_bytes))));
+                }
             }
         });
         self.show_diff = show_diff;
@@ -5269,6 +5376,57 @@ a: 1"), Some("YAML → JSON"));
         assert_eq!(s.chars().nth(caret), long.chars().nth(999));
         // Wide characters count as one.
         assert_eq!(error_excerpt("é😀x", &e(1, 3), 80), Some(("é😀x".into(), 2)));
+    }
+
+    #[test]
+    fn yaml_streams_become_lists_and_lists_become_streams() {
+        let n = |x: &str| J::Num(x.into());
+        let obj = |k: &str, v: J| J::Obj(vec![(k.into(), v)]);
+        // Kubernetes style: "---" between documents, a comment before the first.
+        let src = "# manifests\n---\na: 1\n---\nb: 2\n...\n---\n- x\n";
+        assert_eq!(parse_yaml_stream(src).unwrap(), J::Arr(vec![obj("a", n("1")), obj("b", n("2")), J::Arr(vec![J::Str("x".into())])]));
+        // One document (with or without markers) reads as itself; an empty "---" is a null.
+        assert_eq!(parse_yaml_stream("---\na: 1\n...\n").unwrap(), obj("a", n("1")));
+        assert_eq!(parse_yaml_stream("a: 1\n---\n").unwrap(), J::Arr(vec![obj("a", n("1")), J::Null]));
+        assert_eq!(parse_yaml_stream("").unwrap(), J::Null);
+        // A bare document after "..." starts a new one.
+        assert_eq!(parse_yaml_stream("a: 1\n...\nb: 2\n").unwrap(), J::Arr(vec![obj("a", n("1")), obj("b", n("2"))]));
+        // Errors keep their place in the whole text.
+        let e = parse_yaml_stream("a: 1\n---\nb: [1,\n").unwrap_err();
+        assert_eq!(e.line, 3);
+        assert_eq!(e.index, "a: 1\n---\n".len() + e.col - 1);
+        assert_eq!(parse_yaml_stream("a: 1\n--- x\n").unwrap_err().line, 2);
+        // parse_yaml itself still reads one document.
+        assert!(parse_yaml("a: 1\n---\nb: 2\n").is_err());
+        // JSON → YAML: a list as documents, and back through run().
+        let v = parse_json(r#"[{"kind":"A"},{"kind":"B","m":[1]}]"#).unwrap();
+        assert_eq!(to_yaml_docs(&v, 2, true), "kind: A\n---\nkind: B\nm:\n  - 1\n");
+        assert_eq!(to_yaml_docs(&v, 2, false), to_yaml_with(&v, 2));
+        assert_eq!(to_yaml_docs(&J::Arr(vec![]), 2, true), "[]\n");
+        let o = Opts { fmt: Fmt::Yaml, yaml_dir: Dir::B2A, yaml_docs: true, ..Opts::default() };
+        let y = run(r#"[{"kind":"A"},{"kind":"B"}]"#, &o).unwrap();
+        let back = run(&y, &Opts { yaml_dir: Dir::A2B, json_min: true, ..o }).unwrap();
+        assert_eq!(back, "[{\"kind\":\"A\"},{\"kind\":\"B\"}]\n");
+        // Old settings files: the new options take their defaults.
+        let old = parse_opts("{\"fmt\":\"Yaml\"}").unwrap();
+        assert!(!old.yaml_docs && old.auto_detect);
+    }
+
+    #[test]
+    fn pasting_into_a_blank_input_picks_the_mode_and_sizes_compare() {
+        let cur = Opts::default();
+        let got = paste_mode(true, "name: x\nlist:\n  - 1\n", &cur).unwrap();
+        assert_eq!((got.fmt, got.yaml_dir), (Fmt::Yaml, Dir::A2B));
+        // Not when the input had text, the paste is blank, the mode is already right or the option is off.
+        assert!(paste_mode(false, "name: x\n", &cur).is_none());
+        assert!(paste_mode(true, "  \n", &cur).is_none());
+        assert!(paste_mode(true, "select 1", &cur).is_none());
+        assert!(paste_mode(true, "just words", &cur).is_none());
+        assert!(paste_mode(true, "name: x\n", &Opts { auto_detect: false, ..cur }).is_none());
+        assert_eq!(size_delta_pct(200, 116), Some(-42));
+        assert_eq!(size_delta_pct(100, 115), Some(15));
+        assert_eq!(size_delta_pct(3, 3), Some(0));
+        assert_eq!(size_delta_pct(0, 10), None);
     }
 
     #[test]
