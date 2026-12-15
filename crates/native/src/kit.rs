@@ -256,11 +256,93 @@ pub fn empty_state(ui: &mut egui::Ui, p: &Palette, icon: &str, title: impl Into<
         icons::paint(ui, r, icon, 30.0, p.accent);
         ui.add_space(14.0);
         ui.label(title);
-        ui.add_space(4.0);
-        ui.label(RichText::new(help).color(p.fg2));
+        // No empty line (and its spacing) when there is no help.
+        if !help.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(help).color(p.fg2));
+        }
         ui.add_space(12.0);
         add(ui);
     });
+}
+
+/// A row of widgets centred in the width left, for the actions of `empty_state` (whose `add`
+/// runs in a centred column, where a plain `ui.horizontal` sits at the left edge). The row's
+/// width is measured as it is drawn and remembered, so no width has to be guessed; a frame whose
+/// width changed is redrawn at once (`request_discard`), so it never shows off centre.
+#[allow(dead_code)] // New: for tools' empty states, which centre their rows by guessed widths.
+pub fn centered_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let id = ui.next_auto_id().with("kit-centered-row");
+    let last = ui.data(|d| d.get_temp::<f32>(id));
+    let sizing = ui.is_sizing_pass();
+    ui.horizontal(|ui| {
+        let pad = if sizing { 0.0 } else { centered_pad(ui.available_width(), last) };
+        ui.add_space(pad);
+        let start = ui.cursor().left();
+        let r = add(ui);
+        let w = (ui.min_rect().right() - start).max(0.0);
+        let changed = match last {
+            Some(l) => (l - w).abs() > 0.5,
+            None => true,
+        };
+        if changed && !sizing {
+            ui.data_mut(|d| d.insert_temp(id, w));
+            ui.ctx().request_discard("kit::centered_row measured its width");
+        }
+        r
+    })
+    .inner
+}
+
+/// The space before a row `content` wide (None: not measured yet) so it sits in the middle of
+/// `avail`: never negative (a row wider than the room starts at the left edge, like any row).
+fn centered_pad(avail: f32, content: Option<f32>) -> f32 {
+    match content {
+        Some(w) if avail.is_finite() && w.is_finite() => ((avail - w) / 2.0).max(0.0),
+        _ => 0.0,
+    }
+}
+
+/// The padding inside a `card`, its border and corner radius.
+const CARD_PAD: f32 = 12.0;
+const CARD_RADIUS: u8 = 8;
+/// A card's width when the room is unbounded (in a sizing pass, an auto-sized area).
+const CARD_FALLBACK_W: f32 = 420.0;
+
+/// A bordered card (`p.bg2`, 1 px border, 8 px corners, 12 px padding) whose body is always laid
+/// out top to bottom: a plain `egui::Frame` inside `ui.horizontal` or a toolbar row inherits the
+/// row's layout, so its body went beside its title instead of under it. `width`: None fills the
+/// width left, Some(w) takes w (never more than is left), so cards can sit side by side in a row.
+#[allow(dead_code)] // New: the shared form of the cards most tools draw for themselves.
+pub fn card<R>(ui: &mut egui::Ui, p: &Palette, width: Option<f32>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let inner = card_inner_width(ui.available_width(), width, CARD_PAD);
+    egui::Frame::new()
+        .fill(p.bg2)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CARD_RADIUS)
+        .inner_margin(egui::Margin::same(CARD_PAD as i8))
+        .show(ui, |ui| {
+            ui.set_width(inner);
+            ui.vertical(|ui| {
+                ui.set_width(inner);
+                add(ui)
+            })
+            .inner
+        })
+        .inner
+}
+
+/// The content width of a card with `pad` padding and a 1 px border, in `avail` (the width left)
+/// for the wanted outer width `want` (None: all of `avail`). Never negative, never more than
+/// `avail`, and `CARD_FALLBACK_W` (or `want`) when `avail` is unbounded.
+fn card_inner_width(avail: f32, want: Option<f32>, pad: f32) -> f32 {
+    let outer = match (avail.is_finite(), want) {
+        (true, Some(w)) => w.min(avail),
+        (true, None) => avail,
+        (false, Some(w)) if w.is_finite() => w,
+        (false, _) => CARD_FALLBACK_W,
+    };
+    (outer - 2.0 * (pad + 1.0)).max(0.0)
 }
 
 // ---------- toasts ----------
@@ -563,7 +645,9 @@ pub fn loading(ui: &mut egui::Ui, p: &Palette, text: &str) {
             ui.set_width(ui.available_width().min(420.0));
             ui.horizontal(|ui| {
                 spinner(ui, 14.0, p.accent);
-                ui.label(RichText::new(text).color(p.fg2));
+                // Wraps inside the card: a row label does not wrap by itself, so a long message
+                // ("Đang gửi request… 12 s") ran out of a narrow card and was clipped.
+                ui.add(egui::Label::new(RichText::new(text).color(p.fg2)).wrap().selectable(false));
             });
             ui.add_space(8.0);
             skeleton(ui, p, 5);
@@ -944,7 +1028,14 @@ pub fn flat_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui
 
 /// `.badge`: a small rounded count.
 pub fn badge(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
-    egui::Frame::new().fill(p.bg3).corner_radius(9).inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| ui.label(RichText::new(text).size(11.0).color(p.fg2))).response
+    // Kept on one line: in a narrow column (a vertical layout wraps labels) a badge broke into a
+    // tall pill one word wide. Not selectable, so a drag over it does not start a text selection.
+    egui::Frame::new()
+        .fill(p.bg3)
+        .corner_radius(9)
+        .inner_margin(egui::Margin::symmetric(6, 0))
+        .show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).size(11.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend).selectable(false)))
+        .response
 }
 
 /// An outlined button with an optional leading icon: the fill fades in on hover, the border takes
@@ -996,6 +1087,12 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
     let inset = 3.0;
     let measure = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), p.fg).size().x);
     let texts: Vec<f32> = items.iter().map(|t| measure(t)).collect();
+    // A control wider than its room (a narrow pane, a crowded toolbar row) shrinks to the room and
+    // cuts its labels with "…" (full text on hover), instead of being clipped at the right edge.
+    let fill = fill.or_else(|| {
+        let natural = texts.iter().map(|t| t + padx).sum::<f32>() + inset * 2.0;
+        seg_shrink(natural, seg_room(ui), items.len())
+    });
     let (widths, total) = match fill {
         // Exactly the requested width, whatever the labels need.
         Some(total) => (fill_widths(&texts, total - inset * 2.0, padx), total.max(0.0)),
@@ -1051,6 +1148,32 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
 
 /// The smallest padding a segmented cell keeps around its label (the natural one is 22–26 px).
 const SEG_MIN_PAD: f32 = 10.0;
+/// The narrowest a cell gets when a segmented control shrinks: room for a letter or two and "…".
+const SEG_CELL_MIN: f32 = SEG_MIN_PAD + 22.0;
+
+/// The width a segmented control may take where it is drawn: the rest of the row, or a whole line
+/// in a wrapping row (where it moves to the next line first). None in a sizing pass, whose room
+/// is not the real one.
+fn seg_room(ui: &egui::Ui) -> Option<f32> {
+    if ui.is_sizing_pass() {
+        return None;
+    }
+    let l = ui.layout();
+    Some(if l.is_horizontal() && l.main_wrap() { ui.max_rect().width() } else { ui.available_width() })
+}
+
+/// The width a segmented control `natural` wide with `n` items shrinks to in `room`, or None when
+/// it fits (or the room is unknown or unbounded). Never under `SEG_CELL_MIN` a cell: in a row
+/// with almost no room left it overflows a little rather than turn into a row of "…".
+fn seg_shrink(natural: f32, room: Option<f32>, n: usize) -> Option<f32> {
+    let room = room.filter(|r| r.is_finite())?;
+    if n == 0 || natural <= room + 0.5 {
+        return None;
+    }
+    let floor = n as f32 * SEG_CELL_MIN + 6.0;
+    let w = room.max(floor);
+    (w < natural).then_some(w)
+}
 
 /// The cell widths of a segmented control that must fill exactly `avail` (its width less the
 /// track's inset), for labels `texts` wide and the natural padding `padx`. Always sums to `avail`
@@ -1474,6 +1597,48 @@ mod tests {
         // A panel narrower than the indent gives no room, not a negative one.
         assert_eq!(tree_row_room(-10.0, 50.0, 0.0), (0.0, false));
         assert_eq!(tree_row_room(-10.0, 0.0, 20.0).0, 0.0);
+    }
+
+    #[test]
+    fn centered_rows_sit_in_the_middle() {
+        assert_eq!(centered_pad(300.0, Some(100.0)), 100.0);
+        // Not measured yet: drawn from the left once, then centred.
+        assert_eq!(centered_pad(300.0, None), 0.0);
+        // Wider than the room: from the left edge, never a negative space.
+        assert_eq!(centered_pad(100.0, Some(300.0)), 0.0);
+        assert_eq!(centered_pad(f32::INFINITY, Some(10.0)), 0.0);
+        assert_eq!(centered_pad(300.0, Some(f32::NAN)), 0.0);
+    }
+
+    #[test]
+    fn cards_fit_the_room_left() {
+        // Fill: the room less padding and border on both sides.
+        assert_eq!(card_inner_width(500.0, None, 12.0), 474.0);
+        // A fixed width, and never more than is left.
+        assert_eq!(card_inner_width(500.0, Some(200.0), 12.0), 174.0);
+        assert_eq!(card_inner_width(150.0, Some(200.0), 12.0), 124.0);
+        // Narrower than its padding: no room, not a negative one.
+        assert_eq!(card_inner_width(10.0, None, 12.0), 0.0);
+        // Unbounded room: the wanted width, else a sensible card width.
+        assert_eq!(card_inner_width(f32::INFINITY, Some(300.0), 12.0), 274.0);
+        assert_eq!(card_inner_width(f32::INFINITY, None, 12.0), CARD_FALLBACK_W - 26.0);
+        assert_eq!(card_inner_width(f32::NAN, None, 12.0), CARD_FALLBACK_W - 26.0);
+    }
+
+    #[test]
+    fn segmented_controls_shrink_only_when_they_do_not_fit() {
+        assert_eq!(seg_shrink(300.0, Some(400.0), 3), None);
+        // Within half a pixel counts as fitting (rounding of the room).
+        assert_eq!(seg_shrink(300.0, Some(299.6), 3), None);
+        assert_eq!(seg_shrink(300.0, Some(200.0), 3), Some(200.0));
+        // Almost no room: each cell keeps its minimum.
+        assert_eq!(seg_shrink(300.0, Some(50.0), 3), Some(3.0 * SEG_CELL_MIN + 6.0));
+        // Already under that minimum: left as it is.
+        assert_eq!(seg_shrink(90.0, Some(50.0), 3), None);
+        // Unknown or unbounded room, or no items.
+        assert_eq!(seg_shrink(300.0, None, 3), None);
+        assert_eq!(seg_shrink(300.0, Some(f32::INFINITY), 3), None);
+        assert_eq!(seg_shrink(300.0, Some(10.0), 0), None);
     }
 
     #[test]
