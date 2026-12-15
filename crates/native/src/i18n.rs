@@ -8129,6 +8129,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tệp không phải văn bản UTF-8 hoặc UTF-16", "File is not UTF-8 or UTF-16 text"),
             ("Bỏ ngắt dòng (Alt+Z)", "Unwrap lines (Alt+Z)"),
             ("Ngắt dòng dài theo bề rộng khung (Alt+Z)", "Wrap long lines to the panel width (Alt+Z)"),
+            ("Index đang đóng được bỏ qua", "Closed indices are skipped"),
+            ("{label}: lô {k}/{n} lỗi, {left} lô sau không chạy: {e}", "{label}: batch {k}/{n} failed, {left} later batches not run: {e}"),
+            ("Lô {k}/{n}", "Batch {k}/{n}"),
+            ("Xoá {n} request?", "Delete {n} requests?"),
         ])
     })
 }
