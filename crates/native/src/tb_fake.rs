@@ -221,12 +221,16 @@ pub enum Kind {
     Seq,
     /// A character pattern: # digit, @ lower case letter, ^ upper case letter, * letter or digit.
     Pattern,
+    /// The row's person's gender (matches the names).
+    Gender,
+    /// A login name from the row's person ("an.nguyen").
+    Username,
 }
 
 impl Kind {
     /// The type picker's groups, in order.
     pub const GROUPS: &'static [(&'static str, &'static [Kind])] = &[
-        ("Người & liên hệ", &[Kind::NameVi, Kind::NameEn, Kind::Email, Kind::PhoneVn, Kind::AddressVn, Kind::Company]),
+        ("Người & liên hệ", &[Kind::NameVi, Kind::NameEn, Kind::Gender, Kind::Username, Kind::Email, Kind::PhoneVn, Kind::AddressVn, Kind::Company]),
         ("Số", &[Kind::Seq, Kind::Int, Kind::Decimal, Kind::Bool]),
         ("Thời gian", &[Kind::Date, Kind::DateTime]),
         ("Văn bản", &[Kind::Enum, Kind::Pattern, Kind::Lorem, Kind::LoremVi]),
@@ -255,6 +259,8 @@ impl Kind {
             Kind::Color => t("Màu hex"),
             Kind::Seq => t("Số thứ tự"),
             Kind::Pattern => t("Mẫu ký tự"),
+            Kind::Gender => t("Giới tính"),
+            Kind::Username => t("Tên đăng nhập"),
         }
     }
 
@@ -382,6 +388,10 @@ pub enum Gen {
     Color(bool),
     Seq(i64, i64),
     Pattern(Vec<char>),
+    /// 0 Nam / Nữ, 1 male / female, 2 M / F.
+    Gender(u8),
+    /// Ends with the row number when unique.
+    Username { unique: bool },
 }
 
 /// Parses a decimal number into units of 10^-decimals ("12.5" with 2 decimals is 1250).
@@ -445,6 +455,8 @@ pub fn compile_kind_in(c: &Column, loc: Locale) -> Result<Gen, String> {
         Kind::AddressVn => Gen::Address(c.option.min(4)),
         Kind::Company => Gen::Company,
         Kind::Uuid => Gen::Uuid,
+        Kind::Gender => Gen::Gender(c.option.min(2)),
+        Kind::Username => Gen::Username { unique: c.unique },
         Kind::Int => {
             let (lo, hi) = range(c.min.trim().parse().ok(), c.max.trim().parse().ok())?;
             Gen::Int(lo, hi)
@@ -590,6 +602,7 @@ impl Val {
 /// The person behind a row: every name and email column of the row uses the same one.
 #[derive(Clone, Debug)]
 pub struct Person {
+    pub male: bool,
     pub sur: &'static str,
     pub mid: &'static str,
     pub given: &'static str,
@@ -600,6 +613,7 @@ pub struct Person {
 fn person(rng: &mut Rng) -> Person {
     let male = rng.below(2) == 0;
     Person {
+        male,
         sur: rng.pick(VI_SURNAMES),
         mid: rng.pick(if male { VI_MID_MALE } else { VI_MID_FEMALE }),
         given: rng.pick(if male { VI_GIVEN_MALE } else { VI_GIVEN_FEMALE }),
@@ -651,6 +665,23 @@ fn email_of(p: &Person, en: bool, rng: &mut Rng, domain: u8, unique: Option<u64>
         _ => *rng.pick(&["example.com", "example.org"]),
     };
     format!("{local}@{dom}")
+}
+
+/// A login name from the row's person: ascii, lower case, made of the name; with `unique` it
+/// ends with the row number (every other part ends with a letter, so rows never collide).
+fn username_of(p: &Person, en: bool, rng: &mut Rng, unique: Option<u64>) -> String {
+    let (first, last) = if en { (ascii_fold(p.en_first), ascii_fold(p.en_last)) } else { (ascii_fold(p.given), ascii_fold(p.sur)) };
+    let initial = last.chars().next().map(String::from).unwrap_or_default();
+    let mut u = match rng.below(if unique.is_some() { 3 } else { 4 }) {
+        0 => format!("{first}.{last}"),
+        1 => format!("{first}_{last}"),
+        2 => format!("{first}{initial}"),
+        _ => format!("{first}{last}{}", rng.range(1, 999)),
+    };
+    if let Some(row) = unique {
+        u.push_str(&(row + 1).to_string());
+    }
+    u
 }
 
 fn digits(rng: &mut Rng, n: usize) -> String {
@@ -843,6 +874,18 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
             Val::Str(if *upper { s.to_uppercase() } else { s })
         }
         Gen::Pattern(pat) => Val::Str(pattern(rng, pat)),
+        Gen::Gender(style) => Val::Str(
+            match (*style, p.male) {
+                (1, true) => "male",
+                (1, false) => "female",
+                (2, true) => "M",
+                (2, false) => "F",
+                (_, true) => "Nam",
+                (_, false) => "Nữ",
+            }
+            .to_string(),
+        ),
+        Gen::Username { unique } => Val::Str(username_of(p, email_en, rng, unique.then_some(row))),
         Gen::Seq(start, step) => Val::Int((*start as i128 + row as i128 * *step as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64),
     }
 }
@@ -935,6 +978,16 @@ pub struct OutOpts {
 impl Default for OutOpts {
     fn default() -> Self {
         OutOpts { format: Format::Json, table: "users".into(), dialect: Dialect::MySql, create_table: false, delim: Delim::Comma, bom: true }
+    }
+}
+
+impl OutOpts {
+    /// The SQL table name, "data" when left blank (the field may be emptied while typing).
+    pub fn table_name(&self) -> &str {
+        match self.table.trim() {
+            "" => "data",
+            name => name,
+        }
     }
 }
 
@@ -1046,6 +1099,7 @@ fn sql_type(k: Kind, g: &Gen, d: Dialect) -> String {
         Gen::DateTime(..) => ("DATETIME".into(), "TIMESTAMP".into(), "TEXT"),
         Gen::Uuid => ("CHAR(36)".into(), "UUID".into(), "TEXT"),
         Gen::Pattern(p) if p.len() > 255 => ("TEXT".into(), "TEXT".into(), "TEXT"),
+        Gen::Enum(items, false) if items.iter().any(|s| s.chars().count() > 255) => ("TEXT".into(), "TEXT".into(), "TEXT"),
         _ if matches!(k, Kind::Lorem | Kind::LoremVi) => ("TEXT".into(), "TEXT".into(), "TEXT"),
         _ => ("VARCHAR(255)".into(), "VARCHAR(255)".into(), "TEXT"),
     };
@@ -1057,9 +1111,10 @@ fn sql_type(k: Kind, g: &Gen, d: Dialect) -> String {
 }
 
 fn create_table(spec: &Spec, o: &OutOpts, out: &mut String) {
-    let table = sql_ident(o.table.trim(), o.dialect);
+    let table = sql_ident(o.table_name(), o.dialect);
     out.push_str(&format!("CREATE TABLE IF NOT EXISTS {table} (\n"));
-    let pk = spec.gens.iter().position(|g| matches!(g, Gen::Seq(..)));
+    // A sequence with step 0 repeats its number: not a key.
+    let pk = spec.gens.iter().position(|g| matches!(g, Gen::Seq(_, step) if *step != 0));
     for (i, n) in spec.names.iter().enumerate() {
         out.push_str(&format!("  {} {}", sql_col(n, o.dialect), sql_type(spec.kinds[i], &spec.gens[i], o.dialect)));
         if pk == Some(i) && spec.nulls[i] == 0 {
@@ -1131,7 +1186,7 @@ pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &Ato
         _ => {}
     }
     let cols_sql = names.iter().map(|n| sql_col(n, o.dialect)).collect::<Vec<_>>().join(", ");
-    let table = sql_ident(o.table.trim(), o.dialect);
+    let table = sql_ident(o.table_name(), o.dialect);
     for r in 0..rows {
         if r % 512 == 0 {
             if cancel.load(Ordering::Relaxed) {
@@ -1411,39 +1466,39 @@ fn shot() -> bool {
     std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
 }
 
+/// Reads settings text (the app loads through `theme::load_or_keep` and `repair_saved`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_saved(text: &str) -> Option<Saved> {
-    let mut s: Saved = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    s.current.rows = s.current.rows.clamp(1, MAX_ROWS);
-    s.sets.retain(|x| !x.name.trim().is_empty());
-    Some(s)
+    let s: Saved = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    Some(repair_saved(s))
 }
 
-fn load_saved() -> Saved {
+/// Puts a loaded file's values in range (rows, nameless sets).
+fn repair_saved(mut s: Saved) -> Saved {
+    s.current.rows = s.current.rows.clamp(1, MAX_ROWS);
+    s.sets.retain(|x| !x.name.trim().is_empty());
+    s
+}
+
+/// The settings, and whether the file must be left alone (it exists but could not be read or
+/// parsed: a copy `.bad-<ms>` is made and it is not written over in this run), and the problem
+/// to show.
+fn load_saved() -> (Saved, bool, Option<String>) {
     if shot() {
-        return Saved::default();
+        return (Saved::default(), false, None);
     }
-    std::fs::read_to_string(data_path()).ok().and_then(|t| parse_saved(&t)).unwrap_or_default()
+    let k = crate::theme::load_or_keep::<Saved>(&data_path(), true);
+    (repair_saved(k.value), k.blocked, k.problem)
 }
 
 /// Order of saves: a write overtaken by a newer one is dropped, and writes never overlap.
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SAVE_LOCK: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Writes through a temp file of its own (pid + counter), then renames it over `path`.
-fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.file_name().map(|x| x.to_os_string()).unwrap_or_default();
-    name.push(format!(".{}-{}.tmp", std::process::id(), n));
-    let tmp = path.with_file_name(name);
-    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+/// Writes through a temp file and a rename ([`crate::theme::write_atomic`]): a failed write never
+/// leaves half a file behind.
+fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
+    crate::theme::write_atomic(path, text)
 }
 
 /// Writes save number `seq` unless a newer one has already been written.
@@ -1538,6 +1593,8 @@ pub struct State {
     /// The columns (and table name) before the last preset / set load, column delete or clear:
     /// "Hoàn tác" (Ctrl+Z) puts them back.
     undo: Option<(Vec<Column>, String)>,
+    /// The settings file exists but could not be read or parsed: it is never written in this run.
+    keep: bool,
 }
 
 /// What the column-set file threads report. An empty error means the dialog was cancelled.
@@ -1573,6 +1630,7 @@ impl Default for State {
             confirm_set: None,
             confirm_clear: None,
             undo: None,
+            keep: false,
         }
     }
 }
@@ -1582,7 +1640,7 @@ impl Drop for State {
         if let Some(j) = &self.job {
             j.cancel.store(true, Ordering::Relaxed);
         }
-        if self.loaded && self.last_saved.as_ref() != Some(&self.saved) {
+        if self.loaded && !self.keep && self.last_saved.as_ref() != Some(&self.saved) {
             store_saved(&self.saved, true);
         }
     }
@@ -1694,7 +1752,7 @@ impl State {
     }
 
     fn persist(&mut self, ctx: &egui::Context, now: f64) {
-        if self.last_saved.as_ref() == Some(&self.saved) {
+        if self.keep || self.last_saved.as_ref() == Some(&self.saved) {
             self.dirty_at = None;
             return;
         }
@@ -1728,7 +1786,7 @@ impl State {
         }
         let bom = o.format == Format::Csv && self.saved.current.out.bom;
         let name = match o.format {
-            Format::Sql => format!("{}.sql", self.saved.current.out.table.trim().replace(['.', '/', '\\'], "_")),
+            Format::Sql => format!("{}.sql", self.saved.current.out.table_name().replace(['.', '/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")),
             f => format!("data.{}", f.ext()),
         };
         let title = t("Lưu dữ liệu mẫu");
@@ -1777,8 +1835,7 @@ impl State {
             return;
         }
         let sets = if self.saved.sets.is_empty() {
-            let name = self.saved.current.out.table.trim();
-            vec![NamedSet { name: if name.is_empty() { "data".into() } else { name.to_string() }, columns: self.saved.current.columns.clone() }]
+            vec![NamedSet { name: self.saved.current.out.table_name().to_string(), columns: self.saved.current.columns.clone() }]
         } else {
             self.saved.sets.clone()
         };
@@ -1855,7 +1912,13 @@ impl State {
         let ctx = ui.ctx().clone();
         if !self.loaded {
             self.loaded = true;
-            self.saved = load_saved();
+            let (saved, keep, problem) = load_saved();
+            self.saved = saved;
+            self.keep = keep;
+            if let Some(m) = problem {
+                // The broken file is kept (and copied): this run's changes are not saved.
+                kit::toast(&ctx, kit::Kind::Error, m);
+            }
             self.last_saved = Some(self.saved.clone());
         }
         let now = ctx.input(|i| i.time);
@@ -2000,6 +2063,14 @@ impl State {
                         }
                     });
                 });
+                if self.keep
+                    && kit::btn(ui, p, "alert", t("Chưa lưu cài đặt"))
+                        .on_hover_text(t("Tệp cài đặt native-tb-fake.json bị hỏng hoặc không đọc được nên được giữ nguyên, thay đổi lúc này không được lưu. Bấm để ghi đè tệp bằng cài đặt hiện tại."))
+                        .clicked()
+                {
+                    self.keep = false;
+                    self.last_saved = None;
+                }
                 if self.undo.is_some() && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Khôi phục các cột trước lần thay / xoá gần nhất (Ctrl+Z)")).clicked() {
                     self.undo(&ctx);
                 }
@@ -2044,7 +2115,7 @@ impl State {
                 match o.format {
                     Format::Sql => {
                         cap(ui, p, t("Bảng"));
-                        field(ui, &mut o.table, 120.0, "users");
+                        field(ui, &mut o.table, 120.0, "data").on_hover_text(t("Tên bảng, có thể kèm schema (public.users); để trống là data"));
                         kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::Sqlite, "SQLite")]);
                         ui.checkbox(&mut o.create_table, t("Kèm CREATE TABLE"));
                     }
@@ -2057,9 +2128,6 @@ impl State {
                 }
             });
         });
-        if self.saved.current.out.format == Format::Sql && self.saved.current.out.table.trim().is_empty() {
-            self.saved.current.out.table = "data".into();
-        }
     }
 
     // ---------- columns ----------
@@ -2387,6 +2455,13 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
         Kind::Ip => {
             combo(ui, ("tb-fake-o", i), &mut c.option, &["IPv4", t("IPv4 nội bộ"), "IPv6"], 120.0);
         }
+        Kind::Gender => {
+            combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Nam / Nữ"), "male / female", "M / F"], 130.0);
+            cap(ui, p, t("Khớp với tên cùng dòng"));
+        }
+        Kind::Username => {
+            ui.checkbox(&mut c.unique, t("Không trùng")).on_hover_text(t("Thêm số thứ tự dòng vào tên để mọi tên đều khác nhau"));
+        }
         Kind::Color => {
             ui.checkbox(&mut c.unique, t("Chữ hoa"));
         }
@@ -2402,14 +2477,51 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
     }
 }
 
+/// A preview row as one tab-separated line, to paste into a spreadsheet: null is an empty cell,
+/// tabs and line breaks inside a value become spaces.
+pub fn row_tsv(row: &[Option<String>]) -> String {
+    row.iter().map(|c| c.as_deref().unwrap_or("").replace(['\t', '\n', '\r'], " ")).collect::<Vec<_>>().join("\t")
+}
+
+/// Right-click menu of a preview cell: copy its value, or its whole row.
+fn cell_menu(resp: egui::Response, value: Option<&str>, row: &[Option<String>], header: &[String]) {
+    let resp = resp.on_hover_cursor(egui::CursorIcon::ContextMenu);
+    resp.context_menu(|ui| {
+        let ctx = ui.ctx().clone();
+        if let Some(v) = value {
+            if ui.button(t("Sao chép giá trị")).clicked() {
+                ctx.copy_text(v.to_string());
+                kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép"));
+                ui.close();
+            }
+        }
+        if ui.button(t("Sao chép dòng (TSV)")).on_hover_text(t("Các ô cách nhau bởi Tab, dán thẳng vào bảng tính")).clicked() {
+            ctx.copy_text(row_tsv(row));
+            kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép"));
+            ui.close();
+        }
+        if ui.button(t("Sao chép dòng kèm tiêu đề")).clicked() {
+            let head: Vec<Option<String>> = header.iter().map(|h| Some(h.clone())).collect();
+            ctx.copy_text(format!("{}\n{}", row_tsv(&head), row_tsv(row)));
+            kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép"));
+            ui.close();
+        }
+    });
+}
+
 /// The first rows in a grid: a row number, then the columns; empty cells read "null".
+/// Right-click a cell to copy it or its row.
 fn table_ui(ui: &mut egui::Ui, p: &Palette, o: &Generated) {
     egui::ScrollArea::both().id_salt("tb-fake-table").auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-            if o.rows > o.preview.len() {
-                ui.label(RichText::new(tf(format!("{} dòng đầu trong {} dòng", o.preview.len(), o.rows))).size(12.0).color(p.fg3));
-                ui.add_space(4.0);
-            }
+            ui.horizontal_wrapped(|ui| {
+                if o.rows > o.preview.len() {
+                    ui.label(RichText::new(tf(format!("{} dòng đầu trong {} dòng", o.preview.len(), o.rows))).size(12.0).color(p.fg3));
+                    ui.label(RichText::new("·").size(12.0).color(p.fg3));
+                }
+                ui.label(RichText::new(t("Chuột phải vào một ô để sao chép ô hoặc cả dòng")).size(12.0).color(p.fg3));
+            });
+            ui.add_space(4.0);
             egui::Grid::new("tb-fake-grid").striped(true).spacing(egui::vec2(14.0, 6.0)).min_row_height(22.0).show(ui, |ui| {
                 ui.label(RichText::new("#").size(12.0).color(p.fg3));
                 for h in &o.headers {
@@ -2421,17 +2533,17 @@ fn table_ui(ui: &mut egui::Ui, p: &Palette, o: &Generated) {
                     for (ci, cell) in row.iter().enumerate() {
                         match cell {
                             None => {
-                                ui.label(RichText::new("null").size(12.5).italics().color(p.fg3));
+                                let resp = ui.add(egui::Label::new(RichText::new("null").size(12.5).italics().color(p.fg3)).sense(egui::Sense::click()));
+                                cell_menu(resp, None, row, &o.headers);
                             }
                             Some(s) => {
                                 let short = kit::elide(ui, s, 240.0, 12.5);
                                 let num = o.numeric.get(ci).copied().unwrap_or(false);
                                 let rt = RichText::new(&short).size(12.5).color(p.fg);
                                 let rt = if num { rt.monospace() } else { rt };
-                                let resp = ui.add(egui::Label::new(rt).wrap_mode(egui::TextWrapMode::Extend));
-                                if short != *s {
-                                    resp.on_hover_text(s.as_str());
-                                }
+                                let resp = ui.add(egui::Label::new(rt).wrap_mode(egui::TextWrapMode::Extend).sense(egui::Sense::click()));
+                                let resp = if short != *s { resp.on_hover_text(s.as_str()) } else { resp };
+                                cell_menu(resp, Some(s), row, &o.headers);
                             }
                         }
                     }
@@ -2958,6 +3070,62 @@ mod tests {
         // Settings from before the locale read as Vietnamese.
         let old: Config = serde_json::from_str("{\"rows\": 5}").unwrap();
         assert_eq!(old.locale, Locale::Vi);
+    }
+
+    #[test]
+    fn gender_matches_the_names_and_usernames_are_unique() {
+        let cols = vec![
+            Column::new("name", Kind::NameVi).with(|c| c.option = 1),
+            Column::new("g", Kind::Gender),
+            Column::new("g2", Kind::Gender).with(|c| c.option = 2),
+            Column::new("u", Kind::Username).with(|c| c.unique = true),
+            Column::new("u2", Kind::Username),
+        ];
+        let spec = spec_of(&cols);
+        let mut seen = std::collections::HashSet::new();
+        for r in 0..500 {
+            let v = row_values(&spec, 21, r);
+            let (Val::Str(given), Val::Str(g), Val::Str(g2), Val::Str(u), Val::Str(u2)) = (&v[0], &v[1], &v[2], &v[3], &v[4]) else { panic!("{v:?}") };
+            let male = g == "Nam";
+            assert!(male || g == "Nữ", "{g}");
+            assert_eq!(g2, if male { "M" } else { "F" });
+            let list = if male { VI_GIVEN_MALE } else { VI_GIVEN_FEMALE };
+            assert!(list.contains(&given.as_str()), "{given} {g}");
+            assert!(u.starts_with(&ascii_fold(given)) && u.ends_with(&(r + 1).to_string()), "{u}");
+            assert!(u.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_'), "{u}");
+            assert!(seen.insert(u.clone()), "duplicate {u}");
+            assert!(u2.starts_with(&ascii_fold(given)), "{u2}");
+        }
+        // English labels, and the old settings still read.
+        let g = compile_kind(&Column::new("g", Kind::Gender).with(|c| c.option = 9)).unwrap();
+        assert_eq!(g, Gen::Gender(2));
+        let en = Gen::Gender(1);
+        let who = person(&mut Rng::new(5));
+        assert_eq!(gen_value(&en, &mut Rng::new(1), 0, &who, false), Val::Str(if who.male { "male" } else { "female" }.into()));
+        let k: Kind = serde_json::from_str("\"username\"").unwrap();
+        assert_eq!(k, Kind::Username);
+        assert!(Kind::GROUPS.iter().any(|(_, ks)| ks.contains(&Kind::Gender) && ks.contains(&Kind::Username)));
+    }
+
+    #[test]
+    fn preview_rows_copy_as_tsv() {
+        assert_eq!(row_tsv(&[Some("a".into()), None, Some("b\tc\nd".into())]), "a\t\tb c d");
+        assert_eq!(row_tsv(&[]), "");
+    }
+
+    #[test]
+    fn sql_table_name_and_keys() {
+        // A blank table name writes "data"; the field itself is left as typed.
+        let o = OutOpts { format: Format::Sql, table: "  ".into(), create_table: true, ..OutOpts::default() };
+        assert_eq!(o.table_name(), "data");
+        let cols = vec![Column::new("id", Kind::Seq).with(|c| c.max = "0".into()), Column::new("e", Kind::Enum).with(|c| c.list = "x".repeat(300))];
+        let g = run(&cols, 3, 1, &o);
+        assert!(g.text.starts_with("CREATE TABLE IF NOT EXISTS `data`"), "{}", g.text);
+        // A step-0 sequence repeats its number: not a primary key.
+        assert!(!g.text.contains("PRIMARY KEY") && g.text.contains("`id` BIGINT NOT NULL"), "{}", g.text);
+        assert!(g.text.contains("`e` TEXT NOT NULL"), "{}", g.text);
+        assert!(g.text.contains("INSERT INTO `data`"));
+        assert_eq!(OutOpts { table: " s.t ".into(), ..OutOpts::default() }.table_name(), "s.t");
     }
 
     #[test]
