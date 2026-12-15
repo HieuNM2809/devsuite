@@ -8073,6 +8073,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bấm: đưa vào editor (editor đang có câu khác thì mở tab mới) · Ctrl+bấm: luôn mở tab mới", "Click: put it in the editor (opens a new tab if the editor holds other text) · Ctrl+click: always a new tab"),
             ("Chưa tải được dữ liệu của bảng", "The table's data is not loaded"),
             ("{n_tabs} tab đang mở của kết nối này sẽ đóng, kể cả nội dung truy vấn và thay đổi chưa lưu trong đó.", "{n_tabs} open tabs of this connection will close, with their query text and unsaved changes."),
+            ("Mỗi thuật toán một dòng, kèm tên tệp nếu có. Ctrl+Shift+C chỉ chép SHA-256, hoặc hash đang khớp.", "One line per algorithm, under the file name when there is one. Ctrl+Shift+C copies only SHA-256, or the hash that matched."),
         ])
     })
 }
