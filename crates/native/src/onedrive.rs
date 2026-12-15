@@ -40,6 +40,8 @@ const KINDS: [Kind; 7] = [Kind::All, Kind::Folder, Kind::Image, Kind::Doc, Kind:
 
 /// Subfolders listed at most in a breadcrumb dropdown.
 const CRUMB_MENU_MAX: usize = 300;
+/// A breadcrumb folder name wider than this ends in "…".
+const CRUMB_MAX_W: f32 = 180.0;
 
 /// Search results kept at most: the walk stops there.
 const MAX_FOUND: usize = 1000;
@@ -458,6 +460,9 @@ pub struct OneDrive {
     pasting: Option<PasteJob>,
     /// The large files / duplicates report shown.
     report: Option<Report>,
+    /// "Đi tới đường dẫn" (Ctrl+L): the text typed, and whether to select it all on opening.
+    goto_input: Option<String>,
+    goto_sel: bool,
 }
 
 impl OneDrive {
@@ -515,6 +520,8 @@ impl OneDrive {
             paste_confirm: None,
             pasting: None,
             report: None,
+            goto_input: None,
+            goto_sel: false,
         };
         if let Some(c) = cwd {
             me.go(c);
@@ -702,7 +709,9 @@ impl OneDrive {
 
     /// Opens the new-folder dialog, the suggested name selected.
     fn start_new_folder(&mut self) {
-        let name: String = crate::i18n::t("Thư mục mới").into();
+        // A name not taken yet ("Thư mục mới (2)"…), as Explorer suggests.
+        let cwd = self.cwd.clone();
+        let name = free_name(crate::i18n::t("Thư mục mới"), &|n| cwd.as_ref().is_some_and(|c| c.join(n).symlink_metadata().is_ok()));
         self.naming_sel = Some(name.chars().count());
         self.rename_ext_ok = None;
         self.naming = Some((None, name));
@@ -741,6 +750,7 @@ impl OneDrive {
         let mut search_req = false;
         let mut to_list = false;
         let mut report_req: Option<ReportKind> = None;
+        let mut goto_req = false;
         let width = ui.available_width();
         let (icons_only, two_rows) = toolbar_mode(width);
         let roomy = width >= 1000.0;
@@ -833,6 +843,11 @@ impl OneDrive {
                 let more = crate::kit::btn(ui, p, "more", "").on_hover_text(crate::i18n::t("Thêm: file lớn nhất, file trùng nhau, cột hiển thị"));
                 egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     let t = crate::i18n::t;
+                    if ui.button(t("Đi tới đường dẫn…    Ctrl+L")).on_hover_text(t("Dán đường dẫn một thư mục hoặc file trong OneDrive để tới thẳng đó")).clicked() {
+                        goto_req = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button(t("File lớn nhất ở đây…")).on_hover_text(t("100 file lớn nhất trong thư mục này và mọi thư mục con. Chỉ đọc tên và kích thước, không tải gì về.")).clicked() {
                         report_req = Some(ReportKind::Large);
                         ui.close();
@@ -1026,7 +1041,7 @@ impl OneDrive {
                 pill(ui, txt, fg, bg);
             }
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")).size(12.0).color(p.fg2)).truncate())
-                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
+                .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Ctrl+L đi tới đường dẫn · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
         });
         if let Some(path) = rq.goto.take() {
             let ok = path.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r));
@@ -1065,6 +1080,9 @@ impl OneDrive {
         if let Some(dest) = rq.paste_into.take() {
             self.paste(&ctx, dest, None);
         }
+        if goto_req {
+            self.start_goto();
+        }
         if let (Some(kind), Some(root)) = (report_req, self.cwd.clone()) {
             self.start_report(&ctx, kind, root);
         }
@@ -1095,6 +1113,7 @@ impl OneDrive {
             self.start_new_folder();
         }
         self.naming_ui(ui.ctx(), p);
+        self.goto_ui(ui.ctx(), p);
         self.delete_ui(ui.ctx(), p);
         self.paste_confirm_ui(ui.ctx(), p);
         if let Some(item) = self.report_ui(ui.ctx(), p) {
@@ -1212,11 +1231,16 @@ impl OneDrive {
         }
         for (i, (n, path)) in segs.iter().enumerate().skip(start) {
             self.crumb_sep(ui, p, &parent_of(i), Some(path), &mut target);
-            let mut txt = RichText::new(n).color(p.fg);
+            // A long folder name ends in "…" (the whole name on hover), so the others keep room.
+            let short = crate::kit::elide(ui, n, CRUMB_MAX_W, 14.0);
+            let cut = short != *n;
+            let mut txt = RichText::new(short).color(p.fg);
             if i + 1 == segs.len() {
                 txt = txt.family(crate::theme::semibold());
             }
-            if ui.link(txt).clicked() {
+            let r = ui.link(txt);
+            let r = if cut { r.on_hover_text(n.as_str()) } else { r };
+            if r.clicked() {
                 target = Some(path.clone());
             }
         }
@@ -1999,6 +2023,9 @@ impl OneDrive {
                 crate::kit::toast(&ctx, crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", picked.len())));
             } else if key(Key::F) {
                 ctx.memory_mut(|mem| mem.request_focus(filter_id()));
+            } else if !m.shift && key(Key::L) {
+                // Go to a path, as Ctrl+L (the address bar) in Explorer.
+                self.start_goto();
             }
             return;
         }
@@ -2093,7 +2120,16 @@ impl OneDrive {
         let cancel = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Found::default()));
         let (c, s, cx) = (cancel.clone(), shared.clone(), ctx.clone());
-        std::thread::spawn(move || walk(root, &w, &c, &s, &cx));
+        std::thread::spawn(move || {
+            // A panic in the walk still ends the search (no spinner, no repaints forever).
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| walk(root, &w, &c, &s, &cx)));
+            if r.is_err() {
+                let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+                g.progress.done = true;
+                g.progress.stopped = true;
+                cx.request_repaint();
+            }
+        });
         self.search = Some(Search { query: self.filter.clone(), cancel, shared, found: vec![], seen: 0, progress: Progress::default() });
         self.selected.clear();
         self.focus = None;
@@ -2106,7 +2142,9 @@ impl OneDrive {
             self.search = None;
         }
         let Some(s) = self.search.as_mut() else { return };
-        if let Ok(g) = s.shared.lock() {
+        {
+            // A poisoned lock (the walk panicked) still holds what was found and "done".
+            let g = s.shared.lock().unwrap_or_else(|e| e.into_inner());
             if g.items.len() > s.seen {
                 s.found.extend_from_slice(&g.items[s.seen..]);
                 s.seen = g.items.len();
@@ -2409,6 +2447,14 @@ fn text_head(buf: &[u8], n: usize) -> Option<String> {
             end = i;
         }
     }
+    // Cut at the limit inside a character (a long line): drop the partial character, not "�".
+    if end == buf.len() && buf.len() >= n {
+        if let Err(e) = std::str::from_utf8(&buf[..end]) {
+            if e.error_len().is_none() {
+                end = e.valid_up_to();
+            }
+        }
+    }
     let s = String::from_utf8_lossy(&buf[..end]);
     Some(s.trim_start_matches('\u{feff}').trim_end().to_string())
 }
@@ -2468,7 +2514,9 @@ fn list_nodes(dir: &Path) -> std::io::Result<Vec<Node>> {
 
 fn fmt_date(secs: u64) -> String {
     use chrono::{Local, TimeZone};
-    Local.timestamp_opt(secs as i64, 0).single().map(|t| t.format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default()
+    // A time past what a date can hold (a broken attribute) shows nothing, not 1969.
+    let Ok(secs) = i64::try_from(secs) else { return String::new() };
+    Local.timestamp_opt(secs, 0).single().map(|t| t.format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default()
 }
 
 fn badge(state: &str, dark: bool) -> (&'static str, Color32, Color32) {
@@ -3055,6 +3103,10 @@ impl OneDrive {
             Ok(()) => {
                 crate::kit::toast(ctx, crate::kit::Kind::Ok, if target.is_some() { crate::i18n::tf(format!("Đã đổi tên thành {name}")) } else { crate::i18n::tf(format!("Đã tạo {name}")) });
                 let new_path = target.as_ref().map_or_else(|| cwd.join(&name), |old| old.with_file_name(&name));
+                if let Some(old) = target.as_ref() {
+                    // Pinned folders, recent files, history and a pending cut follow the rename.
+                    self.follow_rename(old, &new_path);
+                }
                 if let (Some(old), Some(s)) = (target.as_ref(), self.search.as_mut()) {
                     // Renamed from the search results: they stay, with the new name.
                     for e in s.found.iter_mut().filter(|e| &e.path == old) {
@@ -3075,11 +3127,138 @@ impl OneDrive {
 impl OneDrive {
     /// A dialog has the keyboard: rename, Recycle Bin, overwrite question or a report.
     fn modal_open(&self) -> bool {
-        self.naming.is_some() || self.confirm_delete.is_some() || self.paste_confirm.is_some() || self.report.is_some()
+        self.naming.is_some() || self.confirm_delete.is_some() || self.paste_confirm.is_some() || self.report.is_some() || self.goto_input.is_some()
     }
 
     fn in_onedrive(&self, p: &Path) -> bool {
         self.roots.iter().any(|(_, r)| inside(p, r))
+    }
+
+    /// After `old` was renamed to `new`: the pinned folders, recent files, Back / Forward
+    /// history, a pending copy or cut and the search results under it point to the new name.
+    fn follow_rename(&mut self, old: &Path, new: &Path) {
+        let fix = |v: &mut Vec<PathBuf>| {
+            let mut changed = false;
+            for p in v.iter_mut() {
+                if let Some(n) = rebase(p, old, new) {
+                    *p = n;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        let saved = fix(&mut self.favs) | fix(&mut self.recent);
+        fix(&mut self.back);
+        fix(&mut self.fwd);
+        if let Some(c) = self.clip.as_mut() {
+            fix(&mut c.paths);
+        }
+        if let Some(s) = self.search.as_mut() {
+            for e in s.found.iter_mut() {
+                if let Some(n) = rebase(&e.path, old, new) {
+                    if eq_ci(&e.path, old) {
+                        e.name = name_of(new);
+                    }
+                    e.path = n;
+                }
+            }
+        }
+        if saved {
+            self.save();
+        }
+    }
+
+    /// Opens "Đi tới đường dẫn" with the current folder's path, all selected.
+    fn start_goto(&mut self) {
+        self.goto_input = Some(self.cwd.as_ref().map(|c| c.display().to_string()).unwrap_or_default());
+        self.goto_sel = true;
+    }
+
+    /// Goes to the path typed (or pasted): a folder opens, a file opens its folder with the file
+    /// selected. Only inside the OneDrive folders. `Err`: why not (the dialog stays open).
+    fn goto_path(&mut self, input: &str) -> Result<(), String> {
+        let t = crate::i18n::t;
+        let Some(path) = parse_goto(input, self.cwd.as_deref()) else {
+            return Err(t("Đường dẫn không hợp lệ: dán đường dẫn đầy đủ (C:\\…) hoặc tên thư mục con.").into());
+        };
+        if !self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r)) {
+            return Err(t("Chỉ đi tới được thư mục hoặc file trong OneDrive.").into());
+        }
+        let Ok(m) = path.symlink_metadata() else {
+            return Err(crate::i18n::tf(format!("Không tìm thấy {}", path.display())));
+        };
+        if m.is_dir() {
+            self.go(path);
+        } else if let Some(dir) = path.parent() {
+            self.go(dir.to_path_buf());
+            self.select_child(&path);
+        }
+        Ok(())
+    }
+
+    /// The "Đi tới đường dẫn" dialog.
+    fn goto_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(text) = self.goto_input.as_mut() else { return };
+        let edit_id = egui::Id::NULL.with("od-goto-edit");
+        if std::mem::take(&mut self.goto_sel) {
+            let mut st = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
+            let n = text.chars().count();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            egui::TextEdit::store_state(ctx, edit_id, st);
+        }
+        let err_id = egui::Id::NULL.with("od-goto-err");
+        let mut err: Option<String> = ctx.data(|d| d.get_temp(err_id));
+        let (mut go, mut cancel) = (false, false);
+        egui::Modal::new(egui::Id::NULL.with("od-goto"))
+            .frame(egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(RichText::new(crate::i18n::t("Đi tới đường dẫn")).family(crate::theme::semibold()).size(15.0));
+                ui.add_space(6.0);
+                let r = ui.add(egui::TextEdit::singleline(text).id(edit_id).hint_text(r"C:\Users\…\OneDrive\…").desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                if r.changed() {
+                    err = None;
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+                ui.add_space(4.0);
+                match &err {
+                    Some(e) => {
+                        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(crate::kit::RED)).wrap());
+                    }
+                    None => {
+                        ui.add(egui::Label::new(RichText::new(crate::i18n::t("Thư mục: mở ra. File: mở thư mục chứa và chọn file đó. Tên không có ổ đĩa được tìm trong thư mục đang xem.")).size(12.0).color(p.fg3)).wrap());
+                    }
+                }
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(crate::kit::primary(crate::i18n::t("Đi tới"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                        go = true;
+                    }
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        if go {
+            let input = self.goto_input.clone().unwrap_or_default();
+            match self.goto_path(&input) {
+                Ok(()) => cancel = true,
+                Err(e) => err = Some(e),
+            }
+        }
+        if cancel {
+            self.goto_input = None;
+            err = None;
+        }
+        ctx.data_mut(|d| match err {
+            Some(e) => d.insert_temp(err_id, e),
+            None => d.remove::<String>(err_id),
+        });
     }
 
     /// The column chooser (header right-click, the "more" menu).
@@ -3239,7 +3418,12 @@ impl OneDrive {
         let shared = Arc::new(Mutex::new(PasteProg::default()));
         let (c, s, cx) = (cancel.clone(), shared.clone(), ctx.clone());
         std::thread::spawn(move || {
-            run_paste(&items, cut, overwrite, &s, &c);
+            // A panic still finishes the paste: otherwise no other paste could ever start.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_paste(&items, cut, overwrite, &s, &c))).is_err() {
+                let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+                g.errors.push(crate::i18n::t("lỗi không mong đợi khi dán").to_string());
+                g.finished = true;
+            }
             cx.request_repaint();
         });
         self.pasting = Some(PasteJob { cancel, shared, cut, started: std::time::Instant::now() });
@@ -3248,7 +3432,7 @@ impl OneDrive {
     /// Picks up a finished paste: a toast, the folder read again, a cut forgotten once moved.
     fn poll_paste(&mut self, ctx: &egui::Context) {
         let Some(j) = &self.pasting else { return };
-        let g = j.shared.lock().map(|g| g.clone()).unwrap_or_default();
+        let g = j.shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !g.finished {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
             return;
@@ -3385,13 +3569,16 @@ impl OneDrive {
         std::thread::spawn(move || {
             let mut list = |d: &Path| od::list_dir(d);
             let unpop = |e: &Entry| unpopulated(&e.path);
-            match kind {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
                 ReportKind::Large => large_report(&r, &mut list, &unpop, &c, &s),
                 ReportKind::Dupes => dupes_report(&r, &mut list, &unpop, &|p: &Path| on_device(p), &c, &s),
-            }
-            if let Ok(mut g) = s.lock() {
-                g.c.done = true;
-            }
+            }))
+            .is_ok();
+            // Done even after a panic (shown as stopped), so the window never spins forever.
+            let mut g = s.lock().unwrap_or_else(|e| e.into_inner());
+            g.c.done = true;
+            g.c.stopped |= !ok;
+            drop(g);
             cx.request_repaint();
         });
         self.report = Some(Report { kind, root, cancel, shared, result: None });
@@ -3650,6 +3837,51 @@ fn toggle_fav(list: &mut Vec<PathBuf>, p: PathBuf, max: usize) -> bool {
         list.remove(0);
     }
     true
+}
+
+/// `base`, or "base (2)", "base (3)"… : the first name `taken` says is free.
+fn free_name(base: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..10_000).map(|n| format!("{base} ({n})")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
+}
+
+/// `p` once `old` is renamed to `new`: `new` for `old` itself, `new\rest` for what is under it
+/// (folder names compared without case, as Windows does); `None` when `p` is elsewhere.
+fn rebase(p: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let (pc, oc): (Vec<_>, Vec<_>) = (p.components().collect(), old.components().collect());
+    if oc.is_empty() || pc.len() < oc.len() || !pc.iter().zip(&oc).all(|(a, b)| eq_ci(Path::new(a.as_os_str()), Path::new(b.as_os_str()))) {
+        return None;
+    }
+    let mut out = new.to_path_buf();
+    for c in &pc[oc.len()..] {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+/// The path typed in "Đi tới đường dẫn": quotes and spaces around it dropped, `/` read as `\`,
+/// a trailing `\` dropped. A full path (`C:\…`, `\\server\share\…`) as is; anything else is a
+/// name or `sub\folder` under `cwd`. `None` when empty, or with `.` / `..` / wildcards.
+fn parse_goto(input: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let s = input.trim().trim_matches('"').trim().replace('/', "\\");
+    let s = s.trim_end_matches('\\');
+    if s.is_empty() || s.contains(['*', '?', '<', '>', '|', '\0']) || s.starts_with(r"\\?\") {
+        return None;
+    }
+    let parts = s.trim_start_matches('\\');
+    if parts.split('\\').any(|c| c == "." || c == "..") {
+        return None;
+    }
+    if full_path(s) {
+        return Some(PathBuf::from(s));
+    }
+    // A bare drive ("C:"), a drive-relative or rooted path: not inside a folder we know.
+    if s.contains(':') || s.starts_with('\\') {
+        return None;
+    }
+    Some(cwd?.join(s))
 }
 
 /// An item as listed, from its attributes (nothing is read or downloaded).
@@ -5201,6 +5433,57 @@ mod tests {
         v.reverse();
         v.sort_by(|a, b| cmp_entries(a, b, SortKey::Modified, true, &none));
         assert_eq!(v[2].name, "img1.png");
+    }
+
+    #[test]
+    fn new_folder_names_are_free() {
+        let there = ["Thư mục mới", "Thư mục mới (2)", "x"];
+        let taken = |n: &str| there.iter().any(|t| t.to_lowercase() == n.to_lowercase());
+        assert_eq!(free_name("Thư mục mới", &taken), "Thư mục mới (3)");
+        assert_eq!(free_name("New", &taken), "New");
+        assert_eq!(free_name("X", &taken), "X (2)");
+        // Everything taken: the base name (the create then reports the clash).
+        assert_eq!(free_name("a", &|_| true), "a");
+    }
+
+    #[test]
+    fn rename_rebases_paths_under_it() {
+        let old = Path::new(r"C:\od\Docs");
+        let new = Path::new(r"C:\od\Papers");
+        assert_eq!(rebase(Path::new(r"C:\od\Docs"), old, new), Some(PathBuf::from(r"C:\od\Papers")));
+        assert_eq!(rebase(Path::new(r"c:\OD\docs\a\b.txt"), old, new), Some(PathBuf::from(r"C:\od\Papers\a\b.txt")));
+        assert_eq!(rebase(Path::new(r"C:\od\Docs\"), old, new), Some(PathBuf::from(r"C:\od\Papers")));
+        // Only whole folder names: "Docs2" is not under "Docs".
+        assert_eq!(rebase(Path::new(r"C:\od\Docs2\x"), old, new), None);
+        assert_eq!(rebase(Path::new(r"C:\od"), old, new), None);
+        assert_eq!(rebase(Path::new(r"D:\Docs"), old, new), None);
+        assert_eq!(rebase(Path::new(r"C:\od\Báo cáo\x"), Path::new(r"C:\od\BÁO CÁO"), new), Some(PathBuf::from(r"C:\od\Papers\x")));
+        assert_eq!(rebase(Path::new("x"), Path::new(""), new), None);
+    }
+
+    #[test]
+    fn go_to_path_input() {
+        let cwd = Path::new(r"C:\od\Docs");
+        assert_eq!(parse_goto(r#"  "C:\od\a b\x.txt"  "#, Some(cwd)), Some(PathBuf::from(r"C:\od\a b\x.txt")));
+        assert_eq!(parse_goto("C:/od/Docs/", Some(cwd)), Some(PathBuf::from(r"C:\od\Docs")));
+        assert_eq!(parse_goto(r"\\server\share\x", None), Some(PathBuf::from(r"\\server\share\x")));
+        // A name or sub\folder: under the folder shown.
+        assert_eq!(parse_goto(r"Sub\Báo cáo", Some(cwd)), Some(PathBuf::from(r"C:\od\Docs\Sub\Báo cáo")));
+        assert_eq!(parse_goto("Sub", None), None);
+        for bad in ["", "   ", "\"\"", r"C:\od\..\x", r"..\x", r".\x", r"C:\od\*.txt", "C:", r"C:x", r"\od\x", r"\\?\C:\od", "a|b"] {
+            assert_eq!(parse_goto(bad, Some(cwd)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn text_head_never_ends_in_half_a_character() {
+        // "é" is 2 bytes: a 5-byte limit cuts the third one in half.
+        let buf = "éééé".as_bytes();
+        assert_eq!(text_head(&buf[..5], 5).as_deref(), Some("éé"));
+        // Invalid bytes in the middle still show as "�" (not a cut).
+        assert_eq!(text_head(b"a\xffb", 100).as_deref(), Some("a\u{fffd}b"));
+        assert_eq!(fmt_date(u64::MAX), "");
+        assert!(!fmt_date(0).is_empty());
     }
 
     #[test]
