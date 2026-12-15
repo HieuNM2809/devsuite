@@ -225,6 +225,8 @@ pub enum Kind {
     Gender,
     /// A login name from the row's person ("an.nguyen").
     Username,
+    /// Text made of other columns of the same row: "{first_name}.{last_name}", "{#}" the row number.
+    Template,
 }
 
 impl Kind {
@@ -233,7 +235,7 @@ impl Kind {
         ("Người & liên hệ", &[Kind::NameVi, Kind::NameEn, Kind::Gender, Kind::Username, Kind::Email, Kind::PhoneVn, Kind::AddressVn, Kind::Company]),
         ("Số", &[Kind::Seq, Kind::Int, Kind::Decimal, Kind::Bool]),
         ("Thời gian", &[Kind::Date, Kind::DateTime]),
-        ("Văn bản", &[Kind::Enum, Kind::Pattern, Kind::Lorem, Kind::LoremVi]),
+        ("Văn bản", &[Kind::Enum, Kind::Pattern, Kind::Template, Kind::Lorem, Kind::LoremVi]),
         ("Kỹ thuật", &[Kind::Uuid, Kind::Ip, Kind::Url, Kind::Color]),
     ];
 
@@ -261,6 +263,7 @@ impl Kind {
             Kind::Pattern => t("Mẫu ký tự"),
             Kind::Gender => t("Giới tính"),
             Kind::Username => t("Tên đăng nhập"),
+            Kind::Template => t("Ghép từ cột"),
         }
     }
 }
@@ -329,6 +332,7 @@ impl Column {
             Kind::Lorem | Kind::LoremVi => ("", "", 0, "", 1),
             Kind::Enum => ("", "", 0, "active, inactive, pending", 0),
             Kind::Pattern => ("", "", 0, "ORD-####-^^", 0),
+            Kind::Template => ("", "", 0, "{#}", 0),
             _ => ("", "", 0, "", 0),
         };
         self.min = min.into();
@@ -388,6 +392,103 @@ pub enum Gen {
     Gender(u8),
     /// Ends with the row number when unique.
     Username { unique: bool },
+    /// Text and the values of other columns of the row (see `parse_template`).
+    Template(Vec<TPart>),
+}
+
+/// A piece of a template column.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TPart {
+    Lit(String),
+    /// The row number, from 1.
+    Row,
+    /// A column by name, before `compile_in` finds it.
+    Name(String),
+    /// The value of column n of the same row.
+    Col(usize),
+}
+
+/// Column names compare without case, Vietnamese letters included ("Tên" is "TÊN").
+pub fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+}
+
+/// Splits a template: "{name}" is a column of the row, "{#}" the row number, "{{" and "}}" a
+/// brace; anything else is kept as it is.
+pub fn parse_template(s: &str) -> Result<Vec<TPart>, String> {
+    let mut parts = Vec::new();
+    let mut lit = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '{' if it.peek() == Some(&'{') => {
+                it.next();
+                lit.push('{');
+            }
+            '}' if it.peek() == Some(&'}') => {
+                it.next();
+                lit.push('}');
+            }
+            '{' => {
+                let mut name = String::new();
+                let mut closed = false;
+                for d in it.by_ref() {
+                    if d == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(d);
+                }
+                if !closed {
+                    return Err(t("Thiếu dấu } trong mẫu ghép").to_string());
+                }
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err(t("Thiếu tên cột trong {}").to_string());
+                }
+                if !lit.is_empty() {
+                    parts.push(TPart::Lit(std::mem::take(&mut lit)));
+                }
+                parts.push(if name == "#" { TPart::Row } else { TPart::Name(name.to_string()) });
+            }
+            c => lit.push(c),
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(TPart::Lit(lit));
+    }
+    Ok(parts)
+}
+
+/// Finds the columns a template of column `me` names. Other templates are filled in column
+/// order, so only those before it can be used.
+fn resolve_template(parts: Vec<TPart>, cols: &[Column], me: usize) -> Result<Vec<TPart>, String> {
+    parts
+        .into_iter()
+        .map(|p| match p {
+            TPart::Name(n) => match cols.iter().position(|c| same_name(&c.name, &n)) {
+                None => Err(tf(format!("Không có cột \"{}\"", n))),
+                Some(j) if cols[j].kind == Kind::Template && j >= me => Err(tf(format!("Không dùng được cột \"{}\": chỉ ghép được cột ghép đứng trước", n))),
+                Some(j) => Ok(TPart::Col(j)),
+            },
+            p => Ok(p),
+        })
+        .collect()
+}
+
+/// Fills a template from the row's values (missing or null ones are empty).
+fn render_template(parts: &[TPart], vals: &[Val], row: u64) -> String {
+    let mut out = String::new();
+    for p in parts {
+        match p {
+            TPart::Lit(s) => out.push_str(s),
+            TPart::Row => out.push_str(&(row + 1).to_string()),
+            TPart::Col(j) => out.push_str(&vals.get(*j).and_then(Val::text).unwrap_or_default()),
+            TPart::Name(_) => {}
+        }
+    }
+    out
 }
 
 impl Gen {
@@ -413,13 +514,15 @@ fn parse_date(s: &str) -> Option<chrono::NaiveDate> {
 }
 
 /// "YYYY-MM-DD", "YYYY-MM-DD HH:MM" or "YYYY-MM-DD HH:MM:SS" (or with a "T") as Unix seconds; a
-/// date alone is the start of the day, or its end when `end` is set.
+/// date alone (or a minute) is its start, or its end when `end` is set.
 pub fn parse_datetime(s: &str, end: bool) -> Option<i64> {
     let s = s.trim().replace('T', " ");
-    for f in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&s, f) {
-            return Some(dt.and_utc().timestamp());
-        }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt.and_utc().timestamp());
+    }
+    // A minute as "to" runs to its last second, as a date runs to the end of its day.
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M") {
+        return Some(dt.and_utc().timestamp() + if end { 59 } else { 0 });
     }
     let d = parse_date(&s)?;
     let dt = if end { d.and_hms_opt(23, 59, 59)? } else { d.and_hms_opt(0, 0, 0)? };
@@ -514,6 +617,15 @@ pub fn compile_kind_in(c: &Column, loc: Locale) -> Result<Gen, String> {
             }
             Gen::Pattern(c.list.chars().collect())
         }
+        Kind::Template => {
+            if c.list.trim().is_empty() {
+                return Err(t("Mẫu ghép trống").to_string());
+            }
+            if c.list.chars().count() > 500 {
+                return Err(t("Mẫu ghép quá dài (tối đa 500)").to_string());
+            }
+            Gen::Template(parse_template(&c.list)?)
+        }
     })
 }
 
@@ -541,10 +653,13 @@ pub fn compile_in(cols: &[Column], loc: Locale) -> Result<Spec, Vec<(usize, Stri
         let name = c.name.trim();
         if name.is_empty() {
             errs.push((i, t("Tên cột trống").to_string()));
-        } else if cols[..i].iter().any(|o| o.name.trim().eq_ignore_ascii_case(name)) {
+        } else if cols[..i].iter().any(|o| same_name(&o.name, name)) {
             errs.push((i, t("Tên cột bị trùng").to_string()));
         }
-        match compile_kind_in(c, loc) {
+        match compile_kind_in(c, loc).and_then(|g| match g {
+            Gen::Template(parts) => resolve_template(parts, cols, i).map(Gen::Template),
+            g => Ok(g),
+        }) {
             Ok(g) => gens.push(g),
             Err(e) => errs.push((i, e)),
         }
@@ -897,6 +1012,8 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
             .to_string(),
         ),
         Gen::Username { unique } => Val::Str(username_of(p, email_en, rng, unique.then_some(row))),
+        // Alone, without the row: only the text and the row number (`row_values` fills the rest).
+        Gen::Template(parts) => Val::Str(render_template(parts, &[], row)),
         Gen::Seq(start, step) => Val::Int((*start as i128 + row as i128 * *step as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64),
     }
 }
@@ -905,18 +1022,28 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
 pub fn row_values(spec: &Spec, seed: u64, row: u64) -> Vec<Val> {
     let mut pr = Rng::new(lane_seed(seed, row, u64::MAX));
     let who = person(&mut pr);
-    spec.gens
+    let is_null = |i: usize| spec.nulls[i] > 0 && Rng::new(lane_seed(seed, row, 0x4E55_4C4C_0000 + i as u64)).chance(spec.nulls[i]);
+    let mut vals: Vec<Val> = spec
+        .gens
         .iter()
         .enumerate()
         .map(|(i, g)| {
-            let nulls = spec.nulls[i];
-            if nulls > 0 && Rng::new(lane_seed(seed, row, 0x4E55_4C4C_0000 + i as u64)).chance(nulls) {
+            // Templates come after, once the values they use are there.
+            if is_null(i) || matches!(g, Gen::Template(_)) {
                 return Val::Null;
             }
             let mut rng = Rng::new(lane_seed(seed, row, i as u64));
             gen_value(g, &mut rng, row, &who, spec.email_en)
         })
-        .collect()
+        .collect();
+    for (i, g) in spec.gens.iter().enumerate() {
+        if let Gen::Template(parts) = g {
+            if !is_null(i) {
+                vals[i] = Val::Str(render_template(parts, &vals, row));
+            }
+        }
+    }
+    vals
 }
 
 // ======================================================================================
@@ -1112,7 +1239,7 @@ fn sql_type(k: Kind, g: &Gen, d: Dialect) -> String {
         Gen::Uuid => ("CHAR(36)".into(), "UUID".into(), "TEXT"),
         Gen::Pattern(p) if p.len() > 255 => ("TEXT".into(), "TEXT".into(), "TEXT"),
         Gen::Enum(items, false) if items.iter().any(|s| s.chars().count() > 255) => ("TEXT".into(), "TEXT".into(), "TEXT"),
-        _ if matches!(k, Kind::Lorem | Kind::LoremVi) => ("TEXT".into(), "TEXT".into(), "TEXT"),
+        _ if matches!(k, Kind::Lorem | Kind::LoremVi | Kind::Template) => ("TEXT".into(), "TEXT".into(), "TEXT"),
         _ => ("VARCHAR(255)".into(), "VARCHAR(255)".into(), "TEXT"),
     };
     match d {
@@ -1448,7 +1575,7 @@ pub fn merge_sets(sets: &mut Vec<NamedSet>, imported: &[NamedSet]) -> usize {
 
 /// A name for a new column that is not taken yet ("column_3").
 pub fn free_name(cols: &[Column], base: &str) -> String {
-    let taken = |n: &str| cols.iter().any(|c| c.name.trim().eq_ignore_ascii_case(n));
+    let taken = |n: &str| cols.iter().any(|c| same_name(&c.name, n));
     if !taken(base) {
         return base.to_string();
     }
@@ -1458,7 +1585,7 @@ pub fn free_name(cols: &[Column], base: &str) -> String {
 /// Adds or replaces (same name, any case) a saved set; returns its index.
 pub fn upsert_set(sets: &mut Vec<NamedSet>, name: &str, columns: &[Column]) -> usize {
     let name = name.trim();
-    if let Some(i) = sets.iter().position(|s| s.name.eq_ignore_ascii_case(name)) {
+    if let Some(i) = sets.iter().position(|s| same_name(&s.name, name)) {
         sets[i].columns = columns.to_vec();
         return i;
     }
@@ -1690,7 +1817,11 @@ impl State {
     fn start(&mut self, ctx: &egui::Context) {
         let spec = match compile_in(&self.saved.current.columns, self.saved.current.locale) {
             Ok(s) => s,
-            Err(_) => return,
+            Err(_) => {
+                // Ctrl+Enter or a new seed with a column in error: say why nothing happens.
+                kit::toast(ctx, kit::Kind::Error, t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu."));
+                return;
+            }
         };
         if let Some(j) = self.job.take() {
             j.cancel.store(true, Ordering::Relaxed);
@@ -2244,6 +2375,14 @@ impl State {
         }
         let email_en = self.saved.current.columns.iter().find(|c| matches!(c.kind, Kind::NameVi | Kind::NameEn)).is_some_and(|c| c.kind == Kind::NameEn);
         let loc = self.saved.current.locale;
+        // A template needs the rest of its row: its sample is row 1 of the whole set (no nulls).
+        let tpl_sample = (self.saved.current.columns[i].kind == Kind::Template)
+            .then(|| compile_in(&self.saved.current.columns, loc).ok())
+            .flatten()
+            .map(|mut spec| {
+                spec.nulls.iter_mut().for_each(|n| *n = 0);
+                row_values(&spec, seed, 0).get(i).and_then(Val::text).unwrap_or_default()
+            });
         let c = &mut self.saved.current.columns[i];
         // The row's icon buttons (24 px, 2 px apart) and the type picker. A card too narrow for
         // name, type and buttons on one line puts the type on a line of its own, instead of
@@ -2302,7 +2441,7 @@ impl State {
                 let mut rng = Rng::new(lane_seed(seed, 0, i as u64));
                 let mut pr = Rng::new(lane_seed(seed, 0, u64::MAX));
                 let who = person(&mut pr);
-                let v = gen_value(&g, &mut rng, 0, &who, email_en).text().unwrap_or_default();
+                let v = tpl_sample.unwrap_or_else(|| gen_value(&g, &mut rng, 0, &who, email_en).text().unwrap_or_default());
                 let w = ui.available_width() - 40.0;
                 let s = kit::elide(ui, &v, w, 12.0);
                 ui.horizontal(|ui| {
@@ -2338,10 +2477,13 @@ impl State {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let has = self.out.is_some();
                     let saving = self.save_rx.is_some();
-                    if ui.add_enabled_ui(has && !saving, |ui| kit::btn(ui, p, "save", t("Lưu tệp…"))).inner.on_hover_text(t("Lưu toàn bộ kết quả ra tệp")).clicked() {
+                    // A big run does not follow edits by itself: say the output is the old one.
+                    let old = if stale { t("Kết quả này làm từ các cột trước khi đổi; bấm Tạo dữ liệu để cập nhật") } else { "" };
+                    let tip = |s: &str| if old.is_empty() { s.to_string() } else { format!("{s}\n{old}") };
+                    if ui.add_enabled_ui(has && !saving, |ui| kit::btn(ui, p, "save", t("Lưu tệp…"))).inner.on_hover_text(tip(&format!("{} (Ctrl+S)", t("Lưu toàn bộ kết quả ra tệp")))).clicked() {
                         self.save_file(&ctx);
                     }
-                    if ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "copy", t("Sao chép"))).inner.on_hover_text(t("Chép toàn bộ kết quả vào bộ nhớ tạm")).clicked() {
+                    if ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "copy", t("Sao chép"))).inner.on_hover_text(tip(&format!("{} (Ctrl+Shift+C)", t("Chép toàn bộ kết quả vào bộ nhớ tạm")))).clicked() {
                         self.copy(&ctx);
                     }
                 });
@@ -2484,6 +2626,10 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             let w = (ui.available_width() - 120.0).max(160.0);
             field(ui, &mut c.list, w, "ORD-####-^^").on_hover_text(t("# chữ số, @ chữ thường, ^ chữ hoa, * chữ hoặc số; \\ giữ nguyên ký tự sau; ký tự khác giữ nguyên"));
         }
+        Kind::Template => {
+            let w = (ui.available_width() - 120.0).max(160.0);
+            field(ui, &mut c.list, w, "{full_name} <{email}>").on_hover_text(t("{tên_cột} chèn giá trị cột ấy của cùng dòng, {#} là số thứ tự dòng, {{ và }} viết dấu ngoặc"));
+        }
         Kind::Lorem | Kind::LoremVi => {
             cap(ui, p, t("Số câu"));
             ui.add_sized([44.0, 30.0], egui::DragValue::new(&mut c.option).range(1..=5));
@@ -2561,7 +2707,12 @@ fn table_ui(ui: &mut egui::Ui, p: &Palette, o: &Generated) {
             egui::Grid::new("tb-fake-grid").striped(true).spacing(egui::vec2(14.0, 6.0)).min_row_height(22.0).show(ui, |ui| {
                 ui.label(RichText::new("#").size(12.0).color(p.fg3));
                 for h in &o.headers {
-                    ui.label(RichText::new(h).size(12.5).strong().color(p.fg));
+                    // Long names are cut like the cells, the full name on hover.
+                    let short = kit::elide(ui, h, 240.0, 12.5);
+                    let r = ui.add(egui::Label::new(RichText::new(&short).size(12.5).strong().color(p.fg)).wrap_mode(egui::TextWrapMode::Extend));
+                    if short != *h {
+                        r.on_hover_text(h.as_str());
+                    }
                 }
                 ui.end_row();
                 for (r, row) in o.preview.iter().enumerate() {
@@ -3194,6 +3345,67 @@ mod tests {
         assert!(g.text.contains("`e` TEXT NOT NULL"), "{}", g.text);
         assert!(g.text.contains("INSERT INTO `data`"));
         assert_eq!(OutOpts { table: " s.t ".into(), ..OutOpts::default() }.table_name(), "s.t");
+    }
+
+    #[test]
+    fn templates_join_columns_of_the_row() {
+        let tpl = |s: &str| Column::new("t", Kind::Template).with(|c| c.list = s.into());
+        let cols = vec![
+            Column::new("id", Kind::Seq),
+            Column::new("first", Kind::NameVi).with(|c| c.option = 1),
+            tpl("{first}-{ID}#{#} {{x}}"),
+            Column::new("gone", Kind::Int).with(|c| c.nulls = 100),
+            Column::new("t2", Kind::Template).with(|c| c.list = "[{t}|{gone}]".into()),
+        ];
+        let spec = spec_of(&cols);
+        assert_eq!(spec.gens[2], Gen::Template(vec![TPart::Col(1), TPart::Lit("-".into()), TPart::Col(0), TPart::Lit("#".into()), TPart::Row, TPart::Lit(" {x}".into())]));
+        for r in 0..20u64 {
+            let v = row_values(&spec, 7, r);
+            let Val::Str(given) = &v[1] else { panic!("{v:?}") };
+            let want = format!("{given}-{n}#{n} {{x}}", n = r + 1);
+            assert_eq!(v[2], Val::Str(want.clone()));
+            // An earlier template can be used; a null value is empty.
+            assert_eq!(v[4], Val::Str(format!("[{want}|]")));
+        }
+        // A template column does not change the others' values.
+        let plain = spec_of(&cols[..2]);
+        assert_eq!(row_values(&plain, 7, 3)[..], row_values(&spec, 7, 3)[..2]);
+        // Its own nulls still apply.
+        let mut c2 = cols.clone();
+        c2[2].nulls = 100;
+        assert_eq!(row_values(&spec_of(&c2), 7, 0)[2], Val::Null);
+        // The default compiles: the row number.
+        let g = compile(&[tpl("{#}")]).unwrap();
+        assert_eq!(row_values(&g, 1, 4), vec![Val::Str("5".into())]);
+        assert!(compile(&[Column::new("t", Kind::Template)]).is_ok());
+        // Problems: unknown, itself, a later template, unclosed, empty name, empty text.
+        let bad = |cols: &[Column], at: usize| compile(cols).unwrap_err().iter().any(|e| e.0 == at);
+        assert!(bad(&[tpl("{nope}")], 0));
+        assert!(bad(&[tpl("{t}")], 0));
+        assert!(bad(&[tpl("{u}"), Column::new("u", Kind::Template)], 0));
+        assert!(bad(&[tpl("{a")], 0));
+        assert!(bad(&[tpl("x{ }")], 0));
+        assert!(bad(&[tpl("  ")], 0));
+        assert_eq!(parse_template("a}b{{").unwrap(), vec![TPart::Lit("a}b{".into())]);
+        // Long text in SQL.
+        let o = OutOpts { format: Format::Sql, dialect: Dialect::Postgres, create_table: true, ..OutOpts::default() };
+        assert!(run(&[tpl("{#}")], 1, 1, &o).text.contains("\"t\" TEXT NOT NULL"));
+    }
+
+    #[test]
+    fn names_compare_without_case_in_vietnamese_too() {
+        assert!(same_name("Tên", " TÊN "));
+        assert!(!same_name("Tên", "Ten"));
+        let errs = compile(&[Column::new("Đơn_giá", Kind::Int), Column::new("đơn_GIÁ", Kind::Int)]).unwrap_err();
+        assert_eq!(errs.iter().map(|e| e.0).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(free_name(&[Column::new("CỘT", Kind::Int)], "cột"), "cột_2");
+    }
+
+    #[test]
+    fn a_minute_as_to_runs_to_its_last_second() {
+        assert_eq!(parse_datetime("2024-01-01 23:59", true), parse_datetime("2024-01-01", true));
+        assert_eq!(parse_datetime("2024-01-01 23:59", false), Some(1_704_153_540));
+        assert_eq!(parse_datetime("2024-01-01T23:59:10", true), Some(1_704_153_550));
     }
 
     #[test]
