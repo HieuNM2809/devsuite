@@ -8018,6 +8018,21 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thư mục “{}” không còn: đã mở thư mục cha", "Folder “{}” is gone: opened its parent folder"),
             ("Thuộc tính…    Alt+Enter", "Properties…    Alt+Enter"),
             ("Không mở được hộp thoại Thuộc tính của Windows.", "Could not open the Windows Properties dialog."),
+            ("File: Hoàn nguyên file (bỏ thay đổi chưa lưu)", "File: Revert File (discard unsaved changes)"),
+            ("Go: Quay lại vị trí trước", "Go: Go Back"),
+            ("Go: Tới vị trí sau", "Go: Go Forward"),
+            ("Không còn vị trí phía sau", "No later place to go forward to"),
+            ("Không còn vị trí phía trước", "No earlier place to go back to"),
+            ("File chưa lưu lần nào: không có gì để hoàn nguyên", "This file was never saved: nothing to revert to"),
+            ("Không hoàn nguyên được: file không còn là văn bản", "Could not revert: the file is no longer text"),
+            ("Không hoàn nguyên được: {e}", "Could not revert: {e}"),
+            ("Đã hoàn nguyên theo file trên đĩa (Ctrl+Z để lấy lại)", "Reverted to the file on disk (Ctrl+Z to get the edits back)"),
+            ("Hoàn nguyên file", "Revert File"),
+            ("Bỏ mọi thay đổi chưa lưu của \"{name}\" và đọc lại file trên đĩa?", "Discard all unsaved changes to \"{name}\" and read the file from disk again?"),
+            ("File lớn: không thể hoàn tác (Ctrl+Z) việc này.", "Large file: this cannot be undone (Ctrl+Z)."),
+            ("Hoàn nguyên", "Revert"),
+            ("File nhị phân: không mở được trong editor.", "Binary file: cannot be opened in the editor."),
+            ("Gõ từ cần tìm rồi nhấn Enter. Aa: phân biệt hoa/thường, ab: nguyên từ, .*: regex.", "Type what to find and press Enter. Aa: match case, ab: whole word, .*: regex."),
         ])
     })
 }
