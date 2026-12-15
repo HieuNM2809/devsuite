@@ -375,6 +375,7 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                 w.error = None;
             }
             let mut found = Vec::new();
+            let start = pos;
             loop {
                 if sh.stop.load(Ordering::Relaxed) {
                     return;
@@ -397,7 +398,12 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                 }
             }
             ctx.request_repaint();
-            continue;
+            // Nothing could be read past `pos` although the size says there is more (a range
+            // locked by the writer, a read error, a size that runs ahead of the data): wait like
+            // a caught-up file instead of trying again at once, which would spin a core.
+            if pos > start {
+                continue;
+            }
         }
         {
             let mut w = sh.index.write().unwrap();
@@ -568,8 +574,18 @@ pub fn analyze(line: &str) -> (Option<Level>, Option<String>) {
     (text_level(line), None)
 }
 
+/// The level alone, as `analyze` finds it, without building the pretty JSON (the filter and the
+/// histogram call this for every line of the file).
 pub fn detect_level(line: &str) -> Option<Level> {
-    analyze(line).0
+    let t = line.trim();
+    if t.starts_with('{') && t.ends_with('}') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+            if v.is_object() {
+                return json_level(&v).or_else(|| text_level(line));
+            }
+        }
+    }
+    text_level(line)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -881,6 +897,8 @@ impl Hist {
 #[derive(Clone, PartialEq, Debug)]
 pub struct FilterSpec {
     pub query: String,
+    /// Lines matching this are hidden (same regex / case switches as `query`), e.g. health checks.
+    pub exclude: String,
     pub regex: bool,
     pub case: bool,
     /// Indexed like `LEVELS`.
@@ -896,7 +914,7 @@ pub struct FilterSpec {
 
 impl Default for FilterSpec {
     fn default() -> Self {
-        FilterSpec { query: String::new(), regex: false, case: false, levels: [true; 5], from: None, to: None, context: 0 }
+        FilterSpec { query: String::new(), exclude: String::new(), regex: false, case: false, levels: [true; 5], from: None, to: None, context: 0 }
     }
 }
 
@@ -941,7 +959,7 @@ impl Context {
 
 impl FilterSpec {
     pub fn active(&self) -> bool {
-        !self.query.is_empty() || self.levels.iter().any(|l| !l) || self.from.is_some() || self.to.is_some()
+        !self.query.is_empty() || !self.exclude.is_empty() || self.levels.iter().any(|l| !l) || self.from.is_some() || self.to.is_some()
     }
 }
 
@@ -950,6 +968,8 @@ impl FilterSpec {
 #[derive(Clone)]
 pub struct Matcher {
     re: Option<Regex>,
+    /// Lines matching this are left out.
+    ex: Option<Regex>,
     levels: [bool; 5],
     last: Option<Level>,
     from: Option<Ts>,
@@ -961,21 +981,21 @@ pub struct Matcher {
 
 impl Matcher {
     pub fn new(spec: &FilterSpec) -> Result<Matcher, String> {
-        let re = if spec.query.is_empty() {
-            None
-        } else {
-            let pat = if spec.regex { spec.query.clone() } else { regex::escape(&spec.query) };
-            Some(RegexBuilder::new(&pat).case_insensitive(!spec.case).size_limit(8 << 20).build().map_err(|e| e.to_string())?)
-        };
-        Ok(Matcher { re, levels: spec.levels, last: None, from: spec.from, to: spec.to, last_ts: None, context: spec.context })
+        let re = spec_pattern(spec, &spec.query)?;
+        let ex = spec_pattern(spec, &spec.exclude)?;
+        Ok(Matcher { re, ex, levels: spec.levels, last: None, from: spec.from, to: spec.to, last_ts: None, context: spec.context })
     }
 
     pub fn test(&mut self, line: &str) -> bool {
-        let own = detect_level(line);
-        if own.is_some() {
-            self.last = own;
-        }
-        let level_ok = own.or(self.last).is_none_or(|l| self.levels[l as usize]);
+        // With every level on, the level cannot leave a line out: skip finding it (it parses
+        // every JSON line).
+        let level_ok = self.levels.iter().all(|on| *on) || {
+            let own = detect_level(line);
+            if own.is_some() {
+                self.last = own;
+            }
+            own.or(self.last).is_none_or(|l| self.levels[l as usize])
+        };
         let mut time_ok = true;
         if self.from.is_some() || self.to.is_some() {
             if let Some(t) = parse_ts(line) {
@@ -984,7 +1004,7 @@ impl Matcher {
             // Lines before the first stamp are left out once a range is set.
             time_ok = self.last_ts.is_some_and(|t| ts_in(t, self.from, self.to));
         }
-        level_ok && time_ok && self.re.as_ref().is_none_or(|r| r.is_match(line))
+        level_ok && time_ok && self.re.as_ref().is_none_or(|r| r.is_match(line)) && !self.ex.as_ref().is_some_and(|r| r.is_match(line))
     }
 
     /// Like `test`, but leaves the carried level alone (for a line that may still grow).
@@ -995,6 +1015,16 @@ impl Matcher {
         self.last_ts = saved_ts;
         ok
     }
+}
+
+/// The regex of one text box of the filter (`query` or `exclude`): literal text unless the regex
+/// switch is on, case-insensitive unless the case switch is on. None when the box is empty.
+pub fn spec_pattern(spec: &FilterSpec, text: &str) -> Result<Option<Regex>, String> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let pat = if spec.regex { text.to_string() } else { regex::escape(text) };
+    RegexBuilder::new(&pat).case_insensitive(!spec.case).size_limit(8 << 20).build().map(Some).map_err(|e| e.to_string())
 }
 
 /// Byte ranges of the text matches in `s`, for highlighting.
@@ -1428,24 +1458,69 @@ pub fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, ca
     res
 }
 
+/// Bytes an export copies at once (even, so UTF-16 units are never split).
+const EXPORT_CHUNK: usize = 1 << 20;
+
+/// Bytes of line break (any run of CR / LF) at the end of `tail`, the last bytes of a line.
+/// `odd`: the whole UTF-16 line has an odd length, so its units cannot be found from the end.
+fn line_break_len(tail: &[u8], enc: Enc, odd: bool) -> u64 {
+    match enc {
+        Enc::Utf8 => tail.iter().rev().take_while(|b| matches!(b, b'\n' | b'\r')).count() as u64,
+        Enc::Utf16Le | Enc::Utf16Be if !odd => {
+            let le = enc == Enc::Utf16Le;
+            let k = tail.len() & !1;
+            let units = tail[tail.len() - k..].chunks_exact(2).rev();
+            2 * units.take_while(|c| {
+                let u = if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) };
+                u == 0x0A || u == 0x0D
+            }).count() as u64
+        }
+        _ => 0,
+    }
+}
+
 fn write_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
     use std::io::Write;
     let mut f = File::open(src)?;
     let mut out = std::io::BufWriter::new(File::create(dest)?);
+    let mut buf = vec![0u8; EXPORT_CHUNK];
     for (n, &(s, e)) in ranges.iter().enumerate() {
         if n % 4096 == 0 && cancel.load(Ordering::Relaxed) {
             return Err(std::io::Error::other(t("Đã huỷ")));
         }
-        let bytes = read_at(&mut f, s, e.saturating_sub(s))?;
-        match enc {
-            Enc::Utf8 => {
-                let mut b: &[u8] = &bytes;
-                while let [rest @ .., b'\n' | b'\r'] = b {
-                    b = rest;
-                }
-                out.write_all(b)?;
+        let e = e.max(s);
+        // The line break at the end is left out (a "\n" is written instead).
+        let tail_len = (e - s).min(64);
+        let tail = read_at(&mut f, e - tail_len, tail_len)?;
+        let end = e - line_break_len(&tail, enc, (e - s) % 2 == 1);
+        // The line goes through in pieces: one minified line of a few GB must not have to fit
+        // in memory.
+        f.seek(SeekFrom::Start(s))?;
+        let mut left = end - s;
+        let mut high: Option<u16> = None;
+        while left > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other(t("Đã huỷ")));
             }
-            _ => out.write_all(decode(&bytes, enc).as_bytes())?,
+            let want = (left.min(EXPORT_CHUNK as u64)) as usize;
+            f.read_exact(&mut buf[..want])?;
+            left -= want as u64;
+            match enc {
+                Enc::Utf8 => out.write_all(&buf[..want])?,
+                Enc::Utf16Le | Enc::Utf16Be => {
+                    let le = enc == Enc::Utf16Le;
+                    let mut units: Vec<u16> = high.take().into_iter().collect();
+                    units.extend(buf[..want].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }));
+                    // A surrogate pair split by the piece boundary waits for its second half.
+                    if left > 0 && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+                        high = units.pop();
+                    }
+                    out.write_all(String::from_utf16_lossy(&units).as_bytes())?;
+                    if want % 2 == 1 {
+                        out.write_all("\u{FFFD}".as_bytes())?;
+                    }
+                }
+            }
         }
         out.write_all(b"\n")?;
     }
@@ -1495,6 +1570,25 @@ fn fmt_count(n: u64) -> String {
 /// Lines added since `base` (none while it is not known, or after the file shrank).
 fn new_lines(base: Option<u64>, now: u64) -> u64 {
     base.map_or(0, |b| now.saturating_sub(b))
+}
+
+/// Opens the file's folder with the file selected (Explorer `/select,"path"`).
+fn reveal_file(ctx: &egui::Context, path: &Path) {
+    #[cfg(windows)]
+    let r = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display().to_string().replace('"', ""))).spawn()
+    };
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn();
+    if let Err(e) = r {
+        kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được thư mục: {e}")));
+    }
+}
+
+/// The time range bound a line gives: its own stamp, as the filter box takes it.
+fn line_bound(text: &str) -> Option<String> {
+    parse_ts(text).map(fmt_ts)
 }
 
 /// A typed line number ("1,234" or " 1234 ") as a 0-based line.
@@ -1711,7 +1805,8 @@ impl Doc {
             text.push_str(&line);
             n += 1;
         }
-        Some((text, n, cut))
+        // The selection lies past the end (the file shrank): nothing to copy.
+        (n > 0).then_some((text, n, cut))
     }
 }
 
@@ -2264,6 +2359,9 @@ impl State {
                     ctx.copy_text(doc.path.to_string_lossy().into_owned());
                     kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép đường dẫn"));
                 }
+                if kit::icon_btn(ui, p, "folder", t("Mở thư mục chứa")).clicked() {
+                    reveal_file(&ctx, &doc.path);
+                }
                 ui.add_space(6.0);
                 let mut wrap = self.wrap;
                 if chip(ui, p, t("Ngắt dòng"), wrap, None, t("Ngắt các dòng dài theo chiều rộng")).clicked() {
@@ -2291,7 +2389,7 @@ impl State {
                 let filtered = self.docs.get(self.cur).is_some_and(|d| d.job.is_some());
                 let tip = if filtered { t("Lưu các dòng khớp bộ lọc ra một file mới (Ctrl+Shift+S)") } else { t("Lưu mọi dòng ra một file mới (Ctrl+Shift+S)") };
                 ui.add_enabled_ui(!busy, |ui| {
-                    if kit::btn(ui, p, "export", if busy { t("Đang xuất…") } else { t("Xuất…") }).on_hover_text(tip).clicked() {
+                    if kit::btn(ui, p, "export", if busy { t("Đang xuất…") } else { t("Xuất…") }).on_hover_text(tip).on_disabled_hover_text(t("Đang xuất…")).clicked() {
                         self.export(&ctx);
                     }
                 });
@@ -2367,13 +2465,16 @@ impl State {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                let w = (ui.available_width() * 0.32).clamp(140.0, 340.0);
+                let w = (ui.available_width() * 0.28).clamp(140.0, 320.0);
+                // Which box holds the bad regex (only looked at while there is an error).
+                let bad_query = self.filter_err.is_some() && spec_pattern(&self.spec, &self.spec.query).is_err();
+                let bad_ex = self.filter_err.is_some() && spec_pattern(&self.spec, &self.spec.exclude).is_err();
                 let mut te = egui::TextEdit::singleline(&mut self.spec.query).id(filter_id()).hint_text(t("Lọc theo văn bản…  (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
-                if self.filter_err.is_some() {
+                if bad_query {
                     te = te.text_color(kit::RED);
                 }
                 let r = ui.add(te);
-                if let Some(e) = &self.filter_err {
+                if let Some(e) = self.filter_err.as_ref().filter(|_| bad_query) {
                     ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
                     r.clone().on_hover_text(tf(format!("Regex không hợp lệ: {e}")));
                 }
@@ -2385,6 +2486,25 @@ impl State {
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     self.spec.query.clear();
                 }
+                let mut te = egui::TextEdit::singleline(&mut self.spec.exclude).hint_text(t("Loại trừ…")).desired_width((w * 0.6).max(120.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
+                if bad_ex {
+                    te = te.text_color(kit::RED);
+                }
+                let xr = ui.add(te);
+                if !self.spec.exclude.is_empty() && !bad_ex {
+                    // Shows that lines are being hidden, even when the box is out of focus.
+                    ui.painter().rect_stroke(xr.rect, 4.0, Stroke::new(1.0, AMBER), egui::StrokeKind::Inside);
+                }
+                if bad_ex {
+                    ui.painter().rect_stroke(xr.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+                }
+                if xr.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    self.spec.exclude.clear();
+                }
+                match self.filter_err.as_ref().filter(|_| bad_ex) {
+                    Some(e) => xr.on_hover_text(tf(format!("Regex không hợp lệ: {e}"))),
+                    None => xr.on_hover_text(t("Ẩn các dòng khớp ô này (văn bản, hoặc regex khi bật .*), vd: healthcheck. Esc để xoá.")),
+                };
                 if chip(ui, p, ".*", self.spec.regex, None, t("Biểu thức chính quy (regex)")).clicked() {
                     self.spec.regex = !self.spec.regex;
                 }
@@ -2453,12 +2573,16 @@ impl State {
                     }
                     self.save();
                 }
-                if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Kết quả trước (Shift+F3)")).clicked() {
-                    nav = Some(false);
-                }
-                if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Kết quả tiếp (F3)")).clicked() {
-                    nav = Some(true);
-                }
+                let has_filter = self.spec.active();
+                ui.add_enabled_ui(has_filter, |ui| {
+                    let none = t("Chưa có bộ lọc: nhập văn bản, chọn mức log hoặc khoảng thời gian");
+                    if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Kết quả trước (Shift+F3)")).on_disabled_hover_text(none).clicked() {
+                        nav = Some(false);
+                    }
+                    if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Kết quả tiếp (F3)")).on_disabled_hover_text(none).clicked() {
+                        nav = Some(true);
+                    }
+                });
                 kit::tb_sep(ui, p);
                 let g = ui.add(egui::TextEdit::singleline(&mut self.goto).id(goto_id()).hint_text(t("Tới dòng… (Ctrl+G)")).desired_width(120.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -3108,6 +3232,8 @@ impl State {
         }
         let mut menu_copy = false;
         let mut menu_json = None;
+        let mut show_all = false;
+        let mut set_bound: Option<(bool, String)> = None;
         resp.context_menu(|ui| {
             if ui.button(t("Sao chép dòng đã chọn")).clicked() {
                 menu_copy = true;
@@ -3122,13 +3248,36 @@ impl State {
             }
             if let Some((_, c)) = doc.sel {
                 // Read (not only looked up in the cache): the last line is never cached.
-                let pretty = doc.line(&ix, c).pretty.clone();
+                let line = doc.line(&ix, c);
+                let pretty = line.pretty.clone();
                 if pretty.is_some() && ui.button(t("Sao chép JSON đã định dạng")).clicked() {
                     menu_json = pretty;
                     ui.close();
                 }
+                if rows_only {
+                    ui.separator();
+                    if ui.button(t("Xem dòng này trong toàn bộ file")).on_hover_text(t("Chuyển sang chế độ Tô sáng: thấy cả các dòng quanh nó, bộ lọc vẫn giữ")).clicked() {
+                        show_all = true;
+                        ui.close();
+                    }
+                }
+                if let Some(b) = line_bound(&line.text) {
+                    ui.separator();
+                    if ui.button(tf(format!("Lọc từ thời điểm {b}"))).clicked() {
+                        set_bound = Some((false, b.clone()));
+                        ui.close();
+                    }
+                    if ui.button(tf(format!("Lọc đến thời điểm {b}"))).clicked() {
+                        set_bound = Some((true, b));
+                        ui.close();
+                    }
+                }
             }
         });
+        if show_all {
+            doc.reveal = true;
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         if let Some(j) = menu_json {
             ctx.copy_text(j);
             kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép JSON"));
@@ -3204,6 +3353,16 @@ impl State {
                 doc.marks.insert(l);
             }
             self.save_marks();
+        }
+        if show_all {
+            self.highlight = true;
+            self.follow = false;
+            self.save();
+        }
+        match set_bound {
+            Some((false, b)) => self.time_from = b,
+            Some((true, b)) => self.time_to = b,
+            None => {}
         }
     }
 }
@@ -3775,6 +3934,78 @@ mod tests {
         assert_eq!(new_lines(Some(90), 100), 10);
         // The file shrank (rotated): nothing new.
         assert_eq!(new_lines(Some(90), 10), 0);
+    }
+
+    #[test]
+    fn exclude_hides_matching_lines() {
+        let ex = FilterSpec { exclude: "info".into(), ..Default::default() };
+        assert!(ex.active());
+        // Case-insensitive by default; the JSON error and the stack line stay.
+        assert_eq!(filter_lines(&LOG, &ex).unwrap(), vec![1, 2, 3, 4, 5]);
+        let both = FilterSpec { exclude: "retry".into(), ..spec("10:0") };
+        assert_eq!(filter_lines(&LOG, &both).unwrap(), vec![0, 1, 4, 6]);
+        let re = FilterSpec { regex: true, exclude: "^10:0[0-2]".into(), ..Default::default() };
+        assert_eq!(filter_lines(&LOG, &re).unwrap(), vec![2, 4, 5, 6]);
+        // Literal unless regex: "a.b" does not hide "axb".
+        let lit = FilterSpec { exclude: "a.b".into(), ..Default::default() };
+        assert_eq!(filter_lines(&["a.b", "axb"], &lit).unwrap(), vec![1]);
+        let bad = FilterSpec { regex: true, exclude: "(".into(), ..Default::default() };
+        assert!(Matcher::new(&bad).is_err());
+        assert!(spec_pattern(&bad, &bad.exclude).is_err() && spec_pattern(&bad, &bad.query).unwrap().is_none());
+    }
+
+    #[test]
+    fn detect_level_agrees_with_analyze() {
+        for l in LOG.iter().copied().chain(["{\"level\":10}", "{\"msg\":\"x\"} ERROR", "{ not json } WARN", "[]", ""]) {
+            assert_eq!(detect_level(l), analyze(l).0, "{l}");
+        }
+    }
+
+    #[test]
+    fn line_break_length_at_the_end() {
+        assert_eq!(line_break_len(b"abc\r\n", Enc::Utf8, false), 2);
+        assert_eq!(line_break_len(b"abc", Enc::Utf8, false), 0);
+        assert_eq!(line_break_len(b"\n", Enc::Utf8, false), 1);
+        assert_eq!(line_break_len(&utf16("ab\r\n", true, false), Enc::Utf16Le, false), 4);
+        assert_eq!(line_break_len(&utf16("ab\n", false, false), Enc::Utf16Be, false), 2);
+        // U+0A00 is not a line break even though one of its bytes is 0x0A.
+        assert_eq!(line_break_len(&utf16("\u{0A00}", true, false), Enc::Utf16Le, false), 0);
+        assert_eq!(line_break_len(&utf16("ab\n", true, false), Enc::Utf16Le, true), 0);
+    }
+
+    #[test]
+    fn export_streams_a_line_longer_than_one_piece() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-export-big-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // UTF-16 whose emoji (a surrogate pair) straddles the first piece boundary.
+        let units_before = EXPORT_CHUNK / 2 - 1;
+        let text = format!("{}👋b\r\nnext", "a".repeat(units_before));
+        let src = dir.join("big16.log");
+        let bytes = utf16(&text, true, true);
+        std::fs::write(&src, &bytes).unwrap();
+        let first_end = 2 + 2 * (units_before as u64 + 2 + 1 + 2);
+        let dest = dir.join("big16.out");
+        export_lines(&src, Enc::Utf16Le, &[(2, first_end), (first_end, bytes.len() as u64)], &dest, &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), format!("{}👋b\nnext\n", "a".repeat(units_before)));
+        // UTF-8 over several pieces comes out byte for byte.
+        let long = "é".repeat(EXPORT_CHUNK);
+        let src8 = dir.join("big8.log");
+        std::fs::write(&src8, format!("{long}\n")).unwrap();
+        let dest8 = dir.join("big8.out");
+        export_lines(&src8, Enc::Utf8, &[(0, long.len() as u64 + 1)], &dest8, &AtomicBool::new(false)).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest8).unwrap(), format!("{long}\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_gives_its_own_time_bound() {
+        assert_eq!(line_bound("2024-05-01 10:00:30 ERROR x").as_deref(), Some("2024-05-01 10:00:30"));
+        assert_eq!(line_bound("12:30:45.250 [I] ready").as_deref(), Some("12:30:45.250"));
+        assert_eq!(line_bound("    at stack.frame"), None);
+        // The bound reads back as the same moment, the whole second for "to".
+        let b = line_bound("2024-05-01 10:00:30 ERROR x").unwrap();
+        let line = parse_ts("2024-05-01 10:00:30.700 x").unwrap();
+        assert!(ts_in(line, parse_bound(&b, false).unwrap(), parse_bound(&b, true).unwrap()));
     }
 
     #[test]
