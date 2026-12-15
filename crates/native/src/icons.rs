@@ -132,7 +132,9 @@ fn path(name: &str) -> &'static str {
         "color" | "droplet" => r#"<path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/>"#,
         "calculator" => r#"<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 6.5h8v3.5H8zM8.5 14h.01M12 14h.01M15.5 14h.01M8.5 17.5h.01M12 17.5h.01M15.5 17.5h.01"/>"#,
         "qr" => r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20.5 14v.01M20.5 20.5h-3M14 20.5v.01"/>"#,
-        "zap" => r#"<path d="M13 2.5L4 14h7l-1 7.5L19 10h-7z"/>"#,
+        "zap" | "bolt" => r#"<path d="M13 2.5L4 14h7l-1 7.5L19 10h-7z"/>"#,
+        // A mains plug: electrical power (watts), told apart from the bolt (energy, actions).
+        "power" | "plug" => r#"<path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/>"#,
         "star" => r#"<path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3l-5.5 2.9 1-6.2L3 9.6l6.2-.9z"/>"#,
         "pin" => r#"<path d="M9 3h6l-1 6 4 3v2H6v-2l4-3zM12 14v7"/>"#,
         "sliders" => r#"<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>"#,
@@ -216,7 +218,7 @@ mod tests {
         "settings", "filter", "link", "file", "edit", "command", "lock", "bell", "palette", "vietkey", "keyboard", "split", "swap", "info", "alert", "ok",
         "arrow-up", "arrow-down", "arrow-left", "arrow-right", "chevron-up", "globe", "web", "braces", "json", "regex", "hash", "clock", "time", "timer", "diff", "compare",
         "note", "snippet", "markdown", "text", "type", "wrap", "cpu", "activity", "list", "log", "menu", "more", "sort", "eye-off", "minus", "pause", "stop", "key", "shield",
-        "image", "color", "droplet", "calculator", "qr", "zap", "star", "pin", "sliders", "help",
+        "image", "color", "droplet", "calculator", "qr", "zap", "bolt", "power", "plug", "star", "pin", "sliders", "help",
     ];
 
     const FALLBACK: &str = "__no-such-icon__";
@@ -368,6 +370,16 @@ mod tests {
                 assert!((r.width() * ppp - (size * ppp).round()).abs() < 1e-3);
                 assert!((r.center() - c).length() * ppp <= 0.75, "{ppp} {c:?}: {r:?}");
             }
+        }
+    }
+
+    #[test]
+    fn power_is_its_own_icon_and_bolt_is_zap() {
+        // Unit converter: Energy shows the bolt, Power the plug, so the two rows differ.
+        assert_eq!(path("bolt"), path("zap"));
+        assert_eq!(path("plug"), path("power"));
+        for other in ["zap", "cpu", "pin", "stash", "pop"] {
+            assert_ne!(path("power"), path(other), "power draws the same as {other}");
         }
     }
 
