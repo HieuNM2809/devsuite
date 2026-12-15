@@ -688,7 +688,9 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(ctx: &egui::Context, profile: &Profile, cwd: &Path, size: (u16, u16), id: u64, drawn: &Arc<AtomicU64>) -> Result<Self, String> {
+    /// `scrollback`: lines kept above the screen (see scrollback_lines).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(ctx: &egui::Context, profile: &Profile, cwd: &Path, size: (u16, u16), id: u64, drawn: &Arc<AtomicU64>, scrollback: usize) -> Result<Self, String> {
         let pair = native_pty_system().openpty(PtySize { rows: size.0, cols: size.1, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
         let mut cmd = CommandBuilder::new(&profile.exe);
         let nonce = new_nonce();
@@ -737,11 +739,12 @@ impl Session {
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
         let cb = Cb { wsl: (profile.id == "wsl").then(String::new), nonce, no_c: profile.id == "cmd", ..Default::default() };
-        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(size.0), nz(size.1), 5000, cb)));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(size.0), nz(size.1), scrollback_lines(scrollback), cb)));
         let done = Arc::new(AtomicBool::new(false));
         let pop_vp: Arc<Mutex<Option<egui::ViewportId>>> = Arc::new(Mutex::new(None));
         {
             let (parser, done, ctx, writer, drawn, pop_vp) = (parser.clone(), done.clone(), ctx.clone(), writer.clone(), drawn.clone(), pop_vp.clone());
+            let (note_ctx, note_pop) = (ctx.clone(), pop_vp.clone());
             // Its own window when popped out (repainting it repaints the window it lives in),
             // else the main one while the terminal is on screen.
             let repaint = move |after: std::time::Duration| {
@@ -760,11 +763,16 @@ impl Session {
                         match reader.read(&mut buf) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                let replies = {
+                                let (replies, noted) = {
                                     let mut p = parser.lock().unwrap();
                                     p.process(&buf[..n]);
-                                    std::mem::take(&mut p.callbacks_mut().replies)
+                                    (std::mem::take(&mut p.callbacks_mut().replies), p.callbacks().note.is_some())
                                 };
+                                // A long command finished: one frame even while the terminal is
+                                // hidden, so its toast shows now (see Terminal::popups).
+                                if noted && note_pop.lock().unwrap().is_none() {
+                                    note_ctx.request_repaint();
+                                }
                                 if !replies.is_empty() {
                                     let mut w = writer.lock().unwrap();
                                     let _ = w.write_all(&replies);
@@ -827,13 +835,7 @@ impl Session {
             return self.profile.name.clone();
         }
         let t = self.parser.lock().unwrap().callbacks().title.clone();
-        let t = t.trim();
-        if t.is_empty() {
-            self.profile.name.to_string()
-        } else {
-            // Shells often put the full exe path in the title.
-            t.rsplit(['\\', '/']).next().unwrap_or(t).to_string()
-        }
+        shown_title(&t, &self.profile.name)
     }
 
     /// The folder the shell is in now (reported by our hook, with the nonce), else the one it
@@ -882,6 +884,17 @@ impl Session {
         let sel = self.sel.filter(|(a, b)| a != b)?;
         sel_text(&mut self.parser.lock().unwrap(), sel)
     }
+}
+
+/// The tab title for the shell's window title `title`: its last path segment (shells often put
+/// the full exe path there), the whole title when that is empty ("user@host: /"), else `profile`.
+fn shown_title(title: &str, profile: &str) -> String {
+    let t = title.trim();
+    if t.is_empty() {
+        return profile.to_string();
+    }
+    let last = t.rsplit(['\\', '/']).next().unwrap_or(t).trim();
+    if last.is_empty() { t.to_string() } else { last.to_string() }
 }
 
 /// Whether a terminal last drawn in frame `drawn` is still on screen at frame `now` (drawn in
@@ -970,10 +983,39 @@ struct Saved {
     tabs: Vec<SavedTab>,
     #[serde(default)]
     active_tab: usize,
+    /// Lines of scrollback each new tab keeps.
+    #[serde(default = "default_scrollback")]
+    scrollback: usize,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn default_scrollback() -> usize {
+    5000
+}
+
+/// The scrollback choices offered (lines).
+const SCROLLBACK_CHOICES: [usize; 4] = [1000, 5000, 10000, 20000];
+
+/// A line count with a space between thousands, as the choices are shown: 20000 is "20 000".
+fn fmt_lines(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A scrollback length as used: a hand-edited or broken setting is kept between 500 and 20 000
+/// lines (every line kept costs memory in each tab).
+fn scrollback_lines(n: usize) -> usize {
+    n.clamp(500, 20000)
 }
 
 /// A tab as saved for the next start (shell tabs only: an ssh or agent tab is not opened again).
@@ -1179,6 +1221,7 @@ enum Changed {
     CopyOnSelect,
     Restore,
     Tabs,
+    Scrollback,
 }
 
 fn saved_path() -> PathBuf {
@@ -1260,6 +1303,8 @@ pub struct Terminal {
     pop_req: Option<u64>,
     /// Width of the buttons at the right of the tab strip last frame: the tabs share what is left.
     strip_right_w: f32,
+    /// Lines of scrollback a new tab keeps (a setting; open tabs keep theirs).
+    scrollback: usize,
 }
 
 /// A tab in its own window. The session is the same one (its shell keeps running).
@@ -1402,6 +1447,12 @@ fn search_lines(lines: &[String], re: &regex::Regex) -> (Vec<usize>, usize) {
     (hits, count)
 }
 
+/// Width of the find field when the bar has `room` px: 260 when it fits, else what is left after
+/// the buttons and the match count (about 300 px), never under 110.
+fn find_field_width(room: f32) -> f32 {
+    if room.is_nan() { 260.0 } else { (room - 300.0).clamp(110.0, 260.0) }
+}
+
 /// After a new search: the index of the first hit at or after absolute line `prev` (the match
 /// that was current), the last hit when it was dropped and nothing newer matches.
 fn follow_hit(hits: &[usize], base: usize, prev: usize) -> usize {
@@ -1420,6 +1471,16 @@ impl Terminal {
     /// Each popped-out tab gets a window with its terminal and find bar; "back" or closing the
     /// window puts it back as a tab with its shell still running.
     pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+        // The Terminal is not on screen (another tool, Code's panel hidden): a long command that
+        // finished says so now, not only once the user comes back to it.
+        if !shown_lately(self.drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
+            for t in &self.tabs {
+                let note = t.parser.lock().unwrap().callbacks_mut().note.take();
+                if let Some((cmd, ok, d)) = note {
+                    toast_note(ctx, cmd, ok, d);
+                }
+            }
+        }
         if self.popped.is_empty() {
             return;
         }
@@ -1470,10 +1531,7 @@ impl Terminal {
             let cb = g.callbacks_mut();
             if let Some((cmd, ok, d)) = cb.note.take() {
                 if !window_focused {
-                    let cmd: String = if cmd.chars().count() > 40 { cmd.chars().take(39).chain(['…']).collect() } else { cmd };
-                    let kind = if ok { crate::kit::Kind::Ok } else { crate::kit::Kind::Error };
-                    let what = if ok { crate::i18n::t("xong") } else { crate::i18n::t("lỗi") };
-                    crate::kit::toast(&ctx, kind, format!("{cmd} — {what} ({})", fmt_took(d)));
+                    toast_note(&ctx, cmd, ok, d);
                 }
             }
             cb.unseen = None;
@@ -1616,6 +1674,7 @@ impl Terminal {
             in_popup: false,
             pop_req: None,
             strip_right_w: 320.0,
+            scrollback: scrollback_lines(s.as_ref().map(|s| s.scrollback).unwrap_or_else(default_scrollback)),
         }
     }
 
@@ -1673,6 +1732,7 @@ impl Terminal {
             Changed::PasteWarn => s.paste_warn = self.paste_warn,
             Changed::CopyOnSelect => s.copy_on_select = self.copy_on_select,
             Changed::Restore => s.restore = self.restore,
+            Changed::Scrollback => s.scrollback = self.scrollback,
             Changed::Tabs => {
                 s.tabs = self.saved_tabs.clone();
                 s.active_tab = self.saved_active;
@@ -1697,6 +1757,7 @@ impl Terminal {
             restore: self.restore,
             tabs: self.saved_tabs.clone(),
             active_tab: self.saved_active,
+            scrollback: self.scrollback,
         }
     }
 
@@ -1792,7 +1853,13 @@ impl Terminal {
                 egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
                     for (title, what) in &busy {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).family(crate::theme::semibold()).color(p.fg));
+                            // A long shell title never pushes the command out of the dialog.
+                            let tw = (ui.available_width() * 0.4).max(60.0);
+                            let short = crate::kit::elide(ui, title, tw, 13.0);
+                            let tl = ui.label(RichText::new(&short).family(crate::theme::semibold()).color(p.fg));
+                            if short != *title {
+                                tl.on_hover_text(title.as_str());
+                            }
                             let w = ui.available_width();
                             let what = crate::kit::elide(ui, what, w, 12.0);
                             ui.label(RichText::new(what).monospace().size(12.0).color(p.fg2));
@@ -1867,7 +1934,7 @@ impl Terminal {
     /// Opens a tab; false (and the error shown) when the shell did not start.
     fn spawn_profile(&mut self, ctx: &egui::Context, p: Profile, cwd: PathBuf) -> bool {
         let size = self.tabs.get(self.active).map(|t| t.size).unwrap_or((30, 100));
-        match Session::spawn(ctx, &p, &cwd, size, self.next_id, &self.drawn) {
+        match Session::spawn(ctx, &p, &cwd, size, self.next_id, &self.drawn, self.scrollback) {
             Ok(s) => {
                 self.next_id += 1;
                 self.tabs.push(s);
@@ -1947,10 +2014,7 @@ impl Terminal {
             let cb = g.callbacks_mut();
             if let Some((cmd, ok, d)) = cb.note.take() {
                 if i != self.active || !window_focused {
-                    let cmd: String = if cmd.chars().count() > 40 { cmd.chars().take(39).chain(['…']).collect() } else { cmd };
-                    let kind = if ok { crate::kit::Kind::Ok } else { crate::kit::Kind::Error };
-                    let what = if ok { crate::i18n::t("xong") } else { crate::i18n::t("lỗi") };
-                    crate::kit::toast(&ctx, kind, format!("{cmd} — {what} ({})", fmt_took(d)));
+                    toast_note(&ctx, cmd, ok, d);
                 }
             }
             if i == self.active {
@@ -2647,7 +2711,9 @@ impl Terminal {
         crate::kit::toolbar_frame(p).show(ui, |ui| {
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "search", 14.0, p.fg3);
-                let mut edit = egui::TextEdit::singleline(&mut f.query).hint_text(if f.regex { crate::i18n::t("Biểu thức chính quy, vd. error|warn") } else { crate::i18n::t("Tìm trong output") }).desired_width(260.0).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER);
+                // Narrow window or split: the field gives way so the buttons and the count stay in view.
+                let fw = find_field_width(ui.available_width());
+                let mut edit = egui::TextEdit::singleline(&mut f.query).hint_text(if f.regex { crate::i18n::t("Biểu thức chính quy, vd. error|warn") } else { crate::i18n::t("Tìm trong output") }).desired_width(fw).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER);
                 if f.regex {
                     edit = edit.font(egui::TextStyle::Monospace);
                 }
@@ -2790,6 +2856,7 @@ impl Terminal {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                let strip_w = ui.available_width();
                 // Many tabs share the strip: titles are cut so the buttons at its right stay in view.
                 let title_max = tab_title_room(ui.available_width() - self.strip_right_w, n_tabs + self.popped.len());
                 for (i, t) in self.tabs.iter().enumerate() {
@@ -3097,6 +3164,16 @@ impl Terminal {
                             }
                         }
                     }
+                    ui.separator();
+                    ui.label(RichText::new(crate::i18n::t("Số dòng cuộn lại (tab mới)")).size(11.5).color(p.fg3)).on_hover_text(crate::i18n::t("Các tab đang mở giữ số dòng cũ. Càng nhiều dòng càng tốn bộ nhớ."));
+                    ui.horizontal(|ui| {
+                        for n in SCROLLBACK_CHOICES {
+                            if ui.selectable_label(self.scrollback == n, fmt_lines(n)).clicked() && self.scrollback != n {
+                                self.scrollback = n;
+                                self.persist(Changed::Scrollback);
+                            }
+                        }
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.embedded.is_none() {
@@ -3261,12 +3338,39 @@ impl Terminal {
                     // Quick launch for AI coding agents: each opens in a new tab, in the current tab's folder.
                     if !agents().is_empty() && self.embedded.is_none() {
                         crate::kit::tb_sep(ui, p);
-                        for (cmd, label, rgb) in agents().iter().rev() {
-                            if agent_btn(ui, p, label, Color32::from_rgb(rgb[0], rgb[1], rgb[2])).on_hover_text(crate::i18n::tf(format!("Mở {label} ({cmd}) trong tab mới"))).clicked() {
-                                launch = Some((cmd, label));
+                        // Not room for every pill beside the tabs at their narrowest (a narrow
+                        // window, many agents): one AI chip with a menu, never pills over the tabs.
+                        let font = egui::FontId::new(12.0, crate::theme::semibold());
+                        let pills: f32 = agents().iter().map(|(_, label, _)| ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 38.0).sum::<f32>() + 24.0;
+                        let left = strip_w - ui.min_rect().width();
+                        if agents_fit(left, n_tabs, self.popped.len(), pills) {
+                            for (cmd, label, rgb) in agents().iter().rev() {
+                                if agent_btn(ui, p, label, Color32::from_rgb(rgb[0], rgb[1], rgb[2])).on_hover_text(crate::i18n::tf(format!("Mở {label} ({cmd}) trong tab mới"))).clicked() {
+                                    launch = Some((cmd, label));
+                                }
                             }
+                            ui.label(RichText::new("AI").size(11.0).family(crate::theme::semibold()).color(p.fg2));
+                        } else {
+                            let ab = chip_btn(ui, p, "ai-agent", crate::i18n::t("Mở AI coding agent trong tab mới"));
+                            egui::Popup::menu(&ab).show(|ui| {
+                                ui.set_min_width(200.0);
+                                for (cmd, label, rgb) in agents() {
+                                    let dot = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    let dot = if p.dark { on_dark(dot) } else { dot };
+                                    let (r, b) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(200.0), 28.0), egui::Sense::click());
+                                    if b.hovered() {
+                                        ui.painter().rect_filled(r, 5.0, p.bg3);
+                                    }
+                                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.left() + 14.0, r.center().y), egui::vec2(15.0, 15.0)), agent_icon(label), 15.0, dot);
+                                    ui.painter().text(egui::pos2(r.left() + 30.0, r.center().y), egui::Align2::LEFT_CENTER, *label, egui::FontId::proportional(13.0), p.fg);
+                                    ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), egui::Align2::RIGHT_CENTER, *cmd, egui::FontId::monospace(11.5), p.fg3);
+                                    if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        launch = Some((cmd, label));
+                                        ui.close();
+                                    }
+                                }
+                            });
                         }
-                        ui.label(RichText::new("AI").size(11.0).family(crate::theme::semibold()).color(p.fg2));
                     }
                     self.strip_right_w = ui.min_rect().width();
                 });
@@ -4164,6 +4268,12 @@ fn paste_preview(text: &str) -> (Vec<String>, bool) {
     (norm.lines().map(|l| l.replace('\t', "    ")).collect(), ends)
 }
 
+/// What a Cut event sends. egui makes one of Ctrl+X and of Shift+Delete alike: Shift+Delete must
+/// stay a Delete key (as Ctrl+X it quits nano or starts a bash C-x chord).
+fn cut_bytes(shift: bool, ctrl: bool) -> &'static [u8] {
+    if shift && !ctrl { b"\x1b[3;2~" } else { b"\x18" }
+}
+
 /// Sends keyboard input to the shell; returns what was sent (for broadcast input) and a paste
 /// held back for a yes (`warn`: multi-line pastes are asked about).
 fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> (Vec<Sent>, Option<String>) {
@@ -4199,8 +4309,12 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
                 }
             },
             egui::Event::Cut => {
-                t.send(b"\x18");
-                out.push(Sent::Bytes(b"\x18".to_vec()));
+                let m = ui.input(|i| i.modifiers);
+                let b = cut_bytes(m.shift, m.ctrl);
+                t.sel = None;
+                scroll_to_bottom(t);
+                t.send(b);
+                out.push(Sent::Bytes(b.to_vec()));
             }
             egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
                 use egui::Key as K;
@@ -4518,6 +4632,14 @@ fn tab_title_room(width: f32, n: usize) -> f32 {
     if per.is_nan() { 200.0 } else { per.clamp(36.0, 200.0) }
 }
 
+/// Whether the agent pills (`pills` px) fit in the `left` px of the tab strip that the buttons at
+/// its right leave, beside `tabs` tabs at their narrowest (a short title, icon, close button)
+/// and `popped` chips of tabs in their own window, plus the new-tab buttons.
+fn agents_fit(left: f32, tabs: usize, popped: usize, pills: f32) -> bool {
+    let tabs_min = tabs as f32 * 98.0 + popped as f32 * 110.0 + 72.0;
+    left - tabs_min - pills >= 0.0
+}
+
 /// `%SystemRoot%\explorer.exe` as a full path (never looked up on PATH).
 fn explorer_exe() -> PathBuf {
     let root = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|r| r.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -4678,14 +4800,25 @@ const OK_GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
 /// Failed-command marks: the one red of the app.
 const FAIL_RED: Color32 = crate::kit::RED;
 
+/// The toast for a long command that finished: "<command> — done (<time>)".
+fn toast_note(ctx: &egui::Context, cmd: String, ok: bool, d: std::time::Duration) {
+    let cmd: String = if cmd.chars().count() > 40 { cmd.chars().take(39).chain(['…']).collect() } else { cmd };
+    let kind = if ok { crate::kit::Kind::Ok } else { crate::kit::Kind::Error };
+    let what = if ok { crate::i18n::t("xong") } else { crate::i18n::t("lỗi") };
+    crate::kit::toast(ctx, kind, format!("{cmd} — {what} ({})", fmt_took(d)));
+}
+
 fn fmt_took(d: std::time::Duration) -> String {
     let s = d.as_secs_f32();
     if s < 1.0 {
         format!("{} ms", d.as_millis())
     } else if s < 60.0 {
         format!("{s:.1} s")
-    } else {
+    } else if d.as_secs() < 3600 {
         format!("{}m {:02}s", d.as_secs() / 60, d.as_secs() % 60)
+    } else {
+        // A dev server or ssh session runs for hours: "125m 07s" reads badly.
+        format!("{}h {:02}m", d.as_secs() / 3600, d.as_secs() % 3600 / 60)
     }
 }
 
@@ -4757,11 +4890,6 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
             (Some(_), None) => b.took.map(fmt_took).unwrap_or_default(),
         };
         let galley = painter.layout_no_wrap(status, egui::FontId::proportional(11.5), col);
-        // On hover the command itself, so what "copy" and "run again" will use is in view.
-        let shown: String = if hovered { b.cmd.replace('\n', " ") } else { String::new() };
-        let shown: String = if shown.chars().count() > 48 { shown.chars().take(47).chain(['…']).collect() } else { shown };
-        let cmd_galley = painter.layout_no_wrap(shown, egui::FontId::monospace(11.5), p.fg2);
-        let cmd_w = if hovered { cmd_galley.size().x + 10.0 } else { 0.0 };
         let btns: &[(&str, &str)] = if hovered && b.end.is_some() {
             &[("copy", "Sao chép lệnh"), ("file", "Sao chép output"), ("refresh", "Chạy lại")]
         } else if hovered {
@@ -4770,6 +4898,15 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
             &[]
         };
         let bw = 22.0;
+        // On hover the command itself, so what "copy" and "run again" will use is in view; in a
+        // narrow pane only as many chars as fit beside the status and the buttons (none if few).
+        let fixed = galley.size().x + 16.0 + btns.len() as f32 * bw + if btns.is_empty() { 0.0 } else { 6.0 };
+        let char_w = painter.layout_no_wrap("M".into(), egui::FontId::monospace(11.5), p.fg2).size().x;
+        let max_chars = if hovered { pill_cmd_chars(outer.width() - 20.0 - fixed - 10.0, char_w) } else { 0 };
+        let shown: String = if max_chars > 0 { b.cmd.replace('\n', " ") } else { String::new() };
+        let shown: String = if shown.chars().count() > max_chars { shown.chars().take(max_chars.saturating_sub(1)).chain(['…']).collect() } else { shown };
+        let cmd_galley = painter.layout_no_wrap(shown, egui::FontId::monospace(11.5), p.fg2);
+        let cmd_w = if max_chars > 0 { cmd_galley.size().x + 10.0 } else { 0.0 };
         let w = cmd_w + galley.size().x + 16.0 + btns.len() as f32 * bw + if btns.is_empty() { 0.0 } else { 6.0 };
         let h = (rh - 1.0).max(16.0);
         let ytop = if r0 >= 0 { y0 + 0.5 } else { area.top() + 0.5 };
@@ -4801,6 +4938,16 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
     }
     act
+}
+
+/// How many chars of the command a block's pill shows in `room` px of `char_w` each: at most 48,
+/// none when fewer than 6 would fit (a stub says nothing).
+fn pill_cmd_chars(room: f32, char_w: f32) -> usize {
+    if !(room > 0.0 && char_w > 0.0) {
+        return 0;
+    }
+    let n = ((room / char_w).floor() as usize).min(48);
+    if n < 6 { 0 } else { n }
 }
 
 /// Whether a running command's bar pulses: only its first 3 s (a dev server, tail -f or ssh
@@ -6206,5 +6353,73 @@ mod tests {
         assert!(!s.copy_on_select);
         let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh","copy_on_select":true}"#).unwrap();
         assert!(s.copy_on_select);
+    }
+
+    #[test]
+    fn scrollback_setting() {
+        // Older settings files have none: the 5000 lines every tab had before.
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh"}"#).unwrap();
+        assert_eq!(s.scrollback, 5000);
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh","scrollback":20000}"#).unwrap();
+        assert_eq!(s.scrollback, 20000);
+        assert_eq!(scrollback_lines(0), 500);
+        assert_eq!(scrollback_lines(5000), 5000);
+        assert_eq!(scrollback_lines(1_000_000), 20000);
+        assert!(SCROLLBACK_CHOICES.iter().all(|&n| scrollback_lines(n) == n));
+        assert_eq!(fmt_lines(500), "500");
+        assert_eq!(fmt_lines(1000), "1 000");
+        assert_eq!(fmt_lines(20000), "20 000");
+        assert_eq!(fmt_lines(1234567), "1 234 567");
+        // A new tab's parser keeps that many lines.
+        let mut p = vt100::Parser::new_with_callbacks(nz(5), nz(20), scrollback_lines(600), Cb::default());
+        for i in 0..2000 {
+            p.process(format!("{i}\r\n").as_bytes());
+        }
+        assert_eq!(max_scrollback(&mut p), 600);
+    }
+
+    #[test]
+    fn tab_titles_from_the_shell() {
+        assert_eq!(shown_title("", "PowerShell 7"), "PowerShell 7");
+        assert_eq!(shown_title("   ", "cmd"), "cmd");
+        assert_eq!(shown_title(r"C:\Program Files\PowerShell\7\pwsh.exe", "x"), "pwsh.exe");
+        assert_eq!(shown_title("vim", "x"), "vim");
+        // A title ending in a slash (the root folder) keeps its text instead of going blank.
+        assert_eq!(shown_title("user@host: /", "x"), "user@host: /");
+        assert_eq!(shown_title("MINGW64:/c/Users/", "x"), "MINGW64:/c/Users/");
+    }
+
+    #[test]
+    fn long_runs_in_hours() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(fmt_took(std::time::Duration::from_millis(250)), "250 ms");
+        assert_eq!(fmt_took(s(12)), "12.0 s");
+        assert_eq!(fmt_took(s(3599)), "59m 59s");
+        assert_eq!(fmt_took(s(3600)), "1h 00m");
+        assert_eq!(fmt_took(s(7325)), "2h 02m");
+    }
+
+    #[test]
+    fn shift_delete_is_not_ctrl_x() {
+        assert_eq!(cut_bytes(true, false), b"\x1b[3;2~");
+        assert_eq!(cut_bytes(false, true), b"\x18");
+        assert_eq!(cut_bytes(true, true), b"\x18");
+    }
+
+    #[test]
+    fn narrow_panes_keep_their_controls() {
+        assert_eq!(find_field_width(1000.0), 260.0);
+        assert_eq!(find_field_width(500.0), 200.0);
+        assert_eq!(find_field_width(300.0), 110.0);
+        assert_eq!(find_field_width(f32::NAN), 260.0);
+        assert_eq!(pill_cmd_chars(700.0, 7.0), 48);
+        assert_eq!(pill_cmd_chars(70.0, 7.0), 10);
+        assert_eq!(pill_cmd_chars(35.0, 7.0), 0);
+        assert_eq!(pill_cmd_chars(-5.0, 7.0), 0);
+        assert_eq!(pill_cmd_chars(100.0, 0.0), 0);
+        assert_eq!(pill_cmd_chars(f32::NAN, 7.0), 0);
+        assert!(agents_fit(1000.0, 2, 0, 300.0));
+        assert!(!agents_fit(500.0, 3, 1, 300.0));
+        assert!(!agents_fit(f32::NAN, 1, 0, 100.0));
     }
 }
