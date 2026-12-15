@@ -7841,6 +7841,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không tìm thấy {}", "Not found: {}"),
             ("lỗi không mong đợi khi dán", "unexpected error while pasting"),
             ("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Ctrl+L đi tới đường dẫn · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới", "Keyboard: ↑ ↓ select (Shift: several) · Enter open · Backspace parent folder · Alt+← / Alt+→ back / forward · Del: Recycle Bin · F2 rename · Ctrl+A select all · Ctrl+C / Ctrl+X / Ctrl+V copy, cut, paste · Ctrl+Shift+C copy path · Ctrl+Shift+N new folder · Ctrl+F filter · Ctrl+L go to path · Esc clear selection, cancel cut · type a name to jump to it"),
+            ("Chạy lại request lỗi", "Run failed requests again"),
+            ("Chỉ gửi lại các request bị lỗi HTTP hoặc trượt test ở lần chạy này", "Send again only the requests that had an HTTP error or a failed test in this run"),
+            ("Đóng các tab không có thay đổi", "Close tabs without changes"),
+            ("Các tab có thay đổi chưa lưu vẫn mở", "Tabs with unsaved changes stay open"),
+            ("Ẩn thông báo", "Dismiss message"),
+            ("{} tab có thay đổi chưa lưu vẫn mở dạng request mới", "{} tab(s) with unsaved changes stay open as new requests"),
         ])
     })
 }
