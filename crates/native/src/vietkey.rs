@@ -123,6 +123,31 @@ fn save_now() {
     }
 }
 
+/// A save asked by the tab is waiting (see `save_soon`).
+static SAVE_DUE: AtomicBool = AtomicBool::new(false);
+
+/// Saves a moment later, off the UI thread: the tab commits on every keystroke in its boxes, and
+/// a synced write per key made typing in the abbreviation table lag. Several asks in a row make
+/// one write, of the newest settings. `stop` (also run when the app closes) writes what waits.
+fn save_soon() {
+    if no_writes() || SAVE_DUE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    later(|| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        if SAVE_DUE.swap(false, Ordering::SeqCst) {
+            save_now();
+        }
+    });
+}
+
+/// Writes a save that `save_soon` still holds, now.
+fn flush_save() {
+    if SAVE_DUE.swap(false, Ordering::SeqCst) {
+        save_now();
+    }
+}
+
 /// Writes the settings as they are now, swapped in whole (see `save_now`).
 fn write_cfg() -> Result<(), String> {
     if no_writes() {
@@ -231,7 +256,7 @@ pub fn config() -> Config {
 
 /// Changes the settings in place, under the lock (without writing the file).
 fn update(f: impl FnOnce(&mut Config)) {
-    {
+    let tray_changed = {
         let mut s = lock();
         let old = (s.cfg.on, s.cfg.method, s.cfg.modern, s.cfg.spell);
         f(&mut s.cfg);
@@ -241,8 +266,12 @@ fn update(f: impl FnOnce(&mut Config)) {
         if old != (s.cfg.on, s.cfg.method, s.cfg.modern, s.cfg.spell) {
             s.typer.reset();
         }
+        (old.0, old.1) != (s.cfg.on, s.cfg.method)
+    };
+    // The icon shows only V / E and the method: not redrawn (by Explorer) on every keystroke.
+    if tray_changed {
+        refresh_tray();
     }
-    refresh_tray();
 }
 
 /// The tab's edits of one frame: `edited` is what the tab made of its copy `before`. Only what
@@ -288,7 +317,7 @@ fn merge(before: &Config, edited: &Config, current: &Config) -> Config {
 /// Saves what the tab changed of its copy `before` (see `merge`).
 fn commit(before: &Config, edited: &Config) {
     update(|cur| *cur = merge(before, edited, cur));
-    save_now();
+    save_soon();
 }
 
 // ------------------------------------------------------------------ abbreviation files
@@ -488,12 +517,18 @@ fn add_macros(list: &mut Vec<(String, String)>, new: Vec<(String, String)>) -> (
     (added, changed)
 }
 
+/// An app (exe name, lower case) the user could mean to leave out: not DevSuite and not a part of
+/// Windows that is always there without a window of its own to type in.
+fn pickable(name: &str) -> bool {
+    const SHELL: &[&str] = &["applicationframehost.exe", "textinputhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "lockapp.exe", "systemsettingsbroker.exe", "dwm.exe", "csrss.exe"];
+    name.ends_with(".exe") && !name.starts_with("devsuite") && !SHELL.contains(&name)
+}
+
 /// The apps to offer for leaving out: exe names, lower case, once each, sorted; not DevSuite, not
 /// those left out already and not the parts of Windows that are always there without a window
 /// of their own to type in.
 fn app_choices(names: impl IntoIterator<Item = String>, excluded: &[String]) -> Vec<String> {
-    const SHELL: &[&str] = &["applicationframehost.exe", "textinputhost.exe", "shellexperiencehost.exe", "startmenuexperiencehost.exe", "searchhost.exe", "searchapp.exe", "lockapp.exe", "systemsettingsbroker.exe", "dwm.exe", "csrss.exe"];
-    let mut v: Vec<String> = names.into_iter().map(|n| n.trim().to_lowercase()).filter(|n| n.ends_with(".exe") && !n.starts_with("devsuite") && !SHELL.contains(&n.as_str()) && !excluded.contains(n)).collect();
+    let mut v: Vec<String> = names.into_iter().map(|n| n.trim().to_lowercase()).filter(|n| pickable(n) && !excluded.contains(n)).collect();
     v.sort();
     v.dedup();
     v
@@ -639,6 +674,8 @@ pub fn start(ctx: &egui::Context) {
 }
 
 pub fn stop() {
+    // Runs when the app closes: an edit of the last moment is not lost.
+    flush_save();
     // The flag first, then the thread id: a thread that is still starting reads them the other
     // way round, so one of the two always sees the stop.
     STOP.store(true, Ordering::SeqCst);
@@ -1566,6 +1603,11 @@ pub struct VietkeyTab {
     /// The simulation of the last frame: its input, the settings and the minute it was made in
     /// (for {time}), and the result. Not worked out again on every frame.
     sim_cache: Option<(String, Config, i64, String)>,
+    /// A text box had the keyboard at the end of the last frame (its Esc is its own).
+    typing: bool,
+    /// Add was pressed for an abbreviation that exists with other text, at this time: a second
+    /// press within a few seconds replaces it (else that text would be lost without a word).
+    confirm_replace: Option<(String, f64)>,
 }
 
 /// How long Undo is offered after abbreviations are deleted (seconds).
@@ -1644,6 +1686,19 @@ fn macro_issues_in(list: &[(String, String)], method: Method) -> Vec<Option<Macr
             }
         })
         .collect()
+}
+
+/// Does an abbreviation row match the search `q`? In its key or its text, any case. A search
+/// typed without marks finds the words with them ("viet" finds "Việt Nam"); one with marks
+/// looks for exactly those ("việt" does not find "viết").
+fn macro_matches(key: &str, text: &str, q: &str) -> bool {
+    let q = q.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let plain = vnengine::strip_marks(&q) == q;
+    let hay = |s: &str| if plain { vnengine::strip_marks(s).to_lowercase() } else { s.to_lowercase() };
+    hay(key).contains(&q) || hay(text).contains(&q)
 }
 
 /// "keys → text" for each set of keys, as the engine types them with these options.
@@ -1776,9 +1831,11 @@ impl VietkeyTab {
             self.other_rx = Some(rx);
             self.other_at = Some(now);
         }
-        // A start that failed is not tried again on every frame: the card below has Retry.
+        // A start that failed is not tried again on every frame: the card below has Retry. With
+        // "start with DevSuite" off, opening the tab does not put the hook in either: the card
+        // has the Start button.
         let failed = failure();
-        if !running() && !self.stopped && self.other_known && self.other.is_none() && failed.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
+        if !running() && !self.stopped && config().autostart && self.other_known && self.other.is_none() && failed.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
             start(&ctx);
         }
         // The tab edits a copy; what it changed is merged into the settings as they are then
@@ -1859,6 +1916,7 @@ impl VietkeyTab {
         if c != before {
             commit(&before, &c);
         }
+        self.typing = ctx.egui_wants_keyboard_input();
         // Switches made by the hook repaint on their own. While the simulation box has the focus
         // the tab must say so every < 2 s (see `raw_keys`); otherwise a slow refresh is enough
         // for the "app used last" chip and the check for another input method.
@@ -1984,7 +2042,7 @@ impl VietkeyTab {
     }
 
     /// The settings at a glance, and the app typed in last (left out or not).
-    fn status_chips(ui: &mut egui::Ui, p: &Palette, c: &Config, run: bool) {
+    fn status_chips(ui: &mut egui::Ui, p: &Palette, c: &mut Config, run: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
             chip(ui, p, if c.modern { crate::i18n::t("Dấu kiểu mới") } else { crate::i18n::t("Dấu kiểu cũ") }, p.fg2);
@@ -2001,11 +2059,19 @@ impl VietkeyTab {
                 chip(ui, p, crate::i18n::t("Nhớ theo ứng dụng"), p.fg2);
             }
             if run {
-                if let Some(a) = recent_apps().into_iter().find(|a| !a.starts_with("devsuite")) {
-                    if c.excluded.contains(&a) {
+                if let Some(a) = recent_apps().into_iter().find(|a| pickable(a)) {
+                    // Leave out (or take back) the app just typed in, without the picker: the
+                    // usual case after a game or a remote desktop got marks it should not.
+                    if let Some(i) = c.excluded.iter().position(|x| *x == a) {
                         chip(ui, p, &crate::i18n::tf(format!("Ứng dụng trước: {a} · bị loại trừ")), crate::kit::RED);
+                        if crate::kit::icon_btn(ui, p, "x", &crate::i18n::tf(format!("Bỏ loại trừ {a}"))).clicked() {
+                            c.excluded.remove(i);
+                        }
                     } else {
                         chip(ui, p, &crate::i18n::tf(format!("Ứng dụng trước: {a}")), p.fg2);
+                        if crate::kit::icon_btn(ui, p, "eye-off", &crate::i18n::tf(format!("Loại trừ {a}: bộ gõ không can thiệp vào ứng dụng này"))).clicked() {
+                            c.excluded.push(a);
+                        }
                     }
                 }
             }
@@ -2206,7 +2272,7 @@ impl VietkeyTab {
         ui.set_min_width(260.0);
         ui.horizontal(|ui| {
             let r = field(ui, &mut self.app_q, 216.0, crate::i18n::t("Tìm ứng dụng…"));
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.app_q.clear();
             }
             if crate::kit::icon_btn(ui, p, "refresh", crate::i18n::t("Đọc lại các ứng dụng đang mở")).clicked() {
@@ -2336,7 +2402,7 @@ impl VietkeyTab {
                 if std::mem::take(&mut self.focus_search) {
                     r.request_focus();
                 }
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.macro_q.clear();
                 }
                 if crate::kit::btn(ui, p, "folder", imp).on_hover_text(crate::i18n::t("Thêm từ tắt từ tệp .txt (mỗi dòng: từ tắt=thay bằng) hoặc .json — xem trước rồi mới thêm")).clicked() {
@@ -2359,7 +2425,7 @@ impl VietkeyTab {
                 ui.add_space(8.0);
             }
             let q = self.macro_q.trim().to_lowercase();
-            let shown: Vec<usize> = (0..c.macros.len()).filter(|&i| q.is_empty() || c.macros[i].0.to_lowercase().contains(&q) || c.macros[i].1.to_lowercase().contains(&q)).collect();
+            let shown: Vec<usize> = (0..c.macros.len()).filter(|&i| macro_matches(&c.macros[i].0, &c.macros[i].1, &q)).collect();
             let gap = ui.spacing().item_spacing.x;
             let key_w = (ui.available_width() * 0.28).clamp(70.0, 120.0);
             // Key, text, the problem mark (18 px) and the delete button (24 px).
@@ -2452,22 +2518,48 @@ impl VietkeyTab {
                 ui.label(RichText::new(crate::i18n::tf(format!("{bad} dòng có vấn đề (dấu đỏ) — di chuột lên dấu để xem."))).size(11.5).color(crate::kit::RED));
             }
             ui.add_space(6.0);
+            // A pending replace is for the key it was asked for, for a few seconds.
+            const REPLACE_SECS: f64 = 6.0;
+            if self.confirm_replace.as_ref().is_some_and(|(k, t)| now - t > REPLACE_SECS || *k != self.new_key.trim()) {
+                self.confirm_replace = None;
+            }
             ui.horizontal(|ui| {
                 field(ui, &mut self.new_key, key_w, crate::i18n::t("từ tắt"));
                 let r = field(ui, &mut self.new_val, new_w, crate::i18n::t("thay bằng"));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (crate::kit::btn(ui, p, "plus", add).clicked() || enter) && !self.new_key.trim().is_empty() {
+                let empty = self.new_key.trim().is_empty();
+                let pressed = ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "plus", add).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ từ tắt trước."))).inner.clicked();
+                if (pressed || enter) && !empty {
                     let k = self.new_key.trim().to_string();
+                    let v = self.new_val.clone();
                     if k.chars().any(char::is_whitespace) {
                         crate::kit::toast(ui.ctx(), crate::kit::Kind::Error, crate::i18n::t("Từ tắt phải là một từ, không có dấu cách."));
                     } else {
-                        add_macros(&mut c.macros, vec![(k, self.new_val.clone())]);
-                        self.new_key.clear();
-                        self.new_val.clear();
-                        self.macro_q.clear();
+                        let how = plan_import(&c.macros, &[(k.clone(), v.clone())]).remove(0);
+                        if matches!(how, Incoming::Changed(_)) && self.confirm_replace.is_none() {
+                            // Its text would be lost without a word: a second press replaces it.
+                            self.confirm_replace = Some((k, now));
+                            r.request_focus();
+                            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(REPLACE_SECS + 0.1));
+                        } else {
+                            if how == Incoming::Same {
+                                crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Từ tắt “{k}” đã có với đúng nội dung này.")));
+                            }
+                            add_macros(&mut c.macros, vec![(k, v)]);
+                            self.new_key.clear();
+                            self.new_val.clear();
+                            self.macro_q.clear();
+                            self.confirm_replace = None;
+                        }
                     }
                 }
             });
+            if let Some((k, _)) = &self.confirm_replace {
+                if let Some((_, old)) = c.macros.iter().find(|(o, _)| o == k) {
+                    let old = crate::kit::elide(ui, &old.replace('\n', " ⏎ "), (ui.available_width() * 0.5).max(80.0), 12.0);
+                    ui.label(RichText::new(crate::i18n::tf(format!("“{k}” đã có: “{old}”. Bấm Thêm lần nữa để thay nội dung."))).size(12.0).color(crate::kit::RED));
+                }
+            }
             ui.add_space(4.0);
             hint(ui, p, "Nội dung có thể chứa {date}, {time}, {year}, {weekday}: điền ngày, giờ, năm, thứ lúc gõ.");
         });
@@ -2501,6 +2593,7 @@ impl VietkeyTab {
     /// The file read for import: counts, each abbreviation with how it stands, what to do with
     /// those already in the list, then Add or Cancel.
     fn import_preview(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
+        let typing = self.typing;
         let Some(pv) = self.import.as_mut() else { return };
         let plan = plan_import(&c.macros, &pv.parsed.items);
         let new = plan.iter().filter(|x| **x == Incoming::New).count();
@@ -2577,7 +2670,10 @@ impl VietkeyTab {
                 if ui.add_enabled(adds > 0, crate::kit::primary(label, p).min_size(egui::vec2(130.0, 30.0))).clicked() {
                     done = Some(true);
                 }
-                if crate::kit::btn(ui, p, "x", crate::i18n::t("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Esc in a text box (the search's own Esc clears it) must not drop the preview.
+                // egui takes the focus away on Esc before the box sees it: asked of the last frame.
+                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !typing;
+                if crate::kit::btn(ui, p, "x", crate::i18n::t("Huỷ")).on_hover_text("Esc").clicked() || esc {
                     done = Some(false);
                 }
                 if adds == 0 {
@@ -2944,6 +3040,36 @@ mod tests {
         // Edited or deleted again since: Undo would throw that away.
         assert_eq!(undo_deletion(&u, &pairs(&[("ko", "không có")])), None);
         assert_eq!(undo_deletion(&u, &[]), None);
+    }
+
+    #[test]
+    fn the_abbreviation_search_finds_marked_words_from_plain_letters() {
+        assert!(macro_matches("vn", "Việt Nam", "viet"));
+        assert!(macro_matches("vn", "Việt Nam", " VIET "));
+        assert!(macro_matches("vn", "Việt Nam", "Việt"));
+        // A search with marks wants those marks.
+        assert!(!macro_matches("vn", "Việt Nam", "viết"));
+        assert!(macro_matches("dc", "được", "duoc"));
+        assert!(macro_matches("đc", "x", "dc"));
+        assert!(macro_matches("hn", "Hà Nội", "ha noi"));
+        assert!(!macro_matches("vn", "Việt Nam", "ha noi"));
+        // Nothing to look for: every row.
+        assert!(macro_matches("vn", "Việt Nam", "  "));
+    }
+
+    #[test]
+    fn only_real_apps_are_offered_to_leave_out() {
+        assert!(pickable("game.exe"));
+        assert!(!pickable("devsuite-native.exe"));
+        assert!(!pickable("searchhost.exe"));
+        assert!(!pickable("system"));
+    }
+
+    #[test]
+    fn tests_never_schedule_a_save() {
+        save_soon();
+        assert!(!SAVE_DUE.load(Ordering::SeqCst));
+        flush_save();
     }
 
     #[test]
