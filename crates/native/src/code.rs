@@ -551,6 +551,12 @@ enum Cmd {
     IndentLine,
     OutdentLine,
     JoinLines,
+    SortAsc,
+    SortDesc,
+    UniqueLines,
+    Upper,
+    Lower,
+    Title,
     /// Ctrl+Shift+L: a cursor on every place of the selection.
     SelectAllOccurrences,
     /// Ctrl+D: the next place of the selection gets a cursor too.
@@ -631,6 +637,12 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Thụt lề dòng", "Ctrl+]", Cmd::IndentLine),
     ("Editor: Giảm thụt lề dòng", "Ctrl+[", Cmd::OutdentLine),
     ("Editor: Nối dòng", "Ctrl+J", Cmd::JoinLines),
+    ("Editor: Sắp xếp dòng tăng dần", "", Cmd::SortAsc),
+    ("Editor: Sắp xếp dòng giảm dần", "", Cmd::SortDesc),
+    ("Editor: Xoá dòng trùng lặp", "", Cmd::UniqueLines),
+    ("Editor: Chuyển sang CHỮ HOA", "", Cmd::Upper),
+    ("Editor: Chuyển sang chữ thường", "", Cmd::Lower),
+    ("Editor: Viết Hoa Chữ Đầu Mỗi Từ", "", Cmd::Title),
     ("Editor: Đặt con trỏ ở mọi chỗ giống vùng chọn", "Ctrl+Shift+L", Cmd::SelectAllOccurrences),
     ("Editor: Thêm chỗ giống vùng chọn tiếp theo", "Ctrl+D", Cmd::AddNextOccurrence),
     ("Editor: Đi tới symbol…", "Ctrl+Shift+O", Cmd::Outline),
@@ -809,6 +821,26 @@ fn rename_problem(old: &Path, name: &str) -> Option<&'static str> {
     None
 }
 
+/// A name typed in the "new file / new folder" box (it may hold sub-folders, `src/app.js`):
+/// None when it stays inside the folder and is a valid Windows name, else why not. An absolute
+/// path, a drive, `..` or an empty part would put the file somewhere else than the folder chosen.
+fn create_problem(dir: &Path, name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some(crate::i18n::t("Tên không hợp lệ"));
+    }
+    if name.contains([':', '*', '?', '"', '<', '>', '|']) {
+        return Some(crate::i18n::t("Tên không được chứa : * ? \" < > |"));
+    }
+    if name.split(['/', '\\']).any(|c| c.trim().is_empty() || c == "." || c == "..") {
+        return Some(crate::i18n::t("Tên không hợp lệ"));
+    }
+    if dir.join(name.replace('/', "\\")).exists() {
+        return Some(crate::i18n::t("Đã có file hoặc thư mục trùng tên"));
+    }
+    None
+}
+
 /// The pFrom list for SHFileOperationW: each path ends with a NUL and the list with one more.
 /// Only full, plain paths: the shell ignores FOF_ALLOWUNDO for a relative path (it would delete
 /// it for good) and expands wildcards.
@@ -959,12 +991,14 @@ fn fuzzy(q: &str, s: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let s_low: Vec<char> = s.to_lowercase().chars().collect();
+    // One lower-case char per char: "İ" lower-cases to two, which would put `s_low` and `sb`
+    // out of step (and index `sb` past its end).
+    let s_low: Vec<char> = s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
     let sb: Vec<char> = s.chars().collect();
     let mut score = 0;
     let mut si = 0;
     let mut last: Option<usize> = None;
-    for qc in q.to_lowercase().chars() {
+    for qc in q.chars().map(|c| c.to_lowercase().next().unwrap_or(c)) {
         if qc == ' ' {
             continue;
         }
@@ -2722,22 +2756,32 @@ impl Code {
             }
             Cmd::Eol => {
                 if let Some(a) = self.active {
-                    if let Some(d) = self.doc_mut(a) {
+                    // An image or a diff has no line breaks to change: a dirty dot there could never be saved away.
+                    if let Some(d) = self.doc_mut(a).filter(|d| d.is_text()) {
                         d.crlf = !d.crlf;
                         d.dirty = true;
                         d.edited = Some(Instant::now());
                     }
                 }
             }
-            Cmd::Comment | Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines => {
+            Cmd::Comment | Cmd::MoveLineUp | Cmd::MoveLineDown | Cmd::CopyLineUp | Cmd::CopyLineDown | Cmd::DeleteLine | Cmd::InsertLineBelow | Cmd::InsertLineAbove | Cmd::IndentLine | Cmd::OutdentLine | Cmd::JoinLines | Cmd::SortAsc | Cmd::SortDesc | Cmd::UniqueLines | Cmd::Upper | Cmd::Lower | Cmd::Title => {
                 if let Some(a) = self.active {
                     let fg = self.fg;
                     if let Some(d) = self.doc_mut(a) {
                         // From the palette the editor has lost the keyboard: work on its last selection, then give the keyboard back.
                         if let (true, Some((head, anchor))) = (d.is_text(), d.last_cursor) {
                             let ed = ed_key(d.id, fg);
-                            line_cmd(ctx, ed, d, c, (anchor, head));
+                            let done = line_cmd(ctx, ed, d, c, (anchor, head));
                             ctx.memory_mut(|m| m.request_focus(ed));
+                            // From the palette nothing visible happens otherwise.
+                            let why = match c {
+                                Cmd::SortAsc | Cmd::SortDesc => Some(crate::i18n::t("Các dòng đã đúng thứ tự")),
+                                Cmd::UniqueLines => Some(crate::i18n::t("Không có dòng trùng lặp")),
+                                _ => None,
+                            };
+                            if let (false, Some(why)) = (done, why) {
+                                self.toast(why, true);
+                            }
                         }
                     }
                 }
@@ -5341,7 +5385,7 @@ impl Code {
         #[derive(Clone)]
         enum It {
             File(String),
-            Line(usize),
+            Line(usize, usize),
             Cmd(usize),
             Lang(Lang),
             Recent(PathBuf),
@@ -5351,7 +5395,7 @@ impl Code {
         let text = q.q.clone();
         match q.mode {
             QMode::Files if text.starts_with('@') => match self.active_doc().filter(|d| d.is_text()) {
-                None => items.push((crate::i18n::t("Không có editor đang mở").into(), String::new(), String::new(), It::Line(0))),
+                None => items.push((crate::i18n::t("Không có editor đang mở").into(), String::new(), String::new(), It::Line(0, 0))),
                 Some(d) => {
                     let syms = symbols(&d.text, d.lang);
                     let f = text[1..].trim();
@@ -5360,7 +5404,7 @@ impl Code {
                         v.sort_by(|a, b| b.0.cmp(&a.0));
                     }
                     if syms.is_empty() {
-                        items.push((crate::i18n::tf(format!("Không tìm thấy symbol trong file ({})", d.lang.name())), String::new(), String::new(), It::Line(0)));
+                        items.push((crate::i18n::tf(format!("Không tìm thấy symbol trong file ({})", d.lang.name())), String::new(), String::new(), It::Line(0, 0)));
                     }
                     for (_, s) in v {
                         let indent = if f.is_empty() { "    ".repeat(s.depth.min(6)) } else { String::new() };
@@ -5369,14 +5413,18 @@ impl Code {
                 }
             },
             QMode::Files if text.starts_with(':') => {
-                if let Ok(n) = text[1..].trim().parse::<usize>() {
-                    items.push((crate::i18n::tf(format!("Đi tới dòng {n}")), String::new(), String::new(), It::Line(n)));
-                } else if let Some(d) = self.active_doc() {
-                    items.push((crate::i18n::tf(format!("Nhập số dòng từ 1 đến {}", d.text.lines().count().max(1))), String::new(), String::new(), It::Line(0)));
+                match (parse_goto(&text[1..]), self.active_doc().filter(|d| d.is_text())) {
+                    (_, None) => items.push((crate::i18n::t("Không có editor đang mở").into(), String::new(), String::new(), It::Line(0, 0))),
+                    (Some((n, 0)), Some(_)) => items.push((crate::i18n::tf(format!("Đi tới dòng {n}")), String::new(), String::new(), It::Line(n, 1))),
+                    (Some((n, c)), Some(_)) => items.push((crate::i18n::tf(format!("Đi tới dòng {n}, cột {c}")), String::new(), String::new(), It::Line(n, c))),
+                    (None, Some(d)) => {
+                        let max = d.text.split('\n').count();
+                        items.push((crate::i18n::tf(format!("Nhập số dòng từ 1 đến {max} (dòng:cột để tới một cột)")), String::new(), String::new(), It::Line(0, 0)));
+                    }
                 }
             }
             QMode::Files => match &self.files {
-                None => items.push((crate::i18n::t("Đang lập chỉ mục file…").into(), String::new(), String::new(), It::Line(0))),
+                None => items.push((crate::i18n::t("Đang lập chỉ mục file…").into(), String::new(), String::new(), It::Line(0, 0))),
                 Some(files) => {
                     let mut scored: Vec<(i32, &String)> = if text.is_empty() {
                         let open: Vec<String> = self.docs.iter().filter_map(|d| d.path.as_ref()).filter_map(|p| p.strip_prefix(self.root.as_ref()?).ok()).map(|r| r.to_string_lossy().replace('\\', "/")).collect();
@@ -5536,10 +5584,10 @@ impl Code {
                     self.open_file(ctx, &root.join(f.replace('/', "\\")), false, None);
                 }
             }
-            Some(It::Line(n)) if n > 0 => {
+            Some(It::Line(n, col)) if n > 0 => {
                 if let Some(a) = self.active {
-                    if let Some(d) = self.doc_mut(a) {
-                        let c = char_at_line(&d.text, n, 1);
+                    if let Some(d) = self.doc_mut(a).filter(|d| d.is_text()) {
+                        let c = char_at_line(&d.text, n, col);
                         d.reveal = Some((c, c, true));
                     }
                 }
@@ -5581,7 +5629,12 @@ impl Code {
                     ui.add_space(8.0);
                     let r = ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::t("Tên (có thể gồm thư mục con, vd: src/app.js)")).desired_width(f32::INFINITY));
                     r.request_focus();
-                    if enter && !name.trim().is_empty() {
+                    // Nothing typed yet is not an error to show.
+                    let problem = if name.trim().is_empty() { None } else { create_problem(dir, name) };
+                    if let Some(why) = problem {
+                        ui.label(RichText::new(why).size(12.0).color(crate::kit::bad_text(p)));
+                    }
+                    if enter && create_problem(dir, name).is_none() {
                         result = Some(true);
                     }
                 }
@@ -5701,6 +5754,7 @@ impl Code {
                     let can = match modal {
                         Modal::ReplaceAll { plan, on } => plan.as_ref().is_ok_and(|p| !replace_targets(p, on).is_empty()),
                         Modal::Rename { path, name } => rename_problem(path, name).is_none(),
+                        Modal::Create { dir, name, .. } => create_problem(dir, name).is_none(),
                         _ => true,
                     };
                     let go = ui.add_enabled_ui(can, |ui| if danger { crate::kit::danger_btn(ui, p, "", ok) } else { crate::kit::primary_btn(ui, p, "", ok) }).inner;
@@ -5728,7 +5782,9 @@ impl Code {
         match modal {
             Modal::Create { dir, is_dir, name } => {
                 let path = dir.join(name.trim().replace('/', "\\"));
-                let res = if path.exists() {
+                let res = if let Some(why) = create_problem(&dir, &name) {
+                    Err(why.to_string())
+                } else if path.exists() {
                     Err(crate::i18n::t("đã tồn tại").to_string())
                 } else if is_dir {
                     std::fs::create_dir_all(&path).map_err(|e| e.to_string())
@@ -6420,6 +6476,139 @@ fn trim_trailing(text: &str, sel: (usize, usize), keep: Option<usize>) -> Option
     Some((out, sel))
 }
 
+/// "12", "12:5", "12,5" or "12 5" typed after ":" in Go to Line: (line, column), column 0 when
+/// none was given. None when there is no line number (or it is 0).
+fn parse_goto(s: &str) -> Option<(usize, usize)> {
+    let mut it = s.trim().splitn(2, [':', ',', ' ']);
+    let line = it.next()?.trim().parse::<usize>().ok().filter(|l| *l > 0)?;
+    let col = match it.next().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => c.parse::<usize>().ok()?.max(1),
+        None => 0,
+    };
+    Some((line, col))
+}
+
+/// The lines a whole-line command works on: the selected ones, or every line when the selection
+/// is within one line. An empty last line (the text ends with a line break) is left out.
+fn block_lines(text: &str, spans: &[(usize, usize, usize)], sel: (usize, usize)) -> (usize, usize, bool) {
+    let (i, j) = sel_lines(text, sel);
+    let (i, mut j, whole) = if i == j { (0, spans.len() - 1, true) } else { (i, j, false) };
+    if j > i && spans[j].0 == spans[j].1 && spans[j].2 == text.len() {
+        j -= 1;
+    }
+    (i, j, whole)
+}
+
+/// Writes `lines` in place of lines `i..=j`; the line endings stay where they were (the last line
+/// written takes line `j`'s). Returns the text and the char range of the written block.
+fn put_lines(text: &str, spans: &[(usize, usize, usize)], i: usize, j: usize, lines: &[&str]) -> (String, (usize, usize)) {
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..spans[i].0]);
+    let start = out.chars().count();
+    let mut end = start;
+    for (k, l) in lines.iter().enumerate() {
+        out.push_str(l);
+        end = out.chars().count();
+        let src = if k + 1 == lines.len() { j } else { i + k };
+        out.push_str(&text[spans[src].1..spans[src].2]);
+    }
+    out.push_str(&text[spans[j].2..]);
+    (out, (start, end))
+}
+
+/// Sorts the selected lines (every line when nothing spans lines), case-insensitively first,
+/// ascending or `desc`. The sorted block is selected; on a whole-file sort the caret stays. None:
+/// already in order.
+fn sort_lines(text: &str, sel: (usize, usize), desc: bool) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let (i, j, whole) = block_lines(text, &spans, sel);
+    let mut lines: Vec<&str> = (i..=j).map(|l| &text[spans[l].0..spans[l].1]).collect();
+    lines.sort_by(|a, b| {
+        let o = a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b));
+        if desc { o.reverse() } else { o }
+    });
+    let (out, block) = put_lines(text, &spans, i, j, &lines);
+    if out == text {
+        return None;
+    }
+    let n = out.chars().count();
+    Some((out, if whole { (sel.0.min(n), sel.1.min(n)) } else { block }))
+}
+
+/// Takes away the selected lines (every line when nothing spans lines) that repeat an earlier
+/// one, exactly. The rest is selected; on a whole-file pass the caret goes to the start of its
+/// line, which may have moved up. None: no line repeats.
+fn unique_lines(text: &str, sel: (usize, usize)) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let (i, j, whole) = block_lines(text, &spans, sel);
+    let mut seen = HashSet::new();
+    let lines: Vec<&str> = (i..=j).map(|l| &text[spans[l].0..spans[l].1]).filter(|l| seen.insert(*l)).collect();
+    if lines.len() == j - i + 1 {
+        return None;
+    }
+    let (out, block) = put_lines(text, &spans, i, j, &lines);
+    if !whole {
+        return Some((out, block));
+    }
+    let new_spans = line_spans(&out);
+    let l = line_col(text, sel.1).0.min(new_spans.len() - 1);
+    let c = char_at(&out, &new_spans, l, 0);
+    Some((out, (c, c)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Case {
+    Upper,
+    Lower,
+    Title,
+}
+
+/// Each word with a capital first letter and the rest lower case.
+fn title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut start = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if start {
+                out.extend(c.to_uppercase());
+            } else {
+                out.extend(c.to_lowercase());
+            }
+            start = false;
+        } else {
+            // "don't" stays one word.
+            start = !(c == '\'' || c == '’');
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Changes the case of the selection, or of the word at the caret when nothing is selected. The
+/// changed text stays selected (in the selection's direction; the length may change: "ß" → "SS").
+/// None: nothing to change.
+fn change_case(text: &str, sel: (usize, usize), case: Case) -> Option<(String, (usize, usize))> {
+    let (lo, hi) = if sel.0 == sel.1 { word_at(text, sel.0) } else { (sel.0.min(sel.1), sel.0.max(sel.1)) };
+    if lo == hi {
+        return None;
+    }
+    let (bl, bh) = (byte_of(text, lo), byte_of(text, hi));
+    let part = &text[bl..bh];
+    let new = match case {
+        Case::Upper => part.to_uppercase(),
+        Case::Lower => part.to_lowercase(),
+        Case::Title => title_case(part),
+    };
+    if new == part {
+        return None;
+    }
+    let end = lo + new.chars().count();
+    let out = format!("{}{new}{}", &text[..bl], &text[bh..]);
+    // A caret in a word keeps its place; a selection keeps its direction.
+    let sel = if sel.0 == sel.1 { (sel.0.min(end), sel.0.min(end)) } else if sel.0 <= sel.1 { (lo, end) } else { (end, lo) };
+    Some((out, sel))
+}
+
 const BRACKETS: [(u8, u8); 3] = [(b'(', b')'), (b'[', b']'), (b'{', b'}')];
 
 /// How far (bytes) a bracket looks for its partner.
@@ -6797,6 +6986,12 @@ fn line_cmd(ctx: &egui::Context, id: egui::Id, d: &mut Doc, c: Cmd, sel: (usize,
         Cmd::OutdentLine => indent_lines(t, sel, &d.indent, true),
         Cmd::JoinLines => join_lines(t, sel),
         Cmd::Comment => d.lang.line_comment().and_then(|tok| comment_lines(t, sel, tok)),
+        Cmd::SortAsc => sort_lines(t, sel, false),
+        Cmd::SortDesc => sort_lines(t, sel, true),
+        Cmd::UniqueLines => unique_lines(t, sel),
+        Cmd::Upper => change_case(t, sel, Case::Upper),
+        Cmd::Lower => change_case(t, sel, Case::Lower),
+        Cmd::Title => change_case(t, sel, Case::Title),
         _ => None,
     };
     let Some((text, new_sel)) = r else { return false };
@@ -8849,5 +9044,104 @@ foo".into();
         ctx.run_ui(egui::RawInput { events: vec![ev], ..Default::default() }, |ui| multi_keys(ui.ctx(), id, &mut d)).textures_delta.clear();
         assert_eq!(cursor_of(&ctx, id), Some((11, 14)));
         assert_eq!(d.extra, vec![(0, 3), (15, 18)]);
+    }
+}
+
+#[cfg(test)]
+mod pass9_tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_with_letters_that_lower_case_to_two() {
+        // "İ" lower-cases to "i̇": the scorer must not index past the name.
+        assert!(fuzzy("a", "İa").is_some());
+        assert!(fuzzy("ia", "İa").is_some());
+        assert!(fuzzy("x", "İİİ").is_none());
+        assert!(fuzzy("app", "src/App.tsx").is_some());
+    }
+
+    #[test]
+    fn new_names_stay_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("devsuite-code-p9-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(create_problem(&dir, "src/app.js"), None);
+        assert_eq!(create_problem(&dir, "a\\b\\c.txt"), None);
+        for bad in ["", "  ", "../x", "a/../../x", "a//b", "/x", "\\\\server\\x", "src/", ".", "C:\\x", "a:b", "a*b", "a?b", "a|b"] {
+            assert!(create_problem(&dir, bad).is_some(), "{bad:?}");
+        }
+        std::fs::write(dir.join("taken.txt"), b"").unwrap();
+        assert!(create_problem(&dir, "taken.txt").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn goto_line_and_column() {
+        assert_eq!(parse_goto("12"), Some((12, 0)));
+        assert_eq!(parse_goto(" 12:5 "), Some((12, 5)));
+        assert_eq!(parse_goto("12,5"), Some((12, 5)));
+        assert_eq!(parse_goto("12 5"), Some((12, 5)));
+        assert_eq!(parse_goto("12:"), Some((12, 0)));
+        assert_eq!(parse_goto("12:0"), Some((12, 1)));
+        assert_eq!(parse_goto("0"), None);
+        assert_eq!(parse_goto(""), None);
+        assert_eq!(parse_goto("x"), None);
+        assert_eq!(parse_goto("3:y"), None);
+        assert_eq!(parse_goto("99999999999999999999999"), None);
+        // Column past the end of the line lands at its end.
+        assert_eq!(char_at_line("ab\ncd", 2, 9), 5);
+    }
+
+    #[test]
+    fn sorts_the_selected_lines() {
+        let t = "x\nc\nA\nb\ny";
+        // Lines 2..4 selected (anchor at "c", head inside "b").
+        let (out, sel) = sort_lines(t, (2, 7), false).unwrap();
+        assert_eq!(out, "x\nA\nb\nc\ny");
+        assert_eq!(sel, (2, 7));
+        let (out, _) = sort_lines(t, (2, 7), true).unwrap();
+        assert_eq!(out, "x\nc\nb\nA\ny");
+        // Already sorted: nothing to do.
+        assert!(sort_lines("a\nb\nc", (0, 5), false).is_none());
+    }
+
+    #[test]
+    fn sorts_the_whole_file_and_keeps_line_endings() {
+        // A caret on one line sorts every line; the final line break stays last.
+        let (out, sel) = sort_lines("b\r\na\r\nc\r\n", (1, 1), false).unwrap();
+        assert_eq!(out, "a\r\nb\r\nc\r\n");
+        assert_eq!(sel, (1, 1));
+        // Vietnamese and emoji by chars.
+        let (out, _) = sort_lines("ồ\nă\n😀", (0, 0), false).unwrap();
+        assert_eq!(out, "ă\nồ\n😀");
+    }
+
+    #[test]
+    fn deletes_repeated_lines() {
+        let (out, sel) = unique_lines("a\nb\na\nc\nb", (0, 0)).unwrap();
+        assert_eq!(out, "a\nb\nc");
+        assert_eq!(sel, (0, 0));
+        // Selected block only; the caret line moved up keeps a valid caret.
+        let (out, sel) = unique_lines("z\nq\nq\nq\nz", (2, 7)).unwrap();
+        assert_eq!(out, "z\nq\nz");
+        assert_eq!(sel, (2, 3));
+        assert!(unique_lines("a\nb", (0, 0)).is_none());
+        // Whole-file pass with the caret on a line that goes away.
+        let (out, (a, b)) = unique_lines("a\na\na", (5, 5)).unwrap();
+        assert_eq!(out, "a");
+        assert!(a <= 1 && b <= 1);
+    }
+
+    #[test]
+    fn changes_case() {
+        assert_eq!(change_case("hello world", (0, 5), Case::Upper), Some(("HELLO world".into(), (0, 5))));
+        // Backwards selection keeps its direction.
+        assert_eq!(change_case("HELLO", (5, 0), Case::Lower), Some(("hello".into(), (5, 0))));
+        // A caret: the word around it.
+        assert_eq!(change_case("say héllo now", (6, 6), Case::Upper), Some(("say HÉLLO now".into(), (6, 6))));
+        assert_eq!(change_case("đường phố don't", (0, 15), Case::Title).map(|x| x.0), Some("Đường Phố Don't".into()));
+        // The length may change.
+        assert_eq!(change_case("ß", (0, 1), Case::Upper), Some(("SS".into(), (0, 2))));
+        assert!(change_case("ABC", (0, 3), Case::Upper).is_none());
+        assert!(change_case("  ", (1, 1), Case::Upper).is_none());
     }
 }
