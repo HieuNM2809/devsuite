@@ -174,6 +174,98 @@ fn undo_warning(pushed: bool, merge: bool) -> Option<String> {
     Some(parts.join("\n\n"))
 }
 
+/// A full commit id: 40 hex digits, or 64 in a SHA-256 repository.
+fn is_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The graph's right-hand columns, measured from the row's right edge: SHA, date, author.
+const GRAPH_LEADS: [f32; 4] = [0.0, 70.0, 200.0, 350.0];
+/// The room the description keeps after the lanes before a column is dropped.
+const GRAPH_DESC_MIN: f32 = 160.0;
+
+/// How many of the graph's right-hand columns fit a row `width` wide with lanes `graph_w` wide:
+/// 3 = SHA, date and author; 2 drops the author, 1 the date too, 0 shows the description only.
+fn graph_cols(width: f32, graph_w: f32) -> usize {
+    (0..GRAPH_LEADS.len()).rev().find(|&n| width - 8.0 - GRAPH_LEADS[n] - 12.0 >= graph_w + 6.0 + GRAPH_DESC_MIN).unwrap_or(0)
+}
+
+/// The tab a pending close question points at after tab `closed` is removed.
+fn close_ask_after(ask: Option<usize>, closed: usize) -> Option<usize> {
+    match ask {
+        Some(j) if j == closed => None,
+        Some(j) if j > closed => Some(j - 1),
+        a => a,
+    }
+}
+
+/// A finished command that made a commit: "Commit", or its step "Commit 1/2" of Commit & Push.
+fn is_commit_label(l: &str) -> bool {
+    l == "Commit" || l.strip_prefix("Commit ").is_some_and(|r| r.contains('/') && r.chars().all(|c| c.is_ascii_digit() || c == '/'))
+}
+
+/// Commit & Push: the commit (message on stdin), then a push to the upstream, or to `remote`
+/// setting the upstream when there is none yet.
+fn commit_push_steps(msg: String, upstream: bool, remote: &str) -> Vec<Step> {
+    let push: Vec<String> = if upstream { vec!["push".into()] } else { vec!["push".into(), "-u".into(), remote.into(), "HEAD".into()] };
+    vec![("Commit".into(), vec!["commit".into(), "-F".into(), "-".into()], Some(msg)), ("Push".into(), push, None)]
+}
+
+/// The web page of commit `sha` on the host of a remote URL (https, ssh:// or scp-style
+/// "git@host:owner/repo.git"): GitHub, Gitea and the like, GitLab, Bitbucket, Azure DevOps.
+/// None for local paths and URLs with no host and repository path. Credentials and ssh ports
+/// are left out.
+fn web_commit_url(remote: &str, sha: &str) -> Option<String> {
+    let u = remote.trim();
+    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || u.contains('\\') || u.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (scheme, rest, keep_port) = if let Some(r) = u.strip_prefix("https://") {
+        ("https", r.to_string(), true)
+    } else if let Some(r) = u.strip_prefix("http://") {
+        ("http", r.to_string(), true)
+    } else if let Some(r) = u.strip_prefix("ssh://").or_else(|| u.strip_prefix("git://")) {
+        ("https", r.to_string(), false)
+    } else if u.contains("://") {
+        return None;
+    } else {
+        // scp-style; "C:/repos/x" is a local path (a one-letter "host").
+        let (host, path) = u.split_once(':')?;
+        if host.len() <= 1 || host.contains('/') {
+            return None;
+        }
+        ("https", format!("{host}/{path}"), false)
+    };
+    let (auth, path) = rest.split_once('/')?;
+    let mut host = auth.rsplit('@').next().unwrap_or(auth).to_string();
+    if !keep_port {
+        if let Some((h, _)) = host.split_once(':') {
+            host = h.to_string();
+        }
+    }
+    let path = path.trim_matches('/');
+    let mut path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/').to_string();
+    if host.is_empty() || path.is_empty() || host.starts_with(':') {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("ssh.dev.azure.com") {
+        // "v3/org/project/repo" over ssh is "org/project/_git/repo" on the web.
+        let parts: Vec<&str> = path.split('/').collect();
+        let [_, org, project, repo] = parts.as_slice() else { return None };
+        host = "dev.azure.com".into();
+        path = format!("{org}/{project}/_git/{repo}");
+    }
+    let lower = host.to_ascii_lowercase();
+    let page = if lower.contains("gitlab") {
+        "-/commit"
+    } else if lower.contains("bitbucket") {
+        "commits"
+    } else {
+        "commit"
+    };
+    Some(format!("{scheme}://{host}/{path}/{page}/{sha}"))
+}
+
 // ------------------------------------------------------------------ merge commits: parent picker
 
 /// `git revert` / `git cherry-pick` of a merge commit against parent `n` (1-based, `-m n`).
@@ -231,7 +323,7 @@ fn parse_plan_log(out: &str) -> Vec<PlanCommit> {
         .filter_map(|rec| {
             let rec = rec.trim_start_matches(['\r', '\n']);
             let f: Vec<&str> = rec.splitn(5, '\x1f').collect();
-            (f.len() == 5 && f[0].len() == 40).then(|| PlanCommit {
+            (f.len() == 5 && is_oid(f[0])).then(|| PlanCommit {
                 sha: f[0].to_string(),
                 parents: f[1].split_whitespace().map(str::to_string).collect(),
                 author: f[2].to_string(),
@@ -839,7 +931,7 @@ fn parse_cmp_log(out: &str) -> Vec<CmpCommit> {
             let mut ch = l.chars();
             let side = ch.next()?;
             let f: Vec<&str> = ch.as_str().splitn(4, '\x1f').collect();
-            (f.len() == 4 && f[0].len() == 40).then(|| CmpCommit { left: side == '<', sha: f[0].to_string(), author: f[1].to_string(), time: f[2].trim().parse().unwrap_or(0), subject: f[3].to_string() })
+            (f.len() == 4 && is_oid(f[0])).then(|| CmpCommit { left: side == '<', sha: f[0].to_string(), author: f[1].to_string(), time: f[2].trim().parse().unwrap_or(0), subject: f[3].to_string() })
         })
         .collect()
 }
@@ -1060,6 +1152,7 @@ fn shortcut_help() -> Vec<(&'static str, &'static str)> {
         ("Ctrl+Shift+U", crate::i18n::t("Thay đổi chưa commit")),
         ("Ctrl+Shift+H", crate::i18n::t("Đến commit HEAD")),
         ("Ctrl+Enter", crate::i18n::t("Commit (khi đang gõ message)")),
+        ("Ctrl+Shift+Enter", crate::i18n::t("Commit & Push (khi đang gõ message)")),
         ("Ctrl+Shift+F", "Fetch"),
         ("Ctrl+Shift+L", crate::i18n::t("Pull (chỉ fast-forward)")),
         ("Ctrl+Shift+P", crate::i18n::t("Push (hỏi trước)")),
@@ -1401,6 +1494,8 @@ struct FileView {
     rev: Option<String>,
     req: Option<Pending>,
     data: Option<Arc<Value>>,
+    /// Why it could not be read (shown in the pane instead of an empty one).
+    error: Option<String>,
     sel: Option<String>,
 }
 
@@ -1634,7 +1729,7 @@ fn git_dir(repo: &str) -> PathBuf {
 
 /// Commit SHAs, one per line (`git log --format=%H`).
 fn parse_shas(out: &str) -> std::collections::HashSet<String> {
-    out.lines().map(str::trim).filter(|l| l.len() == 40 && l.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_string).collect()
+    out.lines().map(str::trim).filter(|l| is_oid(l)).map(str::to_string).collect()
 }
 
 /// `git log` arguments that find commits whose whole message (subject and body) contains `q`,
@@ -2034,7 +2129,7 @@ impl Repo {
         if self.refuse(ctx, HeadOp::NewRef) {
             return;
         }
-        let Some(oid) = self.snap.as_ref().and_then(|s| s["status"]["oid"].as_str()).filter(|o| o.len() == 40).map(str::to_string) else { return };
+        let Some(oid) = self.snap.as_ref().and_then(|s| s["status"]["oid"].as_str()).filter(|o| is_oid(o)).map(str::to_string) else { return };
         self.review = None;
         self.compare = None;
         self.view = None;
@@ -2063,7 +2158,7 @@ impl Repo {
     /// HEAD has a parent, so the last commit can be undone.
     fn can_undo(&self) -> bool {
         let Some(s) = self.snap.as_ref() else { return false };
-        let Some(oid) = s["status"]["oid"].as_str().filter(|o| o.len() == 40) else { return false };
+        let Some(oid) = s["status"]["oid"].as_str().filter(|o| is_oid(o)) else { return false };
         // Not among the loaded rows: let git decide.
         s["rows"].as_array().and_then(|a| a.iter().find(|r| r["sha"] == oid)).is_none_or(|r| r["parents"].as_array().is_some_and(|p| !p.is_empty()))
     }
@@ -2096,7 +2191,7 @@ impl Repo {
         };
         self.review = None;
         self.compare = None;
-        self.view = Some(FileView { kind, path, rev, req: Some(req), data: None, sel: None });
+        self.view = Some(FileView { kind, path, rev, req: Some(req), data: None, error: None, sel: None });
         self.diff_sel = None;
         self.diff = None;
     }
@@ -2112,10 +2207,17 @@ impl Repo {
         self.review = Some(r);
     }
 
-    fn rerun_review(&mut self, ctx: &egui::Context) {
+    /// Runs the review again; `keep` (the same two sides, run again) keeps the files ticked as
+    /// viewed and the file shown.
+    fn rerun_review(&mut self, ctx: &egui::Context, keep: bool) {
         if let Some(r) = self.review.as_ref() {
             let (b, h) = (r.base.clone(), r.head.clone());
+            let kept = keep.then(|| (r.viewed.clone(), r.sel.clone()));
             self.start_review(ctx, b, h);
+            if let (Some(n), Some((viewed, sel))) = (self.review.as_mut(), kept) {
+                n.viewed = viewed;
+                n.sel = sel;
+            }
         }
     }
 
@@ -2226,6 +2328,25 @@ impl Repo {
     /// one, also one added but never fetched (it has no remote branches yet).
     fn remote(&self) -> String {
         pick_remote(&self.remote_names())
+    }
+
+    /// The URL of the remote the current branch tracks (else `remote()`), read from the local
+    /// config (`git remote get-url`, no network).
+    fn remote_url(&self) -> Option<String> {
+        let names = self.remote_names();
+        let tracked = self.snap.as_ref().and_then(|s| s["status"]["upstream"].as_str()).and_then(|u| names.iter().find(|n| u.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('/'))).cloned());
+        let name = tracked.unwrap_or_else(|| self.remote());
+        let out = devsuite_server::git::run_git(&self.path, &["remote".into(), "get-url".into(), "--".into(), name], None).ok()?;
+        let url = out.stdout.trim();
+        (out.code == 0 && !url.is_empty()).then(|| url.to_string())
+    }
+
+    /// Opens commit `sha` on the remote's website, or says why it cannot.
+    fn open_on_web(&self, ctx: &egui::Context, sha: &str) {
+        match self.remote_url().and_then(|u| web_commit_url(&u, sha)) {
+            Some(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            None => kit::toast(ctx, kit::Kind::Error, crate::i18n::t("Remote không có trang web nhận ra được (GitHub, GitLab, Bitbucket, Azure DevOps, Gitea).")),
+        }
     }
 
     /// When `op` cannot run now: says why in a toast and returns true (for shortcuts and menu
@@ -2422,7 +2543,7 @@ impl Repo {
                 v.req = None;
                 match r {
                     Ok(d) => v.data = Some(Arc::new(d)),
-                    Err(e) => self.output = Some((e, true)),
+                    Err(e) => v.error = Some(e),
                 }
             }
         }
@@ -2432,7 +2553,9 @@ impl Repo {
                 match r {
                     Ok(d) => {
                         rv.data = Some(Arc::new(d));
-                        let first = rv.data.as_ref().and_then(|d| d["files"][0].clone().as_object().cloned());
+                        // The file shown before a re-run, while it is still changed; else the first.
+                        let files = rv.data.as_ref().and_then(|d| d["files"].as_array().cloned()).unwrap_or_default();
+                        let first = files.iter().find(|f| rv.sel.is_some() && f["path"].as_str() == rv.sel.as_deref()).or_else(|| files.first()).and_then(|f| f.as_object().cloned());
                         if let Some(f) = first {
                             let path = f.get("path").and_then(Value::as_str).unwrap_or("").to_string();
                             let orig = f.get("orig").and_then(Value::as_str).map(str::to_string);
@@ -2511,6 +2634,12 @@ impl Repo {
                 Ok(v) => {
                     let code = v["code"].as_i64().unwrap_or(-1);
                     let text = format!("{}{}", v["stdout"].as_str().unwrap_or(""), v["stderr"].as_str().unwrap_or("")).trim().to_string();
+                    // The commit is made (also as the first step of Commit & Push): its message is done.
+                    if code == 0 && is_commit_label(&label) {
+                        self.message.clear();
+                        self.description.clear();
+                        self.amend = false;
+                    }
                     if code == 0 && !self.steps.is_empty() {
                         // A multi-step run goes on; the result shows once it is done.
                         self.next_step(ctx);
@@ -2531,11 +2660,6 @@ impl Repo {
                             kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã viết lại {branch}")));
                             self.refresh(ctx);
                             return;
-                        }
-                        if label == "Commit" {
-                            self.message.clear();
-                            self.description.clear();
-                            self.amend = false;
                         }
                         // `reset` left the undone commit in ORIG_HEAD: bring its message back.
                         if label == crate::i18n::t("Hoàn tác commit") && self.message.trim().is_empty() && self.description.trim().is_empty() {
@@ -2893,6 +3017,8 @@ impl Git {
         let r = self.repos.remove(i);
         store_draft(&mut self.drafts, &r.path, &r.message, &r.description);
         self.active = tab_after_close(self.active, i, self.repos.len());
+        // A close question open for another tab keeps asking about that same tab.
+        self.close_ask = close_ask_after(self.close_ask, i);
         self.opening = self.repos.is_empty();
         self.save();
     }
@@ -3025,6 +3151,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     kit::toolbar_frame(p).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            let compact = ui.available_width() < 720.0;
             let st = repo.snap.as_ref().map(|s| s["status"].clone()).unwrap_or(Value::Null);
             let has_upstream = st["upstream"].as_str().is_some();
             if kit::tb_btn(ui, p, "fetch", "Fetch", !busy).on_hover_text("git fetch --all --prune").clicked() {
@@ -3106,12 +3233,16 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(".gitignore")));
                 }
             });
-            kit::tb_sep(ui, p);
-            if kit::tb_btn(ui, p, "term", "Terminal", true).on_hover_text(crate::i18n::t("Mở terminal tại repository này")).clicked() {
-                actions.push(Action::OpenTerminal(PathBuf::from(&repo.path)));
-            }
-            if kit::tb_btn(ui, p, "brackets", "Code", true).on_hover_text(crate::i18n::t("Mở repository này trong Code")).clicked() {
-                actions.push(Action::OpenInCode(PathBuf::from(&repo.path)));
+            // A narrow window leaves these out (the repository tab's menu has them) so Refresh
+            // and the branch name keep their place at the right edge.
+            if !compact {
+                kit::tb_sep(ui, p);
+                if kit::tb_btn(ui, p, "term", "Terminal", true).on_hover_text(crate::i18n::t("Mở terminal tại repository này")).clicked() {
+                    actions.push(Action::OpenTerminal(PathBuf::from(&repo.path)));
+                }
+                if kit::tb_btn(ui, p, "brackets", "Code", true).on_hover_text(crate::i18n::t("Mở repository này trong Code")).clicked() {
+                    actions.push(Action::OpenInCode(PathBuf::from(&repo.path)));
+                }
             }
             if busy {
                 ui.add_space(8.0);
@@ -3894,7 +4025,11 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     let (mut drag_start, mut drop_target) = (None::<String>, None::<String>);
     ui.spacing_mut().item_spacing.y = 0.0;
     // Column header, like the WebView app's commit table.
-    let (col_author, col_date, col_sha) = (350.0, 200.0, 70.0);
+    let [_, col_sha, col_date, col_author] = GRAPH_LEADS;
+    // A narrow graph drops the author, then the date, then the SHA (they show on hover) rather
+    // than drawing them over the lanes and the message.
+    let cols = graph_cols(ui.available_width(), graph_w);
+    let lead = GRAPH_LEADS[cols];
     {
         let (hr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
         let painter = ui.painter();
@@ -3903,9 +4038,15 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
         let font = egui::FontId::proportional(11.5);
         let right = hr.right() - 8.0;
         painter.text(Pos2::new(hr.left() + 10.0, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Mô tả"), font.clone(), p.fg3);
-        painter.text(Pos2::new(right - col_author, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Tác giả"), font.clone(), p.fg3);
-        painter.text(Pos2::new(right - col_date, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Ngày"), font.clone(), p.fg3);
-        painter.text(Pos2::new(right - col_sha, hr.center().y), egui::Align2::LEFT_CENTER, "SHA", font, p.fg3);
+        if cols >= 3 {
+            painter.text(Pos2::new(right - col_author, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Tác giả"), font.clone(), p.fg3);
+        }
+        if cols >= 2 {
+            painter.text(Pos2::new(right - col_date, hr.center().y), egui::Align2::LEFT_CENTER, crate::i18n::t("Ngày"), font.clone(), p.fg3);
+        }
+        if cols >= 1 {
+            painter.text(Pos2::new(right - col_sha, hr.center().y), egui::Align2::LEFT_CENTER, "SHA", font, p.fg3);
+        }
     }
     if idx.is_empty() {
         let title = |t: &str| RichText::new(t.to_string()).family(crate::theme::semibold()).size(15.0);
@@ -3954,7 +4095,9 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
             repo.graph_scroll = Some(o);
         }
     }
-    let mut area = egui::ScrollArea::vertical().id_salt("git-graph").auto_shrink(false);
+    // Per repository: another tab's scroll position means nothing here.
+    let mut area = egui::ScrollArea::vertical().id_salt(("git-graph", repo.path.clone())).auto_shrink(false);
+    let mut web: Option<String> = None;
     if let Some(o) = repo.graph_scroll.take() {
         area = area.vertical_scroll_offset(o);
     }
@@ -4033,10 +4176,12 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
             let right = rect.right() - 8.0;
             // The Description column ends where Author starts. Ref badges stay inside it, keep
             // room for the start of the message and fold the rest into "+N".
-            let desc_end = right - col_author - 12.0;
+            let desc_end = right - lead - 12.0;
             let desc = painter.with_clip_rect(egui::Rect::from_x_y_ranges(rect.left()..=desc_end.max(rect.left()), rect.y_range()));
             let mut tx = rect.left() + graph_w + 6.0;
             let mid_y = rect.center().y;
+            // A tooltip already shown for this row (the refs one): the columns' one waits.
+            let mut tipped = false;
             if let Some(tags) = by_sha.get(sha).and_then(Value::as_array).filter(|a| !a.is_empty()) {
                 let font = egui::FontId::proportional(11.5);
                 let limit = desc_end - 120.0;
@@ -4085,6 +4230,7 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                 // Hidden or shortened refs: all of them on hover.
                 let area = egui::Rect::from_x_y_ranges(start..=tx.min(desc_end).max(start), (mid_y - 9.0)..=(mid_y + 9.0));
                 if (cut || shown < tags.len()) && ui.rect_contains_pointer(area) {
+                    tipped = true;
                     egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::NULL.with(("git-refs", sha)), egui::PopupAnchor::Pointer).show(|ui| {
                         for t in tags {
                             ui.label(t["name"].as_str().unwrap_or(""));
@@ -4096,16 +4242,26 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
             if !wip {
                 let t = r["time"].as_i64().unwrap_or(0);
                 let date = rel_date(t);
-                let dr = painter.text(Pos2::new(right - col_date, mid_y), egui::Align2::LEFT_CENTER, &date, egui::FontId::proportional(12.5), p.fg2);
-                if ui.rect_contains_pointer(dr) {
-                    egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::NULL.with(("git-date", sha)), egui::PopupAnchor::Pointer).show(|ui| ui.label(fmt_date(t)));
+                if cols >= 2 {
+                    let dr = painter.text(Pos2::new(right - col_date, mid_y), egui::Align2::LEFT_CENTER, &date, egui::FontId::proportional(12.5), p.fg2);
+                    if ui.rect_contains_pointer(dr) {
+                        tipped = true;
+                        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::NULL.with(("git-date", sha)), egui::PopupAnchor::Pointer).show(|ui| ui.label(fmt_date(t)));
+                    }
                 }
-                painter.text(Pos2::new(right - col_sha, mid_y), egui::Align2::LEFT_CENTER, short(sha), egui::FontId::monospace(11.5), p.fg3);
+                if cols >= 1 {
+                    painter.text(Pos2::new(right - col_sha, mid_y), egui::Align2::LEFT_CENTER, short(sha), egui::FontId::monospace(11.5), p.fg3);
+                }
                 let author = r["author"].as_str().unwrap_or("");
-                let mut aj = egui::text::LayoutJob::simple_singleline(author.to_string(), egui::FontId::proportional(12.5), p.fg2);
-                aj.wrap = egui::text::TextWrapping::truncate_at_width(col_author - col_date - 12.0);
-                let ag = painter.layout_job(aj);
-                painter.galley(Pos2::new(right - col_author, mid_y - ag.size().y / 2.0), ag, p.fg2);
+                if cols >= 3 {
+                    let mut aj = egui::text::LayoutJob::simple_singleline(author.to_string(), egui::FontId::proportional(12.5), p.fg2);
+                    aj.wrap = egui::text::TextWrapping::truncate_at_width(col_author - col_date - 12.0);
+                    let ag = painter.layout_job(aj);
+                    painter.galley(Pos2::new(right - col_author, mid_y - ag.size().y / 2.0), ag, p.fg2);
+                } else if !tipped && repo.drag.is_none() && ui.rect_contains_pointer(rect) {
+                    // The columns left out: on hover.
+                    egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::NULL.with(("git-meta", sha)), egui::PopupAnchor::Pointer).show(|ui| ui.label(format!("{}  ·  {author}  ·  {}", short(sha), fmt_date(t))));
+                }
             }
             let subject_max = (desc_end - tx).max(40.0);
             let subj = r["subject"].as_str().unwrap_or("");
@@ -4192,6 +4348,10 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
                         ui.ctx().copy_text(msg);
                         ui.close();
                     }
+                    if ui.button(crate::i18n::t("Mở commit trên web")).on_hover_text(crate::i18n::t("Trang của commit trên GitHub, GitLab, Bitbucket… theo URL của remote")).clicked() {
+                        web = Some(sha_s.clone());
+                        ui.close();
+                    }
                 });
             }
         }
@@ -4238,6 +4398,9 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     }
     if undo {
         repo.undo_commit(ctx);
+    }
+    if let Some(sha) = web {
+        repo.open_on_web(ctx, &sha);
     }
 }
 
@@ -4335,8 +4498,12 @@ fn detail_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("{} <{}>", d["author"].as_str().unwrap_or(""), d["email"].as_str().unwrap_or(""))).size(12.0).color(p.fg2));
         ui.label(RichText::new(fmt_date(d["time"].as_i64().unwrap_or(0))).size(12.0).color(p.fg3));
-        if ui.small_button(&sha[..sha.len().min(10)]).on_hover_text(crate::i18n::t("Sao chép SHA")).clicked() {
+        if ui.small_button(sha.get(..10).unwrap_or(&sha)).on_hover_text(crate::i18n::t("Sao chép SHA")).clicked() {
             ui.ctx().copy_text(sha.clone());
+        }
+        // A stash is not on any remote.
+        if stash.is_none() && !repo.remote_names().is_empty() && ui.small_button("Web").on_hover_text(crate::i18n::t("Mở commit trên web")).clicked() {
+            repo.open_on_web(ctx, &sha);
         }
     });
     let parents = d["parents"].as_array().map_or(0, Vec::len);
@@ -4605,8 +4772,16 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
             }
         });
     }
-    let commit_key = typing && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+    let (commit_key, push_key) = ui.input(|i| {
+        let k = typing && i.modifiers.command && i.key_pressed(egui::Key::Enter);
+        (k && !i.modifiers.shift, k && i.modifiers.shift)
+    });
     let mut commit: Option<(Vec<String>, String)> = None;
+    let mut commit_push: Option<Vec<Step>> = None;
+    // Where Commit & Push pushes; the first commit of a new repository may push too.
+    let upstream = st["upstream"].as_str().filter(|u| !u.is_empty()).map(str::to_string);
+    let remote = repo.remote();
+    let push_no = repo.head_state().and_then(|s| head_blocker(HeadOp::Push, HeadState { unborn: false, ..s }));
     let mut undo = false;
     let can_undo = repo.can_undo();
     ui.horizontal_wrapped(|ui| {
@@ -4639,6 +4814,19 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
             args.extend(["-F".to_string(), "-".to_string()]);
             commit = Some((args, compose_message(&repo.message, &repo.description)));
         }
+        let push_why = if repo.amend { Some(crate::i18n::t("Sửa commit đã push cần force push: dùng Force push (with lease) trong menu Thêm")) } else { push_no };
+        let pb = btn_if(ui, p, can && push_why.is_none(), crate::i18n::t("Commit & Push"));
+        let pb = match push_why {
+            Some(w) => pb.on_disabled_hover_text(w),
+            None if !can => pb.on_disabled_hover_text(why),
+            None => pb.on_hover_text(match &upstream {
+                Some(up) => crate::i18n::tf(format!("Commit rồi push lên {up} (Ctrl+Shift+Enter)")),
+                None => crate::i18n::tf(format!("Commit rồi push lên {remote} và đặt upstream (Ctrl+Shift+Enter)")),
+            }),
+        };
+        if pb.clicked() || (can && push_why.is_none() && push_key) {
+            commit_push = Some(commit_push_steps(compose_message(&repo.message, &repo.description), upstream.is_some(), &remote));
+        }
         let no_head = unborn.then(|| crate::i18n::t("Chưa có commit nào: tạo commit đầu tiên trước."));
         let ar = ui.add_enabled(!unborn, egui::Checkbox::new(&mut repo.amend, "Amend"));
         let ar = match no_head {
@@ -4646,7 +4834,7 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
             None => ar.on_hover_text(crate::i18n::t("Thay commit cuối (message và file đã stage)")),
         };
         if ar.changed() && repo.amend && repo.message.trim().is_empty() && repo.description.trim().is_empty() {
-            if let Some(oid) = st["oid"].as_str().filter(|o| o.len() == 40) {
+            if let Some(oid) = st["oid"].as_str().filter(|o| is_oid(o)) {
                 let oid = oid.to_string();
                 repo.load_message(ctx, &oid);
             }
@@ -4706,6 +4894,8 @@ fn wip_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &e
     if let Some((args, msg)) = commit {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         repo.git_input(ctx, "Commit", &a, Some(msg));
+    } else if let Some(steps) = commit_push {
+        repo.start_steps(ctx, steps, None);
     }
     if undo {
         repo.undo_commit(ctx);
@@ -5272,7 +5462,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
 
 fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let Some(v) = repo.view.as_ref() else { return };
-    let (kind, path, rev, data, loading, vsel) = (v.kind, v.path.clone(), v.rev.clone(), v.data.clone(), v.req.is_some(), v.sel.clone());
+    let (kind, path, rev, data, loading, vsel, error) = (v.kind, v.path.clone(), v.rev.clone(), v.data.clone(), v.req.is_some(), v.sel.clone(), v.error.clone());
     let mut close = false;
     let mut select: Option<String> = None;
     let mut reopen: Option<(ViewKind, Option<String>)> = None;
@@ -5327,6 +5517,12 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     let Some(d) = data else {
         if loading {
             kit::loading(ui, p, crate::i18n::t("Đang đọc…"));
+        } else if let Some(e) = error {
+            let mut retry = false;
+            kit::empty_state(ui, p, "alert", RichText::new(crate::i18n::t("Không đọc được")).family(crate::theme::semibold()).size(15.0), &e, |ui| retry = kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked());
+            if retry {
+                repo.open_view_at(ctx, kind, path, rev);
+            }
         }
         return;
     };
@@ -5848,6 +6044,8 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     let names = repo.ref_names();
     let head_name = repo.head_name();
     let mut rerun = false;
+    // Run again as it is (not other sides): the viewed ticks stay.
+    let mut again = false;
     let mut close = false;
     let mut open_file: Option<(String, Option<String>, Option<u64>)> = None;
     let mut jump: Option<String> = None;
@@ -5882,7 +6080,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                     rerun = true;
                 }
                 if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Chạy lại")).clicked() {
-                    rerun = true;
+                    again = true;
                 }
                 if let Some(d) = rv.data.as_ref().filter(|d| d["error"].is_null()) {
                     let st = &d["stats"];
@@ -5914,8 +6112,8 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         repo.diff = None;
         return;
     }
-    if rerun {
-        repo.rerun_review(ctx);
+    if rerun || again {
+        repo.rerun_review(ctx, !rerun);
         return;
     }
     let rv = repo.review.as_mut().unwrap();
@@ -6020,7 +6218,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                 }
                 let mut sorted = findings.clone();
                 sorted.sort_by_key(|x| (match x["sev"].as_str() { Some("error") => 0, Some("warning") => 1, _ => 2 }, x["path"].as_str().unwrap_or("").to_string(), x["line"].as_u64().unwrap_or(0)));
-                for x in &sorted {
+                for (k, x) in sorted.iter().enumerate() {
                     let sev = x["sev"].as_str().unwrap_or("info");
                     let path = x["path"].as_str().unwrap_or("");
                     let line = x["line"].as_u64().unwrap_or(0);
@@ -6035,7 +6233,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                             ui.label(RichText::new(t.trim()).monospace().size(11.5).color(p.fg2));
                         }
                     });
-                    let r = ui.interact(resp.response.rect, egui::Id::NULL.with(("rv-find", path, line, x["rule"].as_str().unwrap_or(""))), egui::Sense::click());
+                    let r = ui.interact(resp.response.rect, egui::Id::NULL.with(("rv-find", k, path, line)), egui::Sense::click());
                     if r.clicked() {
                         let orig = files.iter().find(|f| f["path"].as_str() == Some(path)).and_then(|f| f["orig"].as_str()).map(str::to_string);
                         open_file = Some((path.to_string(), orig, (line > 0).then_some(line)));
@@ -6144,7 +6342,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
 /// when the value changed.
 fn rev_picker(ui: &mut egui::Ui, id: &str, value: &mut String, edit: &mut String, names: &[String], wt: Option<&str>) -> bool {
     let before = value.clone();
-    let shown = if value.is_empty() { wt.unwrap_or("").to_string() } else if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) { short(value).to_string() } else { value.clone() };
+    let shown = if value.is_empty() { wt.unwrap_or("").to_string() } else if is_oid(value) { short(value).to_string() } else { value.clone() };
     egui::ComboBox::from_id_salt(id).width(200.0).height(360.0).selected_text(shown).show_ui(ui, |ui| {
         let r = ui.add(egui::TextEdit::singleline(edit).hint_text(crate::i18n::t("SHA, branch, tag, HEAD~2…")).desired_width(220.0));
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && rev_ok(edit) {
@@ -6249,7 +6447,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
             open_file = Some((files[k].path.clone(), files[k].orig.clone()));
         }
     }
-    let (a_label, b_label) = (if c.a.len() == 40 { short(&c.a).to_string() } else { c.a.clone() }, if c.b.is_empty() { "working tree".to_string() } else if c.b.len() == 40 { short(&c.b).to_string() } else { c.b.clone() });
+    let (a_label, b_label) = (if is_oid(&c.a) { short(&c.a).to_string() } else { c.a.clone() }, if c.b.is_empty() { "working tree".to_string() } else if is_oid(&c.b) { short(&c.b).to_string() } else { c.b.clone() });
     egui::Panel::left("cmp-list").resizable(true).default_size(360.0).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(6, 6))).show(ui, |ui| {
         let mut tab = c.tab;
         let (fl, cl) = (format!("File ({})", files.len()), format!("Commit ({})", commits.len()));
@@ -7305,6 +7503,108 @@ mod tests {
         assert_eq!(count(), 1);
         git(&["branch", "keep"]);
         assert_eq!(count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oids_columns_and_close_questions() {
+        assert!(is_oid(&"a".repeat(40)) && is_oid(&"0F".repeat(32)));
+        assert!(!is_oid(&"a".repeat(39)) && !is_oid(&"g".repeat(40)) && !is_oid("WIP") && !is_oid(""));
+        // A SHA-256 repository's ids are read too.
+        let sha = "b".repeat(64);
+        assert_eq!(parse_shas(&format!("{sha}\r\n{}\nnot-a-sha\n", "c".repeat(40))).len(), 2);
+        assert_eq!(parse_cmp_log(&format!(">{sha}\x1ft\x1f5\x1fs\n"))[0].sha, sha);
+        // Columns drop author first, then date, then SHA; the description keeps 160 px.
+        assert_eq!(graph_cols(1000.0, 50.0), 3);
+        assert_eq!(graph_cols(586.0, 50.0), 3);
+        assert_eq!(graph_cols(585.0, 50.0), 2);
+        assert_eq!(graph_cols(500.0, 50.0), 2);
+        assert_eq!(graph_cols(350.0, 50.0), 1);
+        assert_eq!(graph_cols(250.0, 50.0), 0);
+        assert_eq!(graph_cols(100.0, 50.0), 0);
+        assert_eq!(graph_cols(500.0, 0.0), 2, "a filtered list has no lanes");
+        assert_eq!(close_ask_after(Some(3), 1), Some(2));
+        assert_eq!(close_ask_after(Some(1), 1), None);
+        assert_eq!(close_ask_after(Some(0), 2), Some(0));
+        assert_eq!(close_ask_after(None, 0), None);
+    }
+
+    #[test]
+    fn commit_and_push() {
+        assert!(is_commit_label("Commit") && is_commit_label("Commit 1/2"));
+        assert!(!is_commit_label("Commit 3 file") && !is_commit_label("Push 2/2") && !is_commit_label("Commits") && !is_commit_label("Viết lại lịch sử 1/4"));
+        let s = commit_push_steps("m".into(), true, "origin");
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].0.as_str(), s[0].1.clone(), s[0].2.as_deref()), ("Commit", vec!["commit".to_string(), "-F".into(), "-".into()], Some("m")));
+        assert_eq!((s[1].0.as_str(), s[1].1.clone(), s[1].2.clone()), ("Push", vec!["push".to_string()], None));
+        assert_eq!(commit_push_steps("m".into(), false, "fork")[1].1, ["push", "-u", "fork", "HEAD"]);
+        assert!(shortcut_help().iter().any(|x| x.0 == "Ctrl+Shift+Enter"));
+    }
+
+    #[test]
+    fn commit_pages_on_the_web() {
+        let s = "a1b2c3d";
+        let w = |u: &str| web_commit_url(u, s);
+        assert_eq!(w("https://github.com/o/r.git").as_deref(), Some("https://github.com/o/r/commit/a1b2c3d"));
+        assert_eq!(w("git@github.com:o/r.git").as_deref(), Some("https://github.com/o/r/commit/a1b2c3d"));
+        assert_eq!(w(" https://github.com/o/r/ ").as_deref(), Some("https://github.com/o/r/commit/a1b2c3d"));
+        assert_eq!(w("ssh://git@gitlab.example.com:2222/g/sub/p.git").as_deref(), Some("https://gitlab.example.com/g/sub/p/-/commit/a1b2c3d"));
+        assert_eq!(w("https://user:tok@bitbucket.org/team/r.git").as_deref(), Some("https://bitbucket.org/team/r/commits/a1b2c3d"));
+        assert_eq!(w("http://gitea.local:3000/o/r").as_deref(), Some("http://gitea.local:3000/o/r/commit/a1b2c3d"));
+        assert_eq!(w("git@ssh.dev.azure.com:v3/org/proj/repo").as_deref(), Some("https://dev.azure.com/org/proj/_git/repo/commit/a1b2c3d"));
+        assert_eq!(w("https://org@dev.azure.com/org/proj/_git/repo").as_deref(), Some("https://dev.azure.com/org/proj/_git/repo/commit/a1b2c3d"));
+        for local in ["C:\\repos\\x", "C:/repos/x", "/srv/git/x.git", "../b.git", "file:///x/y", "https://github.com/", "https://github.com", "git@host:", ""] {
+            assert_eq!(w(local), None, "{local}");
+        }
+        assert_eq!(web_commit_url("https://github.com/o/r", "WIP"), None);
+        assert_eq!(web_commit_url("https://github.com/o/r", ""), None);
+    }
+
+    /// Commit & Push carried out by real git: the first push sets the upstream; the remote's URL
+    /// is read back for the web link. Throwaway repositories only.
+    #[test]
+    fn commit_and_push_in_a_temp_repo() {
+        let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (remote, work) = (root.join("remote"), root.join("work"));
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let run = |dir: &std::path::Path, a: &[&str], input: Option<&str>| {
+            let args: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            devsuite_server::git::run_git(&dir.to_string_lossy(), &args, input).unwrap()
+        };
+        if run(&remote, &["init", "-q", "--bare"], None).code != 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // No git on this machine.
+        }
+        let git = |a: &[&str]| run(&work, a, None);
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        let url = remote.to_string_lossy().into_owned();
+        git(&["remote", "add", "origin", &url]);
+        let got = git(&["remote", "get-url", "--", "origin"]);
+        assert_eq!((got.code, got.stdout.trim()), (0, url.as_str()), "{}", got.stderr);
+        assert_eq!(web_commit_url(&url, "abc"), None, "a local remote has no web page");
+        let step = |steps: Vec<Step>| {
+            for (_, args, input) in steps {
+                let a: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = run(&work, &a, input.as_deref());
+                assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+            }
+        };
+        std::fs::write(work.join("a.txt"), "a").unwrap();
+        git(&["add", "-A"]);
+        step(commit_push_steps("first\n\nbody".into(), false, "origin"));
+        let st = git(&["status", "-sb"]);
+        assert!(st.stdout.starts_with("## main...origin/main\n") || st.stdout.starts_with("## main...origin/main\r\n"), "{}", st.stdout);
+        std::fs::write(work.join("b.txt"), "b").unwrap();
+        git(&["add", "-A"]);
+        step(commit_push_steps("second".into(), true, "origin"));
+        let head = git(&["rev-parse", "HEAD"]).stdout.trim().to_string();
+        assert!(is_oid(&head));
+        assert_eq!(run(&remote, &["rev-parse", "main"], None).stdout.trim(), head);
+        assert_eq!(git(&["log", "-1", "--format=%B", "HEAD~1"]).stdout.trim_end(), "first\n\nbody");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
