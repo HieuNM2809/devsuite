@@ -421,7 +421,8 @@ fn parse_0x(h: &str) -> Option<Rgba> {
 /// Reads a colour as CSS writes it: #rgb, #rgba, #rrggbb, #rrggbbaa (the # may be left out),
 /// rgb()/rgba(), hsl()/hsla(), hsv()/hsb(), oklch(), a CSS name, `transparent`, or three bare
 /// numbers ("255, 128, 0") as RGB. Case and a trailing ";" do not matter. Also 0xRRGGBB,
-/// 0xAARRGGBB and Color(0xAARRGGBB) as Android / Flutter / Compose write them.
+/// 0xAARRGGBB and Color(0xAARRGGBB) as Android / Flutter / Compose write them, and GLSL
+/// vec3(r, g, b) / vec4(r, g, b, a) with 0..1 channels.
 pub fn parse(s: &str) -> Option<Rgba> {
     let s = s.trim().trim_end_matches([';', ',']).trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -450,6 +451,7 @@ pub fn parse(s: &str) -> Option<Rgba> {
         let a = alpha(a)?;
         return match name {
             "rgb" | "rgba" => Some(Rgba::new(channel(x)?, channel(y)?, channel(z)?, a)),
+            "vec3" | "vec4" => Some(Rgba::new(unit_channel(x)?, unit_channel(y)?, unit_channel(z)?, a)),
             "hsl" | "hsla" => {
                 let (r, g, b) = hsl_to_rgb(angle(x)?, percent(y)?, percent(z)?);
                 Some(Rgba::new(r, g, b, a))
@@ -611,6 +613,25 @@ pub fn fmt_swiftui(c: Rgba) -> String {
     let q = c.quantized();
     let body = format!("red: {}, green: {}, blue: {}", num(q.r, 3), num(q.g, 3), num(q.b, 3));
     if q.a < 1.0 { format!("Color({body}, opacity: {})", alpha_str(q.a)) } else { format!("Color({body})") }
+}
+
+/// GLSL / shaders: `vec3(0.118, 0.565, 1.0)`, or `vec4(…)` when see-through. Channels 0..1,
+/// always with a decimal point so the literal is a float in every shading language.
+pub fn fmt_glsl(c: Rgba) -> String {
+    let q = c.quantized();
+    let f = |x: f64| {
+        let s = num(x, 3);
+        if s.contains('.') { s } else { format!("{s}.0") }
+    };
+    if q.a < 1.0 { format!("vec4({}, {}, {}, {})", f(q.r), f(q.g), f(q.b), f(q.a)) } else { format!("vec3({}, {}, {})", f(q.r), f(q.g), f(q.b)) }
+}
+
+/// A 0..1 float channel (GLSL vec3 / vec4).
+fn unit_channel(tok: &str) -> Option<f64> {
+    match parse_num(tok)? {
+        (v, Unit::None) => Some(clamp01(v)),
+        _ => None,
+    }
 }
 
 /// The colour nearest to `fg` (smallest OKLCH lightness change, same hue and chroma where sRGB
@@ -1023,8 +1044,10 @@ pub fn extract_colors(text: &str, max: usize) -> Vec<Rgba> {
         } else if b[i].is_ascii_alphabetic() && before_ok(b'-') {
             for f in ["rgba(", "rgb(", "hsla(", "hsl(", "hsva(", "hsv(", "oklch("] {
                 if lower[i..].starts_with(f) {
-                    // A ")" far away is not this call's: skip the word, keep scanning.
-                    end = lower[i..].find(')').filter(|k| *k < 80).map(|k| i + k + 1);
+                    // A ")" far away is not this call's: skip the word, keep scanning. Only the
+                    // next 80 bytes are searched, so many unclosed calls in a big paste stay linear.
+                    let lim = (i + 80).min(b.len());
+                    end = b[i..lim].iter().position(|&c| c == b')').map(|k| i + k + 1);
                     break;
                 }
             }
@@ -1125,7 +1148,9 @@ fn load_saved() -> Saved {
     load_kept(&saved_path(), &KEEP_SAVED)
 }
 
-fn store_saved(s: &Saved) {
+/// Saves on a thread, or on this one with `wait` (when the page goes away, so the write lands
+/// before the app exits).
+fn store_saved(s: &Saved, wait: bool) {
     // A screenshot run never writes the user's settings, nor is a broken file written over.
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(Ordering::Relaxed) {
         return;
@@ -1138,13 +1163,18 @@ fn store_saved(s: &Saved) {
         static WRITE: Mutex<u64> = Mutex::new(0);
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
-        std::thread::spawn(move || {
+        let write = move || {
             let mut last = WRITE.lock().unwrap_or_else(|e| e.into_inner());
             if seq > *last {
                 let _ = crate::theme::write_atomic(&saved_path(), &text);
                 *last = seq;
             }
-        });
+        };
+        if wait {
+            write();
+        } else {
+            std::thread::spawn(write);
+        }
     }
 }
 
@@ -1280,6 +1310,8 @@ pub struct State {
     /// The contrast foreground follows the picked colour.
     fg_link: bool,
     swatches: Vec<Rgba>,
+    /// The saved colours before the last delete or "clear all", for "Hoàn tác".
+    swatch_undo: Option<Vec<Rgba>>,
     dropper: Option<Dropper>,
     /// When something worth saving last changed (saved ~0.8 s later).
     dirty: Option<Instant>,
@@ -1357,6 +1389,7 @@ impl Default for State {
             bg_bad: false,
             fg_link: true,
             swatches,
+            swatch_undo: None,
             dropper: None,
             dirty: None,
             suggest_cache: None,
@@ -1378,6 +1411,16 @@ impl Default for State {
             cvd_cache: None,
             import_open: false,
             import_text: String::new(),
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A change still waiting out the save delay (the page was left or the app closed within
+        // 0.8 s) is written now, on this thread, so it lands before the app exits.
+        if self.dirty.is_some() {
+            self.save_now(true);
         }
     }
 }
@@ -1606,15 +1649,21 @@ impl State {
 
     fn save_swatch(&mut self, c: Rgba) {
         let c = c.quantized();
+        // An undo from before this save would drop the new colour.
+        self.swatch_undo = None;
         self.swatches.retain(|s| *s != c);
         self.swatches.insert(0, c);
         self.swatches.truncate(MAX_SWATCHES);
         self.touch();
     }
 
-    fn save_now(&mut self) {
+    fn save_now(&mut self, wait: bool) {
         self.dirty = None;
-        store_saved(&Saved {
+        store_saved(&self.to_saved(), wait);
+    }
+
+    fn to_saved(&self) -> Saved {
+        Saved {
             swatches: self.swatches.iter().map(|c| fmt_hex8(*c)).collect(),
             color: Some(fmt_hex8(self.color())),
             background: Some(fmt_hex8(self.bg)),
@@ -1626,7 +1675,7 @@ impl State {
                 angle: self.grad_angle,
                 stops: self.grad_stops.iter().map(|s| (fmt_hex8(s.color), s.pos)).collect(),
             }),
-        });
+        }
     }
 
     fn finish_dropper(&mut self, ctx: &egui::Context) {
@@ -1659,7 +1708,7 @@ impl State {
         }
         if let Some(at) = self.dirty {
             if at.elapsed() >= Duration::from_millis(800) {
-                self.save_now();
+                self.save_now(false);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(850));
             }
@@ -1891,6 +1940,7 @@ impl State {
         rows.push(("Android", fmt_android(c)));
         rows.push(("Flutter", fmt_flutter(c)));
         rows.push(("SwiftUI", fmt_swiftui(c)));
+        rows.push(("GLSL", fmt_glsl(c)));
         for (label, value) in rows {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
@@ -1899,6 +1949,7 @@ impl State {
                 match label {
                     "Android" => drop(lresp.on_hover_text(t("Tài nguyên XML của Android: #AARRGGBB, độ trong suốt đứng đầu"))),
                     "Flutter" => drop(lresp.on_hover_text("Flutter / Jetpack Compose")),
+                    "GLSL" => drop(lresp.on_hover_text(t("GLSL / shader: các kênh từ 0 đến 1"))),
                     _ => {}
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2153,6 +2204,8 @@ impl State {
                 self.set_color(s);
             }
             if let Some(i) = remove {
+                // A single colour goes without asking (Delete key, menu), so it can be undone.
+                self.swatch_undo = Some(self.swatches.clone());
                 self.swatches.remove(i);
                 self.touch();
             }
@@ -2166,6 +2219,12 @@ impl State {
             }
             if !self.swatches.is_empty() && kit::btn(ui, p, "trash", t("Xoá tất cả")).on_hover_text(t("Xoá mọi màu đã lưu (có hỏi lại)")).clicked() {
                 self.confirm = Some(Confirm::ClearSwatches);
+            }
+            if let Some(prev) = &self.swatch_undo {
+                if kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(tf(format!("Đưa lại {} màu đã lưu như trước lần xoá gần nhất", prev.len()))).clicked() {
+                    self.swatches = self.swatch_undo.take().unwrap_or_default();
+                    self.touch();
+                }
             }
         });
     }
@@ -2217,7 +2276,11 @@ impl State {
                     lresp.on_hover_text(format!("{label}\n{tip}"));
                 }
                 let n = colors.len() as f32;
-                let w = ((ui.available_width() - (n - 1.0) * 2.0) / n).clamp(6.0, 40.0);
+                // Up to 64 colours must fit the card: thinner cells and gaps rather than cells
+                // pushed past the right edge.
+                let gap = if (ui.available_width() - (n - 1.0) * 2.0) / n < 6.0 { 1.0 } else { 2.0 };
+                ui.spacing_mut().item_spacing.x = gap;
+                let w = ((ui.available_width() - (n - 1.0) * gap) / n).clamp(2.0, 40.0);
                 for (i, c) in colors.iter().enumerate() {
                     let shown = kind.map_or(*c, |kd| simulate(*c, kd));
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
@@ -2741,7 +2804,7 @@ impl State {
     fn confirm_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(what) = self.confirm else { return };
         let (title, body) = match what {
-            Confirm::ClearSwatches => (t("Xoá mọi màu đã lưu?"), tf(format!("{} màu sẽ bị xoá. Không thể hoàn tác.", self.swatches.len()))),
+            Confirm::ClearSwatches => (t("Xoá mọi màu đã lưu?"), tf(format!("{} màu sẽ bị xoá. Nút Hoàn tác lấy lại được cho tới khi lưu màu mới hoặc đóng ứng dụng.", self.swatches.len()))),
             Confirm::DeletePalette(i) => match self.palettes.get(i) {
                 Some(pal) => (t("Xoá bảng màu?"), tf(format!("Bảng màu “{}” ({} màu) sẽ bị xoá. Không thể hoàn tác.", pal.name, pal.colors.len()))),
                 None => {
@@ -2771,7 +2834,7 @@ impl State {
         match answer {
             Some(true) => {
                 match what {
-                    Confirm::ClearSwatches => self.swatches.clear(),
+                    Confirm::ClearSwatches => self.swatch_undo = Some(std::mem::take(&mut self.swatches)),
                     Confirm::DeletePalette(i) => {
                         self.palettes.remove(i);
                         let shift = |s: ExportSrc| match s {
@@ -3193,6 +3256,29 @@ mod tests {
         assert!(parse("0x12345").is_none() && parse("Color(0xzz1E90FF)").is_none() && parse("color()").is_none());
         // Multibyte text after 0x never panics.
         assert!(parse("0xé123456").is_none());
+    }
+
+    #[test]
+    fn glsl_format_round_trips() {
+        assert_eq!(fmt_glsl(rgb(30, 144, 255)), "vec3(0.118, 0.565, 1.0)");
+        assert_eq!(fmt_glsl(BLACK.with_alpha(0.5)), "vec4(0.0, 0.0, 0.0, 0.502)");
+        for s in SAMPLES {
+            let c = Rgba::from_u8(s[0], s[1], s[2], s[3]);
+            assert_eq!(parse(&fmt_glsl(c)).unwrap().to_u8(), s, "{}", fmt_glsl(c));
+        }
+        assert_eq!(parse("vec3(1, 0.5, 0)").unwrap().to_u8(), [255, 128, 0, 255]);
+        // Channels are 0..1 numbers: percentages and too few values are not read.
+        assert!(parse("vec3(100%, 0, 0)").is_none() && parse("vec3(1, 0)").is_none());
+    }
+
+    #[test]
+    fn many_unclosed_calls_do_not_stall_the_scan() {
+        let text = format!("{} #abc", "rgb(".repeat(50_000));
+        let t0 = std::time::Instant::now();
+        assert_eq!(extract_colors(&text, 64).len(), 1);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        // A ")" within reach still closes the call.
+        assert_eq!(extract_colors(&format!("rgb(1, 2, 3{})", " ".repeat(60)), 64).len(), 1);
     }
 
     #[test]
