@@ -1,0 +1,3 @@
+("TÌM THẤY {n}", "{n} FOUND"),
+("KẾT QUẢ CHO “{q}” · {n}", "RESULTS FOR “{q}” · {n}"),
+("Mọi nhóm", "All groups"),
