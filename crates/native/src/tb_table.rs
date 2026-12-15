@@ -1533,6 +1533,29 @@ pub fn to_sql(t: &Table, rows: &[u32], o: &OutOpts) -> String {
     out
 }
 
+/// Values as a list for `WHERE x IN (…)`: trimmed, empty ones skipped, each value once (first
+/// seen first). Bare numbers when every value is a plain number literal, else quoted strings.
+/// Returns the list and how many values it holds.
+pub fn sql_in_list<'a>(vals: impl IntoIterator<Item = &'a str>, d: Dialect) -> (String, usize) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let uniq: Vec<&str> = vals.into_iter().map(str::trim).filter(|s| !s.is_empty() && seen.insert(s)).collect();
+    let bare = uniq.iter().all(|s| is_json_number(s) && !is_long_digits(s));
+    let mut out = String::with_capacity(uniq.len() * 8 + 2);
+    out.push('(');
+    for (i, s) in uniq.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if bare {
+            out.push_str(s);
+        } else {
+            sql_str(s, d, &mut out);
+        }
+    }
+    out.push(')');
+    (out, uniq.len())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Small helpers
 
@@ -1574,7 +1597,10 @@ pub fn fmt_num(v: f64) -> String {
     if v == 0.0 {
         // -0.0 too.
         "0".into()
-    } else if v.fract() == 0.0 && v.abs() < 1e15 {
+    } else if v.abs() >= 1e15 {
+        // A sum like 1e300 would print 301 digits and push the status bar off screen.
+        format!("{v:e}")
+    } else if v.fract() == 0.0 {
         format!("{v:.0}")
     } else if v.abs() < 1e-4 {
         // 0.00001 would round to "0".
@@ -1832,6 +1858,8 @@ enum Act {
     CopyCell(usize, usize),
     CopyRow(usize),
     CopyCol(usize),
+    /// The column's shown values as an SQL `IN (…)` list.
+    CopyIn(usize),
     FilterBy(usize, String),
     InsRow(bool),
     DelRow,
@@ -2878,6 +2906,11 @@ impl State {
         if c >= self.table.cols() {
             return;
         }
+        if self.table.cols() == 1 {
+            // With no column left the page shows "no table" and hides the undo button.
+            kit::toast(ctx, kit::Kind::Info, t("Bảng cần ít nhất một cột; bấm Đóng để bỏ cả bảng"));
+            return;
+        }
         self.commit_edit();
         let filled = self.table.rows.iter().filter(|r| r.get(c).is_some_and(|s| !s.trim().is_empty())).count();
         if filled > 0 {
@@ -2900,7 +2933,9 @@ impl State {
     /// overwriting cells down and right; rows past the end are added. One value pasted over a
     /// selected block fills the whole block.
     fn paste_cells(&mut self, ctx: &egui::Context, s: &str) {
-        let Some((v0, v1, c0, c1)) = self.sel_range() else { return };
+        // A table with no rows has no cell to select: paste from its first column.
+        let empty = (self.table.rows.is_empty() && self.has_data()).then_some((0, 0, 0, 0));
+        let Some((v0, v1, c0, c1)) = self.sel_range().or(empty) else { return };
         self.commit_edit();
         let text = s.trim_end_matches(['\n', '\r']);
         let mut recs = if text.contains('\t') {
@@ -2947,6 +2982,11 @@ impl State {
             return;
         }
         self.push(if ops.len() == 1 { ops.pop().unwrap() } else { Op::Batch(ops) });
+        if self.sel.is_none() {
+            if let Some(&r) = self.view.first() {
+                self.select(r as usize, 0);
+            }
+        }
         let mut msg = if extra > 0 { tf(format!("Đã dán vào {} ô, thêm {} dòng", fmt_count(n), fmt_count(extra))) } else { tf(format!("Đã dán vào {} ô", fmt_count(n))) };
         if cut_cols {
             msg.push_str(t(" (bỏ phần thừa bên phải bảng)"));
@@ -3230,6 +3270,15 @@ impl State {
                 Act::CopyCell(r, c) => copy(self.table.cell(r, c).to_string(), t("Đã sao chép ô")),
                 Act::CopyRow(r) => copy(self.copy_row(r), t("Đã sao chép dòng (TSV)")),
                 Act::CopyCol(c) => copy(self.copy_col(c), t("Đã sao chép cột")),
+                Act::CopyIn(c) => {
+                    let (list, n) = sql_in_list(self.view.iter().map(|&r| self.table.cell(r as usize, c)), self.opts.dialect);
+                    if n == 0 {
+                        kit::toast(&ctx, kit::Kind::Info, t("Cột không có giá trị nào trong các dòng đang hiện"));
+                    } else {
+                        ctx.copy_text(list);
+                        kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép danh sách IN gồm {} giá trị", fmt_count(n))));
+                    }
+                }
                 Act::FilterBy(c, v) => {
                     // The whole value, not every cell that contains it ("=" also keeps a value
                     // that starts with > or ! from reading as a condition).
@@ -3331,7 +3380,7 @@ impl State {
                 let into_cells = waiting.is_some_and(|w| w.1);
                 if !self.has_data() || (waiting.is_some() && !into_cells) {
                     self.guard(ctx, Pending::Text(Arc::new(s), t("Dán từ clipboard").to_string()));
-                } else if self.sel.is_some() {
+                } else if self.sel.is_some() || self.table.rows.is_empty() {
                     self.paste_cells(ctx, &s);
                 } else {
                     kit::toast(ctx, kit::Kind::Info, t("Chọn một ô để dán vào, hoặc bấm Dán để thay cả bảng"));
@@ -3693,8 +3742,10 @@ impl State {
             if del_row.on_hover_text(t("Xoá dòng đang chọn (mọi dòng của vùng chọn)")).on_disabled_hover_text(t("Chọn một ô trước")).clicked() {
                 self.delete_row(ctx);
             }
-            let del_col = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", t("Xoá cột"))).inner;
-            if del_col.on_hover_text(t("Xoá cột đang chọn")).on_disabled_hover_text(t("Chọn một ô trước")).clicked() {
+            let one_col = self.table.cols() <= 1;
+            let del_col = ui.add_enabled_ui(has_sel && !one_col, |ui| kit::btn(ui, p, "trash", t("Xoá cột"))).inner;
+            let why = if one_col { t("Bảng cần ít nhất một cột; bấm Đóng để bỏ cả bảng") } else { t("Chọn một ô trước") };
+            if del_col.on_hover_text(t("Xoá cột đang chọn")).on_disabled_hover_text(why).clicked() {
                 if let Some((_, c)) = self.sel {
                     self.delete_col(ctx, c);
                 }
@@ -4092,6 +4143,10 @@ impl State {
                 c1 += 1;
             }
 
+            // The full text of a cell or header drawn cut short, shown under the pointer.
+            let hover = resp.hover_pos().filter(|_| !self.drag_sel && self.edit.is_none() && !ui.ctx().any_popup_open());
+            let mut tip: Option<String> = None;
+
             // Cells.
             for vi in r0..r1 {
                 let r = self.view[vi] as usize;
@@ -4115,10 +4170,15 @@ impl State {
                         let inner = cell.shrink2(Vec2::new(7.0, 0.0));
                         let cp = painter.with_clip_rect(inner.intersect(clip));
                         let shown = cell_text(s);
-                        if rights[c] {
-                            cp.text(egui::pos2(inner.right(), inner.center().y), egui::Align2::RIGHT_CENTER, shown, font.clone(), p.fg);
+                        let altered = matches!(shown, Cow::Owned(_));
+                        let tr = if rights[c] {
+                            cp.text(egui::pos2(inner.right(), inner.center().y), egui::Align2::RIGHT_CENTER, shown, font.clone(), p.fg)
                         } else {
-                            cp.text(egui::pos2(inner.left(), inner.center().y), egui::Align2::LEFT_CENTER, shown, font.clone(), p.fg);
+                            cp.text(egui::pos2(inner.left(), inner.center().y), egui::Align2::LEFT_CENTER, shown, font.clone(), p.fg)
+                        };
+                        let under = hover.is_some_and(|h| cell.contains(h) && h.y >= scr.top() + HEAD_H && h.x >= scr.left() + gut);
+                        if under && (altered || tr.width() > inner.width() + 0.5) {
+                            tip = Some(short(s, 2000));
                         }
                     }
                     painter.vline(cell.right() - 0.5, cell.y_range(), Stroke::new(1.0, line));
@@ -4184,7 +4244,10 @@ impl State {
                 if sorted.is_some() {
                     room.max.x -= 16.0;
                 }
-                painter.with_clip_rect(room.intersect(clip)).text(egui::pos2(room.left(), hr.center().y), egui::Align2::LEFT_CENTER, &self.table.headers[c], hfont.clone(), p.fg);
+                let tr = painter.with_clip_rect(room.intersect(clip)).text(egui::pos2(room.left(), hr.center().y), egui::Align2::LEFT_CENTER, &self.table.headers[c], hfont.clone(), p.fg);
+                if tr.width() > room.width() + 0.5 && hover.is_some_and(|h| hr.contains(h) && h.x >= scr.left() + gut) {
+                    tip = Some(short(&self.table.headers[c], 2000));
+                }
                 if let Some((_, desc)) = sorted {
                     crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(hr.right() - 14.0, hr.center().y), Vec2::splat(12.0)), if desc { "arrow-down" } else { "arrow-up" }, 12.0, p.accent);
                 }
@@ -4244,10 +4307,20 @@ impl State {
                     acts.push(Act::Fit(c));
                 }
             }
+            if let Some(tip) = tip {
+                resp.clone().on_hover_text_at_pointer(tip);
+            }
         });
-        if n == 0 && !self.spec.query.trim().is_empty() {
+        let empty_msg = if !self.spec.query.trim().is_empty() {
+            Some(t("Không có dòng nào khớp bộ lọc"))
+        } else if self.table.rows.is_empty() {
+            Some(t("Bảng chưa có dòng nào: bấm “Dòng” hoặc dán (Ctrl+V) để thêm"))
+        } else {
+            None
+        };
+        if let Some(empty_msg) = empty_msg.filter(|_| n == 0) {
             let r = ui.min_rect();
-            ui.painter().text(egui::pos2(r.center().x, r.top() + HEAD_H + 40.0), egui::Align2::CENTER_CENTER, t("Không có dòng nào khớp bộ lọc"), FontId::proportional(13.5), p.fg2);
+            ui.painter().text(egui::pos2(r.center().x, r.top() + HEAD_H + 40.0), egui::Align2::CENTER_CENTER, empty_msg, FontId::proportional(13.5), p.fg2);
         }
         if end_hidden_edit && acts.is_empty() {
             self.commit_edit();
@@ -4301,6 +4374,7 @@ impl State {
                 item(ui, t("Đổi tên cột"), Act::EditHeader(c));
                 item(ui, t("Vừa khít nội dung"), Act::Fit(c));
                 item(ui, t("Sao chép cả cột"), Act::CopyCol(c));
+                item(ui, t("Sao chép thành danh sách SQL IN (…)"), Act::CopyIn(c));
                 ui.separator();
                 item(ui, t("Chèn cột bên trái"), Act::InsCol(c));
                 item(ui, t("Chèn cột bên phải"), Act::InsCol(c + 1));
@@ -4495,15 +4569,19 @@ impl State {
             if self.dirty {
                 left.push(t("● Đã sửa, chưa lưu").to_string());
             }
+            // The bar is one line: on a narrow window the least useful facts are left out.
+            let w = ui.available_width();
             if !self.name.is_empty() {
-                right.push(short(&self.name, 40));
+                right.push(short(&self.name, if w < 640.0 { 20 } else { 40 }));
             }
             if self.raw.is_some() {
-                if !self.enc.is_empty() {
+                if !self.enc.is_empty() && w >= 640.0 {
                     right.push(self.enc.to_string());
                 }
                 right.push(tf(format!("Phân cách: {}", delim_label(self.delim))));
-                right.push(tf(format!("Phân tích {} ms", self.parse_ms)));
+                if w >= 900.0 {
+                    right.push(tf(format!("Phân tích {} ms", self.parse_ms)));
+                }
             }
         } else if self.load_job.is_some() {
             left.push(t("Đang đọc…").to_string());
@@ -5119,6 +5197,39 @@ mod tests {
         assert_eq!(fmt_num(-0.0), "0");
         assert_eq!(fmt_num(0.00001), "1.000e-5");
         assert_eq!(fmt_num(-2.5), "-2.5");
+    }
+
+    #[test]
+    fn formats_huge_numbers_short() {
+        assert_eq!(fmt_num(1e300), "1e300");
+        assert_eq!(fmt_num(-1.5e20), "-1.5e20");
+        assert_eq!(fmt_num(999_999_999_999_999.0), "999999999999999");
+    }
+
+    #[test]
+    fn builds_sql_in_lists() {
+        assert_eq!(sql_in_list(["3", "1", " 3 ", "", "2"], Dialect::Postgres), ("(3, 1, 2)".to_string(), 3));
+        assert_eq!(sql_in_list(["a", "O'Brien", "a", "007"], Dialect::Postgres), ("('a', 'O''Brien', '007')".to_string(), 3));
+        assert_eq!(sql_in_list(["1", "x"], Dialect::MySql), ("('1', 'x')".to_string(), 2));
+        assert_eq!(sql_in_list(["Hà"], Dialect::SqlServer), ("(N'Hà')".to_string(), 1));
+        assert_eq!(sql_in_list(["12345678901234567890"], Dialect::Sqlite), ("('12345678901234567890')".to_string(), 1));
+        assert_eq!(sql_in_list(["", " "], Dialect::Postgres), ("()".to_string(), 0));
+    }
+
+    #[test]
+    fn pastes_into_a_table_without_rows_and_keeps_the_last_column() {
+        let ctx = egui::Context::default();
+        let mut s = State::with_saved(Saved::default());
+        s.set_table(Table { headers: vec!["a".into(), "b".into()], rows: Vec::new() }, "t".into(), None, None, b',', 0);
+        s.paste_cells(&ctx, "1\t2\n3\t4\n");
+        assert_eq!(s.table.rows, vec![vec!["1", "2"], vec!["3", "4"]]);
+        assert_eq!(*s.view, vec![0, 1]);
+        assert_eq!(s.sel, Some((0, 0)));
+        s.undo_last(&ctx);
+        assert!(s.table.rows.is_empty() && s.view.is_empty());
+        let mut s = state_with("only\nx\n");
+        s.delete_col(&ctx, 0);
+        assert_eq!((s.table.cols(), s.pending.is_none()), (1, true));
     }
 
     #[test]
