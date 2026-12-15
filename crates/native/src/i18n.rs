@@ -8247,6 +8247,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mọi nhóm", "All groups"),
             ("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một", "Precomposed (NFC) and decomposed (NFD) letters also count as the same"),
             ("… và {} điểm mã nữa", "… and {} more code points"),
+            ("Đã mở {} chuỗi JSON lồng", "Expanded {} nested JSON strings"),
+            ("Không có chuỗi nào chứa đối tượng hoặc mảng JSON", "No string holds a JSON object or array"),
+            ("Chuỗi chứa JSON", "Strings holding JSON"),
+            ("Mở chuỗi JSON lồng", "Expand nested JSON strings"),
+            ("Chuỗi có nội dung là đối tượng hoặc mảng JSON được thay bằng chính giá trị đó, ở mọi cấp (có thể hoàn tác)", "Strings whose content is a JSON object or array are replaced by that value, at every level (can be undone)"),
+            ("YAML dạng khối; chuỗi được đặt trong nháy khi có thể bị đọc thành số, true/false hoặc null.", "Block-style YAML; strings are quoted when they could read as a number, true/false or null."),
         ])
     })
 }
