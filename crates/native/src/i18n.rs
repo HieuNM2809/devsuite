@@ -7742,6 +7742,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chỉ mở được tệp .mmd, .mermaid, .md hoặc .txt", "Only .mmd, .mermaid, .md or .txt files can be opened"),
             ("Bỏ ghim trước khi xoá", "Unpin it before deleting"),
             ("{} ký tự đã chọn", "{} characters selected"),
+            ("Sao chép toàn bộ thông tin dạng văn bản", "Copy all details as text"),
+            ("Sao chép toàn bộ kết quả dạng bảng (TSV), dán được vào Excel", "Copy all results as a table (TSV) you can paste into Excel"),
+            ("{errs} lỗi", "{errs} errors"),
+            ("Tiến trình tra cứu dừng đột ngột", "The lookup stopped unexpectedly"),
+            ("Thêm ! trước một dòng để loại trừ mạng đó, ví dụ 0.0.0.0/0 rồi !10.0.0.0/8 (danh sách AllowedIPs cho VPN).", "Put ! before a line to exclude that network, e.g. 0.0.0.0/0 then !10.0.0.0/8 (a VPN AllowedIPs list)."),
+            ("(đã trừ {excluded} khối)", "({excluded} blocks excluded)"),
+            ("Không còn địa chỉ nào sau khi loại trừ.", "No addresses are left after the exclusions."),
+            ("URL có dấu \\: trình duyệt đọc nó như dấu /, nên tên máy thật là {host}", "The URL has a \\: browsers read it as /, so the real host is {host}"),
+            ("Có tham số theo dõi ({list}): bấm \"Link sạch\" để sao chép link đã bỏ chúng", "Has tracking parameters ({list}): click \"Clean link\" to copy the link without them"),
+            ("Link sạch", "Clean link"),
+            ("Sao chép link đã bỏ tham số theo dõi:\n{}", "Copy the link without tracking parameters:\n{}"),
         ])
     })
 }
