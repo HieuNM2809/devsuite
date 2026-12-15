@@ -394,6 +394,95 @@ pub fn parse(s: &str) -> Result<Value, ParseError> {
     Ok(v)
 }
 
+/// Parses a stream of JSON values one after another: JSON Lines / NDJSON (one value per line)
+/// or concatenated documents (`{…}{…}`, pretty-printed ones too). Errors carry the position in
+/// the whole text.
+pub fn parse_stream(s: &str) -> Result<Vec<Value>, ParseError> {
+    let mut p = Parser { s, b: s.as_bytes(), i: 0, depth: 0 };
+    if s.starts_with('\u{feff}') {
+        p.i = 3;
+    }
+    let mut out = vec![];
+    loop {
+        p.ws();
+        if p.i >= s.len() {
+            break;
+        }
+        p.depth = 0;
+        out.push(p.value()?);
+    }
+    if out.is_empty() {
+        return Err(p.err(ErrKind::Empty, p.i));
+    }
+    Ok(out)
+}
+
+/// An array as JSON Lines: each item minified on its own line (with a final newline).
+pub fn to_lines(v: &Value) -> Result<String, String> {
+    let Value::Arr(a) = v else { return Err(crate::i18n::t("Cần một mảng để chuyển thành JSON Lines").to_string()) };
+    let mut out = String::new();
+    for x in a {
+        write_val(&mut out, x, Indent::Min, 0);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The JSONPath of the place at byte `offset` of (possibly broken) JSON text: the key or item
+/// the cursor is in, e.g. `$.books[1].title`. A key's own text counts as its value's place.
+pub fn path_at(s: &str, offset: usize) -> String {
+    enum Fr {
+        /// The current key (None before the first key or right after a comma).
+        Obj(Option<String>),
+        Arr(usize),
+    }
+    let b = s.as_bytes();
+    let end = offset.min(b.len());
+    let mut stack: Vec<Fr> = vec![];
+    let mut i = 0;
+    while i < end {
+        match b[i] {
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' && b[j] != b'\n' {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                let j = j.min(b.len());
+                // A string where a key is expected names the key.
+                if let Some(Fr::Obj(k @ None)) = stack.last_mut() {
+                    let raw = if s.is_char_boundary(j) { &s[i..j] } else { "" };
+                    *k = Some(unescape_string(&format!("{raw}\"")).unwrap_or_else(|_| raw.trim_start_matches('"').to_string()));
+                }
+                i = j + 1;
+                continue;
+            }
+            b'{' => stack.push(Fr::Obj(None)),
+            b'[' => stack.push(Fr::Arr(0)),
+            b'}' | b']' => {
+                stack.pop();
+            }
+            b',' => match stack.last_mut() {
+                Some(Fr::Obj(k)) => *k = None,
+                Some(Fr::Arr(n)) => *n += 1,
+                None => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut out = String::from("$");
+    for f in &stack {
+        match f {
+            Fr::Obj(Some(k)) => out.push_str(&key_step(k)),
+            Fr::Obj(None) => break,
+            Fr::Arr(n) => {
+                let _ = write!(out, "[{n}]");
+            }
+        }
+    }
+    out
+}
+
 // ---------- writing ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -547,6 +636,7 @@ pub enum Fix {
     Numbers,
     Closers,
     Strays,
+    Escapes,
 }
 
 impl Fix {
@@ -562,6 +652,7 @@ impl Fix {
             Fix::Numbers => t("sửa số (+1, .5, 5.)"),
             Fix::Closers => t("đóng ngoặc còn thiếu"),
             Fix::Strays => t("bỏ ký tự thừa"),
+            Fix::Escapes => t("sửa ký tự thoát (\\x41, \\ lẻ, ký tự điều khiển)"),
         }
     }
 }
@@ -640,21 +731,56 @@ pub fn repair(src: &str, ind: Indent) -> Result<(String, Vec<Fix>), ParseError> 
                 i += 1;
                 while i < n && !close.contains(&cs[i]) {
                     match cs[i] {
-                        '\\' if i + 1 < n => {
-                            // \' is not a JSON escape; others stay as they are.
-                            if cs[i + 1] == '\'' {
-                                out.push('\'');
-                            } else {
-                                out.push('\\');
-                                out.push(cs[i + 1]);
+                        '\\' => {
+                            let hex = |from: usize, len: usize| from + len <= n && cs[from..from + len].iter().all(char::is_ascii_hexdigit);
+                            match cs.get(i + 1).copied() {
+                                // \' is not a JSON escape.
+                                Some('\'') => {
+                                    out.push('\'');
+                                    i += 2;
+                                }
+                                Some(e @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')) => {
+                                    out.push('\\');
+                                    out.push(e);
+                                    i += 2;
+                                }
+                                Some('u') if hex(i + 2, 4) => {
+                                    out.push_str("\\u");
+                                    i += 2;
+                                }
+                                // Python / JS \x41.
+                                Some('x') if hex(i + 2, 2) => {
+                                    out.push_str("\\u00");
+                                    out.extend(&cs[i + 2..i + 4]);
+                                    i += 4;
+                                    note(Fix::Escapes, &mut fixes);
+                                }
+                                // A line continuation (backslash at the end of a line).
+                                Some('\n') => {
+                                    i += 2;
+                                    note(Fix::Escapes, &mut fixes);
+                                }
+                                Some('\r') => {
+                                    i += if cs.get(i + 2) == Some(&'\n') { 3 } else { 2 };
+                                    note(Fix::Escapes, &mut fixes);
+                                }
+                                // A lone backslash (a Windows path such as C:\data): kept as text.
+                                _ => {
+                                    out.push_str("\\\\");
+                                    i += 1;
+                                    note(Fix::Escapes, &mut fixes);
+                                }
                             }
-                            i += 2;
                             continue;
                         }
                         '"' => out.push_str("\\\""),
                         '\n' => out.push_str("\\n"),
                         '\r' => out.push_str("\\r"),
                         '\t' => out.push_str("\\t"),
+                        ch if (ch as u32) < 0x20 => {
+                            let _ = write!(out, "\\u{:04x}", ch as u32);
+                            note(Fix::Escapes, &mut fixes);
+                        }
                         ch => out.push(ch),
                     }
                     i += 1;
@@ -782,6 +908,14 @@ fn fix_number(w: &str) -> Option<(String, bool)> {
         _ => (false, w),
     };
     let sign = if neg { "-" } else { "" };
+    // Digit separators (Python / JS `1_000_000`).
+    let plain;
+    let body = if body.contains('_') && body.starts_with(|c: char| c.is_ascii_digit()) {
+        plain = body.replace('_', "");
+        plain.as_str()
+    } else {
+        body
+    };
     if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
         let n = u64::from_str_radix(hex, 16).ok()?;
         return Some((format!("{sign}{n}"), true));
@@ -1746,12 +1880,13 @@ impl<'a> Checker<'a> {
                     self.push(path, steps, tf(format!("Mảng có {} phần tử, tối đa {}", len, lim)));
                 }
                 if matches!(sget(s, "uniqueItems"), Some(Value::Bool(true))) {
-                    'outer: for i in 0..a.len() {
-                        for j in 0..i {
-                            if json_eq(&a[i], &a[j]) {
-                                self.push(path, steps, tf(format!("Phần tử [{}] trùng với [{}] (uniqueItems)", i, j)));
-                                break 'outer;
-                            }
+                    // By canonical text (keys sorted, numbers by value): linear, not pairwise,
+                    // so a 100 000-item array is checked in moments.
+                    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::with_capacity(a.len());
+                    for (i, x) in a.iter().enumerate() {
+                        if let Some(j) = seen.insert(canon(x, false), i) {
+                            self.push(path, steps, tf(format!("Phần tử [{}] trùng với [{}] (uniqueItems)", i, j)));
+                            break;
                         }
                     }
                 }
@@ -1928,7 +2063,8 @@ enum Sel {
     Name(String),
     Index(i64),
     Wild,
-    Slice(Option<i64>, Option<i64>),
+    /// `[start:end:step]` (RFC 9535: a negative step walks backwards, 0 selects nothing).
+    Slice(Option<i64>, Option<i64>, Option<i64>),
     /// `?(@.a.b)`, `?(@.a op literal)`, combined with `&&` / `||` / `!`.
     Filter(Cond),
 }
@@ -2207,7 +2343,14 @@ impl QParser<'_> {
                     if self.eat(':') {
                         self.ws();
                         let b = self.int();
-                        sels.push(Sel::Slice(a, b));
+                        self.ws();
+                        let step = if self.eat(':') {
+                            self.ws();
+                            self.int()
+                        } else {
+                            None
+                        };
+                        sels.push(Sel::Slice(a, b, step));
                     } else if let Some(n) = a {
                         sels.push(Sel::Index(n));
                     } else {
@@ -2328,6 +2471,32 @@ fn test_one(v: &Value, path: &[Sel], cmp: &Option<(Op, Lit)>) -> bool {
 /// The most results a query returns (the rest is reported as cut).
 pub const QUERY_CAP: usize = 50_000;
 
+/// The indexes `[start:end:step]` selects in an array of `len` items, in order (RFC 9535):
+/// negative bounds count from the end, a negative step walks backwards, step 0 selects nothing.
+pub fn slice_indices(len: usize, start: Option<i64>, end: Option<i64>, step: i64) -> Vec<usize> {
+    let n = len as i64;
+    let norm = |x: i64| if x < 0 { n.saturating_add(x) } else { x };
+    let mut out = vec![];
+    if step > 0 {
+        let lo = start.map_or(0, norm).clamp(0, n);
+        let hi = end.map_or(n, norm).clamp(0, n);
+        let mut i = lo;
+        while i < hi {
+            out.push(i as usize);
+            i = i.saturating_add(step);
+        }
+    } else if step < 0 {
+        let hi = start.map_or(n - 1, norm).clamp(-1, n - 1);
+        let lo = end.map_or(-1, norm).clamp(-1, n - 1);
+        let mut i = hi;
+        while i > lo {
+            out.push(i as usize);
+            i = i.saturating_add(step);
+        }
+    }
+    out
+}
+
 fn apply(v: &Value, steps: &[u32], sel: &Sel, out: &mut Vec<Vec<u32>>) {
     let push = |out: &mut Vec<Vec<u32>>, i: usize| {
         let mut s = steps.to_vec();
@@ -2348,13 +2517,7 @@ fn apply(v: &Value, steps: &[u32], sel: &Sel, out: &mut Vec<Vec<u32>>) {
                 push(out, i as usize);
             }
         }
-        (Sel::Slice(s, e), Value::Arr(a)) => {
-            let n = a.len() as i64;
-            let norm = |x: i64| if x < 0 { (n + x).max(0) } else { x.min(n) };
-            let s = s.map_or(0, norm);
-            let e = e.map_or(n, norm);
-            (s..e.max(s)).for_each(|i| push(out, i as usize));
-        }
+        (Sel::Slice(s, e, step), Value::Arr(a)) => slice_indices(a.len(), *s, *e, step.unwrap_or(1)).into_iter().for_each(|i| push(out, i)),
         (Sel::Filter(cond), Value::Arr(a)) => {
             for (i, x) in a.iter().enumerate() {
                 if test_filter(x, cond) {
@@ -3475,6 +3638,10 @@ enum Act {
     Flatten,
     Unflatten,
     SortArrays,
+    /// JSON Lines / concatenated values → one array.
+    LinesToArray,
+    /// An array → JSON Lines.
+    ArrayToLines,
 }
 
 type Rows = Arc<Vec<Box<[u32]>>>;
@@ -3579,6 +3746,12 @@ pub struct State {
     err_ci: (u64, usize, usize),
     /// "So sánh": ignore the order of array items.
     diff_unordered: bool,
+    /// The input version and the action of the running action.
+    action_from: (u64, Act),
+    /// The editor's cursor (char index), while the editor is shown.
+    cursor: Option<usize>,
+    /// The JSONPath at the cursor: (input version, cursor, path).
+    cursor_path: (u64, usize, String),
 }
 
 impl Default for State {
@@ -3631,6 +3804,9 @@ impl Default for State {
             find_focus: false,
             err_ci: (u64::MAX, 0, 0),
             diff_unordered: false,
+            action_from: (0, Act::Format),
+            cursor: None,
+            cursor_path: (u64::MAX, 0, String::new()),
         }
     }
 }
@@ -3800,6 +3976,7 @@ impl State {
             self.undo = Some(old);
         }
         self.force_edit = false;
+        self.cursor = None;
         self.bump(true);
     }
 
@@ -3851,7 +4028,13 @@ impl State {
         }
         if self.action.poll() {
             if let Some((_, (label, res))) = self.action.done.take() {
+                let (from_gen, act) = self.action_from;
                 match res {
+                    // The editor was typed in while the action ran on the older text: putting
+                    // the result in would throw those edits away.
+                    Ok(_) if act != Act::FromCsv && from_gen != self.gen => {
+                        kit::toast(ctx, kit::Kind::Error, t("Nội dung đã đổi trong lúc xử lý: bỏ qua kết quả, hãy thử lại"));
+                    }
                     Ok(s) => {
                         if self.s.view == View::Csv && self.s.csv_dir == CsvDir::FromCsv && label == t("Đã chuyển CSV sang JSON") {
                             self.s.view = View::Tree;
@@ -3934,6 +4117,7 @@ impl State {
         let (indent, flatten, delim) = (self.s.indent, self.s.flatten, self.s.in_delim.ch());
         let (sort_key, sort_desc) = (self.sort_key.trim().to_string(), self.sort_desc);
         self.seq += 1;
+        self.action_from = (self.gen, act);
         self.action.start(ctx, self.seq, move || {
             let (label, res) = match act {
                 Act::Format => (t("Đã định dạng"), parse(&text).map(|v| to_text(&v, indent)).map_err(|e| e.describe())),
@@ -3967,6 +4151,13 @@ impl State {
                         Err(e) => (String::new(), Err(e)),
                     };
                 }
+                Act::LinesToArray => {
+                    return match parse_stream(&text) {
+                        Ok(v) => (tf(format!("Đã gộp {} giá trị thành một mảng", v.len())), Ok(to_text(&Value::Arr(v), indent))),
+                        Err(e) => (String::new(), Err(e.describe())),
+                    };
+                }
+                Act::ArrayToLines => (t("Đã chuyển mảng thành JSON Lines"), parse(&text).map_err(|e| e.describe()).and_then(|v| to_lines(&v))),
                 Act::Repair => {
                     return match repair(&text, indent) {
                         Ok((s, fixes)) if fixes.is_empty() => (t("JSON đã hợp lệ: chỉ định dạng lại").to_string(), Ok(s)),
@@ -4280,6 +4471,7 @@ impl State {
         };
         let red = red(p);
         let mut changed = false;
+        let mut cursor = None;
         let input = &mut self.input;
         egui::ScrollArea::both().id_salt("tbj-ed-scroll").auto_shrink(false).show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -4299,6 +4491,11 @@ impl State {
                     .layouter(&mut layouter)
                     .show(ui);
                 changed = out.response.changed();
+                if out.response.has_focus() {
+                    if let Some(c) = out.cursor_range {
+                        cursor = Some(c.primary.index.0);
+                    }
+                }
                 let top = out.galley_pos.y;
                 let clip = ui.clip_rect();
                 let first = ((clip.top() - top) / row_h).floor().max(0.0) as usize;
@@ -4339,14 +4536,29 @@ impl State {
             });
         });
         self.hl = hl;
+        if cursor.is_some() {
+            self.cursor = cursor;
+        }
         if changed {
             self.bump(false);
         }
     }
 
+    /// The JSONPath at the editor's cursor (worked out again only when the cursor or the text
+    /// changes).
+    fn cursor_path(&mut self) -> Option<String> {
+        let ci = self.cursor?;
+        if self.cursor_path.0 != self.gen || self.cursor_path.1 != ci {
+            let off = self.input.char_indices().nth(ci).map_or(self.input.len(), |(b, _)| b);
+            self.cursor_path = (self.gen, ci, path_at(&self.input, off));
+        }
+        Some(self.cursor_path.2.clone())
+    }
+
     fn big_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err_line: Option<usize>) {
         self.hl = None;
         self.jump = None;
+        self.cursor = None;
         if self.lines.0 != self.gen {
             self.lines = (self.gen, Arc::new(line_starts(&self.input)));
         }
@@ -4401,7 +4613,9 @@ impl State {
         } else if let Some(e) = err {
             let red = red(p);
             icons::show(&mut c, "alert", 14.0, red);
-            let room = (c.available_width() - 70.0).max(40.0);
+            // More than one value: likely JSON Lines, which can be turned into an array.
+            let lines = e.kind == ErrKind::Trailing;
+            let room = (c.available_width() - if lines { 200.0 } else { 70.0 }).max(40.0);
             let text = kit::elide(&c, &e.describe(), room, 12.0);
             let input = &self.input;
             c.label(small(text, red)).on_hover_ui(|ui| {
@@ -4413,13 +4627,37 @@ impl State {
                 self.jump = Some(e.offset);
                 self.big_goto = Some(e.line.saturating_sub(1));
             }
+            if lines {
+                let busy = self.action.busy();
+                let r = c.add_enabled(!busy, egui::Label::new(small(t("Gộp thành mảng").into(), p.accent).underline()).sense(Sense::click()));
+                if r.on_hover_text(t("Nhiều giá trị nối nhau (JSON Lines / NDJSON): gộp thành một mảng JSON (có thể hoàn tác)")).clicked() {
+                    let ctx = c.ctx().clone();
+                    self.run(&ctx, Act::LinesToArray);
+                }
+            }
         } else if self.good.is_some() {
             let n = self.line_count();
+            let path = self.cursor_path();
             let Some(g) = &self.good else { return };
             icons::show(&mut c, "ok", 14.0, kit::GREEN);
             c.label(small(t("JSON hợp lệ").into(), p.fg));
             let info = format!("· {} · {} · {} {} · {} {}", kind_name(&g.doc), human_bytes(self.input.len()), group(n), t("dòng"), group(g.stats.keys), t("khoá"));
-            c.label(small(kit::elide(&c, &info, c.available_width(), 12.0), p.fg3));
+            // The path at the cursor sits on the right and takes up to 45% of the bar.
+            let mono = egui::FontId::monospace(12.0);
+            let path_w = path.as_ref().map_or(0.0, |s| {
+                let w = c.fonts_mut(|f| f.layout_no_wrap(s.clone(), mono.clone(), p.fg).size().x);
+                w.min(c.available_width() * 0.45) + 24.0
+            });
+            c.label(small(kit::elide(&c, &info, (c.available_width() - path_w).max(40.0), 12.0), p.fg3));
+            if let Some(path) = path {
+                c.with_layout(egui::Layout::right_to_left(egui::Align::Center), |c| {
+                    let shown = kit::elide_with(&path, c.available_width() - 4.0, |s| c.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono.clone(), p.fg).size().x));
+                    let r = c.add(egui::Label::new(RichText::new(shown).font(mono.clone()).color(p.fg2)).sense(Sense::click()));
+                    if r.on_hover_text(format!("{path}\n{}", t("Đường dẫn tại con trỏ: bấm để sao chép"))).clicked() {
+                        copy(c.ctx(), path.clone(), t("Đã sao chép đường dẫn"));
+                    }
+                });
+            }
         }
     }
 
@@ -4456,18 +4694,25 @@ impl State {
         let ctx = ui.ctx().clone();
         let (mut sample, mut open) = (false, false);
         let invalid = self.cur_error().is_some();
+        let lines = self.cur_error().is_some_and(|e| e.kind == ErrKind::Trailing);
         let (title, help) = if invalid {
             (t("JSON chưa hợp lệ"), t("Sửa lỗi ở thanh dưới ô soạn thảo (bấm \"Đi tới\" để nhảy tới chỗ lỗi)."))
         } else {
             (t("Chưa có JSON"), t("Dán JSON vào ô soạn thảo, mở một tệp hoặc thử dữ liệu mẫu."))
         };
-        let mut fix = false;
+        let (mut fix, mut to_array) = (false, false);
         kit::empty_state(ui, p, "brackets", RichText::new(title).size(15.0).color(p.fg), help, |ui| {
             if invalid {
                 ui.horizontal(|ui| {
                     let w = 150.0;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    if ui.add_sized([w, 30.0], kit::primary(t("Thử sửa tự động"), p)).on_hover_text(t("Sửa chú thích, nháy đơn, dấu phẩy, ngoặc… (có thể hoàn tác)")).clicked() {
+                    // Values one after another (JSON Lines): repairing cannot help, gathering
+                    // them into an array can.
+                    if lines {
+                        if ui.add_sized([w, 30.0], kit::primary(t("Gộp thành mảng"), p)).on_hover_text(t("Nhiều giá trị nối nhau (JSON Lines / NDJSON): gộp thành một mảng JSON (có thể hoàn tác)")).clicked() {
+                            to_array = true;
+                        }
+                    } else if ui.add_sized([w, 30.0], kit::primary(t("Thử sửa tự động"), p)).on_hover_text(t("Sửa chú thích, nháy đơn, dấu phẩy, ngoặc… (có thể hoàn tác)")).clicked() {
                         fix = true;
                     }
                 });
@@ -4486,6 +4731,9 @@ impl State {
         });
         if fix {
             self.run(&ctx, Act::Repair);
+        }
+        if to_array {
+            self.run(&ctx, Act::LinesToArray);
         }
         if sample {
             self.set_input(SAMPLE.to_string(), true);
@@ -4883,7 +5131,7 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
-            for ex in ["$.*", "..id", "$.books[0]", "$.books[-1:]", "$.books[*].author.name", "$.books[?(@.price > 40)]", "$.books[?(@.price < 40 && @.title =~ /rust/i)]", "$.books[?(!@.note)]", "$..tags[*]"] {
+            for ex in ["$.*", "..id", "$.books[0]", "$.books[-1:]", "$.books[::-1].id", "$.books[*].author.name", "$.books[?(@.price > 40)]", "$.books[?(@.price < 40 && @.title =~ /rust/i)]", "$.books[?(!@.note)]", "$..tags[*]"] {
                 if ui.add(egui::Label::new(RichText::new(ex).monospace().size(12.0).color(p.accent)).sense(Sense::click())).clicked() {
                     pick = Some(ex);
                 }
@@ -5391,7 +5639,7 @@ impl State {
 
     /// The "Transform" button: flatten / unflatten keys and sort arrays (by a key or by value).
     fn transform_menu(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Act> {
-        let b = kit::btn(ui, p, "sliders", t("Biến đổi")).on_hover_text(t("Làm phẳng khoá a.b.c, dựng lại cấu trúc lồng, sắp xếp mảng"));
+        let b = kit::btn(ui, p, "sliders", t("Biến đổi")).on_hover_text(t("Làm phẳng khoá a.b.c, dựng lại cấu trúc lồng, JSON Lines, sắp xếp mảng"));
         let mut act = None;
         egui::Popup::from_toggle_button_response(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(340.0);
@@ -5403,6 +5651,16 @@ impl State {
                 }
                 if kit::btn(ui, p, "brackets", t("Bỏ làm phẳng")).on_hover_text(t("{\"a.b.0\": 1} → {\"a\":{\"b\":[1]}}; khoá 0..n thành mảng")).clicked() {
                     act = Some(Act::Unflatten);
+                }
+            });
+            ui.separator();
+            ui.label(RichText::new("JSON Lines (NDJSON)").family(crate::theme::semibold()));
+            ui.horizontal(|ui| {
+                if kit::btn(ui, p, "brackets", t("Gộp thành mảng")).on_hover_text(t("Mỗi dòng một giá trị (hoặc nhiều JSON nối nhau) → một mảng (có thể hoàn tác)")).clicked() {
+                    act = Some(Act::LinesToArray);
+                }
+                if kit::btn(ui, p, "collapse", t("Mảng → JSON Lines")).on_hover_text(t("Mỗi phần tử của mảng thành một dòng rút gọn (có thể hoàn tác)")).clicked() {
+                    act = Some(Act::ArrayToLines);
                 }
             });
             ui.separator();
@@ -6251,5 +6509,99 @@ mod tests {
         let s = error_snippet("{\"é\": ?}", 7, 60);
         assert_eq!(s, "{\"é\": ?}\n      ^");
         assert_eq!(error_snippet("", 0, 10), "\n^");
+    }
+
+    #[test]
+    fn repairs_escapes_and_separators() {
+        // A Windows path, \x escapes, a raw control char, a line continuation.
+        let (s, f) = fixed("{p: 'C:\\data\\new', x: 'A\\x41', c: 'a\u{1}b', l: 'ab\\\ncd'}");
+        assert_eq!(s, r#"{"p":"C:\\data\new","x":"AA","c":"a\u0001b","l":"abcd"}"#);
+        assert!(f.contains(&Fix::Escapes), "{f:?}");
+        // Valid escapes are kept as they are, \u too.
+        assert_eq!(fixed(r#"["a\"b\\c\/\u00e9\n"]"#), (r#"["a\"b\\c/é\n"]"#.to_string(), vec![]));
+        // A lone backslash at the very end of an unclosed string.
+        assert_eq!(fixed("['a\\").0, r#"["a\\"]"#);
+        // Digit separators.
+        assert_eq!(fixed("[1_000_000, 0x_FF, 1_5.2_5]").0, "[1000000,255,15.25]");
+        assert_eq!(fixed("[_a]").0, r#"["_a"]"#);
+    }
+
+    #[test]
+    fn json_lines() {
+        let v = parse_stream("{\"a\":1}\n{\"a\":2}\n\n[3]\n").unwrap();
+        assert_eq!(to_text(&Value::Arr(v), Indent::Min), r#"[{"a":1},{"a":2},[3]]"#);
+        // Concatenated and pretty-printed documents, and scalars.
+        assert_eq!(parse_stream("{\n \"a\": 1\n}{\"b\":2} 3 \"x\"").unwrap().len(), 4);
+        // An error points into the whole text.
+        let e = parse_stream("{\"a\":1}\n{\"a\":}\n").unwrap_err();
+        assert_eq!((e.kind, e.line, e.col), (ErrKind::ExpectValue, 2, 6));
+        assert_eq!(parse_stream("  \n").unwrap_err().kind, ErrKind::Empty);
+        // Deep nesting is still refused per value.
+        let deep = format!("{}{}\n1", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+        assert_eq!(parse_stream(&deep).unwrap_err().kind, ErrKind::TooDeep);
+        // Many shallow values do not add up to "too deep".
+        assert_eq!(parse_stream(&"[1]\n".repeat(MAX_DEPTH * 2)).unwrap().len(), MAX_DEPTH * 2);
+        assert_eq!(to_lines(&p(r#"[{"a": 1}, "x", [1, 2]]"#)).unwrap(), "{\"a\":1}\n\"x\"\n[1,2]\n");
+        assert_eq!(to_lines(&p("[]")).unwrap(), "");
+        assert!(to_lines(&p("{}")).is_err());
+        // Round trip.
+        let src = r#"[{"id":1},{"id":2,"t":"a\nb"}]"#;
+        assert_eq!(to_text(&Value::Arr(parse_stream(&to_lines(&p(src)).unwrap()).unwrap()), Indent::Min), src);
+    }
+
+    #[test]
+    fn paths_at_cursor() {
+        let s = r#"{"books": [{"id": 1, "t": "x"}, {"id": 2, "odd key": [true, null]}], "n": 5}"#;
+        let at = |needle: &str| path_at(s, s.find(needle).unwrap());
+        assert_eq!(path_at(s, 0), "$");
+        assert_eq!(path_at(s, 1), "$");
+        // Just before a key's quote is still the object; inside it is the key.
+        assert_eq!(at("\"books\""), "$");
+        assert_eq!(at("books"), "$.books");
+        assert_eq!(at("{\"id\": 1"), "$.books[0]");
+        assert_eq!(at("1,"), "$.books[0].id");
+        assert_eq!(at("\"x\""), "$.books[0].t");
+        assert_eq!(at("{\"id\": 2"), "$.books[1]");
+        assert_eq!(at("null"), "$.books[1]['odd key'][1]");
+        assert_eq!(at("5}"), "$.n");
+        assert_eq!(path_at(s, s.len()), "$");
+        // Inside a key's own text, and between entries.
+        assert_eq!(path_at(s, s.find("oks").unwrap()), "$.books");
+        assert_eq!(path_at(r#"{"a": 1, "#, 9), "$");
+        // Escaped quotes and unicode in keys; broken text does not panic.
+        assert_eq!(path_at(r#"{"a\"é": [0, 1]}"#, 13), r#"$['a"é'][1]"#);
+        for (i, _) in "{\"é\\".char_indices() {
+            let _ = path_at("{\"é\\", i);
+        }
+        assert_eq!(path_at("]]}{", 4), "$");
+        assert_eq!(path_at("", 10), "$");
+    }
+
+    #[test]
+    fn slices_with_steps() {
+        assert_eq!(slice_indices(5, None, None, 2), vec![0, 2, 4]);
+        assert_eq!(slice_indices(5, None, None, -1), vec![4, 3, 2, 1, 0]);
+        assert_eq!(slice_indices(5, Some(3), Some(0), -2), vec![3, 1]);
+        assert_eq!(slice_indices(5, Some(-2), None, 1), vec![3, 4]);
+        assert_eq!(slice_indices(5, Some(1), Some(3), 0), Vec::<usize>::new());
+        assert_eq!(slice_indices(0, None, None, -1), Vec::<usize>::new());
+        assert_eq!(slice_indices(3, Some(i64::MIN), Some(i64::MAX), i64::MAX), vec![0]);
+        assert_eq!(slice_indices(3, Some(i64::MAX), Some(i64::MIN), i64::MIN), vec![2]);
+        let d = p(r#"{"a":[10,11,12,13]}"#);
+        assert_eq!(q(&d, "$.a[::2]"), vec!["$.a[0]=10", "$.a[2]=12"]);
+        assert_eq!(q(&d, "$.a[::-1]").len(), 4);
+        assert_eq!(q(&d, "$.a[ 1 : : -1 ]"), vec!["$.a[1]=11", "$.a[0]=10"]);
+        assert_eq!(q(&d, "$.a[1:3]"), vec!["$.a[1]=11", "$.a[2]=12"]);
+    }
+
+    #[test]
+    fn unique_items_is_linear_and_by_value() {
+        assert_eq!(errs("[1, 1.0]", r#"{"uniqueItems": true}"#).len(), 1);
+        assert!(errs(r#"[{"a": 1, "b": 2}, {"a": 1}]"#, r#"{"uniqueItems": true}"#).is_empty());
+        assert_eq!(errs(r#"[{"a": 1, "b": 2}, {"b": 2, "a": 1}]"#, r#"{"uniqueItems": true}"#), vec!["$: Phần tử [1] trùng với [0] (uniqueItems)"]);
+        let big = format!("[{}]", (0..200_000).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        let t0 = std::time::Instant::now();
+        assert!(errs(&big, r#"{"uniqueItems": true}"#).is_empty());
+        assert!(t0.elapsed().as_secs() < 20);
     }
 }
