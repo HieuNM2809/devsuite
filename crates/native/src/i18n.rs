@@ -8257,7 +8257,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("File JSON phải là một mảng các object (hoặc mỗi dòng một object)", "The JSON file must be an array of objects (or one object per line)"),
             ("Lọc JSON (dạng Pretty và Cây): $.items[0].name, $.items[*].id, $..id, $['a key']\nLát cắt: $.items[0:10] (10 phần tử đầu), $.items[-3:] (3 phần tử cuối)\nNhiều trường: $.items[*]['id','name']", "JSON filter (Pretty and Tree views): $.items[0].name, $.items[*].id, $..id, $['a key']\nSlices: $.items[0:10] (first 10 items), $.items[-3:] (last 3 items)\nSeveral fields: $.items[*]['id','name']"),
             ("Postman · OpenAPI / Swagger · Insomnia · HAR · .http / .rest · .env", "Postman · OpenAPI / Swagger · Insomnia · HAR · .http / .rest · .env"),
-            ("Lặp lại {} lần liên tiếp", "Repeated {} times in a row"),
+            ("Lặp lại {times} lần liên tiếp", "Repeated {times} times in a row"),
             ("Ctrl+Shift+K: xoá các dòng đang chọn", "Ctrl+Shift+K: delete the selected lines"),
             ("Sao chép dạng khối Markdown", "Copy as Markdown block"),
             ("Mã trong khối ``` kèm tên ngôn ngữ, để dán vào chat, issue hoặc tài liệu", "The code in a ``` block with its language name, to paste into a chat, an issue or a document"),
