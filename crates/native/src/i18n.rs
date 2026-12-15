@@ -7773,6 +7773,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không mở được thư mục trong Explorer", "Could not open the folder in Explorer"),
             ("Tiến trình đã kết thúc (mã {c}).", "Process ended (code {c})."),
             ("Hoặc nhấn Enter trong khung này", "Or press Enter in this pane"),
+            ("Lồng nhau quá sâu: tối đa {MAX_DEPTH} tầng ngoặc", "Nested too deeply: at most {MAX_DEPTH} levels of brackets"),
+            ("Dung lượng không được âm", "Size cannot be negative"),
+            ("Gõ một phép đổi: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Nhiều số cùng loại được cộng lại: 5 ft 11 in to cm, 1 h 30 min in min. Thời gian tải: 5 GB at 100 Mbps.\n\nPhím tắt:\nCtrl+K: tới ô đổi nhanh\nEnter: mở trong bảng\nCtrl+Enter: ghim phép đổi\nEsc: xoá ô\nAlt+↑ / Alt+↓: đổi loại đơn vị", "Type a conversion: 5 GiB in MB, 72 F to C, 1.5h in min, 100 km/h to mph, 12pt in px. Several quantities of one kind add up: 5 ft 11 in to cm, 1 h 30 min in min. Download time: 5 GB at 100 Mbps.\n\nShortcuts:\nCtrl+K: go to the quick box\nEnter: open in the table\nCtrl+Enter: pin the conversion\nEsc: clear the box\nAlt+↑ / Alt+↓: change unit category"),
         ])
     })
 }
