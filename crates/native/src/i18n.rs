@@ -8067,6 +8067,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Sau mỗi phản hồi, chép giá trị ở đường dẫn này vào một biến của môi trường đang dùng", "After each response, copy the value at this path into a variable of the active environment"),
             ("Đã thêm kiểm tra vào tab Tests", "Added a check to the Tests tab"),
             ("Phản hồi sau sẽ đặt biến \"{name}\"; đổi tên ở tab Đặt biến", "The next response will set the variable \"{name}\"; rename it in the Set variables tab"),
+            ("Bảng đang có thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi rồi nhập lại", "The table has unsaved changes: Save or Discard them, then import again"),
+            ("Bảng đang lưu hoặc xuất: chờ xong rồi nhập lại", "The table is saving or exporting: wait for it to finish, then import again"),
+            ("Nguồn hoặc đích đã đổi: bấm So sánh để so sánh lại.", "Source or target changed: click Compare to compare again."),
+            ("Bấm: đưa vào editor (editor đang có câu khác thì mở tab mới) · Ctrl+bấm: luôn mở tab mới", "Click: put it in the editor (opens a new tab if the editor holds other text) · Ctrl+click: always a new tab"),
+            ("Chưa tải được dữ liệu của bảng", "The table's data is not loaded"),
+            ("{n_tabs} tab đang mở của kết nối này sẽ đóng, kể cả nội dung truy vấn và thay đổi chưa lưu trong đó.", "{n_tabs} open tabs of this connection will close, with their query text and unsaved changes."),
         ])
     })
 }
