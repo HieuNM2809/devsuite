@@ -22,6 +22,8 @@ const BIG: usize = 256 * 1024;
 const PREVIEW_CHARS: usize = 20_000;
 /// The lookup shows at most this many chars one by one.
 const LOOKUP_MAX: usize = 64;
+/// The lookup's escape rows show at most this many chars of their value (copy gives all).
+const ESC_SHOWN: usize = 400;
 const ROW_H: f32 = 28.0;
 
 // ---- logic begin ----
@@ -1504,6 +1506,23 @@ pub fn len_in(s: &str, u: LenUnit) -> usize {
     }
 }
 
+/// The start of `s`, at most `max` code points cut between visible characters, and whether
+/// anything was left out: what a label shows of a text too long to lay out every frame.
+pub fn head_chars(s: &str, max: usize) -> (&str, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let (mut n, mut end) = (0usize, 0usize);
+    for g in graphemes(s) {
+        n += s[g.clone()].chars().count();
+        if n > max {
+            return (&s[..end], true);
+        }
+        end = g.end;
+    }
+    (s, false)
+}
+
 /// `s` cut to at most `limit` units without breaking a visible character.
 #[derive(Debug, PartialEq)]
 pub struct Cut<'a> {
@@ -2331,6 +2350,9 @@ pub struct State {
     lookup: String,
     lookup_res: Result<Vec<char>, String>,
     lookup_parsed: Option<String>,
+    /// The lookup's escape rows (label, value) for the text they were made from: a long paste
+    /// used to be escaped twelve times over on every frame.
+    esc_cache: Option<(String, Arc<Vec<(&'static str, String)>>)>,
     focus_lookup: bool,
     /// The name search of the lookup tab, and its results for that text.
     name_q: String,
@@ -2377,6 +2399,7 @@ impl Default for State {
             lookup: String::new(),
             lookup_res: Ok(Vec::new()),
             lookup_parsed: None,
+            esc_cache: None,
             focus_lookup: false,
             name_q: String::new(),
             name_res: None,
@@ -2632,6 +2655,11 @@ impl State {
             let non_lbl = tf(format!("Ngoài ASCII ({})", a.stats.non_ascii));
             kit::seg(ui, p, &mut self.o.filter, &[(Filter::All, t("Tất cả")), (Filter::NonAscii, non_lbl.as_str()), (Filter::Odd, odd_lbl.as_str())]);
             ui.checkbox(&mut self.o.dedup, t("Gộp trùng lặp")).on_hover_text(t("Mỗi ký tự một dòng, kèm số lần xuất hiện"));
+            // On a narrow page the right-aligned group gets its own row: squeezed into what was
+            // left of this one, it was drawn over the filter.
+            if ui.available_width() < 240.0 {
+                ui.end_row();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::btn(ui, p, "table", t("Sao chép bảng")).on_hover_text(t("Sao chép dạng TSV để dán vào bảng tính")).clicked() {
                     ui.ctx().copy_text(rows_tsv(&self.rows, self.o.dedup));
@@ -2876,7 +2904,12 @@ impl State {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
                 ui.label(RichText::new(t("Kết quả")).family(crate::theme::semibold()).size(13.0));
-                ui.label(RichText::new(info).size(11.5).color(p.fg3));
+                // Room for the two buttons on the right; a narrow page elides the counts.
+                let shown = kit::elide(ui, &info, (ui.available_width() - 150.0).max(0.0), 11.5);
+                let r = ui.label(RichText::new(&shown).size(11.5).color(p.fg3));
+                if shown != info {
+                    r.on_hover_text(info.as_str());
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
                         ui.ctx().copy_text(out.to_string());
@@ -2961,7 +2994,8 @@ impl State {
         } else {
             card(ui, p, &tf(format!("{} ký tự", chars.len())), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&text).size(26.0));
+                    let (head, more) = head_chars(&text, ESC_SHOWN);
+                    ui.label(RichText::new(if more { format!("{head}…") } else { head.to_string() }).size(26.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
                             ctx.copy_text(text.clone());
@@ -2985,23 +3019,27 @@ impl State {
             });
         }
         ui.add_space(10.0);
-        ui.label(RichText::new(t("Cách viết trong mã nguồn")).family(crate::theme::semibold()).size(13.0));
-        ui.add_space(6.0);
-        let mut rows: Vec<(&str, Esc)> = vec![
-            ("Unicode", Esc::Unicode),
-            ("JavaScript · JSON · Java · C#", Esc::Js),
-            ("JavaScript ES6", Esc::JsBrace),
-            ("Rust", Esc::Rust),
-            ("Python · C/C++ · Go", Esc::Python),
-            (t("HTML (hex)"), Esc::HtmlHex),
-            (t("HTML (thập phân)"), Esc::HtmlDec),
-        ];
-        if chars.iter().any(|&c| entity_name(c).is_some()) {
-            rows.push((t("HTML (tên thực thể)"), Esc::HtmlName));
+        // Keyed by the text `chars` was parsed from: a click above may already have changed
+        // `lookup` for the next frame.
+        let src = self.lookup_parsed.clone().unwrap_or_default();
+        if self.esc_cache.as_ref().is_none_or(|c| c.0 != src) {
+            self.esc_cache = Some((src, Arc::new(escape_rows(&chars))));
         }
-        rows.extend([("CSS", Esc::Css), ("URL", Esc::Url), ("UTF-8", Esc::Utf8), ("UTF-16", Esc::Utf16), (t("Thập phân"), Esc::Decimal)]);
-        for (label, e) in rows {
-            result_row(ui, p, label, &escape_all(&chars, e));
+        let rows = self.esc_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            ui.label(RichText::new(t("Cách viết trong mã nguồn")).family(crate::theme::semibold()).size(13.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::btn(ui, p, "table", t("Sao chép tất cả")).on_hover_text(t("Mọi cách viết, mỗi dòng một cách: tên, Tab, giá trị")).clicked() {
+                    let all = rows.iter().map(|(l, v)| format!("{l}\t{v}")).collect::<Vec<_>>().join("\n");
+                    ctx.copy_text(all);
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép mọi cách viết"));
+                }
+            });
+        });
+        ui.add_space(6.0);
+        for (label, value) in rows.iter() {
+            result_row(ui, p, label, value);
         }
     }
 
@@ -3157,7 +3195,12 @@ impl State {
             ui.add_space(4.0);
             let safe = &text[..end.min(text.len())];
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tf(format!("{} ký tự hiển thị · {} điểm mã · {} UTF-16 · {} byte", lens[0], lens[1], lens[2], lens[3]))).size(12.0).color(p.fg3));
+                let info = tf(format!("{} ký tự hiển thị · {} điểm mã · {} UTF-16 · {} byte", lens[0], lens[1], lens[2], lens[3]));
+                let shown = kit::elide(ui, &info, (ui.available_width() - 150.0).max(0.0), 12.0);
+                let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg3));
+                if shown != info {
+                    r.on_hover_text(info.as_str());
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép bản cắt")).clicked() {
                         ui.ctx().copy_text(safe.to_string());
@@ -3347,9 +3390,15 @@ impl State {
         });
         ui.add_space(8.0);
         card(ui, p, t("Dạng khung (skeleton)"), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(t("Bỏ ký tự ẩn, đổi chữ giả về Latin, đọc I/1 là l, 0 là o, rn là m: hai chuỗi cùng khung là dễ nhầm.")).size(12.0).color(p.fg3));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let w = ui.available_width();
+            ui.horizontal_top(|ui| {
+                // The help wraps in what the copy button leaves: as one unwrapped line it pushed
+                // the button past the right edge.
+                ui.vertical(|ui| {
+                    ui.set_max_width((w - 36.0).max(60.0));
+                    ui.add(egui::Label::new(RichText::new(t("Bỏ ký tự ẩn, đổi chữ giả về Latin, đọc I/1 là l, 0 là o, rn là m: hai chuỗi cùng khung là dễ nhầm.")).size(12.0).color(p.fg3)).wrap());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                         ui.ctx().copy_text(sk.clone());
                         kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
@@ -3445,6 +3494,24 @@ impl State {
             self.lookup = ucode(x);
         }
     }
+}
+
+/// Every way to write `chars` in source code: (label, escaped text).
+fn escape_rows(chars: &[char]) -> Vec<(&'static str, String)> {
+    let mut rows: Vec<(&'static str, Esc)> = vec![
+        ("Unicode", Esc::Unicode),
+        ("JavaScript · JSON · Java · C#", Esc::Js),
+        ("JavaScript ES6", Esc::JsBrace),
+        ("Rust", Esc::Rust),
+        ("Python · C/C++ · Go", Esc::Python),
+        (t("HTML (hex)"), Esc::HtmlHex),
+        (t("HTML (thập phân)"), Esc::HtmlDec),
+    ];
+    if chars.iter().any(|&c| entity_name(c).is_some()) {
+        rows.push((t("HTML (tên thực thể)"), Esc::HtmlName));
+    }
+    rows.extend([("CSS", Esc::Css), ("URL", Esc::Url), ("UTF-8", Esc::Utf8), ("UTF-16", Esc::Utf16), (t("Thập phân"), Esc::Decimal)]);
+    rows.into_iter().map(|(label, e)| (label, escape_all(chars, e))).collect()
 }
 
 fn prev_char(c: char) -> Option<char> {
@@ -3700,7 +3767,12 @@ fn result_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
                     kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true));
+                    let (head, more) = head_chars(value, ESC_SHOWN);
+                    let shown = if more { format!("{head}…") } else { head.to_string() };
+                    let r = ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.5)).wrap().selectable(true));
+                    if more {
+                        r.on_hover_text(tf(format!("Chỉ hiện phần đầu; nút sao chép lấy đủ {} ký tự", value.chars().count())));
+                    }
                 });
             });
         });
@@ -4221,6 +4293,23 @@ mod tests {
         assert_eq!((f.len(), f[0].hidden), (1, 1));
         // Emoji sequences are not words.
         assert!(confusable_words("👨\u{200D}👩\u{200D}👧 ❤\u{FE0F}").is_empty());
+    }
+
+    #[test]
+    fn long_values_show_their_head() {
+        assert_eq!(head_chars("abc", 3), ("abc", false));
+        assert_eq!(head_chars("abcd", 3), ("abc", true));
+        // A decomposed letter is kept whole: "e" + two marks is 3 code points.
+        let s = "ae\u{323}\u{302}b";
+        assert_eq!(head_chars(s, 3), ("a", true));
+        assert_eq!(head_chars(s, 4), ("ae\u{323}\u{302}", true));
+        assert_eq!(head_chars(s, 5), (s, false));
+        // Counted in code points, not bytes: a precomposed "ệ" is 3 bytes.
+        assert_eq!(head_chars("ệệ", 1), ("ệ", true));
+        assert_eq!(head_chars("ệệ", 2), ("ệệ", false));
+        let rows = escape_rows(&['&']);
+        assert!(rows.iter().any(|r| r.1 == "&amp;"));
+        assert_eq!(rows.iter().find(|r| r.0 == "Unicode").map(|r| r.1.as_str()), Some("U+0026"));
     }
 
     #[test]
