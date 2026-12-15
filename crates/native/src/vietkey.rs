@@ -892,10 +892,27 @@ mod win {
             v.push(key_input(VK_BACK, back, KEYBD_EVENT_FLAGS(0)));
             v.push(key_input(VK_BACK, back, KEYEVENTF_KEYUP));
         }
-        // UTF-16 units: a character outside the BMP goes as its two surrogates.
-        for u in e.text.encode_utf16() {
-            v.push(key_input(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE));
-            v.push(key_input(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        let mut buf = [0u16; 2];
+        for c in e.text.chars() {
+            // A line break or a Tab in an abbreviation is the key itself: as a Unicode character
+            // most edit boxes drop it (or show a box).
+            let key = match c {
+                '\r' => continue,
+                '\n' => Some(VK_RETURN),
+                '\t' => Some(VK_TAB),
+                _ => None,
+            };
+            if let Some(vk) = key {
+                let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+                v.push(key_input(vk, scan, KEYBD_EVENT_FLAGS(0)));
+                v.push(key_input(vk, scan, KEYEVENTF_KEYUP));
+                continue;
+            }
+            // UTF-16 units: a character outside the BMP goes as its two surrogates.
+            for &u in c.encode_utf16(&mut buf).iter() {
+                v.push(key_input(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE));
+                v.push(key_input(VIRTUAL_KEY(0), u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            }
         }
         if let Some(k) = then {
             // The same key again (the numpad Enter stays the numpad Enter).
@@ -1081,8 +1098,8 @@ mod win {
         if ends && s.cfg.macros_on && !glued {
             let word = s.typer.shown().to_string();
             let (macros, case) = (&s.cfg.macros, s.cfg.macro_case);
-            if let Some(text) = vnengine::expand_word(&word, s.capped, |w| vnengine::expand_abbrev(w, macros, case)) {
-                let e = vnengine::Edit { back: word.chars().count(), text };
+            if let Some(text) = vnengine::expand_typed(&s.typer, &opts, s.capped, |w| vnengine::expand_abbrev(w, macros, case)) {
+                let e = vnengine::Edit { back: word.chars().count(), text: fill_now(&text, chrono::Local::now().naive_local()) };
                 s.typer.reset();
                 drop(s);
                 send(&e, Some(kb));
@@ -1536,6 +1553,8 @@ struct ImportPreview {
 enum MacroIssue {
     Empty,
     Space,
+    /// A character that ends the word before it is typed (punctuation; a digit in Telex).
+    Unreachable,
     Dup,
 }
 
@@ -1544,13 +1563,26 @@ impl MacroIssue {
         match self {
             MacroIssue::Empty => crate::i18n::t("Từ tắt trống: dòng này không bao giờ được dùng."),
             MacroIssue::Space => crate::i18n::t("Từ tắt có dấu cách: chỉ một từ mới được thay."),
+            MacroIssue::Unreachable => crate::i18n::t("Từ tắt có ký tự không phải chữ (dấu câu, hoặc chữ số khi gõ Telex): gõ tới đó là hết từ, nên dòng này không bao giờ được thay."),
             MacroIssue::Dup => crate::i18n::t("Trùng với một từ tắt ở trên: dòng trên được dùng."),
         }
     }
 }
 
-/// The problem of each abbreviation row, if any.
+/// The problem of each abbreviation row, if any (typed in Telex).
+#[cfg(test)]
 fn macro_issues(list: &[(String, String)]) -> Vec<Option<MacroIssue>> {
+    macro_issues_in(list, Method::Telex)
+}
+
+/// Can the input method see `key` as one word? Every key that is not a letter ends the word,
+/// but the digits of VNI (its marks).
+fn reachable(key: &str, method: Method) -> bool {
+    key.chars().all(|c| c.is_alphabetic() || (method == Method::Vni && c.is_ascii_digit()))
+}
+
+/// The problem of each abbreviation row, if any, with this way of typing.
+fn macro_issues_in(list: &[(String, String)], method: Method) -> Vec<Option<MacroIssue>> {
     list.iter()
         .enumerate()
         .map(|(i, (k, _))| {
@@ -1558,6 +1590,8 @@ fn macro_issues(list: &[(String, String)]) -> Vec<Option<MacroIssue>> {
                 Some(MacroIssue::Empty)
             } else if k.chars().any(char::is_whitespace) {
                 Some(MacroIssue::Space)
+            } else if !reachable(k, method) {
+                Some(MacroIssue::Unreachable)
             } else if list[..i].iter().any(|(o, _)| o == k) {
                 Some(MacroIssue::Dup)
             } else {
@@ -1574,7 +1608,41 @@ fn examples(keys: &[&str], o: &Opts) -> String {
 
 /// What the input method would type for `input` with these settings (abbreviations included).
 fn simulate_with(input: &str, c: &Config) -> String {
-    vnengine::simulate(input, &c.opts(), |w| if c.macros_on { vnengine::expand_abbrev(w, &c.macros, c.macro_case) } else { None })
+    let now = chrono::Local::now().naive_local();
+    vnengine::simulate(input, &c.opts(), |w| if c.macros_on { vnengine::expand_abbrev(w, &c.macros, c.macro_case).map(|t| fill_now(&t, now)) } else { None })
+}
+
+/// What an abbreviation text may hold to be filled in when it expands, and how.
+const PLACEHOLDERS: [(&str, &str); 4] = [("{date}", "%d/%m/%Y"), ("{time}", "%H:%M"), ("{year}", "%Y"), ("{weekday}", "")];
+
+/// The text of an abbreviation with {date}, {time}, {year} and {weekday} filled in from `now`
+/// (in any case: an abbreviation typed in capitals makes them {DATE}).
+fn fill_now(text: &str, now: chrono::NaiveDateTime) -> String {
+    use chrono::Datelike;
+    if !text.contains('{') {
+        return text.to_string();
+    }
+    // Lower case ASCII only: the same bytes at the same places.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        if c == '{' {
+            if let Some((k, f)) = PLACEHOLDERS.iter().find(|(k, _)| lower[i..].starts_with(k)) {
+                if f.is_empty() {
+                    const DAYS: [&str; 7] = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"];
+                    out.push_str(DAYS[now.weekday().num_days_from_monday() as usize]);
+                } else {
+                    out.push_str(&now.format(f).to_string());
+                }
+                i += k.len();
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// A small rounded label for the status card.
@@ -2181,7 +2249,7 @@ impl VietkeyTab {
             let key_w = 120.0;
             // Key, text, the problem mark (18 px) and the delete button (24 px).
             let wide = (ui.available_width() - key_w - 24.0 - 18.0 - 3.0 * gap).max(140.0);
-            let issues = macro_issues(&c.macros);
+            let issues = macro_issues_in(&c.macros, c.method);
             let now = ui.input(|i| i.time);
             if self.confirm_clear.is_some_and(|t| now - t > 4.0) {
                 self.confirm_clear = None;
@@ -2258,6 +2326,8 @@ impl VietkeyTab {
                     }
                 }
             });
+            ui.add_space(4.0);
+            hint(ui, p, "Nội dung có thể chứa {date}, {time}, {year}, {weekday}: điền ngày, giờ, năm, thứ lúc gõ.");
         });
     }
 
@@ -2423,6 +2493,12 @@ impl VietkeyTab {
                     }
                     if crate::kit::btn(ui, p, "edit", crate::i18n::t("Viết Hoa Đầu Từ")).clicked() {
                         out = Some(vnengine::title_case(&self.conv));
+                    }
+                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Dấu kiểu mới")).on_hover_text(crate::i18n::t("Đặt lại dấu thanh theo kiểu mới: hòa → hoà, thúy → thuý, khỏe → khoẻ. Từ không phải tiếng Việt giữ nguyên.")).clicked() {
+                        out = Some(vnengine::retone(&self.conv, true));
+                    }
+                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Dấu kiểu cũ")).on_hover_text(crate::i18n::t("Đặt lại dấu thanh theo kiểu cũ: hoà → hòa, thuý → thúy, khoẻ → khỏe. Từ không phải tiếng Việt giữ nguyên.")).clicked() {
+                        out = Some(vnengine::retone(&self.conv, false));
                     }
                     if crate::kit::btn(ui, p, "copy", crate::i18n::t("Chép")).clicked() {
                         ui.ctx().copy_text(self.conv.clone());
@@ -2672,5 +2748,39 @@ mod tests {
     fn running_apps_are_offered_once_without_devsuite_or_those_left_out() {
         let names = ["Code.exe", "chrome.exe", "chrome.exe", "DevSuite-native.exe", "TextInputHost.exe", "notepad.exe", "System"].map(String::from);
         assert_eq!(app_choices(names, &["notepad.exe".to_string()]), vec!["chrome.exe".to_string(), "code.exe".into()]);
+    }
+
+    #[test]
+    fn dates_and_times_are_filled_in_when_an_abbreviation_expands() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 3, 9).unwrap().and_hms_opt(7, 5, 0).unwrap();
+        assert_eq!(fill_now("Ngày {date} lúc {time}, năm {year} ({weekday})", now), "Ngày 09/03/2026 lúc 07:05, năm 2026 (Thứ Hai)");
+        // In capitals (an abbreviation typed in capitals), twice, and unknown or broken ones.
+        assert_eq!(fill_now("{DATE} {Date}", now), "09/03/2026 09/03/2026");
+        assert_eq!(fill_now("{x} {date {} { ", now), "{x} {date {} { ");
+        assert_eq!(fill_now("Việt {weekday}{year}", now), "Việt Thứ Hai2026");
+        assert_eq!(fill_now("", now), "");
+        let sunday = chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap().and_hms_opt(23, 59, 0).unwrap();
+        assert_eq!(fill_now("{weekday} {time}", sunday), "Chủ Nhật 23:59");
+        // The simulation fills them too.
+        let mut c = Config::default();
+        c.macros.push(("hnay".into(), "{year}".into()));
+        let y = chrono::Local::now().format("%Y").to_string();
+        assert_eq!(simulate_with("hnay ", &c), format!("{y} "));
+    }
+
+    #[test]
+    fn abbreviations_that_can_never_be_typed_are_found() {
+        let list = pairs(&[("tp.hcm", "x"), ("k2", "y"), ("đc", "được"), ("a1", "z"), ("e-mail", "w"), ("ok", "v")]);
+        use MacroIssue::Unreachable as U;
+        assert_eq!(macro_issues_in(&list, Method::Telex), vec![Some(U), Some(U), None, Some(U), Some(U), None]);
+        // VNI types its digits into the word.
+        assert_eq!(macro_issues_in(&list, Method::Vni), vec![Some(U), None, None, None, Some(U), None]);
+    }
+
+    #[test]
+    fn abbreviations_with_mark_keys_expand_in_the_simulation() {
+        let mut c = Config::default();
+        c.macros = pairs(&[("sw", "software"), ("đc", "địa chỉ")]);
+        assert_eq!(simulate_with("sw ddc tw ", &c), "software địa chỉ tư ");
     }
 }

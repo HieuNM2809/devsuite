@@ -594,6 +594,8 @@ pub struct Typer {
     /// A Backspace changed the word: its keys may not be the ones typed any more, so it is not
     /// restored when it ends.
     edited: bool,
+    /// The keys were made up from the text after a Backspace (not the keys typed).
+    rebuilt: bool,
 }
 
 /// What to do on screen: delete `back` characters, then type `text`.
@@ -609,6 +611,14 @@ impl Typer {
         self.shown.clear();
         self.frozen = false;
         self.edited = false;
+        self.rebuilt = false;
+    }
+
+    /// The keys of the word as typed ("pwd" while "pưd" is shown), for an abbreviation whose
+    /// letters are also mark keys. None when they are not known (a long word, or keys made up
+    /// after a Backspace).
+    pub fn typed(&self) -> Option<String> {
+        (!self.frozen && !self.rebuilt && !self.keys.is_empty()).then(|| self.keys.iter().collect())
     }
 
     /// The word ends here (Space, punctuation): the edit that puts back the keys as typed when
@@ -680,6 +690,7 @@ impl Typer {
         let same = |a: &str, b: &str| a.replace('ư', "u") == b.replace('ư', "u");
         if same(&render(&keys, o), &left) {
             self.keys = keys;
+            self.rebuilt = true;
         } else {
             // Not a word the keys can give ("book" → "boo"): leave it alone until it ends.
             self.keys.clear();
@@ -903,6 +914,27 @@ pub fn expand_abbrev(word: &str, list: &[(String, String)], follow_case: bool) -
     None
 }
 
+/// The abbreviation for the word being typed: the word as shown; else the keys as typed, so that
+/// one whose letters are also mark keys still expands ("sw" shows "sư", "as" shows "á"); else
+/// the keys with every mark applied, for one written with marks that is no syllable ("đc", "đt"
+/// are shown "ddc", "ddt" by the spelling check).
+pub fn expand_typed(ty: &Typer, o: &Opts, capped: bool, expand: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(t) = expand_word(ty.shown(), capped, &expand) {
+        return Some(t);
+    }
+    let keys = ty.typed()?;
+    if keys != ty.shown() {
+        if let Some(t) = expand_word(&keys, capped, &expand) {
+            return Some(t);
+        }
+    }
+    let marked = render(&keys.chars().collect::<Vec<_>>(), &Opts { spell: false, ..*o });
+    if marked != ty.shown() && marked != keys {
+        return expand_word(&marked, capped, &expand);
+    }
+    None
+}
+
 /// What the input method puts on screen for `input` typed key by key, as the keyboard hook does
 /// it: letters (and VNI digits) build the word, any other character ends it and may expand an
 /// abbreviation first (not one stuck to a character before it, as in "a.vn"). The word still
@@ -939,7 +971,7 @@ pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) 
         // A digit glues ("ko1", "vn2024" are names or codes, not abbreviations).
         let mut expanded = false;
         if !glued && !c.is_ascii_digit() {
-            if let Some(text) = expand_word(ty.shown(), capped, &expand) {
+            if let Some(text) = expand_typed(&ty, o, capped, &expand) {
                 for _ in 0..ty.shown().chars().count() {
                     out.pop();
                 }
@@ -1171,6 +1203,64 @@ pub fn title_case(s: &str) -> String {
         }
     }
     out
+}
+
+/// Each Vietnamese word of `s` with its tone where the chosen style puts it: modern "hoà, thuý,
+/// khoẻ", classic "hòa, thúy, khỏe". Only the place of the tone moves; a word that is not a
+/// Vietnamese syllable (English, a typo, two tones) stays as it is.
+pub fn retone(s: &str, modern: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut word = String::new();
+    for c in s.chars() {
+        if c.is_alphabetic() {
+            word.push(c);
+            continue;
+        }
+        out.push_str(&retone_word(&word, modern));
+        word.clear();
+        out.push(c);
+    }
+    out.push_str(&retone_word(&word, modern));
+    out
+}
+
+fn retone_word(word: &str, modern: bool) -> String {
+    let mut w = Word::default();
+    // The word with its tone taken off, as written.
+    let mut bare = String::with_capacity(word.len());
+    for c in word.chars() {
+        let up = c.is_uppercase();
+        let (b, m, t) = match split_letter(c) {
+            Some(x) => x,
+            None if c.is_ascii_alphabetic() => (c.to_ascii_lowercase(), Mark::None, 0),
+            None => return word.to_string(),
+        };
+        if t > 0 {
+            if w.tone > 0 {
+                return word.to_string();
+            }
+            w.tone = t;
+        }
+        let l = L { c: b, up, m, w: false };
+        let plain = base(&l);
+        if up {
+            bare.extend(plain.to_uppercase());
+        } else {
+            bare.push(plain);
+        }
+        w.ls.push(l);
+    }
+    if w.tone == 0 || !check(&w.plain(), w.tone, true, true) {
+        return word.to_string();
+    }
+    let tone = w.tone;
+    w.tone = 0;
+    // Only the tone may move: a word the engine would write with other letters stays.
+    if w.text(modern) != bare {
+        return word.to_string();
+    }
+    w.tone = tone;
+    w.text(modern)
 }
 
 #[cfg(test)]
@@ -2401,5 +2491,77 @@ mod tests {
             &[("DDi", "Đi"), ("dDi", "đi"), ("ddI", "đI"), ("VIEETJ", "VIỆT"), ("VieeJt", "Việt"), ("UWOWNG", "ƯƠNG"), ("NGHIEENG", "NGHIÊNG"), ("QUAS", "QUÁ"), ("GIAF", "GIÀ"), ("Aw", "Ă"), ("aW", "ă")],
         );
         all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("VIE65T", "VIỆT"), ("D9I", "ĐI"), ("U7O7NG", "ƯƠNG"), ("A8", "Ă")]);
+    }
+
+    #[test]
+    fn abbreviations_with_mark_keys_expand_from_the_keys_typed() {
+        let l: Vec<(String, String)> = [("pwd", "password"), ("as", "anh sẽ"), ("sw", "software"), ("dc", "được"), ("đt", "điện thoại"), ("đc", "địa chỉ")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let o = Opts::default();
+        let ex = |w: &str| expand_abbrev(w, &l, true);
+        // "pwd" shows "pưd", "as" shows "á", "sw" shows "sư": the keys typed still find them.
+        assert_eq!(simulate("pwd sw as, dc ", &o, ex), "password software anh sẽ, được ");
+        // Written with marks: "ddt" and "ddc" are shown as typed (no syllable), "đt" and "đc" found.
+        assert_eq!(simulate("ddt ddc ", &o, ex), "điện thoại địa chỉ ");
+        // The word as shown is looked up first: "dc" finds "dc", not "đc".
+        assert_eq!(simulate("dc ", &o, ex), "được ");
+        // Capitals follow, and at the start of a sentence too.
+        assert_eq!(simulate("Pwd SW ", &o, ex), "Password SOFTWARE ");
+        let cap = Opts { auto_cap: true, ..o };
+        assert_eq!(simulate("ok. pwd ", &cap, |w: &str| expand_abbrev(w, &l, false)), "Ok. Password ");
+        // Not a key of the list: the word stays (and goes back to its keys if it is no word).
+        assert_eq!(simulate("pwds tw ", &o, ex), "pwds tư ");
+        // VNI: digits are keys of the word.
+        let v = Opts { method: Method::Vni, ..o };
+        let lv = vec![("a1".to_string(), "anh một".to_string())];
+        assert_eq!(simulate("a1 ", &v, |w: &str| expand_abbrev(w, &lv, false)), "anh một ");
+    }
+
+    #[test]
+    fn the_keys_typed_are_known_until_a_backspace_makes_them_up() {
+        let o = Opts::default();
+        let mut s = Screen::new(o);
+        s.keys("sw");
+        assert_eq!(s.ty.shown(), "sư");
+        assert_eq!(s.ty.typed().as_deref(), Some("sw"));
+        // A Backspace that leaves keys typed: still known.
+        let mut s = Screen::new(o);
+        s.keys("ass<");
+        assert_eq!(s.text, "a");
+        assert_eq!(s.ty.typed().as_deref(), Some("a"));
+        // Keys made up from the text ("được" minus its c): not known.
+        let mut s = Screen::new(o);
+        s.keys("dduowcj<");
+        assert_eq!(s.text, "đượ");
+        assert_eq!(s.ty.typed(), None);
+        // Too long to be a word, nothing typed, or a reset.
+        let mut s = Screen::new(o);
+        s.keys(&"ab".repeat(13));
+        assert_eq!(s.ty.typed(), None);
+        assert_eq!(Typer::default().typed(), None);
+        let mut ty = Typer::default();
+        ty.key('a', &o);
+        ty.reset();
+        assert_eq!(ty.typed(), None);
+    }
+
+    #[test]
+    fn tone_place_is_changed_in_text() {
+        let classic = "Hòa bình, thúy, KHỎE, hoàn toàn; Thủy quý giữa, gì? hòa-hợp hoè";
+        assert_eq!(retone(classic, true), "Hoà bình, thuý, KHOẺ, hoàn toàn; Thuỷ quý giữa, gì? hoà-hợp hoè");
+        assert_eq!(retone(&retone(classic, true), false), "Hòa bình, thúy, KHỎE, hoàn toàn; Thủy quý giữa, gì? hòa-hợp hòe");
+        // Not Vietnamese, two tones, other letters, empty: as they are.
+        for s in ["café", "hóà", "ñoá", "", "hello world", "x1 a.b", "100%"] {
+            assert_eq!(retone(s, true), s, "{s}");
+            assert_eq!(retone(s, false), s, "{s}");
+        }
+        // Every syllable goes to the classic place and back; capitals stay.
+        for syl in SYLLABLES.split_whitespace() {
+            assert_eq!(retone(&retone(syl, false), true), syl, "{syl}");
+            let up = syl.to_uppercase();
+            assert_eq!(retone(&retone(&up, false), true), up, "{up}");
+            // Classic is what the engine types with the classic setting.
+            let keys: Vec<char> = keys_for(syl, Method::Telex);
+            assert_eq!(retone(syl, false), render(&keys, &Opts { modern: false, ..Default::default() }), "{syl}");
+        }
     }
 }
