@@ -718,7 +718,8 @@ impl PaletteUi {
 
     /// Ctrl+K opens or closes the palette. Called before the tools draw, so they never see it.
     pub fn toggle_key(&mut self, ctx: &egui::Context) {
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::K)) {
+        // consume_key ignores an extra Shift, so Ctrl+Shift+K (delete lines in the editors) is left alone.
+        if ctx.input_mut(|i| !i.modifiers.shift && i.consume_key(egui::Modifiers::CTRL, Key::K)) {
             if self.open {
                 self.close();
             } else {
