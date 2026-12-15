@@ -680,6 +680,11 @@ struct Session {
     /// The window this tab is popped out into (see Terminal::popups): its output repaints that
     /// window. Read by the pty reader thread.
     pop_vp: Arc<Mutex<Option<egui::ViewportId>>>,
+    /// The shell's exit code once it ended (asked of the process once, see exit_code).
+    exit: Option<u32>,
+    /// A mouse button reported to the program (see mouse_report) and the cell it was last at:
+    /// its release and its drags go to the program too, wherever the pointer goes.
+    mouse: Option<(u8, (u16, u16))>,
 }
 
 impl Session {
@@ -776,7 +781,7 @@ impl Session {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), shown_ok: Mutex::new(None), name: None, color: None, pop_vp })
+        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), shown_ok: Mutex::new(None), name: None, color: None, pop_vp, exit: None, mouse: None })
     }
 
     fn send(&mut self, b: &[u8]) {
@@ -858,6 +863,14 @@ impl Session {
             *seen = Some((d.clone(), ok));
         }
         if seen.as_ref().is_some_and(|s| s.1) { d } else { self.cwd.clone() }
+    }
+
+    /// The ended shell's exit code, asked of the process once.
+    fn exit_code(&mut self) -> Option<u32> {
+        if self.exit.is_none() && self.done.load(Ordering::SeqCst) {
+            self.exit = self.child.try_wait().ok().flatten().map(|st| st.exit_code());
+        }
+        self.exit
     }
 
     /// Whether something is selected (cheap: no text is read).
@@ -1245,6 +1258,8 @@ pub struct Terminal {
     in_popup: bool,
     /// "Open in its own window" picked for this tab (by id), done after the tab strip.
     pop_req: Option<u64>,
+    /// Width of the buttons at the right of the tab strip last frame: the tabs share what is left.
+    strip_right_w: f32,
 }
 
 /// A tab in its own window. The session is the same one (its shell keeps running).
@@ -1538,6 +1553,12 @@ impl Terminal {
         self.paste_ask.as_ref().is_some_and(|a| !self.popped.iter().any(|q| q.tab.id == a.tab))
     }
 
+    /// A dialog of the main window is open: its keys are its own, the tab shortcuts (new, close,
+    /// next tab, split, find) wait until it is gone.
+    fn modal_open(&self) -> bool {
+        self.snips.is_some() || self.ssh_form.is_some() || self.main_paste_ask() || self.prof_ed.is_some() || self.close_ask.is_some()
+    }
+
     /// Takes the keyboard on the next frame (after moving to another window).
     pub fn focus(&mut self) {
         self.want_focus = true;
@@ -1594,6 +1615,7 @@ impl Terminal {
             popped: vec![],
             in_popup: false,
             pop_req: None,
+            strip_right_w: 320.0,
         }
     }
 
@@ -1955,12 +1977,13 @@ impl Terminal {
             let t = &mut self.tabs[self.active];
             t.send(format!("{cmd}\r").as_bytes());
         }
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F)) {
+        if !self.modal_open() && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F)) {
             let f = self.find.get_or_insert_with(Find::default);
             f.focus = true;
             f.searched = None;
         }
-        if self.embedded.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::P)) {
+        // Toggles the palette; never opens it over another dialog.
+        if self.embedded.is_none() && (self.snips.is_some() || !self.modal_open()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::P)) {
             self.toggle_snips();
         }
         self.find_bar(ui, p);
@@ -2057,8 +2080,10 @@ impl Terminal {
             let (prof, cwd, old) = (self.tabs[i].profile.clone(), self.tabs[i].cur_dir(), self.tabs[i].id);
             // Only a shell that started takes the exited tab's place; else the tab stays as it is.
             if self.spawn_profile(&ctx, prof, cwd) {
-                if let Some(s) = self.tabs.pop() {
+                if let Some(mut s) = self.tabs.pop() {
                     let new_id = s.id;
+                    // The tab keeps the name and colour the user gave it.
+                    (s.name, s.color) = (self.tabs[i].name.take(), self.tabs[i].color);
                     self.tabs[i] = s;
                     self.active = i;
                     if let Some(sp) = self.split.as_mut() {
@@ -2141,7 +2166,7 @@ impl Terminal {
         let modal = if in_popup {
             self.paste_ask.as_ref().is_some_and(|a| a.tab == self.tabs[idx].id)
         } else {
-            self.snips.is_some() || self.ssh_form.is_some() || self.main_paste_ask() || self.prof_ed.is_some() || self.close_ask.is_some()
+            self.modal_open()
         };
         let split_on = self.split.is_some_and(|(a, b, _)| a == self.tabs[idx].id || b == self.tabs[idx].id);
         let broadcast = self.broadcast;
@@ -2174,6 +2199,68 @@ impl Terminal {
                 let c = ((pos.x - area.left()) / cw).floor().clamp(0.0, (cols - 1) as f32) as u16;
                 (r, c)
             };
+            // A program that asked for the mouse (vim with mouse=a, htop, lazygit, fzf) gets the
+            // left and middle clicks, drags and the wheel; with Shift held the mouse selects text
+            // as usual. The right button keeps the menu.
+            let (mmode, menc) = {
+                let g = t.parser.lock().unwrap();
+                (g.screen().mouse_protocol_mode(), g.screen().mouse_protocol_encoding())
+            };
+            let shift = ui.input(|i| i.modifiers.shift);
+            let mouse_app = !t.done.load(Ordering::SeqCst) && !modal && mmode != vt100::MouseProtocolMode::None && (t.mouse.is_some() || !shift);
+            if mouse_app {
+                let motion = matches!(mmode, vt100::MouseProtocolMode::ButtonMotion | vt100::MouseProtocolMode::AnyMotion);
+                let release = mmode != vt100::MouseProtocolMode::Press;
+                let mut out: Vec<u8> = vec![];
+                for e in ui.input(|i| i.events.clone()) {
+                    match e {
+                        egui::Event::PointerButton { pos, button, pressed, modifiers: m } => {
+                            let b = match button {
+                                egui::PointerButton::Primary => MOUSE_LEFT,
+                                egui::PointerButton::Middle => MOUSE_MIDDLE,
+                                _ => continue,
+                            };
+                            let (r, c) = cell_at(pos);
+                            if pressed {
+                                if t.mouse.is_none() && resp.hovered() {
+                                    t.mouse = Some((b, (r, c)));
+                                    out.extend(mouse_report(menc, b, m.alt, m.ctrl, r, c, true).unwrap_or_default());
+                                }
+                            } else if t.mouse.is_some_and(|x| x.0 == b) {
+                                t.mouse = None;
+                                if release {
+                                    out.extend(mouse_report(menc, b, m.alt, m.ctrl, r, c, false).unwrap_or_default());
+                                }
+                            }
+                        }
+                        egui::Event::PointerMoved(pos) if motion => {
+                            if let Some((b, last)) = t.mouse {
+                                let cell = cell_at(pos);
+                                if cell != last {
+                                    t.mouse = Some((b, cell));
+                                    let m = ui.input(|i| i.modifiers);
+                                    out.extend(mouse_report(menc, b + MOUSE_MOTION, m.alt, m.ctrl, cell.0, cell.1, true).unwrap_or_default());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // The button went up where no release reached us (outside the window): let go.
+                if let Some((b, (r, c))) = t.mouse.filter(|_| !ui.input(|i| i.pointer.any_down())) {
+                    t.mouse = None;
+                    if release {
+                        out.extend(mouse_report(menc, b, false, false, r, c, false).unwrap_or_default());
+                    }
+                }
+                if !out.is_empty() {
+                    t.sel = None;
+                    scroll_to_bottom(t);
+                    t.send(&out);
+                }
+            } else {
+                t.mouse = None;
+            }
             // Mouse selection, kept in absolute lines (see Session::sel).
             let top = {
                 let g = t.parser.lock().unwrap();
@@ -2181,7 +2268,9 @@ impl Terminal {
             };
             let abs = |(r, c): (u16, u16)| (top + r as usize, c);
             let mut sel_done = false;
-            if resp.drag_started() {
+            if mouse_app {
+                // The program has the mouse: no selection.
+            } else if resp.drag_started() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let c = abs(cell_at(pos));
                     t.sel = Some((c, c));
@@ -2215,7 +2304,7 @@ impl Terminal {
             if resp.drag_stopped() {
                 sel_done = true;
             }
-            if resp.double_clicked() || resp.triple_clicked() {
+            if !mouse_app && (resp.double_clicked() || resp.triple_clicked()) {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let (r, c) = cell_at(pos);
                     let g = t.parser.lock().unwrap();
@@ -2341,7 +2430,13 @@ impl Terminal {
                 let dy = ui.input(|i| i.smooth_scroll_delta.y);
                 if dy.abs() > 0.5 {
                     let lines = (dy / rh).round() as i32;
-                    if lines != 0 {
+                    if lines != 0 && mouse_app {
+                        // The program scrolls itself: wheel notches at the pointer's cell.
+                        let (r, c) = ui.input(|i| i.pointer.hover_pos()).map(cell_at).unwrap_or((0, 0));
+                        let m = ui.input(|i| i.modifiers);
+                        let one = mouse_report(menc, if lines > 0 { WHEEL_UP } else { WHEEL_DOWN }, m.alt, m.ctrl, r, c, true).unwrap_or_default();
+                        t.send(&one.repeat(lines.unsigned_abs().min(5) as usize));
+                    } else if lines != 0 {
                         let mut p = t.parser.lock().unwrap();
                         if p.screen().alternate_screen() {
                             let app = p.screen().application_cursor();
@@ -2362,12 +2457,17 @@ impl Terminal {
                     }
                 }
             }
+            // The shell ended: Enter starts it again (like the button on the notice).
+            let mut restart = false;
             if focused && !modal {
                 // Jump between commands: Ctrl+Shift+Up / Down.
                 for (k, up) in [(egui::Key::ArrowUp, true), (egui::Key::ArrowDown, false)] {
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, k)) {
                         jump_block(t, up);
                     }
+                }
+                if t.done.load(Ordering::SeqCst) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                    restart = true;
                 }
                 let (s, h) = keyboard(ui, t, &ctx, warn);
                 sent = s;
@@ -2487,16 +2587,25 @@ impl Terminal {
                 Some(BlockAct::Show(i)) => select_block(t, i),
                 None => {}
             }
-            let mut restart = false;
             if done {
-                let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 40.0), egui::vec2(360.0, 40.0));
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                // How it ended (a non-zero code says it failed), and how to start it again; fits
+                // a narrow half of a split.
+                let msg = match t.exit_code() {
+                    Some(c) if c != 0 => crate::i18n::tf(format!("Tiến trình đã kết thúc (mã {c}).")),
+                    _ => crate::i18n::t("Tiến trình đã kết thúc.").to_string(),
+                };
+                let w = (rect.width() - 24.0).clamp(120.0, 460.0);
+                let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 42.0), egui::vec2(w, 46.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Center)));
                 egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 6)).show(&mut child, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(crate::i18n::t("Tiến trình đã kết thúc.")).color(p.fg2));
-                        if ui.button(crate::i18n::t("Chạy lại")).clicked() {
+                    // The button first (from the right), the message cut to what is left.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::kit::btn(ui, p, "refresh", crate::i18n::t("Chạy lại")).on_hover_text(crate::i18n::t("Hoặc nhấn Enter trong khung này")).clicked() {
                             restart = true;
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(msg).color(p.fg2)).truncate());
+                        });
                     });
                 });
             }
@@ -2671,6 +2780,8 @@ impl Terminal {
         let mut recolor: Option<(u64, Option<usize>)> = None;
         let mut snips_toggle = false;
         let mut prof_open = false;
+        // "Open folder in Explorer" picked for a tab: its folder.
+        let mut open_dir: Option<PathBuf> = None;
         // A popped-out tab's chip: bring its window up / put it back here (by window key).
         let (mut focus_pop, mut dock_pop) = (None::<u64>, None::<u64>);
         // Tab strip like the WebView app's: flat tabs, the active one in the terminal's colour.
@@ -2678,6 +2789,8 @@ impl Terminal {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                // Many tabs share the strip: titles are cut so the buttons at its right stay in view.
+                let title_max = tab_title_room(ui.available_width() - self.strip_right_w, n_tabs + self.popped.len());
                 for (i, t) in self.tabs.iter().enumerate() {
                     let on = i == self.active;
                     let done = t.done.load(Ordering::SeqCst);
@@ -2690,8 +2803,11 @@ impl Terminal {
                         "wsl" => ("linux", Color32::from_rgb(0xe9, 0x54, 0x20)),
                         _ => ("term", Color32::from_rgb(0x2f, 0x6f, 0xe4)),
                     };
-                    let title = t.title();
-                    let title: String = if title.chars().count() > 26 { title.chars().take(25).chain(['…']).collect() } else { title };
+                    let full = t.title();
+                    let title: String = if full.chars().count() > 26 { full.chars().take(25).chain(['…']).collect() } else { full.clone() };
+                    // Semibold (the active tab) is a little wider than the measure: a margin.
+                    let title = crate::kit::elide(ui, &title, title_max - 4.0, 13.0);
+                    let cut = title != full;
                     let font = if on { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
                     // The active tab is a piece of the terminal: its colors.
                     let tp = colors().palette(p);
@@ -2755,6 +2871,9 @@ impl Terminal {
                     // Built only when the tooltip shows.
                     let ring = bell && !on;
                     let b = b.on_hover_ui(|ui| {
+                        if cut {
+                            ui.label(RichText::new(&full).family(crate::theme::semibold()).color(p.fg));
+                        }
                         ui.label(format!("{} — {}", t.profile.name, t.shown_dir().display()));
                         if ring {
                             ui.label(RichText::new(crate::i18n::t("Có chuông báo (BEL) từ tab này")).size(11.5).color(crate::kit::warn_text(p)));
@@ -2799,6 +2918,18 @@ impl Terminal {
                         if ui.button(crate::i18n::t("Lưu output ra file…")).clicked() {
                             self.export = Some(t.id);
                             ui.close();
+                        }
+                        // The tab's folder (an SSH tab's is on the other host: none).
+                        if t.profile.id != "ssh" {
+                            if ui.button(crate::i18n::t("Sao chép đường dẫn thư mục")).clicked() {
+                                ui.ctx().copy_text(t.shown_dir().to_string_lossy().into_owned());
+                                crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép đường dẫn thư mục"));
+                                ui.close();
+                            }
+                            if ui.button(crate::i18n::t("Mở thư mục trong Explorer")).clicked() {
+                                open_dir = Some(t.shown_dir());
+                                ui.close();
+                            }
                         }
                         if ui.button(crate::i18n::t("Nhân bản tab")).clicked() {
                             dup = Some(i);
@@ -3136,6 +3267,7 @@ impl Terminal {
                         }
                         ui.label(RichText::new("AI").size(11.0).family(crate::theme::semibold()).color(p.fg2));
                     }
+                    self.strip_right_w = ui.min_rect().width();
                 });
             });
         });
@@ -3153,14 +3285,16 @@ impl Terminal {
             }
             self.want_focus = true;
         }
+        // A dialog open over the tabs (a paste to confirm, the snippets…): its keys are its own.
+        let modal = self.modal_open();
         let close_key = self.embedded.is_none() && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::W));
-        if close_key && self.close_ask.is_none() {
+        if close_key && !modal {
             if let Some(t) = self.tabs.get(self.active) {
                 close = Some(vec![t.id]);
             }
         }
         // Ctrl+Tab / Ctrl+Shift+Tab: the next / previous tab (taken before the shell sees a Tab).
-        if self.embedded.is_none() && self.tabs.len() > 1 && self.close_ask.is_none() {
+        if self.embedded.is_none() && self.tabs.len() > 1 && !modal {
             let (back, fwd) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Tab), i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)));
             if back || fwd {
                 self.active = cycle_tab(self.active, self.tabs.len(), if back { -1 } else { 1 });
@@ -3173,7 +3307,7 @@ impl Terminal {
             (cs && i.key_pressed(egui::Key::T), c && (i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus)), c && i.key_pressed(egui::Key::Minus), c && i.key_pressed(egui::Key::Num0))
         });
         let (shift_t, zoom_in, zoom_out, zoom_reset) = if self.embedded.is_some() { (false, false, false, false) } else { (shift_t, zoom_in, zoom_out, zoom_reset) };
-        if shift_t {
+        if shift_t && !modal {
             new = Some(self.default_profile.clone());
         }
         let step = if zoom_reset { Some(0) } else if zoom_in { Some(1) } else if zoom_out { Some(-1) } else { None };
@@ -3226,7 +3360,7 @@ impl Terminal {
         if let Some((cmd, label)) = launch {
             self.launch_agent(ctx, cmd, label);
         }
-        if self.embedded.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::D)) {
+        if self.embedded.is_none() && !modal && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::D)) {
             split = Some(Some(true));
         }
         match split {
@@ -3251,6 +3385,9 @@ impl Terminal {
         }
         if prof_open {
             self.prof_ed = Some(ProfileEditor::default());
+        }
+        if let Some(d) = open_dir {
+            open_in_explorer(ctx, &d);
         }
         if let Some(id) = self.pop_req.take() {
             self.pop_out(id);
@@ -4082,6 +4219,12 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     continue;
                 }
+                // Ctrl+Shift+Home / End: the top of the scrollback / back to the end.
+                if m.ctrl && m.shift && matches!(key, K::Home | K::End) {
+                    let mut p = t.parser.lock().unwrap();
+                    p.screen_mut().set_scrollback(if key == K::Home { usize::MAX } else { 0 });
+                    continue;
+                }
                 if m.shift && matches!(key, K::PageUp | K::PageDown) {
                     let mut p = t.parser.lock().unwrap();
                     let page = p.screen().size().0.get() as i32 - 1;
@@ -4364,6 +4507,61 @@ fn tab_name(text: &str) -> Option<String> {
     let t: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let t: String = t.chars().take(40).collect();
     (!t.is_empty()).then_some(t)
+}
+
+/// Room for one tab's title (px) when `n` tabs share `width` of the strip: the new-tab buttons
+/// and each tab's icon, close button and gap taken off; at most a long title, never less than a
+/// few chars.
+fn tab_title_room(width: f32, n: usize) -> f32 {
+    let per = (width - 80.0) / n.max(1) as f32 - 66.0;
+    if per.is_nan() { 200.0 } else { per.clamp(36.0, 200.0) }
+}
+
+/// `%SystemRoot%\explorer.exe` as a full path (never looked up on PATH).
+fn explorer_exe() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from).filter(|r| r.is_absolute()).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("explorer.exe")
+}
+
+/// Shows folder `dir` in Explorer (a local folder only: a network path is never touched).
+fn open_in_explorer(ctx: &egui::Context, dir: &Path) {
+    let ok = dir.is_absolute() && !is_remote(&dir.to_string_lossy()) && dir.is_dir();
+    if !ok || std::process::Command::new(explorer_exe()).arg(dir).spawn().is_err() {
+        crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t("Không mở được thư mục trong Explorer"));
+    }
+}
+
+/// Mouse buttons as a program that asked for the mouse (xterm modes) gets them.
+const MOUSE_LEFT: u8 = 0;
+const MOUSE_MIDDLE: u8 = 1;
+const WHEEL_UP: u8 = 64;
+const WHEEL_DOWN: u8 = 65;
+/// Added to the button while it moves held down.
+const MOUSE_MOTION: u8 = 32;
+
+/// A mouse event for a program that asked for them (vim with `mouse=a`, htop, lazygit, fzf):
+/// `button` (MOUSE_LEFT, WHEEL_UP…, + MOUSE_MOTION for a drag) at 0-based cell (`row`, `col`),
+/// pressed or let go, with Alt / Ctrl. None when the encoding cannot carry the cell (the old one
+/// stops at column 223).
+fn mouse_report(enc: vt100::MouseProtocolEncoding, button: u8, alt: bool, ctrl: bool, row: u16, col: u16, press: bool) -> Option<Vec<u8>> {
+    let mods = 8 * u32::from(alt) + 16 * u32::from(ctrl);
+    let b = button as u32 | mods;
+    let (x, y) = (col as u32 + 1, row as u32 + 1);
+    if enc == vt100::MouseProtocolEncoding::Sgr {
+        return Some(format!("\x1b[<{b};{x};{y}{}", if press { 'M' } else { 'm' }).into_bytes());
+    }
+    // The old encodings know no button on release: "3", with the modifiers.
+    let code = if press { b } else { 3 | mods };
+    let mut out = b"\x1b[M".to_vec();
+    for v in [code + 32, x + 32, y + 32] {
+        if enc == vt100::MouseProtocolEncoding::Utf8 {
+            let c = char::from_u32(v).filter(|_| v < 2048)?;
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            out.push(u8::try_from(v).ok()?);
+        }
+    }
+    Some(out)
 }
 
 /// What a paste sends: line breaks as Enter (CR) and, inside bracketed-paste markers, no ESC at
@@ -5963,6 +6161,42 @@ mod tests {
         assert_eq!(drag_scroll_step(-500.0, 10.0, 100.0), 5);
         assert_eq!(drag_scroll_step(105.0, 10.0, 100.0), -1);
         assert_eq!(drag_scroll_step(1000.0, 10.0, 100.0), -5);
+    }
+
+    #[test]
+    fn mouse_reports_for_programs_that_ask() {
+        use vt100::MouseProtocolEncoding as E;
+        // SGR: press "M", release "m", 1-based cells, the button kept on release.
+        assert_eq!(mouse_report(E::Sgr, MOUSE_LEFT, false, false, 4, 9, true).unwrap(), b"\x1b[<0;10;5M".to_vec());
+        assert_eq!(mouse_report(E::Sgr, MOUSE_LEFT, false, false, 4, 9, false).unwrap(), b"\x1b[<0;10;5m".to_vec());
+        assert_eq!(mouse_report(E::Sgr, WHEEL_DOWN, false, true, 0, 0, true).unwrap(), b"\x1b[<81;1;1M".to_vec());
+        assert_eq!(mouse_report(E::Sgr, MOUSE_LEFT + MOUSE_MOTION, true, false, 1, 2, true).unwrap(), b"\x1b[<40;3;2M".to_vec());
+        // The old encoding: bytes of value + 32, release as button 3.
+        assert_eq!(mouse_report(E::Default, MOUSE_MIDDLE, false, false, 0, 0, true).unwrap(), vec![0x1b, b'[', b'M', 33, 33, 33]);
+        assert_eq!(mouse_report(E::Default, MOUSE_MIDDLE, false, false, 0, 0, false).unwrap(), vec![0x1b, b'[', b'M', 35, 33, 33]);
+        // It cannot carry a column past 223: nothing is sent rather than a wrong cell.
+        assert!(mouse_report(E::Default, MOUSE_LEFT, false, false, 0, 222, true).is_some());
+        assert!(mouse_report(E::Default, MOUSE_LEFT, false, false, 0, 223, true).is_none());
+        // UTF-8 carries it as a two-byte char.
+        let u = mouse_report(E::Utf8, MOUSE_LEFT, false, false, 0, 300, true).unwrap();
+        assert_eq!(&u[3..], "\u{20}\u{14d}\u{21}".as_bytes());
+        // A parser takes the program's request (htop: 1000 + 1006).
+        let mut p = parser();
+        assert_eq!(p.screen().mouse_protocol_mode(), vt100::MouseProtocolMode::None);
+        p.process(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(p.screen().mouse_protocol_mode(), vt100::MouseProtocolMode::PressRelease);
+        assert_eq!(p.screen().mouse_protocol_encoding(), E::Sgr);
+    }
+
+    #[test]
+    fn tab_titles_share_the_strip() {
+        // Few tabs: a long title fits; many: each gets its share, never less than a few chars.
+        assert_eq!(tab_title_room(1200.0, 2), 200.0);
+        let w = tab_title_room(1200.0, 8);
+        assert!(w < 200.0 && w > 36.0);
+        assert_eq!(tab_title_room(300.0, 30), 36.0);
+        assert_eq!(tab_title_room(f32::NAN, 3), 200.0);
+        assert_eq!(tab_title_room(800.0, 0), tab_title_room(800.0, 1));
     }
 
     #[test]
