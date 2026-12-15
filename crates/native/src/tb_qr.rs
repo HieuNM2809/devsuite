@@ -1640,7 +1640,8 @@ fn vcard_payload(c: &Contact) -> String {
     v.push_str(&format!("N:{fam};{giv};;;\r\n"));
     // Vietnamese order: family name first.
     let full = [fam.as_str(), giv.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
-    let full = if full.is_empty() { vcard_escape(&c.org) } else { full };
+    // Without a name, phones list the card as "No name": the company, phone or e-mail names it.
+    let full = if full.is_empty() { [&c.org, &c.phone, &c.email].into_iter().map(|s| vcard_escape(s)).find(|s| !s.is_empty()).unwrap_or_default() } else { full };
     v.push_str(&format!("FN:{full}\r\n"));
     for (key, val) in [("ORG", &c.org), ("TITLE", &c.title), ("TEL;TYPE=CELL", &c.phone), ("EMAIL", &c.email), ("URL", &c.url)] {
         if !val.trim().is_empty() {
@@ -2029,7 +2030,8 @@ fn history_title(h: &HistoryItem) -> String {
     let s = match h.kind {
         Preset::Wifi => wifi_from_payload(&h.payload).map(|w| format!("Wi-Fi · {}", w.ssid)),
         Preset::Contact => field("FN:"),
-        Preset::Event => field("SUMMARY:").or_else(|| field("DTSTART:")),
+        // An all-day event has DTSTART;VALUE=DATE: instead of DTSTART:.
+        Preset::Event => field("SUMMARY:").or_else(|| field("DTSTART:")).or_else(|| field("DTSTART;VALUE=DATE:")),
         Preset::Email => h.payload.strip_prefix("mailto:").map(|s| s.split('?').next().unwrap_or("").to_string()).filter(|s| !s.is_empty()),
         Preset::Phone => h.payload.strip_prefix("tel:").or_else(|| h.payload.strip_prefix("SMSTO:")).map(|s| s.split(':').next().unwrap_or("").to_string()),
         Preset::Text | Preset::Batch => None,
@@ -2040,6 +2042,18 @@ fn history_title(h: &HistoryItem) -> String {
         s.chars().take(80).chain("…".chars()).collect()
     } else {
         s.to_string()
+    }
+}
+
+/// The file name offered when a code is saved, from what it holds ("qr-example-com-menu.png"),
+/// or "qr.<ext>". Secrets never reach a file name: Wi-Fi passwords are taken out first and a
+/// one-time-password code is just "qr".
+fn export_name(kind: Preset, payload: &str, ext: &str) -> String {
+    let s = history_safe(payload).map(|p| slug(&history_title(&HistoryItem { kind, payload: p, ecl: Ecl::M, at: 0 }), 40)).unwrap_or_default();
+    if s.is_empty() {
+        format!("qr.{ext}")
+    } else {
+        format!("qr-{s}.{ext}")
     }
 }
 
@@ -2616,7 +2630,7 @@ impl State {
             let ctx = ui.ctx().clone();
             if !ctx.egui_wants_keyboard_input() {
                 let (save, copy) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)));
-                if save && self.save_png(&ctx, c) {
+                if save && self.save_png(&ctx, c, &payload) {
                     self.remember(&payload);
                 }
                 if copy {
@@ -2640,9 +2654,14 @@ impl State {
                 });
             });
             ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-                egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    self.preview(ui, p, enc.as_ref(), ui.available_height());
+                // Scrolls in a short window instead of cutting off the rows under the code.
+                ui.painter().rect_filled(right, 0.0, p.bg2);
+                let h = right.height() - 28.0;
+                egui::ScrollArea::vertical().id_salt("tb-qr-preview").auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.preview(ui, p, enc.as_ref(), h);
+                    });
                 });
             });
             ui.allocate_rect(avail, egui::Sense::hover());
@@ -3042,7 +3061,19 @@ impl State {
                     (Preset::Event, t("Sự kiện")),
                     (Preset::Batch, t("Hàng loạt")),
                 ];
-                kit::seg(ui, p, &mut self.s.preset, &items);
+                // Seven words do not fit a narrow window: the switch would run past the right edge.
+                let font = egui::FontId::new(12.5, crate::theme::semibold());
+                let need: f32 = items.iter().map(|i| ui.fonts_mut(|f| f.layout_no_wrap(i.1.to_string(), font.clone(), p.fg).size().x) + 22.0).sum::<f32>() + 6.0;
+                if need > ui.available_width() {
+                    let cur = items.iter().find(|i| i.0 == self.s.preset).map_or("", |i| i.1);
+                    egui::ComboBox::from_id_salt("tb-qr-preset").selected_text(cur).width(170.0).show_ui(ui, |ui| {
+                        for (v, l) in items {
+                            ui.selectable_value(&mut self.s.preset, v, l);
+                        }
+                    });
+                } else {
+                    kit::seg(ui, p, &mut self.s.preset, &items);
+                }
                 ui.add_space(4.0);
                 let scanning = self.scan_rx.is_some();
                 ui.add_enabled_ui(!scanning, |ui| {
@@ -3063,12 +3094,12 @@ impl State {
                     }
                     if kit::btn(ui, p, "save", t("Lưu PNG")).on_hover_text(t("Lưu ảnh PNG (Ctrl+S)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
                         if let Some(c) = code {
-                            made |= self.save_png(ui.ctx(), c);
+                            made |= self.save_png(ui.ctx(), c, payload);
                         }
                     }
                     if kit::btn(ui, p, "file", t("Lưu SVG")).on_hover_text(t("Lưu ảnh vectơ SVG (sắc nét ở mọi cỡ)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
                         if let Some(c) = code {
-                            made |= self.save_svg(ui.ctx(), c);
+                            made |= self.save_svg(ui.ctx(), c, payload);
                         }
                     }
                     if kit::btn(ui, p, "code", "").on_hover_text(t("Sao chép mã SVG (để dán vào HTML hoặc Figma)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
@@ -3117,12 +3148,12 @@ impl State {
     }
 
     /// Asks where and writes the PNG on a worker thread; false when nothing was started.
-    fn save_png(&mut self, ctx: &egui::Context, code: &QrCode) -> bool {
+    fn save_png(&mut self, ctx: &egui::Context, code: &QrCode, payload: &str) -> bool {
         if self.saving.is_some() {
             kit::toast(ctx, kit::Kind::Info, t("Đang lưu ảnh trước — thử lại sau giây lát"));
             return false;
         }
-        let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("PNG", &["png"]).set_file_name("qr.png").save_file() else { return false };
+        let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("PNG", &["png"]).set_file_name(export_name(self.s.preset, payload, "png")).save_file() else { return false };
         let path = crate::tb_image::save_target(path, "png", &[]);
         let code = code.clone();
         let (margin, px, fg, bg, logo) = (self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, self.logo_ref());
@@ -3140,8 +3171,8 @@ impl State {
     }
 
     /// Asks where and writes the SVG; true when it was written.
-    fn save_svg(&self, ctx: &egui::Context, code: &QrCode) -> bool {
-        let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("SVG", &["svg"]).set_file_name("qr.svg").save_file() else { return false };
+    fn save_svg(&self, ctx: &egui::Context, code: &QrCode, payload: &str) -> bool {
+        let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("SVG", &["svg"]).set_file_name(export_name(self.s.preset, payload, "svg")).save_file() else { return false };
         let path = crate::tb_image::save_target(path, "svg", &[]);
         let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
         let svg = render_svg(code, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
@@ -4336,5 +4367,31 @@ mod pass9_tests {
         assert_eq!(batch_file_text(b"\xEF\xBB\xBFa\r\nb\n"), "a\r\nb\n");
         assert_eq!(batch_lines(&batch_file_text(b"\xEF\xBB\xBFa\r\nb\n")), vec!["a", "b"]);
         assert_eq!(batch_file_text(b"x\xFFy"), "x\u{FFFD}y");
+    }
+}
+
+#[cfg(test)]
+mod pass10_tests {
+    use super::*;
+
+    #[test]
+    fn saved_files_are_named_after_the_code_without_secrets() {
+        assert_eq!(export_name(Preset::Text, "https://example.com/a", "png"), "qr-example-com-a.png");
+        assert_eq!(export_name(Preset::Wifi, "WIFI:T:WPA;S:Cafe;P:pw;;", "svg"), "qr-wi-fi-cafe.svg");
+        assert_eq!(export_name(Preset::Text, "otpauth://totp/x?secret=ABC", "png"), "qr.png");
+        let n = export_name(Preset::Text, "WIFI:S:Home;P:hunter2;;", "png");
+        assert!(n.contains("home") && !n.contains("hunter"), "{n}");
+        assert_eq!(export_name(Preset::Text, "!!!", "png"), "qr.png");
+        assert_eq!(export_name(Preset::Text, "", "svg"), "qr.svg");
+    }
+
+    #[test]
+    fn all_day_events_and_nameless_contacts_have_titles() {
+        let ev = event_payload(&Event { start: "2025-12-31".into(), all_day: true, ..Default::default() });
+        assert_eq!(history_title(&HistoryItem { kind: Preset::Event, payload: ev, ecl: Ecl::M, at: 0 }), "20251231");
+        let v = vcard_payload(&Contact { phone: "0912 345".into(), ..Default::default() });
+        assert!(v.contains("\r\nFN:0912 345\r\n"), "{v}");
+        let v = vcard_payload(&Contact { org: "Acme".into(), email: "a@b.vn".into(), ..Default::default() });
+        assert!(v.contains("\r\nFN:Acme\r\n"), "{v}");
     }
 }
