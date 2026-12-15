@@ -8089,6 +8089,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã hoàn tác lần sao chép thay đổi", "Undid the copied change"),
             ("Không có gì để hoàn tác", "Nothing to undo"),
             ("Ctrl+Z (khi đang so sánh) — hoàn tác lần sao chép thay đổi gần nhất", "Ctrl+Z (while comparing) — undo the last copied change"),
+            ("Chọn dấu xung đột tiếp theo trong kết quả (F8)", "Select the next conflict marker in the result (F8)"),
+            ("Kết quả không còn dấu xung đột", "No conflict markers left in the result"),
+            ("Dòng tô màu: đã đổi so với bản gốc", "Tinted lines: changed from the base"),
+            ("Dòng tô màu: không có ở bên kia", "Tinted lines: not on the other side"),
+            ("Chưa lưu: còn {} xung đột chưa giải quyết", "Not saved: {} conflicts still unresolved"),
         ])
     })
 }
