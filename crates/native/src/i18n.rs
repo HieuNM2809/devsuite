@@ -8203,6 +8203,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các byte của word theo ASCII, byte cao trước (· là byte không in được), và ký tự Unicode có mã bằng giá trị này", "The word's bytes as ASCII, high byte first (· is a non-printable byte), and the Unicode character with this value as its code point"),
             ("Sao chép cả lịch sử (mỗi dòng: biểu thức = kết quả)", "Copy the whole history (one line each: expression = result)"),
             ("Đã sao chép {} dòng lịch sử", "Copied {} history lines"),
+            ("Thao tác khác", "More actions"),
+            ("Ctrl+Alt+1…8 tới tab đó, Ctrl+Alt+9 tab cuối · Ctrl+lăn chuột đổi cỡ chữ", "Ctrl+Alt+1…8 go to that tab, Ctrl+Alt+9 the last · Ctrl+mouse wheel changes the font size"),
         ])
     })
 }
