@@ -561,6 +561,22 @@ pub fn fmt_uptime(ms: u64) -> String {
     if d > 0 { format!("{d}d {h:02}:{m:02}") } else { format!("{h:02}:{m:02}:{:02}", s % 60) }
 }
 
+/// A time since the Unix epoch (ms) as a FILETIME (100 ns since 1601, what GetProcessTimes gives).
+pub fn filetime_from_unix_ms(ms: u64) -> u64 {
+    ms.saturating_add(11_644_473_600_000).saturating_mul(10_000)
+}
+
+/// How long (ms) a process created at FILETIME `created` has run at FILETIME `now`; None when the
+/// creation time is unknown (0) or later than `now` (a clock change).
+pub fn age_ms(created: u64, now: u64) -> Option<u64> {
+    (created != 0 && now >= created).then(|| (now - created) / 10_000)
+}
+
+/// Now as a FILETIME.
+fn filetime_now() -> u64 {
+    filetime_from_unix_ms(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64))
+}
+
 fn pct(used: u64, total: u64) -> f32 {
     if total == 0 { 0.0 } else { (used as f64 / total as f64 * 100.0) as f32 }
 }
@@ -1662,6 +1678,16 @@ fn head(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool, desc: bool, right
     r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Adds `add` right-aligned at the end of a row when `min` px are left, else in the flow: a
+/// right-to-left block squeezed into a full row draws its buttons over the widgets before it.
+fn trailing<R>(ui: &mut egui::Ui, min: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if ui.available_width() >= min {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
+    } else {
+        add(ui)
+    }
+}
+
 fn right_label(ui: &mut egui::Ui, text: RichText) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add(egui::Label::new(text).selectable(false));
@@ -1749,6 +1775,8 @@ impl State {
             Some(s) => tf(format!("Khởi động ({})", s.items.len())),
             None => t("Khởi động").to_string(),
         };
+        // In a narrow pane the Auto / Paused switch becomes one button, so the tabs keep their room.
+        let narrow = ui.available_width() < 640.0;
         kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1758,9 +1786,16 @@ impl State {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Làm mới ngay")).clicked() {
                         sh.force.store(true, Ordering::Relaxed);
                     }
-                    let mut live = !self.paused;
-                    if kit::seg(ui, p, &mut live, &[(true, t("Tự động")), (false, t("Tạm dừng"))]) {
-                        self.paused = !live;
+                    if narrow {
+                        let (icon, tip) = if self.paused { ("play", t("Tự động")) } else { ("pause", t("Tạm dừng")) };
+                        if kit::icon_btn_on(ui, p, icon, tip, self.paused).clicked() {
+                            self.paused = !self.paused;
+                        }
+                    } else {
+                        let mut live = !self.paused;
+                        if kit::seg(ui, p, &mut live, &[(true, t("Tự động")), (false, t("Tạm dừng"))]) {
+                            self.paused = !live;
+                        }
                     }
                     if let Some(s) = s {
                         if ui.available_width() > 120.0 {
@@ -1915,7 +1950,12 @@ impl State {
                             let r = ui
                                 .horizontal(|ui| {
                                     ui.set_min_height(24.0);
-                                    ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
+                                    // A long name is cut before the value, not over it.
+                                    let room = (ui.available_width() - 76.0).max(40.0);
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(room);
+                                        ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
+                                    });
                                     right_label(ui, RichText::new(val).monospace().color(p.fg2));
                                 })
                                 .response
@@ -1987,7 +2027,9 @@ impl State {
         };
         let search_id = egui::Id::NULL.with("sysmon-proc-search");
         let mut end: Option<u32> = None;
-        ui.horizontal(|ui| {
+        let now_ft = filetime_now();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             let w = (ui.available_width() - 330.0).clamp(140.0, 340.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(search_id).hint_text(t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
@@ -2009,7 +2051,7 @@ impl State {
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t(
                 "Phím tắt:\nCtrl+F  tìm tiến trình (tên, đường dẫn, PID hoặc pid:1234) · Esc  xoá ô tìm\n↑ / ↓  chọn dòng trên / dưới\n← / →  thu gọn / mở nhánh (dạng cây)\nDelete  dừng tiến trình đang chọn (có hỏi lại)\nBấm tiêu đề cột để sắp xếp (được ghi nhớ)",
             ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            trailing(ui, 190.0, |ui| {
                 let has = self.sel.is_some_and(|pid| rows.iter().any(|x| x.pid == pid));
                 let r = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "x", t("Dừng tiến trình"))).inner;
                 let r = if has { r.on_hover_text(t("Dừng tiến trình đang chọn (Delete)")) } else { r.on_disabled_hover_text(t("Chọn một tiến trình trong danh sách trước")) };
@@ -2133,7 +2175,10 @@ impl State {
                                 }
                             }
                         }
-                        ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
+                        let r = ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
+                        if let Some(age) = age_ms(x.created, now_ft) {
+                            r.on_hover_text(tf(format!("{} · đã chạy {}", x.name, fmt_uptime(age))));
+                        }
                     });
                     row.col(|ui| right_label(ui, RichText::new(x.pid.to_string()).monospace().color(p.fg2)));
                     row.col(|ui| {
@@ -2267,8 +2312,13 @@ impl State {
                             ui.label(RichText::new(name).family(crate::theme::semibold()).size(14.0));
                             ui.label(RichText::new(format!("PID {}", x.pid)).monospace().color(p.fg2));
                             ui.label(RichText::new(format!("{} {}", proto_name(x.proto, x.v6), endpoint(&x.addr, x.v6, x.port))).monospace().size(12.0).color(p.fg3));
-                            if let Some(path) = s.procs.iter().find(|pr| pr.pid == x.pid).map(|pr| pr.path.as_str()).filter(|s| !s.is_empty()) {
-                                ui.add(egui::Label::new(RichText::new(path).size(12.0).color(p.fg3)).truncate());
+                            // The path is cut to leave the buttons their room (else they draw over it).
+                            let room = ui.available_width() - 170.0;
+                            if let Some(path) = s.procs.iter().find(|pr| pr.pid == x.pid).map(|pr| pr.path.as_str()).filter(|s| !s.is_empty() && room > 40.0) {
+                                ui.scope(|ui| {
+                                    ui.set_max_width(room);
+                                    ui.add(egui::Label::new(RichText::new(path).size(12.0).color(p.fg3)).truncate());
+                                });
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if kit::btn(ui, p, "x", t("Dừng…")).clicked() {
@@ -2500,7 +2550,7 @@ impl State {
                 ui.label(RichText::new(tf(format!("{} / {} mục · {off} đang tắt · đọc lúc {}", rows.len(), sn.items.len(), sn.at))).size(12.0).color(p.fg3));
             }
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+F  tìm\n↑ / ↓  chọn dòng\nCtrl+C  sao chép lệnh của dòng đang chọn\nF5  đọc lại\nChuột phải một dòng để sao chép hoặc mở thư mục"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            trailing(ui, 230.0, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đọc lại (F5)")).clicked() {
                         self.reload_startup(&ctx);
@@ -2711,6 +2761,11 @@ impl State {
                     ui.add(egui::Label::new(RichText::new(&c.path).monospace().size(11.5).color(p.fg3)).wrap());
                 }
                 ui.label(RichText::new(tf(format!("CPU {:.1}% · Bộ nhớ {}", c.cpu, size(c.mem)))).size(12.0).color(p.fg2));
+                // A process started seconds ago is likely the one just launched; one that has run
+                // for days may hold work.
+                if let Some(age) = age_ms(c.created, filetime_now()) {
+                    ui.label(RichText::new(tf(format!("Đã chạy {}", fmt_uptime(age)))).size(12.0).color(p.fg2));
+                }
                 if !c.ports.is_empty() {
                     ui.label(RichText::new(tf(format!("Đang nghe: {}", c.ports.join(", ")))).size(12.0).color(p.fg2));
                 }
@@ -3208,6 +3263,21 @@ mod tests {
         assert_eq!(sample_every(9, false), TICK_BG);
         // A sample repaints the page; the page must not count as hidden between two samples.
         assert!(TICK_BG > TICK && TICK_BG + Duration::from_secs(2) <= SEEN);
+    }
+
+    #[test]
+    fn process_age_from_filetimes() {
+        // 1970-01-01 is 11 644 473 600 s after 1601-01-01.
+        assert_eq!(filetime_from_unix_ms(0), 116_444_736_000_000_000);
+        assert_eq!(filetime_from_unix_ms(1), 116_444_736_000_010_000);
+        let now = filetime_from_unix_ms(1_700_000_000_000);
+        let created = filetime_from_unix_ms(1_700_000_000_000 - 3_723_000);
+        assert_eq!(age_ms(created, now), Some(3_723_000));
+        assert_eq!(fmt_uptime(age_ms(created, now).unwrap()), "01:02:03");
+        assert_eq!(age_ms(0, now), None, "creation time unknown");
+        assert_eq!(age_ms(now + 1, now), None, "created after now (clock change)");
+        assert_eq!(age_ms(now, now), Some(0));
+        assert_eq!(filetime_from_unix_ms(u64::MAX), u64::MAX, "no overflow panic");
     }
 
     #[test]

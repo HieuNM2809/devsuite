@@ -47,6 +47,10 @@ const SECRET_MARKS_MORE: [&str; 2] = ["PASS", "CREDENTIAL"];
 
 pub fn is_secret(name: &str) -> bool {
     let u = name.to_uppercase();
+    // The shell's working folder (Git Bash, MSYS), not a password.
+    if matches!(u.as_str(), "PWD" | "OLDPWD") {
+        return false;
+    }
     if SECRET_MARKS.iter().chain(SECRET_MARKS_MORE.iter()).any(|m| u.contains(m)) {
         return true;
     }
@@ -833,7 +837,8 @@ pub fn path_sources(entries: &[String], user: &[String], sys: &[String]) -> Vec<
         .collect()
 }
 
-/// A program's output as text: UTF-16LE (what `wsl --version` prints) or UTF-8, BOM dropped.
+/// A program's output or a text file as text: UTF-16LE (what `wsl --version` prints, and what
+/// Windows PowerShell's `>` writes) or UTF-8, BOM dropped.
 pub fn decode_output(b: &[u8]) -> String {
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
     let utf16 = b.starts_with(&[0xFF, 0xFE]) || (b.len() >= 4 && b.iter().skip(1).step_by(2).filter(|&&c| c == 0).count() * 2 > b.len() / 2);
@@ -1628,6 +1633,16 @@ fn row_buttons(ui: &mut egui::Ui, rect: egui::Rect, width: f32) -> egui::Ui {
     c
 }
 
+/// Adds `add` right-aligned at the end of a row when `min` px are left, else in the flow: a
+/// right-to-left block squeezed into a full row draws its buttons over the widgets before it.
+fn trailing<R>(ui: &mut egui::Ui, min: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if ui.available_width() >= min {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
+    } else {
+        add(ui)
+    }
+}
+
 fn open_folder(ctx: &egui::Context, dir: &str) {
     if let Err(e) = std::process::Command::new("explorer").arg(dir).spawn() {
         kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được thư mục: {e}")));
@@ -1894,9 +1909,10 @@ impl State {
                 }
             }
         });
-        // Copy every shown variable as shell commands (hidden secrets are left out).
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+        // Copy every shown variable as shell commands (hidden secrets are left out). Wraps in a
+        // narrow pane instead of clipping the import / export buttons.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             ui.label(RichText::new(tf(format!("Sao chép {} biến đang hiện dạng:", rows.len()))).size(12.0).color(p.fg2));
             for sh in [Shell::PowerShell, Shell::Cmd, Shell::Bash] {
                 if kit::btn(ui, p, "copy", sh.label()).on_hover_text(t("Mỗi biến một lệnh; giá trị bí mật đang ẩn không được chép.")).clicked() {
@@ -1951,7 +1967,7 @@ impl State {
             });
             return;
         }
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("env-vars").auto_shrink([false; 2]).show(ui, |ui| {
             for r in rows {
                 let missing = snap.broken.get(&r.name).map(Vec::as_slice).unwrap_or(&[]);
                 self.var_row(ui, p, ctx, r, missing);
@@ -2144,10 +2160,11 @@ impl State {
         let missing = snap.path.iter().filter(|e| !e.exists).count();
         let dups = snap.path.iter().filter(|e| e.dup_of.is_some()).count();
         let shadow = snap.path.iter().filter(|e| !e.shadowed.is_empty()).count();
+        // The pane's width, not what is left of the row after the switch.
+        let w = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             kit::seg(ui, p, &mut self.path_view, &[(PathView::Active, t("Đang dùng")), (PathView::System, t("Hệ thống (HKLM)"))]);
-            let w = ui.available_width();
             let focus = std::mem::take(&mut self.focus_search);
             search_box(ui, p, &mut self.path_q, t("Lọc thư mục… (Ctrl+F)"), if w < 560.0 { w } else { 240.0 }, focus);
             kit::seg(ui, p, &mut self.path_problems, &[(false, t("Tất cả")), (true, t("Có vấn đề"))]);
@@ -2193,7 +2210,7 @@ impl State {
             kit::empty_state(ui, p, "ok", RichText::new(t("PATH không có vấn đề")).size(15.0).color(p.fg), t("Mọi thư mục đều tồn tại, không trùng và không có lệnh bị che."), |_| {});
             return;
         }
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("env-path").auto_shrink([false; 2]).show(ui, |ui| {
             for i in rows {
                 self.path_row(ui, p, ctx, snap, i);
             }
@@ -2305,10 +2322,10 @@ impl State {
     fn sys_path_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
         let missing = snap.sys_flags.iter().filter(|f| f.missing).count();
         let dups = snap.sys_flags.iter().filter(|f| f.dup_of.is_some()).count();
+        let w = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             kit::seg(ui, p, &mut self.path_view, &[(PathView::Active, t("Đang dùng")), (PathView::System, t("Hệ thống (HKLM)"))]);
-            let w = ui.available_width();
             let focus = std::mem::take(&mut self.focus_search);
             search_box(ui, p, &mut self.path_q, t("Lọc thư mục… (Ctrl+F)"), if w < 560.0 { w } else { 240.0 }, focus);
             kit::seg(ui, p, &mut self.path_problems, &[(false, t("Tất cả")), (true, t("Có vấn đề"))]);
@@ -2343,7 +2360,7 @@ impl State {
             kit::empty_state(ui, p, if q.is_empty() { "ok" } else { "search" }, RichText::new(title).size(15.0).color(p.fg), help, |_| {});
             return;
         }
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("env-sys-path").auto_shrink([false; 2]).show(ui, |ui| {
             for i in rows {
                 let f = snap.sys_flags.get(i).cloned().unwrap_or_default();
                 let (raw, dir) = (&snap.sys_path[i], &snap.sys_dirs[i]);
@@ -2465,7 +2482,8 @@ impl State {
                 return;
             }
             _ => match std::fs::read(&path) {
-                Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                // A .env saved by Windows PowerShell 5.1 (`>`, Out-File) is UTF-16.
+                Ok(b) => decode_output(&b),
                 Err(e) => {
                     kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}")));
                     return;
@@ -2678,7 +2696,7 @@ impl State {
                     edited = true;
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            trailing(ui, 300.0, |ui| {
                 let can = ed.changed();
                 ui.add_enabled_ui(can, |ui| {
                     if ui.add(kit::primary(t("Xem thay đổi…"), p).min_size(Vec2::new(0.0, 30.0))).on_hover_text(t("Xem khác biệt trước khi ghi")).clicked() {
@@ -2731,7 +2749,7 @@ impl State {
             kit::empty_state(ui, p, "folder", RichText::new(t("PATH của người dùng đang trống")).size(15.0).color(p.fg), t("Thêm một thư mục ở trên, hoặc Hoàn tác hết."), |_| {});
         }
         let mut act: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 remove)
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("env-path-editor").auto_shrink([false; 2]).show(ui, |ui| {
             for i in 0..ed.entries.len() {
                 let f = ed.flags.get(i).cloned().unwrap_or_default();
                 let w = ui.available_width();
@@ -2941,7 +2959,7 @@ impl State {
         ui.add_space(4.0);
         let hits = hits.clone();
         let mut jump: Option<usize> = None;
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("env-which").auto_shrink([false; 2]).show(ui, |ui| {
             for (k, h) in hits.iter().enumerate() {
                 let w = ui.available_width();
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::hover());
@@ -3023,7 +3041,8 @@ impl State {
         });
         ui.add_space(8.0);
         let mut copy_req = None;
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+        let mut find_req: Option<&'static str> = None;
+        egui::ScrollArea::vertical().id_salt("env-tools").auto_shrink([false; 2]).show(ui, |ui| {
             for (i, spec) in TOOLS.iter().enumerate() {
                 let st = self.tools.get(i).cloned().unwrap_or(ToolStatus::Running);
                 let w = ui.available_width();
@@ -3048,27 +3067,42 @@ impl State {
                 let name_font = egui::FontId::new(13.5, crate::theme::semibold());
                 ui.painter().text(egui::pos2(x + 16.0, top), egui::Align2::LEFT_CENTER, spec.label, name_font, p.fg);
                 let vx = x + 16.0 + (w * 0.22).clamp(70.0, 130.0);
-                let btn_w = 32.0;
+                let has_copy = matches!(&st, ToolStatus::Done { line, .. } if !line.is_empty());
+                let has_find = matches!(st, ToolStatus::Done { .. } | ToolStatus::Timeout { .. } | ToolStatus::Failed { .. });
+                let btn_w = match has_copy as u8 + has_find as u8 {
+                    0 => 8.0,
+                    1 => 32.0,
+                    _ => 56.0,
+                };
                 let vfont = egui::FontId::monospace(12.5);
                 let vtext = elide_font(ui, &ver, (rect.right() - btn_w - vx).max(0.0), &vfont);
                 ui.painter().text(egui::pos2(vx, top), egui::Align2::LEFT_CENTER, vtext, vfont, ver_col);
                 let sfont = egui::FontId::monospace(11.5);
                 let stext = elide_font(ui, &sub, (rect.right() - btn_w - x - 16.0).max(0.0), &sfont);
                 ui.painter().text(egui::pos2(x + 16.0, bottom), egui::Align2::LEFT_CENTER, stext, sfont, p.fg3);
-                if let ToolStatus::Done { line, .. } = &st {
-                    if !line.is_empty() {
+                if has_copy || has_find {
+                    let mut b = row_buttons(ui, rect, btn_w);
+                    if let (true, ToolStatus::Done { line, .. }) = (has_copy, &st) {
                         let full = format!("{line}\n{sub}");
-                        let mut b = row_buttons(ui, rect, btn_w);
                         if kit::icon_btn(&mut b, p, "copy", t("Sao chép phiên bản")).clicked() {
                             copy_req = Some(full.clone());
                         }
                         resp.on_hover_text(full);
+                    }
+                    // Every copy on PATH, not only the one that runs (two Pythons, an old Node).
+                    if has_find && kit::icon_btn(&mut b, p, "search", t("Tìm mọi bản trong PATH (thẻ Tìm lệnh)")).clicked() {
+                        find_req = Some(spec.cmd);
                     }
                 }
             }
         });
         if let Some(text) = copy_req {
             copy(ctx, text, t("Đã sao chép phiên bản").to_string());
+        }
+        if let Some(cmd) = find_req {
+            self.tab = Tab::Which;
+            self.which_q = cmd.to_string();
+            self.which_focus = true;
         }
     }
 }
@@ -3210,7 +3244,7 @@ mod tests {
         for n in ["GITHUB_PAT", "SMTP_PASS", "AUTH", "OAUTH_CLIENT", "AUTHORIZATION_HEADER", "AZURE_CREDENTIALS", "DB_CONN", "CONNECTION_STRING", "SENTRY_DSN", "PG.DSN"] {
             assert!(is_secret(n), "{n}");
         }
-        for n in ["PATH", "PATHEXT", "GIT_AUTHOR_NAME", "PATTERN", "HOME", "OS"] {
+        for n in ["PATH", "PATHEXT", "GIT_AUTHOR_NAME", "PATTERN", "HOME", "OS", "PWD", "OLDPWD", "pwd"] {
             assert!(!is_secret(n), "{n}");
         }
         assert!(has_url_credentials("postgres://app:s3cret@db.local:5432/x"));
@@ -3523,6 +3557,19 @@ mod tests {
         let (v, bad) = parse_dotenv("M=\"a\nb\"\nN=2");
         assert!(bad.is_empty());
         assert_eq!(v, vec![("M".to_string(), "a\nb".to_string()), ("N".to_string(), "2".to_string())]);
+    }
+
+    #[test]
+    fn a_utf16_env_file_reads_like_utf8() {
+        // What `"A=1\r\nB='x y'" > a.env` gives in Windows PowerShell 5.1: UTF-16LE with a BOM.
+        let mut b = vec![0xFF, 0xFE];
+        b.extend("A=1\r\nB='x y'\r\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        let (v, bad) = parse_dotenv(&decode_output(&b));
+        assert!(bad.is_empty(), "{bad:?}");
+        assert_eq!(v, vec![("A".to_string(), "1".to_string()), ("B".to_string(), "x y".to_string())]);
+        // UTF-8 with a BOM, and Vietnamese text, are kept.
+        let (v, _) = parse_dotenv(&decode_output("\u{feff}TÊN=Việt\n".as_bytes()));
+        assert_eq!(v, vec![("TÊN".to_string(), "Việt".to_string())]);
     }
 
     #[test]
