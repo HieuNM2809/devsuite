@@ -7603,7 +7603,8 @@ mod tests {
         step(commit_push_steps("second".into(), true, "origin"));
         let head = git(&["rev-parse", "HEAD"]).stdout.trim().to_string();
         assert!(is_oid(&head));
-        assert_eq!(run(&remote, &["rev-parse", "main"], None).stdout.trim(), head);
+        // --git-dir: machines with safe.bareRepository=explicit refuse to run inside a bare repository.
+        assert_eq!(run(&root, &["--git-dir", &url, "rev-parse", "main"], None).stdout.trim(), head);
         assert_eq!(git(&["log", "-1", "--format=%B", "HEAD~1"]).stdout.trim_end(), "first\n\nbody");
         let _ = std::fs::remove_dir_all(&root);
     }

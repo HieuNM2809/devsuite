@@ -5675,7 +5675,9 @@ mod tests {
         // Invalid bytes in the middle still show as "�" (not a cut).
         assert_eq!(text_head(b"a\xffb", 100).as_deref(), Some("a\u{fffd}b"));
         assert_eq!(fmt_date(u64::MAX), "");
-        assert!(!fmt_date(0).is_empty());
+        // 0 means "no time" (it would show as 1970), so it shows nothing; a real time shows a date.
+        assert_eq!(fmt_date(0), "");
+        assert!(!fmt_date(1_700_000_000).is_empty());
     }
 
     #[test]

@@ -568,9 +568,13 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Result<DynamicImage, String> {
 /// The size an SVG of natural size `nat` is drawn at to be scanned: its longest side between
 /// 800 and 2000 px, so a QR code saved as a small SVG still has several pixels per module.
 pub fn svg_scan_size(nat: (f32, f32)) -> (u32, u32) {
+    // f32::max drops a NaN, so a broken size must be caught before it becomes 0.
+    if !nat.0.is_finite() || !nat.1.is_finite() {
+        return (800, 800);
+    }
     let (w, h) = (nat.0.max(0.0), nat.1.max(0.0));
     let long = w.max(h);
-    if !long.is_finite() || long < 0.001 {
+    if long < 0.001 {
         return (800, 800);
     }
     let k = long.clamp(800.0, 2000.0) / long;
