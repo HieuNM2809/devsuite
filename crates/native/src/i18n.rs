@@ -8033,6 +8033,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hoàn nguyên", "Revert"),
             ("File nhị phân: không mở được trong editor.", "Binary file: cannot be opened in the editor."),
             ("Gõ từ cần tìm rồi nhấn Enter. Aa: phân biệt hoa/thường, ab: nguyên từ, .*: regex.", "Type what to find and press Enter. Aa: match case, ab: whole word, .*: regex."),
+            ("Xuất tệp .ics: các ngày này trong {ICS_YEARS} năm tới, để nhập vào Google Calendar (Cài đặt › Nhập)", "Export an .ics file: these dates over the next {ICS_YEARS} years, to import into Google Calendar (Settings › Import)"),
+            ("Xuất ngày âm lịch", "Export lunar dates"),
+            ("Đã xuất {n} sự kiện. Nhập tệp trong Google Calendar: Cài đặt › Nhập và xuất.", "Exported {n} events. Import the file in Google Calendar: Settings › Import & export."),
         ])
     })
 }
