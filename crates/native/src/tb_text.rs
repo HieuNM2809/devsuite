@@ -525,6 +525,10 @@ pub mod ops {
                     _ => 0,
                 };
                 (b as u32 * 4 + mr, t.map_or(0, |t| TONES.iter().position(|&x| x == t).unwrap_or(0) as u32 + 1))
+            } else if lower.is_ascii() {
+                // Same key as the fold below gives, without a string per char: sorting a list
+                // of plain lines allocated twice per char per comparison.
+                (lower as u32 * 4, 0)
             } else {
                 let folded = remove_accents(&lower.to_string());
                 let f = folded.chars().next().unwrap_or(lower);
@@ -540,6 +544,15 @@ pub mod ops {
         let (pa, sa) = coll_key(a);
         let (pb, sb) = coll_key(b);
         pa.cmp(&pb).then_with(|| sa.cmp(&sb)).then_with(|| a.cmp(b))
+    }
+
+    /// Sorts in `coll_cmp` order, each line's key made once: comparing with `coll_cmp` rebuilt
+    /// both keys on every comparison and froze the page on a few thousand lines.
+    pub fn sort_coll(v: &mut [String]) {
+        v.sort_by_cached_key(|l| {
+            let (p, s) = coll_key(l);
+            (p, s, l.clone())
+        });
     }
 
     /// Natural order: digit runs compare as numbers ("file2" < "file10").
@@ -741,15 +754,18 @@ pub mod ops {
                 v = rows.into_iter().map(|(l, n)| format!("{n:>width$}\t{l}")).collect();
             }
             Lines::Wrap => v = v.iter().flat_map(|l| wrap_line(l, o.width)).collect(),
-            Lines::SortAz => v.sort_by(|a, b| coll_cmp(a, b)),
-            Lines::SortZa => v.sort_by(|a, b| coll_cmp(b, a)),
+            Lines::SortAz => sort_coll(&mut v),
+            // Equal keys are equal lines, so reversing the A → Z order is the Z → A order.
+            Lines::SortZa => {
+                sort_coll(&mut v);
+                v.reverse();
+            }
             Lines::Natural => v.sort_by(|a, b| natural_cmp(a, b)),
             // By visible characters: a decomposed "Việt" is as long as a precomposed one.
-            Lines::ByLength => {
-                let mut keyed: Vec<(usize, String)> = v.into_iter().map(|l| (glen(&l), l)).collect();
-                keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| coll_cmp(&a.1, &b.1)));
-                v = keyed.into_iter().map(|(_, l)| l).collect();
-            }
+            Lines::ByLength => v.sort_by_cached_key(|l| {
+                let (p, s) = coll_key(l);
+                (glen(l), p, s, l.clone())
+            }),
             Lines::ReverseText => v = v.iter().map(|l| reverse_graphemes(l)).collect(),
             Lines::Reverse => v.reverse(),
             Lines::Dedupe => {
@@ -2144,6 +2160,28 @@ pub mod ops {
                 assert!(regex::Regex::new(pat).is_ok(), "{pat}");
             }
         }
+
+        #[test]
+        fn cached_key_sorts_match_the_comparison() {
+            let words = ["Đà", "da", "Da", "đá", "ă", "â", "a", "b", "Ñu", "nu", "Zeta", "zeta", "", "10", "2", "ê", "e", "K", "\u{212A}", "ô", "ơ", "o", "Ü", "u", "x y", "x"];
+            let mut v: Vec<String> = Vec::new();
+            for (i, a) in words.iter().enumerate() {
+                for b in words.iter().skip(i % 5).step_by(5) {
+                    v.push(format!("{a}{b}"));
+                }
+            }
+            let mut want = v.clone();
+            want.sort_by(|a, b| coll_cmp(a, b));
+            let mut got = v.clone();
+            sort_coll(&mut got);
+            assert_eq!(got, want);
+            let s = v.join("\n");
+            want.reverse();
+            assert_eq!(line_tool(&s, Lines::SortZa, &lo()), want.join("\n"));
+            let mut by_len = v.clone();
+            by_len.sort_by(|a, b| glen(a).cmp(&glen(b)).then_with(|| coll_cmp(a, b)));
+            assert_eq!(line_tool(&s, Lines::ByLength, &lo()), by_len.join("\n"));
+        }
     }
 }
 // ---- ops end
@@ -2459,6 +2497,9 @@ pub struct State {
     save_at: Option<f64>,
     /// The name of the file dropped into the input, while the input came from it.
     file_name: Option<String>,
+    /// The input and list B before the last change made by a button (clear, sample, swap, a
+    /// dropped file): those replace the text outside the editor, so its own Ctrl+Z cannot.
+    undo: Option<(String, String)>,
 }
 
 /// Files bigger than this are not loaded into the input.
@@ -2513,6 +2554,7 @@ impl Default for State {
             list_b: String::new(),
             save_at: None,
             file_name: None,
+            undo: None,
         }
     }
 }
@@ -2555,6 +2597,23 @@ impl State {
         self.file_name = None;
     }
 
+    /// Keeps the texts for undo before a button replaces them (nothing to keep when both are
+    /// empty).
+    fn remember(&mut self) {
+        if !(self.input.is_empty() && self.list_b.is_empty()) {
+            self.undo = Some((self.input.clone(), self.list_b.clone()));
+        }
+    }
+
+    /// Brings back the texts kept by `remember`; the current ones are kept in their place, so a
+    /// second click redoes and nothing is lost.
+    fn undo(&mut self) {
+        let Some((a, b)) = self.undo.take() else { return };
+        self.remember();
+        self.set_input(a);
+        self.list_b = b;
+    }
+
     /// Saves the options once they have stayed changed for a moment.
     fn persist(&mut self, ctx: &egui::Context) {
         if self.opts == self.saved {
@@ -2588,6 +2647,7 @@ impl State {
                     kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp {name} không phải văn bản")));
                     return;
                 }
+                self.remember();
                 self.set_input(text);
                 self.file_name = Some(name.clone());
                 if lossy {
@@ -2744,9 +2804,12 @@ impl State {
 
     /// The output becomes the input, so tools can be chained.
     fn swap(&mut self) {
-        if self.opts.cat == Cat::Stats || self.job.is_some() {
+        // Ctrl+Shift+S works even when the button is disabled: an empty output (an invalid
+        // regex, nothing in common) used to replace the input with nothing.
+        if self.opts.cat == Cat::Stats || self.job.is_some() || self.out.text.is_empty() || self.out.error.is_some() {
             return;
         }
+        self.remember();
         let out = std::mem::take(&mut self.out.text);
         let old = std::mem::replace(&mut self.input, out);
         // The counts swap with the texts (no recount of a big text on the UI thread).
@@ -3087,15 +3150,17 @@ impl State {
             let mut swap = false;
             let n = self.list_b.lines().filter(|l| !l.trim().is_empty()).count();
             let info = if n == 0 { String::new() } else { tf(format!("{n} dòng")) };
-            pane_head(ui, p, t("Danh sách B"), &info, |ui| {
+            pane_head(ui, p, t("Danh sách B"), &info, 2, |ui| {
                 clear = ui.add_enabled_ui(!self.list_b.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá danh sách B"))).inner.clicked();
                 swap = kit::icon_btn(ui, p, "swap", t("Đổi chỗ A và B")).clicked();
             });
             if clear {
+                self.remember();
                 self.list_b.clear();
                 self.gen += 1;
             }
             if swap {
+                self.remember();
                 std::mem::swap(&mut self.input, &mut self.list_b);
                 self.file_name = None;
                 self.gen += 1;
@@ -3111,21 +3176,31 @@ impl State {
         pane(ui, p, size, "tb-text-in", |ui| {
             let mut sample = false;
             let mut clear = false;
+            let mut undo = false;
             let counts = count_line(&self.in_stats.1);
             let info = match &self.file_name {
                 Some(n) if counts.is_empty() => n.clone(),
                 Some(n) => format!("{n} · {counts}"),
                 None => counts,
             };
-            pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &info, |ui| {
-                clear = ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào"))).inner.clicked();
+            let n_btn = if self.undo.is_some() { 3 } else { 2 };
+            pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &info, n_btn, |ui| {
+                clear = ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào (có thể hoàn tác)"))).inner.clicked();
                 sample = kit::icon_btn(ui, p, "text", t("Chèn văn bản mẫu")).clicked();
+                if self.undo.is_some() {
+                    undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại văn bản trước lần xoá, chèn mẫu, mở tệp hoặc dùng kết quả gần nhất (bấm lần nữa để làm lại)")).clicked();
+                }
             });
             if clear {
+                self.remember();
                 self.set_input(String::new());
             }
             if sample {
+                self.remember();
                 self.set_input(SAMPLE.to_string());
+            }
+            if undo {
+                self.undo();
             }
             let resp = editor(ui, p, &mut self.input, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
             if resp.changed() {
@@ -3143,7 +3218,7 @@ impl State {
             let mut copy = false;
             let mut swap = false;
             let can_swap = !stats && self.job.is_none() && !self.out.text.is_empty();
-            pane_head(ui, p, title, &info, |ui| {
+            pane_head(ui, p, title, &info, if stats { 2 } else { 3 }, |ui| {
                 kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào"));
                 copy = kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).clicked();
                 if !stats {
@@ -3320,13 +3395,19 @@ fn pane(ui: &mut egui::Ui, p: &Palette, size: Vec2, id: &str, add: impl FnOnce(&
     add(&mut child);
 }
 
-/// A pane's header: title, a faint count, and buttons on the right.
-fn pane_head(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, buttons: impl FnOnce(&mut egui::Ui)) {
+/// A pane's header: title, a faint count, and `n_btn` icon buttons on the right.
+fn pane_head(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, n_btn: usize, buttons: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.label(RichText::new(title).size(13.0).family(crate::theme::semibold()).color(p.fg));
         if !info.is_empty() {
-            let room = (ui.available_width() - 70.0).max(0.0);
-            ui.label(RichText::new(kit::elide(ui, info, room, 11.5)).size(11.5).color(p.fg3));
+            // Room left by the 24 px icon buttons (4 px apart): a fixed 70 px let a long file
+            // name run under the third button.
+            let room = (ui.available_width() - n_btn as f32 * 28.0 - 8.0).max(0.0);
+            let shown = kit::elide(ui, info, room, 11.5);
+            let r = ui.label(RichText::new(&shown).size(11.5).color(p.fg3));
+            if shown != info {
+                r.on_hover_text(info);
+            }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -3486,6 +3567,52 @@ mod tests {
         s.opts.case = Case::Kebab;
         s.refresh(&ctx);
         assert_eq!(s.out.text, "abc");
+        // The text before the swap comes back with undo, and a second undo redoes.
+        s.undo();
+        assert_eq!(s.input, "abc");
+        s.undo();
+        assert_eq!(s.input, "ABC");
+    }
+
+    #[test]
+    fn swap_keeps_the_input_when_there_is_no_output() {
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        s.set_input("x".into());
+        s.opts.cat = Cat::Find;
+        s.opts.regex = true;
+        s.opts.find = "[".into();
+        s.refresh(&ctx);
+        assert!(s.out.error.is_some());
+        s.swap();
+        assert_eq!(s.input, "x");
+        // Nothing in common: an empty output is not swapped in either.
+        s.opts.cat = Cat::Compare;
+        s.opts.cmp_out = ops::CmpOut::Both;
+        s.list_b = "y".into();
+        s.gen += 1;
+        s.refresh(&ctx);
+        assert_eq!((s.out.text.as_str(), s.out.error.is_none()), ("", true));
+        s.swap();
+        assert_eq!(s.input, "x");
+        assert!(s.undo.is_none());
+    }
+
+    #[test]
+    fn undo_brings_back_both_lists() {
+        let mut s = State::default();
+        // Nothing to keep: no undo.
+        s.remember();
+        assert!(s.undo.is_none());
+        s.set_input("a\nb".into());
+        s.list_b = "b".into();
+        s.remember();
+        s.set_input(String::new());
+        s.list_b.clear();
+        s.undo();
+        assert_eq!((s.input.as_str(), s.list_b.as_str()), ("a\nb", "b"));
+        // Both were empty before the undo: nothing to redo.
+        assert!(s.undo.is_none());
     }
 
     /// Refreshes until the worker (if any) has answered.
