@@ -187,7 +187,7 @@ pub fn accent_bg(p: &Palette) -> Color32 {
 
 /// `.btn.primary`, rounded like `btn` and `primary_btn` (7 px).
 pub fn primary(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::new(1.0, p.accent)).corner_radius(7).min_size(Vec2::new(0.0, 30.0))
+    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(crate::theme::accent_fill(p)).stroke(Stroke::new(1.0, crate::theme::accent_fill(p))).corner_radius(7).min_size(Vec2::new(0.0, 30.0))
 }
 
 /// The fill of a solid (white-text) button: `base` darkened a little on hover and more while
@@ -231,7 +231,7 @@ fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &
 /// The main action of a view as a painted 30 px accent button (hover darkens, press sinks).
 #[allow(dead_code)] // New: for tools moving off `primary`.
 pub fn primary_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
-    solid_btn(ui, p, p.accent, icon, label)
+    solid_btn(ui, p, crate::theme::accent_fill(p), icon, label)
 }
 
 /// A destructive action (delete, drop, force push) as a solid red 30 px button.
@@ -1418,7 +1418,7 @@ mod tests {
     #[test]
     fn solid_buttons_darken_so_white_text_keeps_contrast() {
         for p in all_palettes() {
-            for base in [p.accent, RED] {
+            for base in [crate::theme::accent_fill(&p), RED] {
                 let rest = crate::theme::contrast(Color32::WHITE, solid_fill(base, 0.0, 0.0));
                 let hover = crate::theme::contrast(Color32::WHITE, solid_fill(base, 1.0, 0.0));
                 let press = crate::theme::contrast(Color32::WHITE, solid_fill(base, 1.0, 1.0));

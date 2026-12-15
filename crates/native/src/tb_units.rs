@@ -354,7 +354,7 @@ impl Cat {
             Cat::Angle => "compare",
             Cat::Pressure => "cloud",
             Cat::Energy => "zap",
-            Cat::Power => "cpu",
+            Cat::Power => "power",
             Cat::Freq => "refresh",
         }
     }

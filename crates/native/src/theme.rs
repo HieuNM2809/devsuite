@@ -276,7 +276,6 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 /// The fill for a solid button with a white label: the accent, darkened until the label has 4.5:1
 /// (WCAG AA for 13 px text). The light presets' accents already pass and come back unchanged.
-#[allow(dead_code)] // New: for kit's solid buttons, which still fill with p.accent.
 pub fn accent_fill(p: &Palette) -> Color32 {
     readable(p.accent, Color32::WHITE, Color32::BLACK, 4.5)
 }
