@@ -2,6 +2,77 @@
 
 [Tiếng Việt](CHANGELOG.vi.md)
 
+## Unreleased: pass 11 and the rest of pass 10
+
+Changes from pass 11, plus the pass 10 changes not in the next section. The version number has not been raised yet.
+
+### Native app: shell
+- **New:** in the sidebar, Ctrl+click opens a tool in the right half of the split view and Shift+click opens it in its own window. The notification filters show a count per kind. The backup list has a button that opens the backup folder in Explorer.
+- **Fixed:** Ctrl+digit no longer fires with AltGr (typing `@` in a text box used to switch tools). The sidebar scrolls in a short window and shows as icon + text in a narrow one. The notification right-click menu opens. A lock refused because Windows Hello was missing (for example after Remote Desktop) is checked again, at most once a minute, so no restart is needed; the lock screen scrolls in a short window. Links, weak text, warnings and errors reach 4.5:1 contrast on every surface; custom themes are taken as light or dark by their text colour; theme files with a BOM load. Long names in trees and section titles are cut with "…", and toasts fit narrow windows.
+- **Fixed (security):** OneDrive backups also drop passwords in connection strings (`Password=`, `Pwd=`, including quoted and `{…}` values), not only passwords in URLs.
+
+### Native app: Toolbox
+- **New:** search results are ranked by match, and words typed together without marks (`mahoa`) are found; Ctrl+Shift+F goes to the search box. Pin pages with the star or the right-click menu; the overview has group filter chips and the pinned pages.
+
+### Native app: Database and Elasticsearch
+- **Database, new:** a **Recently closed tabs** menu and a **Reopen closed tab** button; **Copy values as IN (…)** in the column header menu. For Redis and MongoDB, writes on a production connection ask first, and Ctrl+Enter runs the statement at the cursor.
+- **Database, fixed (data loss):** closing a tab while a cell is still being typed in now asks instead of dropping the cell.
+- **Database, fixed:** in MySQL `--` needs a space after it to be a comment, so `select 1--1; drop table t` can no longer hide the DROP; `E'…'` escapes only on PostgreSQL; BULK INSERT, SHUTDOWN, RESTORE and INSTALL count as writes. The `IN (…)` copy leaves out rows marked for deletion. After a close, the main view no longer lands on a tab that is in its own window. Execution plans and the welcome cards fit narrow panes.
+- **Elasticsearch, new:** step through documents in Discover with previous / next buttons or ↑ / ↓; copy the index list as TSV.
+- **Elasticsearch, fixed:** a bulk action on many indices is sent in batches that fit the request line, a new action waits in a queue instead of dropping the request in flight, and closed indices are skipped; clearing the console history takes a second click. The header, Discover, Console and Manage wrap in a narrow window; dialogs fit the window; export file names drop every character Windows refuses.
+
+### Native app: API
+- **New:** import Insomnia 10+ exports (v5 YAML) and Hoppscotch exports. The JSONPath filter takes slices and unions (`[1:3]`, `[::-1]`, `['a','b']`, `[0,2]`). The console has a copy button per section.
+- **Fixed:** form-data file parts and binary bodies no longer lose their path on Postman export / import. YAML: the quote in `don't` no longer hides a comment or runs a flow list to the end of the file. Header names with stray spaces are trimmed instead of refused; a body cut at 50 MB no longer ends inside a character. A page with no `</head>` still previews. History secrets are masked off the UI thread. The response toolbar wraps in a narrow window.
+
+### Native app: Code and Git
+- **Code, new:** the **find in selection** scope is shaded and follows edits.
+- **Code, fixed:** the scope no longer carries over to another tab; a new selection plus Ctrl+F moves the scope there. **Fixed (security):** preview links never follow a `\\server` path, so no Windows login is sent; upper-case `HTTPS://` links open.
+- **Git, new:** **Commit & Push** (Ctrl+Shift+Enter), **Open commit on the web** (GitHub, GitLab, Bitbucket, Azure DevOps, Gitea), **Go to the HEAD commit** (Ctrl+Shift+H), commit message drafts kept per repository across restarts, SHA-256 repositories.
+- **Git, fixed:** a narrow graph drops columns instead of drawing over the lanes; graph scroll is kept per tab; the close question no longer moves to another repository; **Run again** in Review keeps the viewed marks; file history / blame errors offer a retry; shortcuts wait while a dialog is open; long paths are cut from the front to keep the file name.
+- **Merge editor, new:** Alt+5 auto-merges the current conflict, F8 goes to the next conflict marker in the result, and each side tints the lines it changed.
+- **Merge editor, fixed (data loss):** a `<<<<<<<` block that never closes counts as unresolved, so the file can no longer be saved and marked resolved with markers in it. Side colours are readable in the light theme; the narrow layout wraps.
+- **Git (backend), fixed:** staging a hunk of a non-UTF-8 file (TCVN3, VNI, Windows-1252) keeps every byte; git output is capped; `rebase -i` no longer hangs waiting for an editor.
+
+### Native app: Terminal and Linux
+- **Terminal, new:** Ctrl+Alt+1…8 go to a tab, Ctrl+Alt+9 to the last; Ctrl+wheel changes the font size; **Scrollback lines (new tabs)** in the ⌄ menu; the running-command timer ticks every second.
+- **Terminal, fixed:** Shift+Delete sends Delete instead of Ctrl+X; a long command that ends while the Terminal is hidden is announced at once; a shell title ending in `/` no longer gives an empty tab title. Narrow windows: buttons fold into a **More actions** menu, the AI buttons into one chip, and dialogs fit the window.
+- **Linux, new:** limit journal / Docker logs by time (last 15 minutes, hour, 6 hours, 24 hours); copy the process table as TSV.
+- **Linux, fixed:** servers of one group stay together; a server removed elsewhere is no longer read in the background; saved output is named after the command that ran; tables fill a tall pane; ANSI colour codes are removed from logs and output; filter hits are highlighted; the risky-command check also catches commands after `do` / `then` / `if` and writes to `/dev/vd*`, `xvd*`, `hd*`, `mmcblk*`. **Fixed (security, backend):** a damaged `known_hosts.json` no longer makes every key trusted; the sudo password can never reach the running command through stdin; a DPAPI failure no longer saves an empty password.
+
+### Native app: OneDrive, Mermaid, Calendar
+- **OneDrive, new:** hover the modified column for the exact date and time.
+- **OneDrive, fixed (data loss):** **Always keep on this device** / **Free up space** on a folder used to change items of the same name elsewhere; they now apply to that folder and everything inside it. **Fixed:** a long name in search results no longer hides its folder; an unknown time is blank instead of 01/01/1970. The Arke install writes atomically and keeps the old copy when an update fails.
+- **Mermaid, fixed (data loss):** on start, the sample diagram never counts as an edit, so Ctrl+S cannot write it over the file. **Fixed:** moving / duplicating lines keeps CRLF endings; the error banner fits a narrow pane.
+- **Calendar, fixed:** saved lunar dates are sorted by lunar month and day; the copied list of coming years starts with a heading.
+
+### Native app: Gõ Việt
+- **New:** undo for deleted abbreviations (20 seconds); **Add** for an abbreviation that exists with other text needs a second click to replace it; abbreviation search without marks; the status card excludes the app typed in last with one click; a one-column layout on a narrow page; the process name of another input method is shown.
+- **Fixed:** Backspace in capitals or with the classic tone place no longer freezes the word being typed. Unicode → VIQR → Unicode keeps a mid-word `đ` and a second tone mark. Esc clears the abbreviation and app searches. Settings are saved 400 ms later off the UI thread, so the abbreviation table no longer lags while typing; opening the page does not install the keyboard hook when starting with DevSuite is off.
+
+### Native app: Toolbox pages
+- **JSON:** **Show in editor** from the tree and query results, **Redo**, YAML in code generation, **Expand nested JSON strings**. Fixed: recursive schemas check documents deeper than 32 levels; `minimum` / `maximum` compare exactly; a dead worker is not restarted every frame; Repair turns no-break spaces, `\v` and `\f` into spaces; the splitter drags when narrow.
+- **Programmer calculator:** an **As text** row, copy the whole history, a history filter, and the input line and `ans` survive a restart. Fixed: copying a result with a unit takes the full value; history buttons no longer flicker; the tab bar scrolls when narrow; value tables are no longer squeezed into a sliver.
+- **Unit converter:** a **Power** category, a swap button in the quick box, Shift when copying to include the unit. Fixed: Ctrl+Enter pins; an overflowing result is an error instead of "—"; pinned rows fit the narrow layout; the quick box keeps full precision.
+- **Code formatter:** Alt+Z word wrap, UTF-16 files. Fixed: trailing SQL `--` comments stay put; PostgreSQL arrays; `CREATE FUNCTION f()` is not split; HTML wraps without changing the text; CSS minify drops empty declarations; line and character counts are no longer recomputed every frame.
+- **Fake data:** a **From columns** column, date-times as Unix seconds / milliseconds. Fixed: duplicate column names compare ignoring case for Vietnamese letters too; an `HH:MM` "to" bound includes the whole minute; narrow column cards no longer clip their buttons.
+- **Colours:** undo for deleting a palette, a saved colour or all of them (**Undo** button and Ctrl+Z); a GLSL row; import from text reads `Color(0x…)`, `vec3()` / `vec4()` and `hsb()`. Fixed: a change made just before leaving the page or closing the app is saved; scanning pasted text is no longer quadratic; disabled buttons say why.
+- **QR codes and Images:** SVG / SVGZ pictures and transparent PNGs can be scanned. Fixed: Images shortcuts do nothing while the overwrite / replace question is open.
+- **Markdown:** right-click a heading in the contents panel to copy a link to it. **Fixed (security):** `file://server/…` images are not loaded, so no Windows login is sent. Fixed: the contents panel escapes Markdown marks in titles; upper-case `HTTPS://` links open.
+- **CSV table:** **Hide rows with this value**. Fixed: filters compare ids longer than 18 digits exactly; a file that is too big stays in the recent list.
+- **Log viewer:** fixed: a matching last line still being written has its context lines; the *N new lines* pill counts matching lines; Ctrl+End on an empty view starts following; a time of day past midnight takes the next date.
+- **Network:** a button that opens a DNS address in the CIDR calculator. Fixed: a `://` in the query is no longer taken for the scheme; the DNS and port fields read `\` as `/`; long labels in messages are clipped.
+- **Time and Timers:** a bare number shows in all four units (s / ms / µs / ns); click one to pick it. Fixed: **Now** misread in the wrong unit as 1970; the zone menu stays on one line; a countdown's round count starts over when it runs again.
+- **Text tools and Unicode:** fixed: loose compare and word counts treat NFC and NFD as one; a decomposed word keeps its last mark; stat cards fit narrow cards; a huge zalgo cluster no longer freezes the length tab.
+- **Encoding and hashes:** fixed: a hex hash with one mistyped character is no longer read as Base64; pane header counts are cut before the buttons.
+- **Text compare:** fixed: Ctrl+Z after undoing with the button no longer redoes the copied change.
+- **Notes, Snippets, Cheat sheets:** fixed: notes titled *Con*, *Nul*, … export; the undo bar stays while the pointer is on it; Cheat sheets no longer retry a blocked save forever.
+- **Environment variables and System monitor:** the run time is shown in the End process dialog. Fixed: a sort on a column hidden in the listening-ports view falls back to the port; the ports table and the toolbar status fit narrow panes.
+- **Syntax colouring and palette:** fixed: Svelte / Vue / HTML full of unclosed `{` and long JS lines full of `/[` are no longer slow; a `#!` first line in Rust (cargo script) is a comment; Windows paths in descriptions are highlighted; a group cut at 50 entries shows its count (`50 / 230`).
+
+### What was checked
+Every change was compiled on its own branch, and new logic has unit tests. Not every UI change in this section has been tried in the running app.
+
 ## Unreleased: pass 9 and pass 10
 
 Changes from passes 9 and 10 of the native app. The version number has not been raised yet.
