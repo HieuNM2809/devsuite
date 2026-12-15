@@ -758,10 +758,10 @@ fn scrub(v: &mut Value) {
 }
 
 /// "Server=h;User Id=u;Password=p;" (an ADO.NET / ODBC connection string) without its secret
-/// pairs; None when nothing changes. A quoted value with ';' in it (`Password="a;b"`) goes whole:
-/// the pieces after a secret pair up to the next "name=" pair are dropped with it. URLs are left
-/// to `redact_url`, and only names made of letters, digits, spaces, '_', '-' and '.' count, so
-/// prose and paths stay.
+/// pairs; None when nothing changes. A quoted value (`Password="a;b=c"`, `'…'`, ODBC `{…}`) goes
+/// whole, see `split_pairs`; pieces after a secret pair that are no "name=" pair go with it too.
+/// URLs are left to `redact_url`, and only names made of letters, digits, spaces, '_', '-' and '.'
+/// count, so prose and paths stay.
 fn redact_pairs(s: &str) -> Option<String> {
     if s.contains("://") || !s.contains('=') {
         return None;
@@ -773,7 +773,7 @@ fn redact_pairs(s: &str) -> Option<String> {
     let mut kept: Vec<&str> = vec![];
     let mut dropping = false;
     let mut changed = false;
-    for seg in s.split(';') {
+    for seg in split_pairs(s) {
         match seg.split_once('=') {
             Some((k, _)) if named(k) && secret_key(k) => {
                 dropping = true;
@@ -788,6 +788,56 @@ fn redact_pairs(s: &str) -> Option<String> {
         }
     }
     changed.then(|| kept.join(";"))
+}
+
+/// A connection string cut at its ';' separators, never inside a quoted value: one that starts
+/// (after the pair's first '=' and any spaces) with `"` or `'`, where a doubled quote stands for
+/// one, or with ODBC's `{`, where `}}` stands for '}'. An unclosed quote runs to the end, so a
+/// broken string loses everything after a secret name rather than leaking part of it.
+fn split_pairs(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let (mut start, mut i) = (0, 0);
+    let mut seen_eq = false;
+    let mut at_value = false;
+    while i < b.len() {
+        let c = b[i];
+        if at_value && c == b' ' {
+            i += 1;
+            continue;
+        }
+        if at_value && matches!(c, b'"' | b'\'' | b'{') {
+            let close = if c == b'{' { b'}' } else { c };
+            i += 1;
+            while i < b.len() {
+                if b[i] == close {
+                    if b.get(i + 1) == Some(&close) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            // Past the closing quote (or the end).
+            i += 1;
+            at_value = false;
+            continue;
+        }
+        at_value = false;
+        if c == b'=' && !seen_eq {
+            seen_eq = true;
+            at_value = true;
+        } else if c == b';' {
+            // ASCII bytes only, so `i` is always a char boundary.
+            out.push(&s[start..i]);
+            start = i + 1;
+            seen_eq = false;
+        }
+        i += 1;
+    }
+    out.push(&s[start.min(s.len())..]);
+    out
 }
 
 /// A profile's variables ("NAME=value" lines) with the value of each one that looks secret (by
@@ -1793,6 +1843,21 @@ mod tests {
         assert_eq!(redact_pairs("Driver={ODBC};PWD=x;UID=u").as_deref(), Some("Driver={ODBC};UID=u"));
         // A quoted value with ';' in it goes whole.
         assert_eq!(redact_pairs("Server=h;Password=\"a;b\";Encrypt=true").as_deref(), Some("Server=h;Encrypt=true"));
+        // No piece of a quoted password survives: ';' and "name=" inside it, both quote kinds,
+        // doubled quotes, ODBC braces, and an unclosed quote.
+        assert_eq!(redact_pairs("Server=h;Password=\"a;b=c\";Encrypt=true").as_deref(), Some("Server=h;Encrypt=true"));
+        assert_eq!(redact_pairs("Server=h;Password = 'x;y=z'';w=v';UID=u").as_deref(), Some("Server=h;UID=u"));
+        assert_eq!(redact_pairs("Server=h;Password=\"a\"\";b=c\";UID=u").as_deref(), Some("Server=h;UID=u"));
+        assert_eq!(redact_pairs("Driver={SQL Server};PWD={p;q=r}}s};UID=u").as_deref(), Some("Driver={SQL Server};UID=u"));
+        assert_eq!(redact_pairs("Server=h;Password=\"a;b=c;UID=u").as_deref(), Some("Server=h"));
+        // A quoted value that is not secret stays whole.
+        assert_eq!(redact_pairs("Application Name=\"x;y=z\";Password=p").as_deref(), Some("Application Name=\"x;y=z\""));
+        assert_eq!(split_pairs("A='1;2';B={3;4};C=5"), vec!["A='1;2'", "B={3;4}", "C=5"]);
+        for leaked in ["b=c", "y=z", "q=r", "w=v"] {
+            for s in ["Password=\"a;b=c\";X=1", "Pwd='x;y=z'';w=v'", "PWD={p;q=r}}s}"] {
+                assert!(!redact_pairs(s).unwrap_or_default().contains(leaked), "{s}");
+            }
+        }
         // Nothing secret, URLs, prose, paths: unchanged.
         assert_eq!(redact_pairs("Server=h;Database=d"), None);
         assert_eq!(redact_pairs("https://h/tokens?x=1;y=2"), None);
