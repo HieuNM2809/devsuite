@@ -8039,6 +8039,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tìm mọi bản trong PATH (thẻ Tìm lệnh)", "Find every copy on PATH (Find command tab)"),
             ("{} · đã chạy {}", "{} · running for {}"),
             ("Đã chạy {}", "Running for {}"),
+            ("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)", "Shortcuts:\nCtrl+N — new note\nCtrl+F — search notes (type #tag to filter by tag)\nCtrl+E — switch Edit / View\nCtrl+Shift+P — pin / unpin\nCtrl+Shift+S — export the note to a .md file\nCtrl+D — duplicate the note\nCtrl+B / Ctrl+I while editing — bold / italic\nEnter in a list — new item (Enter on an empty item ends the list)\nEsc in the search box — clear the search\n\n[[title]] in the text — link to another note (click it in View to open it; created if it does not exist)"),
+            ("Lưu hoặc huỷ mục đang soạn trước", "Save or cancel the entry you are editing first"),
+            ("Dùng thư viện mẫu và lưu đè lên tệp hiện tại, sau khi giữ một bản sao của tệp cũ (không tạo được bản sao thì không ghi đè).", "Use the sample library and save it over the current file, after keeping a copy of the old file (nothing is written if no copy can be made)."),
         ])
     })
 }
