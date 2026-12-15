@@ -84,11 +84,27 @@ pub fn visuals(p: &Palette) -> Visuals {
     v.extreme_bg_color = p.bg;
     v.faint_bg_color = p.bg2;
     v.override_text_color = Some(p.fg);
-    // Accent as text must stay readable: links on the background, and selected text in a text
-    // field, which egui paints in selection.stroke on sel (that stroke also outlines a focused field).
-    v.hyperlink_color = readable(p.accent, p.bg, p.fg, 4.5);
+    // Accent as text must stay readable: links on the background, the surfaces and the toolbar
+    // (#2f6fe4 was 4.2:1 on White's bg2), and selected text in a text field, which egui paints in
+    // selection.stroke on sel (that stroke also outlines a focused field).
+    let surfaces = [p.bg, p.bg2, p.panel];
+    v.hyperlink_color = readable_on(p.accent, &surfaces, p.fg, 4.5);
     v.selection.bg_fill = p.sel;
     v.selection.stroke = Stroke::new(1.0, readable(p.accent, p.sel, p.fg, 4.5));
+    // egui's own "weak" text (RichText::weak, text field hints) was the text at 60 % alpha: 4.2:1
+    // on White and 3.9:1 on its surfaces. The secondary text colour is held to 4.5:1 everywhere.
+    v.weak_text_color = Some(p.fg2);
+    // egui's warning orange and error red were 2.9:1 and 4.0:1 on White: the app's amber and red,
+    // darkened (or lightened) until they read on every surface.
+    v.warn_fg_color = readable_on(crate::kit::AMBER, &surfaces, p.fg, 4.5);
+    v.error_fg_color = readable_on(crate::kit::RED, &surfaces, p.fg, 4.5);
+    // Inline code on the button colour (egui's fixed grey 48 vanished on a dark grey custom theme).
+    v.code.bg_color = p.bg3;
+    // The text cursor and the IME underline in the accent, readable on a field (fields use bg).
+    let caret = readable_on(p.accent, &[p.bg, p.bg2], p.fg, 3.0);
+    v.text_cursor.stroke.color = caret;
+    v.ime_composition.active_underline_stroke.color = caret;
+    v.ime_composition.inactive_underline_stroke.color = mix(p.bg, caret, 0.5);
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(10);
     v.menu_corner_radius = CornerRadius::same(8);
@@ -119,6 +135,9 @@ pub fn visuals(p: &Palette) -> Visuals {
     w.active.corner_radius = r;
     w.open.bg_fill = p.bg3;
     w.open.weak_bg_fill = p.bg3;
+    // An open combo box kept egui's grey outline and black text: it now looks hovered.
+    w.open.bg_stroke = w.hovered.bg_stroke;
+    w.open.fg_stroke = Stroke::new(1.0, p.fg);
     w.open.corner_radius = r;
     v.widgets.hovered.expansion = 0.0;
     v.widgets.active.expansion = 0.0;
@@ -152,7 +171,13 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
 /// `c` moved toward `toward` in 5 % steps until it has `min` contrast on `bg`: an accent keeps its
 /// hue but gets dark (or light) enough to read as text.
 pub fn readable(c: Color32, bg: Color32, toward: Color32, min: f32) -> Color32 {
-    (0..=20).map(|i| mix(c, toward, i as f32 * 0.05)).find(|x| contrast(*x, bg) >= min).unwrap_or(toward)
+    readable_on(c, &[bg], toward, min)
+}
+
+/// `readable` on several backgrounds at once: the first 5 % step toward `toward` that has `min`
+/// contrast on all of them (for a colour drawn on the background, the surfaces and the toolbar).
+pub fn readable_on(c: Color32, bgs: &[Color32], toward: Color32, min: f32) -> Color32 {
+    (0..=20).map(|i| mix(c, toward, i as f32 * 0.05)).find(|x| bgs.iter().all(|b| contrast(*x, *b) >= min)).unwrap_or(toward)
 }
 
 fn apply_rest(ctx: &egui::Context, p: &Palette) {
@@ -246,7 +271,7 @@ pub fn install_fonts(ctx: &egui::Context) {
 
 /// `--bg4`: one step above bg3 (hover on buttons).
 pub fn bg4(p: &Palette) -> Color32 {
-    mix(p.bg3, if p.dark { Color32::WHITE } else { Color32::BLACK }, if p.dark { 0.05 } else { 0.05 })
+    mix(p.bg3, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.05)
 }
 
 /// `--border2`: a stronger border for buttons and inputs.
@@ -281,13 +306,15 @@ fn shift(c: Color32, toward: Color32, t: f32) -> Color32 {
 }
 
 /// A preset with the user's own background and / or accent: the other surfaces are derived from
-/// the background (lighter steps on dark, darker steps on light), text follows its brightness.
+/// the background (lighter steps on dark, darker steps on light), text follows its brightness and
+/// is pushed toward black / white until it reads on every surface.
 pub fn customize(base: Palette, bg: Option<[u8; 3]>, accent: Option<[u8; 3]>) -> Palette {
     let mut p = base;
     if let Some([r, g, b]) = bg {
         let c = Color32::from_rgb(r, g, b);
-        let lum = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
-        let dark = lum < 128.0;
+        // Light text or dark, whichever reads better (WCAG luminance): the old gamma-space
+        // `luma < 128` put light text on mid reds and blues where dark text has more contrast.
+        let dark = contrast(DARK_FG.0, c) > contrast(LIGHT_FG.0, c);
         let step = if dark { Color32::WHITE } else { Color32::BLACK };
         p.dark = dark;
         p.bg = c;
@@ -296,9 +323,10 @@ pub fn customize(base: Palette, bg: Option<[u8; 3]>, accent: Option<[u8; 3]>) ->
         p.panel = shift(c, step, if dark { 0.03 } else { 0.022 });
         p.border = shift(c, step, if dark { 0.15 } else { 0.13 });
         let fg = if dark { DARK_FG } else { LIGHT_FG };
-        p.fg = fg.0;
-        p.fg2 = fg.1;
-        p.fg3 = fg.2;
+        let surfaces = [p.bg, p.bg2, p.bg3, p.panel];
+        p.fg = readable_on(fg.0, &surfaces, step, 4.5);
+        p.fg2 = readable_on(fg.1, &surfaces, p.fg, 4.5);
+        p.fg3 = readable_on(fg.2, &[p.bg, p.bg2], p.fg, 3.0);
         p.sel = mix(c, p.accent, if dark { 0.32 } else { 0.2 });
     }
     if let Some([r, g, b]) = accent {
@@ -489,6 +517,10 @@ pub fn parse_hex(s: &str) -> Option<Color32> {
         6 => s.to_string(),
         _ => return None,
     };
+    // from_str_radix takes a leading '+': "#+abcde" must not parse.
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let v = u32::from_str_radix(&s, 16).ok()?;
     Some(hex(v))
 }
@@ -519,6 +551,10 @@ fn palette_with(t: &CustomTheme, id: &'static str, label: &'static str) -> Palet
     let fallback = preset(&t.base);
     let [bg, surface, text, border, accent] = t.colors().unwrap_or([fallback.bg, fallback.bg2, fallback.fg, fallback.border, fallback.accent]);
     let mut p = customize(fallback, Some([bg.r(), bg.g(), bg.b()]), Some([accent.r(), accent.g(), accent.b()]));
+    // The chosen text decides light or dark, not the background alone: white text on a mid grey is
+    // a dark theme even where `customize` would pick dark text for that grey.
+    p.dark = luminance(text) > luminance(bg);
+    p.sel = mix(bg, accent, if p.dark { 0.32 } else { 0.2 });
     let step = if p.dark { Color32::WHITE } else { Color32::BLACK };
     p.id = id;
     p.label = label;
@@ -654,6 +690,8 @@ fn parse_themes_counted(s: &str) -> Result<(Vec<CustomTheme>, usize), String> {
         List(Vec<serde_json::Value>),
         One(serde_json::Value),
     }
+    // Notepad and other editors may save with a UTF-8 byte-order mark, which serde rejects.
+    let s = s.strip_prefix('\u{feff}').unwrap_or(s);
     let file: File = serde_json::from_str(s).map_err(|e| e.to_string())?;
     let values = match file {
         File::Wrapped { themes } => themes,
@@ -756,7 +794,7 @@ fn load_store(path: &std::path::Path, write: bool, backup: bool) -> Store {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Store::default(),
         Err(e) => return Store { themes: Vec::new(), error: Some(tf(format!("Không đọc được {}: {e}", path.display()))), blocked: true },
     };
-    if s.trim().is_empty() {
+    if s.trim_start_matches('\u{feff}').trim().is_empty() {
         return Store::default();
     }
     match parse_themes_counted(&s) {
@@ -1750,6 +1788,29 @@ mod tests {
         assert_eq!(parse_hex("#abc"), Some(hex(0xaabbcc)));
         assert_eq!(parse_hex("#12345"), None);
         assert_eq!(parse_hex("#zzzzzz"), None);
+        // A sign is not a hex digit, though from_str_radix would accept one.
+        assert_eq!(parse_hex("#+abcde"), None);
+        assert_eq!(parse_hex("-abcde"), None);
+        assert_eq!(parse_hex("#ééé"), None);
+        assert_eq!(parse_hex(""), None);
+    }
+
+    #[test]
+    fn theme_files_with_a_byte_order_mark_load() {
+        let a = theme("Ocean", 0x0f1b2d, 0x16243a, 0xe6edf5, 0x2a3a55, 0x3fa7ff);
+        let json = format!("\u{feff}{}", themes_json(std::slice::from_ref(&a)));
+        assert_eq!(parse_themes(&json).unwrap(), vec![a.clone()]);
+        let dir = temp_dir("bom");
+        let path = dir.join("native-themes.json");
+        std::fs::write(&path, &json).unwrap();
+        let st = load_store(&path, true, true);
+        assert!(!st.blocked && st.error.is_none(), "{:?}", st.error);
+        assert_eq!(st.themes, vec![a]);
+        // A file holding only a BOM is as blank as an empty one.
+        std::fs::write(&path, "\u{feff}\n").unwrap();
+        let st = load_store(&path, true, true);
+        assert!(!st.blocked && st.themes.is_empty() && bad_copies(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1903,6 +1964,98 @@ mod tests {
             let disabled = mix(p.bg, p.fg, v.disabled_alpha);
             assert!(contrast(disabled, p.bg) >= 3.0, "{name}: disabled text {:.2}", contrast(disabled, p.bg));
         }
+    }
+
+    /// The egui colours `visuals` sets beyond the palette: weak text and hints, warning and error
+    /// text, links on every surface, inline code, the text cursor, the open combo box, the scroll
+    /// bar handle and the outline that marks a text field.
+    #[test]
+    fn egui_visuals_stay_readable() {
+        let mut fails = Vec::new();
+        let mut need = |name: &str, what: &str, a: Color32, b: Color32, min: f32| {
+            let r = contrast(a, b);
+            if r < min {
+                fails.push(format!("{name}: {what} is {r:.2}, needs {min}"));
+            }
+        };
+        let s = scroll_style();
+        for (name, p) in palettes() {
+            let v = visuals(&p);
+            for (sname, surface) in [("bg", p.bg), ("bg2", p.bg2), ("panel", p.panel)] {
+                need(&name, &format!("weak text on {sname}"), v.weak_text_color(), surface, 4.5);
+                need(&name, &format!("warning on {sname}"), v.warn_fg_color, surface, 4.5);
+                need(&name, &format!("error on {sname}"), v.error_fg_color, surface, 4.5);
+                need(&name, &format!("link on {sname}"), v.hyperlink_color, surface, 4.5);
+            }
+            need(&name, "weak text on buttons", v.weak_text_color(), p.bg3, 4.5);
+            need(&name, "code text", p.fg, v.code.bg_color, 4.5);
+            need(&name, "text cursor", v.text_cursor.stroke.color, v.text_edit_bg_color(), 3.0);
+            need(&name, "open combo text", v.widgets.open.fg_stroke.color, v.widgets.open.bg_fill, 4.5);
+            // Hints stay fainter than the text they hint at.
+            assert!(contrast(v.weak_text_color(), p.bg) < contrast(p.fg, p.bg), "{name}");
+            // The scroll handle is the text colour at an opacity over the background: visible while
+            // the pointer is over the area, clear (3:1) once it is on the bar.
+            need(&name, "scroll handle", mix(p.bg, p.fg, s.active_handle_opacity), p.bg, 1.9);
+            need(&name, "scroll handle (hovered)", mix(p.bg, p.fg, s.interact_handle_opacity), p.bg, 3.0);
+            // Field and button outlines are soft by design but must not vanish.
+            need(&name, "field outline", v.widgets.inactive.bg_stroke.color, v.text_edit_bg_color(), 1.4);
+            need(&name, "hovered outline", v.widgets.hovered.bg_stroke.color, p.bg, 1.8);
+            // Warning and error text stay a warm hue (red over blue) after being made readable.
+            for c in [v.warn_fg_color, v.error_fg_color] {
+                assert!(c.r() > c.b(), "{name}: {c:?} lost its hue");
+            }
+        }
+        assert!(fails.is_empty(), "contrast too low:\n{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn customized_backgrounds_keep_text_readable() {
+        // A spread of backgrounds from black to white, greys and saturated colours.
+        let mut bgs: Vec<u32> = (0..=255u32).step_by(17).map(|g| g * 0x010101).collect();
+        bgs.extend([0xc06060, 0x2f6fe4, 0x1f8a5b, 0xffe14d, 0x7c5cff, 0xff8800, 0x00ff00, 0x0000ff, 0xff0000, 0x336699]);
+        for v in bgs {
+            let c = hex(v);
+            let p = customize(PRESETS[0], Some([c.r(), c.g(), c.b()]), None);
+            // Light or dark: whichever text reads better.
+            assert_eq!(p.dark, contrast(DARK_FG.0, c) > contrast(LIGHT_FG.0, c), "{}", to_hex(c));
+            assert!(contrast(p.fg, p.bg) >= 4.5, "{}: text {:.2}", to_hex(c), contrast(p.fg, p.bg));
+            assert!(contrast(p.fg2, p.bg) >= 4.5, "{}: secondary {:.2}", to_hex(c), contrast(p.fg2, p.bg));
+            assert!(contrast(p.fg3, p.bg) >= 3.0, "{}: hints {:.2}", to_hex(c), contrast(p.fg3, p.bg));
+        }
+        // Clearly light or dark backgrounds keep the presets' own text colours.
+        for (v, fg) in [(0xffffff, LIGHT_FG), (0xf0f0f0, LIGHT_FG), (0x101010, DARK_FG), (0x20242a, DARK_FG)] {
+            let c = hex(v);
+            let p = customize(PRESETS[0], Some([c.r(), c.g(), c.b()]), None);
+            assert_eq!((p.fg, p.fg2, p.fg3), fg, "{v:06x}");
+            assert!(contrast_issues(&p).is_empty(), "{v:06x}: {:?}", contrast_issues(&p).iter().map(|(c, r)| format!("{} {r:.2}", c.key)).collect::<Vec<_>>());
+        }
+        // Only the accent: the background and text are the preset's.
+        let p = customize(PRESETS[5], None, Some([0xff, 0x88, 0x00]));
+        assert_eq!((p.bg, p.fg, p.dark), (PRESETS[5].bg, PRESETS[5].fg, true));
+        assert_eq!(p.accent, hex(0xff8800));
+    }
+
+    #[test]
+    fn custom_theme_text_decides_light_or_dark() {
+        // White text on a mid grey that `customize` alone would call light.
+        let p = palette_of(&theme("Slate", 0x8a8a8a, 0x909090, 0xffffff, 0x9a9a9a, 0x2f6fe4));
+        assert!(p.dark);
+        assert!(luminance(p.bg3) > luminance(p.bg2), "bg3 steps toward the text");
+        // Dark text on the same grey is light.
+        let p = palette_of(&theme("Slate2", 0x8a8a8a, 0x909090, 0x101010, 0x9a9a9a, 0x2f6fe4));
+        assert!(!p.dark);
+        assert!(luminance(p.bg3) < luminance(p.bg2));
+    }
+
+    #[test]
+    fn readable_on_meets_every_background() {
+        let bgs = [hex(0xffffff), hex(0xf3f4f6), hex(0xe9ebee)];
+        let c = readable_on(hex(0x2f6fe4), &bgs, LIGHT_FG.0, 4.5);
+        assert!(bgs.iter().all(|b| contrast(c, *b) >= 4.5));
+        // The smallest step: one step less fails on at least one background.
+        assert_eq!(readable_on(c, &bgs, LIGHT_FG.0, 4.5), c);
+        assert_eq!(readable(hex(0x2f6fe4), bgs[0], LIGHT_FG.0, 4.5), readable_on(hex(0x2f6fe4), &bgs[..1], LIGHT_FG.0, 4.5));
+        assert_eq!(readable_on(hex(0x2f6fe4), &[], LIGHT_FG.0, 4.5), hex(0x2f6fe4));
     }
 
     #[test]
