@@ -1,0 +1,1 @@
+("Tab đã đóng gần đây", "Recently closed tabs"),

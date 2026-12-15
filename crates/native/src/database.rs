@@ -440,6 +440,11 @@ impl Edit {
     fn clear(&mut self) {
         *self = Edit::default();
     }
+    /// What closing the tab would lose: the changes, or at least the cell still being typed in
+    /// (not a change yet: Ctrl+W while typing would drop it without a word).
+    fn unsaved(&self) -> usize {
+        self.count().max(usize::from(self.editing.is_some()))
+    }
 }
 
 /// Primary key columns: from the data page, else from the table structure.
@@ -1733,6 +1738,8 @@ impl Database {
                 self.confirm_del = None;
                 self.del_reqs.push((name.clone(), backend::call(ctx, "DELETE", &format!("strata:/connections/{}", enc(&id)), None)));
                 self.nodes.remove(&id);
+                // Tab indices shift: a pending close question would point to another tab.
+                self.close_ask = None;
                 self.tabs.retain(|t| t.conn != id);
                 self.active = self.active.min(self.tabs.len().saturating_sub(1));
                 self.conns.retain(|c| c["id"] != id.as_str());
@@ -1755,6 +1762,13 @@ impl Database {
             self.active -= 1;
         }
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        // Not onto a tab that is in its own window (the main view would only point to it).
+        if self.tabs.get(self.active).is_some_and(|t| t.popped.is_some()) {
+            let popped: Vec<bool> = self.tabs.iter().map(|t| t.popped.is_some()).collect();
+            if let Some(j) = step_shown(&popped, self.active, false) {
+                self.active = j;
+            }
+        }
     }
 
     /// Ctrl+Shift+T: opens again the last closed query tab whose connection still exists.
@@ -1771,15 +1785,30 @@ impl Database {
         kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Không có tab truy vấn nào vừa đóng để mở lại"));
     }
 
+    /// Opens again the closed query tab `k` of `self.closed` (from the "recently closed" menu).
+    fn reopen_at(&mut self, k: usize) {
+        if k >= self.closed.len() {
+            return;
+        }
+        let b = self.closed.remove(k);
+        if self.conn(&b.conn).is_none() {
+            return;
+        }
+        self.open_sql(&b.conn, b.db, b.sql);
+        if let Some(t) = self.tabs.last_mut().filter(|_| !b.title.trim().is_empty()) {
+            t.title = b.title;
+        }
+    }
+
     /// Asks before a tab with unsaved row edits is closed (they would be lost).
     fn close_ask_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(i) = self.close_ask else { return };
-        let Some(t) = self.tabs.get(i).filter(|t| t.edit.count() > 0) else {
+        let Some(t) = self.tabs.get(i).filter(|t| t.edit.unsaved() > 0) else {
             // Saved or discarded meanwhile (or gone): nothing to ask.
             self.close_ask = None;
             return;
         };
-        let (title, n) = (t.title.clone(), t.edit.count());
+        let (title, n) = (t.title.clone(), t.edit.unsaved());
         let mut answer = None;
         let m = egui::Modal::new(egui::Id::NULL.with("db-close-tab")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(440.0);
@@ -1821,12 +1850,16 @@ impl Database {
             let first = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string);
             let mut new_conn = false;
             let mut new_query = false;
+            let mut reopen = false;
+            // Every tab was closed in this run: a way back to the last query, as Ctrl+Shift+T.
+            let can_reopen = !self.closed.is_empty();
             kit::empty_state(ui, p, "database", welcome_title(p), crate::i18n::t("MySQL, PostgreSQL, SQLite, MongoDB, Redis và Elasticsearch. Mở một bảng từ cây bên trái, hoặc bắt đầu một truy vấn."), |ui| {
-                ui.horizontal(|ui| {
-                    let w = 290.0;
+                ui.horizontal_wrapped(|ui| {
+                    let w = if can_reopen { 470.0 } else { 290.0 };
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                     new_conn = ui.add(kit::primary(format!("+  {}", crate::i18n::t("Kết nối mới")), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked();
                     new_query = first.is_some() && kit::btn(ui, p, "file", crate::i18n::t("Truy vấn mới")).clicked();
+                    reopen = can_reopen && kit::btn(ui, p, "history", crate::i18n::t("Mở lại tab vừa đóng")).on_hover_text("Ctrl+Shift+T").clicked();
                 });
                 ui.add_space(22.0);
                 // Wrapped: in a narrow view the third card went off the right edge.
@@ -1860,6 +1893,9 @@ impl Database {
                     self.new_query(&c, None);
                 }
             }
+            if reopen {
+                self.reopen_closed(ctx);
+            }
             return;
         }
         let mut close = None;
@@ -1870,6 +1906,9 @@ impl Database {
         let mut pop: Option<(usize, bool)> = None;
         let mut reopen = false;
         let can_reopen = !self.closed.is_empty();
+        // The "recently closed" submenu: (index in `closed`, label, SQL on hover), newest first.
+        let recent = closed_menu(&self.closed, |c| self.conn(c).is_some(), 10);
+        let mut reopen_k: Option<usize> = None;
         // Ctrl+T new query tab (on the active tab's connection), Ctrl+W close, Ctrl+Tab next.
         let (new_tab, close_tab, next_tab, prev_tab) = if asking { (false, false, false, false) } else { ctx.input_mut(|i| {
             let ct = i.consume_key(egui::Modifiers::COMMAND, egui::Key::T);
@@ -1982,6 +2021,16 @@ impl Database {
                                 reopen = true;
                                 ui.close();
                             }
+                            if recent.len() > 1 {
+                                ui.menu_button(crate::i18n::t("Tab đã đóng gần đây"), |ui| {
+                                    for (k, label, sql) in &recent {
+                                        if ui.button(label).on_hover_text(RichText::new(sql).monospace().size(12.0)).clicked() {
+                                            reopen_k = Some(*k);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
                         });
                         if on && can_pop && !popped && kit::icon_btn(ui, p, "external", crate::i18n::t("Mở trong cửa sổ riêng")).clicked() {
                             pop = Some((i, true));
@@ -1995,6 +2044,10 @@ impl Database {
         });
         if reopen {
             self.reopen_closed(ctx);
+            return;
+        }
+        if let Some(k) = reopen_k {
+            self.reopen_at(k);
             return;
         }
         match pop {
@@ -2022,7 +2075,7 @@ impl Database {
         if let Some(i) = close_others {
             // Tabs with unsaved row edits, and tabs in their own window, stay open.
             let keep = self.tabs.remove(i);
-            let (stay, gone): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs).into_iter().partition(|t| t.edit.count() > 0 || t.popped.is_some());
+            let (stay, gone): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs).into_iter().partition(|t| t.edit.unsaved() > 0 || t.popped.is_some());
             for t in &gone {
                 if let Some(b) = closed_buffer(t) {
                     push_closed(&mut self.closed, b);
@@ -2035,7 +2088,7 @@ impl Database {
         }
         if let Some(i) = close_right {
             // As "close the others": tabs with unsaved row edits or in their own window stay.
-            let stay: Vec<bool> = self.tabs.iter().map(|t| t.edit.count() > 0 || t.popped.is_some()).collect();
+            let stay: Vec<bool> = self.tabs.iter().map(|t| t.edit.unsaved() > 0 || t.popped.is_some()).collect();
             let (gone, active) = close_right_plan(&stay, i, self.active);
             let mut kept = vec![];
             for (t, g) in std::mem::take(&mut self.tabs).into_iter().zip(gone) {
@@ -2051,7 +2104,7 @@ impl Database {
         }
         if let Some(i) = close {
             // Unsaved row edits (from any way of closing: Ctrl+W, ×, middle click, the menu) ask first.
-            if self.tabs[i].edit.count() > 0 {
+            if self.tabs[i].edit.unsaved() > 0 {
                 self.close_ask = Some(i);
             } else {
                 self.close_tab(i);
@@ -3941,6 +3994,24 @@ fn close_right_plan(stay: &[bool], i: usize, active: usize) -> (Vec<bool>, usize
     (gone, active)
 }
 
+/// The "recently closed" menu: at most `max` closed tabs whose connection still exists (`live`),
+/// newest first, as (index in `list`, label, SQL for the hover). The label is the tab's name, else
+/// the first line of its SQL, cut to 48 characters.
+fn closed_menu(list: &[crate::dbx::Buffer], live: impl Fn(&str) -> bool, max: usize) -> Vec<(usize, String, String)> {
+    list.iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, b)| live(&b.conn))
+        .take(max)
+        .map(|(k, b)| {
+            let name = b.title.trim();
+            let name = if name.is_empty() { b.sql.trim().lines().next().unwrap_or("").trim() } else { name };
+            let label = if name.chars().count() > 48 { format!("{}…", name.chars().take(47).collect::<String>()) } else { name.to_string() };
+            (k, label, short_sql(&b.sql))
+        })
+        .collect()
+}
+
 /// The next tab after `from` (or before it, `fwd` false), wrapping, that is not in its own
 /// window: `from` itself when it is the only one, `None` when every tab is popped out.
 fn step_shown(popped: &[bool], from: usize, fwd: bool) -> Option<usize> {
@@ -4866,7 +4937,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     }
     if let Some(ci) = col_in {
         let e = edit.as_ref().map(|e| &*e.0);
-        let vals: Vec<Value> = (0..total).map(|r| shown_value(rows, e, r, ci)).collect();
+        // Rows marked for deletion are left out.
+        let vals: Vec<Value> = (0..total).filter(|r| !e.is_some_and(|e| e.deletes.contains(r))).map(|r| shown_value(rows, e, r, ci)).collect();
         let (text, n) = in_list(&vals);
         if n == 0 {
             kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Cột không có giá trị nào khác NULL"));
@@ -5662,6 +5734,39 @@ mod tests {
         e.inserts.push(vec![Some(json!(2)), Some(json!(3))]);
         let ch = build_changes(&rs, &["id".to_string()], &e);
         assert_eq!(ch, vec![json!({ "op": "insert", "values": { "id": 2 } })]);
+    }
+
+    #[test]
+    fn recently_closed_menu() {
+        let buf = |conn: &str, title: &str, sql: &str| crate::dbx::Buffer { conn: conn.into(), db: None, title: title.into(), sql: sql.into() };
+        let long = "Truy vấn đơn hàng của khách ở Hà Nội và Thành phố Hồ Chí Minh năm nay";
+        let list = vec![buf("c1", "Đầu tiên", "select 1"), buf("gone", "Mất kết nối", "select 2"), buf("c1", "  ", "\n  select *\nfrom t"), buf("c2", long, "select 4")];
+        let m = closed_menu(&list, |c| c != "gone", 10);
+        // Newest first, the tab on a deleted connection left out, indices into `list`.
+        assert_eq!(m.iter().map(|x| x.0).collect::<Vec<_>>(), vec![3, 2, 0]);
+        // A long Vietnamese name is cut on a character, not a byte.
+        assert_eq!(m[0].1.chars().count(), 48);
+        assert!(m[0].1.ends_with('…') && m[0].1.starts_with("Truy vấn đơn hàng"));
+        // No name: the first line of the SQL.
+        assert_eq!(m[1].1, "select *");
+        assert_eq!(m[1].2, "select *\nfrom t");
+        assert_eq!(m[2].1, "Đầu tiên");
+        assert_eq!(closed_menu(&list, |_| true, 2).iter().map(|x| x.0).collect::<Vec<_>>(), vec![3, 2]);
+        assert!(closed_menu(&[], |_| true, 5).is_empty());
+    }
+
+    #[test]
+    fn unsaved_counts_the_cell_being_typed() {
+        let mut e = Edit::default();
+        assert_eq!(e.unsaved(), 0);
+        e.editing = Some((0, 1, "Lê".into(), true));
+        assert_eq!(e.unsaved(), 1);
+        e.cells.insert((0, 1), json!("x"));
+        e.cells.insert((2, 0), json!("y"));
+        // Never more than the changes when they already include the row being typed in.
+        assert_eq!(e.unsaved(), e.count());
+        e.editing = None;
+        assert_eq!(e.unsaved(), 2);
     }
 
     #[test]
