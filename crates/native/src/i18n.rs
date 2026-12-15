@@ -8253,6 +8253,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mở chuỗi JSON lồng", "Expand nested JSON strings"),
             ("Chuỗi có nội dung là đối tượng hoặc mảng JSON được thay bằng chính giá trị đó, ở mọi cấp (có thể hoàn tác)", "Strings whose content is a JSON object or array are replaced by that value, at every level (can be undone)"),
             ("YAML dạng khối; chuỗi được đặt trong nháy khi có thể bị đọc thành số, true/false hoặc null.", "Block-style YAML; strings are quoted when they could read as a number, true/false or null."),
+            ("SHUTDOWN dừng máy chủ", "SHUTDOWN stops the server"),
+            ("File JSON phải là một mảng các object (hoặc mỗi dòng một object)", "The JSON file must be an array of objects (or one object per line)"),
         ])
     })
 }
