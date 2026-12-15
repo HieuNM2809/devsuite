@@ -1317,6 +1317,8 @@ impl State {
     /// Puts back what a side held before; what it holds now becomes the step to redo.
     fn undo_side(&mut self, right: bool) {
         let Some(old) = self.undo[right as usize].take() else { return };
+        // The slot now holds the redo step: Ctrl+Z after a copied change must not "undo" again.
+        self.last_apply = None;
         let now = std::mem::replace(self.side_mut(right), old);
         if !now.text.is_empty() {
             self.undo[right as usize] = Some(now);
@@ -1914,6 +1916,9 @@ impl State {
             ui.spacing_mut().item_spacing.x = 6.0;
             let side = if right { &self.right } else { &self.left };
             let title = if right { t("Văn bản mới (phải)") } else { t("Văn bản gốc (trái)") };
+            // A narrow editor (side by side in a small window): icon-only buttons, so the title
+            // and up to five buttons stay on one line instead of drawing over each other.
+            let compact = full.width() < 440.0;
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0).color(p.fg));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let r = ui.add_enabled_ui(!side.text.is_empty(), |ui| kit::icon_btn(ui, p, "x", t("Xoá (có thể hoàn tác)"))).inner;
@@ -1922,10 +1927,13 @@ impl State {
                     undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm lần nữa để làm lại)")).clicked();
                 }
                 if side.path.is_some() && side.edited {
-                    save = kit::btn(ui, p, "save", t("Lưu")).on_hover_text(t("Ghi đè nội dung đã sửa lên tệp trên đĩa")).clicked();
+                    let r = if compact { kit::btn(ui, p, "save", "") } else { kit::btn(ui, p, "save", t("Lưu")) };
+                    save = r.on_hover_text(t("Ghi đè nội dung đã sửa lên tệp trên đĩa")).clicked();
                 }
-                paste = kit::btn(ui, p, "", t("Dán")).on_hover_text(t("Dán từ bộ nhớ tạm, thay nội dung hiện có")).clicked();
-                open = kit::btn(ui, p, "folder", t("Mở tệp…")).clicked();
+                let r = if compact { kit::btn(ui, p, "import", "") } else { kit::btn(ui, p, "", t("Dán")) };
+                paste = r.on_hover_text(t("Dán từ bộ nhớ tạm, thay nội dung hiện có")).clicked();
+                let r = if compact { kit::btn(ui, p, "folder", "").on_hover_text(t("Mở tệp…")) } else { kit::btn(ui, p, "folder", t("Mở tệp…")) };
+                open = r.clicked();
                 let info = if side.text.is_empty() { String::new() } else { tf(format!("{} dòng", side.lines())) };
                 let room = (ui.available_width() - 8.0).max(0.0);
                 let label = if side.name.is_empty() { info } else { format!("{} · {}", side.name, info) };
