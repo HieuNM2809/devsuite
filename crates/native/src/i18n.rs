@@ -8263,6 +8263,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mã trong khối ``` kèm tên ngôn ngữ, để dán vào chat, issue hoặc tài liệu", "The code in a ``` block with its language name, to paste into a chat, an issue or a document"),
             ("Sao chép mã (Ctrl+Enter); chuột phải: dạng khối Markdown", "Copy the code (Ctrl+Enter); right-click: as a Markdown block"),
             ("Đã sao chép \"{}\" dạng khối Markdown", "Copied \"{}\" as a Markdown block"),
+            ("Đang mở trong cửa sổ riêng", "Open in its own window"),
         ])
     })
 }
