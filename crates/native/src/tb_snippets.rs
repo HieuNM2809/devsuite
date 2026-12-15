@@ -502,6 +502,39 @@ pub fn preview_line<'a>(code: &'a str, query: &str) -> &'a str {
     lines().next().unwrap_or("")
 }
 
+/// The info string of a Markdown code fence for a snippet's language ("" for plain text): the
+/// names chats and code hosts highlight, a language this page does not know as written.
+pub fn fence_tag(lang: &str) -> String {
+    let l = lang_of(lang);
+    let tag = match l {
+        Lang::Plain if !lang.trim().eq_ignore_ascii_case(Lang::Plain.name()) => return lang.trim().to_lowercase().replace(|c: char| c.is_whitespace() || c == '`', "-"),
+        Lang::Plain | Lang::Ignore => "",
+        Lang::Cpp => "cpp",
+        Lang::CSharp => "csharp",
+        Lang::Shell => "bash",
+        Lang::Batch => "bat",
+        Lang::Proto => "protobuf",
+        Lang::Nginx => "nginx",
+        Lang::Hcl => "hcl",
+        _ => return l.name().to_lowercase(),
+    };
+    tag.to_string()
+}
+
+/// A snippet as a fenced Markdown code block, to paste into a chat, an issue or a document. The
+/// fence is longer than any run of backticks in the code, so the code cannot close it.
+pub fn markdown_block(s: &Snippet) -> String {
+    let (mut run, mut longest) = (0usize, 0usize);
+    for c in s.code.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    let code = s.code.strip_suffix('\n').unwrap_or(&s.code);
+    let code = code.strip_suffix('\r').unwrap_or(code);
+    format!("{fence}{}\n{code}\n{fence}", fence_tag(&s.lang))
+}
+
 // ---------- JSON ----------
 
 pub fn to_json(list: &[Snippet]) -> String {
@@ -736,6 +769,8 @@ pub struct State {
     /// The snippet deleted last, its index and until when (egui time) the undo bar shows.
     undo: Option<(Snippet, usize, f64)>,
     hl: syntax::Cache,
+    /// Highlight versions, by (snippet id, library rev).
+    hl_ver: crate::tb_markdown::HlVersions<(u64, u64)>,
     fill: Option<FillForm>,
     /// Values typed in fill forms this session, by placeholder name.
     remembered: HashMap<String, String>,
@@ -773,6 +808,7 @@ impl Default for State {
             sent: false,
             undo: None,
             hl: syntax::Cache::default(),
+            hl_ver: Default::default(),
             fill: None,
             remembered: HashMap::new(),
             io: None,
@@ -856,12 +892,21 @@ impl State {
     fn refresh_view(&mut self) {
         let key = ViewKey { rev: self.rev, query: self.query.clone(), lang: self.lang_filter.clone(), tags: self.tag_filter.clone(), folder: self.folder_filter.clone(), sort: self.sort, fav_only: self.fav_only };
         if self.view_key.as_ref() != Some(&key) {
+            // The search or a filter changed (not only the library): a selected snippet they hide
+            // gives way to the first one listed, so Enter in the search copies what is shown.
+            let filters_moved = self.view_key.as_ref().is_some_and(|k| (&k.query, &k.lang, &k.tags, &k.folder, k.fav_only) != (&key.query, &key.lang, &key.tags, &key.folder, key.fav_only));
             self.view = filter_in(&self.snippets, &self.query, self.folder_filter.as_deref(), self.lang_filter.as_deref(), &self.tag_filter);
             if self.fav_only {
                 self.view.retain(|&i| self.snippets[i].favorite);
             }
             sort_view(&self.snippets, &mut self.view, self.sort);
             self.view_key = Some(key);
+            let shown = self.selected.is_some_and(|id| self.view.iter().any(|&v| self.snippets[v].id == id));
+            if filters_moved && !shown {
+                if let Some(&first) = self.view.first() {
+                    self.selected = Some(self.snippets[first].id);
+                }
+            }
         }
     }
 
@@ -873,6 +918,8 @@ impl State {
             tags: self.tag_filter.clone(),
             folder: self.folder_filter.clone().unwrap_or_default(),
             updated: now_ts(),
+            // Listed under the filters in use, the star one included.
+            favorite: self.fav_only,
             ..Default::default()
         };
         self.selected = Some(s.id);
@@ -955,6 +1002,15 @@ impl State {
             })
             .collect();
         self.fill = Some(FillForm { id, title: s.title.clone(), code: s.code.clone(), fields, focus: true });
+    }
+
+    /// Copies a snippet as a fenced Markdown code block (the code as written, placeholders kept).
+    fn copy_markdown(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(i) = self.index_of(id) else { return };
+        let s = &self.snippets[i];
+        ctx.copy_text(markdown_block(s));
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép \"{}\" dạng khối Markdown", display_title(&s.title))));
+        self.record_use(id);
     }
 
     /// The picker runs on its own thread, which repaints the page when it is done.
@@ -1403,6 +1459,7 @@ impl State {
         let scroll_to = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::NULL.with("tb-snip-scroll"))).unwrap_or(false);
         let mut pick = None;
         let mut copy = None;
+        let mut copy_md = None;
         // From a row's right-click menu: duplicate, star, delete (after asking).
         let (mut dup, mut fav, mut del) = (None, None, None);
         egui::ScrollArea::vertical().id_salt("tb-snip-scroll-area").auto_shrink(false).show(ui, |ui| {
@@ -1423,6 +1480,10 @@ impl State {
                 resp.context_menu(|ui| {
                     if ui.button(t("Sao chép")).clicked() {
                         copy = Some(id);
+                        ui.close();
+                    }
+                    if ui.button(t("Sao chép dạng khối Markdown")).on_hover_text(t("Mã trong khối ``` kèm tên ngôn ngữ, để dán vào chat, issue hoặc tài liệu")).clicked() {
+                        copy_md = Some(id);
                         ui.close();
                     }
                     if ui.button(t("Nhân bản (Ctrl+D)")).clicked() {
@@ -1448,6 +1509,9 @@ impl State {
         if let Some(id) = copy {
             self.copy(&ctx, id);
         }
+        if let Some(id) = copy_md {
+            self.copy_markdown(&ctx, id);
+        }
         let now = ui.input(|i| i.time);
         if let Some(id) = dup {
             self.duplicate(id, now);
@@ -1470,7 +1534,7 @@ impl State {
         let ctx = ui.ctx().clone();
         let id = self.snippets[i].id;
         let mut changed = false;
-        let (mut do_copy, mut do_dup, mut do_del, mut do_fav) = (false, false, false, false);
+        let (mut do_copy, mut do_dup, mut do_del, mut do_fav, mut do_md) = (false, false, false, false, false);
         if narrow {
             egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 0 }).show(ui, |ui| {
                 if kit::btn(ui, p, "chevron-left", t("Quay lại")).clicked() {
@@ -1503,7 +1567,14 @@ impl State {
                     do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản (Ctrl+D)")).clicked();
                     let fav = self.snippets[i].favorite;
                     do_fav = kit::icon_btn_on(ui, p, "star", if fav { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao — vào mục Yêu thích (Ctrl+Shift+S)") }, fav).clicked();
-                    do_copy = ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text(t("Sao chép mã (Ctrl+Enter)")).clicked();
+                    let cb = ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text(t("Sao chép mã (Ctrl+Enter); chuột phải: dạng khối Markdown"));
+                    do_copy = cb.clicked();
+                    cb.context_menu(|ui| {
+                        if ui.button(t("Sao chép dạng khối Markdown")).clicked() {
+                            do_md = true;
+                            ui.close();
+                        }
+                    });
                 });
             });
             ui.add_space(6.0);
@@ -1603,13 +1674,19 @@ impl State {
             let (query, mbg) = (self.query.clone(), match_bg(p));
             let hits = match_ranges(&self.snippets[i].code, &query).len();
             let hl = &mut self.hl;
+            let hv = &mut self.hl_ver;
+            let mut first = true;
+            let hv_key = (id, self.rev);
             let s = &mut self.snippets[i];
             egui::Frame::new().fill(if p.dark { p.bg2 } else { p.bg }).stroke(Stroke::new(1.0, p.border)).corner_radius(7).inner_margin(8).show(ui, |ui| {
                 ui.set_height(code_h - 16.0);
                 egui::ScrollArea::both().id_salt(("tb-snip-code", id)).auto_shrink(false).show(ui, |ui| {
                     let font = egui::FontId::monospace(13.0);
                     let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
-                        let mut job = hl.get(buf.as_str(), lang, dark, fg, &font);
+                        // The first layout of a frame sees the code at (id, rev); later ones follow
+                        // edits made inside the TextEdit.
+                        let ver = if std::mem::take(&mut first) { hv.at(hv_key) } else { hv.fresh() };
+                        let mut job = hl.get_versioned(ver, buf.as_str(), lang, dark, fg, &font);
                         job.wrap.max_width = f32::INFINITY;
                         if !query.trim().is_empty() {
                             let r = match_ranges(&job.text, &query);
@@ -1676,8 +1753,12 @@ impl State {
             self.snippets[i].updated = now_ts();
             self.touch(now);
         }
+        self.hl_ver.settle((id, self.rev));
         if do_copy {
             self.copy(&ctx, id);
+        }
+        if do_md {
+            self.copy_markdown(&ctx, id);
         }
         if do_dup {
             self.duplicate(id, now);
@@ -2252,5 +2333,43 @@ mod tests {
         assert_eq!(preview_line(code, "docker"), "second has Docker");
         assert_eq!(preview_line(code, "nothing"), "first line");
         assert_eq!(preview_line("", "x"), "");
+    }
+
+    #[test]
+    fn markdown_blocks_fence_the_code() {
+        assert_eq!(markdown_block(&snip(1, "a", "Shell", &[], "ls -la\n")), "```bash\nls -la\n```");
+        assert_eq!(markdown_block(&snip(1, "a", "Plain Text", &[], "x")), "```\nx\n```");
+        // Backticks in the code: a longer fence.
+        assert_eq!(markdown_block(&snip(1, "a", "Markdown", &[], "```js\nx\n```\r\n")), "````markdown\n```js\nx\n```\n````");
+        assert_eq!(fence_tag("C#"), "csharp");
+        assert_eq!(fence_tag("C++"), "cpp");
+        assert_eq!(fence_tag("Terraform / HCL"), "hcl");
+        assert_eq!(fence_tag("SQL"), "sql");
+        assert_eq!(fence_tag("Elixir Lang"), "elixir-lang", "an unknown language as written");
+        assert_eq!(fence_tag(""), "");
+    }
+
+    #[test]
+    fn a_filter_that_hides_the_selection_selects_the_first_match() {
+        // Nothing here marks the library dirty: dropping the state writes no file.
+        let mut st = State::default();
+        st.snippets = vec![snip(1, "alpha", "SQL", &[], "a"), snip(2, "beta", "SQL", &[], "b")];
+        st.selected = Some(1);
+        st.refresh_view();
+        assert_eq!(st.selected, Some(1));
+        st.query = "beta".into();
+        st.refresh_view();
+        assert_eq!(st.selected, Some(2), "Enter in the search copies what is listed");
+        // A change of the library alone (an edit that stops matching) keeps the selection.
+        st.snippets[1].title = "gamma".into();
+        st.snippets[1].code = "g".into();
+        st.rev += 1;
+        st.refresh_view();
+        assert!(st.view.is_empty());
+        assert_eq!(st.selected, Some(2));
+        // Nothing listed: the selection stays.
+        st.query = "zzz".into();
+        st.refresh_view();
+        assert_eq!(st.selected, Some(2));
     }
 }

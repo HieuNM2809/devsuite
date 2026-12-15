@@ -511,6 +511,51 @@ fn doc_title(text: &str, path: Option<&Path>) -> String {
         .unwrap_or_else(|| t("Tài liệu").to_string())
 }
 
+/// Versions for `syntax::Cache::get_versioned` from an edit counter `K`. A TextEdit's layouter
+/// sees the text as it was at the counter on its first call of a frame (`at`), and a newer text
+/// on each call after it (one per edit made inside the TextEdit, before the counter moves): those
+/// get a version never given before (`fresh`). Once the counter has moved, `settle` ties the
+/// last fresh version to it, so the next frame does not highlight the same text again.
+pub(crate) struct HlVersions<K> {
+    last: u64,
+    of: Option<K>,
+    fresh: bool,
+}
+
+impl<K> Default for HlVersions<K> {
+    fn default() -> Self {
+        HlVersions { last: 0, of: None, fresh: false }
+    }
+}
+
+impl<K: PartialEq + Copy> HlVersions<K> {
+    /// The version of the text as it is at `key`.
+    pub(crate) fn at(&mut self, key: K) -> u64 {
+        self.fresh = false;
+        if self.of != Some(key) {
+            self.last += 1;
+            self.of = Some(key);
+        }
+        self.last
+    }
+
+    /// A version no text had before.
+    pub(crate) fn fresh(&mut self) -> u64 {
+        self.last += 1;
+        self.of = None;
+        self.fresh = true;
+        self.last
+    }
+
+    /// The text laid out last (with a fresh version) is the text as it is at `key` now.
+    pub(crate) fn settle(&mut self, key: K) {
+        if self.fresh {
+            self.of = Some(key);
+            self.fresh = false;
+        }
+    }
+}
+
 fn hash_of(s: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
@@ -1183,6 +1228,22 @@ pub fn duplicate_lines(text: &str, sel: (usize, usize), up: bool) -> Edited {
     edited(out, a + d, b + d)
 }
 
+/// Ctrl+Shift+K: deletes the lines the selection touches (with their line break); the cursor
+/// goes to the start of the line that moves up, or of the line above when the last line went.
+/// None for an empty text.
+pub fn delete_lines(text: &str, sel: (usize, usize)) -> Option<Edited> {
+    if text.is_empty() {
+        return None;
+    }
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let (start, end) = line_span(text, a, b);
+    let last = end >= text.len();
+    let (cut_a, cut_b) = if !last { (start, end + 1) } else { (start.saturating_sub(1), end) };
+    let out = format!("{}{}", &text[..cut_a], &text[cut_b..]);
+    let at = if last { out[..cut_a].rfind('\n').map_or(0, |i| i + 1) } else { start };
+    Some(edited(out, at, at))
+}
+
 /// Which items of a status bar stay when they do not all fit in `room`: each takes its width
 /// plus `gap`; items are dropped lowest `prio` first (the earlier of equals first) until the rest
 /// fit. Items with priority 255 always stay.
@@ -1547,6 +1608,8 @@ pub struct State {
     sel_key: (u64, (usize, usize)),
     images: crate::preview::Images,
     hl: crate::syntax::Cache,
+    /// Highlight versions, by text gen.
+    hl_ver: HlVersions<u64>,
     galley: Option<(u64, Arc<egui::Galley>)>,
     last_galley: Option<Arc<egui::Galley>>,
     // Scroll sync: the last offsets seen and the offsets to apply next frame.
@@ -1658,6 +1721,7 @@ impl State {
             sel_key: (u64::MAX, (0, 0)),
             images: Default::default(),
             hl: Default::default(),
+            hl_ver: HlVersions::default(),
             galley: None,
             last_galley: None,
             ed_off: 0.0,
@@ -2436,6 +2500,12 @@ impl State {
                 }
             }
         }
+        // Ctrl+Shift+K deletes the selected lines (before Ctrl+K, which would match it too).
+        if ctx.input_mut(|i| i.consume_shortcut(&sc(cs, Key::K))) {
+            if let Some(e) = delete_lines(&self.text, self.sel) {
+                self.apply(ctx, e, now);
+            }
+        }
         let keys: [(Modifiers, Key, Fmt); 8] = [
             (Modifiers::COMMAND, Key::B, Fmt::Bold),
             (Modifiers::COMMAND, Key::I, Fmt::Italic),
@@ -2919,6 +2989,9 @@ impl State {
         }
         let avail = ui.available_size();
         let hl = &mut self.hl;
+        let hv = &mut self.hl_ver;
+        let gen = self.gen;
+        let mut first = true;
         let cache = &mut self.galley;
         let find = if self.find.open && !self.find.query.is_empty() { Some((self.find.query.clone(), self.find.case, self.sel)) } else { None };
         let (mark_bg, mark_cur) = if dark {
@@ -2928,15 +3001,19 @@ impl State {
         };
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<egui::Galley> {
             let s = buf.as_str();
+            // The first call of a frame sees the text at `gen`; later ones follow edits made
+            // inside the TextEdit. The version stands for the text, so it is not hashed (a full
+            // pass over a large document every frame).
+            let ver = if std::mem::take(&mut first) { hv.at(gen) } else { hv.fresh() };
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (s, dark, fg.to_array(), wrap.to_bits(), &find).hash(&mut h);
+            (ver, s.len(), dark, fg.to_array(), wrap.to_bits(), &find).hash(&mut h);
             let key = h.finish();
             if let Some((k, g)) = cache.as_ref() {
                 if *k == key {
                     return g.clone();
                 }
             }
-            let mut job = hl.get(s, crate::syntax::Lang::Markdown, dark, fg, &font);
+            let mut job = hl.get_versioned(ver, s, crate::syntax::Lang::Markdown, dark, fg, &font);
             job.wrap.max_width = wrap;
             if let Some((q, case, sel)) = &find {
                 // Matches of the text being laid out (it can be newer than the last refresh).
@@ -2965,6 +3042,7 @@ impl State {
         if te.response.response.changed() {
             self.changed(now);
         }
+        self.hl_ver.settle(self.gen);
         if let Some(r) = te.cursor_range {
             self.sel = (r.secondary.index.0.min(r.primary.index.0), r.secondary.index.0.max(r.primary.index.0));
             let key = (self.gen, r.primary.index.0);
@@ -3288,6 +3366,7 @@ fn shortcuts_help() -> String {
         t("Tab / Shift+Tab: thụt vào / lùi ra các dòng đang chọn hoặc mục danh sách"),
         t("Alt+↑ / Alt+↓: chuyển các dòng đang chọn lên / xuống"),
         t("Alt+Shift+↑ / Alt+Shift+↓: nhân đôi các dòng đang chọn"),
+        t("Ctrl+Shift+K: xoá các dòng đang chọn"),
         t("Ctrl+Enter: đánh dấu xong / chưa xong các việc đang chọn"),
         t("Enter sau ``` mở khối mã: tự thêm ``` đóng khối"),
         t("Dán các ô từ Excel / Google Sheets: tạo bảng Markdown"),
@@ -3991,5 +4070,44 @@ mod tests {
         assert_eq!(fit_items(&w, &pr, 10.0, 50.0), [true, false, false]);
         assert_eq!(fit_items(&w, &pr, 10.0, 10.0), [true, false, false], "255 always stays");
         assert_eq!(fit_items(&[10.0, 10.0, 10.0], &[1, 1, 255], 0.0, 25.0), [false, true, true]);
+    }
+
+    #[test]
+    fn ctrl_shift_k_deletes_lines() {
+        let e = delete_lines("a\nb\nc", (2, 2)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("a\nc", (2, 2)));
+        let e = delete_lines("a\nb\nc", (4, 4)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("a\nb", (2, 2)), "the last line: cursor on the line above");
+        let e = delete_lines("a\nb\nc", (0, 3)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("c", (0, 0)));
+        let e = delete_lines("a\nb\nc", (0, 2)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("b\nc", (0, 0)), "a selection ending at a line start leaves that line");
+        let e = delete_lines("đ\nê", (1, 1)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("ê", (0, 0)));
+        let e = delete_lines("only", (2, 2)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("", (0, 0)));
+        let e = delete_lines("a\n", (2, 2)).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("a", (0, 0)));
+        assert_eq!(delete_lines("", (0, 0)), None);
+    }
+
+    #[test]
+    fn highlight_versions_follow_edits() {
+        let mut v = HlVersions::<u64>::default();
+        // Frames with no edit keep one version.
+        assert_eq!(v.at(1), 1);
+        assert_eq!(v.at(1), 1);
+        // An edit inside the TextEdit: a fresh version, tied to the new gen afterwards.
+        assert_eq!(v.fresh(), 2);
+        v.settle(2);
+        assert_eq!(v.at(2), 2);
+        // An edit from outside (new gen, no layout in between): a new version.
+        assert_eq!(v.at(3), 3);
+        // A fresh version not settled is never reused.
+        assert_eq!(v.fresh(), 4);
+        assert_eq!(v.at(3), 5);
+        // `settle` without a fresh version since `at` changes nothing.
+        v.settle(9);
+        assert_eq!(v.at(3), 5);
     }
 }
