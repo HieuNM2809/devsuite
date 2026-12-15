@@ -8118,6 +8118,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hiện trong ô soạn thảo", "Show in editor"),
             ("Xem trong cây", "Show in tree"),
             ("Nội dung đã đổi hoặc đang có lỗi: không tìm được vị trí trong ô soạn thảo", "The content changed or has an error: cannot find the place in the editor"),
+            ("Document trước (↑)", "Previous document (↑)"),
+            ("Document sau (↓)", "Next document (↓)"),
+            ("Sao chép danh sách đang hiện (TSV, dán được vào Excel)", "Copy the shown list (TSV, pastes into Excel)"),
+            ("Đã sao chép {} index", "Copied {} indices"),
+            ("Mỗi từ phải có trong biểu thức hoặc kết quả", "Every word must appear in the expression or the result"),
+            ("Không có phép tính nào khớp bộ lọc.", "No calculation matches the filter."),
+            ("Đổi chiều: đổi kết quả ngược về đơn vị ban đầu", "Reverse: convert the result back to the original unit"),
+            ("Dấu [ chưa đóng", "Unclosed ["),
+            ("Tệp không phải văn bản UTF-8 hoặc UTF-16", "File is not UTF-8 or UTF-16 text"),
+            ("Bỏ ngắt dòng (Alt+Z)", "Unwrap lines (Alt+Z)"),
+            ("Ngắt dòng dài theo bề rộng khung (Alt+Z)", "Wrap long lines to the panel width (Alt+Z)"),
         ])
     })
 }
