@@ -843,6 +843,13 @@ mod win {
         matches!(code, 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF | 0xE2)
     }
 
+    /// Keys that end the word being typed: blanks, punctuation (the numpad and the extra key of
+    /// ISO keyboards too), and the top-row digits with Shift (! @ # …). A digit without Shift
+    /// glues ("ko1", "vn2024" are codes).
+    fn ends_word(code: u16, shift: bool) -> bool {
+        matches!(code, 0x20 | 0x0D | 0x09 | 0x6A..=0x6F | 0xBA..=0xDF | 0xE2) || ((0x30..=0x39).contains(&code) && shift)
+    }
+
     /// The character a key that ends a word types, as far as sentences go (US layout): . ! ?,
     /// blanks, a new line, closing quotes and brackets; anything else (arrows too) is `x`.
     fn sentence_char(code: u16, shift: bool) -> char {
@@ -1091,8 +1098,7 @@ mod win {
             return false;
         }
         // End of a word: expand an abbreviation, then type the key again after it.
-        // A digit without Shift glues ("ko1", "vn2024" are codes); with Shift it is ! ( ) and the like.
-        let ends = matches!(vk, VK_SPACE | VK_RETURN | VK_TAB) || (0xBA..=0xDF).contains(&code) || (is_digit && shift);
+        let ends = ends_word(code, shift);
         let glued = std::mem::replace(&mut s.glued, types_char(code));
         s.sentence = vnengine::next_sentence(s.sentence, sentence_char(code, shift));
         if ends && s.cfg.macros_on && !glued {
@@ -1496,6 +1502,18 @@ mod win {
         }
 
         #[test]
+        fn keys_that_end_a_word() {
+            // Space, Enter, Tab, punctuation, the numpad signs, the ISO key, Shift+digit.
+            for (code, shift) in [(0x20u16, false), (0x0D, false), (0x09, false), (0xBE, false), (0xBC, true), (0xDE, false), (0x6E, false), (0x6D, false), (0x6A, false), (0xE2, false), (0x31, true), (0x30, true)] {
+                assert!(ends_word(code, shift), "{code:#x} {shift}");
+            }
+            // Letters, digits without Shift (they glue), numpad digits, arrows, Esc, Backspace.
+            for (code, shift) in [(0x41u16, false), (0x5A, true), (0x31, false), (0x39, false), (0x60, false), (0x69, false), (0x25, false), (0x1B, false), (0x08, false)] {
+                assert!(!ends_word(code, shift), "{code:#x} {shift}");
+            }
+        }
+
+        #[test]
         fn keys_that_type_a_character_glue_the_next_word() {
             for code in [0x30u16, 0x39, 0x41, 0x5A, 0x60, 0x6E, 0x6F, 0xBA, 0xBE, 0xBF, 0xC0, 0xDB, 0xDE, 0xE2] {
                 assert!(types_char(code), "{code:#x}");
@@ -1515,6 +1533,10 @@ pub struct VietkeyTab {
     /// Another input method found running, and when that was checked.
     other: Option<String>,
     other_at: Option<f64>,
+    /// The look for another input method runs on its own thread (it lists every process): its
+    /// answer, and whether one answer came yet (nothing is started before it).
+    other_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    other_known: bool,
     /// Stopped by the user: not started again until they press Start.
     stopped: bool,
     try_text: String,
@@ -1538,6 +1560,29 @@ pub struct VietkeyTab {
     focus_search: bool,
     /// An abbreviation file read and shown before it is taken in.
     import: Option<ImportPreview>,
+    /// The last deletion of abbreviations, for Undo: the list before it, the list right after
+    /// it (Undo is offered only while the list is still that), how many went, and when.
+    undo_macros: Option<MacroUndo>,
+    /// The simulation of the last frame: its input, the settings and the minute it was made in
+    /// (for {time}), and the result. Not worked out again on every frame.
+    sim_cache: Option<(String, Config, i64, String)>,
+}
+
+/// How long Undo is offered after abbreviations are deleted (seconds).
+const UNDO_SECS: f64 = 20.0;
+
+/// Abbreviations deleted a moment ago, which Undo puts back.
+struct MacroUndo {
+    before: Vec<(String, String)>,
+    after: Vec<(String, String)>,
+    count: usize,
+    at: f64,
+}
+
+/// The list as it was before a deletion, if nothing changed it since (else Undo would also
+/// throw away the edits made after).
+fn undo_deletion(u: &MacroUndo, now: &[(String, String)]) -> Option<Vec<(String, String)>> {
+    (u.after == now).then(|| u.before.clone())
 }
 
 /// An abbreviation file waiting for the user: what is in it and how it stands against the list.
@@ -1645,6 +1690,9 @@ fn fill_now(text: &str, now: chrono::NaiveDateTime) -> String {
     out
 }
 
+/// Below this width the cards go in one column (and the status buttons under the text).
+const NARROW: f32 = 900.0;
+
 /// A small rounded label for the status card.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, color: Color32) {
     egui::Frame::new().fill(p.bg3).corner_radius(9).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
@@ -1703,13 +1751,34 @@ impl VietkeyTab {
         let ctx = ui.ctx().clone();
         // Checked every few seconds: another input method running blocks the automatic start.
         let now = ui.input(|i| i.time);
-        if self.other_at.is_none_or(|t| now - t > 3.0) {
-            self.other = other_ime();
+        if let Some(rx) = &self.other_rx {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.other = v;
+                    self.other_known = true;
+                    self.other_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.other_rx = None;
+                    self.other_known = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.other_rx.is_none() && self.other_at.is_none_or(|t| now - t > 3.0) {
+            // Listing every process takes a moment: not on the UI thread.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            later(move || {
+                let _ = tx.send(other_ime());
+                wake.request_repaint();
+            });
+            self.other_rx = Some(rx);
             self.other_at = Some(now);
         }
         // A start that failed is not tried again on every frame: the card below has Retry.
         let failed = failure();
-        if !running() && !self.stopped && self.other.is_none() && failed.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
+        if !running() && !self.stopped && self.other_known && self.other.is_none() && failed.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
             start(&ctx);
         }
         // The tab edits a copy; what it changed is merged into the settings as they are then
@@ -1747,6 +1816,10 @@ impl VietkeyTab {
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
                                     ui.label(RichText::new(crate::i18n::t("Một bộ gõ tiếng Việt khác đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát bộ gõ đó (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy.")).color(p.fg));
+                                    // Which one, as Task Manager names it: what to look for.
+                                    if let Some(name) = &self.other {
+                                        ui.label(RichText::new(crate::i18n::tf(format!("Tiến trình: {name}"))).size(12.0).color(p.fg2));
+                                    }
                                     if running() {
                                         ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.0).color(crate::kit::RED));
                                     }
@@ -1759,16 +1832,27 @@ impl VietkeyTab {
                         self.error_card(ui, p, e);
                     }
                     self.status(ui, p, &mut c, failed.is_some());
-                    ui.columns(2, |cols| {
-                        let (l, r) = cols.split_at_mut(1);
-                        let (l, r) = (&mut l[0], &mut r[0]);
-                        Self::method_card(l, p, &mut c);
-                        self.apps_card(l, p, &mut c);
-                        Self::cheat_card(l, p, c.method);
-                        self.try_card(r, p, &c);
-                        self.macros_card(r, p, &mut c);
-                        self.convert_card(r, p, &c);
-                    });
+                    if ui.available_width() < NARROW {
+                        // One column: two would squeeze the abbreviation table and the key chart
+                        // past their edges.
+                        Self::method_card(ui, p, &mut c);
+                        self.try_card(ui, p, &c);
+                        self.macros_card(ui, p, &mut c);
+                        self.apps_card(ui, p, &mut c);
+                        self.convert_card(ui, p, &c);
+                        Self::cheat_card(ui, p, c.method);
+                    } else {
+                        ui.columns(2, |cols| {
+                            let (l, r) = cols.split_at_mut(1);
+                            let (l, r) = (&mut l[0], &mut r[0]);
+                            Self::method_card(l, p, &mut c);
+                            self.apps_card(l, p, &mut c);
+                            Self::cheat_card(l, p, c.method);
+                            self.try_card(r, p, &c);
+                            self.macros_card(r, p, &mut c);
+                            self.convert_card(r, p, &c);
+                        });
+                    }
                 });
             });
         });
@@ -1828,6 +1912,9 @@ impl VietkeyTab {
         };
         egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Narrow: the buttons go under the text, which would otherwise take the whole row
+            // and push them past the right edge.
+            let narrow = ui.available_width() < 640.0;
             ui.horizontal(|ui| {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::click());
                 let (h, _) = crate::kit::anim(ui, &resp);
@@ -1837,7 +1924,9 @@ impl VietkeyTab {
                     c.on = !c.on;
                 }
                 ui.add_space(14.0);
+                let text_w = (ui.available_width() - if narrow { 0.0 } else { 300.0 }).max(120.0);
                 ui.vertical(|ui| {
+                    ui.set_max_width(text_w);
                     ui.add_space(6.0);
                     ui.label(RichText::new(line).size(20.0).family(crate::theme::semibold()).color(p.fg));
                     let hot = if c.hotkey == Hotkey::CtrlShift { "Ctrl+Shift" } else { "Alt+Z" };
@@ -1857,32 +1946,41 @@ impl VietkeyTab {
                     ui.add_space(6.0);
                     Self::status_chips(ui, p, c, run);
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // The main action first (rightmost); every button 30 px high.
-                    let size = egui::vec2(150.0, 30.0);
-                    let label = if c.on { crate::i18n::t("Tắt tiếng Việt") } else { crate::i18n::t("Bật tiếng Việt") };
-                    if run {
-                        if ui.add(crate::kit::primary(label, p).min_size(size)).clicked() {
-                            c.on = !c.on;
-                        }
-                        if crate::kit::btn(ui, p, "", crate::i18n::t("Dừng bộ gõ")).on_hover_text(crate::i18n::t("Gỡ hook bàn phím và biểu tượng khay")).clicked() {
-                            stop();
-                            self.stopped = true;
-                        }
-                    } else {
-                        // After a failure the error card above has the button to try again.
-                        if !failed && ui.add(crate::kit::primary(crate::i18n::t("Chạy bộ gõ"), p).min_size(size)).clicked() {
-                            self.stopped = false;
-                            start(ui.ctx());
-                        }
-                        if crate::kit::btn(ui, p, "", label).clicked() {
-                            c.on = !c.on;
-                        }
-                    }
-                });
+                if !narrow {
+                    // The main action first (rightmost).
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.status_buttons(ui, p, c, run, failed));
+                }
             });
+            if narrow {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| self.status_buttons(ui, p, c, run, failed));
+            }
         });
         ui.add_space(14.0);
+    }
+
+    /// Switch on / off and start / stop; the main action first. Every button 30 px high.
+    fn status_buttons(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config, run: bool, failed: bool) {
+        let size = egui::vec2(150.0, 30.0);
+        let label = if c.on { crate::i18n::t("Tắt tiếng Việt") } else { crate::i18n::t("Bật tiếng Việt") };
+        if run {
+            if ui.add(crate::kit::primary(label, p).min_size(size)).clicked() {
+                c.on = !c.on;
+            }
+            if crate::kit::btn(ui, p, "", crate::i18n::t("Dừng bộ gõ")).on_hover_text(crate::i18n::t("Gỡ hook bàn phím và biểu tượng khay")).clicked() {
+                stop();
+                self.stopped = true;
+            }
+        } else {
+            // After a failure the error card above has the button to try again.
+            if !failed && ui.add(crate::kit::primary(crate::i18n::t("Chạy bộ gõ"), p).min_size(size)).clicked() {
+                self.stopped = false;
+                start(ui.ctx());
+            }
+            if crate::kit::btn(ui, p, "", label).clicked() {
+                c.on = !c.on;
+            }
+        }
     }
 
     /// The settings at a glance, and the app typed in last (left out or not).
@@ -1933,25 +2031,34 @@ impl VietkeyTab {
             let head = |ui: &mut egui::Ui, text: &str, on: bool| {
                 ui.label(RichText::new(text).size(11.5).family(crate::theme::semibold()).color(if on { p.accent } else { p.fg3 }));
             };
-            egui::Grid::new("vk-cheat").num_columns(5).spacing([18.0, 5.0]).striped(false).show(ui, |ui| {
+            // Too narrow for three ways of typing side by side: only the one in use.
+            let all = ui.available_width() >= 600.0;
+            let cols = [all || method == Method::Telex, all || method == Method::Vni, all];
+            egui::Grid::new("vk-cheat").num_columns(2 + cols.iter().filter(|x| **x).count()).spacing([18.0, 5.0]).striped(false).show(ui, |ui| {
                 head(ui, "", false);
-                head(ui, "Telex", method == Method::Telex);
-                head(ui, "VNI", method == Method::Vni);
-                head(ui, "VIQR", false);
+                for ((name, on), show) in [("Telex", method == Method::Telex), ("VNI", method == Method::Vni), ("VIQR", false)].into_iter().zip(cols) {
+                    if show {
+                        head(ui, name, on);
+                    }
+                }
                 head(ui, crate::i18n::t("Kết quả"), false);
                 ui.end_row();
                 for (name, telex, vni, viqr, out) in rows {
                     ui.label(RichText::new(crate::i18n::t(name)).size(12.5).color(p.fg2));
-                    for (k, on) in [(telex, method == Method::Telex), (vni, method == Method::Vni), (viqr, false)] {
-                        ui.label(RichText::new(k).monospace().color(if on { p.accent } else { p.fg2 }));
+                    for ((k, on), show) in [(telex, method == Method::Telex), (vni, method == Method::Vni), (viqr, false)].into_iter().zip(cols) {
+                        if show {
+                            ui.label(RichText::new(k).monospace().color(if on { p.accent } else { p.fg2 }));
+                        }
                     }
                     ui.label(RichText::new(out).size(12.5).color(p.fg));
                     ui.end_row();
                 }
                 let sample = "Việt Nam đẹp";
                 ui.label(RichText::new(crate::i18n::t("Ví dụ")).size(12.5).color(p.fg2));
-                for (k, on) in [("Vieejt Nam ddepj".to_string(), method == Method::Telex), ("Vie65t Nam d9e5p".to_string(), method == Method::Vni), (vnengine::to_viqr(sample), false)] {
-                    ui.label(RichText::new(k).monospace().color(if on { p.accent } else { p.fg2 }));
+                for ((k, on), show) in [("Vieejt Nam ddepj".to_string(), method == Method::Telex), ("Vie65t Nam d9e5p".to_string(), method == Method::Vni), (vnengine::to_viqr(sample), false)].into_iter().zip(cols) {
+                    if show {
+                        ui.label(RichText::new(k).monospace().color(if on { p.accent } else { p.fg2 }));
+                    }
                 }
                 ui.label(RichText::new(sample).size(12.5).color(p.fg));
                 ui.end_row();
@@ -2045,7 +2152,8 @@ impl VietkeyTab {
                 c.excluded.remove(i);
             }
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            // Wraps in a narrow column rather than running past the card.
+            ui.horizontal_wrapped(|ui| {
                 let r = field(ui, &mut self.new_app, 150.0, "app.exe");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).clicked() || enter {
@@ -2177,7 +2285,14 @@ impl VietkeyTab {
             RAW_AT.store(now_ms(), Ordering::SeqCst);
             ui.add_space(6.0);
             let (src, placeholder) = if self.sim.is_empty() { (sample, true) } else { (self.sim.as_str(), false) };
-            let out = simulate_with(src, c);
+            // Worked out again only when the keys, the settings or the minute ({time}) change: a
+            // long text pasted here would otherwise be typed through on every frame.
+            let minute = chrono::Local::now().timestamp().div_euclid(60);
+            let fresh = self.sim_cache.as_ref().is_some_and(|(s, cc, m, _)| s == src && cc == c && *m == minute);
+            if !fresh {
+                self.sim_cache = Some((src.to_string(), c.clone(), minute, simulate_with(src, c)));
+            }
+            let out = self.sim_cache.as_ref().map(|x| x.3.clone()).unwrap_or_default();
             egui::Frame::new().fill(p.bg3).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -2246,9 +2361,13 @@ impl VietkeyTab {
             let q = self.macro_q.trim().to_lowercase();
             let shown: Vec<usize> = (0..c.macros.len()).filter(|&i| q.is_empty() || c.macros[i].0.to_lowercase().contains(&q) || c.macros[i].1.to_lowercase().contains(&q)).collect();
             let gap = ui.spacing().item_spacing.x;
-            let key_w = 120.0;
+            let key_w = (ui.available_width() * 0.28).clamp(70.0, 120.0);
             // Key, text, the problem mark (18 px) and the delete button (24 px).
-            let wide = (ui.available_width() - key_w - 24.0 - 18.0 - 3.0 * gap).max(140.0);
+            let wide = (ui.available_width() - key_w - 24.0 - 18.0 - 3.0 * gap).max(80.0);
+            // The add row: key, text and the Add button as kit::btn draws it.
+            let add = crate::i18n::t("Thêm");
+            let add_w = ui.fonts_mut(|f| f.layout_no_wrap(add.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 15.0 + 7.0 + 24.0;
+            let new_w = (ui.available_width() - key_w - add_w - 2.0 * gap - 1.0).max(80.0);
             let issues = macro_issues_in(&c.macros, c.method);
             let now = ui.input(|i| i.time);
             if self.confirm_clear.is_some_and(|t| now - t > 4.0) {
@@ -2280,8 +2399,10 @@ impl VietkeyTab {
                 for &i in &shown {
                     let (k, v) = &mut c.macros[i];
                     ui.horizontal(|ui| {
-                        field(ui, k, key_w, "");
-                        field(ui, v, wide, "");
+                        // Ids by row, not by place on screen: a row that stops matching the
+                        // search while it is edited must not hand its focus to the next one.
+                        ui.add(egui::TextEdit::singleline(k).id(egui::Id::unique(("vk-macro-key", i))).desired_width(key_w).min_size(egui::vec2(key_w, 30.0)));
+                        ui.add(egui::TextEdit::singleline(v).id(egui::Id::unique(("vk-macro-text", i))).desired_width(wide).min_size(egui::vec2(wide, 30.0)));
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 30.0), egui::Sense::hover());
                         if let Some(issue) = issues.get(i).copied().flatten() {
                             crate::icons::paint(ui, egui::Rect::from_center_size(r.center(), egui::vec2(15.0, 15.0)), "alert", 15.0, crate::kit::RED);
@@ -2297,13 +2418,34 @@ impl VietkeyTab {
                     ui.label(RichText::new(text).size(12.0).color(p.fg3));
                 }
             });
-            if let Some(i) = remove {
-                c.macros.remove(i);
+            if remove.is_some() || clear_all {
+                let before = c.macros.clone();
+                if let Some(i) = remove {
+                    c.macros.remove(i);
+                }
+                if clear_all {
+                    c.macros.clear();
+                }
+                let count = before.len() - c.macros.len();
+                self.undo_macros = Some(MacroUndo { before, after: c.macros.clone(), count, at: now });
             }
-            if clear_all {
-                let n = c.macros.len();
-                c.macros.clear();
-                crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã xoá {n} từ tắt.")));
+            // Undo of the last deletion, for a while and only while nothing else changed.
+            if self.undo_macros.as_ref().is_some_and(|u| now - u.at > UNDO_SECS || undo_deletion(u, &c.macros).is_none()) {
+                self.undo_macros = None;
+            }
+            if let Some(u) = &self.undo_macros {
+                let mut back = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::i18n::tf(format!("Đã xoá {} từ tắt.", u.count))).size(12.0).color(p.fg2));
+                    if crate::kit::btn(ui, p, "history", crate::i18n::t("Hoàn tác")).clicked() {
+                        back = undo_deletion(u, &c.macros);
+                    }
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((UNDO_SECS - (now - u.at)).max(0.1)));
+                if let Some(list) = back {
+                    c.macros = list;
+                    self.undo_macros = None;
+                }
             }
             let bad = issues.iter().filter(|x| x.is_some()).count();
             if bad > 0 {
@@ -2312,9 +2454,9 @@ impl VietkeyTab {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 field(ui, &mut self.new_key, key_w, crate::i18n::t("từ tắt"));
-                let r = field(ui, &mut self.new_val, wide - 70.0, crate::i18n::t("thay bằng"));
+                let r = field(ui, &mut self.new_val, new_w, crate::i18n::t("thay bằng"));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).clicked() || enter) && !self.new_key.trim().is_empty() {
+                if (crate::kit::btn(ui, p, "plus", add).clicked() || enter) && !self.new_key.trim().is_empty() {
                     let k = self.new_key.trim().to_string();
                     if k.chars().any(char::is_whitespace) {
                         crate::kit::toast(ui.ctx(), crate::kit::Kind::Error, crate::i18n::t("Từ tắt phải là một từ, không có dấu cách."));
@@ -2386,6 +2528,9 @@ impl VietkeyTab {
                 }
             });
             ui.add_space(6.0);
+            // The key and the text are cut to the width there is (in full on hover).
+            let room = ui.available_width() - 24.0 - 60.0;
+            let (key_w, val_w) = ((room * 0.3).clamp(60.0, 160.0), (room * 0.7).clamp(80.0, 300.0));
             egui::ScrollArea::vertical().id_salt("vk-import").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("vk-import-grid").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
                     for ((k, v), how) in pv.parsed.items.iter().zip(&plan) {
@@ -2395,11 +2540,24 @@ impl VietkeyTab {
                             Incoming::Same => (crate::i18n::t("Đã có"), p.fg3),
                         };
                         ui.label(RichText::new(tag).size(11.5).color(color));
-                        ui.label(RichText::new(k).monospace().color(p.fg));
-                        let shown = crate::kit::elide(ui, &v.replace('\n', " ⏎ "), 300.0, 12.5);
+                        // Measured in the proportional font: monospace runs wider, hence the margin.
+                        let key = crate::kit::elide(ui, k, key_w * 0.8, 13.0);
+                        let kr = ui.label(RichText::new(&key).monospace().color(p.fg));
+                        if key != *k {
+                            kr.on_hover_text(k.as_str());
+                        }
+                        let full = v.replace('\n', " ⏎ ");
+                        let shown = crate::kit::elide(ui, &full, val_w, 12.5);
+                        let cut = shown != full;
                         let r = ui.label(RichText::new(shown).size(12.5).color(p.fg2));
-                        if let Incoming::Changed(old) = how {
-                            r.on_hover_text(crate::i18n::tf(format!("Hiện tại: {old}")));
+                        match how {
+                            Incoming::Changed(old) => {
+                                r.on_hover_text(crate::i18n::tf(format!("Hiện tại: {old}")));
+                            }
+                            _ if cut => {
+                                r.on_hover_text(v.as_str());
+                            }
+                            _ => {}
                         }
                         ui.end_row();
                     }
@@ -2775,6 +2933,17 @@ mod tests {
         assert_eq!(macro_issues_in(&list, Method::Telex), vec![Some(U), Some(U), None, Some(U), Some(U), None]);
         // VNI types its digits into the word.
         assert_eq!(macro_issues_in(&list, Method::Vni), vec![Some(U), None, None, None, Some(U), None]);
+    }
+
+    #[test]
+    fn deleted_abbreviations_come_back_only_while_the_list_is_unchanged() {
+        let before = pairs(&[("vn", "Việt Nam"), ("ko", "không")]);
+        let after = pairs(&[("ko", "không")]);
+        let u = MacroUndo { before: before.clone(), after: after.clone(), count: 1, at: 0.0 };
+        assert_eq!(undo_deletion(&u, &after), Some(before));
+        // Edited or deleted again since: Undo would throw that away.
+        assert_eq!(undo_deletion(&u, &pairs(&[("ko", "không có")])), None);
+        assert_eq!(undo_deletion(&u, &[]), None);
     }
 
     #[test]
