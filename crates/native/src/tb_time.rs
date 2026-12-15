@@ -244,13 +244,31 @@ fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(10.0);
 }
 
-/// A card title with actions on the right.
+/// A card title with actions on the right. When the two did not fit on one line (measured when
+/// last drawn on one), the actions go on their own line under the title instead of over it.
 fn head(ui: &mut egui::Ui, p: &Palette, title: &str, right: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(26.0);
-        ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.5).color(p.fg));
-        ui.with_layout(Layout::right_to_left(Align::Center), right);
-    });
+    let title_rt = RichText::new(title).family(crate::theme::semibold()).size(13.5).color(p.fg);
+    // Keyed without digits, so a count in the title does not lose the measure.
+    let key = ui.scope_id().with(("tb-time-head", title.chars().filter(|c| !c.is_ascii_digit()).collect::<String>()));
+    let need: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+    if need > ui.available_width() {
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            ui.label(title_rt);
+        });
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), right);
+    } else {
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            let tw = ui.label(title_rt).rect.width();
+            let rw = ui.with_layout(Layout::right_to_left(Align::Center), right).response.rect.width();
+            let w = tw + rw + 2.0 * ui.spacing().item_spacing.x;
+            if (w - need).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(key, w));
+                ui.ctx().request_repaint();
+            }
+        });
+    }
     ui.add_space(4.0);
 }
 
@@ -589,24 +607,31 @@ impl State {
                 let (off, dst) = city_offset(c, when);
                 let local = when.with_timezone(&FixedOffset::east_opt(off * 60).unwrap_or(FixedOffset::east_opt(0).unwrap()));
                 let shift = day_shift(base_date, local.date_naive());
+                let date = if en { local.format("%a %Y-%m-%d").to_string() } else { format!("{} {}", weekday_name(local.weekday(), false), local.format("%d/%m")) };
+                let day = match shift {
+                    0 => String::new(),
+                    -1 => format!(" · {}", t("Hôm qua")),
+                    1 => format!(" · {}", t("Ngày mai")),
+                    n => format!(" · {}", tf(format!("{n:+} ngày"))),
+                };
+                let date_col = if shift == 0 { p.fg2 } else { p.accent };
+                // Narrow: name, time and buttons on the line, the date under them (a date column
+                // there would push the buttons past the right edge).
+                let narrow = ui.available_width() < 400.0;
                 ui.horizontal(|ui| {
                     ui.set_min_height(30.0);
                     let w = ui.available_width();
-                    let name_w = (w * 0.32).clamp(110.0, 240.0);
+                    let gap = ui.spacing().item_spacing.x;
+                    let name_w = if narrow { (w - 96.0 - 2.0 * 24.0 - 4.0 * gap).max(60.0) } else { (w * 0.32).clamp(110.0, 240.0) };
                     cell(ui, name_w, RichText::new(if en { c.en } else { c.vi }).color(p.fg));
                     cell(ui, 96.0, RichText::new(local.format("%H:%M:%S").to_string()).monospace().size(16.0).color(p.fg));
-                    let date = if en { local.format("%a %Y-%m-%d").to_string() } else { format!("{} {}", weekday_name(local.weekday(), false), local.format("%d/%m")) };
-                    let day = match shift {
-                        0 => String::new(),
-                        -1 => format!(" · {}", t("Hôm qua")),
-                        1 => format!(" · {}", t("Ngày mai")),
-                        n => format!(" · {}", tf(format!("{n:+} ngày"))),
-                    };
                     let rest = (ui.available_width() - 72.0).max(60.0);
                     let wide = rest > 260.0;
                     let date_w = if wide { rest - 130.0 } else { rest };
-                    cell(ui, date_w, RichText::new(format!("{date}{day}")).size(12.5).color(if shift == 0 { p.fg2 } else { p.accent }));
-                    if wide {
+                    if !narrow {
+                        cell(ui, date_w, RichText::new(format!("{date}{day}")).size(12.5).color(date_col));
+                    }
+                    if wide && !narrow {
                         let lab = if dst { format!("{} · DST", offset_label(off)) } else { offset_label(off) };
                         ui.allocate_ui_with_layout(egui::vec2(126.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.set_min_width(126.0);
@@ -621,12 +646,17 @@ impl State {
                             up = Some(i);
                         }
                     } else if n > 1 {
-                        ui.add_space(30.0);
+                        // The width of the missing "up" button, so the close buttons line up.
+                        ui.add_space(24.0 + ui.spacing().item_spacing.x);
                     }
                     if kit::icon_btn(ui, p, "close", t("Bỏ thành phố")).clicked() {
                         remove = Some(i);
                     }
                 });
+                if narrow {
+                    let lab = if dst { format!("{} · DST", offset_label(off)) } else { offset_label(off) };
+                    ui.add(egui::Label::new(RichText::new(format!("{date}{day} · {lab}")).size(12.0).color(date_col)).truncate());
+                }
             }
             if let Some(i) = remove {
                 self.s.clocks.remove(i);
@@ -1437,7 +1467,7 @@ fn holiday_card(ui: &mut egui::Ui, p: &Palette, en: bool, a: NaiveDate, b: Naive
                 cell(ui, 96.0, RichText::new(date).monospace().color(if inside { p.fg } else { p.fg3 }));
                 cell(ui, 90.0, RichText::new(weekday_name(d.weekday(), en)).size(12.5).color(if weekend { p.fg3 } else { p.fg2 }));
                 let note = if weekend { format!("{} · {}", if en { *en_name } else { *vi }, t("cuối tuần")) } else { (if en { *en_name } else { *vi }).to_string() };
-                ui.label(RichText::new(note).color(if inside { p.fg } else { p.fg3 }));
+                ui.add(egui::Label::new(RichText::new(note).color(if inside { p.fg } else { p.fg3 })).truncate());
             });
         }
         ui.label(RichText::new(t("Ngày màu nhạt nằm ngoài khoảng đang tính. Tết và Giỗ Tổ tính theo âm lịch Việt Nam (UTC+7).")).size(11.5).color(p.fg3));

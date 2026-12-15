@@ -29,7 +29,7 @@ enum Page {
     Pomodoro,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 enum Phase {
     #[default]
     Work,
@@ -67,6 +67,19 @@ struct Saved {
     history: BTreeMap<String, DayStat>,
     /// The countdowns, so they survive a restart (a running one by its wall-clock end).
     timers: Vec<SavedTimer>,
+    /// The Pomodoro in progress, so a restart does not lose it (None: not started).
+    pomo: Option<SavedPomo>,
+}
+
+/// The Pomodoro as saved: its phase and set, and a running phase by when it ends (Unix ms, whole
+/// seconds), a paused one by how far it went.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedPomo {
+    phase: Phase,
+    set_done: u32,
+    elapsed_ms: u64,
+    end_ms: Option<i64>,
 }
 
 /// A countdown as saved: a running one by when it ends (Unix ms, whole seconds), a paused one by
@@ -133,7 +146,7 @@ const MAX_PRESETS: usize = 16;
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, auto_work: None, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new(), timers: Vec::new() }
+        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, auto_work: None, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new(), timers: Vec::new(), pomo: None }
     }
 }
 
@@ -646,6 +659,53 @@ fn restore_run(st: &SavedTimer, wall_ms: i64, now: Instant) -> (Run, bool, u32) 
     }
 }
 
+/// Keeps the end saved the frame before when the new one moved by at most a second: the
+/// rounding to whole seconds can flip with frame jitter, which would rewrite the file each frame.
+fn steady_end(old: Option<i64>, new: Option<i64>) -> Option<i64> {
+    match (old, new) {
+        (Some(o), Some(n)) if (o - n).abs() <= 1000 => Some(o),
+        _ => new,
+    }
+}
+
+/// The Pomodoro as it is saved (None when it is at its start); `len` is the length of its phase
+/// and `wall_ms` the Unix time now in ms.
+fn snapshot_pomo(x: &Pomo, len: Duration, now: Instant, wall_ms: i64) -> Option<SavedPomo> {
+    let el = x.run.elapsed(now);
+    if x.phase == Phase::Work && x.set_done == 0 && el.is_zero() && !x.run.running() {
+        return None;
+    }
+    let rem = i64::try_from(len.saturating_sub(el).as_millis()).unwrap_or(i64::MAX);
+    let running = x.run.running();
+    Some(SavedPomo {
+        phase: x.phase,
+        set_done: x.set_done,
+        elapsed_ms: if running { 0 } else { u64::try_from(el.as_millis()).unwrap_or(u64::MAX) },
+        end_ms: running.then(|| wall_ms.saturating_add(rem).saturating_add(500).div_euclid(1000) * 1000),
+    })
+}
+
+/// A saved Pomodoro brought back at `wall_ms` / `now`, `len` being its phase's length; the end
+/// (Unix ms) when that phase ran out while the app was closed.
+fn restore_pomo(st: &SavedPomo, len: Duration, wall_ms: i64, now: Instant) -> (Pomo, Option<i64>) {
+    let mut x = Pomo { phase: st.phase, run: Run::default(), set_done: st.set_done };
+    match st.end_ms {
+        Some(end) if end > wall_ms => {
+            let rem = Duration::from_millis((end - wall_ms) as u64).min(len);
+            x.run = Run { acc: len - rem, since: Some(now) };
+            (x, None)
+        }
+        Some(end) => {
+            x.run.stop_at(len);
+            (x, Some(end))
+        }
+        None => {
+            x.run.acc = Duration::from_millis(st.elapsed_ms).min(len);
+            (x, None)
+        }
+    }
+}
+
 impl Timer {
     fn remaining(&self, now: Instant) -> Duration {
         self.total.saturating_sub(self.run.elapsed(now))
@@ -655,7 +715,7 @@ impl Timer {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Pomo {
     phase: Phase,
     run: Run,
@@ -679,6 +739,8 @@ pub struct State {
     pomo: Pomo,
     /// The first click of "clear the statistics" (the second one clears), with when.
     confirm_clear: Option<Instant>,
+    /// The first click of "delete" on a countdown that was started (the second one deletes).
+    confirm_del: Option<(u64, Instant)>,
     /// Messages for the next frame (countdowns that ended while the app was closed).
     pending: Vec<String>,
 }
@@ -698,6 +760,7 @@ impl Default for State {
             new_len: String::new(),
             pomo: Pomo::default(),
             confirm_clear: None,
+            confirm_del: None,
             pending: Vec::new(),
         }
     }
@@ -792,6 +855,22 @@ impl State {
                     self.pending.push(if x.repeat { tf(format!("{} lượt của \"{}\" đã xong khi ứng dụng đang đóng", ended, x.name())) } else { tf(format!("Hết giờ khi ứng dụng đang đóng: {}", x.name())) });
                 }
                 self.timers.push(x);
+            }
+            // The Pomodoro of the last run; a phase that ran out meanwhile counts (a work session
+            // on the day it ended) and the next phase waits, paused.
+            if let Some(sp) = self.s.pomo.clone() {
+                let (pomo, ended) = restore_pomo(&sp, phase_len(&self.s, sp.phase), wall, now);
+                self.pomo = pomo;
+                if let Some(end) = ended {
+                    if pomo.phase == Phase::Work {
+                        let day = chrono::DateTime::from_timestamp_millis(end).map_or_else(today_key, |d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string());
+                        let mins = self.s.work_min;
+                        record_session(&mut self.s, &day, mins);
+                    }
+                    let (next, done) = after(pomo.phase, pomo.set_done, self.s.cycles);
+                    self.pomo = Pomo { phase: next, run: Run::default(), set_done: done };
+                    self.pending.push(t("Pomodoro đã hết giờ khi ứng dụng đang đóng").to_string());
+                }
             }
         }
     }
@@ -889,7 +968,23 @@ impl State {
 
     fn persist(&mut self, ctx: &egui::Context) {
         let (now, wall) = (Instant::now(), chrono::Utc::now().timestamp_millis());
-        self.s.timers = self.timers.iter().take(MAX_SAVED_TIMERS).map(|x| snapshot(x, now, wall)).collect();
+        let before = std::mem::take(&mut self.s.timers);
+        self.s.timers = self
+            .timers
+            .iter()
+            .take(MAX_SAVED_TIMERS)
+            .enumerate()
+            .map(|(i, x)| {
+                let mut st = snapshot(x, now, wall);
+                st.end_ms = steady_end(before.get(i).and_then(|b| b.end_ms), st.end_ms);
+                st
+            })
+            .collect();
+        let old_end = self.s.pomo.as_ref().and_then(|x| x.end_ms);
+        self.s.pomo = snapshot_pomo(&self.pomo, phase_len(&self.s, self.pomo.phase), now, wall).map(|mut x| {
+            x.end_ms = steady_end(old_end, x.end_ms);
+            x
+        });
         if self.last_saved.as_ref() == Some(&self.s) {
             self.dirty_at = None;
             return;
@@ -927,6 +1022,11 @@ impl State {
                 }
                 if self.s.page != Page::Pomodoro && self.pomo.run.running() {
                     status_chip(ui, p, "history", &fmt_hms(ceil_secs(self.pomo_remaining(now))), t("Pomodoro đang chạy"));
+                }
+                // The sound and alert controls need about 230 px: on a narrow pane they go on their
+                // own line instead of being drawn over the tabs.
+                if ui.available_width() < 240.0 {
+                    ui.end_row();
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     kit::icon_btn(ui, p, "keyboard", t("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại"));
@@ -1238,6 +1338,9 @@ impl State {
         ui.add_space(6.0);
         let now = Instant::now();
         let mut remove = None;
+        // Deleting a countdown that was started asks for a second click within 3 s.
+        let asking = self.confirm_del.filter(|(_, at)| at.elapsed() < Duration::from_secs(3)).map(|(id, _)| id);
+        let mut ask = None;
         for x in &mut self.timers {
             let rem = x.remaining(now);
             let stroke = if x.done { Stroke::new(1.5, p.accent) } else { Stroke::new(1.0, p.border) };
@@ -1249,8 +1352,14 @@ impl State {
                         let w = (ui.available_width() - 72.0).max(60.0);
                         ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(short_len(x.total)).frame(egui::Frame::NONE).desired_width(w).font(egui::FontId::new(14.0, crate::theme::semibold())));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if kit::icon_btn(ui, p, "trash", t("Xoá hẹn giờ")).clicked() {
-                                remove = Some(x.id);
+                            let confirm = asking == Some(x.id);
+                            let started = !x.done && !x.run.elapsed(now).is_zero();
+                            if kit::icon_btn_on(ui, p, "trash", if confirm { t("Bấm lần nữa để xoá hẹn giờ") } else { t("Xoá hẹn giờ") }, confirm).clicked() {
+                                if confirm || !started {
+                                    remove = Some(x.id);
+                                } else {
+                                    ask = Some(x.id);
+                                }
                             }
                             if kit::icon_btn_on(ui, p, "refresh", t("Lặp lại: hết giờ thì báo rồi tự chạy lại từ đầu"), x.repeat).clicked() {
                                 x.repeat = !x.repeat;
@@ -1272,7 +1381,11 @@ impl State {
                             ui.label(RichText::new(t("Hết giờ!")).family(crate::theme::semibold()).size(15.0).color(p.accent));
                             ui.add_space(8.0);
                         }
-                        ui.allocate_ui_with_layout(Vec2::new(0.0, size + 6.0), Layout::left_to_right(Align::Center), |ui| {
+                        // The buttons are one group, as wide as last frame, so the row wraps them under
+                        // the digits when narrow instead of running past the right edge.
+                        let key = ui.scope_id().with("tb-timer-btns");
+                        let bw: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+                        let group = ui.allocate_ui_with_layout(Vec2::new(bw, size + 6.0), Layout::left_to_right(Align::Center), |ui| {
                             if x.done {
                                 if ui.add(kit::primary(t("Chạy lại"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
                                     x.run = Run::default();
@@ -1305,6 +1418,11 @@ impl State {
                                 }
                             }
                         });
+                        let used = group.response.rect.width();
+                        if (used - bw).abs() > 0.5 {
+                            ui.data_mut(|d| d.insert_temp(key, used));
+                            ui.ctx().request_repaint();
+                        }
                     });
                     if x.run.running() || x.rounds > 0 {
                         let mut line = Vec::new();
@@ -1322,8 +1440,15 @@ impl State {
             });
             ui.add_space(8.0);
         }
+        if let Some(id) = ask {
+            self.confirm_del = Some((id, Instant::now()));
+            ctx.request_repaint_after(Duration::from_millis(3050));
+        } else if asking.is_none() {
+            self.confirm_del = None;
+        }
         if let Some(id) = remove {
             self.timers.retain(|x| x.id != id);
+            self.confirm_del = None;
             ctx.request_repaint();
         }
     }
@@ -1581,12 +1706,31 @@ fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// A card title with actions on the right.
+/// When the title and the actions did not fit on one line (measured when last drawn on one), the
+/// actions go on their own line under the title instead of over it.
 fn head(ui: &mut egui::Ui, p: &Palette, title: &str, right: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(30.0);
-        ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.5).color(p.fg));
-        ui.with_layout(Layout::right_to_left(Align::Center), right);
-    });
+    let title_rt = RichText::new(title).family(crate::theme::semibold()).size(13.5).color(p.fg);
+    // Keyed without digits, so a count in the title does not lose the measure.
+    let key = ui.scope_id().with(("tb-timer-head", title.chars().filter(|c| !c.is_ascii_digit()).collect::<String>()));
+    let need: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+    if need > ui.available_width() {
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            ui.label(title_rt);
+        });
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), right);
+    } else {
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            let tw = ui.label(title_rt).rect.width();
+            let rw = ui.with_layout(Layout::right_to_left(Align::Center), right).response.rect.width();
+            let w = tw + rw + 2.0 * ui.spacing().item_spacing.x;
+            if (w - need).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(key, w));
+                ui.ctx().request_repaint();
+            }
+        });
+    }
     ui.add_space(4.0);
 }
 
@@ -2028,5 +2172,55 @@ mod tests {
         let sv = Saved { timers: vec![snapshot(&x, t0, wall), SavedTimer::default()], ..Saved::default() };
         let back: Saved = serde_json::from_str(&serde_json::to_string(&sv).unwrap()).unwrap();
         assert_eq!(clean(back).timers.len(), 1);
+    }
+
+    #[test]
+    fn saved_ends_do_not_flap_by_a_second() {
+        assert_eq!(steady_end(Some(5000), Some(6000)), Some(5000));
+        assert_eq!(steady_end(Some(5000), Some(4000)), Some(5000));
+        assert_eq!(steady_end(Some(5000), Some(7000)), Some(7000));
+        assert_eq!(steady_end(None, Some(7000)), Some(7000));
+        assert_eq!(steady_end(Some(5000), None), None);
+    }
+
+    #[test]
+    fn pomodoro_survives_a_restart() {
+        let t0 = Instant::now();
+        let wall = 1_800_000_000_000i64;
+        let s = Duration::from_secs;
+        let len = s(1500);
+        // At its start nothing is saved.
+        assert_eq!(snapshot_pomo(&Pomo::default(), len, t0, wall), None);
+        // Running, 100 s in: it ends 1400 s from now, on a whole second.
+        let mut x = Pomo { phase: Phase::Work, run: Run::default(), set_done: 2 };
+        x.run.start(t0);
+        let st = snapshot_pomo(&x, len, t0 + s(100), wall + 300).unwrap();
+        assert_eq!(st, SavedPomo { phase: Phase::Work, set_done: 2, elapsed_ms: 0, end_ms: Some(wall + 1_400_000) });
+        // Back 400 s later: 1000 s left, running.
+        let (back, ended) = restore_pomo(&st, len, wall + 400_000, t0);
+        assert!(back.run.running() && ended.is_none());
+        assert_eq!((back.phase, back.set_done), (Phase::Work, 2));
+        assert_eq!(len - back.run.elapsed(t0), s(1000));
+        // Back after its end: stopped at the end, and when it ended is told.
+        let (back, ended) = restore_pomo(&st, len, wall + 2_000_000, t0);
+        assert_eq!(ended, Some(wall + 1_400_000));
+        assert!(!back.run.running());
+        assert_eq!(back.run.elapsed(t0), len);
+        // Paused: how far it went stays.
+        x.run.pause(t0 + s(100));
+        let st = snapshot_pomo(&x, len, t0 + s(900), wall).unwrap();
+        assert_eq!((st.elapsed_ms, st.end_ms), (100_000, None));
+        let (back, ended) = restore_pomo(&st, len, wall + 9_000_000, t0);
+        assert!(!back.run.running() && ended.is_none());
+        assert_eq!(back.run.elapsed(t0), s(100));
+        // A phase made shorter than what was saved does not underflow.
+        let (back, _) = restore_pomo(&st, s(60), wall, t0);
+        assert_eq!(back.run.elapsed(t0), s(60));
+        // Saved and read back; an old file without it loads as not started.
+        let sv = Saved { pomo: Some(SavedPomo { phase: Phase::Long, ..st }), ..Saved::default() };
+        let read: Saved = serde_json::from_str(&serde_json::to_string(&sv).unwrap()).unwrap();
+        assert_eq!(read.pomo, sv.pomo);
+        let old: Saved = serde_json::from_str(r#"{"work_min":25}"#).unwrap();
+        assert_eq!(old.pomo, None);
     }
 }
