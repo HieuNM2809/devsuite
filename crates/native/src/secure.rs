@@ -8,7 +8,8 @@
 //!   next start, and stays on even when Windows Hello is missing then (Remote Desktop, a policy):
 //!   the lock screen says why and offers to close the app; there is no password fallback, so no
 //!   password ever passes through this process. A lock asked for while Windows Hello is known to
-//!   be missing is refused with a note; one asked for before the check finished is taken at once
+//!   be missing is refused with a note (and Windows Hello is checked again, at most once a
+//!   minute, so a later request follows it); one asked for before the check finished is taken at once
 //!   and let go only if the check then finds Windows Hello missing. Nothing waits for the check.
 //! * Backup: the app's settings are copied into the user's OneDrive folder
 //!   (`OneDrive\DevSuite Backup\<computer>\<date>`), where OneDrive syncs them to other PCs; the
@@ -26,7 +27,7 @@ use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,31 @@ static HELLO: AtomicU8 = AtomicU8::new(0);
 /// Checks in the background whether Windows Hello is set up (once).
 pub fn probe_hello() {
     if HELLO.compare_exchange(0, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        std::thread::spawn(|| HELLO.store(if os::available() { 1 } else { 2 }, Ordering::SeqCst));
+    }
+}
+
+/// When the last re-check of a missing Windows Hello started, on the `now_ms` clock (0: never).
+static RECHECKED: AtomicU64 = AtomicU64::new(0);
+/// Re-checks of a missing Windows Hello run at most this often.
+const RECHECK_MS: u64 = 60_000;
+
+/// A missing Windows Hello may be checked again now (`last`: the previous re-check, 0 for none).
+fn recheck_due(now: u64, last: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= RECHECK_MS
+}
+
+/// A lock was refused because Windows Hello was missing: checks again in the background (at most
+/// once a minute), so a lock asked for once it works (Remote Desktop closed, set up meanwhile) is
+/// taken without restarting the app. Only from a request of the user: the idle timer would turn
+/// each re-check into a provisional lock that lets go again.
+fn recheck_hello() {
+    let now = os::now_ms().max(1);
+    let last = RECHECKED.load(Ordering::SeqCst);
+    if !recheck_due(now, last) || RECHECKED.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    if HELLO.compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
         std::thread::spawn(|| HELLO.store(if os::available() { 1 } else { 2 }, Ordering::SeqCst));
     }
 }
@@ -367,7 +393,12 @@ impl Lock {
         if self.locked {
             return;
         }
-        self.engage(on_request(hello_state()));
+        let how = on_request(hello_state());
+        self.engage(how);
+        if how == Engage::Refuse {
+            // Refused with a note now; the next try follows what Windows Hello is by then.
+            recheck_hello();
+        }
     }
 
     fn engage(&mut self, how: Engage) {
@@ -503,61 +534,68 @@ impl Lock {
         let mut go = false;
         let mut quit = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(((ui.available_height() - 340.0) * 0.45).max(24.0));
-                let (badge, _) = ui.allocate_exact_size(egui::vec2(84.0, 84.0), egui::Sense::hover());
-                let glow = if p.dark { [0.10, 0.16] } else { [0.06, 0.10] };
-                ui.painter().circle_filled(badge.center(), 64.0, p.accent.gamma_multiply(glow[0]));
-                ui.painter().circle_filled(badge.center(), 54.0, p.accent.gamma_multiply(glow[1]));
-                ui.painter().rect_filled(badge, 22.0, kit::accent_bg(p));
-                crate::icons::paint(ui, badge, "lock", 38.0, p.accent);
-                ui.add_space(26.0);
-                ui.label(RichText::new(t("DevSuite đang khoá")).family(crate::theme::semibold()).size(22.0).color(p.fg));
-                ui.add_space(6.0);
-                ui.label(RichText::new(t("Xác minh bằng Windows Hello (khuôn mặt, vân tay hoặc PIN) để tiếp tục.")).size(13.0).color(p.fg2));
-                if !self.at.is_empty() {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new(tf(format!("Đã khoá lúc {}", self.at))).size(11.5).color(p.fg3));
-                }
-                ui.add_space(22.0);
-                let label = if busy { t("Đang chờ Windows Hello…") } else { t("Mở khoá bằng Windows Hello") };
-                if ui.add_enabled(!busy, kit::primary(label, p).corner_radius(8).min_size(egui::vec2(260.0, 40.0))).clicked() {
-                    go = true;
-                }
-                if busy {
-                    ui.add_space(10.0);
-                    kit::spinner(ui, 16.0, p.accent);
-                }
-                if let Some(e) = &self.err {
-                    ui.add_space(14.0);
-                    error_line(ui, p, e);
-                }
-                if avail.is_none() && !busy {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        kit::spinner(ui, 12.0, p.fg3);
-                        ui.label(RichText::new(t("Đang kiểm tra Windows Hello…")).size(12.0).color(p.fg3));
-                    });
-                }
-                if avail == Some(false) {
-                    // No other way in on purpose: a password typed here would pass through this
-                    // app. The lock stays until Windows Hello works again.
-                    ui.add_space(12.0);
-                    let w = ui.available_width().min(400.0);
-                    ui.allocate_ui(egui::vec2(w, 0.0), |ui| {
-                        ui.add(egui::Label::new(RichText::new(t("Windows Hello không dùng được lúc này (chưa thiết lập, bị chính sách tắt, hoặc đang dùng Remote Desktop). DevSuite vẫn khoá: hãy mở khoá ngay trên máy này khi Windows Hello dùng được, hoặc đóng DevSuite.")).size(12.5).color(p.fg2)).wrap());
-                    });
-                    ui.add_space(8.0);
-                    if kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows")).clicked() {
-                        let _ = std::process::Command::new("explorer.exe").arg("ms-settings:signinoptions").spawn();
-                    }
+            // Worked out outside the scroll area, whose own height is the content's. It scrolls
+            // when a short window cannot hold the error and the no-Windows-Hello help: the
+            // "close DevSuite" button must never fall off the bottom.
+            let top = ((ui.available_height() - 340.0) * 0.45).max(24.0);
+            egui::ScrollArea::vertical().id_salt("lock-screen").auto_shrink([false, false]).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(top);
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(84.0, 84.0), egui::Sense::hover());
+                    let glow = if p.dark { [0.10, 0.16] } else { [0.06, 0.10] };
+                    ui.painter().circle_filled(badge.center(), 64.0, p.accent.gamma_multiply(glow[0]));
+                    ui.painter().circle_filled(badge.center(), 54.0, p.accent.gamma_multiply(glow[1]));
+                    ui.painter().rect_filled(badge, 22.0, kit::accent_bg(p));
+                    crate::icons::paint(ui, badge, "lock", 38.0, p.accent);
+                    ui.add_space(26.0);
+                    ui.label(RichText::new(t("DevSuite đang khoá")).family(crate::theme::semibold()).size(22.0).color(p.fg));
                     ui.add_space(6.0);
-                    if kit::btn(ui, p, "", t("Đóng DevSuite")).clicked() {
-                        quit = true;
+                    ui.label(RichText::new(t("Xác minh bằng Windows Hello (khuôn mặt, vân tay hoặc PIN) để tiếp tục.")).size(13.0).color(p.fg2));
+                    if !self.at.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(tf(format!("Đã khoá lúc {}", self.at))).size(11.5).color(p.fg3));
                     }
-                }
-                ui.add_space(18.0);
-                ui.label(RichText::new(t("Nhấn Enter để mở khoá")).size(11.5).color(p.fg3));
+                    ui.add_space(22.0);
+                    let label = if busy { t("Đang chờ Windows Hello…") } else { t("Mở khoá bằng Windows Hello") };
+                    if ui.add_enabled(!busy, kit::primary(label, p).corner_radius(8).min_size(egui::vec2(260.0, 40.0))).clicked() {
+                        go = true;
+                    }
+                    if busy {
+                        ui.add_space(10.0);
+                        kit::spinner(ui, 16.0, p.accent);
+                    }
+                    if let Some(e) = &self.err {
+                        ui.add_space(14.0);
+                        error_line(ui, p, e);
+                    }
+                    if avail.is_none() && !busy {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            kit::spinner(ui, 12.0, p.fg3);
+                            ui.label(RichText::new(t("Đang kiểm tra Windows Hello…")).size(12.0).color(p.fg3));
+                        });
+                    }
+                    if avail == Some(false) {
+                        // No other way in on purpose: a password typed here would pass through this
+                        // app. The lock stays until Windows Hello works again.
+                        ui.add_space(12.0);
+                        let w = ui.available_width().min(400.0);
+                        ui.allocate_ui(egui::vec2(w, 0.0), |ui| {
+                            ui.add(egui::Label::new(RichText::new(t("Windows Hello không dùng được lúc này (chưa thiết lập, bị chính sách tắt, hoặc đang dùng Remote Desktop). DevSuite vẫn khoá: hãy mở khoá ngay trên máy này khi Windows Hello dùng được, hoặc đóng DevSuite.")).size(12.5).color(p.fg2)).wrap());
+                        });
+                        ui.add_space(8.0);
+                        if kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows")).clicked() {
+                            let _ = std::process::Command::new("explorer.exe").arg("ms-settings:signinoptions").spawn();
+                        }
+                        ui.add_space(6.0);
+                        if kit::btn(ui, p, "", t("Đóng DevSuite")).clicked() {
+                            quit = true;
+                        }
+                    }
+                    ui.add_space(18.0);
+                    ui.label(RichText::new(t("Nhấn Enter để mở khoá")).size(11.5).color(p.fg3));
+                    ui.add_space(24.0);
+                });
             });
         });
         if go || (!busy && ctx.input(|i| i.key_pressed(egui::Key::Enter))) {
@@ -580,7 +618,7 @@ fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str) {
         .corner_radius(8)
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.set_width(w - 24.0);
+            ui.set_width((w - 24.0).max(0.0));
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "alert", 16.0, kit::RED);
                 ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.fg)).wrap());
@@ -711,9 +749,95 @@ fn scrub(v: &mut Value) {
             if let Some(r) = redact_url(s) {
                 *s = r;
             }
+            if let Some(r) = redact_pairs(s) {
+                *s = r;
+            }
         }
         _ => {}
     }
+}
+
+/// "Server=h;User Id=u;Password=p;" (an ADO.NET / ODBC connection string) without its secret
+/// pairs; None when nothing changes. A quoted value (`Password="a;b=c"`, `'…'`, ODBC `{…}`) goes
+/// whole, see `split_pairs`; pieces after a secret pair that are no "name=" pair go with it too.
+/// URLs are left to `redact_url`, and only names made of letters, digits, spaces, '_', '-' and '.'
+/// count, so prose and paths stay.
+fn redact_pairs(s: &str) -> Option<String> {
+    if s.contains("://") || !s.contains('=') {
+        return None;
+    }
+    let named = |k: &str| {
+        let k = k.trim();
+        !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+    };
+    let mut kept: Vec<&str> = vec![];
+    let mut dropping = false;
+    let mut changed = false;
+    for seg in split_pairs(s) {
+        match seg.split_once('=') {
+            Some((k, _)) if named(k) && secret_key(k) => {
+                dropping = true;
+                changed = true;
+            }
+            Some((k, _)) if named(k) => {
+                dropping = false;
+                kept.push(seg);
+            }
+            _ if dropping => {}
+            _ => kept.push(seg),
+        }
+    }
+    changed.then(|| kept.join(";"))
+}
+
+/// A connection string cut at its ';' separators, never inside a quoted value: one that starts
+/// (after the pair's first '=' and any spaces) with `"` or `'`, where a doubled quote stands for
+/// one, or with ODBC's `{`, where `}}` stands for '}'. An unclosed quote runs to the end, so a
+/// broken string loses everything after a secret name rather than leaking part of it.
+fn split_pairs(s: &str) -> Vec<&str> {
+    let b = s.as_bytes();
+    let mut out = vec![];
+    let (mut start, mut i) = (0, 0);
+    let mut seen_eq = false;
+    let mut at_value = false;
+    while i < b.len() {
+        let c = b[i];
+        if at_value && c == b' ' {
+            i += 1;
+            continue;
+        }
+        if at_value && matches!(c, b'"' | b'\'' | b'{') {
+            let close = if c == b'{' { b'}' } else { c };
+            i += 1;
+            while i < b.len() {
+                if b[i] == close {
+                    if b.get(i + 1) == Some(&close) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            // Past the closing quote (or the end).
+            i += 1;
+            at_value = false;
+            continue;
+        }
+        at_value = false;
+        if c == b'=' && !seen_eq {
+            seen_eq = true;
+            at_value = true;
+        } else if c == b';' {
+            // ASCII bytes only, so `i` is always a char boundary.
+            out.push(&s[start..i]);
+            start = i + 1;
+            seen_eq = false;
+        }
+        i += 1;
+    }
+    out.push(&s[start.min(s.len())..]);
+    out
 }
 
 /// A profile's variables ("NAME=value" lines) with the value of each one that looks secret (by
@@ -1457,6 +1581,10 @@ impl BackupPanel {
                     self.refresh(&ctx);
                 }
             });
+            // Only once a backup is listed: the folder exists then (Explorer opens elsewhere when not).
+            if !self.list.is_empty() && kit::btn(ui, p, "folder", "").on_hover_text(t("Mở thư mục sao lưu trong Explorer")).clicked() {
+                let _ = std::process::Command::new("explorer.exe").arg(&self.root).spawn();
+            }
             if self.listing.is_some() || making {
                 kit::spinner(ui, 14.0, p.accent);
             }
@@ -1510,7 +1638,8 @@ impl BackupPanel {
         let ok = can_confirm(&c, self.job.is_some());
         let mut act = 0u8;
         let r = egui::Modal::new(egui::Id::NULL.with("backup-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(440.0);
+            // Narrower than the window, frame and margins included.
+            ui.set_width(440.0f32.min(ctx.content_rect().width() - 80.0).max(200.0));
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
             ui.add_space(6.0);
             ui.label(RichText::new(format!("{} · {}", b.at, details(b))).color(p.fg2));
@@ -1706,6 +1835,46 @@ mod tests {
         let s = v.to_string();
         assert!(!s.contains("password") && !s.contains("passphrase") && !s.contains(":p@"), "{s}");
         assert!(s.contains("private_key_path") && s.contains("connect_timeout") && s.contains("mysql://u@h/db"), "{s}");
+    }
+
+    #[test]
+    fn connection_strings_lose_their_passwords() {
+        assert_eq!(redact_pairs("Server=h;Database=d;User Id=u;Password=p;").as_deref(), Some("Server=h;Database=d;User Id=u"));
+        assert_eq!(redact_pairs("Driver={ODBC};PWD=x;UID=u").as_deref(), Some("Driver={ODBC};UID=u"));
+        // A quoted value with ';' in it goes whole.
+        assert_eq!(redact_pairs("Server=h;Password=\"a;b\";Encrypt=true").as_deref(), Some("Server=h;Encrypt=true"));
+        // No piece of a quoted password survives: ';' and "name=" inside it, both quote kinds,
+        // doubled quotes, ODBC braces, and an unclosed quote.
+        assert_eq!(redact_pairs("Server=h;Password=\"a;b=c\";Encrypt=true").as_deref(), Some("Server=h;Encrypt=true"));
+        assert_eq!(redact_pairs("Server=h;Password = 'x;y=z'';w=v';UID=u").as_deref(), Some("Server=h;UID=u"));
+        assert_eq!(redact_pairs("Server=h;Password=\"a\"\";b=c\";UID=u").as_deref(), Some("Server=h;UID=u"));
+        assert_eq!(redact_pairs("Driver={SQL Server};PWD={p;q=r}}s};UID=u").as_deref(), Some("Driver={SQL Server};UID=u"));
+        assert_eq!(redact_pairs("Server=h;Password=\"a;b=c;UID=u").as_deref(), Some("Server=h"));
+        // A quoted value that is not secret stays whole.
+        assert_eq!(redact_pairs("Application Name=\"x;y=z\";Password=p").as_deref(), Some("Application Name=\"x;y=z\""));
+        assert_eq!(split_pairs("A='1;2';B={3;4};C=5"), vec!["A='1;2'", "B={3;4}", "C=5"]);
+        for leaked in ["b=c", "y=z", "q=r", "w=v"] {
+            for s in ["Password=\"a;b=c\";X=1", "Pwd='x;y=z'';w=v'", "PWD={p;q=r}}s}"] {
+                assert!(!redact_pairs(s).unwrap_or_default().contains(leaked), "{s}");
+            }
+        }
+        // Nothing secret, URLs, prose, paths: unchanged.
+        assert_eq!(redact_pairs("Server=h;Database=d"), None);
+        assert_eq!(redact_pairs("https://h/tokens?x=1;y=2"), None);
+        assert_eq!(redact_pairs("C:\\keys\\id_rsa"), None);
+        assert_eq!(redact_pairs("if a=b; then the password check (x=1) runs"), None);
+        let mut v = json!({ "id": "a", "dsn": "Data Source=srv;Initial Catalog=app;Pwd=hunter2" });
+        scrub(&mut v);
+        assert_eq!(v["dsn"], "Data Source=srv;Initial Catalog=app");
+    }
+
+    #[test]
+    fn missing_hello_is_checked_again_at_most_once_a_minute() {
+        assert!(recheck_due(5, 0));
+        assert!(!recheck_due(1_000 + RECHECK_MS - 1, 1_000));
+        assert!(recheck_due(1_000 + RECHECK_MS, 1_000));
+        // A clock read before the last re-check (another thread) never counts as due.
+        assert!(!recheck_due(500, 1_000));
     }
 
     #[test]

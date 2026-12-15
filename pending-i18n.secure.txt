@@ -1,0 +1,1 @@
+("Mở thư mục sao lưu trong Explorer", "Open the backup folder in Explorer"),
