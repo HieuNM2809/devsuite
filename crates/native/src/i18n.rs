@@ -7760,6 +7760,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chuyển sang chế độ Tô sáng: thấy cả các dòng quanh nó, bộ lọc vẫn giữ", "Switches to Highlight mode: you see the lines around it, the filter stays"),
             ("Lọc từ thời điểm {b}", "Filter from {b}"),
             ("Lọc đến thời điểm {b}", "Filter up to {b}"),
+            ("Mở mọi bước của kế hoạch", "Expand every step of the plan"),
+            ("Thu hết", "Collapse all"),
+            ("Chỉ để lại bước gốc", "Keep only the root step"),
+            ("Tốn nhất:", "Costliest:"),
+            ("ước lượng số dòng lệch xa thực tế", "row estimate far from actual"),
+            ("sắp xếp tràn ra đĩa", "sort spilled to disk"),
+            ("File không phải UTF-8: hãy lưu lại dưới dạng UTF-8 (CSV UTF-8 trong Excel)", "File is not UTF-8: save it again as UTF-8 (CSV UTF-8 in Excel)"),
         ])
     })
 }
