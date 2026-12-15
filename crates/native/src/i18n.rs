@@ -8044,6 +8044,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dùng thư viện mẫu và lưu đè lên tệp hiện tại, sau khi giữ một bản sao của tệp cũ (không tạo được bản sao thì không ghi đè).", "Use the sample library and save it over the current file, after keeping a copy of the old file (nothing is written if no copy can be made)."),
             ("Pomodoro đã hết giờ khi ứng dụng đang đóng", "Pomodoro ended while the app was closed"),
             ("Bấm lần nữa để xoá hẹn giờ", "Click again to delete the timer"),
+            ("Bấm lần nữa để xoá {n} dấu trang", "Click again to delete {n} bookmarks"),
+            ("Không hoàn tác được", "This cannot be undone"),
+            ("Bộ lọc đã dùng", "Recent filters"),
+            ("Chưa có bộ lọc nào: nhập văn bản rồi bấm Enter", "No filters yet: type some text and press Enter"),
+            ("Regex: {}", "Regex: {}"),
+            ("Xoá lịch sử lọc", "Clear filter history"),
+            ("Khoảng thời gian {}", "Time span {}"),
         ])
     })
 }
