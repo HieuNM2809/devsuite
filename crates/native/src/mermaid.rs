@@ -1456,11 +1456,21 @@ pub struct Mermaid {
     hist_diff: (String, std::collections::HashMap<(i64, usize), (usize, usize)>),
     /// The Ctrl+G bar: its text and whether it takes the keyboard next frame.
     goto_q: Option<(String, bool)>,
-    /// When the open file's time on disk was last looked at (auto reload).
+    /// When the open file's time on disk was last looked at (auto reload), and the worker's
+    /// answer (the file and its time) while it is out: a stat on a slow drive must not stall frames.
     disk_check: Option<Instant>,
+    disk_rx: Option<Receiver<(PathBuf, Option<std::time::SystemTime>)>>,
+    /// A PNG being made on a worker (copy or export): up to 8000 px a side takes seconds.
+    png_rx: Option<Receiver<Result<PngDone, String>>>,
     /// The open file read at start on a worker (a slow or network drive must not hold up the
     /// window); until it is in, unsaved and changed-on-disk are not known.
     boot: Option<Boot>,
+}
+
+/// A finished PNG: pixels for the clipboard, or the note for a written file.
+enum PngDone {
+    Copy(egui::ColorImage),
+    Saved(String),
 }
 
 /// The start-up read of the open file: (its text, modified time), None when it cannot be read.
@@ -1632,6 +1642,8 @@ impl Mermaid {
             disk_mtime: None,
             goto_q: None,
             disk_check: None,
+            disk_rx: None,
+            png_rx: None,
             boot,
             saved_blocked,
             hist_blocked,
@@ -1904,8 +1916,9 @@ impl Mermaid {
                 false
             }
             Ok(t) => {
-                // This read is newer than the start-up one.
+                // This read is newer than the start-up one and any auto-reload look under way.
                 self.boot = None;
+                self.disk_rx = None;
                 self.set_code(&t, false);
                 push_recent(&mut self.recent, p.clone());
                 self.disk_mtime = mtime(&p);
@@ -1923,14 +1936,40 @@ impl Mermaid {
 
     /// The open file changed on disk while nothing here is unsaved: read it again, as code
     /// editors do, keeping the view. Looked at most once a second, on frames that run anyway.
-    fn reload_if_changed(&mut self) {
-        if self.dirty || self.confirm.is_some() || self.disk_check.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+    fn reload_if_changed(&mut self, ctx: &egui::Context) {
+        let got = match self.disk_rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(x)) => Some(x),
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return,
+            _ => None,
+        };
+        if got.is_some() || self.disk_rx.is_some() {
+            self.disk_rx = None;
+        }
+        if self.dirty || self.confirm.is_some() {
             return;
         }
-        self.disk_check = Some(Instant::now());
         let Some(p) = self.path.clone() else { return };
-        let seen = mtime(&p);
-        if !changed_on_disk(self.disk_mtime, seen) {
+        let Some((asked, seen)) = got else {
+            if self.disk_check.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                return;
+            }
+            self.disk_check = Some(Instant::now());
+            let (tx, rx) = channel();
+            self.disk_rx = Some(rx);
+            let (known, ctx) = (self.disk_mtime, ctx.clone());
+            std::thread::spawn(move || {
+                let seen = mtime(&p);
+                let changed = changed_on_disk(known, seen);
+                let _ = tx.send((p, seen));
+                // Only a change wakes the window; an idle one stays idle.
+                if changed {
+                    ctx.request_repaint();
+                }
+            });
+            return;
+        };
+        // Another file opened, or the time seen at open/save moved, while the worker looked.
+        if asked != p || !changed_on_disk(self.disk_mtime, seen) {
             return;
         }
         let (fit, pan, zoom) = (self.fit, self.pan, self.zoom);
@@ -1966,6 +2005,8 @@ impl Mermaid {
                 if self.boot.as_ref().is_some_and(|b| b.path == p) {
                     self.boot = None;
                 }
+                // A look taken before this write would read our own save as a change on disk.
+                self.disk_rx = None;
                 self.status = Some((crate::i18n::tf(format!("Đã lưu {}", p.display())), false));
                 push_recent(&mut self.recent, p.clone());
                 self.disk_mtime = mtime(&p);
@@ -1992,25 +2033,51 @@ impl Mermaid {
         if self.transparent { transparent_svg(&self.svg) } else { self.svg.clone() }
     }
 
-    /// The diagram as pixels at the export scale.
-    fn export_image(&self) -> Result<egui::ColorImage, String> {
-        raster(&self.export_svg(), self.png_scale, self.export_bg()).map(|(img, _)| img)
+    /// Makes the export PNG on a worker (`to`: the file to write, else the clipboard), so a big
+    /// diagram does not freeze the window; one at a time.
+    fn png_job(&mut self, ctx: &egui::Context, to: Option<PathBuf>) {
+        if self.png_rx.is_some() {
+            self.note(t("Đang tạo ảnh PNG, đợi chút…"));
+            return;
+        }
+        let (svg, scale, bg) = (self.export_svg(), self.png_scale, self.export_bg());
+        let (tx, rx) = channel();
+        self.png_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = match to {
+                Some(p) => pixmap(&svg, scale, bg).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string())).map(|()| PngDone::Saved(crate::i18n::tf(format!("Đã xuất {}", p.display())))),
+                None => raster(&svg, scale, bg).map(|(img, _)| PngDone::Copy(img)),
+            };
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
     }
 
     /// Copies the diagram to the clipboard as a PNG image.
     fn copy_image(&mut self, ctx: &egui::Context) {
-        match self.export_image() {
-            Ok(img) => {
+        self.png_job(ctx, None);
+    }
+
+    /// Hands a finished PNG over: to the clipboard, or a note that the file was written.
+    fn png_poll(&mut self, ctx: &egui::Context) {
+        let r = match self.png_rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(r)) => r,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Err(t("Không tạo được ảnh PNG").to_string()),
+            _ => return,
+        };
+        self.png_rx = None;
+        match r {
+            Ok(PngDone::Copy(img)) => {
                 ctx.copy_image(img);
                 self.note(t("Đã copy ảnh vào clipboard"));
             }
-            Err(e) => {
-                self.status = Some((e, true));
-            }
+            Ok(PngDone::Saved(m)) => self.note(m),
+            Err(e) => self.status = Some((crate::i18n::tf(format!("Không xuất được: {e}")), true)),
         }
     }
 
-    fn dialog_done(&mut self, kind: &str, p: PathBuf) {
+    fn dialog_done(&mut self, ctx: &egui::Context, kind: &str, p: PathBuf) {
         match kind {
             "open" => self.open_file(p),
             "svg" => {
@@ -2019,13 +2086,7 @@ impl Mermaid {
                     Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
                 });
             }
-            "png" => {
-                let r = pixmap(&self.export_svg(), self.png_scale, self.export_bg()).and_then(|(pm, _)| pm.save_png(&p).map_err(|e| e.to_string()));
-                self.status = Some(match r {
-                    Ok(()) => (crate::i18n::tf(format!("Đã xuất {}", p.display())), false),
-                    Err(e) => (crate::i18n::tf(format!("Không xuất được: {e}")), true),
-                });
-            }
+            "png" => self.png_job(ctx, Some(p)),
             _ => self.save_to(p),
         }
     }
@@ -2199,19 +2260,20 @@ impl Mermaid {
             Some(Ok((kind, path))) => {
                 self.dialog = None;
                 if let Some(path) = path {
-                    self.dialog_done(kind, path);
+                    self.dialog_done(&ctx, kind, path);
                 }
             }
             // The dialog thread died: let the next Open/Save ask again.
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.dialog = None,
             _ => {}
         }
+        self.png_poll(&ctx);
         self.settle_boot(Duration::ZERO);
         // Looked at again soon, slower once the read hangs (a drive gone to sleep or offline).
         if let Some(b) = &self.boot {
             ctx.request_repaint_after(Duration::from_millis(if b.at.elapsed() < BOOT_WAIT { 50 } else { 1000 }));
         }
-        self.reload_if_changed();
+        self.reload_if_changed(&ctx);
         if self.look.as_ref() != Some(&look) {
             self.look = Some(look.clone());
             self.changed_at = Some(Instant::now() - Duration::from_secs(1));
@@ -2250,6 +2312,21 @@ impl Mermaid {
         let (save_as, export_png, outline_key, full) = if self.confirm.is_some() { (false, false, false, false) } else { ui.input_mut(|i| (i.consume_key(cs, egui::Key::S), i.consume_key(cs, egui::Key::E), i.consume_key(cs, egui::Key::O), i.consume_key(egui::Modifiers::NONE, egui::Key::F11))) };
         if save_as {
             self.ask("save", format!("{}.mmd", self.base_name()));
+        }
+        // Ctrl+Shift+C: the diagram to the clipboard as a PNG (the editor must not also copy text).
+        let copy_png = self.confirm.is_none() && !self.ai_open && ui.input_mut(|i| {
+            let k = i.consume_key(cs, egui::Key::C);
+            if k {
+                i.events.retain(|e| !matches!(e, egui::Event::Copy));
+            }
+            k
+        });
+        if copy_png {
+            if self.svg.is_empty() {
+                self.status = Some((t("Chưa có sơ đồ").to_string(), true));
+            } else {
+                self.copy_image(&ctx);
+            }
         }
         if export_png && !self.svg.is_empty() {
             self.ask("png", format!("{}.png", self.base_name()));
@@ -2505,17 +2582,30 @@ impl Mermaid {
                 ui.label(RichText::new("◇").size(18.0).color(p.accent));
                 ui.label(RichText::new("Mermaid").family(crate::theme::semibold()).size(16.0).color(p.fg));
                 let title = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled.mmd".into());
-                let chip = if narrow { None } else { Some(egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(9, 2)).show(ui, |ui| {
+                // Narrow: the name is cut short, but the unsaved dot stays in sight.
+                let shown = if narrow { kit::elide(ui, &title, 120.0, 12.5) } else { title };
+                let chip = egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(9, 2)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if self.dirty {
                             ui.label(RichText::new("●").size(9.0).color(crate::kit::warn_text(p)));
                         }
-                        ui.label(RichText::new(title).size(12.5).color(p.fg2));
+                        ui.label(RichText::new(shown).size(12.5).color(p.fg2));
                     });
-                })) };
-                if let (Some(pth), Some(chip)) = (&self.path, chip) {
-                    chip.response.on_hover_text(pth.display().to_string());
+                });
+                if let Some(pth) = self.path.clone() {
+                    let chip = chip.response.interact(egui::Sense::click()).on_hover_text(format!("{}\n{}", pth.display(), t("Chuột phải: sao chép đường dẫn, mở thư mục chứa")));
+                    chip.context_menu(|ui| {
+                        if ui.button(t("Sao chép đường dẫn")).clicked() {
+                            ui.ctx().copy_text(pth.display().to_string());
+                            self.note(t("Đã copy đường dẫn"));
+                            ui.close();
+                        }
+                        if ui.button(t("Mở thư mục chứa")).on_hover_text(t("Mở Explorer và chọn file này")).clicked() {
+                            reveal_in_folder(&pth);
+                            ui.close();
+                        }
+                    });
                 }
                 ui.add_space(8.0);
                 let mut pick = None;
@@ -2988,8 +3078,14 @@ impl Mermaid {
                     let [a, b] = c.sorted_cursors();
                     self.caret = Some((lc.row, usize::from(lc.column) + 1, usize::from(b.index) - usize::from(a.index)));
                 }
+                let clip = ui.clip_rect();
                 for (i, row) in out.galley.rows.iter().enumerate() {
                     let y = out.galley_pos.y + row.rect().center().y;
+                    // Rows out of view are not painted: a long file would lay out every number each frame.
+                    let (top, bottom) = (out.galley_pos.y + row.rect().top(), out.galley_pos.y + row.rect().bottom());
+                    if (bottom < clip.top() || top > clip.bottom()) && self.flash.is_none_or(|f| f.0 != i) {
+                        continue;
+                    }
                     let is_err = err_line == Some(i + 1);
                     if let Some((fl, at)) = self.flash.filter(|(fl, _)| *fl == i) {
                         let band = egui::Rect::from_min_max(egui::pos2(g.min.x, out.galley_pos.y + row.rect().top()), egui::pos2(ed_rect.max.x, out.galley_pos.y + row.rect().bottom()));
@@ -3617,6 +3713,10 @@ impl Mermaid {
         // Floating zoom bar, bottom right.
         let zb = egui::Rect::from_min_size(pv_rect.right_bottom() - egui::vec2(262.0, 52.0), egui::vec2(248.0, 38.0));
         let mut zui = ui.new_child(egui::UiBuilder::new().max_rect(zb));
+        // A preview narrower than the bar: it would cover the editor; keys and Ctrl+wheel still zoom.
+        if pv_rect.width() < 280.0 {
+            zui.set_invisible();
+        }
         egui::Frame::new()
             .fill(p.bg)
             .stroke(egui::Stroke::new(1.0, p.border))
@@ -3691,6 +3791,7 @@ impl Mermaid {
                         let busy = self.ai_rx.is_some();
                         if ui.add_enabled(!busy, egui::Button::new(RichText::new(if busy { t("AI đang sửa…") } else { t("Sửa bằng AI") }).size(12.0))).on_hover_text(t("Gửi mã và lỗi tới Claude để sửa")).clicked() {
                             self.ai_start(true);
+                            jumped = true;
                         }
                         // In a narrow preview the copy button moves into the opened banner.
                         if !narrow && ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
@@ -3723,11 +3824,12 @@ impl Mermaid {
 fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
     ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
     ui.add_space(4.0);
-    let rows: [(&str, &str); 18] = [
+    let rows: [(&str, &str); 19] = [
         ("Ctrl+Enter", t("Vẽ lại ngay")),
         ("Ctrl+S", t("Lưu")),
         ("Ctrl+Shift+S", t("Lưu thành")),
         ("Ctrl+Shift+E", t("Xuất PNG…")),
+        ("Ctrl+Shift+C", t("Sao chép ảnh PNG")),
         ("Ctrl+F / Ctrl+H", t("Tìm / Thay thế")),
         ("Ctrl+G", t("Đến dòng")),
         ("Ctrl+Space", t("Gợi ý")),
@@ -3750,6 +3852,20 @@ fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
             ui.end_row();
         }
     });
+}
+
+/// Opens the file's folder in Explorer with the file selected (elsewhere: the folder).
+fn reveal_in_folder(p: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // explorer wants /select,"path" as one raw argument; Rust's quoting would wrap all of it.
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+    }
+    #[cfg(not(windows))]
+    if let Some(d) = p.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(d).spawn();
+    }
 }
 
 /// Error text that reads on both themes.
