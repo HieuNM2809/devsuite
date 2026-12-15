@@ -8097,6 +8097,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mở AI coding agent trong tab mới", "Open an AI coding agent in a new tab"),
             ("Số dòng cuộn lại (tab mới)", "Scrollback lines (new tabs)"),
             ("Các tab đang mở giữ số dòng cũ. Càng nhiều dòng càng tốn bộ nhớ.", "Open tabs keep their current length. More lines use more memory."),
+            ("Danh sách IN (…)", "IN (…) list"),
+            ("deleteMany / remove với bộ lọc rỗng: xoá mọi document", "deleteMany / remove with an empty filter: deletes every document"),
+            ("updateMany với bộ lọc rỗng: sửa mọi document", "updateMany with an empty filter: changes every document"),
         ])
     })
 }
