@@ -8192,6 +8192,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("6 giờ qua", "Last 6 hours"),
             ("Chỉ đọc nhật ký trong khoảng thời gian này", "Read only the log from this time span"),
             ("File log được đọc theo số dòng, không lọc theo thời gian", "A log file is read by line count, not filtered by time"),
+            ("Gõ từ tắt trước.", "Type the abbreviation first."),
+            ("Từ tắt “{k}” đã có với đúng nội dung này.", "The abbreviation “{k}” already exists with exactly this text."),
+            ("“{k}” đã có: “{old}”. Bấm Thêm lần nữa để thay nội dung.", "“{k}” already exists: “{old}”. Press Add again to replace its text."),
+            ("Bỏ loại trừ {a}", "Stop leaving out {a}"),
+            ("Loại trừ {a}: bộ gõ không can thiệp vào ứng dụng này", "Leave out {a}: the input method will not touch this app"),
         ])
     })
 }
