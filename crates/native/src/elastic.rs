@@ -116,8 +116,11 @@ pub struct EsView {
     idx_sort: (String, bool),
     idx_health: HealthF,
     selected: BTreeSet<String>,
-    /// An index action running: (label, request, show the JSON answer).
-    op: Option<(String, Pending, bool)>,
+    /// The index action running, and the ones waiting (a bulk action on many indices is several
+    /// requests; a new action waits instead of dropping the one in flight).
+    op: Option<(OpStep, Pending)>,
+    op_queue: std::collections::VecDeque<OpStep>,
+    op_group: u64,
     modal: Option<Modal>,
     note: Option<(String, bool)>,
     s_index: String,
@@ -173,6 +176,8 @@ pub struct EsView {
     r_line: LineComplete,
     r_hist: Vec<HistItem>,
     r_hist_filter: String,
+    /// "Clear history" clicked once: it asks before the history goes.
+    r_hist_clear: bool,
     s_pending_demo: bool,
     r_complete: crate::dbx::Complete,
     /// Completion words, and the index they were loaded for.
@@ -1672,6 +1677,61 @@ fn prune_selected(sel: &mut BTreeSet<String>, list: &Value) {
     sel.retain(|n| names.contains(n.as_str()));
 }
 
+/// One request of an index action; a bulk action on many indices is several (`part` k of n, one
+/// `group`).
+struct OpStep {
+    group: u64,
+    label: String,
+    method: String,
+    path: String,
+    body: Option<String>,
+    show: bool,
+    part: (usize, usize),
+}
+
+/// The longest path a bulk index action sends at once: Elasticsearch refuses a request line over
+/// 4 KB (`http.max_initial_line_length`); this leaves room for the method and the protocol.
+const PATH_MAX: usize = 3000;
+
+/// The length of a path on the wire: bytes outside ASCII are percent-encoded (3 each).
+fn wire_len(s: &str) -> usize {
+    s.bytes().map(|b| if b.is_ascii() { 1 } else { 3 }).sum()
+}
+
+/// A path naming indices (`/a,b,c/_refresh?x`) split into paths of at most `max` on the wire,
+/// each with a part of the list, in order. A path that fits, or names a single index, stays whole.
+fn split_index_path(path: &str, max: usize) -> Vec<String> {
+    if wire_len(path) <= max {
+        return vec![path.to_string()];
+    }
+    let rest = path.strip_prefix('/').unwrap_or(path);
+    let (list, tail) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let names: Vec<&str> = list.split(',').filter(|n| !n.is_empty()).collect();
+    if names.len() < 2 {
+        return vec![path.to_string()];
+    }
+    let fixed = 1 + wire_len(tail);
+    let mut out = vec![];
+    let mut cur = String::new();
+    for n in names {
+        if !cur.is_empty() && fixed + wire_len(&cur) + 1 + wire_len(n) > max {
+            out.push(format!("/{cur}{tail}"));
+            cur.clear();
+        }
+        if !cur.is_empty() {
+            cur.push(',');
+        }
+        cur.push_str(n);
+    }
+    out.push(format!("/{cur}{tail}"));
+    out
+}
+
+/// The first `n` characters of a text, with `…` when it was longer (a long path in a toast).
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() > n { s.chars().take(n).collect::<String>() + "…" } else { s.to_string() }
+}
+
 /// Documents and bytes of some `_cat/indices` rows.
 fn index_totals<'a>(rows: impl IntoIterator<Item = &'a Value>) -> (u64, u64) {
     rows.into_iter().fold((0, 0), |(d, b), i| (d.saturating_add(num(&i["docs.count"])), b.saturating_add(num(&i["store.size"]))))
@@ -2645,6 +2705,8 @@ impl EsView {
             idx_health: HealthF::All,
             selected: BTreeSet::new(),
             op: None,
+            op_queue: Default::default(),
+            op_group: 0,
             modal: None,
             note: None,
             s_index: String::new(),
@@ -2684,6 +2746,7 @@ impl EsView {
             r_line: Default::default(),
             r_hist,
             r_hist_filter: String::new(),
+            r_hist_clear: false,
             s_pending_demo: false,
             r_complete: Default::default(),
             r_words: vec![],
@@ -2922,14 +2985,17 @@ impl EsView {
                 }
             }
         }
-        let done = self.op.as_ref().and_then(|(l, p, show)| p.poll().map(|r| (l.clone(), r, *show)));
-        if let Some((label, r, show)) = done {
-            self.op = None;
+        // Taken only once its answer is in (`take` before the check would drop a request in flight).
+        let done = self.op.as_ref().and_then(|(_, p)| p.poll()).and_then(|r| self.op.take().map(|(s, _)| (s, r)));
+        if let Some((step, r)) = done {
+            let label = step.label;
+            // More parts of the same bulk action: the reload waits for the last one.
+            let more = self.op_queue.front().is_some_and(|s| s.group == step.group);
             match r {
                 Ok(v) => {
-                    if show {
+                    if step.show {
                         self.modal = Some(json_modal(label, &raw(&v)));
-                    } else {
+                    } else if !more {
                         kit::toast(ctx, kit::Kind::Ok, format!("{label}: OK"));
                         self.mg_loaded = None;
                         self.snaps = None;
@@ -2941,13 +3007,45 @@ impl EsView {
                         }
                     }
                 }
+                Err(e) if step.part.1 > 1 => {
+                    // The parts after a failure are not sent; the ones before did their work.
+                    let before = self.op_queue.len();
+                    self.op_queue.retain(|s| s.group != step.group);
+                    let left = before - self.op_queue.len();
+                    let (k, n) = step.part;
+                    kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("{label}: lô {k}/{n} lỗi, {left} lô sau không chạy: {e}")));
+                    if k > 1 {
+                        self.reload_indices(ctx);
+                    }
+                }
                 Err(e) => kit::toast(ctx, kit::Kind::Error, format!("{label}: {e}")),
             }
+            self.op_next(ctx);
         }
     }
 
+    /// Queues an index action; a bulk one whose path would be too long for one request is split
+    /// into several, sent one after the other.
     fn run(&mut self, ctx: &egui::Context, label: impl Into<String>, method: &str, path: &str, body: Option<&str>, show: bool) {
-        self.op = Some((label.into(), es(ctx, &self.conn, method, path, body), show));
+        let label = label.into();
+        self.op_group += 1;
+        // Only body-less actions name indices in their path (refresh, close, delete…).
+        let paths = if body.is_none() { split_index_path(path, PATH_MAX) } else { vec![path.to_string()] };
+        let n = paths.len();
+        for (k, path) in paths.into_iter().enumerate() {
+            self.op_queue.push_back(OpStep { group: self.op_group, label: label.clone(), method: method.to_string(), path, body: body.map(str::to_string), show, part: (k + 1, n) });
+        }
+        if self.op.is_none() {
+            self.op_next(ctx);
+        }
+    }
+
+    /// Sends the next queued index action, if any.
+    fn op_next(&mut self, ctx: &egui::Context) {
+        if let Some(s) = self.op_queue.pop_front() {
+            let req = es(ctx, &self.conn, &s.method, &s.path, s.body.as_deref());
+            self.op = Some((s, req));
+        }
     }
 
     fn busy(&self) -> bool {
@@ -3130,6 +3228,11 @@ impl EsView {
         }
         if self.busy() {
             kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
+        }
+        // A bulk action sent in several requests: which one is running.
+        if let Some((s, _)) = self.op.as_ref().filter(|(s, _)| s.part.1 > 1) {
+            let (k, n) = s.part;
+            ui.label(RichText::new(crate::i18n::tf(format!("Lô {k}/{n}"))).size(11.5).color(p.fg3)).on_hover_text(s.label.as_str());
         }
     }
 
@@ -3693,8 +3796,11 @@ impl EsView {
                     }
                     ui.separator();
                 }
-                for (label, m, path) in [(crate::i18n::t("Refresh"), "POST", "_refresh"), ("Flush", "POST", "_flush"), (crate::i18n::t("Xoá cache"), "POST", "_cache/clear"), ("Force merge", "POST", "_forcemerge?max_num_segments=1"), (crate::i18n::t("Mở"), "POST", "_open"), (crate::i18n::t("Đóng"), "POST", "_close")] {
-                    if ui.button(label).clicked() {
+                // A closed index among the selection would fail the whole request: it is skipped.
+                for (label, m, path) in [(crate::i18n::t("Refresh"), "POST", "_refresh?ignore_unavailable=true"), ("Flush", "POST", "_flush?ignore_unavailable=true"), (crate::i18n::t("Xoá cache"), "POST", "_cache/clear?ignore_unavailable=true"), ("Force merge", "POST", "_forcemerge?max_num_segments=1&ignore_unavailable=true"), (crate::i18n::t("Mở"), "POST", "_open"), (crate::i18n::t("Đóng"), "POST", "_close")] {
+                    let b = ui.button(label);
+                    let b = if path.contains("ignore_unavailable") { b.on_hover_text(crate::i18n::t("Index đang đóng được bỏ qua")) } else { b };
+                    if b.clicked() {
                         if path == "_close" {
                             // Closed indices cannot be read or written: asked first.
                             self.modal = Some(confirm_modal(crate::i18n::tf(format!("Đóng {n} index? Index đã đóng không đọc / ghi được cho tới khi mở lại.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Đóng"), "POST", format!("/{sel}/_close"), None));
@@ -4856,11 +4962,24 @@ impl EsView {
                 });
                 ui.label(RichText::new(crate::i18n::t("Nhấp: chèn vào Console · chuột phải: chạy lại, cURL, xoá")).size(11.0).color(p.fg3));
                 ui.separator();
-                if ui.button(crate::i18n::t("Xoá lịch sử")).clicked() {
-                    clear = true;
-                    ui.close();
+                // The whole history goes at once: asked on a second click.
+                if this.r_hist_clear {
+                    ui.horizontal(|ui| {
+                        if kit::danger_btn(ui, p, "trash", crate::i18n::tf(format!("Xoá {} request?", this.r_hist.len())).as_str()).clicked() {
+                            clear = true;
+                            this.r_hist_clear = false;
+                        }
+                        if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                            this.r_hist_clear = false;
+                        }
+                    });
+                } else if ui.button(crate::i18n::t("Xoá lịch sử")).clicked() {
+                    this.r_hist_clear = true;
                 }
             });
+            if hb.clicked() {
+                this.r_hist_clear = false;
+            }
             kit::tb_sep(ui, p);
             if kit::btn(ui, p, "braces", crate::i18n::t("Định dạng")).on_hover_text(crate::i18n::t("Định dạng body JSON của các request được chọn, giữ thứ tự khoá (Ctrl+I)")).clicked() {
                 fmt = true;
@@ -4872,7 +4991,9 @@ impl EsView {
             match chosen.as_slice() {
                 [] => {}
                 [c] => {
-                    ui.label(RichText::new(format!("{} {}", c.method, c.path)).monospace().size(12.0).color(p.fg3)).on_hover_text(crate::i18n::t("Request tại con trỏ"));
+                    // A long path is cut at the edge; the whole of it is in the tooltip.
+                    let line = format!("{} {}", c.method, c.path);
+                    ui.add(egui::Label::new(RichText::new(&line).monospace().size(12.0).color(p.fg3)).truncate()).on_hover_text(format!("{}\n{line}", crate::i18n::t("Request tại con trỏ")));
                 }
                 many => {
                     let list = many.iter().map(|c| format!("{} {}", c.method, c.path)).collect::<Vec<_>>().join("\n");
@@ -5730,7 +5851,8 @@ impl EsView {
                         let b = ui.add_enabled_ui(ok, |ui| kit::danger_btn(ui, p, "", label.as_str())).inner;
                         let b = b.on_disabled_hover_text(crate::i18n::tf(format!("Gõ \"{need}\" để xác nhận:")));
                         if ok && (b.clicked() || enter) {
-                            run = Some((format!("{label} {path}"), method.clone(), path.clone(), None));
+                            // A bulk path names every index: the toast shows its start.
+                            run = Some((format!("{label} {}", clip(path, 60)), method.clone(), path.clone(), None));
                             close = true;
                         }
                         if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -6991,6 +7113,35 @@ mod tests {
         assert_eq!(doc_step(2, 3, 1), None);
         assert_eq!(doc_step(0, 0, 1), None);
         assert_eq!(doc_step(4, 3, -1), None, "a row past the end (the page shrank) goes nowhere");
+    }
+
+    #[test]
+    fn bulk_paths_fit_the_request_line() {
+        assert_eq!(split_index_path("/a,b/_refresh", PATH_MAX), ["/a,b/_refresh"]);
+        // One name, however long, is not split.
+        let long = format!("/{}/_close", "x".repeat(50));
+        assert_eq!(split_index_path(&long, 20), [long.clone()]);
+        assert_eq!(split_index_path("/aa,bb,cc/_x", 9), ["/aa,bb/_x", "/cc/_x"]);
+        assert_eq!(split_index_path("/aa,bb,cc?x=1", 8), ["/aa?x=1", "/bb?x=1", "/cc?x=1"]);
+        assert_eq!(split_index_path("/a,b", 3), ["/a", "/b"]);
+        // Non-ASCII names count as percent-encoded.
+        assert_eq!(wire_len("aé"), 7);
+        assert_eq!(split_index_path("/é,é", 6), ["/é", "/é"]);
+        // 500 indices: three requests, each within the limit, every name once and in order.
+        let names: Vec<String> = (0..500).map(|i| format!("logs-2024.01.{i:03}")).collect();
+        let tail = "_forcemerge?max_num_segments=1&ignore_unavailable=true";
+        let parts = split_index_path(&format!("/{}/{tail}", names.join(",")), PATH_MAX);
+        assert_eq!(parts.len(), 3);
+        let mut back: Vec<String> = vec![];
+        for p in &parts {
+            assert!(wire_len(p) <= PATH_MAX);
+            let (list, t) = p[1..].split_once('/').unwrap();
+            assert_eq!(t, tail);
+            back.extend(list.split(',').map(str::to_string));
+        }
+        assert_eq!(back, names);
+        assert_eq!(clip("abc", 3), "abc");
+        assert_eq!(clip("ạbcdef", 3), "ạbc…");
     }
 
     #[test]
