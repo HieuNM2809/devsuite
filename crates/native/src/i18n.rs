@@ -7876,6 +7876,21 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dòng {n}: cần một request (METHOD URL), một biến @tên = giá trị hoặc ###", "Line {n}: expected a request (METHOD URL), an @name = value variable or ###"),
             ("Tệp .http không có request nào để nhập", "The .http file has no requests to import"),
             ("Thiếu dấu ]", "Missing ]"),
+            ("Tỉ lệ…", "Ratio…"),
+            ("Vùng lớn nhất theo tỉ lệ này, ở giữa ảnh", "The largest area at this ratio, centred in the image"),
+            ("Kéo trên ảnh để chọn vùng cắt (hoặc giữ Shift khi kéo)", "Drag on the image to choose the crop (or hold Shift while dragging)"),
+            ("Vùng cắt hiện trên ảnh xem trước; Shift + kéo trên ảnh để chọn vùng.", "The crop shows on the preview; Shift + drag on the image to choose it."),
+            ("Chưa có ảnh nào trong danh sách", "No images in the list yet"),
+            ("Thả để thêm vào danh sách chuyển đổi", "Drop to add to the conversion list"),
+            ("Thả ảnh để quét mã QR", "Drop an image to scan its QR code"),
+            ("Đã thả {count} file: chỉ quét ảnh đầu tiên", "Dropped {count} files: only the first image is scanned"),
+            ("Nhập danh sách từ file", "Import list from file"),
+            ("Nhập từ file…", "Import from file…"),
+            ("Thêm các dòng của một file .txt, .csv hoặc .tsv vào cuối danh sách", "Add the lines of a .txt, .csv or .tsv file to the end of the list"),
+            ("Đang lưu mã — đợi xong hoặc bấm Dừng", "Saving codes — wait for it to finish or press Stop"),
+            ("Dán hai cột từ Excel (tên file ⇥ nội dung) để tự đặt tên cho từng file.", "Paste two columns from Excel (file name ⇥ content) to name each file."),
+            ("File không có dòng nào", "The file has no lines"),
+            ("Đã thêm {n} dòng", "Added {n} lines"),
         ])
     })
 }
