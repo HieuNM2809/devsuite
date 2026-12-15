@@ -1,2 +1,0 @@
-("Sao chép liên kết tới tiêu đề", "Copy link to heading"),
-("Đã sao chép liên kết tới tiêu đề", "Copied link to heading"),

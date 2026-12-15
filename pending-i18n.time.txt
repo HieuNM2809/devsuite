@@ -1,1 +1,0 @@
-("Bấm để đọc số này theo đơn vị này", "Click to read this number in this unit"),

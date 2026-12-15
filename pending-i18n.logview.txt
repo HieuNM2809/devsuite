@@ -1,1 +1,0 @@
-("{} dòng khớp mới", "{} new matching lines"),

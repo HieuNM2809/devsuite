@@ -1,5 +1,0 @@
-("Có khối xung đột không đóng", "A conflict block is not closed"),
-("File có dòng <<<<<<< nhưng thiếu ======= hoặc >>>>>>> nên không tách được hai bên. Sửa tay ở tab Kết quả (F8 tìm dấu xung đột), rồi lưu.", "The file has a <<<<<<< line but no ======= or >>>>>>>, so the two sides cannot be split. Fix it by hand on the Result tab (F8 finds conflict markers), then save."),
-("Mở tab Kết quả", "Open the Result tab"),
-("Xung đột này không tự gộp được: hai bên sửa cùng dòng", "This conflict cannot be merged automatically: both sides changed the same lines"),
-("Tự gộp xung đột đang chọn (khi hai bên sửa các dòng khác nhau)", "Auto-merge the current conflict (when the sides changed different lines)"),
