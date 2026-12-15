@@ -643,10 +643,14 @@ pub fn ts_in(t: Ts, from: Option<Ts>, to: Option<Ts>) -> bool {
 
 /// The stamp that holds after a line whose own stamp is `found`: a time of day alone after a dated
 /// stamp takes that date (a log that prints the date once, then times), so it neither lands in
-/// year 1 in the histogram nor matches a date range of another day.
+/// year 1 in the histogram nor matches a date range of another day. A time more than half a day
+/// before the last one is past midnight: it takes the next date.
 pub fn next_stamp(last: Option<Ts>, found: Option<Ts>) -> Option<Ts> {
     match (last, found) {
-        (Some(Ts { day: Some(d), .. }), Some(Ts { day: None, ms })) => Some(Ts { day: Some(d), ms }),
+        (Some(Ts { day: Some(d), ms: last_ms }), Some(Ts { day: None, ms })) => {
+            let d = if ms < last_ms.saturating_sub(DAY_MS / 2) { d + 1 } else { d };
+            Some(Ts { day: Some(d), ms })
+        }
         (_, Some(f)) => Some(f),
         (l, None) => l,
     }
@@ -993,11 +997,18 @@ impl Context {
         Context { n, last: None, after: 0 }
     }
 
+    /// The lines not shown yet that go before `line` when it matches (the lines fed so far
+    /// must all be before `line`).
+    pub fn before(&self, line: u64) -> std::ops::Range<u64> {
+        let from = line.saturating_sub(self.n);
+        let from = self.last.map_or(from, |l| from.max(l + 1));
+        from.min(line)..line
+    }
+
     pub fn feed(&mut self, line: u64, hit: bool, out: &mut Vec<u64>) {
         if hit {
-            let from = line.saturating_sub(self.n);
-            let from = self.last.map_or(from, |l| from.max(l + 1));
-            out.extend(from..=line);
+            out.extend(self.before(line));
+            out.push(line);
             self.last = Some(line);
             self.after = self.n;
         } else if self.after > 0 {
@@ -1105,6 +1116,9 @@ struct FilterOut {
     tail: Option<u64>,
     /// The shown last line matches (it is not only context).
     tail_hit: bool,
+    /// How many lines at the end of `matches` are only the context before a matching
+    /// unfinished last line: they go again when that line is tested for good.
+    provisional: usize,
     /// Lines tested so far.
     done: u64,
     /// The index generation these results belong to.
@@ -1150,6 +1164,23 @@ impl FilterOut {
     /// Every matching line, ascending (for stepping from match to match).
     fn all_hits(&self) -> Vec<u64> {
         self.hit_lines().iter().copied().chain(self.tail.filter(|_| self.tail_hit)).collect()
+    }
+
+    /// Shown rows for `line` and the lines after it (the unfinished last one included).
+    fn rows_from(&self, line: u64) -> u64 {
+        let before = self.matches.partition_point(|&l| l < line) as u64;
+        self.matches.len() as u64 - before + self.tail.is_some_and(|t| t >= line) as u64
+    }
+
+    /// Replaces the provisional lines at the end of `matches` with `lines`; tells whether they
+    /// changed.
+    fn set_provisional(&mut self, lines: &[u64]) -> bool {
+        let keep = self.matches.len() - self.provisional;
+        let changed = self.matches[keep..] != *lines;
+        self.matches.truncate(keep);
+        self.matches.extend_from_slice(lines);
+        self.provisional = lines.len();
+        changed
     }
 }
 
@@ -1236,6 +1267,9 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             }
             next += offs.len() as u64 - 1;
             let mut o = out.lock().unwrap();
+            // The context shown before the unfinished last line goes: `shown` has it again if
+            // that line (now complete) still matches.
+            o.set_provisional(&[]);
             if cx.is_some() {
                 o.hits.extend(found);
                 o.matches.extend(shown);
@@ -1259,8 +1293,14 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             (hit || cx.as_ref().is_some_and(|c| c.wants_next())).then_some((line, hit))
         });
         let (tail_line, tail_hit) = (tail_state.map(|t| t.0), tail_state.is_some_and(|t| t.1));
+        // A matching last line comes with the lines before it too, for now.
+        let before: Vec<u64> = match (tail_state, cx.as_ref()) {
+            (Some((line, true)), Some(c)) => c.before(line).collect(),
+            _ => Vec::new(),
+        };
         let mut o = out.lock().unwrap();
-        let changed = o.tail != tail_line || o.tail_hit != tail_hit || o.caught_up == indexing;
+        let moved = o.set_provisional(&before);
+        let changed = moved || o.tail != tail_line || o.tail_hit != tail_hit || o.caught_up == indexing;
         o.tail = tail_line;
         o.tail_hit = tail_hit;
         o.caught_up = !indexing;
@@ -3130,6 +3170,9 @@ impl State {
                 doc.reveal = true;
                 // Ctrl+End follows the file from there on (like less +F); any other move stops.
                 *follow = to_end;
+            } else if to_end {
+                // Nothing shown yet (empty file, or no match so far): follow what comes.
+                *follow = true;
             }
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) && total > 0 {
                 if let (Some(a), Some(b)) = (row_line(0), row_line(total - 1)) {
@@ -3483,9 +3526,14 @@ impl State {
             None => None,
         };
         doc.base_lines = base;
-        let fresh = new_lines(base, now_lines);
+        // Showing only the matches: count the new matching rows, not every new line.
+        let fresh = match (rows_only, base) {
+            (true, Some(b)) if b < now_lines => fo.map_or(0, |o| o.rows_from(b)),
+            (true, _) => 0,
+            (false, _) => new_lines(base, now_lines),
+        };
         if fresh > 0 {
-            let label = tf(format!("{} dòng mới", fmt_count(fresh)));
+            let label = if rows_only { tf(format!("{} dòng khớp mới", fmt_count(fresh))) } else { tf(format!("{} dòng mới", fmt_count(fresh))) };
             let font = FontId::proportional(12.5);
             let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), p.fg).size().x);
             let pill = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 26.0), Vec2::new(tw + 40.0, 30.0));
@@ -4075,6 +4123,39 @@ mod tests {
         assert_eq!(run(1, &[2, 4], 10).0, vec![1, 2, 3, 4, 5]);
         // No context: only the matches.
         assert_eq!(run(0, &[1, 3], 5), (vec![1, 3], false));
+        // The lines that would go before a match, without the ones shown already.
+        let mut c = Context::new(3);
+        assert_eq!(c.before(1), 0..1);
+        assert_eq!(c.before(10), 7..10);
+        let mut out = Vec::new();
+        c.feed(5, true, &mut out);
+        assert_eq!(c.before(6), 6..6);
+        c.feed(6, false, &mut out);
+        c.feed(7, false, &mut out);
+        c.feed(8, false, &mut out);
+        assert_eq!(c.before(10), 9..10);
+        assert_eq!(c.before(20), 17..20);
+    }
+
+    #[test]
+    fn filter_out_new_rows_and_provisional_context() {
+        let mut o = FilterOut { matches: vec![2, 5, 9], tail: Some(12), ..Default::default() };
+        assert_eq!(o.rows_from(0), 4);
+        assert_eq!(o.rows_from(5), 3);
+        assert_eq!(o.rows_from(6), 2);
+        assert_eq!(o.rows_from(12), 1);
+        assert_eq!(o.rows_from(13), 0);
+        o.tail = None;
+        assert_eq!(o.rows_from(10), 0);
+        // Context before a matching unfinished last line: added, replaced, then dropped.
+        assert!(o.set_provisional(&[10, 11]));
+        assert_eq!((o.matches.clone(), o.provisional), (vec![2, 5, 9, 10, 11], 2));
+        assert!(!o.set_provisional(&[10, 11]));
+        assert!(o.set_provisional(&[11]));
+        assert_eq!(o.matches, vec![2, 5, 9, 11]);
+        assert!(o.set_provisional(&[]));
+        assert_eq!((o.matches.clone(), o.provisional), (vec![2, 5, 9], 0));
+        assert!(!o.set_provisional(&[]));
     }
 
     #[test]
@@ -4189,6 +4270,13 @@ mod tests {
         assert_eq!(filter_lines(&log, &next_day).unwrap(), Vec::<u64>::new());
         let late = FilterSpec { from: parse_bound("2024-05-01 11:00", false).unwrap(), to: parse_bound("2024-05-01 12:00", true).unwrap(), ..Default::default() };
         assert_eq!(filter_lines(&log, &late).unwrap(), vec![2]);
+        // Past midnight the times belong to the next day; a small step back stays on the day.
+        let late_night = Ts { day: d, ms: 86_390_000 };
+        assert_eq!(next_stamp(Some(late_night), Some(tod)), Some(Ts { day: day(2024, 5, 2), ms: 5_000 }));
+        assert_eq!(next_stamp(Some(late_night), Some(Ts { day: None, ms: 86_000_000 })), Some(Ts { day: d, ms: 86_000_000 }));
+        let night = ["2024-05-01 23:59:50 INFO a", "00:00:05 INFO b", "00:10:00 INFO c"];
+        let may2 = FilterSpec { from: parse_bound("2024-05-02", false).unwrap(), ..Default::default() };
+        assert_eq!(filter_lines(&night, &may2).unwrap(), vec![1, 2]);
     }
 
     #[test]
@@ -4257,6 +4345,47 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         sh.stop.store(true, Ordering::Relaxed);
         assert!(ok, "shown {got:?} hits {hits:?}");
+        ti.join().unwrap();
+        tf_.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_worker_shows_context_before_an_unfinished_matching_line() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-testctxtail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ctxtail.log");
+        std::fs::write(&path, "INFO a\n  at x\n  at y\nERROR tail").unwrap();
+        let sh = Arc::new(Shared::new(false));
+        let (p2, s2) = (path.clone(), sh.clone());
+        let ti = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
+        let s = FilterSpec { query: "ERROR".into(), context: 2, ..Default::default() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Mutex::new(FilterOut::default()));
+        let (p3, s3, c3, o3) = (path.clone(), sh.clone(), cancel.clone(), out.clone());
+        let m = Matcher::new(&s).unwrap();
+        let tf_ = std::thread::spawn(move || filter_worker(p3, s3, m, c3, o3, egui::Context::default()));
+        let wait = |f: &dyn Fn(&FilterOut) -> bool| {
+            for _ in 0..200 {
+                if f(&out.lock().unwrap()) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        // The unfinished last line matches: the two lines above it come along.
+        let first = wait(&|o| o.caught_up && o.matches == vec![1, 2] && o.tail == Some(3) && o.tail_hit && o.hits.is_empty());
+        let state1 = { let o = out.lock().unwrap(); (o.matches.clone(), o.tail, o.provisional) };
+        // Once the line is complete the same lines are shown once, plus the context after it.
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"\nINFO b\nINFO c\nINFO d\n").unwrap();
+        let second = wait(&|o| o.caught_up && o.matches == vec![1, 2, 3, 4, 5] && o.hits == vec![3] && o.tail.is_none() && o.provisional == 0);
+        let state2 = { let o = out.lock().unwrap(); (o.matches.clone(), o.hits.clone(), o.provisional) };
+        cancel.store(true, Ordering::Relaxed);
+        sh.stop.store(true, Ordering::Relaxed);
+        assert!(first, "before growth {state1:?}");
+        assert!(second, "after growth {state2:?}");
         ti.join().unwrap();
         tf_.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
