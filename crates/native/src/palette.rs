@@ -9,7 +9,8 @@
 //! themes), Esc clears the query (closes when it is empty), Ctrl+Shift+C copies the entry's path
 //! (or its name), Delete on an empty query drops a recent entry. A query starting with ">" looks
 //! only at commands and settings, as in VS Code. Files, folders and repositories are also found
-//! by their path ("src/main"). The mouse selects the entry it moves over.
+//! by their path ("src/main"). The mouse selects the entry it moves over. A query that is a sum
+//! ("2*(3+4)", "0xff+1", "= sqrt(2)") shows its value on top; Enter copies it.
 
 use crate::icons;
 use crate::theme::{self, Palette};
@@ -32,6 +33,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Delete", "Bỏ khỏi Gần đây (khi ô tìm trống)"),
     ("Esc", "Xoá ô tìm, rồi đóng"),
     (">", "Chỉ tìm lệnh và cài đặt"),
+    ("2*(3+4)  = sqrt(2)", "Tính nhanh, Enter để copy kết quả"),
 ];
 
 /// The groups a ">" query keeps (commands and settings).
@@ -45,9 +47,228 @@ fn scope(q: &str) -> (bool, &str) {
     }
 }
 
-/// What Ctrl+Shift+C copies: the path of a folder, file or repository, else the title.
+/// What Ctrl+Shift+C copies: the path of a folder, file or repository, a sum's value, else the title.
 fn copy_text(it: &Item) -> String {
-    item_path(it).map_or_else(|| it.title.clone(), str::to_string)
+    item_path(it).or_else(|| it.id.strip_prefix(CALC_ID)).map_or_else(|| it.title.clone(), str::to_string)
+}
+
+// ---------- Calculator ----------
+
+/// The id prefix of the calculator's entry; the value follows.
+const CALC_ID: &str = "calc:";
+
+/// The value of a query that is a sum, as in Raycast and PowerToys Run: `12*3+4`, `2^10`,
+/// `(1+2)/3`, `0xff + 1`, `sqrt(2)`, `15% 4` (remainder), `×` `÷` too. A bare number is not a sum
+/// (it may be part of a name): an operator or a function is needed, or a leading `=`.
+pub fn calc(q: &str) -> Option<f64> {
+    let s = q.trim();
+    let (forced, s) = match s.strip_prefix('=') {
+        Some(r) => (true, r.trim()),
+        None => (false, s),
+    };
+    if s.is_empty() || s.chars().count() > 200 {
+        return None;
+    }
+    let mut p = Calc { s: s.chars().map(|c| match c { '×' => '*', '÷' => '/', '−' => '-', _ => c }).collect(), i: 0, ops: 0, depth: 0 };
+    let v = p.expr()?;
+    p.ws();
+    (p.i == p.s.len() && (forced || p.ops > 0) && v.is_finite()).then_some(if v == 0.0 { 0.0 } else { v })
+}
+
+/// A recursive-descent reader of a sum; `None` on anything else.
+struct Calc {
+    s: Vec<char>,
+    i: usize,
+    /// Operators and functions read: a bare number is not a sum.
+    ops: usize,
+    /// Nesting, bounded: `((((…` must not overflow the stack.
+    depth: usize,
+}
+
+impl Calc {
+    fn ws(&mut self) {
+        while self.s.get(self.i).is_some_and(|c| c.is_whitespace()) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        self.ws();
+        if self.s.get(self.i) == Some(&c) {
+            self.i += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expr(&mut self) -> Option<f64> {
+        self.depth += 1;
+        if self.depth > 64 {
+            return None;
+        }
+        let mut v = self.term()?;
+        loop {
+            if self.eat('+') {
+                v += self.term()?;
+            } else if self.eat('-') {
+                v -= self.term()?;
+            } else {
+                break;
+            }
+            self.ops += 1;
+        }
+        self.depth -= 1;
+        Some(v)
+    }
+
+    fn term(&mut self) -> Option<f64> {
+        let mut v = self.unary()?;
+        loop {
+            if self.eat('*') {
+                v *= self.unary()?;
+            } else if self.eat('/') {
+                v /= self.unary()?;
+            } else if self.eat('%') {
+                v %= self.unary()?;
+            } else {
+                break;
+            }
+            self.ops += 1;
+        }
+        Some(v)
+    }
+
+    /// `-2^2` is -4, as in maths.
+    fn unary(&mut self) -> Option<f64> {
+        if self.eat('-') {
+            self.depth += 1;
+            let v = if self.depth > 64 { None } else { self.unary().map(|v| -v) };
+            self.depth -= 1;
+            return v;
+        }
+        if self.eat('+') {
+            return self.unary();
+        }
+        let base = self.atom()?;
+        if self.eat('^') {
+            self.ops += 1;
+            self.depth += 1;
+            let e = if self.depth > 64 { None } else { self.unary() };
+            self.depth -= 1;
+            return Some(base.powf(e?));
+        }
+        Some(base)
+    }
+
+    fn atom(&mut self) -> Option<f64> {
+        self.ws();
+        let c = *self.s.get(self.i)?;
+        if c == '(' {
+            self.i += 1;
+            let v = self.expr()?;
+            return self.eat(')').then_some(v);
+        }
+        if c.is_ascii_digit() || c == '.' {
+            return self.number();
+        }
+        if c.is_ascii_alphabetic() {
+            let st = self.i;
+            while self.s.get(self.i).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                self.i += 1;
+            }
+            let name: String = self.s[st..self.i].iter().collect::<String>().to_ascii_lowercase();
+            if name == "pi" {
+                return Some(std::f64::consts::PI);
+            }
+            let f: fn(f64) -> f64 = match name.as_str() {
+                "sqrt" => f64::sqrt,
+                "abs" => f64::abs,
+                "round" => f64::round,
+                "floor" => f64::floor,
+                "ceil" => f64::ceil,
+                "ln" => f64::ln,
+                "log" => f64::log10,
+                "sin" => f64::sin,
+                "cos" => f64::cos,
+                "tan" => f64::tan,
+                _ => return None,
+            };
+            if !self.eat('(') {
+                return None;
+            }
+            let v = self.expr()?;
+            self.ops += 1;
+            return self.eat(')').then(|| f(v));
+        }
+        None
+    }
+
+    /// `12`, `1_000`, `1.5`, `.5`, `2e3`, `0xff`, `0b101`.
+    fn number(&mut self) -> Option<f64> {
+        let rest = &self.s[self.i..];
+        if rest.len() > 2 && rest[0] == '0' && matches!(rest[1], 'x' | 'X' | 'b' | 'B') {
+            let radix = if rest[1].eq_ignore_ascii_case(&'x') { 16 } else { 2 };
+            let digits: String = rest[2..].iter().take_while(|c| c.is_digit(radix) || **c == '_').filter(|c| **c != '_').collect();
+            let used = rest[2..].iter().take_while(|c| c.is_digit(radix) || **c == '_').count();
+            if digits.is_empty() {
+                return None;
+            }
+            self.i += 2 + used;
+            return u64::from_str_radix(&digits, radix).ok().map(|v| v as f64);
+        }
+        let mut k = 0;
+        let mut text = String::new();
+        let mut seen_dot = false;
+        while let Some(&c) = rest.get(k) {
+            if c.is_ascii_digit() || c == '_' || (c == '.' && !seen_dot) {
+                seen_dot |= c == '.';
+                if c != '_' {
+                    text.push(c);
+                }
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        // An exponent: `2e3`, `1.5E-2` (only with digits after it).
+        if matches!(rest.get(k), Some('e' | 'E')) {
+            let sign = matches!(rest.get(k + 1), Some('+' | '-')) as usize;
+            if rest.get(k + 1 + sign).is_some_and(|c| c.is_ascii_digit()) {
+                text.push('e');
+                text.extend(rest[k + 1..k + 1 + sign].iter());
+                k += 1 + sign;
+                while let Some(c) = rest.get(k).filter(|c| c.is_ascii_digit()) {
+                    text.push(*c);
+                    k += 1;
+                }
+            }
+        }
+        self.i += k;
+        text.parse().ok()
+    }
+}
+
+/// A sum's value as shown and copied: whole numbers without decimals, others to 10 places with
+/// the trailing zeros dropped, very large or small ones in `e` notation.
+pub fn calc_text(v: f64) -> String {
+    if v != 0.0 && (v.abs() >= 1e15 || v.abs() < 1e-9) {
+        return format!("{v:e}");
+    }
+    if v.fract() == 0.0 {
+        return format!("{}", v as i64);
+    }
+    let s = format!("{v:.10}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The calculator's entry for a query that is a sum.
+fn calc_item(q: &str) -> Option<Item> {
+    let v = calc(q)?;
+    let text = calc_text(v);
+    // Whole numbers also in hex (masks, colours, ports).
+    let desc = if v.fract() == 0.0 && (1.0..9.0e15).contains(&v) { crate::i18n::tf(format!("Enter để copy · 0x{:X}", v as u64)) } else { crate::i18n::t("Enter để copy").to_string() };
+    Some(Item::new("calculator", format!("= {text}"), desc, "", format!("{CALC_ID}{text}")).group("Máy tính"))
 }
 
 /// The path of a folder, file or repository entry.
@@ -418,7 +639,13 @@ impl PaletteUi {
     }
 
     /// The list: group titles and entries with their matched title positions.
+    #[cfg(test)]
     fn rows<'a>(&self, items: &'a [Item]) -> Vec<Row<'a>> {
+        self.rows_with(items, None)
+    }
+
+    /// The list, with the calculator's entry (`calc`) on top when the query is a sum.
+    fn rows_with<'a>(&self, items: &'a [Item], calc: Option<&'a Item>) -> Vec<Row<'a>> {
         let (cmds, q) = scope(&self.q);
         let keep = |it: &Item| !cmds || CMD_GROUPS.contains(&it.group);
         let mut rows = vec![];
@@ -442,6 +669,10 @@ impl PaletteUi {
                 rows.extend(list.into_iter().take(show).map(|it| Row::Item(it, vec![], false)));
             }
         } else {
+            if let Some(it) = calc.filter(|_| !cmds) {
+                rows.push(Row::Head(crate::i18n::t(it.group).to_string()));
+                rows.push(Row::Item(it, vec![], false));
+            }
             // Grouped, the group holding the best match first: Enter still runs the best match.
             let ranked: Vec<_> = rank(q, items, &self.recent).into_iter().filter(|(i, _, _)| keep(&items[*i])).collect();
             for g in groups(ranked.iter().map(|(i, _, _)| &items[*i])) {
@@ -504,7 +735,11 @@ impl PaletteUi {
             self.sel = 0;
             self.follow = true;
         }
-        let rows = self.rows(items);
+        let calc_entry = match scope(&self.q) {
+            (false, q) => calc_item(q),
+            _ => None,
+        };
+        let rows = self.rows_with(items, calc_entry.as_ref());
         // Where each group starts (entry index), for Tab.
         let mut starts = vec![];
         let mut n = 0;
@@ -650,7 +885,9 @@ impl PaletteUi {
                                         }
                                         // A recent entry under the pointer shows an × that drops it.
                                         let closable = *recent && ui.rect_contains_pointer(r);
-                                        paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, on, resp.hovered() || closable, closable);
+                                        // A title or description cut short shows whole under the pointer.
+                                        let cut = paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, on, resp.hovered() || closable, closable);
+                                        let resp = if cut { resp.on_hover_text(if it.desc.is_empty() { it.title.clone() } else { format!("{}\n{}", it.title, it.desc) }) } else { resp };
                                         if closable {
                                             let xr = egui::Rect::from_center_size(egui::pos2(r.right() - 24.0, r.center().y), egui::vec2(22.0, 22.0));
                                             let x = ui.interact(xr, egui::Id::NULL.with(("pal-forget", &it.id)), Sense::click()).on_hover_text(crate::i18n::t("Bỏ khỏi Gần đây"));
@@ -694,6 +931,17 @@ impl PaletteUi {
             self.sel = k;
             ctx.request_repaint();
         }
+        // The calculator's entry is run here: its value is copied (and it is not a recent entry).
+        if let Some(v) = chosen.as_deref().and_then(|id| id.strip_prefix(CALC_ID)) {
+            ctx.copy_text(v.to_string());
+            crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã copy: {v}")));
+            if keep {
+                ctx.request_repaint();
+            } else {
+                self.close();
+            }
+            return None;
+        }
         if let Some(id) = &chosen {
             self.remember(id);
             if keep {
@@ -716,8 +964,9 @@ impl PaletteUi {
 
 /// One entry: icon, title with the matched letters in the accent colour and description; on the
 /// right its state and shortcut.
-/// `bare`: the right side is left empty (an × is drawn there).
-fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize], on: bool, hovered: bool, bare: bool) {
+/// `bare`: the right side is left empty (an × is drawn there). True when the title or the
+/// description was cut short.
+fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize], on: bool, hovered: bool, bare: bool) -> bool {
     let painter = ui.painter();
     let c = row_colors(p, on, hovered);
     if let Some(fill) = c.fill {
@@ -755,13 +1004,20 @@ fn paint_row(ui: &egui::Ui, p: &Palette, r: egui::Rect, it: &Item, hits: &[usize
     job.wrap = egui::text::TextWrapping::truncate_at_width(if it.desc.is_empty() { room } else { room * 0.65 });
     let g = ui.fonts_mut(|f| f.layout_job(job));
     let tw = g.size().x;
+    let mut cut = g.elided;
     painter.galley(egui::pos2(left, cy - g.size().y / 2.0), g, p.fg);
-    if !it.desc.is_empty() && room - tw > 30.0 {
-        let mut dj = egui::text::LayoutJob::simple_singleline(it.desc.clone(), egui::FontId::proportional(12.0), c.desc);
-        dj.wrap = egui::text::TextWrapping::truncate_at_width(room - tw - 10.0);
-        let dg = ui.fonts_mut(|f| f.layout_job(dj));
-        painter.galley(egui::pos2(left + tw + 10.0, cy - dg.size().y / 2.0), dg, c.desc);
+    if !it.desc.is_empty() {
+        if room - tw > 30.0 {
+            let mut dj = egui::text::LayoutJob::simple_singleline(it.desc.clone(), egui::FontId::proportional(12.0), c.desc);
+            dj.wrap = egui::text::TextWrapping::truncate_at_width(room - tw - 10.0);
+            let dg = ui.fonts_mut(|f| f.layout_job(dj));
+            cut |= dg.elided;
+            painter.galley(egui::pos2(left + tw + 10.0, cy - dg.size().y / 2.0), dg, c.desc);
+        } else {
+            cut = true;
+        }
     }
+    cut
 }
 
 /// The palette's keys as a two-column list (the footer's tooltip).
@@ -989,6 +1245,59 @@ mod tests {
             pal.remember(&i.to_string());
         }
         assert_eq!(pal.recent.len(), RECENT_MAX);
+    }
+
+    #[test]
+    fn sums_are_worked_out() {
+        let v = |q: &str| calc(q);
+        assert_eq!(v("1+2*3"), Some(7.0));
+        assert_eq!(v("(1 + 2) * 3"), Some(9.0));
+        assert_eq!(v("2^10"), Some(1024.0));
+        assert_eq!(v("2^3^2"), Some(512.0));
+        assert_eq!(v("-2^2"), Some(-4.0));
+        assert_eq!(v("10 % 4"), Some(2.0));
+        assert_eq!(v("6 × 7"), Some(42.0));
+        assert_eq!(v("1 ÷ 4"), Some(0.25));
+        assert_eq!(v("0xff + 1"), Some(256.0));
+        assert_eq!(v("0b101 * 2"), Some(10.0));
+        assert_eq!(v("1_000 * 3"), Some(3000.0));
+        assert_eq!(v("1.5e3 + .5"), Some(1500.5));
+        assert_eq!(v("sqrt(16)"), Some(4.0));
+        assert_eq!(v("= 42"), Some(42.0));
+        assert_eq!(v("-3 + 3"), Some(0.0));
+        assert!((v("pi*2").unwrap() - std::f64::consts::TAU).abs() < 1e-12);
+        // Not sums: a bare number, names, paths, bad or endless input.
+        for q in ["42", "2024", "src/main", "Mở Git", "c++", "1+", "(1+2", "1/0", "sqrt 4", "foo(2)", "=", "0x", "1..2+1", "e+1"] {
+            assert_eq!(v(q), None, "{q}");
+        }
+        assert_eq!(v(&format!("{}1{}", "(".repeat(80), ")".repeat(80))), None);
+        assert_eq!(v(&"-".repeat(150)), None);
+        assert_eq!(v(&format!("{}1+1", "-".repeat(10))), Some(2.0));
+    }
+
+    #[test]
+    fn sum_values_read_well() {
+        assert_eq!(calc_text(7.0), "7");
+        assert_eq!(calc_text(-0.5), "-0.5");
+        assert_eq!(calc_text(1.0 / 3.0), "0.3333333333");
+        assert_eq!(calc_text(0.1 + 0.2), "0.3");
+        assert_eq!(calc_text(1e20), "1e20");
+        assert_eq!(calc_text(0.0), "0");
+    }
+
+    #[test]
+    fn a_sum_comes_first_and_copies_its_value() {
+        let items = [entry("Mở Git").group("Công cụ")];
+        let pal = PaletteUi { q: "6*7".into(), ..Default::default() };
+        let it = calc_item("6*7").unwrap();
+        assert_eq!(it.title, "= 42");
+        assert_eq!(copy_text(&it), "42");
+        let rows = pal.rows_with(&items, Some(&it));
+        assert!(matches!(rows[1], Row::Item(x, _, _) if x.id == "calc:42"));
+        // ">" looks only at commands.
+        let pal = PaletteUi { q: ">6*7".into(), ..Default::default() };
+        assert!(pal.rows_with(&items, Some(&it)).is_empty());
+        assert!(calc_item("git").is_none());
     }
 
     #[test]
