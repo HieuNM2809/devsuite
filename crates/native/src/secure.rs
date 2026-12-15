@@ -570,9 +570,14 @@ impl Lock {
                     }
                     if avail.is_none() && !busy {
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        // Sized to its content: a full-width row put it at the left edge, under
+                        // everything else centred.
+                        let text = t("Đang kiểm tra Windows Hello…");
+                        let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), p.fg3).size().x);
+                        let w = (12.0 + ui.spacing().item_spacing.x + tw).min(ui.available_width());
+                        ui.allocate_ui_with_layout(egui::vec2(w, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             kit::spinner(ui, 12.0, p.fg3);
-                            ui.label(RichText::new(t("Đang kiểm tra Windows Hello…")).size(12.0).color(p.fg3));
+                            ui.label(RichText::new(text).size(12.0).color(p.fg3));
                         });
                     }
                     if avail == Some(false) {
@@ -629,7 +634,7 @@ fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str) {
 // ---------- Backup ----------
 
 /// Settings files copied as they are, relative to the data folder.
-const FILES: [&str; 16] = ["native.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json", "native-linux.json", "native-linux-snippets.json", "native-toolbox.json", "native-tb-notes.json", "native-tb-snippets.json", "native-tb-color.json", "native-tb-time.json", "native-tb-encode.json", "native-tb-regex.json", "native-db-saved.json"];
+const FILES: [&str; 18] = ["native.json", "native-themes.json", "native-tb-cheat.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json", "native-linux.json", "native-linux-snippets.json", "native-toolbox.json", "native-tb-notes.json", "native-tb-snippets.json", "native-tb-color.json", "native-tb-time.json", "native-tb-encode.json", "native-tb-regex.json", "native-db-saved.json"];
 /// Linux hosts in the data folder (each host's `secret` is a DPAPI blob of this PC).
 const HOSTS: &str = "linux/hosts.json";
 /// The same list in a backup, without secrets, under another name: an older DevSuite copies
@@ -705,7 +710,14 @@ fn secret_key(k: &str) -> bool {
 fn redact_url(s: &str) -> Option<String> {
     let i = s.find("://")?;
     let rest = &s[i + 3..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mut end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // A password with a raw '/', '?' or '#' in it ("u:p/w@h"): "u:p" is no host (no port after
+    // the ':'), so the authority runs on to the '@' after it. Else the password went out whole.
+    if !rest[..end].contains('@') && userinfo_like(&rest[..end]) {
+        if let Some(at) = rest[end..].find('@').map(|a| a + end) {
+            end = rest[at..].find(['/', '?', '#']).map_or(rest.len(), |e| e + at);
+        }
+    }
     let auth = &rest[..end];
     let mut out = String::with_capacity(s.len());
     out.push_str(&s[..i + 3]);
@@ -737,6 +749,11 @@ fn redact_url(s: &str) -> Option<String> {
     (out != s).then_some(out)
 }
 
+/// "user:pass" rather than "host:port" or an IPv6 "[::1]": something not all digits after a ':'.
+fn userinfo_like(a: &str) -> bool {
+    !a.starts_with('[') && a.split_once(':').is_some_and(|(_, p)| !p.is_empty() && !p.bytes().all(|c| c.is_ascii_digit()))
+}
+
 /// Removes every secret from a tree that leaves this PC (connections, hosts).
 fn scrub(v: &mut Value) {
     match v {
@@ -763,7 +780,9 @@ fn scrub(v: &mut Value) {
 /// URLs are left to `redact_url`, and only names made of letters, digits, spaces, '_', '-' and '.'
 /// count, so prose and paths stay.
 fn redact_pairs(s: &str) -> Option<String> {
-    if s.contains("://") || !s.contains('=') {
+    // A URL is left to `redact_url`; a connection string with a URL in one of its values is not
+    // a URL ("Url=http://h;Password=p" kept its password).
+    if s.find("://").is_some_and(|i| !s[..i].contains(['=', ';'])) || !s.contains('=') {
         return None;
     }
     let named = |k: &str| {
@@ -1458,6 +1477,9 @@ pub struct BackupPanel {
     /// The list was read at least once for `root`.
     loaded: bool,
     listing: Option<Receiver<(PathBuf, Vec<Backup>)>>,
+    /// A backup was made or deleted while a listing ran: that listing may have missed it, so
+    /// another one follows.
+    again: bool,
     confirm: Option<Confirm>,
     checking: Option<Receiver<(PathBuf, Result<String, String>)>>,
     job: Option<(Job, Receiver<Result<String, String>>)>,
@@ -1498,6 +1520,9 @@ impl BackupPanel {
                 Ok(None) => {}
                 Ok(Some((root, l))) => {
                     self.listing = None;
+                    if std::mem::take(&mut self.again) {
+                        self.refresh(ctx);
+                    }
                     // A list of another root (OneDrive moved meanwhile) is dropped.
                     if root == self.root {
                         self.list = l;
@@ -1552,7 +1577,11 @@ impl BackupPanel {
                     (_, Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
                 }
                 if job != Job::Stage {
-                    self.refresh(ctx);
+                    if self.listing.is_some() {
+                        self.again = true;
+                    } else {
+                        self.refresh(ctx);
+                    }
                 }
             }
         }
@@ -1589,7 +1618,13 @@ impl BackupPanel {
                 kit::spinner(ui, 14.0, p.accent);
             }
             if let Some(b) = self.list.first() {
-                ui.label(RichText::new(tf(format!("Lần gần nhất: {} · {}", b.at, b.machine))).size(12.0).color(p.fg2));
+                // Cut to the row: a long computer name ran past the popup's right edge.
+                let full = tf(format!("Lần gần nhất: {} · {}", b.at, b.machine));
+                let shown = kit::elide(ui, &full, ui.available_width(), 12.0);
+                let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg2));
+                if shown != full {
+                    r.on_hover_text(full);
+                }
             }
         });
         ui.add_space(4.0);
@@ -1866,6 +1901,53 @@ mod tests {
         let mut v = json!({ "id": "a", "dsn": "Data Source=srv;Initial Catalog=app;Pwd=hunter2" });
         scrub(&mut v);
         assert_eq!(v["dsn"], "Data Source=srv;Initial Catalog=app");
+    }
+
+    #[test]
+    fn raw_password_characters_do_not_leak() {
+        // '/', '?' and '#' in a password not percent-encoded.
+        assert_eq!(redact_url("mysql://u:p/w?x#y@h:3306/db?password=1").as_deref(), Some("mysql://u@h:3306/db"));
+        assert_eq!(redact_url("postgres://me:a/b@db/app").as_deref(), Some("postgres://me@db/app"));
+        // A port, or IPv6, with an '@' further in the path: no password there.
+        assert_eq!(redact_url("https://h:8080/a@b"), None);
+        assert_eq!(redact_url("http://[::1]:80/a@b"), None);
+        assert_eq!(redact_url("http://u:x/y"), None);
+        // A connection string holding a URL still loses its password.
+        assert_eq!(redact_pairs("Server=h;Url=http://x/y;Password=p").as_deref(), Some("Server=h;Url=http://x/y"));
+        assert_eq!(redact_pairs("http://h/?a=1;password=2"), None);
+    }
+
+    #[test]
+    fn custom_themes_go_along() {
+        let base = base("themes");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        std::fs::write(data.join("native-themes.json"), r#"{"themes":[{"name":"Mine"}]}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        assert!(read_manifest(&dir).unwrap().files.iter().any(|f| f == "native-themes.json"));
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        restore(&dir, &other, &other.join("strata.json")).unwrap();
+        assert!(std::fs::read_to_string(other.join("native-themes.json")).unwrap().contains("Mine"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_backup_made_while_listing_is_listed_again() {
+        let base = base("again");
+        let ctx = egui::Context::default();
+        let mut panel = BackupPanel { root: base.clone(), ..Default::default() };
+        let (ltx, lrx) = channel();
+        panel.listing = Some(lrx);
+        let (jtx, jrx) = channel();
+        jtx.send(Ok("ok".to_string())).unwrap();
+        panel.job = Some((Job::Make, jrx));
+        panel.poll(&ctx);
+        assert!(panel.again && panel.job.is_none());
+        // The listing that may have missed it ends: another starts.
+        ltx.send((base.clone(), vec![])).unwrap();
+        panel.poll(&ctx);
+        assert!(!panel.again && panel.listing.is_some() && panel.loaded);
     }
 
     #[test]
