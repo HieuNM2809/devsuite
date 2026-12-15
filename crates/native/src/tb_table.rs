@@ -686,6 +686,11 @@ pub fn parse_cond(q: &str) -> Option<(CmpOp, String)> {
 /// otherwise as text ignoring case (digit runs as numbers).
 fn cmp_value(cell: &str, v: &str) -> Ordering {
     let a = cell.trim();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    if (is_long_digits(a) || is_long_digits(v)) && digits(a) && digits(v) {
+        // As floats, ids past 18 digits would compare equal to their neighbours.
+        return natural_cmp(a, v);
+    }
     if let (Some(x), Some(y)) = (parse_num(a), parse_num(v)) {
         return x.total_cmp(&y);
     }
@@ -693,6 +698,13 @@ fn cmp_value(cell: &str, v: &str) -> Ordering {
         return x.cmp(&y);
     }
     natural_cmp(&a.to_lowercase(), v)
+}
+
+/// The filter text that keeps the rows whose cell is exactly `v` (or, with `not`, is not): the
+/// whole value, not every cell that contains it; the "=" also keeps a value that starts with > or
+/// ! from reading as a condition.
+pub fn value_filter(v: &str, not: bool) -> String {
+    format!("{}{}", if not { "!=" } else { "=" }, v.trim())
 }
 
 /// Whether one cell meets a condition. Comparisons (`>` …) skip empty cells, and a comparison
@@ -1860,7 +1872,8 @@ enum Act {
     CopyCol(usize),
     /// The column's shown values as an SQL `IN (…)` list.
     CopyIn(usize),
-    FilterBy(usize, String),
+    /// Column, value, and whether to keep the rows without it.
+    FilterBy(usize, String, bool),
     InsRow(bool),
     DelRow,
     InsCol(usize),
@@ -2189,14 +2202,15 @@ impl State {
                 return Err(err(t("Đây không phải là file").to_string()));
             }
             if meta.len() > MAX_FILE {
-                return Err(err(tf(format!("File quá lớn ({}); giới hạn là {}.", fmt_size(meta.len()), fmt_size(MAX_FILE)))));
+                // Too big is not missing: no path, so the file stays in the recent list.
+                return Err((None, tf(format!("File quá lớn ({}); giới hạn là {}.", fmt_size(meta.len()), fmt_size(MAX_FILE)))));
             }
             let bytes = std::fs::read(&path).map_err(|e| err(e.to_string()))?;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // A UTF-16 or legacy code page file is written back as UTF-8, with a BOM so Excel still
             // reads it right (UTF-8 without one would garble every accented letter in Excel).
             let (text, enc) = decode_with(bytes, in_enc);
-            let mut l = build(Arc::new(text), forced, header, name, Some(path.clone()), t0).map_err(err)?;
+            let mut l = build(Arc::new(text), forced, header, name, Some(path.clone()), t0).map_err(|e| (None, e))?;
             l.bom = enc != "UTF-8";
             l.enc = enc;
             Ok(l)
@@ -3279,10 +3293,8 @@ impl State {
                         kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép danh sách IN gồm {} giá trị", fmt_count(n))));
                     }
                 }
-                Act::FilterBy(c, v) => {
-                    // The whole value, not every cell that contains it ("=" also keeps a value
-                    // that starts with > or ! from reading as a condition).
-                    self.spec.query = format!("={}", v.trim());
+                Act::FilterBy(c, v, not) => {
+                    self.spec.query = value_filter(&v, not);
                     self.spec.col = Some(c);
                     self.spec_at = -1.0;
                 }
@@ -4351,7 +4363,8 @@ impl State {
                 item(ui, t("Điền xuống  (Ctrl+D)"), Act::FillDown);
                 let v = self.table.cell(r, c).to_string();
                 if !v.trim().is_empty() {
-                    item(ui, t("Lọc theo giá trị này"), Act::FilterBy(c, v));
+                    item(ui, t("Lọc theo giá trị này"), Act::FilterBy(c, v.clone(), false));
+                    item(ui, t("Ẩn các dòng có giá trị này"), Act::FilterBy(c, v, true));
                 }
                 ui.separator();
                 item(ui, t("Chèn dòng phía trên"), Act::InsRow(false));
@@ -4449,7 +4462,7 @@ impl State {
         });
         if let Some((c, v)) = filter {
             self.commit_edit();
-            self.spec.query = format!("={}", v.trim());
+            self.spec.query = value_filter(&v, false);
             self.spec.col = Some(c);
             self.spec_at = -1.0;
             self.tab = Tab::Grid;
@@ -5255,6 +5268,20 @@ mod tests {
         // A number compares with numbers only: names are not "greater than 90".
         assert_eq!(v(">90", None), vec![1]);
         assert!(!cell_meets("abc", CmpOp::Gt, "90") && !cell_meets("abc", CmpOp::Lt, "2024-01-01"));
+    }
+
+    #[test]
+    fn value_filters_match_long_ids_exactly() {
+        assert_eq!(value_filter(" >5 ", false), "=>5");
+        assert_eq!(value_filter("Hà Nội", true), "!=Hà Nội");
+        let t = tbl("id,city\n12345678901234567890,Hà Nội\n12345678901234567891,Huế\n>5,Hà Nội\n");
+        let v = |q: String, col: usize| compute_view(&t, &Spec { query: q, col: Some(col), sort: None });
+        assert_eq!(v(value_filter("12345678901234567891", false), 0), vec![1]);
+        assert_eq!(v(value_filter("12345678901234567891", true), 0), vec![0, 2]);
+        assert_eq!(v(value_filter(">5", false), 0), vec![2]);
+        assert_eq!(v(value_filter("HÀ NỘI", true), 1), vec![1]);
+        assert!(cell_meets("12345678901234567891", CmpOp::Gt, "12345678901234567890"));
+        assert!(cell_meets("99", CmpOp::Lt, "12345678901234567890"));
     }
 
     #[test]
