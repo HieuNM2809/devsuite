@@ -278,10 +278,33 @@ fn notes_text(list: &[&kit::Note]) -> String {
         .join("\n")
 }
 
+/// The same message again (kind, text and tool) right after itself: shown once, counted.
+fn same_note(a: &kit::Note, b: &kit::Note) -> bool {
+    a.kind == b.kind && a.text == b.text && a.tool == b.tool
+}
+
+/// Runs of the same message in a row (oldest first), each as its newest note and how many times
+/// it came: a retry failing every half minute is one card "×12", not a list full of it.
+fn collapse_runs<'a>(list: &[&'a kit::Note]) -> Vec<(&'a kit::Note, usize)> {
+    let mut out: Vec<(&kit::Note, usize)> = vec![];
+    for &n in list {
+        match out.last_mut() {
+            Some((last, c)) if same_note(last, n) => {
+                *last = n;
+                *c += 1;
+            }
+            _ => out.push((n, 1)),
+        }
+    }
+    out
+}
+
 /// The notification centre: a panel next to the sidebar listing every message of this session,
 /// filterable by kind and text.
 pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
     let vid = egui::Id::NULL.with("notes-view");
+    // Before anything is drawn: Esc then closes the note's menu, not the panel under it.
+    let popup_open = egui::Popup::is_any_open(ctx);
     if !*open {
         ctx.data_mut(|d| d.remove::<NotesView>(vid));
         return;
@@ -373,7 +396,7 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                     return;
                 }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    for n in shown.iter().rev() {
+                    for (n, times) in collapse_runs(&shown).into_iter().rev() {
                         let base = match n.kind {
                             kit::Kind::Info => p.accent,
                             kit::Kind::Ok => kit::GREEN,
@@ -385,13 +408,21 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                         let fr = egui::Frame::new().fill(p.bg2).corner_radius(8).inner_margin(egui::Margin { left: 12, right: 32, top: 7, bottom: 7 }).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.add(egui::Label::new(RichText::new(&n.text).color(p.fg)).wrap());
-                            ui.label(RichText::new(format!("{} · {}", if n.tool.is_empty() { "DevSuite" } else { &n.tool }, ago_at(n.at, now))).size(11.0).color(p.fg3));
+                            let meta = format!("{} · {}", if n.tool.is_empty() { "DevSuite" } else { &n.tool }, ago_at(n.at, now));
+                            if times > 1 {
+                                ui.label(RichText::new(format!("{meta} · ×{times}")).size(11.0).color(p.fg3)).on_hover_text(crate::i18n::tf(format!("Lặp lại {times} lần liên tiếp")));
+                            } else {
+                                ui.label(RichText::new(meta).size(11.0).color(p.fg3));
+                            }
                         });
                         let r = fr.response.rect;
                         ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(3.0, r.height())), egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, color);
                         if ui.rect_contains_pointer(r) {
                             let br = egui::Rect::from_min_size(egui::pos2(r.right() - 28.0, r.top() + 4.0), egui::vec2(24.0, 24.0));
-                            if ui.put(br, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", t("Copy nội dung"))).clicked() {
+                            // A child Ui, not `ui.put`: that moves the list's cursor back up to the
+                            // button, so the notes below a hovered one slid up over it.
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                            if kit::icon_btn(&mut child, p, "copy", t("Copy nội dung")).clicked() {
                                 ui.ctx().copy_text(n.text.clone());
                                 kit::toast(ctx, kit::Kind::Ok, t("Đã copy"));
                             }
@@ -419,7 +450,7 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
         *open = false;
     }
     // Esc clears the filter text first, then closes.
-    if free && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if free && !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         if view.q.is_empty() {
             *open = false;
         } else {
@@ -683,6 +714,21 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
         assert!(text.lines().next().unwrap().ends_with("Database: Không kết nối được máy chủ"));
         assert!(text.lines().nth(1).unwrap().ends_with("DevSuite: Đã lưu"));
+    }
+
+    #[test]
+    fn repeated_notes_in_a_row_are_one_card() {
+        let note = |kind, text: &str, at| kit::Note { kind, text: text.into(), at, tool: "Git".into() };
+        let list = [note(kit::Kind::Error, "Hết thời gian", 1), note(kit::Kind::Error, "Hết thời gian", 40), note(kit::Kind::Ok, "Đã lưu", 50), note(kit::Kind::Error, "Hết thời gian", 90), note(kit::Kind::Error, "Hết thời gian", 120)];
+        let refs: Vec<&kit::Note> = list.iter().collect();
+        let runs = collapse_runs(&refs);
+        // Only runs next to each other merge, each keeping its newest time.
+        assert_eq!(runs.iter().map(|(n, c)| (n.at, *c)).collect::<Vec<_>>(), vec![(40, 2), (50, 1), (120, 2)]);
+        // Another kind or tool is another message.
+        let mut other = note(kit::Kind::Error, "Hết thời gian", 130);
+        other.tool = "API".into();
+        assert_eq!(collapse_runs(&[&list[0], &other]).len(), 2);
+        assert!(collapse_runs(&[]).is_empty());
     }
 
     #[test]
