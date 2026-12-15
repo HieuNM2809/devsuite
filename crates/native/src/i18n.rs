@@ -8056,6 +8056,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mọi cách viết, mỗi dòng một cách: tên, Tab, giá trị", "Every notation, one per line: name, Tab, value"),
             ("Đã sao chép mọi cách viết", "Copied every notation"),
             ("Chỉ hiện phần đầu; nút sao chép lấy đủ {} ký tự", "Only the start is shown; the copy button takes all {} characters"),
+            ("Thư mục đã chọn không còn trong Relay: chưa lưu", "The chosen folder is no longer in Relay: not saved"),
+            ("Nghỉ giữa hai request, cho API giới hạn số request mỗi giây", "Pause between two requests, for APIs that limit requests per second"),
+            ("Nghỉ", "Pause"),
+            ("Nghỉ {left} ms trước request kế", "Pausing {left} ms before the next request"),
+            ("Kiểm tra rằng đường dẫn này có trong mọi phản hồi", "Check that this path is in every response"),
+            ("Kiểm tra rằng giá trị ở đường dẫn này luôn bằng giá trị hiện tại", "Check that the value at this path always equals the current one"),
+            ("Thêm kiểm tra cho giá trị này", "Add a check for this value"),
+            ("Đặt biến từ giá trị này", "Set a variable from this value"),
+            ("Sau mỗi phản hồi, chép giá trị ở đường dẫn này vào một biến của môi trường đang dùng", "After each response, copy the value at this path into a variable of the active environment"),
+            ("Đã thêm kiểm tra vào tab Tests", "Added a check to the Tests tab"),
+            ("Phản hồi sau sẽ đặt biến \"{name}\"; đổi tên ở tab Đặt biến", "The next response will set the variable \"{name}\"; rename it in the Set variables tab"),
         ])
     })
 }
