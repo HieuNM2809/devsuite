@@ -8264,6 +8264,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Sao chép mã (Ctrl+Enter); chuột phải: dạng khối Markdown", "Copy the code (Ctrl+Enter); right-click: as a Markdown block"),
             ("Đã sao chép \"{}\" dạng khối Markdown", "Copied \"{}\" as a Markdown block"),
             ("Đang mở trong cửa sổ riêng", "Open in its own window"),
+            ("Khung nhìn (view)", "Views"),
         ])
     })
 }
