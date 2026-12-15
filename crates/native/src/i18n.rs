@@ -7753,6 +7753,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Có tham số theo dõi ({list}): bấm \"Link sạch\" để sao chép link đã bỏ chúng", "Has tracking parameters ({list}): click \"Clean link\" to copy the link without them"),
             ("Link sạch", "Clean link"),
             ("Sao chép link đã bỏ tham số theo dõi:\n{}", "Copy the link without tracking parameters:\n{}"),
+            ("Loại trừ…", "Exclude…"),
+            ("Ẩn các dòng khớp ô này (văn bản, hoặc regex khi bật .*), vd: healthcheck. Esc để xoá.", "Hide lines matching this box (text, or a regex when .* is on), e.g. healthcheck. Esc clears it."),
+            ("Chưa có bộ lọc: nhập văn bản, chọn mức log hoặc khoảng thời gian", "No filter yet: type text, pick log levels or a time range"),
+            ("Xem dòng này trong toàn bộ file", "Show this line in the whole file"),
+            ("Chuyển sang chế độ Tô sáng: thấy cả các dòng quanh nó, bộ lọc vẫn giữ", "Switches to Highlight mode: you see the lines around it, the filter stays"),
+            ("Lọc từ thời điểm {b}", "Filter from {b}"),
+            ("Lọc đến thời điểm {b}", "Filter up to {b}"),
         ])
     })
 }
