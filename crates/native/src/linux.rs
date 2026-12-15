@@ -210,6 +210,10 @@ struct Confirm {
 
 /// The last Run command: where it ran, when it started and how long it took (None while running).
 struct CmdMeta {
+    /// The server id it ran on, the command and its sudo (for "Chạy lại").
+    host: String,
+    cmd: String,
+    sudo: bool,
     host_name: String,
     started: std::time::Instant,
     took: Option<std::time::Duration>,
@@ -285,6 +289,9 @@ pub struct Linux {
     conn: HashMap<String, Conn>,
     /// The server the pending overview is for.
     overview_host: Option<String>,
+    /// Overview reads of the shown server that failed in a row (0 once one succeeds): auto
+    /// refresh keeps retrying a lost server, waiting longer after each failure.
+    overview_fails: u32,
     /// CPU %, memory % and the 1-minute load as % of the cores, per server, oldest first.
     hist: HashMap<String, Vec<[f32; 3]>>,
     procs: Vec<Proc>,
@@ -376,6 +383,7 @@ impl Linux {
             search: String::new(),
             conn: HashMap::new(),
             overview_host: None,
+            overview_fails: 0,
             hist: HashMap::new(),
             procs: vec![],
             procs_req: None,
@@ -470,6 +478,9 @@ impl Linux {
         self.log_text.clear();
         self.log_hint.clear();
         self.log_err = None;
+        // A paused view would park the new log out of sight under an empty box.
+        self.log_paused = false;
+        self.log_pending = None;
         self.load_log(ctx);
     }
 
@@ -494,7 +505,33 @@ impl Linux {
         self.hosts.iter().find(|h| h["id"] == id)
     }
 
+    /// Shows server `id`: what was read from the previous one is dropped and its overview is read.
+    fn select_host(&mut self, ctx: &egui::Context, id: String) {
+        if self.selected.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.selected = Some(id);
+        self.overview = None;
+        self.error = None;
+        self.overview_fails = 0;
+        // A command still running keeps its line: its output arrives labelled with the server it
+        // ran on.
+        if self.cmd_req.is_none() {
+            self.cmd_out = None;
+            self.cmd_meta = None;
+        }
+        self.reset_host_state();
+        self.load_overview(ctx);
+    }
+
     fn load_overview(&mut self, ctx: &egui::Context) {
+        // A read still pending for another server is dropped here: its amber "connecting" dot
+        // must not stay on forever (its answer never comes).
+        if let Some(old) = self.overview_host.take() {
+            if self.selected.as_deref() != Some(old.as_str()) && self.conn.get(&old) == Some(&Conn::Busy) {
+                self.conn.remove(&old);
+            }
+        }
         if let Some(id) = &self.selected {
             self.overview_req = Some(backend::post(ctx, "/linux/overview", json!({ "id": id })));
             self.overview_at = Some(std::time::Instant::now());
@@ -536,6 +573,7 @@ impl Linux {
                     }
                 }
                 Ok(v) => {
+                    self.overview_fails = 0;
                     self.conn.insert(host.clone(), Conn::Up);
                     push_sample(self.hist.entry(host).or_default(), &v);
                     self.overview = Some(v);
@@ -543,6 +581,7 @@ impl Linux {
                     self.error = None;
                 }
                 Err(e) => {
+                    self.overview_fails = self.overview_fails.saturating_add(1);
                     self.conn.insert(host, Conn::Down);
                     self.error = Some(e);
                 }
@@ -622,11 +661,13 @@ impl Linux {
             match r {
                 Ok(v) => {
                     self.form = None;
-                    if let Some(id) = v["host"]["id"].as_str() {
-                        self.selected = Some(id.to_string());
-                    }
                     self.hosts_req = Some(backend::get(ctx, "/linux/hosts"));
-                    self.load_overview(ctx);
+                    // A new server (or a copy) starts clean: the previous server's overview, error
+                    // and processes must not show under its name while it is read.
+                    match v["host"]["id"].as_str() {
+                        Some(id) if self.selected.as_deref() != Some(id) => self.select_host(ctx, id.to_string()),
+                        _ => self.load_overview(ctx),
+                    }
                 }
                 // Shown in the form (which stays open with what was typed), not mixed with the
                 // server's connection error.
@@ -658,8 +699,10 @@ impl Linux {
         let every = if minimised { 0 } else { self.refresh as u64 };
         let mut wake: Option<std::time::Duration> = None;
         let mut wake_in = |d: std::time::Duration| wake = Some(wake.map_or(d, |w| w.min(d)));
-        if every > 0 && self.error.is_none() && self.form.is_none() && self.overview_req.is_none() && self.selected.is_some() {
-            match due_in(self.overview_at.map(|t| t.elapsed()), every) {
+        if every > 0 && self.form.is_none() && self.overview_req.is_none() && self.selected.is_some() {
+            // A lost server is tried again by itself, waiting longer after each failure.
+            let wait = if self.error.is_some() { retry_secs(every, self.overview_fails) } else { every };
+            match due_in(self.overview_at.map(|t| t.elapsed()), wait) {
                 None => self.load_overview(ctx),
                 Some(left) => wake_in(left),
             }
@@ -701,7 +744,7 @@ impl Linux {
         self.tab = Tab::Command;
         self.cmd = cmd.clone();
         self.cmd_out = None;
-        self.cmd_meta = Some(CmdMeta { host_name, started: std::time::Instant::now(), took: None });
+        self.cmd_meta = Some(CmdMeta { host: id.clone(), cmd: cmd.clone(), sudo, host_name, started: std::time::Instant::now(), took: None });
         self.cmd_req = Some(backend::post(ctx, "/linux/exec", json!({ "id": id, "cmd": cmd, "sudo": sudo })));
     }
 
@@ -887,19 +930,7 @@ impl Linux {
                 self.form = Some(form_from_host(h, true));
             }
             if let Some(id) = pick {
-                if self.selected.as_deref() != Some(&id) {
-                    self.selected = Some(id);
-                    self.overview = None;
-                    self.error = None;
-                    // A command still running keeps its line: its output arrives labelled with
-                    // the server it ran on.
-                    if self.cmd_req.is_none() {
-                        self.cmd_out = None;
-                        self.cmd_meta = None;
-                    }
-                    self.reset_host_state();
-                    self.load_overview(&ctx);
-                }
+                self.select_host(&ctx, id);
             }
         });
 
@@ -912,6 +943,8 @@ impl Linux {
                     self.form = None;
                 }
                 if let (true, Some(f)) = (save, self.form.as_mut()) {
+                    // Ctrl+Enter straight from the server field: an address still to split.
+                    apply_ssh_paste(f);
                     // The Save button is off for a bad port, so this always has one.
                     if let Some(port) = parse_port(&f.port) {
                         f.err = None;
@@ -967,6 +1000,8 @@ impl Linux {
                 } else if let Some(e) = self.error.clone() {
                     let red = Color32::from_rgb(0xcf, 0x22, 0x2e);
                     let mut retry = false;
+                    // With auto refresh on, it is tried again by itself (less often each time).
+                    let auto_retry = (self.refresh > 0).then(|| retry_secs(self.refresh as u64, self.overview_fails));
                     egui::Frame::new().fill(crate::kit::mix(p.bg2, red, 0.07)).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, red, 0.35))).corner_radius(10).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                         // As wide as the toolbar above it.
                         ui.set_width(ui.available_width());
@@ -985,6 +1020,10 @@ impl Linux {
                                     retry = crate::kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked();
                                     ui.label(RichText::new(crate::i18n::t("Kiểm tra địa chỉ, cổng và server SSH có đang chạy.")).size(12.0).color(p.fg3));
                                 });
+                                if let Some(s) = auto_retry {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(crate::i18n::tf(format!("Tự thử lại sau khoảng {s} s."))).size(12.0).color(p.fg3));
+                                }
                             });
                         });
                     });
@@ -1097,7 +1136,7 @@ impl Linux {
             ui.set_width(modal_width(ctx, 440.0));
             ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Xoá server {name}?"))).family(crate::theme::semibold()).size(15.0).color(p.fg)).wrap());
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Server được bỏ khỏi danh sách cùng mật khẩu đã lưu. Không có gì thay đổi trên server.")).size(12.5).color(p.fg2)).wrap());
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Server được bỏ khỏi danh sách cùng mật khẩu và lịch sử lệnh đã lưu. Không có gì thay đổi trên server.")).size(12.5).color(p.fg2)).wrap());
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(RichText::new(crate::i18n::t("Xoá server")).color(Color32::WHITE)).fill(crate::kit::RED).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked() {
@@ -1118,6 +1157,10 @@ impl Linux {
                 self.hosts.retain(|x| x["id"] != id.as_str());
                 self.conn.remove(&id);
                 self.hist.remove(&id);
+                // Its Run command history goes with it (it was kept per server id, which is gone).
+                if self.snips.history.remove(&id).is_some() {
+                    self.save_snips();
+                }
                 if self.pinned.contains(&id) {
                     self.pinned.retain(|x| x != &id);
                     self.save_prefs();
@@ -1327,6 +1370,12 @@ impl Linux {
             esc_clears(ui, &r, &mut self.pfilter);
             let (shown, total) = (rows.len(), self.procs.len());
             ui.label(RichText::new(crate::i18n::tf(format!("{shown} / {total} tiến trình"))).size(12.0).color(p.fg3));
+            // What the filtered processes use together (all php-fpm workers, one user's jobs…).
+            if !q.is_empty() && !basic && !rows.is_empty() {
+                let (cpu, mem, rss) = proc_totals(&rows);
+                let text = format!("Σ CPU {cpu:.1}% · MEM {mem:.1}% · RSS {}", crate::onedrive::fmt_size(rss));
+                ui.label(RichText::new(&text).size(12.0).color(p.fg2)).on_hover_text(crate::i18n::t("Tổng của các tiến trình đang hiện (theo bộ lọc)"));
+            }
             if self.procs_req.is_some() {
                 ui.add(egui::Spinner::new().size(12.0).color(p.accent));
             }
@@ -1604,6 +1653,32 @@ impl Linux {
         st.store(ctx, id);
     }
 
+    /// Runs a typed command on the selected server, kept in its history; one that can delete,
+    /// stop or reboot something is shown in full and asked first.
+    fn submit(&mut self, ctx: &egui::Context, c: String, s: bool) {
+        if let Some(what) = risky(&c) {
+            self.ask(Confirm {
+                title: crate::i18n::t("Chạy lệnh có thể gây thay đổi lớn?").to_string(),
+                detail: crate::i18n::tf(format!("Lệnh có \"{what}\": có thể xoá, dừng hoặc khởi động lại thứ gì đó trên server.")),
+                ok: crate::i18n::t("Chạy"),
+                cmd: c,
+                sudo: s,
+                alt: None,
+                host: String::new(),
+                host_name: String::new(),
+                run: true,
+            });
+        } else {
+            if let Some(sel) = self.selected.clone() {
+                push_history(self.snips.history.entry(sel).or_default(), &c);
+                self.save_snips();
+            }
+            self.hist_pos = None;
+            self.draft.clear();
+            self.run(ctx, c, s);
+        }
+    }
+
     fn command_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let mut go = false;
         let id = egui::Id::NULL.with(CMD_ID);
@@ -1745,28 +1820,7 @@ impl Linux {
         }
         if go && !self.cmd.trim().is_empty() && self.cmd_req.is_none() {
             let (c, s) = (self.cmd.trim().to_string(), self.sudo);
-            // A command that can delete, stop or reboot something is shown in full and asked first.
-            if let Some(what) = risky(&c) {
-                self.ask(Confirm {
-                    title: crate::i18n::t("Chạy lệnh có thể gây thay đổi lớn?").to_string(),
-                    detail: crate::i18n::tf(format!("Lệnh có \"{what}\": có thể xoá, dừng hoặc khởi động lại thứ gì đó trên server.")),
-                    ok: crate::i18n::t("Chạy"),
-                    cmd: c,
-                    sudo: s,
-                    alt: None,
-                    host: String::new(),
-                    host_name: String::new(),
-                    run: true,
-                });
-            } else {
-                if let Some(sel) = self.selected.clone() {
-                    push_history(self.snips.history.entry(sel).or_default(), &c);
-                    self.save_snips();
-                }
-                self.hist_pos = None;
-                self.draft.clear();
-                self.run(ctx, c, s);
-            }
+            self.submit(ctx, c, s);
         }
         ui.add_space(6.0);
         if self.cmd_req.is_some() {
@@ -1775,6 +1829,9 @@ impl Linux {
                 ui.label(RichText::new(crate::i18n::t("Đang chạy…")).color(p.fg2));
             });
         }
+        // "Chạy lại": the last command again, on the server it ran on (only while that one is shown).
+        let again: Option<(String, bool)> = self.cmd_meta.as_ref().filter(|m| self.selected.as_deref() == Some(m.host.as_str()) && !m.cmd.trim().is_empty()).map(|m| (m.cmd.clone(), m.sudo));
+        let mut rerun: Option<(String, bool)> = None;
         if let Some(o) = &self.cmd_out {
             let code = o["code"].as_i64().unwrap_or(-1);
             // Filtered: only the matching lines are shown, copied and saved.
@@ -1802,6 +1859,18 @@ impl Linux {
                     if !meta.is_empty() {
                         ui.add(egui::Label::new(RichText::new(meta).size(12.0).color(p.fg3)).truncate());
                     }
+                }
+                let busy = self.cmd_req.is_some();
+                let r = ui.add_enabled_ui(!busy && again.is_some(), |ui| crate::kit::btn(ui, p, "refresh", "")).inner;
+                let r = if busy {
+                    r.on_disabled_hover_text(crate::i18n::t("Đang chạy…"))
+                } else if again.is_none() {
+                    r.on_disabled_hover_text(crate::i18n::t("Lệnh này đã chạy trên server khác"))
+                } else {
+                    r.on_hover_text(crate::i18n::t("Chạy lại lệnh này"))
+                };
+                if r.clicked() {
+                    rerun = again.clone();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let empty = text.is_empty();
@@ -1838,6 +1907,12 @@ impl Linux {
         } else if self.cmd_req.is_none() {
             ui.add_space(8.0);
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gõ lệnh rồi bấm Enter. ↑ / ↓ gọi lại lệnh đã chạy trên server này; nút đồng hồ mở lệnh đã lưu.")).size(12.5).color(p.fg3)).wrap());
+        }
+        if let Some((c, s)) = rerun {
+            if self.cmd_req.is_none() {
+                self.sudo = s;
+                self.submit(ctx, c, s);
+            }
         }
     }
 
@@ -1898,6 +1973,9 @@ impl Linux {
         });
         if go {
             self.log_err = None;
+            // Asked for by hand: shown when it arrives, not parked behind the pause.
+            self.log_paused = false;
+            self.log_pending = None;
             self.load_log(ctx);
         }
         ui.add_space(4.0);
@@ -2009,7 +2087,14 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(crate::i18n::t("tuỳ chọn")).desired_width(w));
             ui.end_row();
             ui.label(crate::i18n::t("Máy chủ"));
-            ui.add(egui::TextEdit::singleline(&mut f.host).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w));
+            let r = ui.add(egui::TextEdit::singleline(&mut f.host).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w));
+            // A pasted "user@host:port" or whole ssh command fills user, port and key too (on
+            // paste or when leaving the field, never while typing).
+            let pasted = r.changed() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+            if (pasted || r.lost_focus()) && apply_ssh_paste(f) {
+                crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::t("Đã tách địa chỉ thành máy chủ, người dùng và cổng."));
+            }
+            r.on_hover_text(crate::i18n::t("Có thể dán user@host:port hoặc cả lệnh ssh"));
             ui.end_row();
             ui.label(crate::i18n::t("Cổng"));
             ui.horizontal(|ui| {
@@ -2083,6 +2168,145 @@ fn form_from_host(h: &Value, copy: bool) -> Form {
     }
 }
 
+/// What an address or ssh command pasted in the form's server field gives: `user@host`,
+/// `user@host:2222`, `ssh://user@[fe80::1]:22`, or a whole `ssh -p 2222 -i key user@host`.
+#[derive(Debug, PartialEq, Default)]
+struct SshPaste {
+    user: Option<String>,
+    host: String,
+    port: Option<u16>,
+    key: Option<String>,
+}
+
+/// Splits a command line into words; "…" and '…' group words with spaces (no escapes).
+fn shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
+/// Reads a pasted address or ssh command (see [`SshPaste`]); None for a plain host name, which
+/// stays as typed. An IPv6 address without brackets is a host, its colons are not a port.
+fn parse_ssh_paste(s: &str) -> Option<SshPaste> {
+    let words = shell_words(s.trim());
+    let mut out = SshPaste::default();
+    let dest = if words.first().is_some_and(|w| w == "ssh" || w.ends_with("/ssh") || w.eq_ignore_ascii_case("ssh.exe")) {
+        // ssh's options that take a value; the first other word is the destination.
+        const VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
+        let mut dest = None;
+        let mut i = 1;
+        while i < words.len() {
+            let w = &words[i];
+            if w == "--" {
+                dest = words.get(i + 1).cloned();
+                break;
+            }
+            if let Some(opt) = w.strip_prefix('-').filter(|o| !o.is_empty()) {
+                let f = opt.chars().next().unwrap_or(' ');
+                if VALUE.contains(f) {
+                    let inline = &opt[f.len_utf8()..];
+                    let val = if inline.is_empty() {
+                        i += 1;
+                        words.get(i)?.clone()
+                    } else {
+                        inline.to_string()
+                    };
+                    match f {
+                        'p' => out.port = Some(parse_port(&val).filter(|_| !val.trim().is_empty())?),
+                        'i' => out.key = Some(val),
+                        'l' => out.user = Some(val),
+                        _ => {}
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            dest = Some(w.clone());
+            break;
+        }
+        dest?
+    } else {
+        // A bare word: only an address with a user or a scheme is read, not a plain name.
+        match words.as_slice() {
+            [w] if w.contains('@') || w.starts_with("ssh://") => w.clone(),
+            _ => return None,
+        }
+    };
+    let dest = dest.strip_prefix("ssh://").unwrap_or(&dest).trim_end_matches('/');
+    let hostport = match dest.rsplit_once('@') {
+        Some((u, h)) => {
+            if u.is_empty() {
+                return None;
+            }
+            out.user = Some(u.to_string());
+            h
+        }
+        None => dest,
+    };
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        match after {
+            "" => (h, None),
+            p => (h, Some(p.strip_prefix(':')?)),
+        }
+    } else {
+        match hostport.split_once(':') {
+            Some((h, p)) if !p.contains(':') => (h, Some(p)),
+            _ => (hostport, None),
+        }
+    };
+    if let Some(p) = port {
+        out.port = Some(p.parse::<u16>().ok().filter(|&n| n > 0)?);
+    }
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    out.host = host.to_string();
+    Some(out)
+}
+
+/// Fills the form from a pasted address or ssh command; false when `f.host` is not one.
+fn apply_ssh_paste(f: &mut Form) -> bool {
+    let Some(v) = parse_ssh_paste(&f.host) else { return false };
+    f.host = v.host;
+    if let Some(u) = v.user {
+        f.user = u;
+    }
+    if let Some(p) = v.port {
+        f.port = p.to_string();
+    }
+    if let Some(k) = v.key {
+        f.key = true;
+        f.key_path = k;
+    }
+    true
+}
+
 /// A port typed in the server form: 1 to 65535 (spaces around it allowed); an empty field is 22.
 fn parse_port(s: &str) -> Option<u16> {
     match s.trim() {
@@ -2099,6 +2323,16 @@ fn due_in(elapsed: Option<std::time::Duration>, secs: u64) -> Option<std::time::
         Some(e) if e < every => Some(every - e + std::time::Duration::from_millis(20)),
         _ => None,
     }
+}
+
+/// Seconds before a lost server is read again after `fails` failures in a row: the refresh
+/// interval while it works, then at least 15 s doubling each time, at most 5 minutes.
+fn retry_secs(every: u64, fails: u32) -> u64 {
+    if fails == 0 {
+        return every;
+    }
+    let base = every.max(15);
+    base.saturating_mul(1u64 << (fails - 1).min(16)).min(300).max(every)
 }
 
 fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
@@ -3156,6 +3390,11 @@ fn proc_matches(x: &Proc, q: &str) -> bool {
     q.is_empty() || x.pid.to_string() == q || x.user.to_lowercase().contains(q) || x.cmd.to_lowercase().contains(q)
 }
 
+/// CPU %, memory % and RSS bytes of `rows` added up (a missing value counts as 0).
+fn proc_totals(rows: &[&Proc]) -> (f32, f32, u64) {
+    rows.iter().fold((0.0, 0.0, 0), |(c, m, r), x| (c + x.cpu.unwrap_or(0.0), m + x.mem.unwrap_or(0.0), r.saturating_add(x.rss.unwrap_or(0))))
+}
+
 /// Sorts by `by`, ties by PID so rows do not jump between refreshes.
 fn sort_procs(v: &mut [&Proc], by: PSort, desc: bool) {
     v.sort_by(|a, b| {
@@ -3844,6 +4083,55 @@ mod tests {
         assert_eq!(due_in(Some(Duration::from_secs(9)), 5), None);
         let left = due_in(Some(Duration::from_secs(2)), 5).unwrap();
         assert!(left >= Duration::from_secs(3) && left < Duration::from_millis(3100));
+    }
+
+    #[test]
+    fn lost_servers_are_retried_less_often() {
+        assert_eq!(retry_secs(5, 0), 5);
+        assert_eq!(retry_secs(2, 1), 15);
+        assert_eq!(retry_secs(5, 2), 30);
+        assert_eq!(retry_secs(30, 1), 30);
+        assert_eq!(retry_secs(30, 3), 120);
+        assert_eq!(retry_secs(5, 6), 300);
+        assert_eq!(retry_secs(5, u32::MAX), 300);
+        // Never sooner than the chosen interval.
+        assert_eq!(retry_secs(30, 1), 30);
+    }
+
+    #[test]
+    fn pasted_addresses_and_ssh_commands() {
+        let p = |s: &str| parse_ssh_paste(s);
+        let sp = |u: Option<&str>, h: &str, port: Option<u16>, k: Option<&str>| Some(SshPaste { user: u.map(str::to_string), host: h.into(), port, key: k.map(str::to_string) });
+        assert_eq!(p("root@10.0.0.5"), sp(Some("root"), "10.0.0.5", None, None));
+        assert_eq!(p(" deploy@web-1.example.com:2222 "), sp(Some("deploy"), "web-1.example.com", Some(2222), None));
+        assert_eq!(p("ssh://u@[fe80::1]:2200/"), sp(Some("u"), "fe80::1", Some(2200), None));
+        assert_eq!(p("u@fe80::1"), sp(Some("u"), "fe80::1", None, None));
+        assert_eq!(p("ssh -p 2222 -i \"C:\\My Keys\\id\" root@h"), sp(Some("root"), "h", Some(2222), Some("C:\\My Keys\\id")));
+        assert_eq!(p("ssh -p2222 -l admin -o StrictHostKeyChecking=no box uptime"), sp(Some("admin"), "box", Some(2222), None));
+        assert_eq!(p("ssh -v -- me@h"), sp(Some("me"), "h", None, None));
+        assert_eq!(p("ssh h"), sp(None, "h", None, None));
+        // A plain name, an unfinished command or a bad port is left as typed.
+        for s in ["10.0.0.5", "server.example.com", "fe80::1", "ssh", "ssh -p", "ssh -p 2222", "ssh -p x h", "u@h:99999", "u@h:0", "@h", "u@", "a b@c", "", "u@[::1", "u@[::1]x"] {
+            assert_eq!(p(s), None, "{s}");
+        }
+        assert_eq!(shell_words(" a  'b c' \"\" d"), ["a", "b c", "", "d"]);
+        // The form takes what was found and keeps the rest.
+        let mut f = Form { host: "ssh -p 2200 -i k ops@db".into(), user: "old".into(), port: "22".into(), ..Default::default() };
+        assert!(apply_ssh_paste(&mut f));
+        assert_eq!((f.host.as_str(), f.user.as_str(), f.port.as_str(), f.key, f.key_path.as_str()), ("db", "ops", "2200", true, "k"));
+        let mut f = Form { host: "db.local".into(), user: "me".into(), ..Default::default() };
+        assert!(!apply_ssh_paste(&mut f));
+        assert_eq!((f.host.as_str(), f.user.as_str()), ("db.local", "me"));
+    }
+
+    #[test]
+    fn filtered_process_totals() {
+        let a = proc(1, "www", 12.5, 2.0, "php-fpm");
+        let b = Proc { cpu: None, mem: None, rss: None, ..proc(2, "www", 0.0, 0.0, "php-fpm") };
+        let c = proc(3, "www", 7.5, 1.5, "php-fpm");
+        let (cpu, mem, rss) = proc_totals(&[&a, &b, &c]);
+        assert_eq!((cpu, mem, rss), (20.0, 3.5, 2000 + 1500));
+        assert_eq!(proc_totals(&[]), (0.0, 0.0, 0));
     }
 
     #[test]
