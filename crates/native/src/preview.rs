@@ -1680,7 +1680,11 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
             None => {
                 let blocks = parse(text);
                 let outline = Rc::new(outline(&blocks));
-                Doc { key, blocks: Rc::new(blocks), outline, heights: vec![], geom }
+                // An edit changes one block or a few: the blocks before and after it keep the
+                // heights the last document drawn at this size gave them, so the next frame
+                // still skips what is off screen instead of laying out the whole text again.
+                let heights = docs.last().filter(|d| d.geom == geom).map_or_else(Vec::new, |d| carry_heights(&d.blocks, &d.heights, &blocks));
+                Doc { key, blocks: Rc::new(blocks), outline, heights, geom }
             }
         };
         let heights = if doc.geom == geom { std::mem::take(&mut doc.heights) } else { vec![] };
@@ -1713,6 +1717,21 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
     if ctx.data(|d| d.get_temp::<(String, u64)>(anchor_id())).is_some_and(|(_, at)| at < pass) {
         ctx.data_mut(|d| d.remove::<(String, u64)>(anchor_id()));
     }
+}
+
+/// Heights for the blocks of `new` known from an older parse: the blocks the two share at the
+/// start and at the end (equal blocks lay out the same); 0 (not known, drawn) for the rest.
+fn carry_heights(old: &[Block], old_h: &[f32], new: &[Block]) -> Vec<f32> {
+    let mut out = vec![0.0; new.len()];
+    if old_h.len() != old.len() {
+        return out;
+    }
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    out[..head].copy_from_slice(&old_h[..head]);
+    let room = old.len().min(new.len()) - head;
+    let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    out[new.len() - tail..].copy_from_slice(&old_h[old.len() - tail..]);
+    out
 }
 
 /// What the toolbar needs from a document: its headings and its web images.
@@ -2690,8 +2709,8 @@ fn reveal(ui: &egui::Ui, name: &str, rect: egui::Rect, align: egui::Align) {
 /// A clicked link: `#anchor` scrolls the preview; web links and files go to the caller, files
 /// as absolute paths so it can open them in the editor.
 fn follow(ui: &egui::Ui, url: &str, env: &mut Env) {
-    if let Some(frag) = url.strip_prefix('#') {
-        goto_anchor(ui.ctx(), &pct_decode(frag).to_lowercase());
+    if let Some(anchor) = link_anchor(url) {
+        goto_anchor(ui.ctx(), &anchor);
         return;
     }
     let target = match file_url(url) {
@@ -2700,6 +2719,56 @@ fn follow(ui: &egui::Ui, url: &str, env: &mut Env) {
         None => resolve(env.base.as_deref(), url).map_or_else(|| url.to_string(), |p| p.to_string_lossy().into_owned()),
     };
     env.click = Some(Click::Link(target));
+}
+
+/// The anchor a `#…` link scrolls to in the preview (decoded, lowercase); None for other links.
+pub fn link_anchor(url: &str) -> Option<String> {
+    url.strip_prefix('#').map(|frag| pct_decode(frag).to_lowercase())
+}
+
+/// The local file a link or image points at, as the preview resolves it (`file://` URLs, paths
+/// relative to `base`, `/…` from the repository root); None for web and `data:` addresses, empty
+/// links, `#anchors`, and relative paths without a `base`.
+pub fn link_file(base: Option<&Path>, url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('#') || is_data(url) {
+        return None;
+    }
+    if let Some(p) = file_url(url) {
+        return Some(p);
+    }
+    if is_remote(url) {
+        return None;
+    }
+    resolve(base, url)
+}
+
+/// Every anchor the preview of `text` can scroll to: heading slugs (raw HTML headings too) and
+/// footnotes (`fn-…`, `fnref-…`).
+pub fn anchors(text: &str) -> HashSet<String> {
+    fn walk(bs: &[Block], out: &mut HashSet<String>) {
+        for b in bs {
+            match b {
+                Block::Heading { slug, .. } => {
+                    out.insert(slug.clone());
+                }
+                Block::Quote { blocks, .. } | Block::Center(blocks) | Block::Details { blocks, .. } => walk(blocks, out),
+                Block::List { items, .. } => items.iter().for_each(|it| walk(&it.blocks, out)),
+                Block::Footnotes(notes) => {
+                    for (label, blocks) in notes {
+                        out.insert(format!("fn-{label}"));
+                        out.insert(format!("fnref-{label}"));
+                        walk(blocks, out);
+                    }
+                }
+                Block::DefList(entries) => entries.iter().flat_map(|(_, defs)| defs).for_each(|d| walk(d, out)),
+                Block::Para(_) | Block::Code { .. } | Block::Math { .. } | Block::Rule | Block::Table { .. } => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    walk(&parse(text), &mut out);
+    out
 }
 
 /// Whether `url` is not a path: it has a scheme (`https:`, `mailto:`, `tel:`, `vscode:` … two
@@ -3463,6 +3532,39 @@ mod tests {
             }
         }
         assert_eq!(drawn[1..], hs.iter().map(|h| h.slug.clone()).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn edits_keep_the_heights_of_unchanged_blocks() {
+        let old = parse("# A\n\none\n\ntwo\n\nthree\n");
+        let hs = [10.0, 20.0, 30.0, 40.0];
+        // The middle paragraph edited: the first two and the last keep their heights.
+        assert_eq!(carry_heights(&old, &hs, &parse("# A\n\none\n\ntwo!\n\nthree\n")), vec![10.0, 20.0, 0.0, 40.0]);
+        // A block inserted: the ones after it move along with their heights.
+        assert_eq!(carry_heights(&old, &hs, &parse("# A\n\nnew\n\none\n\ntwo\n\nthree\n")), vec![10.0, 0.0, 20.0, 30.0, 40.0]);
+        // A block removed, all blocks changed, heights not known yet.
+        assert_eq!(carry_heights(&old, &hs, &parse("# A\n\none\n\nthree\n")), vec![10.0, 20.0, 40.0]);
+        assert_eq!(carry_heights(&old, &hs, &parse("x\n")), vec![0.0]);
+        assert_eq!(carry_heights(&old, &[], &old), vec![0.0; 4]);
+        // The same document: every height (prefix and suffix never overlap).
+        assert_eq!(carry_heights(&old, &hs, &old), hs.to_vec());
+    }
+
+    #[test]
+    fn link_helpers_match_the_preview() {
+        assert_eq!(link_anchor("#C%C3%A0i-%C4%91%E1%BA%B7t"), Some("cài-đặt".into()));
+        assert_eq!(link_anchor("a.md#x"), None);
+        let base = Path::new("C:/repo/docs");
+        assert_eq!(link_file(Some(base), "img/a%20b.png?raw=1"), Some(PathBuf::from("C:/repo/docs/img/a b.png")));
+        assert_eq!(link_file(Some(base), "file:///C:/x.md"), Some(PathBuf::from("C:/x.md")));
+        for u in ["https://x.io/a.png", "mailto:a@b", "data:image/png;base64,AA", "#top", "", "  "] {
+            assert_eq!(link_file(Some(base), u), None, "{u}");
+        }
+        assert_eq!(link_file(None, "img/a.png"), None);
+        let a = anchors("# Một\n\n<h2>Html</h2>\n\n> ## Trong\n\nx[^n]\n\n[^n]: note\n");
+        for k in ["một", "html", "trong", "fn-n", "fnref-n"] {
+            assert!(a.contains(k), "{k} in {a:?}");
+        }
     }
 
     #[test]

@@ -22,6 +22,13 @@
 //! (or `.bad-2`, …) before it can be overwritten; one that cannot be read, or copied, is never
 //! written in that run.
 //!
+//! Files keep their line ends (`\r\n` files are edited with `\n` and written back with `\r\n`).
+//! The open file is looked at again when the window gets the focus back or the page is shown
+//! again: changed by another program, it is reloaded when the draft has no edits, else a bar
+//! offers to reload it; saving over a file changed on disk since it was read asks first. Typing
+//! `*`, `_`, a backtick, `~`, `"`, `(` or `[` over a selection wraps it. The link check
+//! (toolbar) lists `#anchors` with no heading and local files or images that do not exist.
+//!
 //! The draft (text, file path, view settings) is kept in native-tb-markdown.json, written by a
 //! background thread a moment after the last change and once more when the page is dropped (on
 //! exit), never while DEVSUITE_NATIVE_SHOT is set. File dialogs and file reads and writes run on
@@ -1055,6 +1062,114 @@ pub fn move_lines(text: &str, sel: (usize, usize), up: bool) -> Option<Edited> {
     }
 }
 
+/// Typing `*`, `_`, `` ` ``, `~`, `"`, `(` or `[` over a selection (within one line) puts the
+/// pair around it instead of replacing it, the text staying selected: `*` twice makes it bold,
+/// `~` twice strikes it through. None for other characters, no selection or several lines.
+pub fn wrap_typed(text: &str, sel: (usize, usize), typed: &str) -> Option<Edited> {
+    let close = match typed {
+        "*" | "_" | "`" | "~" | "\"" => typed,
+        "(" => ")",
+        "[" => "]",
+        _ => return None,
+    };
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    if a == b || text[a..b].contains('\n') {
+        return None;
+    }
+    let out = format!("{}{typed}{}{close}{}", &text[..a], &text[a..b], &text[b..]);
+    Some(edited(out, a + typed.len(), b + typed.len()))
+}
+
+// ------------------------------------------------------------------ line endings
+
+/// A file's text as the editor keeps it (`\n` line ends) and whether the file used `\r\n`, so it
+/// is written back the way it came: a Windows file does not end up with mixed line ends after
+/// Enter, a moved line or a tidied table.
+pub fn split_eol(s: String) -> (String, bool) {
+    if s.contains("\r\n") {
+        (s.replace("\r\n", "\n"), true)
+    } else {
+        (s, false)
+    }
+}
+
+/// The text to write for the editor's `s`.
+pub fn join_eol(s: &str, crlf: bool) -> String {
+    if crlf {
+        s.replace('\n', "\r\n")
+    } else {
+        s.to_string()
+    }
+}
+
+// ------------------------------------------------------------------ link check
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LinkProblem {
+    /// `#anchor` with no heading (or footnote) of that name in the document.
+    NoAnchor,
+    /// A local file or image that does not exist.
+    NoFile,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BadLink {
+    /// Char range of the whole link (`[text](target)`) in the source.
+    pub range: (usize, usize),
+    /// 1-based line of the link.
+    pub line: usize,
+    pub target: String,
+    pub problem: LinkProblem,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkReport {
+    /// Links and images looked at: `#anchors` and local files.
+    pub checked: usize,
+    /// Relative paths not checked because the document has no folder yet (not saved).
+    pub unchecked: usize,
+    pub bad: Vec<BadLink>,
+}
+
+/// Checks the links and images of `text` the way the preview follows them: `#anchors` against
+/// its headings and footnotes, local paths (relative to `dir`, the document's folder) with
+/// `exists`. Web addresses are not checked.
+pub fn check_links(text: &str, dir: Option<&Path>, exists: impl Fn(&Path) -> bool) -> LinkReport {
+    let mut rep = LinkReport::default();
+    let anchors = crate::preview::anchors(text);
+    let (off, _, body) = crate::preview::split_body(text);
+    let (mut last_b, mut last_c, mut line) = (0usize, 0usize, 1usize);
+    for (ev, r) in Parser::new_ext(body, md_options()).into_offset_iter() {
+        let dest = match ev {
+            Event::Start(Tag::Link { dest_url, link_type, .. }) if link_type != pulldown_cmark::LinkType::Email => dest_url,
+            Event::Start(Tag::Image { dest_url, .. }) => dest_url,
+            _ => continue,
+        };
+        let problem = if let Some(a) = crate::preview::link_anchor(&dest) {
+            rep.checked += 1;
+            (!a.is_empty() && !anchors.contains(&a)).then_some(LinkProblem::NoAnchor)
+        } else if let Some(p) = crate::preview::link_file(dir, &dest) {
+            rep.checked += 1;
+            (!exists(&p)).then_some(LinkProblem::NoFile)
+        } else {
+            if dir.is_none() && !dest.trim().is_empty() && crate::preview::link_file(Some(Path::new(".")), &dest).is_some() {
+                rep.unchecked += 1;
+            }
+            None
+        };
+        let Some(problem) = problem else { continue };
+        // Offsets come in order: count chars and lines from the last bad link on.
+        let (a, b) = ((off + r.start).clamp(last_b, text.len()), (off + r.end).min(text.len()));
+        let gap = text.get(last_b..a).unwrap_or("");
+        last_c += gap.chars().count();
+        line += gap.matches('\n').count();
+        last_b = a;
+        let len = text.get(a..b.max(a)).map_or(0, |s| s.chars().count());
+        rep.bad.push(BadLink { range: (last_c, last_c + len), line, target: dest.to_string(), problem });
+    }
+    rep
+}
+
 // ------------------------------------------------------------------ recent files, word goal
 
 const RECENT_MAX: usize = 10;
@@ -1110,11 +1225,13 @@ struct Saved {
     goal: u32,
     /// Find: match case.
     find_case: bool,
+    /// `path` uses `\r\n` line ends (the text here always has `\n`).
+    crlf: bool,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { text: String::new(), path: None, clean: None, view: View::Split, toc: true, sync: true, split: 0.5, recent: vec![], goal: 0, find_case: false }
+        Saved { text: String::new(), path: None, clean: None, view: View::Split, toc: true, sync: true, split: 0.5, recent: vec![], goal: 0, find_case: false, crlf: false }
     }
 }
 
@@ -1177,12 +1294,46 @@ fn bad_copy_path(path: &Path) -> PathBuf {
 
 // ------------------------------------------------------------------ state
 
+/// A file's modification time and size as last read or written here: tells whether something
+/// else changed it since.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
+}
+
+fn read_utf8(path: &Path) -> Result<String, String> {
+    std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string()))
+}
+
+/// Reads a file to open (worker thread); the stamp is taken first, so a change made while it is
+/// read is noticed the next time the file is looked at.
+fn open_msg(path: PathBuf) -> Msg {
+    let stamp = stamp_of(&path);
+    match read_utf8(&path) {
+        Ok(text) => Msg::Opened(Incoming { path, text, stamp }),
+        Err(e) => Msg::OpenFailed(path, e),
+    }
+}
+
+/// A file read from disk, as it is there (line ends not changed yet).
+struct Incoming {
+    path: PathBuf,
+    text: String,
+    stamp: Option<Stamp>,
+}
+
 enum Msg {
-    Opened(PathBuf, Result<String, String>),
-    /// Saved Markdown: the path and the hash of the text written.
-    Saved(PathBuf, u64, Result<(), String>),
+    Opened(Incoming),
+    OpenFailed(PathBuf, String),
+    /// Saved Markdown: the path, the hash of the text written and the file's stamp after it.
+    Saved(PathBuf, u64, Result<Option<Stamp>, String>),
+    /// Not saved: the file changed on disk since it was opened or last saved here.
+    Conflict(PathBuf),
     Exported(PathBuf, Result<(), String>),
     Cancelled,
+    /// The open file looked at again: its stamp and, when that is not the one known, its text.
+    Disk(PathBuf, Option<Stamp>, Option<String>),
 }
 
 #[derive(Clone, PartialEq)]
@@ -1193,6 +1344,10 @@ enum Pending {
     OpenPath(PathBuf),
     /// Show the file that was read while the draft changed (`State::incoming`).
     Loaded,
+    /// Show the file as it is now on disk (`State::disk_change`), dropping the edits here.
+    Reload,
+    /// Save over a file that changed on disk since it was read.
+    Overwrite,
 }
 
 /// The find and replace bar over the editor.
@@ -1292,7 +1447,21 @@ pub struct State {
     after_save: Option<Pending>,
     /// A file read from disk that waits for the discard confirmation: the draft changed while
     /// the file dialog was open.
-    incoming: Option<(PathBuf, String)>,
+    incoming: Option<Incoming>,
+    /// The open file uses `\r\n` line ends.
+    crlf: bool,
+    /// The open file's stamp as last read or written here.
+    stamp: Option<Stamp>,
+    /// A look at the open file is running.
+    checking: bool,
+    /// The open file changed on disk while the draft has edits: a bar offers to reload it.
+    disk_change: Option<Incoming>,
+    /// Window focus and render pass last frame: the file is looked at again when the window
+    /// gets the focus back or the page is shown again.
+    was_focused: bool,
+    last_pass: u64,
+    /// The link check, for (text gen, document folder).
+    links: Option<(u64, Option<PathBuf>, LinkReport)>,
     /// Hash of the draft the user agreed to replace when asking to open a file.
     discard_ok: Option<u64>,
     // Draft saving.
@@ -1326,8 +1495,19 @@ impl Default for State {
 }
 
 impl State {
-    fn from_saved(s: Saved, store: PathBuf) -> Self {
+    fn from_saved(mut s: Saved, store: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
+        // A draft from before line ends were kept apart: the same text with `\n`, still clean
+        // when it was.
+        if s.text.contains("\r\n") {
+            let was = hash_of(&s.text);
+            let (text, crlf) = split_eol(std::mem::take(&mut s.text));
+            s.text = text;
+            s.crlf |= crlf;
+            if s.clean == Some(was) {
+                s.clean = Some(hash_of(&s.text));
+            }
+        }
         let text_hash = hash_of(&s.text);
         State {
             text: s.text,
@@ -1372,6 +1552,13 @@ impl State {
             confirm: None,
             after_save: None,
             incoming: None,
+            crlf: s.crlf,
+            stamp: None,
+            checking: false,
+            disk_change: None,
+            was_focused: false,
+            last_pass: 0,
+            links: None,
             discard_ok: None,
             dirty_at: None,
             store,
@@ -1429,6 +1616,7 @@ impl State {
             recent: self.recent.clone(),
             goal: self.goal,
             find_case: self.find.case,
+            crlf: self.crlf,
         }
     }
 
@@ -1539,14 +1727,23 @@ impl State {
         }
         match what {
             Pending::Loaded => {
-                if let Some((path, text)) = self.incoming.take() {
-                    self.load_opened(ctx, path, text, now);
+                if let Some(f) = self.incoming.take() {
+                    self.load_opened(ctx, f, now, false);
                 }
             }
+            Pending::Reload => {
+                if let Some(f) = self.disk_change.take() {
+                    self.load_opened(ctx, f, now, true);
+                }
+            }
+            Pending::Overwrite => self.save_file(ctx, false, true),
             Pending::New => {
                 self.text.clear();
                 self.path = None;
                 self.clean = None;
+                self.crlf = false;
+                self.stamp = None;
+                self.disk_change = None;
                 self.sel = (0, 0);
                 self.force_ed = Some(0.0);
                 self.force_pv = Some(0.0);
@@ -1567,10 +1764,7 @@ impl State {
                         d = d.set_directory(dir);
                     }
                     let msg = match d.pick_file() {
-                        Some(p) => {
-                            let r = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string()));
-                            Msg::Opened(p, r)
-                        }
+                        Some(p) => open_msg(p),
                         None => Msg::Cancelled,
                     };
                     let _ = tx.send(msg);
@@ -1582,8 +1776,7 @@ impl State {
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
-                    let r = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| String::from_utf8(b).map_err(|_| t("Tệp không phải văn bản UTF-8").to_string()));
-                    let _ = tx.send(Msg::Opened(p, r));
+                    let _ = tx.send(open_msg(p));
                     ctx.request_repaint();
                 });
             }
@@ -1591,19 +1784,32 @@ impl State {
     }
 
     fn save(&mut self, ctx: &egui::Context, save_as: bool) {
+        self.save_file(ctx, save_as, false);
+    }
+
+    /// Writes the document (with the file's own line ends). Saving to the open file first checks
+    /// that nothing else changed it since it was read or saved here; `force` writes anyway.
+    fn save_file(&mut self, ctx: &egui::Context, save_as: bool, force: bool) {
         if self.busy {
             return;
         }
-        let text = self.text.clone();
+        let text = join_eol(&self.text, self.crlf);
         let h = self.hash();
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         match self.path.clone().filter(|_| !save_as) {
             Some(path) => {
                 self.busy = true;
+                let expect = if force { None } else { self.stamp };
                 std::thread::spawn(move || {
-                    let r = crate::theme::write_atomic(&path, &text);
-                    let _ = tx.send(Msg::Saved(path, h, r));
+                    let now = stamp_of(&path);
+                    let msg = if expect.is_some() && now.is_some() && now != expect {
+                        Msg::Conflict(path)
+                    } else {
+                        let r = crate::theme::write_atomic(&path, &text).map(|_| stamp_of(&path));
+                        Msg::Saved(path, h, r)
+                    };
+                    let _ = tx.send(msg);
                     ctx2.request_repaint();
                 });
             }
@@ -1620,7 +1826,7 @@ impl State {
                     }
                     let msg = match d.save_file() {
                         Some(path) => {
-                            let r = crate::theme::write_atomic(&path, &text);
+                            let r = crate::theme::write_atomic(&path, &text).map(|_| stamp_of(&path));
                             Msg::Saved(path, h, r)
                         }
                         None => Msg::Cancelled,
@@ -1667,43 +1873,98 @@ impl State {
         });
     }
 
-    /// Shows a file read from disk as the document.
-    fn load_opened(&mut self, ctx: &egui::Context, path: PathBuf, text: String, now: f64) {
+    /// Shows a file read from disk as the document. `reload`: the same file again, changed on
+    /// disk; the cursor and the scroll position stay where they were.
+    fn load_opened(&mut self, ctx: &egui::Context, f: Incoming, now: f64, reload: bool) {
+        let Incoming { path, text, stamp } = f;
+        let (text, crlf) = split_eol(text);
         self.clean = Some(hash_of(&text));
         self.text = text;
+        self.crlf = crlf;
+        self.stamp = stamp;
+        self.disk_change = None;
         self.path = Some(path.clone());
         push_recent(&mut self.recent, &path);
         self.find.key = None;
-        self.sel = (0, 0);
-        self.force_ed = Some(0.0);
-        self.force_pv = Some(0.0);
         self.changed(now);
+        let n = self.text.chars().count();
+        let sel = if reload { (self.sel.0.min(n), self.sel.1.min(n)) } else { (0, 0) };
+        self.sel = sel;
+        if !reload {
+            self.force_ed = Some(0.0);
+            self.force_pv = Some(0.0);
+        }
         let mut st = egui::TextEdit::load_state(ctx, Self::editor_id()).unwrap_or_default();
-        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(sel.0), egui::text::CCursor::new(sel.1))));
         st.store(ctx, Self::editor_id());
-        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {}", file_name(&path))));
+        let msg = if reload { tf(format!("Đã tải lại {} (tệp được sửa bên ngoài)", file_name(&path))) } else { tf(format!("Đã mở {}", file_name(&path))) };
+        kit::toast(ctx, kit::Kind::Ok, msg);
+    }
+
+    /// Looks at the open file again on a worker thread (reading it only when its stamp is not
+    /// the one known), to notice changes made by other programs.
+    fn check_disk(&mut self, ctx: &egui::Context) {
+        if self.checking || self.busy || shot_mode() {
+            return;
+        }
+        let Some(path) = self.path.clone() else { return };
+        self.checking = true;
+        let known = self.stamp;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let st = stamp_of(&path);
+            let text = if st.is_some() && st != known { read_utf8(&path).ok() } else { None };
+            let _ = tx.send(Msg::Disk(path, st, text));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The open file as it is on disk now: nothing to do when it is what was opened or saved
+    /// here; shown at once when the draft has no edits; else a bar offers to reload it.
+    fn disk_seen(&mut self, ctx: &egui::Context, path: PathBuf, st: Option<Stamp>, text: Option<String>, now: f64) {
+        self.checking = false;
+        if self.busy || !self.path.as_ref().is_some_and(|p| same_path(p, &path)) {
+            return;
+        }
+        let Some(text) = text else { return };
+        let disk = hash_of(&split_eol(text.clone()).0);
+        if Some(disk) == self.clean {
+            self.stamp = st;
+        } else if disk == self.hash() {
+            // Changed on disk to what is in the editor already.
+            self.clean = Some(disk);
+            self.stamp = st;
+            self.disk_change = None;
+        } else if !self.modified() {
+            self.load_opened(ctx, Incoming { path, text, stamp: st }, now, true);
+        } else {
+            self.disk_change = Some(Incoming { path, text, stamp: st });
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context, now: f64) {
         while let Ok(m) = self.rx.try_recv() {
-            self.busy = false;
-            self.in_dialog = false;
+            if !matches!(m, Msg::Disk(..)) {
+                self.busy = false;
+                self.in_dialog = false;
+            }
             match m {
                 Msg::Cancelled => {
                     self.after_save = None;
                     self.discard_ok = None;
                     self.incoming = None;
                 }
-                Msg::Opened(path, Ok(text)) => {
+                Msg::Opened(f) => {
                     let ok = self.discard_ok.take();
                     if self.modified() && ok != Some(self.hash()) {
-                        self.incoming = Some((path, text));
+                        self.incoming = Some(f);
                         self.confirm = Some(Pending::Loaded);
                     } else {
-                        self.load_opened(ctx, path, text, now);
+                        self.load_opened(ctx, f, now, false);
                     }
                 }
-                Msg::Opened(path, Err(e)) => {
+                Msg::OpenFailed(path, e) => {
                     // A recent entry that cannot be read any more leaves the list.
                     if !path.exists() {
                         self.recent.retain(|x| !same_path(x, &path));
@@ -1711,9 +1972,11 @@ impl State {
                     }
                     kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được {}: {e}", file_name(&path))));
                 }
-                Msg::Saved(path, h, Ok(())) => {
+                Msg::Saved(path, h, Ok(st)) => {
                     self.path = Some(path.clone());
                     self.clean = Some(h);
+                    self.stamp = st;
+                    self.disk_change = None;
                     push_recent(&mut self.recent, &path);
                     self.dirty_at = Some(now);
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", file_name(&path))));
@@ -1725,6 +1988,8 @@ impl State {
                     self.after_save = None;
                     kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được {}: {e}", file_name(&path))));
                 }
+                Msg::Conflict(_) => self.confirm = Some(Pending::Overwrite),
+                Msg::Disk(path, st, text) => self.disk_seen(ctx, path, st, text, now),
                 Msg::Exported(path, Ok(())) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất HTML: {}", file_name(&path)))),
                 Msg::Exported(path, Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không xuất được {}: {e}", file_name(&path)))),
             }
@@ -1739,6 +2004,13 @@ impl State {
         self.poll(&ctx, now);
         self.refresh();
         self.shortcuts(&ctx, now);
+        // The open file is looked at again when the window gets the focus back or this page is
+        // shown again (frames went to another page meanwhile): no timer, no idle work.
+        let (pass, focused) = (ctx.cumulative_pass_nr(), ctx.input(|i| i.focused));
+        if (focused && !self.was_focused) || pass > self.last_pass + 2 {
+            self.check_disk(&ctx);
+        }
+        (self.was_focused, self.last_pass) = (focused, pass);
 
         ui.spacing_mut().item_spacing.y = 0.0;
         let full = ui.available_rect_before_wrap();
@@ -1747,8 +2019,15 @@ impl State {
 
         let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(full));
         self.toolbar(&mut tb, p, &ctx, narrow, now);
-        let tb_bottom = tb.min_rect().bottom();
+        let mut tb_bottom = tb.min_rect().bottom();
         ui.painter().hline(full.x_range(), tb_bottom, Stroke::new(1.0, p.border));
+        if self.disk_change.is_some() {
+            let br = egui::Rect::from_min_max(egui::pos2(full.left(), tb_bottom + 1.0), egui::pos2(full.right(), tb_bottom + 39.0));
+            let mut bu = ui.new_child(egui::UiBuilder::new().max_rect(br).id_salt("tb-md-disk"));
+            self.disk_bar(&mut bu, p, &ctx);
+            tb_bottom = br.bottom();
+            ui.painter().hline(full.x_range(), tb_bottom, Stroke::new(1.0, p.border));
+        }
 
         let sb_h = 24.0;
         let body = egui::Rect::from_min_max(egui::pos2(full.left(), tb_bottom + 1.0), egui::pos2(full.right(), (full.bottom() - sb_h).max(tb_bottom + 1.0)));
@@ -1822,6 +2101,47 @@ impl State {
         self.autosave(&ctx, now);
         if let Some(n) = self.note.take() {
             kit::toast(&ctx, kit::Kind::Error, n);
+        }
+    }
+
+    /// The bar shown when the open file changed on disk while the draft has edits: reload it
+    /// (asking first: the edits here are dropped) or keep the draft (saving it later replaces the
+    /// file without asking again).
+    fn disk_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let Some(name) = self.disk_change.as_ref().map(|f| file_name(&f.path)) else { return };
+        let warn = kit::warn_text(p);
+        let mut act = None;
+        egui::Frame::new().fill(kit::mix(p.bg, kit::AMBER, if p.dark { 0.14 } else { 0.1 })).inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(30.0);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                crate::icons::show(ui, "alert", 15.0, warn);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::btn(ui, p, "", t("Giữ bản đang soạn")).on_hover_text(t("Bỏ qua thay đổi trên đĩa; lần lưu sau sẽ ghi đè tệp")).clicked() {
+                        act = Some(false);
+                    }
+                    if kit::btn(ui, p, "refresh", t("Tải lại")).on_hover_text(t("Mở bản trên đĩa thay cho bản đang soạn (sẽ hỏi trước)")).clicked() {
+                        act = Some(true);
+                    }
+                    let msg = tf(format!("{name} đã được sửa bên ngoài DevSuite trong lúc bạn đang soạn."));
+                    let shown = kit::elide(ui, &msg, ui.available_width() - 4.0, 13.0);
+                    let r = ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.label(RichText::new(&shown).size(13.0).color(p.fg)));
+                    if shown != msg {
+                        r.inner.on_hover_text(&msg);
+                    }
+                });
+            });
+        });
+        match act {
+            Some(true) => self.confirm = Some(Pending::Reload),
+            Some(false) => {
+                if let Some(f) = self.disk_change.take() {
+                    self.stamp = f.stamp;
+                }
+                ctx.request_repaint();
+            }
+            None => {}
         }
     }
 
@@ -1952,6 +2272,23 @@ impl State {
                 ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
                 self.apply(ctx, e, now);
             }
+        }
+        // `*`, `_`, `` ` ``, `~`, `"`, `(`, `[` typed over a selection go around it: only when it
+        // is the one thing typed this frame and nothing moved the cursor first.
+        let typed = ctx.input(|i| {
+            let mut texts = i.events.iter().filter_map(|e| if let egui::Event::Text(s) = e { Some(s.as_str()) } else { None });
+            let one = texts.next().map(str::to_string);
+            let busy = texts.next().is_some()
+                || i.events.iter().any(|e| match e {
+                    egui::Event::Ime(_) | egui::Event::Paste(_) | egui::Event::Cut | egui::Event::Copy => true,
+                    egui::Event::Key { key, pressed: true, .. } => matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::A),
+                    _ => false,
+                });
+            one.filter(|_| !busy)
+        });
+        if let Some(e) = typed.and_then(|s| wrap_typed(&self.text, self.sel, &s)) {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+            self.apply(ctx, e, now);
         }
         // Alt+Up / Alt+Down move the selected lines.
         for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
@@ -2102,7 +2439,7 @@ impl State {
                 let (txt, col) = if self.find.query.is_empty() {
                     (String::new(), p.fg3)
                 } else if n == 0 {
-                    (t("Không có kết quả").to_string(), kit::RED)
+                    (t("Không có kết quả").to_string(), kit::bad_text(p))
                 } else if let Some(i) = cur {
                     (format!("{}/{n}", i + 1), p.fg2)
                 } else {
@@ -2179,6 +2516,61 @@ impl State {
         }
         ctx.copy_text(html_body(&self.text));
         kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép HTML"));
+    }
+
+    /// The link check button and its menu: broken `#anchors` and missing files, each a button
+    /// that selects the link in the editor (its char range is returned). The check runs when the
+    /// menu opens, again only after the text changes.
+    fn links_menu(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<(usize, usize)> {
+        let dir = self.path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
+        let fresh = self.links.as_ref().is_some_and(|(g, d, _)| *g == self.gen && *d == dir);
+        let bad = self.links.as_ref().filter(|_| fresh).map_or(0, |l| l.2.bad.len());
+        let tip = if bad > 0 { tf(format!("Kiểm tra liên kết: {bad} liên kết hỏng")) } else { t("Kiểm tra liên kết: tiêu đề (#…) và tệp, ảnh trên máy").to_string() };
+        let b = kit::icon_btn_on(ui, p, "link", &tip, bad > 0);
+        let (text, gen, cache) = (&self.text, self.gen, &mut self.links);
+        let mut go = None;
+        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(320.0);
+            ui.set_max_width(420.0);
+            if !cache.as_ref().is_some_and(|(g, d, _)| *g == gen && *d == dir) {
+                *cache = Some((gen, dir.clone(), check_links(text, dir.as_deref(), Path::exists)));
+            }
+            let Some((_, _, rep)) = cache.as_ref() else { return };
+            ui.label(RichText::new(t("Kiểm tra liên kết")).family(crate::theme::semibold()));
+            ui.add_space(4.0);
+            let summary = if rep.bad.is_empty() {
+                (tf(format!("Không có liên kết hỏng ({n} liên kết đã kiểm tra)", n = rep.checked)), kit::ok_text(p))
+            } else {
+                (tf(format!("{bad} liên kết hỏng / {n} đã kiểm tra", bad = rep.bad.len(), n = rep.checked)), kit::bad_text(p))
+            };
+            ui.label(RichText::new(summary.0).size(12.5).color(summary.1));
+            if rep.unchecked > 0 {
+                ui.label(RichText::new(tf(format!("{n} đường dẫn tương đối chưa kiểm tra được: lưu tài liệu thành tệp trước", n = rep.unchecked))).size(11.5).color(p.fg3));
+            }
+            if rep.bad.is_empty() {
+                return;
+            }
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for l in &rep.bad {
+                    let why = match l.problem {
+                        LinkProblem::NoAnchor => t("không có tiêu đề này"),
+                        LinkProblem::NoFile => t("không tìm thấy tệp"),
+                    };
+                    let line = tf(format!("Dòng {line}: {target} ({why})", line = l.line, target = l.target));
+                    let shown = kit::elide(ui, &line, 400.0, 13.0);
+                    let r = ui.add(egui::Button::new(RichText::new(shown).size(13.0)).frame(false).min_size(egui::vec2(ui.available_width(), 26.0)));
+                    if r.on_hover_text(format!("{}\n{}", l.target, t("Bấm để chọn liên kết trong khung soạn thảo"))).clicked() {
+                        go = Some(l.range);
+                    }
+                }
+            });
+        });
+        if go.is_some() {
+            egui::Popup::close_all(ui.ctx());
+        }
+        go
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, narrow: bool, now: f64) {
@@ -2276,6 +2668,14 @@ impl State {
                     }
                     ui.label(RichText::new(t("Tiến độ hiện ở thanh trạng thái; 0 = tắt.")).size(11.5).color(p.fg3));
                 });
+                if let Some(at) = self.links_menu(ui, p) {
+                    if self.view == View::Preview {
+                        self.view = View::Split;
+                        self.dirty_at = Some(now);
+                    }
+                    self.select_range(ctx, at);
+                    ctx.memory_mut(|m| m.request_focus(Self::editor_id()));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     kit::icon_btn(ui, p, "keyboard", "").on_hover_text(shortcuts_help());
                     let ex = kit::btn(ui, p, "download", label(t("Xuất HTML"))).on_hover_text(t("Lưu thành tệp .html; chuột phải: bản để in"));
@@ -2581,8 +2981,13 @@ impl State {
             }
         }
         let name = self.path.as_deref().map(file_name).unwrap_or_else(|| t("Chưa lưu thành tệp").to_string());
+        // A long file name is cut so the counts on the left keep their room.
+        let name = kit::elide(ui, &name, (ui.available_width() * 0.3).max(80.0), 11.5);
         let state = if self.modified() { t("● Có thay đổi") } else { t("Đã lưu") };
-        let right = if self.path.is_some() || !self.text.is_empty() { vec![name, state.to_string()] } else { vec![] };
+        let mut right = if self.path.is_some() || !self.text.is_empty() { vec![name, state.to_string()] } else { vec![] };
+        if self.crlf && self.path.is_some() {
+            right.insert(0, "CRLF".to_string());
+        }
         kit::status_bar(ui, p, &left, &right);
         if let Some(pc) = pct {
             // Goal progress: a 2 px bar along the top of the status bar.
@@ -2602,22 +3007,36 @@ impl State {
             .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
                 ui.set_width(400.0_f32.min(ctx.content_rect().width() - 60.0));
-                ui.label(RichText::new(t("Bỏ các thay đổi chưa lưu?")).family(crate::theme::semibold()).size(15.0));
+                let title = match what {
+                    Pending::Reload => t("Tải lại tệp từ đĩa?"),
+                    Pending::Overwrite => t("Ghi đè tệp đã bị sửa bên ngoài?"),
+                    _ => t("Bỏ các thay đổi chưa lưu?"),
+                };
+                ui.label(RichText::new(title).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
                 let msg = match what {
                     Pending::New => t("Tài liệu hiện tại có thay đổi chưa lưu. Tạo tài liệu mới sẽ bỏ chúng."),
                     Pending::Open | Pending::OpenPath(_) => t("Tài liệu hiện tại có thay đổi chưa lưu. Mở tệp khác sẽ bỏ chúng."),
                     Pending::Loaded => t("Tài liệu đã thay đổi trong lúc chọn tệp. Mở tệp đã chọn sẽ bỏ các thay đổi chưa lưu."),
+                    Pending::Reload => t("Bản trên đĩa sẽ thay cho bản đang soạn; các thay đổi chưa lưu ở đây sẽ mất."),
+                    Pending::Overwrite => t("Tệp đã bị chương trình khác sửa sau khi mở hoặc lưu ở đây. Ghi đè sẽ làm mất các thay đổi đó."),
                 };
                 ui.add(egui::Label::new(RichText::new(msg).color(p.fg2)).wrap());
                 ui.add_space(14.0);
+                // Saving first makes no sense when the disk copy is what is in question.
+                let can_save = !matches!(what, Pending::Reload | Pending::Overwrite);
+                let go_label = match what {
+                    Pending::Reload => t("Tải lại"),
+                    Pending::Overwrite => t("Ghi đè"),
+                    _ => t("Bỏ thay đổi"),
+                };
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let del = ui.add(egui::Button::new(RichText::new(t("Bỏ thay đổi")).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0)));
+                        let del = ui.add(egui::Button::new(RichText::new(go_label).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0)));
                         if del.clicked() {
                             go = true;
                         }
-                        if kit::btn(ui, p, "save", t("Lưu trước")).clicked() {
+                        if can_save && kit::btn(ui, p, "save", t("Lưu trước")).clicked() {
                             save_first = true;
                         }
                         if kit::btn(ui, p, "", t("Hủy")).clicked() {
@@ -2636,6 +3055,7 @@ impl State {
         } else if close || r.should_close() {
             self.confirm = None;
             self.incoming = None;
+            self.after_save = None;
         }
     }
 }
@@ -2687,6 +3107,7 @@ fn shortcuts_help() -> String {
         t("Alt+↑ / Alt+↓: chuyển các dòng đang chọn lên / xuống"),
         t("Dán các ô từ Excel / Google Sheets: tạo bảng Markdown"),
         t("Dán liên kết lên chữ đang chọn: tạo [chữ](liên kết)"),
+        t("Gõ * _ ` ~ \" ( [ khi đang chọn chữ: bọc chữ đó lại (gõ * hai lần: đậm)"),
         t("Bấm ô việc trong khung xem để đánh dấu xong / chưa xong"),
         t("Kéo thả tệp .md để mở, ảnh để chèn"),
         t("Kéo vạch giữa hai khung để đổi cỡ, nhấp đúp để đặt lại"),
@@ -2881,7 +3302,7 @@ mod tests {
 
     #[test]
     fn saved_round_trip_and_defaults() {
-        let s = Saved { text: "# x".into(), path: Some(PathBuf::from("a.md")), clean: Some(5), view: View::Preview, toc: false, sync: false, split: 0.3, recent: vec![PathBuf::from("b.md")], goal: 500, find_case: true };
+        let s = Saved { text: "# x".into(), path: Some(PathBuf::from("a.md")), clean: Some(5), view: View::Preview, toc: false, sync: false, split: 0.3, recent: vec![PathBuf::from("b.md")], goal: 500, find_case: true, crlf: true };
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Saved>(&json).unwrap(), s);
         let d: Saved = serde_json::from_str("{}").unwrap();
@@ -2979,6 +3400,20 @@ mod tests {
         assert!(d.contains("@page"));
         assert!(!d.contains("prefers-color-scheme"));
         assert!(html_page("# T", "T", false).contains("prefers-color-scheme"));
+    }
+
+    #[test]
+    fn old_crlf_drafts_become_lf_and_stay_clean() {
+        let raw = "# A\r\nb\r\n".to_string();
+        let s = Saved { clean: Some(hash_of(&raw)), text: raw, path: Some(PathBuf::from("a.md")), ..Saved::default() };
+        let mut st = State::from_saved(s, PathBuf::from("unused.json"));
+        assert_eq!(st.text, "# A\nb\n");
+        assert!(st.crlf);
+        assert!(!st.modified());
+        assert_eq!(st.snapshot().crlf, true);
+        // An LF draft keeps its line ends and its state.
+        let st = State::from_saved(Saved { text: "a\n".into(), ..Saved::default() }, PathBuf::from("unused.json"));
+        assert!(!st.crlf);
     }
 
     #[test]
@@ -3247,6 +3682,57 @@ mod tests {
         assert_eq!(e.sel.0, e.text.chars().count() - 1);
         // Inside a code block the cells stay as they are.
         assert_eq!(paste_table("\x60\x60\x60\n", (4, 4), "a\tb\n1\t2"), None);
+    }
+
+    #[test]
+    fn typing_a_pair_over_a_selection_wraps_it() {
+        let e = wrap_typed("say hello now", (4, 9), "*").unwrap();
+        assert_eq!(e.text, "say *hello* now");
+        assert_eq!(sel_text(&e), "hello");
+        // A second `*` makes it bold, the word still selected.
+        let e = wrap_typed(&e.text, e.sel, "*").unwrap();
+        assert_eq!(e.text, "say **hello** now");
+        assert_eq!(sel_text(&e), "hello");
+        assert_eq!(wrap_typed("chữ việt", (4, 8), "(").unwrap().text, "chữ (việt)");
+        assert_eq!(wrap_typed("x", (0, 1), "[").unwrap().text, "[x]");
+        assert_eq!(wrap_typed("ab", (1, 0), "`").unwrap().text, "`a`b");
+        assert!(wrap_typed("abc", (1, 1), "*").is_none(), "no selection");
+        assert!(wrap_typed("abc", (0, 2), "a").is_none(), "other characters replace");
+        assert!(wrap_typed("a\nb", (0, 3), "*").is_none(), "several lines");
+    }
+
+    #[test]
+    fn crlf_files_keep_their_line_ends() {
+        let (t, crlf) = split_eol("# A\r\n\r\n- x\r\n".to_string());
+        assert_eq!((t.as_str(), crlf), ("# A\n\n- x\n", true));
+        // Edits made on the LF text are written back with CRLF everywhere.
+        let e = enter_list(&t, (8, 8)).unwrap();
+        assert_eq!(join_eol(&e.text, crlf), "# A\r\n\r\n- x\r\n- \r\n");
+        let (t, crlf) = split_eol("a\nb".to_string());
+        assert_eq!((t.as_str(), crlf), ("a\nb", false));
+        assert_eq!(join_eol(&t, crlf), "a\nb");
+    }
+
+    #[test]
+    fn link_check_finds_missing_anchors_and_files() {
+        let text = "# Cài đặt\n\nSee [ok](#cài-đặt), [bad](#nope), [top](#) and [web](https://x.io).\n\n![img](img/a.png) [doc](other.md#x) [gone](missing.md)\n\n```\n[not](#a-link)\n```\n<a@b.vn>\n";
+        let dir = Path::new("/docs");
+        let r = check_links(text, Some(dir), |p| p.ends_with("img/a.png") || p.ends_with("other.md"));
+        assert_eq!(r.checked, 6, "{r:?}");
+        assert_eq!(r.unchecked, 0);
+        assert_eq!(r.bad.len(), 2, "{r:?}");
+        assert_eq!((r.bad[0].target.as_str(), r.bad[0].problem, r.bad[0].line), ("#nope", LinkProblem::NoAnchor, 3));
+        assert_eq!(sel_text(&Edited { text: text.into(), sel: r.bad[0].range }), "[bad](#nope)");
+        assert_eq!((r.bad[1].target.as_str(), r.bad[1].problem, r.bad[1].line), ("missing.md", LinkProblem::NoFile, 5));
+        assert_eq!(sel_text(&Edited { text: text.into(), sel: r.bad[1].range }), "[gone](missing.md)");
+        // Not saved yet: relative paths cannot be checked, anchors still are.
+        let r = check_links(text, None, |_| false);
+        assert_eq!((r.checked, r.unchecked, r.bad.len()), (3, 3, 1));
+        // Front matter shifts the offsets but not the ranges.
+        let fm = "---\nt: x\n---\n[a](#b)\n";
+        let r = check_links(fm, None, |_| true);
+        assert_eq!(sel_text(&Edited { text: fm.into(), sel: r.bad[0].range }), "[a](#b)");
+        assert_eq!(r.bad[0].line, 4);
     }
 
     #[test]
