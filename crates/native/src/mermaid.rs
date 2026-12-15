@@ -1142,6 +1142,22 @@ fn line_col_index(code: &str, line: usize, col: usize) -> usize {
     start + col.saturating_sub(1).min(len)
 }
 
+/// The Ctrl+G text, "12", "12:5" or "12,5", as (0-based line, 1-based column) in a text of
+/// `lines` lines; a line past the end goes to the last one. None for anything else.
+fn parse_goto(s: &str, lines: usize) -> Option<(usize, usize)> {
+    let s = s.trim();
+    let (l, c) = match s.split_once([':', ',']) {
+        Some((l, c)) => (l.trim(), Some(c.trim())),
+        None => (s, None),
+    };
+    let l: usize = l.parse().ok()?;
+    let c = match c {
+        Some(c) => c.parse::<usize>().ok()?.max(1),
+        None => 1,
+    };
+    (lines > 0).then(|| (l.clamp(1, lines) - 1, c))
+}
+
 /// The char offset where each line starts (a text ending in `\n` has an empty last line).
 fn line_starts(chars: &[char]) -> Vec<usize> {
     std::iter::once(0).chain(chars.iter().enumerate().filter(|(_, c)| **c == '\n').map(|(i, _)| i + 1)).collect()
@@ -1406,6 +1422,10 @@ pub struct Mermaid {
     /// History rows' "+a −b" against the current text: (the text they were counted for,
     /// (version time, version length) → counts).
     hist_diff: (String, std::collections::HashMap<(i64, usize), (usize, usize)>),
+    /// The Ctrl+G bar: its text and whether it takes the keyboard next frame.
+    goto_q: Option<(String, bool)>,
+    /// When the open file's time on disk was last looked at (auto reload).
+    disk_check: Option<Instant>,
 }
 
 /// What replaces the text once the user agrees.
@@ -1468,6 +1488,16 @@ impl Mermaid {
         let saved: crate::theme::Kept<Saved> = load_json(&saved_path(), !shot_mode() && !cfg!(test));
         let (s, saved_blocked) = (saved.value, saved.blocked);
         let code = if s.code.trim().is_empty() { tpl_text(&TEMPLATES[0]).to_string() } else { s.code };
+        // The restored text may hold edits that were never saved to the open file: compare, so
+        // they count as unsaved and later disk changes are noticed.
+        let (dirty, disk_mtime) = match s.path.as_deref().map(|p| (std::fs::metadata(p).map(|m| m.len()), p)) {
+            Some((Ok(n), p)) if n <= OPEN_MAX_BYTES => match std::fs::read_to_string(p) {
+                Ok(f) => (f != code, mtime(p)),
+                Err(_) => (false, None),
+            },
+            _ => (false, None),
+        };
+        let restored = code.clone();
         let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|x| x.0.eq_ignore_ascii_case(&n)).map(|x| tpl_text(x).to_string())).unwrap_or(code);
         let hist: crate::theme::Kept<Vec<Snap>> = load_json(&history_path(), !shot_mode() && !cfg!(test));
         let (history, hist_blocked) = (hist.value, hist.blocked);
@@ -1482,11 +1512,14 @@ impl Mermaid {
             Ok("outline") => Side::Outline,
             _ => Side::Code,
         };
+        // A test switch replaced the text: it is not the file's.
+        let (dirty, disk_mtime) = if code == restored { (dirty, disk_mtime) } else { (false, None) };
         Self {
             code,
             path: s.path,
-            dirty: false,
-            split: s.split.unwrap_or(0.4),
+            dirty,
+            // A hand-edited or broken value would push the preview off screen.
+            split: s.split.filter(|x| (0.15..=0.8).contains(x)).unwrap_or(0.4),
             changed_at: Some(Instant::now() - Duration::from_secs(1)),
             seq: 0,
             rx: None,
@@ -1525,7 +1558,9 @@ impl Mermaid {
             outline_cache: None,
             outline_hover: None,
             confirm: None,
-            disk_mtime: None,
+            disk_mtime,
+            goto_q: None,
+            disk_check: None,
             saved_blocked,
             hist_blocked,
             render_at: None,
@@ -1743,19 +1778,23 @@ impl Mermaid {
                     self.disk_mtime = None;
                 }
             }
-            Pending::Open(p) => self.load_file(p),
+            Pending::Open(p) => {
+                self.load_file(p);
+            }
         }
     }
 
-    fn load_file(&mut self, p: PathBuf) {
+    /// Reads `p` into the editor; false (and a toast saying why) when it could not.
+    fn load_file(&mut self, p: PathBuf) -> bool {
         // A huge file (a log or dump picked by mistake) would freeze the editor.
         if let Some(n) = std::fs::metadata(&p).ok().map(|m| m.len()).filter(|&n| n > OPEN_MAX_BYTES) {
             self.status = Some((crate::i18n::tf(format!("File quá lớn để mở: {:.1} MB (tối đa 5 MB)", n as f64 / 1_048_576.0)), true));
-            return;
+            return false;
         }
         match std::fs::read_to_string(&p) {
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 self.status = Some((t("Không mở được: file không phải văn bản UTF-8").to_string(), true));
+                false
             }
             Ok(t) => {
                 self.set_code(&t, false);
@@ -1764,10 +1803,35 @@ impl Mermaid {
                 self.path = Some(p);
                 self.dirty = false;
                 self.persist();
+                true
             }
             Err(e) => {
                 self.status = Some((crate::i18n::tf(format!("Không mở được: {e}")), true));
+                false
             }
+        }
+    }
+
+    /// The open file changed on disk while nothing here is unsaved: read it again, as code
+    /// editors do, keeping the view. Looked at most once a second, on frames that run anyway.
+    fn reload_if_changed(&mut self) {
+        if self.dirty || self.confirm.is_some() || self.disk_check.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.disk_check = Some(Instant::now());
+        let Some(p) = self.path.clone() else { return };
+        let seen = mtime(&p);
+        if !changed_on_disk(self.disk_mtime, seen) {
+            return;
+        }
+        let (fit, pan, zoom) = (self.fit, self.pan, self.zoom);
+        let name = p.file_name().map_or_else(|| p.display().to_string(), |s| s.to_string_lossy().into_owned());
+        if self.load_file(p) {
+            (self.fit, self.pan, self.zoom) = (fit, pan, zoom);
+            self.note(crate::i18n::tf(format!("Đã tải lại {name}: file vừa thay đổi trên đĩa")));
+        } else {
+            // Unreadable now (too large, not UTF-8): say so once, not every second.
+            self.disk_mtime = seen;
         }
     }
 
@@ -1977,13 +2041,15 @@ impl Mermaid {
                         self.svg_bg = bg;
                         self.natural = natural;
                         self.tex = Some(ctx.load_texture("mermaid", img, egui::TextureOptions::LINEAR));
-                        self.error = None;
+                        // Only a full render speaks for the text: a zoom re-raster of the last good
+                        // SVG must not hide the current error or keep the broken text as a version.
                         if let Some(h) = j.hits {
                             self.hits = h;
-                        }
-                        // A good diagram is worth a version, at most one a minute while typing.
-                        if self.last_snap.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-                            self.snapshot(false);
+                            self.error = None;
+                            // A good diagram is worth a version, at most one a minute while typing.
+                            if self.last_snap.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                                self.snapshot(false);
+                            }
                         }
                     }
                     Err(e) => self.error = Some(e),
@@ -2025,6 +2091,7 @@ impl Mermaid {
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.dialog = None,
             _ => {}
         }
+        self.reload_if_changed();
         if self.look.as_ref() != Some(&look) {
             self.look = Some(look.clone());
             self.changed_at = Some(Instant::now() - Duration::from_secs(1));
@@ -2301,7 +2368,9 @@ impl Mermaid {
                 self.note(t("Đã xoá lịch sử (giữ bản đã ghim)"));
             }
             (Confirm::Overwrite(path), Answer::Yes) => self.write_file(path),
-            (Confirm::Overwrite(path), Answer::Alt) => self.load_file(path),
+            (Confirm::Overwrite(path), Answer::Alt) => {
+                self.load_file(path);
+            }
             _ => {}
         }
     }
@@ -2608,6 +2677,9 @@ impl Mermaid {
         let status_h = 24.0;
         let main = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, body.max.y - status_h));
         let mut m = ui.new_child(egui::UiBuilder::new().max_rect(main));
+        // A child keeps its parent's clip: without this a tall tab draws under the status line
+        // (and, stacked, toward the diagram).
+        m.set_clip_rect(main.intersect(m.clip_rect()));
         match self.side {
             Side::Code => self.code_ui(&mut m, p, main),
             Side::Config => self.config_ui(&mut m, p),
@@ -2674,6 +2746,14 @@ impl Mermaid {
         }
         if self.find.is_some() {
             self.find_bar(ui, p);
+        }
+        // Ctrl+G: go to a line (or line:column).
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+            self.goto_q = Some((String::new(), true));
+            self.comp = None;
+        }
+        if self.goto_q.is_some() {
+            self.goto_bar(ui, p);
         }
         let ed_rect = egui::Rect::from_min_max(egui::pos2(ed_rect.min.x, ui.cursor().min.y), ed_rect.max);
         // Matches of the find bar: (char ranges, current one, scroll to it).
@@ -3033,7 +3113,57 @@ impl Mermaid {
         }
     }
 
+    /// The Ctrl+G bar at the top of the editor: Enter goes to the line, Esc closes.
+    fn goto_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some((mut q, focus)) = self.goto_q.take() else { return };
+        let lines = self.code.split('\n').count();
+        let (mut go, mut close) = (false, false);
+        egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(t("Đến dòng")).size(12.0).color(p.fg2));
+                let w = (ui.available_width() - 36.0).max(60.0);
+                let hint = crate::i18n::tf(format!("Dòng hoặc dòng:cột (1–{lines})"));
+                let bad = !q.trim().is_empty() && parse_goto(&q, lines).is_none();
+                let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(hint).desired_width(w).min_size(egui::vec2(0.0, 26.0)).margin(egui::Margin::symmetric(8, 5)).text_color_opt(bad.then(|| err_red(p))));
+                if focus {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    go = true;
+                }
+                if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if kit::icon_btn(ui, p, "x", t("Đóng (Esc)")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        let line = ui.cursor().min.y;
+        ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.0, p.border));
+        if go {
+            match parse_goto(&q, lines) {
+                Some((l, c)) => {
+                    self.goto = Some((l, Some(c)));
+                    return;
+                }
+                // Keep the bar (and the keyboard) for a fix.
+                None => {
+                    self.goto_q = Some((q, true));
+                    return;
+                }
+            }
+        }
+        if !close {
+            self.goto_q = Some((q, false));
+        }
+    }
+
     fn config_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // The whole tab scrolls: a short editor (stacked layout) would cut off the JSON and the notes.
+        egui::ScrollArea::vertical().id_salt("mm-config-page").auto_shrink(false).show(ui, |ui| {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.label(RichText::new(t("Cấu hình Mermaid (JSON), giống tab Config của mermaid.live.")).size(12.0).color(p.fg2));
             ui.label(RichText::new(t("Hỗ trợ: theme, themeVariables (primaryColor, lineColor, textColor, background, fontSize…), nodeSpacing, rankSpacing.")).size(11.5).color(p.fg3));
@@ -3063,14 +3193,14 @@ impl Mermaid {
                 ui.fonts_mut(|f| f.layout_job(job))
             };
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, if valid { p.border } else { err_red(p) })).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("mm-config").show(ui, |ui| {
-                    if ui.add(egui::TextEdit::multiline(&mut self.config).font(egui::TextStyle::Monospace).code_editor().frame(egui::Frame::NONE).desired_rows(16).desired_width(f32::INFINITY).layouter(&mut lay)).changed() {
-                        self.persist();
-                    }
-                });
+                // Grows with the JSON; the tab's scroll area moves it.
+                if ui.add(egui::TextEdit::multiline(&mut self.config).font(egui::TextStyle::Monospace).code_editor().frame(egui::Frame::NONE).desired_rows(16).desired_width(f32::INFINITY).layouter(&mut lay)).changed() {
+                    self.persist();
+                }
             });
             ui.add_space(6.0);
             ui.label(RichText::new(t("Thứ tự ưu tiên: %%{init: {...}}%% trong code → Theme trên thanh công cụ → \"theme\" ở đây. Để Theme = \"Theo app\" thì \"theme\" ở đây mới có tác dụng.")).size(11.5).color(p.fg3));
+        });
         });
     }
 
@@ -3097,13 +3227,16 @@ impl Mermaid {
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("mm-hist").auto_shrink(false).show(ui, |ui| {
                 if self.history.is_empty() {
-                    ui.add_space(20.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new(t("Chưa có phiên bản nào.")).color(p.fg3)));
+                    kit::empty_state(ui, p, "clock", RichText::new(t("Chưa có phiên bản nào.")).family(crate::theme::semibold()).size(14.0), t("Bấm Lưu phiên bản để ghim nội dung hiện tại"), |_| {});
                 }
                 for (i, s) in self.history.iter().enumerate().rev() {
-                    let current = s.code == self.code;
                     let w = ui.available_width();
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 50.0), egui::Sense::click());
+                    // Rows out of view cost nothing: up to 100 versions of a large text.
+                    if !ui.is_rect_visible(r) {
+                        continue;
+                    }
+                    let current = s.code == self.code;
                     if current {
                         ui.painter().rect_filled(r, 6.0, kit::accent_bg(p));
                     } else if resp.hovered() {
@@ -3463,12 +3596,13 @@ impl Mermaid {
 fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
     ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
     ui.add_space(4.0);
-    let rows: [(&str, &str); 17] = [
+    let rows: [(&str, &str); 18] = [
         ("Ctrl+Enter", t("Vẽ lại ngay")),
         ("Ctrl+S", t("Lưu")),
         ("Ctrl+Shift+S", t("Lưu thành")),
         ("Ctrl+Shift+E", t("Xuất PNG…")),
         ("Ctrl+F / Ctrl+H", t("Tìm / Thay thế")),
+        ("Ctrl+G", t("Đến dòng")),
         ("Ctrl+Space", t("Gợi ý")),
         ("Ctrl+/", t("Bật/tắt chú thích %% cho dòng")),
         ("Alt+↑ / Alt+↓", t("Chuyển dòng lên / xuống")),
@@ -4766,6 +4900,20 @@ mod tests {
         assert_eq!(line_col_index(s, 1, 99), 6);
         assert_eq!(line_col_index(s, 2, 1), 7);
         assert_eq!(line_col_index(s, 3, 3), 10);
+    }
+
+    #[test]
+    fn go_to_line_reads_line_and_column() {
+        assert_eq!(parse_goto("12", 20), Some((11, 1)));
+        assert_eq!(parse_goto(" 3:5 ", 20), Some((2, 5)));
+        assert_eq!(parse_goto("3, 0", 20), Some((2, 1)));
+        // Past the end: the last line; 0 is the first.
+        assert_eq!(parse_goto("99", 20), Some((19, 1)));
+        assert_eq!(parse_goto("0", 20), Some((0, 1)));
+        for bad in ["", "abc", "3:", "-1", "3:x", "1:2:3", "99999999999999999999999"] {
+            assert_eq!(parse_goto(bad, 20), None, "{bad}");
+        }
+        assert_eq!(parse_goto("5", 0), None);
     }
 
     #[test]
