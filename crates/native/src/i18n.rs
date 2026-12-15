@@ -7767,6 +7767,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("ước lượng số dòng lệch xa thực tế", "row estimate far from actual"),
             ("sắp xếp tràn ra đĩa", "sort spilled to disk"),
             ("File không phải UTF-8: hãy lưu lại dưới dạng UTF-8 (CSV UTF-8 trong Excel)", "File is not UTF-8: save it again as UTF-8 (CSV UTF-8 in Excel)"),
+            ("Sao chép đường dẫn thư mục", "Copy folder path"),
+            ("Đã sao chép đường dẫn thư mục", "Folder path copied"),
+            ("Mở thư mục trong Explorer", "Open folder in Explorer"),
+            ("Không mở được thư mục trong Explorer", "Could not open the folder in Explorer"),
+            ("Tiến trình đã kết thúc (mã {c}).", "Process ended (code {c})."),
+            ("Hoặc nhấn Enter trong khung này", "Or press Enter in this pane"),
         ])
     })
 }
