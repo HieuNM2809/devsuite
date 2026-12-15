@@ -238,6 +238,21 @@ struct Runner {
     stop: bool,
     started: std::time::Instant,
     elapsed: u128,
+    /// Pause between two requests (ms), for APIs that rate-limit; kept for the next run.
+    delay: u64,
+    /// While pausing: when the next request may go.
+    wait_until: Option<std::time::Instant>,
+}
+
+impl Runner {
+    fn new(title: String, queue: Vec<(Option<String>, Value)>, delay: u64) -> Self {
+        Self { title, queue, next: 0, pending: None, rows: vec![], stop: false, started: std::time::Instant::now(), elapsed: 0, delay, wait_until: None }
+    }
+
+    /// A request on its way or a pause before the next one: the run is still going.
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.wait_until.is_some()
+    }
 }
 
 enum Modal {
@@ -329,12 +344,23 @@ async fn relay_call(method: reqwest::Method, path: &'static str, body: Option<Va
     }
     let r = rq.send().await.map_err(|e| e.to_string())?;
     let status = r.status();
-    let v: Value = r.json().await.map_err(|e| e.to_string())?;
+    let text = r.text().await.map_err(|e| e.to_string())?;
+    relay_answer(status, &text)
+}
+
+/// Relay's answer: its JSON, or what went wrong. A proxy's HTML error page (502, 504…) used to
+/// read as "error decoding response body"; now the status says what happened.
+fn relay_answer(status: reqwest::StatusCode, text: &str) -> Result<Value, String> {
+    let v = serde_json::from_str::<Value>(text);
     if status.is_success() {
-        Ok(v)
-    } else {
-        Err(v["error"].as_str().map(str::to_string).unwrap_or_else(|| status.to_string()))
+        return v.map_err(|e| format!("{status}: {e}"));
     }
+    let v = v.unwrap_or(Value::Null);
+    Err(v["error"].as_str().map(str::to_string).unwrap_or_else(|| {
+        let t = text.trim();
+        // An HTML page is noise in a status line; a short plain text answer is kept.
+        if t.is_empty() || t.starts_with('<') { status.to_string() } else { format!("{status}: {}", short(t.lines().next().unwrap_or(""), 120)) }
+    }))
 }
 
 fn new_id() -> String {
@@ -658,10 +684,14 @@ impl Api {
         let i = self.modal_index();
         let Some(state) = self.state.as_mut() else { return };
         let Some(t) = self.tabs.get_mut(i) else { return };
+        // The folder may have gone (deleted meanwhile): say so, and leave the tab as it was.
+        let Some(parent) = find_node_mut(&mut state["collections"], target) else {
+            self.status = Some((tr("Thư mục đã chọn không còn trong Relay: chưa lưu").into(), true));
+            return;
+        };
         let id = new_id();
         t.req["id"] = json!(id);
         t.req["name"] = json!(name);
-        let Some(parent) = find_node_mut(&mut state["collections"], target) else { return };
         if !parent["items"].is_array() {
             parent["items"] = json!([]);
         }
@@ -773,16 +803,8 @@ impl Api {
         let Some(node) = find_node(state["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]), id) else { return };
         let mut queue = vec![];
         collect_requests(node, &mut queue);
-        self.runner = Some(Runner {
-            title: node["name"].as_str().unwrap_or("").to_string(),
-            queue: queue.into_iter().map(|r| (r["id"].as_str().map(str::to_string), r)).collect(),
-            next: 0,
-            pending: None,
-            rows: vec![],
-            stop: false,
-            started: std::time::Instant::now(),
-            elapsed: 0,
-        });
+        let delay = self.runner.as_ref().map_or(0, |r| r.delay);
+        self.runner = Some(Runner::new(node["name"].as_str().unwrap_or("").to_string(), queue.into_iter().map(|r| (r["id"].as_str().map(str::to_string), r)).collect(), delay));
     }
 
     fn runner_tick(&mut self, ctx: &egui::Context) {
@@ -803,8 +825,18 @@ impl Api {
                 }
                 Err(e) => run.rows.push(RunRow { name, method, url: req["url"].as_str().unwrap_or("").to_string(), status: e, ms: 0, tests: vec![], error: true }),
             }
+            if run.delay > 0 && !run.stop && run.next < run.queue.len() {
+                run.wait_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(run.delay));
+            }
         }
-        if run.pending.is_none() && !run.stop && run.next < run.queue.len() {
+        if run.stop {
+            run.wait_until = None;
+        }
+        let now = std::time::Instant::now();
+        if run.wait_until.is_some_and(|at| now >= at) {
+            run.wait_until = None;
+        }
+        if run.pending.is_none() && run.wait_until.is_none() && !run.stop && run.next < run.queue.len() {
             let (id, req) = run.queue[run.next].clone();
             run.next += 1;
             let vars = variables(state, id.as_deref());
@@ -812,10 +844,13 @@ impl Api {
             let spec = build(&req, &vars, &auth);
             run.pending = Some((backend::spawn(ctx, send_request(spec)), req));
         }
-        if run.pending.is_none() && (run.stop || run.next >= run.queue.len()) && run.elapsed == 0 {
+        if !run.busy() && (run.stop || run.next >= run.queue.len()) && run.elapsed == 0 {
             run.elapsed = run.started.elapsed().as_millis().max(1);
         }
-        if run.pending.is_some() {
+        if let Some(at) = run.wait_until {
+            // The pause ends without any input: wake up for it (and the elapsed label meanwhile).
+            ctx.request_repaint_after(at.saturating_duration_since(now).min(std::time::Duration::from_millis(250)));
+        } else if run.pending.is_some() {
             // Only the elapsed time label moves while waiting; polls wake the UI themselves.
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
@@ -929,7 +964,7 @@ impl Api {
                         r["url"] = json!(format!("http://localhost:9200{path}"));
                         reqs.push((None, r));
                     }
-                    self.runner = Some(Runner { title: "Demo run".into(), queue: reqs, next: 0, pending: None, rows: vec![], stop: false, started: std::time::Instant::now(), elapsed: 0 });
+                    self.runner = Some(Runner::new("Demo run".into(), reqs, 0));
                 } else {
                     let n = self.tabs.len() - 1;
                     self.send(&ctx, n);
@@ -2023,7 +2058,7 @@ impl Api {
                 ui.label(RichText::new(format!("Runner · {}", run.title)).family(crate::theme::bold()).size(18.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = kit::btn(ui, p, "x", tr("Đóng")).clicked();
-                    if run.pending.is_some() && !run.stop {
+                    if run.busy() && !run.stop {
                         if kit::btn(ui, p, "", tr("Dừng")).clicked() {
                             run.stop = true;
                         }
@@ -2072,13 +2107,18 @@ impl Api {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let busy = run.pending.is_some();
+                        let busy = run.busy();
                         if ui.add_enabled_ui(!busy && !run.rows.is_empty(), |ui| kit::btn(ui, p, "copy", t("Sao chép báo cáo"))).inner.on_hover_text(t("Bảng Markdown: từng request, trạng thái, thời gian và test")).clicked() {
                             ui.ctx().copy_text(run_report(&run.title, &run.rows, run.elapsed));
                             kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép báo cáo chạy"));
                         }
                         let label = crate::i18n::tf(format!("Chỉ lỗi ({failed_n})"));
                         kit::seg(ui, p, &mut self.run_failed_only, &[(false, t("Tất cả")), (true, label.as_str())]);
+                        ui.add_space(8.0);
+                        // Applies from the next request on, also during a run.
+                        let tip = t("Nghỉ giữa hai request, cho API giới hạn số request mỗi giây");
+                        ui.add(egui::DragValue::new(&mut run.delay).range(0..=60_000).speed(50).suffix(" ms")).on_hover_text(tip);
+                        ui.label(RichText::new(t("Nghỉ")).size(11.5).color(p.fg3)).on_hover_text(tip);
                     });
                 });
             }
@@ -2125,6 +2165,9 @@ impl Api {
                         kit::spinner(ui, 14.0, p.accent);
                         ui.label(RichText::new(run.queue.get(run.next.saturating_sub(1)).map(|q| q.1["name"].as_str().unwrap_or("").to_string()).unwrap_or_default()).color(p.fg2));
                     });
+                } else if let Some(at) = run.wait_until {
+                    let left = at.saturating_duration_since(std::time::Instant::now()).as_millis();
+                    ui.label(RichText::new(tf(format!("Nghỉ {left} ms trước request kế"))).size(12.0).color(p.fg3));
                 }
                 if total == 0 {
                     kit::empty_state(ui, p, "folder", RichText::new(tr("Thư mục này chưa có request nào")).family(crate::theme::semibold()), tr("Thêm request vào thư mục rồi chạy lại."), |_| {});
@@ -2136,6 +2179,9 @@ impl Api {
             rerun = true;
         }
         if rerun {
+            // An answer still on its way (Stop pressed) would land as the new run's first row.
+            run.pending = None;
+            run.wait_until = None;
             run.rows.clear();
             run.next = 0;
             run.stop = false;
@@ -2530,7 +2576,6 @@ impl Api {
     }
 }
 
-/// At most `n` characters, with "…" when cut.
 /// Sets a request header (the first row with that name, case ignored), or adds it.
 fn set_header(headers: &mut Value, key: &str, value: &str) {
     if !headers.is_array() {
@@ -2722,6 +2767,7 @@ fn env_toolbar(ui: &mut egui::Ui, p: &Palette, rows: &Value, mask: &mut bool) {
     ui.add_space(6.0);
 }
 
+/// At most `n` characters, with "…" when cut.
 fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {
         s.chars().take(n.saturating_sub(1)).chain(['…']).collect()
@@ -2730,10 +2776,6 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
-
-/// The active tab's new index after the tabs at `gone` (ascending) close: the same tab if it
-/// stays, else its nearest neighbour to the right, else to the left.
-/// The tab after (or before) the active one, wrapping round.
 /// The popup_window key of a popped-out request tab.
 fn popup_key(uid: u64) -> (&'static str, u64) {
     ("api-tab", uid)
@@ -2789,6 +2831,7 @@ fn modal_elsewhere(ctx: &egui::Context, p: &Palette) -> bool {
     go
 }
 
+/// The tab after (or before) the active one, wrapping round.
 fn cycle_tab(len: usize, active: usize, back: bool) -> usize {
     if len == 0 {
         return 0;
@@ -2797,6 +2840,8 @@ fn cycle_tab(len: usize, active: usize, back: bool) -> usize {
     if back { (a + len - 1) % len } else { (a + 1) % len }
 }
 
+/// The active tab's new index after the tabs at `gone` (ascending) close: the same tab if it
+/// stays, else its nearest neighbour to the right, else to the left.
 fn active_after(len: usize, active: usize, gone: &[usize]) -> usize {
     let left = len - gone.len().min(len);
     if left == 0 {
@@ -3104,17 +3149,39 @@ fn path_to<'a>(items: &'a [Value], id: &str, acc: &mut Vec<&'a Value>) -> bool {
 /// is a key no `{{name}}` can spell, so sending ignores it.
 const SECRET_MARK: &str = "\u{1}secret:";
 
+/// Adds one scope's variables. Inside the scope the last enabled row of a name wins (what the
+/// duplicate-name warning says; before, the first one did); an earlier scope still wins over a
+/// later one. Names are trimmed, as `{{ name }}` is.
 fn add_kv(map: &mut HashMap<String, String>, rows: &Value) {
+    let mut scope: Vec<(&str, String, bool)> = vec![];
+    let mut at: HashMap<&str, usize> = HashMap::new();
     for r in rows.as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        if r["enabled"].as_bool() != Some(false) {
-            if let Some(k) = r["key"].as_str().filter(|k| !k.is_empty()) {
-                if !map.contains_key(k) {
-                    map.insert(k.to_string(), r["value"].as_str().unwrap_or("").to_string());
-                    if r["type"].as_str() == Some("secret") {
-                        map.insert(format!("{SECRET_MARK}{k}"), String::new());
-                    }
-                }
+        if r["enabled"].as_bool() == Some(false) {
+            continue;
+        }
+        let Some(k) = r["key"].as_str().map(str::trim).filter(|k| !k.is_empty()) else { continue };
+        // An imported number or boolean is sent as written, not as an empty value.
+        let v = match &r["value"] {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            o => o.to_string(),
+        };
+        let secret = r["type"].as_str() == Some("secret");
+        match at.get(k) {
+            Some(&i) => scope[i] = (k, v, secret),
+            None => {
+                at.insert(k, scope.len());
+                scope.push((k, v, secret));
             }
+        }
+    }
+    for (k, v, secret) in scope {
+        if map.contains_key(k) {
+            continue;
+        }
+        map.insert(k.to_string(), v);
+        if secret {
+            map.insert(format!("{SECRET_MARK}{k}"), String::new());
         }
     }
 }
@@ -3520,6 +3587,19 @@ fn rust_str(s: &str) -> String {
     o
 }
 
+/// "Collection / Folder /" before a request's name; long names are cut (full name on hover) so
+/// a deep folder does not push the name and buttons out of the row.
+fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[String]) {
+    for c in crumbs {
+        let shown = short(c, 24);
+        let r = ui.label(RichText::new(&shown).size(13.0).color(p.fg3));
+        if shown != *c {
+            r.on_hover_text(c.as_str());
+        }
+        ui.label(RichText::new("/").size(13.0).color(p.fg3));
+    }
+}
+
 fn section_label(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(RichText::new(text).size(11.5).family(crate::theme::semibold()).color(p.fg3));
 }
@@ -3529,16 +3609,14 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
     let before = t.req.clone();
     // Title row: breadcrumb and name, then Save / code / cURL.
     ui.horizontal(|ui| {
-        for c in crumbs {
-            ui.label(RichText::new(c).size(13.0).color(p.fg3));
-            ui.label(RichText::new("/").size(13.0).color(p.fg3));
-        }
+        crumbs_ui(ui, p, crumbs);
         if crumbs.is_empty() && t.id.is_none() {
             ui.label(RichText::new(tr("Chưa lưu")).size(11.5).color(p.fg3));
             ui.label(RichText::new("/").size(13.0).color(p.fg3));
         }
         let mut name = t.req["name"].as_str().unwrap_or("").to_string();
-        if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 230.0).max(120.0))).changed() {
+        // Room for Save and the five icon buttons on the right, so they never sit on the name.
+        if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 290.0).max(120.0))).changed() {
             t.req["name"] = json!(name);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3602,7 +3680,10 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                 let r = ui.add(egui::TextEdit::singleline(&mut url).id(url_box_id(t.uid)).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 26.0)).hint_text(tr("Nhập URL hoặc dán cURL")).desired_width(ui.available_width()).layouter(&mut lay));
                 let r = vars_hover(r, &url, vars, p);
                 if r.changed() {
-                    if url.trim_start().starts_with("curl ") || url.trim_start().starts_with("curl.exe ") {
+                    // Only a pasted command is read as cURL: typing "curl h…" by hand used to be
+                    // read at every key (the URL became "h"), and "curl " could not be typed at all.
+                    let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+                    if pasted && is_curl_text(&url) {
                         match apply_curl(&mut t.req, &url) {
                             Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã nhập lệnh curl")),
                             Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, tf(format!("Không đọc được lệnh curl: {e}"))),
@@ -4091,10 +4172,32 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             let Some(view) = t.view.as_ref() else { return };
             if t.res_view == 2 {
                 if let Some(j) = &view.json {
-                    let mut set_filter = None;
-                    let got = tree_ui(ui, p, j, &mut t.tree_open, view.base.as_deref(), &find, &mut set_filter, &mut t.find_cur, &mut t.find_go);
-                    if let Some(f) = set_filter {
-                        t.jpath = f;
+                    let mut pick = None;
+                    let got = tree_ui(ui, p, j, &mut t.tree_open, view.base.as_deref(), &find, &mut pick, &mut t.find_cur, &mut t.find_go);
+                    match pick {
+                        Some(TreePick::Filter(f)) => t.jpath = f,
+                        Some(TreePick::Check(row)) => {
+                            if !t.req["assertions"].is_array() {
+                                t.req["assertions"] = json!([]);
+                            }
+                            t.req["assertions"].as_array_mut().unwrap().push(row);
+                            // Judged against this response at once, so it shows PASS straight away.
+                            t.tests = run_tests(&t.req, r);
+                            t.req_tab = ReqTab::Tests;
+                            t.dirty = true;
+                            kit::toast(ui.ctx(), kit::Kind::Ok, tr("Đã thêm kiểm tra vào tab Tests"));
+                        }
+                        Some(TreePick::Capture(row)) => {
+                            if !t.req["captures"].is_array() {
+                                t.req["captures"] = json!([]);
+                            }
+                            let name = row["var"].as_str().unwrap_or("").to_string();
+                            t.req["captures"].as_array_mut().unwrap().push(row);
+                            t.req_tab = ReqTab::Vars;
+                            t.dirty = true;
+                            kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Phản hồi sau sẽ đặt biến \"{name}\"; đổi tên ở tab Đặt biến")));
+                        }
+                        None => {}
                     }
                     // Folding rows changes what can be stepped through.
                     if let Some(v) = t.view.as_mut().filter(|v| !v.find.is_empty() && v.found[2] != got) {
@@ -4305,11 +4408,38 @@ fn row_hit(row: &crate::apix::TreeRow, find: &str) -> bool {
         })
 }
 
+/// What a right-click on a JSON tree row asked for.
+enum TreePick {
+    /// Filter the body by this path.
+    Filter(String),
+    /// Add this Tests row (see `check_row`).
+    Check(Value),
+    /// Add this "set variable" row (see `capture_from`).
+    Capture(Value),
+}
+
+/// A Tests row for a value in the response: equal to it (text, number, true / false, null), or,
+/// for an object or array, that it is there.
+fn check_row(path: &str, v: &Value) -> Value {
+    match v {
+        Value::Object(_) | Value::Array(_) => json!({ "enabled": true, "source": "json", "path": path, "op": "exists", "value": "" }),
+        o => json!({ "enabled": true, "source": "json", "path": path, "op": "equals", "value": value_text(o) }),
+    }
+}
+
+/// A "set variable" row for a value in the response, named after its key ("value" for an array
+/// item); characters a name should not have become "_".
+fn capture_from(path: &str, key: &str, index: bool) -> Value {
+    let name: String = if index { String::new() } else { key.chars().map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' }).collect() };
+    let name = name.trim_matches('_');
+    json!({ "enabled": true, "var": if name.is_empty() { "value" } else { name }, "source": "json", "path": path })
+}
+
 /// The JSON response as a tree: click a row to fold it; right-click to copy its value or path,
-/// or to filter by it. Find marks the matching rows; `cur` is the current one, scrolled to when
-/// `go`. Returns how many rows match.
+/// filter by it, or turn it into a check or a variable. Find marks the matching rows; `cur` is
+/// the current one, scrolled to when `go`. Returns how many rows match.
 #[allow(clippy::too_many_arguments)]
-fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<String>, base: Option<&str>, find: &str, set_filter: &mut Option<String>, cur: &mut usize, go: &mut bool) -> usize {
+fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<String>, base: Option<&str>, find: &str, pick: &mut Option<TreePick>, cur: &mut usize, go: &mut bool) -> usize {
     let mut expand = false;
     let mut collapse = false;
     ui.horizontal(|ui| {
@@ -4409,7 +4539,17 @@ fn tree_ui(ui: &mut egui::Ui, p: &Palette, json: &Value, open: &mut HashSet<Stri
                             ui.close();
                         }
                         if ui.button(tr("Lọc theo đường dẫn này")).clicked() {
-                            *set_filter = Some(full.clone());
+                            *pick = Some(TreePick::Filter(full.clone()));
+                            ui.close();
+                        }
+                        ui.separator();
+                        let what = if v.is_object() || v.is_array() { tr("Kiểm tra rằng đường dẫn này có trong mọi phản hồi") } else { tr("Kiểm tra rằng giá trị ở đường dẫn này luôn bằng giá trị hiện tại") };
+                        if ui.button(tr("Thêm kiểm tra cho giá trị này")).on_hover_text(what).clicked() {
+                            *pick = Some(TreePick::Check(check_row(full, v)));
+                            ui.close();
+                        }
+                        if ui.button(tr("Đặt biến từ giá trị này")).on_hover_text(tr("Sau mỗi phản hồi, chép giá trị ở đường dẫn này vào một biến của môi trường đang dùng")).clicked() {
+                            *pick = Some(TreePick::Capture(capture_from(full, &row.key, row.index)));
                             ui.close();
                         }
                     }
@@ -4797,6 +4937,12 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
                     if ui.add(egui::TextEdit::multiline(&mut s).font(egui::TextStyle::Monospace).code_editor().desired_rows(rows).desired_width(f32::INFINITY)).changed() {
                         b["graphql"][k] = json!(s);
                     }
+                    // Variables that do not read as JSON are sent as {} (see build): say so.
+                    if k == "variables" {
+                        if let Some(e) = graphql_vars_problem(&s) {
+                            ui.label(RichText::new(tf(format!("⚠ JSON không hợp lệ: {e}"))).size(12.0).color(kit::bad_text(p)));
+                        }
+                    }
                 }
             });
         }
@@ -4805,6 +4951,16 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
             ui.vertical_centered(|ui| ui.label(RichText::new(tr("Request này không có body")).color(p.fg3)));
         }
     }
+}
+
+/// Why GraphQL variables would not be sent: they do not read as JSON ({{variables}} counted
+/// as numbers). None for empty text or valid JSON.
+fn graphql_vars_problem(s: &str) -> Option<String> {
+    if s.trim().is_empty() {
+        return None;
+    }
+    let probe = regex::Regex::new(r"\{\{[^}]*\}\}").map(|re| re.replace_all(s, "0").into_owned()).unwrap_or_else(|_| s.to_string());
+    serde_json::from_str::<Value>(&probe).err().map(|e| e.to_string())
 }
 
 const AUTH_TYPES: [(&str, &str, &str); 6] = [
@@ -5171,7 +5327,9 @@ fn value_text(v: &Value) -> String {
 /// A JSON value at a path: a plain path ("data.items[0].id") first; else full JSONPath
 /// ("$..id", "items[*].name", "items[-1]", "['a.b']"). Several matches read as a JSON array.
 fn json_value(v: &Value, path: &str) -> Option<String> {
-    if let Some(x) = json_path(v, path) {
+    // "$..id" read as a plain path lost its dots and gave the top level's id only.
+    let plain = !path.contains("..") && !path.contains('*');
+    if let Some(x) = json_path(v, path).filter(|_| plain) {
         return Some(value_text(x));
     }
     let (found, _) = crate::apix::json_query_capped(v, path, 1_000, crate::apix::QUERY_NODES).ok()?;
@@ -5259,10 +5417,10 @@ fn apply_captures(state: &mut Value, req: &Value, resp: &Value) -> Vec<String> {
             *rows = json!([]);
         }
         let arr = rows.as_array_mut().unwrap();
-        match arr.iter_mut().find(|r| r["key"] == var.as_str()) {
-            Some(r) => {
-                r["value"] = json!(v);
-                r["enabled"] = json!(true);
+        match capture_row(arr, &var) {
+            Some(i) => {
+                arr[i]["value"] = json!(v);
+                arr[i]["enabled"] = json!(true);
             }
             None => arr.push(json!({ "key": var, "value": v, "enabled": true })),
         }
@@ -5271,7 +5429,14 @@ fn apply_captures(state: &mut Value, req: &Value, resp: &Value) -> Vec<String> {
     set
 }
 
-const LANGS: [&str; 9] = ["cURL", "JavaScript – fetch", "Node.js – axios", "Python – requests", "Go – net/http", "PowerShell", "HTTPie", "C# – HttpClient", "Rust – reqwest"];
+/// The row a captured value goes to: the one sending uses (the last enabled row of that name,
+/// see add_kv), else the last disabled one; None adds a row.
+fn capture_row(rows: &[Value], var: &str) -> Option<usize> {
+    let named = |r: &Value| r["key"].as_str().map(str::trim) == Some(var);
+    rows.iter().rposition(|r| named(r) && r["enabled"].as_bool() != Some(false)).or_else(|| rows.iter().rposition(named))
+}
+
+const LANGS: [&str; 9] =["cURL", "JavaScript – fetch", "Node.js – axios", "Python – requests", "Go – net/http", "PowerShell", "HTTPie", "C# – HttpClient", "Rust – reqwest"];
 
 /// A code snippet that sends the built request.
 fn gen_code(spec: &Value, lang: &str) -> String {
@@ -6093,7 +6258,9 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
             "-A" | "--user-agent" => headers.push(format!("User-Agent: {}", val())),
             "-e" | "--referer" => headers.push(format!("Referer: {}", val())),
             "-b" | "--cookie" => headers.push(format!("Cookie: {}", val())),
-            "-o" | "--output" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" => {
+            // Options with a value this import does not use: the value is skipped, so it is not
+            // taken for the URL (`curl --max-redirs 5 https://…` read "5" as the URL).
+            "-o" | "--output" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" | "--max-redirs" | "--cacert" | "--capath" | "-E" | "--cert" | "--cert-type" | "--key" | "--key-type" | "--pass" | "-c" | "--cookie-jar" | "-D" | "--dump-header" | "-T" | "--upload-file" | "--resolve" | "--connect-to" | "--interface" | "--limit-rate" | "-r" | "--range" | "--retry-delay" | "--retry-max-time" | "-U" | "--proxy-user" | "-K" | "--config" | "--trace" | "--trace-ascii" | "--stderr" | "-y" | "--speed-time" | "-Y" | "--speed-limit" | "--keepalive-time" | "--expect100-timeout" | "--happy-eyeballs-timeout-ms" | "--dns-servers" | "--noproxy" | "--proxy-header" | "--ciphers" | "--tls-max" | "--aws-sigv4" | "--unix-socket" | "--abstract-unix-socket" => {
                 val();
             }
             s if s.starts_with('-') => {}
@@ -6576,8 +6743,14 @@ impl Api {
                 crate::icons::paint(ui, icon, "push", 30.0, Color32::WHITE);
                 let hour = chrono::Local::now().format("%H").to_string().parse::<u32>().unwrap_or(12);
                 let greet = if hour < 12 { tr("Chào buổi sáng") } else if hour < 18 { tr("Chào buổi chiều") } else { tr("Chào buổi tối") };
-                ui.painter().text(r.left_top() + egui::vec2(112.0, 46.0), egui::Align2::LEFT_CENTER, format!("{greet}, DevSuite"), egui::FontId::new(24.0, crate::theme::bold()), Color32::WHITE);
-                ui.painter().text(r.left_top() + egui::vec2(112.0, 74.0), egui::Align2::LEFT_CENTER, tr("Gửi request HTTP, WebSocket và SSE; nhập Postman, OpenAPI hoặc cURL."), egui::FontId::proportional(13.0), Color32::WHITE);
+                // In a narrow window the lines are cut at the banner's edge (with "…"), not
+                // painted past it onto the page.
+                let text_w = (r.width() - 112.0 - 16.0).max(40.0);
+                let title = kit::elide(ui, &format!("{greet}, DevSuite"), text_w, 24.0);
+                let tagline = kit::elide(ui, tr("Gửi request HTTP, WebSocket và SSE; nhập Postman, OpenAPI hoặc cURL."), text_w, 13.0);
+                let banner = ui.painter().with_clip_rect(r);
+                banner.text(r.left_top() + egui::vec2(112.0, 46.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(24.0, crate::theme::bold()), Color32::WHITE);
+                banner.text(r.left_top() + egui::vec2(112.0, 74.0), egui::Align2::LEFT_CENTER, tagline, egui::FontId::proportional(13.0), Color32::WHITE);
                 let mut b = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(r.left_top() + egui::vec2(112.0, 94.0), egui::vec2(400.0, 32.0))));
                 b.horizontal(|ui| {
                     new = ui.add(egui::Button::new(RichText::new(tr("+  Request mới")).family(crate::theme::semibold()).color(c1)).fill(Color32::WHITE).min_size(egui::vec2(0.0, 30.0))).clicked();
@@ -6730,10 +6903,7 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
     let state = t.live.as_ref().map(|l| l.state);
     let connected = state.is_some_and(|s| s != crate::apix::LiveState::Closed);
     ui.horizontal(|ui| {
-        for c in crumbs {
-            ui.label(RichText::new(c).size(13.0).color(p.fg3));
-            ui.label(RichText::new("/").size(13.0).color(p.fg3));
-        }
+        crumbs_ui(ui, p, crumbs);
         let mut name = t.req["name"].as_str().unwrap_or("").to_string();
         if ui.add(egui::TextEdit::singleline(&mut name).font(egui::FontId::new(15.0, crate::theme::semibold())).frame(egui::Frame::NONE).desired_width((ui.available_width() - 290.0).max(120.0))).changed() {
             t.req["name"] = json!(name);
@@ -6928,6 +7098,8 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
                     _ => ("•", p.fg3),
                 };
                 let one: String = m.text.lines().next().unwrap_or("").chars().take(220).collect();
+                // The hover shade goes under the row (it was painted over the text and dimmed it).
+                let shade = ui.painter().add(egui::Shape::Noop);
                 let resp = ui.horizontal(|ui| {
                     ui.add_sized([12.0, 18.0], egui::Label::new(RichText::new(arrow).size(13.0).family(crate::theme::bold()).color(c)));
                     ui.label(RichText::new(crate::apix::time_label(m.at)).size(11.0).monospace().color(p.fg3));
@@ -6941,7 +7113,7 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
                 });
                 let row = resp.response.interact(egui::Sense::click());
                 if row.hovered() {
-                    ui.painter().rect_filled(row.rect, 3.0, p.bg3.gamma_multiply(0.5));
+                    ui.painter().set(shade, egui::epaint::RectShape::filled(row.rect, 3.0, p.bg3));
                 }
                 if row.clicked() && (m.kind == 1 || m.kind == 2) {
                     m.open = !m.open;
@@ -7141,8 +7313,12 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
     };
     let font = egui::FontId::monospace(12.0);
     egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(6).show(ui, |ui| {
+        // Rows as wide as the longest line shown, so the horizontal scroll reaches its end (a
+        // fixed width cut long lines off with no way to see the rest).
+        let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let longest = lines.iter().zip(&near).filter(|(_, n)| **n).take(6000).map(|((_, l), _)| l.chars().count()).max().unwrap_or(0);
         egui::ScrollArea::both().id_salt("res-diff").auto_shrink(false).show(ui, |ui| {
-            let w = ui.available_width().max(600.0);
+            let w = ui.available_width().max(600.0).max(28.0 + longest as f32 * cw);
             let mut k = 0;
             let mut shown = 0;
             while k < lines.len() && shown < 6000 {
@@ -7379,5 +7555,93 @@ mod send_tests {
         // The stop reached the request's future.
         assert_eq!(rt.block_on(until_stopped(std::future::pending::<u8>(), &n)), None);
         assert!(shortcuts().iter().any(|(_, k)| *k == "Esc"));
+    }
+}
+
+#[cfg(test)]
+mod pass10_tests {
+    use super::*;
+
+    #[test]
+    fn relay_errors_say_what_happened() {
+        let st = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
+        assert_eq!(relay_answer(st(200), r#"{"state":{}}"#).unwrap()["state"], json!({}));
+        assert!(relay_answer(st(200), "<html>").unwrap_err().starts_with("200 OK: "));
+        // A proxy's HTML page: the status only, not a JSON decoding error.
+        assert_eq!(relay_answer(st(502), "<html><body>Bad gateway</body></html>").unwrap_err(), "502 Bad Gateway");
+        assert_eq!(relay_answer(st(400), r#"{"error":"bad state"}"#).unwrap_err(), "bad state");
+        assert_eq!(relay_answer(st(503), "maintenance\nback soon").unwrap_err(), "503 Service Unavailable: maintenance");
+        assert_eq!(relay_answer(st(401), "").unwrap_err(), "401 Unauthorized");
+    }
+
+    #[test]
+    fn the_last_enabled_row_of_a_name_wins_and_captures_go_there() {
+        let mut st = json!({ "activeEnv": "e", "environments": [{ "id": "e", "values": [
+            { "key": "a", "value": "1", "enabled": true },
+            { "key": "a ", "value": "2", "enabled": true },
+            { "key": "a", "value": "3", "enabled": false },
+            { "key": "n", "value": 5 },
+            { "key": "f", "value": false }] }],
+            "globals": [{ "key": "a", "value": "g" }, { "key": "b", "value": "x" }] });
+        let vars = variables(&st, None);
+        assert_eq!(vars.get("a").map(String::as_str), Some("2"), "what the duplicate warning promises");
+        assert_eq!(vars.get("n").map(String::as_str), Some("5"));
+        assert_eq!(vars.get("f").map(String::as_str), Some("false"));
+        assert_eq!(vars.get("b").map(String::as_str), Some("x"));
+        let rows = st["environments"][0]["values"].as_array().unwrap().clone();
+        assert_eq!(capture_row(&rows, "a"), Some(1));
+        assert_eq!(capture_row(&rows[2..], "a"), Some(0), "only a disabled row: that one");
+        assert_eq!(capture_row(&rows, "zz"), None);
+        // A captured value lands in the row sending reads.
+        let req = json!({ "captures": [{ "enabled": true, "var": "a", "source": "json", "path": "tok" }] });
+        let resp = json!({ "status": 200, "body": "{\"tok\":\"T\"}" });
+        assert_eq!(apply_captures(&mut st, &req, &resp), vec!["a".to_string()]);
+        assert_eq!(variables(&st, None).get("a").map(String::as_str), Some("T"));
+        assert_eq!(st["environments"][0]["values"][0]["value"], "1");
+    }
+
+    #[test]
+    fn recursive_paths_are_not_read_as_plain_ones() {
+        let resp = json!({ "status": 200, "body": r#"{"id":9,"items":[{"id":1}]}"# });
+        assert_eq!(response_value("json", "id", &resp).as_deref(), Some("9"));
+        let all = response_value("json", "$..id", &resp).unwrap();
+        assert!(all.starts_with('[') && all.contains('9') && all.contains('1'), "{all}");
+    }
+
+    #[test]
+    fn curl_options_with_values_do_not_become_the_url() {
+        let mut r = blank_request("x");
+        apply_curl(&mut r, "curl --max-redirs 5 --cacert ca.pem -c jar.txt --compressed https://x.test/a").unwrap();
+        assert_eq!((&r["method"], &r["url"]), (&json!("GET"), &json!("https://x.test/a")));
+        assert!(graphql_vars_problem("").is_none());
+        assert!(graphql_vars_problem("{\"id\": {{id}}, \"q\": \"{{q}}\"}").is_none());
+        assert!(graphql_vars_problem("{bad").is_some());
+    }
+
+    #[test]
+    fn tree_rows_become_checks_and_variables() {
+        let body = json!({ "data": { "id": 7, "name": "Ân", "tags": ["a"], "ok": true, "n": null }, "a b": 1 });
+        let resp = json!({ "status": 200, "body": body.to_string() });
+        let paths = ["$.data.id", "$.data.name", "$.data.tags", "$.data.ok", "$.data.n", "$['a b']"];
+        let values = [json!(7), json!("Ân"), json!(["a"]), json!(true), Value::Null, json!(1)];
+        let req = json!({ "assertions": paths.iter().zip(&values).map(|(p, v)| check_row(p, v)).collect::<Vec<_>>() });
+        let got = run_tests(&req, &resp);
+        assert_eq!(got.len(), 6);
+        assert!(got.iter().all(|t| t.1), "{got:?}");
+        assert_eq!(check_row("$.data.tags", &json!([]))["op"], "exists");
+        assert_eq!(check_row("$.data.id", &json!(7))["value"], "7");
+        assert_eq!(capture_from("$.data.access_token", "access_token", false)["var"], "access_token");
+        assert_eq!(capture_from("$['x-y']", "x-y", false)["var"], "x_y");
+        assert_eq!(capture_from("$[0]", "0", true)["var"], "value");
+        assert_eq!(capture_from("$['--']", "--", false)["var"], "value");
+        assert_eq!(capture_from("$.a", "a", false)["path"], "$.a");
+    }
+
+    #[test]
+    fn runner_pause_keeps_the_run_busy() {
+        let mut run = Runner::new("r".into(), vec![], 250);
+        assert!(!run.busy() && run.delay == 250 && run.next == 0 && run.rows.is_empty());
+        run.wait_until = Some(std::time::Instant::now());
+        assert!(run.busy());
     }
 }
