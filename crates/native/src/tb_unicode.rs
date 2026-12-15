@@ -608,6 +608,12 @@ pub fn clean(s: &str, o: &CleanOpts) -> (String, usize) {
     (out, n)
 }
 
+/// `s` without any `c`, and how many were removed.
+pub fn remove_char(s: &str, c: char) -> (String, usize) {
+    let n = s.chars().filter(|&x| x == c).count();
+    if n == 0 { (s.to_string(), 0) } else { (s.replace(c, ""), n) }
+}
+
 // ----- counts -----
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -1176,15 +1182,31 @@ fn hex_run(s: &[char], max: usize) -> (u32, usize) {
 /// "&#x1ea1;", "&#7841;", "&nbsp;", "ạ", "\u{1ea1}", "\U0001F600", "😀",
 /// "0x1EA1", CSS "\1EA1", URL "%E1%BA%A1" or "\xE1\xBA\xA1" (UTF-8 bytes). Several codes may
 /// follow each other or be separated by spaces / commas; any other text counts as itself.
+/// A list of byte pairs that is valid UTF-8 ("C3 A9") and a list of UTF-16 units with a
+/// surrogate pair ("D83D DE00") read as the characters they encode.
 pub fn parse_lookup(input: &str) -> Result<Vec<char>, String> {
     let s = input.trim();
     if s.is_empty() {
         return Ok(Vec::new());
     }
-    // Only hex numbers separated by spaces or commas: code points ("1EA1 20AC").
+    // Only hex numbers separated by spaces or commas: code points ("1EA1 20AC"). A single hex
+    // digit is a character, not a code: "a" used to look up U+000A (a line feed) and "7" BEL.
     let toks: Vec<&str> = s.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
-    if toks.iter().all(|t| (1..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit())) {
-        return toks.iter().map(|t| code_char(u32::from_str_radix(t, 16).unwrap_or(u32::MAX))).collect();
+    if toks.iter().all(|t| (2..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit())) {
+        let vals: Vec<u32> = toks.iter().map(|t| u32::from_str_radix(t, 16).unwrap_or(u32::MAX)).collect();
+        // Byte pairs that read as UTF-8 are UTF-8 ("C3 A9" is é, as the table's UTF-8 column
+        // copies it); pure ASCII bytes give the same either way.
+        if toks.iter().all(|t| t.len() == 2) {
+            let bytes: Vec<u8> = vals.iter().map(|&v| v as u8).collect();
+            if let Ok(t) = std::str::from_utf8(&bytes) {
+                return Ok(t.chars().collect());
+            }
+        }
+        // Four-digit units with a surrogate in them are UTF-16 ("D83D DE00" is 😀).
+        if toks.iter().all(|t| t.len() == 4) && vals.iter().any(|v| (0xD800..=0xDFFF).contains(v)) {
+            return char::decode_utf16(vals.iter().map(|&v| v as u16)).map(|r| r.map_err(|e| code_char(u32::from(e.unpaired_surrogate())).unwrap_err())).collect();
+        }
+        return vals.into_iter().map(code_char).collect();
     }
     let v: Vec<char> = s.chars().collect();
     let mut out: Vec<char> = Vec::new();
@@ -2690,6 +2712,14 @@ impl State {
                         ctx.copy_text(s);
                         kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {what}")));
                     }
+                    RowAction::RemoveAll => {
+                        let (out, removed) = remove_char(&self.input, r.c);
+                        if removed > 0 {
+                            self.undo = Some(std::mem::replace(&mut self.input, out));
+                            self.changed();
+                            kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã xoá {removed} lần {}; bấm Hoàn tác để lấy lại", ucode(r.c))));
+                        }
+                    }
                 }
             }
         });
@@ -3439,6 +3469,8 @@ enum RowAction {
     Select,
     Lookup,
     Copy(String, &'static str),
+    /// Remove every occurrence of the row's char from the text (undoable).
+    RemoveAll,
 }
 
 /// Column x offsets of the character table for a width: the narrow it gets, the fewer columns.
@@ -3593,6 +3625,10 @@ impl Cols {
             ui.separator();
             if ui.button(t("Tra mã ký tự này")).clicked() {
                 act = Some(RowAction::Lookup);
+                ui.close();
+            }
+            if ui.button(t("Xoá mọi lần xuất hiện khỏi văn bản")).on_hover_text(t("Có thể hoàn tác bằng nút Hoàn tác")).clicked() {
+                act = Some(RowAction::RemoveAll);
                 ui.close();
             }
         });
@@ -3983,6 +4019,34 @@ mod tests {
         assert!(parse_lookup("U+110000").is_err());
         assert!(parse_lookup("\\u12").is_err());
         assert!(parse_lookup("\\u{1EA1").is_err());
+    }
+
+    #[test]
+    fn lookup_reads_byte_and_unit_lists() {
+        // A single letter or digit is itself, not a one-digit code.
+        assert_eq!(parse_lookup("a"), Ok(vec!['a']));
+        assert_eq!(parse_lookup("7"), Ok(vec!['7']));
+        assert_eq!(parse_lookup("a b"), Ok(vec!['a', 'b']));
+        // The UTF-8 and UTF-16 columns of the table read back as the character.
+        for c in ['é', 'ạ', '😀', 'A'] {
+            assert_eq!(parse_lookup(&utf8_hex(c)), Ok(vec![c]), "{c}");
+            assert_eq!(parse_lookup(&utf16_hex(c)), Ok(vec![c]), "{c}");
+        }
+        assert_eq!(parse_lookup("E9"), Ok(vec!['é']));
+        assert_eq!(parse_lookup("C3 A9 41"), Ok(vec!['é', 'A']));
+        // Not UTF-8: code points as before.
+        assert_eq!(parse_lookup("E9 41"), Ok(vec!['é', 'A']));
+        assert_eq!(parse_lookup("1EA1 20AC"), Ok(vec!['ạ', '€']));
+        // A lone surrogate is an error.
+        assert!(parse_lookup("D83D 0041").is_err());
+        assert!(parse_lookup("DE00").is_err());
+    }
+
+    #[test]
+    fn chars_are_removed() {
+        assert_eq!(remove_char("a\u{200B}b\u{200B}", '\u{200B}'), ("ab".to_string(), 2));
+        assert_eq!(remove_char("abc", 'x'), ("abc".to_string(), 0));
+        assert_eq!(remove_char("", 'x'), (String::new(), 0));
     }
 
     #[test]

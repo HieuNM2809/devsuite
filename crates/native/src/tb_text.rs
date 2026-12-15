@@ -928,6 +928,29 @@ pub mod ops {
         KeepLines,
         /// Drop the lines with a match (like grep -v).
         DropLines,
+        /// Every match on a line of its own (like grep -o): pull the e-mails or links out of a text.
+        Extract,
+    }
+
+    /// Ready-made patterns for the find tool: (label, regex).
+    pub const PRESETS: [(&str, &str); 6] = [
+        ("Email", r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
+        ("URL", r#"\b(?:https?|ftp)://[^\s<>"'()]+[^\s<>"'().,;:!?]"#),
+        ("Số", r"-?\d+(?:[.,]\d+)*"),
+        ("IPv4", r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"),
+        ("SĐT", r"(?:\+84|\b0)(?:[ .-]?\d){9}\b"),
+        ("Ngày", r"\b(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{4}|\d{4}-\d{2}-\d{2})\b"),
+    ];
+
+    /// Every non-empty match, one per line, and how many there are.
+    pub fn extract_matches(s: &str, f: &Find) -> Result<(String, usize), String> {
+        if f.find.is_empty() {
+            return Ok((String::new(), 0));
+        }
+        let re = find_regex(f)?;
+        let v: Vec<&str> = re.find_iter(s).map(|m| m.as_str()).filter(|m| !m.is_empty()).collect();
+        let n = v.len();
+        Ok((v.join(eol_of(s)), n))
     }
 
     /// How many matches there are and on how many lines (the line each match starts on). Matched
@@ -1240,6 +1263,10 @@ pub mod ops {
                     if a > b {
                         return Err(part.trim().to_string());
                     }
+                    // A range past the last column stops there: "1-9999" on a 3-column table
+                    // used to make 9999 empty columns per row (and run out of memory on a big
+                    // table). A single column past the end still gives an empty column.
+                    let b = b.min(ncols.max(a));
                     out.extend(a - 1..b);
                 }
                 None => out.push(num(part, part)? - 1),
@@ -2083,6 +2110,40 @@ pub mod ops {
             assert_eq!(find_replace("a\nb\na\nb", &f).unwrap().1, 2);
             assert_eq!(match_counts("x x\nx", &fr("x", "")).unwrap(), (3, 2));
         }
+
+        #[test]
+        fn column_ranges_stop_at_the_last_column() {
+            assert_eq!(parse_cols("1-9999", 3), Ok(vec![0, 1, 2]));
+            assert_eq!(parse_cols("2-10000", 2), Ok(vec![1]));
+            // A range starting past the end, or a single column past it, stays one empty column.
+            assert_eq!(parse_cols("5-9", 3), Ok(vec![4]));
+            assert_eq!(parse_cols("5", 3), Ok(vec![4]));
+            let big = ColOpts { cols: "1-10000", ..co() };
+            assert_eq!(columns_tool("a,b\nc,d", &big), Ok(("a\tb\nc\td".into(), 2, 2)));
+        }
+
+        fn preset(label: &str) -> &'static str {
+            PRESETS.iter().find(|p| p.0 == label).unwrap().1
+        }
+
+        #[test]
+        fn matches_are_extracted() {
+            let re = |pat: &'static str| Find { regex: true, ..fr(pat, "") };
+            let s = "Liên hệ: an.nguyen+cv@mail.example.vn, (xem https://vd.vn/a?b=1).\r\nGọi 090 123 4567 hoặc +84912345678; IP 192.168.1.10, không phải 999.1.1.1.\r\n";
+            assert_eq!(extract_matches(s, &re(preset("Email"))).unwrap(), ("an.nguyen+cv@mail.example.vn".into(), 1));
+            assert_eq!(extract_matches(s, &re(preset("URL"))).unwrap().0, "https://vd.vn/a?b=1");
+            assert_eq!(extract_matches(s, &re(preset("SĐT"))).unwrap(), ("090 123 4567\r\n+84912345678".into(), 2));
+            assert_eq!(extract_matches(s, &re(preset("IPv4"))).unwrap().0, "192.168.1.10");
+            assert_eq!(extract_matches("ngày 05/12/2026 và 2026-12-15, 3.5", &re(preset("Ngày"))).unwrap().0, "05/12/2026\n2026-12-15");
+            assert_eq!(extract_matches("giá -1.200,50 và 7", &re(preset("Số"))).unwrap().0, "-1.200,50\n7");
+            // Empty matches are skipped; nothing to find gives nothing.
+            assert_eq!(extract_matches("abc", &re("x*")).unwrap(), (String::new(), 0));
+            assert_eq!(extract_matches("abc", &fr("", "")).unwrap(), (String::new(), 0));
+            assert!(extract_matches("abc", &re("(")).is_err());
+            for (_, pat) in PRESETS {
+                assert!(regex::Regex::new(pat).is_ok(), "{pat}");
+            }
+        }
     }
 }
 // ---- ops end
@@ -2261,6 +2322,8 @@ fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
                 ops::FindMode::Replace => ops::find_replace(input, &f).map(|(text, _)| (text, None)),
                 ops::FindMode::KeepLines => ops::filter_lines(input, &f, true).map(|(text, k)| (text, Some(k))),
                 ops::FindMode::DropLines => ops::filter_lines(input, &f, false).map(|(text, k)| (text, Some(k))),
+                // One line per match: the count of lines left is the number of matches shown.
+                ops::FindMode::Extract => ops::extract_matches(input, &f).map(|(text, _)| (text, None)),
             };
             return match r {
                 Ok((text, k)) => Outcome { text, note: note(k), error: None },
@@ -2377,8 +2440,10 @@ pub struct State {
     /// What `out` was computed from: (input gen, options).
     done: Option<(u64, Opts)>,
     out: Outcome,
+    /// The counts of `out.text`.
+    out_stats: ops::Stats,
     /// A run on the worker thread: what it was started for, and where its result comes.
-    job: Option<((u64, Opts), mpsc::Receiver<Outcome>)>,
+    job: Option<((u64, Opts), mpsc::Receiver<Done>)>,
     /// The options as last saved.
     saved: Opts,
     /// The counts of the input, for the input generation they were taken at.
@@ -2414,17 +2479,74 @@ fn extra_of(s: &str) -> Extra {
     Extra { top: ops::top_words(s, 10), longest: ops::longest_line(s), distinct, avg_word }
 }
 
+/// What a worker run gives back: the output and its counts, and for a big input the input's
+/// counts too (taken there, not on the UI thread on every key press).
+struct Done {
+    out: Outcome,
+    out_stats: ops::Stats,
+    in_stats: Option<ops::Stats>,
+    extra: Option<Extra>,
+}
+
+/// The worker's run: the tool (none on the Stats tab), then the counts asked for.
+fn run_big(o: &Opts, input: &str, list_b: &str, want_stats: bool, want_extra: bool) -> Done {
+    let out = if o.cat == Cat::Stats { Outcome::default() } else { run(o, input, list_b) };
+    let out_stats = ops::stats(&out.text);
+    Done { out, out_stats, in_stats: want_stats.then(|| ops::stats(input)), extra: want_extra.then(|| extra_of(input)) }
+}
+
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
-        State { input: String::new(), gen: 0, saved: opts.clone(), opts, done: None, out: Outcome::default(), job: None, in_stats: (0, ops::Stats::default()), in_extra: None, out_info: String::new(), list_b: String::new(), save_at: None, file_name: None }
+        State {
+            input: String::new(),
+            gen: 0,
+            saved: opts.clone(),
+            opts,
+            done: None,
+            out: Outcome::default(),
+            out_stats: ops::Stats::default(),
+            job: None,
+            in_stats: (0, ops::Stats::default()),
+            in_extra: None,
+            out_info: String::new(),
+            list_b: String::new(),
+            save_at: None,
+            file_name: None,
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // Options changed in the last moment before closing (still waiting out the save delay)
+        // are written now instead of being lost.
+        if self.opts != self.saved {
+            save_opts(&self.opts);
+        }
     }
 }
 
 impl State {
     fn set_out(&mut self, out: Outcome) {
-        self.out_info = count_line(&ops::stats(&out.text));
+        let st = ops::stats(&out.text);
+        self.set_out_counted(out, st);
+    }
+
+    fn set_out_counted(&mut self, out: Outcome, st: ops::Stats) {
+        self.out_info = count_line(&st);
+        self.out_stats = st;
         self.out = out;
+    }
+
+    /// The input is big enough that its counts and the tools run on a worker.
+    fn big(&self) -> bool {
+        self.input.len() + self.list_b.len() >= BIG
+    }
+
+    /// The input's counts (and the Stats tab's extras) are behind the input.
+    fn counts_stale(&self) -> bool {
+        self.in_stats.0 != self.gen || (self.opts.cat == Cat::Stats && self.in_extra.as_ref().is_none_or(|e| e.0 != self.gen))
     }
 
     fn set_input(&mut self, s: String) {
@@ -2481,24 +2603,42 @@ impl State {
     /// Recomputes the output when the input or an option changed: here for small inputs, on a
     /// worker thread for big ones (the old output stays until the new one arrives).
     fn refresh(&mut self, ctx: &egui::Context) {
-        if self.in_stats.0 != self.gen {
-            self.in_stats = (self.gen, ops::stats(&self.input));
-        }
-        if self.opts.cat == Cat::Stats && self.in_extra.as_ref().is_none_or(|e| e.0 != self.gen) {
-            self.in_extra = Some((self.gen, extra_of(&self.input)));
+        let big = self.big();
+        // A small input is counted here; a big one on the worker with its output (counting 20 MB
+        // on the UI thread on every key press froze the page).
+        if !big {
+            if self.in_stats.0 != self.gen {
+                self.in_stats = (self.gen, ops::stats(&self.input));
+            }
+            if self.opts.cat == Cat::Stats && self.in_extra.as_ref().is_none_or(|e| e.0 != self.gen) {
+                self.in_extra = Some((self.gen, extra_of(&self.input)));
+            }
         }
         if let Some((key, rx)) = &self.job {
+            let g = key.0;
             match rx.try_recv() {
-                Ok(out) => {
+                Ok(d) => {
                     self.done = Some(key.clone());
                     self.job = None;
-                    self.set_out(out);
+                    if let Some(st) = d.in_stats {
+                        self.in_stats = (g, st);
+                    }
+                    if let Some(x) = d.extra {
+                        self.in_extra = Some((g, x));
+                    }
+                    self.set_out_counted(d.out, d.out_stats);
                 }
                 // The worker died without an answer: say so for this key instead of starting a
-                // new worker on every frame.
+                // new worker on every frame (its counts are marked done too, as empty).
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.done = Some(key.clone());
                     self.job = None;
+                    if self.in_stats.0 != g {
+                        self.in_stats = (g, ops::Stats::default());
+                    }
+                    if self.opts.cat == Cat::Stats && self.in_extra.as_ref().is_none_or(|e| e.0 != g) {
+                        self.in_extra = Some((g, Extra::default()));
+                    }
                     self.set_out(Outcome { text: String::new(), note: None, error: Some(t("Không xử lý được văn bản này").to_string()) });
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -2507,24 +2647,30 @@ impl State {
         let key = (self.gen, self.opts.clone());
         // One worker at a time: while one runs (even for older text) the next run waits for it,
         // so typing into a big text does not start a thread per key press. Its end repaints.
-        if self.done.as_ref() == Some(&key) || self.job.is_some() {
+        if self.job.is_some() {
             return;
         }
-        if self.opts.cat == Cat::Stats {
+        let stale = big && self.counts_stale();
+        if self.done.as_ref() == Some(&key) && !stale {
+            return;
+        }
+        if !big && self.opts.cat == Cat::Stats {
             self.done = Some(key);
             self.set_out(Outcome::default());
             return;
         }
-        if self.input.len() + self.list_b.len() < BIG || self.opts.cat == Cat::Lorem {
+        if !big || (self.opts.cat == Cat::Lorem && !stale) {
             let out = run(&self.opts, &self.input, &self.list_b);
             self.set_out(out);
             self.done = Some(key);
             self.job = None;
         } else {
             let (tx, rx) = mpsc::channel();
+            let want_stats = self.in_stats.0 != self.gen;
+            let want_extra = self.opts.cat == Cat::Stats && self.in_extra.as_ref().is_none_or(|e| e.0 != self.gen);
             let (o, input, b, ctx) = (self.opts.clone(), self.input.clone(), self.list_b.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(run(&o, &input, &b));
+                let _ = tx.send(run_big(&o, &input, &b, want_stats, want_extra));
                 ctx.request_repaint();
             });
             self.job = Some((key, rx));
@@ -2603,10 +2749,14 @@ impl State {
         }
         let out = std::mem::take(&mut self.out.text);
         let old = std::mem::replace(&mut self.input, out);
+        // The counts swap with the texts (no recount of a big text on the UI thread).
+        let old_stats = if self.in_stats.0 == self.gen { self.in_stats.1 } else { ops::stats(&old) };
         self.file_name = None;
         self.gen += 1;
+        self.in_stats = (self.gen, self.out_stats);
         self.out.text = old;
-        self.out_info = count_line(&ops::stats(&self.out.text));
+        self.out_stats = old_stats;
+        self.out_info = count_line(&old_stats);
         self.done = None;
     }
 
@@ -2775,18 +2925,37 @@ impl State {
         let replacing = self.opts.find_mode == ops::FindMode::Replace;
         ui.add_enabled_ui(replacing, |ui| {
             ui.label(RichText::new(t("Thay bằng")).color(p.fg2));
-            field(ui, &mut self.opts.replace, w, if self.opts.regex { "$2_$1" } else { "" });
+            let r = field(ui, &mut self.opts.replace, w, if self.opts.regex { "$2_$1" } else { "" });
+            if !replacing {
+                r.on_disabled_hover_text(t("Chỉ dùng ở chế độ Thay thế"));
+            }
         });
         ui.end_row();
         kit::seg(
             ui,
             p,
             &mut self.opts.find_mode,
-            &[(ops::FindMode::Replace, t("Thay thế")), (ops::FindMode::KeepLines, t("Giữ dòng khớp")), (ops::FindMode::DropLines, t("Bỏ dòng khớp"))],
+            &[
+                (ops::FindMode::Replace, t("Thay thế")),
+                (ops::FindMode::KeepLines, t("Giữ dòng khớp")),
+                (ops::FindMode::DropLines, t("Bỏ dòng khớp")),
+                (ops::FindMode::Extract, t("Trích chỗ khớp")),
+            ],
         );
         ui.checkbox(&mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; dùng $1, ${tên} trong chuỗi thay"));
         ui.checkbox(&mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
         ui.checkbox(&mut self.opts.whole_word, t("Nguyên từ"));
+        ui.end_row();
+        // Ready-made patterns: a click puts the regex in the find box (and turns regex on).
+        ui.label(RichText::new(t("Mẫu có sẵn")).color(p.fg2)).on_hover_text(t("Chọn \"Trích chỗ khớp\" để lấy riêng từng email, liên kết, số điện thoại… mỗi cái một dòng"));
+        for (label, pat) in ops::PRESETS {
+            let on = self.opts.regex && self.opts.find == pat;
+            if chip(ui, p, t(label), on).on_hover_text(pat).clicked() {
+                self.opts.find = pat.to_string();
+                self.opts.regex = true;
+                self.opts.whole_word = false;
+            }
+        }
     }
 
     fn columns_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2987,7 +3156,9 @@ impl State {
             if swap {
                 self.swap();
             }
-            if stats {
+            if stats && self.job.is_some() && self.in_extra.as_ref().is_none_or(|e| e.0 != self.gen) {
+                kit::loading(ui, p, t("Đang xử lý…"));
+            } else if stats {
                 let extra = self.in_extra.as_ref().map(|e| e.1.clone()).unwrap_or_default();
                 stats_grid(ui, p, &self.in_stats.1, &extra);
             } else if self.job.is_some() && self.done.as_ref().is_none_or(|d| d.0 != self.gen) && self.out.text.is_empty() {
@@ -3315,6 +3486,66 @@ mod tests {
         s.opts.case = Case::Kebab;
         s.refresh(&ctx);
         assert_eq!(s.out.text, "abc");
+    }
+
+    /// Refreshes until the worker (if any) has answered.
+    fn settle(s: &mut State, ctx: &egui::Context) {
+        s.refresh(ctx);
+        for _ in 0..1000 {
+            if s.job.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.refresh(ctx);
+        }
+        panic!("the worker did not answer");
+    }
+
+    #[test]
+    fn big_input_is_counted_on_the_worker() {
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        s.opts.cat = Cat::Case;
+        s.opts.case = Case::Upper;
+        let text = "ab cd\n".repeat(BIG / 6 + 10);
+        s.set_input(text.clone());
+        s.refresh(&ctx);
+        // Not counted on the UI thread: the worker brings the counts with the output.
+        assert!(s.job.is_some());
+        settle(&mut s, &ctx);
+        assert_eq!(s.in_stats.0, s.gen);
+        assert_eq!(s.in_stats.1.words, ops::stats(&text).words);
+        assert_eq!(s.out.text, text.to_uppercase());
+        assert_eq!(s.out_stats, ops::stats(&s.out.text));
+        // The Stats tab gets its extras from the worker too.
+        s.opts.cat = Cat::Stats;
+        settle(&mut s, &ctx);
+        assert!(s.in_extra.as_ref().is_some_and(|e| e.0 == s.gen && e.1.distinct == 2));
+        // Swapping swaps the counts as well.
+        s.opts.cat = Cat::Case;
+        s.opts.case = Case::Upper;
+        settle(&mut s, &ctx);
+        s.swap();
+        assert_eq!(s.in_stats, (s.gen, ops::stats(&text.to_uppercase())));
+        settle(&mut s, &ctx);
+        assert_eq!(s.out.text, text.to_uppercase());
+        // Back to a small text: counted right away.
+        s.set_input("x y".into());
+        s.refresh(&ctx);
+        assert!(s.job.is_none());
+        assert_eq!(s.in_stats, (s.gen, ops::stats("x y")));
+    }
+
+    #[test]
+    fn find_extracts_matches() {
+        let mut o = Opts::default();
+        o.cat = Cat::Find;
+        o.find_mode = ops::FindMode::Extract;
+        o.regex = true;
+        o.find = ops::PRESETS[0].1.to_string();
+        let r = run3(&o, "a@b.vn, x\nc@d.com");
+        assert_eq!(r.text, "a@b.vn\nc@d.com");
+        assert!(r.note.as_deref().is_some_and(|n| n.contains('2')));
     }
 
     #[test]
