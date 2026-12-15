@@ -7785,6 +7785,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dòng bắt đầu xung đột trong file lúc mở", "Line where the conflict starts in the file as opened"),
             ("Lấy cả thay đổi của hai bên: chúng sửa các dòng khác nhau (hoặc giống nhau)", "Take both sides' changes: they touch different lines (or are the same)"),
             ("Kết quả tự gộp", "Auto-merged result"),
+            ("Tính nhanh, Enter để copy kết quả", "Quick maths, Enter copies the result"),
+            ("Enter để copy", "Enter to copy"),
+            ("Enter để copy · 0x{}", "Enter to copy · 0x{}"),
         ])
     })
 }
