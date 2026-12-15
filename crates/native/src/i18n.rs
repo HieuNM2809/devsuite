@@ -8217,6 +8217,15 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Kilocalo/giờ", "Kilocalorie/hour"),
             ("Foot-pound/giây", "Foot-pound/second"),
             ("Kết quả quá lớn để tính", "The result is too large to compute"),
+            ("Commit & Push (khi đang gõ message)", "Commit & Push (while typing the message)"),
+            ("Remote không có trang web nhận ra được (GitHub, GitLab, Bitbucket, Azure DevOps, Gitea).", "The remote has no web page DevSuite recognises (GitHub, GitLab, Bitbucket, Azure DevOps, Gitea)."),
+            ("Mở commit trên web", "Open commit on the web"),
+            ("Trang của commit trên GitHub, GitLab, Bitbucket… theo URL của remote", "The commit's page on GitHub, GitLab, Bitbucket… from the remote's URL"),
+            ("Sửa commit đã push cần force push: dùng Force push (with lease) trong menu Thêm", "Amending a pushed commit needs a force push: use Force push (with lease) in the More menu"),
+            ("Commit & Push", "Commit & Push"),
+            ("Commit rồi push lên {up} (Ctrl+Shift+Enter)", "Commit, then push to {up} (Ctrl+Shift+Enter)"),
+            ("Commit rồi push lên {remote} và đặt upstream (Ctrl+Shift+Enter)", "Commit, then push to {remote} and set the upstream (Ctrl+Shift+Enter)"),
+            ("Không đọc được", "Could not read"),
         ])
     })
 }
