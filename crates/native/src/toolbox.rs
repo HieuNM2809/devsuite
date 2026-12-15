@@ -27,6 +27,19 @@ enum Group {
 
 impl Group {
     const ALL: [Group; 5] = [Group::Dev, Group::Text, Group::System, Group::Design, Group::Notes];
+    /// The saved id of the group (never translated).
+    fn id(self) -> &'static str {
+        match self {
+            Group::Dev => "dev",
+            Group::Text => "text",
+            Group::System => "system",
+            Group::Design => "design",
+            Group::Notes => "notes",
+        }
+    }
+    fn from_id(s: &str) -> Option<Group> {
+        Group::ALL.into_iter().find(|g| g.id() == s)
+    }
     fn name(self) -> &'static str {
         match self {
             Group::Dev => t("LẬP TRÌNH"),
@@ -221,6 +234,14 @@ fn card_cols(avail: f32, min_w: f32, gap: f32) -> usize {
     (((avail + gap) / (min_w + gap)).floor().max(0.0) as usize).clamp(1, 4)
 }
 
+/// At most `n` characters of `s` (never cut inside a character), with "…" when cut.
+fn clip_chars(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
 /// "LẬP TRÌNH" → "Lập trình": a group heading as a chip label.
 fn title_case(s: &str) -> String {
     let mut c = s.chars();
@@ -266,6 +287,9 @@ struct Saved {
     /// Pages open in their own windows, reopened on the next start.
     #[serde(default)]
     popped: Vec<String>,
+    /// The group chip picked on the overview; `None` shows every group.
+    #[serde(default)]
+    group: Option<String>,
 }
 
 fn saved_path() -> std::path::PathBuf {
@@ -398,6 +422,8 @@ pub struct Toolbox {
     popped: Vec<Page>,
     /// The overview shows only this group (the chips above the cards); `None` shows all.
     group: Option<Group>,
+    /// The list is folded to icons this frame, so the overview shows its own search box.
+    list_icons: bool,
 }
 
 impl Toolbox {
@@ -408,7 +434,8 @@ impl Toolbox {
         if self.popped.is_empty() {
             return;
         }
-        let mut back = None;
+        // Every window that closed this frame: two closing at once must both come back.
+        let mut back = Vec::new();
         for pg in self.popped.clone() {
             let pages = &mut self.pages;
             let ev = kit::popup_window(ctx, p, popup_key(pg), pg.icon(), pg.name(), |ui| {
@@ -418,11 +445,11 @@ impl Toolbox {
             });
             match ev {
                 kit::PopupEvent::Open => {}
-                kit::PopupEvent::Back => back = Some((pg, true)),
-                kit::PopupEvent::Closed => back = Some((pg, false)),
+                kit::PopupEvent::Back => back.push((pg, true)),
+                kit::PopupEvent::Closed => back.push((pg, false)),
             }
         }
-        if let Some((pg, show)) = back {
+        for (pg, show) in back {
             self.pop_in(pg);
             if show {
                 self.select(pg);
@@ -483,13 +510,14 @@ impl Toolbox {
             peek: false,
             save_ok: true,
             popped: pages_from_ids(&saved.popped, Page::ALL.len()),
-            group: None,
+            group: saved.group.as_deref().and_then(Group::from_id),
+            list_icons: false,
         }
     }
 
     fn to_saved(&self) -> Saved {
         let ids = |v: &[Page]| v.iter().map(|p| p.id().to_string()).collect();
-        Saved { page: self.page.map(|p| p.id().to_string()), folded: self.folded, pinned: ids(&self.pinned), recent: ids(&self.recent), popped: ids(&self.popped) }
+        Saved { page: self.page.map(|p| p.id().to_string()), folded: self.folded, pinned: ids(&self.pinned), recent: ids(&self.recent), popped: ids(&self.popped), group: self.group.map(|g| g.id().to_string()) }
     }
 
     fn save(&self) {
@@ -567,7 +595,8 @@ impl Toolbox {
         }
         if find {
             self.focus_filter = true;
-            self.peek = true;
+            // The overview has its own box when the list is folded: no need to unfold it.
+            self.peek = self.page.is_some() || !self.list_icons;
         }
 
         let page = self.page;
@@ -617,6 +646,7 @@ impl Toolbox {
         }
 
         let icons_only = (self.folded || ui.available_width() < FOLD_BELOW) && !self.peek;
+        self.list_icons = icons_only;
         let w = if icons_only { LIST_ICONS_W } else { LIST_W };
         egui::Panel::left("toolbox-list")
             .resizable(false)
@@ -643,18 +673,30 @@ impl Toolbox {
                 .corner_radius(10.0)
                 .inner_margin(egui::Margin::symmetric(24, 18))
                 .show(ui, |ui| {
-                    ui.set_max_width(420.0);
+                    // A fixed width so the button row below can centre itself in it.
+                    ui.set_width(ui.available_width().min(380.0));
                     ui.vertical_centered(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                         ui.painter().rect_filled(r, 10.0, kit::mix(p.bg2, ACCENT, if p.dark { 0.24 } else { 0.14 }));
                         crate::icons::paint(ui, r, pg.icon(), 22.0, ACCENT);
                         ui.add_space(10.0);
                         let page = pg.name();
-                        ui.label(RichText::new(crate::i18n::tf(format!("{page} đang mở trong cửa sổ riêng"))).size(13.5).strong().color(p.fg));
+                        ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("{page} đang mở trong cửa sổ riêng"))).size(13.5).strong().color(p.fg)).wrap());
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
+                            // A row in a centred column still starts at the left: centre it by
+                            // last frame's width.
+                            let wid = ui.scope_id().with("btns-w");
+                            let w = ui.data(|d| d.get_temp::<f32>(wid)).unwrap_or(0.0);
+                            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                            let x0 = ui.cursor().left();
                             show = kit::primary_btn(ui, p, "external", t("Hiện cửa sổ")).clicked();
                             back = kit::btn(ui, p, "home", t("Đưa về đây")).clicked();
+                            let used = (ui.cursor().left() - x0 - ui.spacing().item_spacing.x).max(0.0);
+                            if (used - w).abs() > 0.5 {
+                                ui.data_mut(|d| d.insert_temp(wid, used));
+                                ui.ctx().request_repaint();
+                            }
                         });
                     });
                 });
@@ -849,7 +891,8 @@ impl Toolbox {
             ui.painter().rect_filled(rect, 7.0, kit::mix(p.panel, p.bg3, h));
             crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(17.0)), "search", 17.0, kit::mix(p.fg2, p.fg, h));
             if resp.on_hover_text(t("Tìm tiện ích (Ctrl+Shift+F)")).clicked() {
-                self.peek = true;
+                // The overview has its own search box; a page needs the full list.
+                self.peek = self.page.is_some();
                 self.focus_filter = true;
             }
             self.icons_sep(ui, p);
@@ -887,7 +930,10 @@ impl Toolbox {
         ui.painter().rect_filled(rect, 7.0, fill);
         crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)), pg.icon(), 18.0, if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) });
         let pinned = self.pinned.contains(&pg);
-        let tip = if pinned { format!("{}  ★\n{}", pg.name(), pg.desc()) } else { format!("{}\n{}", pg.name(), pg.desc()) };
+        let mut tip = if pinned { format!("{}  ★\n{}", pg.name(), pg.desc()) } else { format!("{}\n{}", pg.name(), pg.desc()) };
+        if self.popped.contains(&pg) {
+            tip = format!("{tip}\n{}", t("Đang mở trong cửa sổ riêng"));
+        }
         let resp = resp.on_hover_text(tip);
         if resp.clicked() {
             self.select(pg);
@@ -956,13 +1002,64 @@ impl Toolbox {
         resp.on_hover_text(pg.desc())
     }
 
+    /// Picks the overview's group chip (`None`: every group), remembered across starts.
+    fn set_group(&mut self, g: Option<Group>) {
+        if self.group != g {
+            self.group = g;
+            self.save();
+        }
+    }
+
+    /// The overview's own search box, shown while the list is folded to icons (so the search is
+    /// never hidden). Up/Down move the highlight among the cards, Enter opens it, Esc clears.
+    /// Gives the highlighted page.
+    fn home_search_ui(&mut self, ui: &mut egui::Ui, p: &Palette, open: &mut Option<Page>) -> Option<Page> {
+        let id = egui::Id::NULL.with("toolbox-home-search");
+        let had_focus = ui.memory(|m| m.has_focus(id));
+        let (down, up) = if had_focus {
+            ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)))
+        } else {
+            (false, false)
+        };
+        let w = ui.available_width().min(460.0);
+        let resp = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.filter).id(id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin { left: 8, right: 28, top: 7, bottom: 7 }));
+        let resp = resp.on_hover_text(t("Tìm tiện ích (Ctrl+Shift+F)"));
+        // The right margin keeps typed text clear of the icon.
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(resp.rect.right() - 15.0, resp.rect.center().y), Vec2::splat(15.0)), "search", 15.0, p.fg3);
+        if self.focus_filter {
+            resp.request_focus();
+            self.focus_filter = false;
+        }
+        if resp.changed() {
+            self.cursor = 0;
+            self.scroll_cursor = true;
+        }
+        let hits: Vec<Page> = if self.filter.trim().is_empty() { Vec::new() } else { self.shown().into_iter().filter(|pg| self.group.is_none_or(|g| pg.group() == g)).collect() };
+        if down || up {
+            self.cursor = move_cursor(self.cursor, hits.len(), if down { 1 } else { -1 });
+            self.scroll_cursor = true;
+        }
+        if resp.lost_focus() {
+            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if enter {
+                if let Some(pg) = hits.get(self.cursor.min(hits.len().saturating_sub(1))).copied() {
+                    *open = Some(pg);
+                }
+            }
+            if esc {
+                self.filter.clear();
+            }
+            self.cursor = 0;
+        }
+        if resp.has_focus() { hits.get(self.cursor.min(hits.len().saturating_sub(1))).copied() } else { None }
+    }
+
     /// The overview: every page as a card, by group (or only the group of the chip picked, or the
     /// search results, best first); pinned pages come first. A click opens a page.
     fn overview_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut open = None;
-        let searching = !self.filter.trim().is_empty();
-        let shown = self.shown();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut hi = None;
             // Narrow windows keep more room for the cards.
             let side = if ui.available_width() < 420.0 { 12 } else { 24 };
             egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 20, bottom: 24 }).show(ui, |ui| {
@@ -970,6 +1067,12 @@ impl Toolbox {
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(t("Chọn một tiện ích để bắt đầu. Chuột phải để ghim; Ctrl+Shift+F để tìm.")).size(12.5).color(p.fg2)).wrap());
                 ui.add_space(10.0);
+                if self.list_icons {
+                    hi = self.home_search_ui(ui, p, &mut open);
+                    ui.add_space(10.0);
+                }
+                let searching = !self.filter.trim().is_empty();
+                let shown = self.shown();
                 // Group chips: each with how many pages it shows under the current search.
                 let mut pick = None;
                 ui.horizontal_wrapped(|ui| {
@@ -985,13 +1088,14 @@ impl Toolbox {
                     }
                 });
                 if let Some(g) = pick {
-                    self.group = g;
+                    self.set_group(g);
                 }
                 let in_group = |pg: &Page| self.group.is_none_or(|g| pg.group() == g);
                 if searching {
                     let hits: Vec<Page> = shown.iter().copied().filter(in_group).collect();
                     ui.add_space(16.0);
-                    let q = self.filter.trim();
+                    // A pasted paragraph would otherwise fill the heading.
+                    let q = clip_chars(self.filter.trim(), 40);
                     let n = hits.len();
                     ui.label(RichText::new(crate::i18n::tf(format!("KẾT QUẢ CHO “{q}” · {n}"))).size(10.5).strong().color(p.fg3));
                     ui.add_space(6.0);
@@ -1003,13 +1107,15 @@ impl Toolbox {
                             if kit::btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
                                 self.filter.clear();
                                 self.cursor = 0;
+                                // Back to the overview's own box when it shows one.
+                                self.focus_filter = self.list_icons;
                             }
                             if self.group.is_some() && kit::btn(ui, p, "list", t("Mọi nhóm")).clicked() {
-                                self.group = None;
+                                self.set_group(None);
                             }
                         });
                     } else {
-                        self.cards(ui, p, &hits, "hit", &mut open);
+                        self.cards(ui, p, &hits, "hit", hi, &mut open);
                     }
                     return;
                 }
@@ -1018,7 +1124,7 @@ impl Toolbox {
                     ui.add_space(16.0);
                     ui.label(RichText::new(t("GHIM")).size(10.5).strong().color(p.fg3));
                     ui.add_space(6.0);
-                    self.cards(ui, p, &pinned, "pin", &mut open);
+                    self.cards(ui, p, &pinned, "pin", None, &mut open);
                 }
                 for g in Group::ALL {
                     if self.group.is_some_and(|x| x != g) {
@@ -1031,7 +1137,7 @@ impl Toolbox {
                     ui.add_space(16.0);
                     ui.label(RichText::new(g.name()).size(10.5).strong().color(p.fg3));
                     ui.add_space(6.0);
-                    self.cards(ui, p, &pages, "all", &mut open);
+                    self.cards(ui, p, &pages, "all", None, &mut open);
                 }
             });
         });
@@ -1041,8 +1147,8 @@ impl Toolbox {
     }
 
     /// A grid of page cards, as many columns as fit; `salt` keeps the ids of a page shown twice
-    /// (pinned and in its group) apart.
-    fn cards(&mut self, ui: &mut egui::Ui, p: &Palette, pages: &[Page], salt: &str, open: &mut Option<Page>) {
+    /// (pinned and in its group) apart; `hi` is outlined (the search box's Enter opens it).
+    fn cards(&mut self, ui: &mut egui::Ui, p: &Palette, pages: &[Page], salt: &str, hi: Option<Page>, open: &mut Option<Page>) {
         const GAP: f32 = 10.0;
         const MIN_W: f32 = 240.0;
         const CARD_H: f32 = 74.0;
@@ -1054,6 +1160,12 @@ impl Toolbox {
             for (k, pg) in chunk.iter().copied().enumerate() {
                 let r = egui::Rect::from_min_size(row.min + Vec2::new(k as f32 * (card_w + GAP), 0.0), Vec2::new(card_w, CARD_H));
                 let resp = self.card(ui, p, pg, r, salt);
+                if hi == Some(pg) {
+                    ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                    if std::mem::take(&mut self.scroll_cursor) {
+                        resp.scroll_to_me(None);
+                    }
+                }
                 if resp.clicked() {
                     *open = Some(pg);
                 }
@@ -1077,12 +1189,22 @@ impl Toolbox {
         ui.painter().text(egui::pos2(x, r.top() + 20.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.5, crate::theme::bold()), p.fg);
         let mut job = egui::text::LayoutJob::simple(pg.desc().to_string(), egui::FontId::proportional(11.5), p.fg3, (r.right() - x - 12.0).max(10.0));
         job.wrap.max_rows = 2;
+        // A cut description ends in "…" instead of stopping mid-word.
+        job.wrap.overflow_character = Some('…');
         let galley = ui.painter().layout_job(job);
         ui.painter().galley(egui::pos2(x, r.top() + 31.0), galley, p.fg3);
-        if self.pinned.contains(&pg) {
+        let pinned = self.pinned.contains(&pg);
+        if pinned {
             crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.right() - 14.0, r.top() + 16.0), Vec2::splat(14.0)), "star", 13.0, star_color(p));
         }
-        resp.on_hover_text(format!("{}\n{}", pg.name(), pg.desc()))
+        let mut tip = format!("{}\n{}", pg.name(), pg.desc());
+        if self.popped.contains(&pg) {
+            // Opening it shows where its window is; the mark says so before the click.
+            let cx = r.right() - if pinned { 32.0 } else { 14.0 };
+            crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(cx, r.top() + 16.0), Vec2::splat(14.0)), "external", 12.0, p.fg3);
+            tip = format!("{tip}\n{}", t("Đang mở trong cửa sổ riêng"));
+        }
+        resp.on_hover_text(tip)
     }
 }
 
@@ -1353,6 +1475,32 @@ mod tests {
         // Older files without the field: nothing popped out.
         let tb = Toolbox::from_saved(serde_json::from_str(r#"{"page":"qr"}"#).unwrap(), None);
         assert!(tb.popped.is_empty());
+    }
+
+    #[test]
+    fn clip_chars_cuts_on_characters() {
+        assert_eq!(clip_chars("csv", 40), "csv");
+        assert_eq!(clip_chars("", 3), "");
+        assert_eq!(clip_chars("abcd", 4), "abcd");
+        assert_eq!(clip_chars("abcde", 4), "abcd…");
+        // Multi-byte letters: never a byte offset inside one.
+        assert_eq!(clip_chars("mã hoá", 4), "mã h…");
+        assert_eq!(clip_chars("🙂🙂🙂", 2), "🙂🙂…");
+    }
+
+    #[test]
+    fn group_chip_round_trips_and_ignores_unknown() {
+        for g in Group::ALL {
+            assert_eq!(Group::from_id(g.id()), Some(g));
+        }
+        let mut tb = Toolbox::from_saved(serde_json::from_str(r#"{"group":"system"}"#).unwrap(), None);
+        assert_eq!(tb.group, Some(Group::System));
+        assert_eq!(tb.to_saved().group.as_deref(), Some("system"));
+        tb.set_group(None);
+        assert_eq!(tb.to_saved().group, None);
+        assert_eq!(Toolbox::from_saved(serde_json::from_str(r#"{"group":"gone"}"#).unwrap(), None).group, None);
+        // Older files without the field: every group.
+        assert_eq!(Toolbox::from_saved(serde_json::from_str(r#"{"page":"qr"}"#).unwrap(), None).group, None);
     }
 
     #[test]
