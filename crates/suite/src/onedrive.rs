@@ -226,23 +226,56 @@ pub fn set_pinned(paths: &[PathBuf], keep: bool) -> Vec<String> {
             errors.push(format!("{p}: not inside a OneDrive folder"));
             continue;
         }
-        let mut cmd = std::process::Command::new("attrib");
-        cmd.args(if keep { ["+P", "-U"] } else { ["-P", "+U"] }).arg(path);
-        if path.is_dir() {
-            cmd.args(["/S", "/D"]);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        match cmd.output() {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => errors.push(format!("{p}: {}", String::from_utf8_lossy(&o.stdout).trim())),
-            Err(e) => errors.push(format!("{p}: {e}")),
+        // An empty folder has nothing for `folder\*` to match ("File not found"): pin just the folder.
+        let has_children = path.is_dir() && std::fs::read_dir(path).is_ok_and(|mut rd| rd.next().is_some());
+        for args in attrib_calls(path, has_children, keep) {
+            let mut cmd = std::process::Command::new("attrib");
+            cmd.args(&args);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match cmd.output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    let msg = if out.is_empty() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { out };
+                    let msg = if msg.is_empty() { format!("attrib failed ({})", o.status) } else { msg };
+                    errors.push(format!("{p}: {msg}"));
+                    break;
+                }
+                Err(e) => {
+                    errors.push(format!("{p}: {e}"));
+                    break;
+                }
+            }
         }
     }
     errors
+}
+
+/// The `attrib` argument lists that pin (`keep`) or free up `path`. A folder with contents
+/// (`recurse`) takes two calls: the folder itself, then everything inside it (`folder\*` with
+/// /S /D). Passing the folder itself with /S would make attrib look for items *named* like the
+/// folder in its parent and all subfolders, changing same-named folders elsewhere and missing the
+/// folder's own contents.
+fn attrib_calls(path: &Path, recurse: bool, keep: bool) -> Vec<Vec<std::ffi::OsString>> {
+    let flags: [&str; 2] = if keep { ["+P", "-U"] } else { ["-P", "+U"] };
+    let call = |target: &Path, recurse: bool| {
+        let mut a: Vec<std::ffi::OsString> = flags.iter().map(|f| (*f).into()).collect();
+        a.push(target.as_os_str().to_owned());
+        if recurse {
+            a.push("/S".into());
+            a.push("/D".into());
+        }
+        a
+    };
+    if recurse {
+        vec![call(path, false), call(&path.join("*"), true)]
+    } else {
+        vec![call(path, false)]
+    }
 }
 
 /// Opens a file or folder with its default app, or shows it selected in Explorer.
@@ -314,6 +347,21 @@ mod tests {
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
         let e = open_in_shell(&std::env::temp_dir().join("devsuite-definitely-missing-xyz"), false).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn attrib_recurses_into_folder_not_by_name() {
+        let s = |v: Vec<Vec<std::ffi::OsString>>| -> Vec<Vec<String>> { v.into_iter().map(|a| a.into_iter().map(|x| x.to_string_lossy().into_owned()).collect()).collect() };
+        let dir = Path::new("C:\\OneDrive\\Docs");
+        let calls = s(attrib_calls(dir, true, true));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], ["+P", "-U", "C:\\OneDrive\\Docs"]);
+        assert_eq!(calls[1][..2], ["+P", "-U"]);
+        assert_eq!(Path::new(&calls[1][2]), dir.join("*"));
+        assert_eq!(calls[1][3..], ["/S", "/D"]);
+        // A file (or empty folder) is one call, never /S (which would match the name in subfolders).
+        let calls = s(attrib_calls(Path::new("C:\\OneDrive\\a.txt"), false, false));
+        assert_eq!(calls, [["-P", "+U", "C:\\OneDrive\\a.txt"]]);
     }
 
     #[test]
