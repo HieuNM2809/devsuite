@@ -7698,6 +7698,19 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tổng của các tiến trình đang hiện (theo bộ lọc)", "Total of the processes shown (by the filter)"),
             ("Đã tách địa chỉ thành máy chủ, người dùng và cổng.", "Split the address into server, user and port."),
             ("Có thể dán user@host:port hoặc cả lệnh ssh", "You can paste user@host:port or a whole ssh command"),
+            ("Đã nhân bản ghi chú", "Note duplicated"),
+            ("Ctrl+D — nhân bản ghi chú", "Ctrl+D — duplicate note"),
+            ("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)", "Shortcuts:\nCtrl+N — new note\nCtrl+F — find notes (type #tag to filter by tag)\nCtrl+E — switch Edit / View\nCtrl+Shift+P — pin / unpin\nCtrl+Shift+S — export note to a .md file\nCtrl+D — duplicate note\nEsc in the search box — clear search\n\n[[title]] in the text — link to another note (click in View mode to open; created if missing)"),
+            ("Phím tắt:\nCtrl+F — tìm đoạn mã\nCtrl+N — đoạn mã mới\nCtrl+Enter / Enter trong ô tìm — sao chép đoạn đang chọn\n↑ / ↓ — chọn đoạn trước / sau\nCtrl+D — nhân bản\nCtrl+Shift+S — gắn / bỏ sao\nDelete — xoá đoạn đang chọn (có hỏi lại)\nEsc trong ô tìm — xoá tìm kiếm\nNhấn đúp một dòng — sao chép · chuột phải — thêm lựa chọn\n\nBiến: ${tên}, ${tên:mặc định}, ${1:chữ} — điền trước khi chép; $${ là ${ thật", "Shortcuts:\nCtrl+F — find snippets\nCtrl+N — new snippet\nCtrl+Enter / Enter in the search box — copy the selected snippet\n↑ / ↓ — select previous / next\nCtrl+D — duplicate\nCtrl+Shift+S — star / unstar\nDelete — delete the selected snippet (asks first)\nEsc in the search box — clear search\nDouble-click a row — copy · right-click — more options\n\nVariables: ${name}, ${name:default}, ${1:text} — filled in before copying; $${ is a literal ${"),
+            ("Gắn sao (Ctrl+Shift+S)", "Star (Ctrl+Shift+S)"),
+            ("Đã đọc lại", "Reloaded"),
+            ("Không tạo được bản sao của tệp cũ nên chưa ghi đè: {}", "Could not back up the old file, so it was not overwritten: {}"),
+            ("Lưu trạng thái hiện tại đè lên tệp (bản gốc được sao lưu trước)", "Save the current state over the file (the original is backed up first)"),
+            ("Đọc lại tệp sau khi đã sửa; mục bạn thêm lúc này được giữ", "Read the file again after fixing it; entries you added meanwhile are kept"),
+            ("Không đọc được tệp lưu của trang này nên thay đổi (yêu thích, mục riêng) chưa được lưu.", "This page's saved file could not be read, so changes (favorites, your entries) are not being saved."),
+            ("Các mục bạn sao chép gần đây, mới nhất trước", "Entries you copied recently, newest first"),
+            ("Chưa sao chép mục nào", "Nothing copied yet"),
+            ("Các mục bạn sao chép gần đây sẽ hiện ở đây để dùng lại nhanh.", "Entries you copy will show up here for quick reuse."),
         ])
     })
 }
