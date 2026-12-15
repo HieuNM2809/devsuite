@@ -2315,6 +2315,56 @@ fn batch_stem(i: usize, total: usize, line: &str, named: bool) -> String {
     }
 }
 
+/// A batch line split into its file name and its content: two columns pasted from a spreadsheet
+/// ("name<Tab>content") name the file; a line without a tab, or with an empty side, is content only.
+fn batch_entry(line: &str) -> (Option<&str>, &str) {
+    match line.split_once('\t') {
+        Some((name, content)) if !name.trim().is_empty() && !content.trim().is_empty() => (Some(name.trim()), content.trim()),
+        _ => (None, line.trim()),
+    }
+}
+
+/// A file stem made from a name the user typed: characters Windows refuses become "-", trailing
+/// dots and spaces go, it is cut to 80 characters, and the reserved device names get a "-" after
+/// them. Empty when nothing usable is left.
+fn safe_stem(name: &str) -> String {
+    let mut s: String = name.trim().chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '-' } else { c }).take(80).collect();
+    while s.ends_with('.') || s.ends_with(' ') {
+        s.pop();
+    }
+    let s = s.trim_start().to_string();
+    if !s.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
+    let base = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && base.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("{s}-")
+    } else {
+        s
+    }
+}
+
+/// The file stem of batch line `i`: the line's own name column when it has one, else
+/// [`batch_stem`] of its content.
+fn entry_stem(i: usize, total: usize, line: &str, named: bool) -> String {
+    let (name, content) = batch_entry(line);
+    match name.map(safe_stem).filter(|s| !s.is_empty()) {
+        Some(s) => s,
+        None => batch_stem(i, total, content, named),
+    }
+}
+
+/// The largest text file read into the batch list (tens of thousands of lines; more would make
+/// the text box slow to draw).
+const BATCH_FILE_MAX: u64 = 1 << 20;
+
+/// The lines of a text file for the batch list (a UTF-8 BOM dropped, CRLF kept as lines).
+fn batch_file_text(bytes: &[u8]) -> String {
+    let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(b).into_owned()
+}
+
 /// `dir/stem.ext`, or `dir/stem-2.ext` … when that name is taken: files are never overwritten.
 fn unique_path(dir: &std::path::Path, stem: &str, ext: &str, exists: impl Fn(&std::path::Path) -> bool) -> PathBuf {
     let first = dir.join(format!("{stem}.{ext}"));
@@ -2528,7 +2578,7 @@ impl State {
             Preset::Email => email_payload(&self.email),
             Preset::Phone => phone_payload(&self.phone),
             Preset::Event => event_payload(&self.event),
-            Preset::Batch => batch_lines(&self.batch_text).first().map(|s| s.to_string()).unwrap_or_default(),
+            Preset::Batch => batch_lines(&self.batch_text).first().map(|l| batch_entry(l).1.to_string()).unwrap_or_default(),
         }
     }
 
@@ -2610,6 +2660,12 @@ impl State {
             });
         }
 
+        // Files dragged over the page: say what a drop does (the first picture is scanned).
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ui.painter_at(avail);
+            painter.rect(avail.shrink(2.0), 10.0, kit::accent_bg(p), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            painter.text(avail.center(), egui::Align2::CENTER_CENTER, t("Thả ảnh để quét mã QR"), egui::FontId::proportional(16.0), p.accent);
+        }
         self.clear_modal(ui.ctx(), p);
         if self.s != self.saved {
             self.saved = self.s.clone();
@@ -2779,9 +2835,12 @@ impl State {
                 egui::Event::PasteImage(c) => Some(c.clone()),
                 _ => None,
             });
-            (i.raw.dropped_files.first().cloned(), img)
+            (i.raw.dropped_files.first().cloned().map(|f| (f, i.raw.dropped_files.len())), img)
         });
-        if let Some(f) = dropped {
+        if let Some((f, count)) = dropped {
+            if count > 1 {
+                kit::toast(ctx, kit::Kind::Info, tf(format!("Đã thả {count} file: chỉ quét ảnh đầu tiên")));
+            }
             let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let path = f.path().to_path_buf();
             self.scan_with(ctx, name, move || {
@@ -2914,8 +2973,8 @@ impl State {
                 if c2.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let stem = batch_stem(i, total, line, named);
-                let r = qr::encode(line.as_bytes(), ecl).map_err(|_| tf(format!("dòng {} quá dài", i + 1))).and_then(|code| {
+                let stem = entry_stem(i, total, line, named);
+                let r = qr::encode(batch_entry(line).1.as_bytes(), ecl).map_err(|_| tf(format!("dòng {} quá dài", i + 1))).and_then(|code| {
                     let path = unique_path(&dir, &stem, if svg { "svg" } else { "png" }, |p| p.exists());
                     if svg {
                         let text = render_svg(&code, margin, px, fg, bg, uri.as_deref().zip(logo.as_ref().map(|l| l.1)));
@@ -2937,6 +2996,35 @@ impl State {
             ctx2.request_repaint();
         });
         self.batch = Some(BatchJob { total, done, cancel, rx });
+    }
+
+    /// Adds the lines of a text file the user picks to the end of the batch list (what is typed
+    /// already stays).
+    fn import_batch_file(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().set_title(t("Nhập danh sách từ file")).add_filter(t("Văn bản"), &["txt", "csv", "tsv"]).add_filter(t("Tất cả file"), &["*"]).pick_file() else { return };
+        let read = std::fs::metadata(&path).map_err(|e| e.to_string()).and_then(|m| {
+            if m.len() > BATCH_FILE_MAX {
+                Err(tf(format!("File quá lớn ({}), tối đa {}", crate::tb_image::human_size(m.len()), crate::tb_image::human_size(BATCH_FILE_MAX))))
+            } else {
+                std::fs::read(&path).map_err(|e| e.to_string())
+            }
+        });
+        match read {
+            Ok(bytes) => {
+                let text = batch_file_text(&bytes);
+                let n = batch_lines(&text).len();
+                if n == 0 {
+                    kit::toast(ctx, kit::Kind::Info, t("File không có dòng nào"));
+                    return;
+                }
+                if !self.batch_text.is_empty() && !self.batch_text.ends_with('\n') {
+                    self.batch_text.push('\n');
+                }
+                self.batch_text.push_str(&text);
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã thêm {n} dòng")));
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}"))),
+        }
     }
 
     /// The preset switch, and the copy and save buttons on the right.
@@ -3035,7 +3123,7 @@ impl State {
             return false;
         }
         let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("PNG", &["png"]).set_file_name("qr.png").save_file() else { return false };
-        let path = if path.extension().is_none() { path.with_extension("png") } else { path };
+        let path = crate::tb_image::save_target(path, "png", &[]);
         let code = code.clone();
         let (margin, px, fg, bg, logo) = (self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, self.logo_ref());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3054,7 +3142,7 @@ impl State {
     /// Asks where and writes the SVG; true when it was written.
     fn save_svg(&self, ctx: &egui::Context, code: &QrCode) -> bool {
         let Some(path) = rfd::FileDialog::new().set_title(t("Lưu mã QR")).add_filter("SVG", &["svg"]).set_file_name("qr.svg").save_file() else { return false };
-        let path = if path.extension().is_none() { path.with_extension("svg") } else { path };
+        let path = crate::tb_image::save_target(path, "svg", &[]);
         let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
         let svg = render_svg(code, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
         match crate::theme::write_atomic(&path, &svg) {
@@ -3463,6 +3551,13 @@ impl State {
     fn batch_form(&mut self, ui: &mut egui::Ui, p: &Palette) {
         heading(ui, p, t("Tạo hàng loạt"));
         hint(ui, p, t("Mỗi dòng là một mã QR riêng; dòng trống được bỏ qua."));
+        hint(ui, p, t("Dán hai cột từ Excel (tên file ⇥ nội dung) để tự đặt tên cho từng file."));
+        ui.horizontal(|ui| {
+            let r = ui.add_enabled_ui(self.batch.is_none(), |ui| kit::btn(ui, p, "folder", t("Nhập từ file…"))).inner;
+            if r.on_hover_text(t("Thêm các dòng của một file .txt, .csv hoặc .tsv vào cuối danh sách")).on_disabled_hover_text(t("Đang lưu mã — đợi xong hoặc bấm Dừng")).clicked() {
+                self.import_batch_file(ui.ctx());
+            }
+        });
         ui.add(
             egui::TextEdit::multiline(&mut self.batch_text)
                 .hint_text("https://example.com/a\nhttps://example.com/b\n…")
@@ -3474,7 +3569,7 @@ impl State {
         let text = self.batch_text.clone();
         let lines = batch_lines(&text);
         let max = qr::max_bytes(self.s.ecl);
-        let too_long = lines.iter().filter(|l| l.len() > max).count();
+        let too_long = lines.iter().filter(|l| batch_entry(l).1.len() > max).count();
         ui.horizontal(|ui| {
             ui.label(RichText::new(tf(format!("{} mã", lines.len()))).size(11.5).color(p.fg3));
             if too_long > 0 {
@@ -3493,7 +3588,7 @@ impl State {
         ui.checkbox(&mut self.s.batch_named, t("Đặt tên file theo nội dung (001-example-com.png)"));
         if let Some(first) = lines.first() {
             let ext = if self.s.batch_svg { "svg" } else { "png" };
-            hint(ui, p, &tf(format!("Ví dụ: {}.{ext}", batch_stem(0, lines.len(), first, self.s.batch_named))));
+            hint(ui, p, &tf(format!("Ví dụ: {}.{ext}", entry_stem(0, lines.len(), first, self.s.batch_named))));
         }
         ui.add_space(4.0);
         match &self.batch {
@@ -4200,5 +4295,46 @@ mod scan_ui_tests {
         assert!(load_picture(&bad).is_err());
         assert!(load_picture(&dir.join("missing.png")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pass9_tests {
+    use super::*;
+
+    #[test]
+    fn two_column_batch_lines_name_their_files() {
+        assert_eq!(batch_entry("menu\thttps://a.com/menu"), (Some("menu"), "https://a.com/menu"));
+        assert_eq!(batch_entry(" Bàn 1 \t https://a.com/t/1 "), (Some("Bàn 1"), "https://a.com/t/1"));
+        assert_eq!(batch_entry("https://a.com"), (None, "https://a.com"));
+        assert_eq!(batch_entry("only-name\t  "), (None, "only-name"));
+        assert_eq!(batch_entry("a\tb\tc"), (Some("a"), "b\tc"));
+        assert_eq!(entry_stem(0, 3, "Bàn 1\thttps://a.com/t/1", false), "Bàn 1");
+        assert_eq!(entry_stem(1, 3, "https://a.com/x", true), "002-a-com-x");
+        assert_eq!(entry_stem(2, 3, "***\thttps://a.com/x", false), "qr-003");
+        let mut s = State::default();
+        s.s.preset = Preset::Batch;
+        s.batch_text = "menu\thttps://a.com/menu\nb".into();
+        assert_eq!(s.payload(), "https://a.com/menu");
+    }
+
+    #[test]
+    fn typed_names_become_safe_file_stems() {
+        assert_eq!(safe_stem("a/b:c*d?"), "a-b-c-d-");
+        assert_eq!(safe_stem("  report.  "), "report");
+        assert_eq!(safe_stem("CON"), "CON-");
+        assert_eq!(safe_stem("com1.txt"), "com1.txt-");
+        assert_eq!(safe_stem("COM10"), "COM10");
+        assert_eq!(safe_stem("Lpt9"), "Lpt9-");
+        assert_eq!(safe_stem("..."), "");
+        assert_eq!(safe_stem(&"é".repeat(200)).chars().count(), 80);
+        assert_eq!(safe_stem("tab\there"), "tab-here");
+    }
+
+    #[test]
+    fn batch_files_lose_their_bom() {
+        assert_eq!(batch_file_text(b"\xEF\xBB\xBFa\r\nb\n"), "a\r\nb\n");
+        assert_eq!(batch_lines(&batch_file_text(b"\xEF\xBB\xBFa\r\nb\n")), vec!["a", "b"]);
+        assert_eq!(batch_file_text(b"x\xFFy"), "x\u{FFFD}y");
     }
 }

@@ -82,6 +82,33 @@ pub fn clamp_crop(x: u32, y: u32, w: u32, h: u32, iw: u32, ih: u32) -> Option<(u
     Some((x, y, w.min(iw - x), h.min(ih - y)))
 }
 
+/// The crop rectangle between two screen points over an image of w×h drawn in `rect` (a drag on
+/// the preview): its edges snap to the nearest pixel lines inside the image, and it is at least
+/// 1×1 px.
+pub fn crop_between(a: Pos2, b: Pos2, rect: Rect, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+    if w == 0 || h == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let to = |q: Pos2| (((q.x - rect.left()) / rect.width() * w as f32).clamp(0.0, w as f32), ((q.y - rect.top()) / rect.height() * h as f32).clamp(0.0, h as f32));
+    let ((ax, ay), (bx, by)) = (to(a), to(b));
+    let x0 = (ax.min(bx).round() as u32).min(w - 1);
+    let y0 = (ay.min(by).round() as u32).min(h - 1);
+    let x1 = (ax.max(bx).round() as u32).min(w);
+    let y1 = (ay.max(by).round() as u32).min(h);
+    Some((x0, y0, x1.saturating_sub(x0).clamp(1, w - x0), y1.saturating_sub(y0).clamp(1, h - y0)))
+}
+
+/// The largest `rw`:`rh` rectangle centred in a w×h image: (x, y, width, height).
+pub fn center_crop(w: u32, h: u32, rw: u32, rh: u32) -> (u32, u32, u32, u32) {
+    let (w, h, rw, rh) = (w.max(1) as u64, h.max(1) as u64, rw.max(1) as u64, rh.max(1) as u64);
+    let (cw, ch) = if w * rh <= h * rw { (w, (w * rh + rw / 2) / rw) } else { ((h * rw + rh / 2) / rh, h) };
+    let (cw, ch) = (cw.clamp(1, w), ch.clamp(1, h));
+    (((w - cw) / 2) as u32, ((h - ch) / 2) as u32, cw as u32, ch as u32)
+}
+
+/// The aspect ratios offered for a centred crop.
+const CROP_RATIOS: [(u32, u32); 7] = [(1, 1), (4, 3), (3, 2), (16, 9), (3, 4), (2, 3), (9, 16)];
+
 /// `data:<mime>;base64,<payload>`.
 pub fn to_data_uri(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
@@ -124,6 +151,17 @@ pub fn parse_data_uri(s: &str) -> Result<(Option<String>, Vec<u8>), String> {
         .or_else(|_| URL_SAFE_NO_PAD.decode(bare))
         .map(|b| (mime, b))
         .map_err(|_| t("Dữ liệu base64 không hợp lệ").into())
+}
+
+/// A data URI as copied by the Base64 tab: 0 the URI, 1 the bare base64, 2 a CSS
+/// `background-image`, 3 an `<img>` tag.
+pub fn uri_snippet(uri: &str, kind: usize) -> String {
+    match kind {
+        1 => uri.split_once(',').map_or("", |x| x.1).to_string(),
+        2 => format!("background-image: url(\"{uri}\");"),
+        3 => format!("<img src=\"{uri}\" alt=\"\">"),
+        _ => uri.to_string(),
+    }
 }
 
 /// The sizes an ICO is written with: 1..=256, sorted, no repeats.
@@ -820,6 +858,33 @@ pub fn unique_out(dir: &Path, stem: &str, ext: &str, exists: impl Fn(&Path) -> b
     (2..).map(|k| dir.join(format!("{stem}-{k}.{ext}"))).find(|p| !exists(p)).unwrap()
 }
 
+/// `path` ending in `.ext` (or one of `also`, case ignored): the extension is added when the name
+/// has none or another one, so a file's name always matches its bytes ("logo.v2" → "logo.v2.png",
+/// "photo.png" saved as JPEG → "photo.png.jpg").
+pub fn ensure_ext(path: PathBuf, ext: &str, also: &[&str]) -> PathBuf {
+    let ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(ext) || also.iter().any(|a| e.eq_ignore_ascii_case(a)));
+    if ok {
+        return path;
+    }
+    let mut s = path.into_os_string();
+    s.push(".");
+    s.push(ext);
+    PathBuf::from(s)
+}
+
+/// Where a file picked in a save dialog is written: with the right extension, and when adding it
+/// gives the name of a file that already exists (the dialog never asked about that one), a free
+/// "-2" name beside it instead of replacing it.
+pub(crate) fn save_target(picked: PathBuf, ext: &str, also: &[&str]) -> PathBuf {
+    let fixed = ensure_ext(picked.clone(), ext, also);
+    if fixed == picked || !fixed.exists() {
+        return fixed;
+    }
+    let dir = fixed.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = fixed.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+    unique_out(&dir, &stem, ext, |p| p.exists())
+}
+
 /// A batch convert running on a worker thread.
 struct Batch {
     total: usize,
@@ -1095,6 +1160,10 @@ pub struct State {
     keep: bool,
     hq: bool,
     crop: (u32, u32, u32, u32),
+    /// Dragging on the preview (Edit tab) draws the crop instead of panning; Shift does it too.
+    crop_drag: bool,
+    /// Where the crop drag started (screen position).
+    crop_anchor: Option<Pos2>,
     // export
     fmt: OutFmt,
     quality: u8,
@@ -1161,6 +1230,8 @@ impl Default for State {
             keep: saved.as_ref().is_none_or(|s| s.keep),
             hq: saved.as_ref().is_none_or(|s| s.hq),
             crop: (0, 0, 0, 0),
+            crop_drag: false,
+            crop_anchor: None,
             fmt: saved.as_ref().map_or(OutFmt::Png, |s| s.fmt),
             quality: saved.as_ref().map_or(85, |s| s.quality.clamp(1, 100)),
             ico,
@@ -1269,15 +1340,16 @@ impl State {
         self.spawn(ctx, t("Đang mở ảnh…"), move || Msg::Opened(decode_bytes(bytes, name, None)));
     }
 
-    fn edit(&mut self, ctx: &egui::Context, op: Op) {
-        let Some(doc) = &self.doc else { return };
+    /// Runs an edit on the worker; false when it was not started (no image, or busy).
+    fn edit(&mut self, ctx: &egui::Context, op: Op) -> bool {
+        let Some(doc) = &self.doc else { return false };
         let img = doc.img.clone();
         self.spawn(ctx, t("Đang xử lý…"), move || {
             let out = apply_op(&img, op);
             let color = display_image(&out);
             let proxy = adjust_proxy(&out);
             Msg::Edited(Ok((Arc::new(out), color, proxy)), true)
-        });
+        })
     }
 
     /// Shows `img` without touching the undo stack (undo, redo, revert).
@@ -1349,6 +1421,8 @@ impl State {
             d = d.set_directory(dir);
         }
         let Some(path) = d.save_file() else { return };
+        let also: &[&str] = if fmt == OutFmt::Jpeg { &["jpeg", "jpe", "jfif"] } else { &[] };
+        let path = save_target(path, fmt.ext(), also);
         if src.as_ref().is_some_and(|s| same_file(s, &path)) {
             // Never overwrite the source without asking.
             self.confirm_over = Some(path);
@@ -1818,7 +1892,7 @@ impl State {
                 }
             });
             if hovering_files {
-                drop_overlay(ui, p, full);
+                drop_overlay(ui, p, full, self.tab == Tab::Batch);
             }
             return;
         };
@@ -1834,7 +1908,8 @@ impl State {
                 self.zoom_by(f, hp);
             }
         }
-        if resp.dragged() && (!self.picking || resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary)) {
+        let crop_mode = self.tab == Tab::Edit && !self.picking && (self.crop_drag || ui.input(|i| i.modifiers.shift) || self.crop_anchor.is_some());
+        if resp.dragged() && (!(self.picking || crop_mode) || resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary)) {
             self.pan += resp.drag_delta();
         }
         if resp.double_clicked() {
@@ -1862,6 +1937,19 @@ impl State {
             painter.rect_filled(r, 6.0, Color32::from_black_alpha(160));
             painter.galley(r.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
         }
+        // A primary drag in crop mode draws the crop rectangle.
+        if crop_mode && resp.drag_started_by(egui::PointerButton::Primary) {
+            self.crop_anchor = ui.input(|i| i.pointer.press_origin());
+        }
+        if let Some(a) = self.crop_anchor {
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                if let Some(c) = resp.interact_pointer_pos().and_then(|b| crop_between(a, b, img_rect, w, h)) {
+                    self.crop = c;
+                }
+            } else {
+                self.crop_anchor = None;
+            }
+        }
         // The crop rectangle, while the Edit tab is open.
         if self.tab == Tab::Edit {
             if let Some((cx, cy, cw, ch)) = clamp_crop(self.crop.0, self.crop.1, self.crop.2, self.crop.3, w, h) {
@@ -1882,7 +1970,7 @@ impl State {
         }
         // The pixel under the pointer, and the picker.
         self.hover = resp.hover_pos().and_then(|pos| screen_to_px(pos, img_rect, w, h)).map(|(x, y)| (x, y, doc_img.get_pixel(x, y).0));
-        if self.picking && resp.hovered() {
+        if (self.picking || crop_mode) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         } else if resp.dragged() {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1900,7 +1988,7 @@ impl State {
             }
         }
         if hovering_files {
-            drop_overlay(ui, p, area);
+            drop_overlay(ui, p, area, self.tab == Tab::Batch);
         }
         // Status line.
         let status = Rect::from_min_max(Pos2::new(full.left(), area.bottom()), full.max);
@@ -2064,9 +2152,11 @@ impl State {
             }
         }
         if let Some(o) = apply_orient {
-            self.edit(&ctx, Op::Orient(o));
-            if let Some(d) = &mut self.doc {
-                d.info.orientation = None;
+            // The tag is cleared only when the turn really started (not when busy).
+            if self.edit(&ctx, Op::Orient(o)) {
+                if let Some(d) = &mut self.doc {
+                    d.info.orientation = None;
+                }
             }
         }
         self.qr_section(ui, p);
@@ -2198,8 +2288,21 @@ impl State {
                 self.crop = (0, 0, w, h);
             }
             if kit::btn(ui, p, "", t("Vuông ở giữa")).on_hover_text(t("Ô vuông lớn nhất ở giữa ảnh")).clicked() {
-                let s = w.min(h);
-                self.crop = ((w - s) / 2, (h - s) / 2, s, s);
+                self.crop = center_crop(w, h, 1, 1);
+            }
+            egui::ComboBox::from_id_salt("tb-image-crop-ratio").selected_text(t("Tỉ lệ…")).width(70.0).show_ui(ui, |ui| {
+                for (rw, rh) in CROP_RATIOS {
+                    if ui.selectable_label(false, format!("{rw}:{rh}")).on_hover_text(t("Vùng lớn nhất theo tỉ lệ này, ở giữa ảnh")).clicked() {
+                        self.crop = center_crop(w, h, rw, rh);
+                    }
+                }
+            });
+            let r = kit::icon_btn_on(ui, p, "edit", t("Kéo trên ảnh để chọn vùng cắt (hoặc giữ Shift khi kéo)"), self.crop_drag);
+            if r.clicked() {
+                self.crop_drag = !self.crop_drag;
+                if self.crop_drag {
+                    self.picking = false;
+                }
             }
         });
         ui.add_space(4.0);
@@ -2208,7 +2311,7 @@ impl State {
             let (x, y, cw, ch) = self.crop;
             self.edit(&ctx, Op::Crop(x, y, cw, ch));
         }
-        note(ui, p, t("Vùng cắt hiện trên ảnh xem trước."));
+        note(ui, p, t("Vùng cắt hiện trên ảnh xem trước; Shift + kéo trên ảnh để chọn vùng."));
 
         ui.add_space(8.0);
         ui.separator();
@@ -2250,8 +2353,9 @@ impl State {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(idle && has_adj, kit::primary(t("Áp dụng"), p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Sửa ảnh thật theo các chỉnh này (Ctrl+Z để hoàn tác)")).clicked() {
-                self.edit(&ctx, Op::Adjust(self.adj));
-                self.adj = Adjust::default();
+                if self.edit(&ctx, Op::Adjust(self.adj)) {
+                    self.adj = Adjust::default();
+                }
             }
             ui.add_enabled_ui(has_adj, |ui| {
                 if kit::btn(ui, p, "refresh", t("Đặt lại")).clicked() {
@@ -2352,7 +2456,8 @@ impl State {
         ui.add_space(8.0);
         let ok = self.busy.is_none() && (self.fmt != OutFmt::Ico || self.ico.iter().any(|b| *b));
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(ok, kit::primary(tf(format!("Lưu {}…", self.fmt.label())), p).min_size(Vec2::new(0.0, CTRL_H))).clicked() {
+            let why = if self.busy.is_some() { t("Đang bận — đợi việc hiện tại xong") } else { t("Chọn ít nhất một kích thước ICO") };
+            if ui.add_enabled(ok, kit::primary(tf(format!("Lưu {}…", self.fmt.label())), p).min_size(Vec2::new(0.0, CTRL_H))).on_disabled_hover_text(why).clicked() {
                 self.save_dialog(&ctx);
             }
             if kit::btn(ui, p, "copy", t("Sao chép ảnh")).clicked() {
@@ -2475,16 +2580,11 @@ impl State {
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    let b64 = self.uri.split_once(',').map(|x| x.1).unwrap_or("");
-                    let copies = [
-                        (t("Sao chép URI"), self.uri.clone()),
-                        ("Base64", b64.to_string()),
-                        ("CSS", format!("background-image: url(\"{}\");", self.uri)),
-                        ("<img>", format!("<img src=\"{}\" alt=\"\">", self.uri)),
-                    ];
-                    for (label, text) in copies {
+                    // The text is built only on a click: a big image's URI is many megabytes, too
+                    // much to copy four times every frame.
+                    for (i, label) in [t("Sao chép URI"), "Base64", "CSS", "<img>"].into_iter().enumerate() {
                         if kit::btn(ui, p, "copy", label).clicked() {
-                            ctx.copy_text(text);
+                            ctx.copy_text(uri_snippet(&self.uri, i));
                             kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép"));
                         }
                     }
@@ -2732,6 +2832,15 @@ impl State {
                     ui.add(egui::Slider::new(&mut self.quality, 1..=100));
                 });
             }
+            if self.fmt == OutFmt::Ico {
+                // The same sizes as the Export tab (they are one setting).
+                ui.label(RichText::new(t("Các kích thước trong file ICO")).color(p.fg2));
+                ui.horizontal_wrapped(|ui| {
+                    for (i, s) in ICO_PRESETS.iter().enumerate() {
+                        ui.checkbox(&mut self.ico[i], format!("{s}"));
+                    }
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 num(ui, t("Cạnh dài tối đa"), &mut self.batch_max, 0..=MAX_DIM);
                 ui.label(RichText::new("px").color(p.fg3));
@@ -2766,7 +2875,8 @@ impl State {
             None => {
                 let ok = !self.batch_files.is_empty() && (self.fmt != OutFmt::Ico || self.ico.iter().any(|b| *b));
                 let label = tf(format!("Chuyển {} ảnh sang {}…", self.batch_files.len(), self.fmt.label()));
-                if ui.add_enabled(ok, kit::primary(label, p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Chọn thư mục đích rồi bắt đầu")).clicked() {
+                let why = if self.batch_files.is_empty() { t("Chưa có ảnh nào trong danh sách") } else { t("Chọn ít nhất một kích thước ICO") };
+                if ui.add_enabled(ok, kit::primary(label, p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Chọn thư mục đích rồi bắt đầu")).on_disabled_hover_text(why).clicked() {
                     self.start_batch(&ctx);
                 }
             }
@@ -2881,10 +2991,12 @@ fn icon_tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T,
     words
 }
 
-fn drop_overlay(ui: &egui::Ui, p: &Palette, r: Rect) {
+/// What a drop does: on the batch tab the files join the list, elsewhere the first one opens.
+fn drop_overlay(ui: &egui::Ui, p: &Palette, r: Rect, batch: bool) {
     let painter = ui.painter_at(r);
     painter.rect(r.shrink(2.0), 10.0, kit::accent_bg(p), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-    painter.text(r.center(), egui::Align2::CENTER_CENTER, t("Thả để mở ảnh"), egui::FontId::proportional(16.0), p.accent);
+    let text = if batch { t("Thả để thêm vào danh sách chuyển đổi") } else { t("Thả để mở ảnh") };
+    painter.text(r.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(16.0), p.accent);
 }
 
 fn parse_hex(s: &str) -> Color32 {
@@ -3342,5 +3454,66 @@ mod limit_tests {
         assert_eq!(svg_source(svg.as_bytes()), svg);
         // Bytes that only look like gzip are shown as they are, not dropped.
         assert_eq!(svg_source(&[0x1f, 0x8b, b'x']).chars().last(), Some('x'));
+    }
+}
+
+#[cfg(test)]
+mod pass9_tests {
+    use super::*;
+
+    #[test]
+    fn drag_crop_is_held_inside_the_image() {
+        // A 100×50 image drawn at 2× in a 200×100 rect at (10, 10).
+        let r = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(200.0, 100.0));
+        assert_eq!(crop_between(Pos2::new(30.0, 30.0), Pos2::new(70.0, 50.0), r, 100, 50), Some((10, 10, 20, 10)));
+        // Backwards and past the edges.
+        assert_eq!(crop_between(Pos2::new(500.0, 500.0), Pos2::new(-50.0, -50.0), r, 100, 50), Some((0, 0, 100, 50)));
+        // A click without movement is still 1×1, even at the far edge.
+        assert_eq!(crop_between(Pos2::new(210.0, 110.0), Pos2::new(210.0, 110.0), r, 100, 50), Some((99, 49, 1, 1)));
+        assert_eq!(crop_between(Pos2::ZERO, Pos2::ZERO, Rect::NOTHING, 100, 50), None);
+        assert_eq!(crop_between(Pos2::ZERO, Pos2::ZERO, r, 0, 50), None);
+    }
+
+    #[test]
+    fn centred_crops_keep_the_ratio() {
+        assert_eq!(center_crop(1000, 500, 1, 1), (250, 0, 500, 500));
+        assert_eq!(center_crop(1920, 1080, 16, 9), (0, 0, 1920, 1080));
+        assert_eq!(center_crop(1000, 1000, 16, 9), (0, 218, 1000, 563));
+        assert_eq!(center_crop(1000, 1000, 9, 16), (218, 0, 563, 1000));
+        assert_eq!(center_crop(1, 1, 16, 9), (0, 0, 1, 1));
+        for (rw, rh) in CROP_RATIOS {
+            let (x, y, w, h) = center_crop(37, 1013, rw, rh);
+            assert!(x + w <= 37 && y + h <= 1013 && w >= 1 && h >= 1);
+        }
+    }
+
+    #[test]
+    fn saved_names_get_the_format_extension() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(ensure_ext(p("a/x.png"), "png", &[]), p("a/x.png"));
+        assert_eq!(ensure_ext(p("a/x.PNG"), "png", &[]), p("a/x.PNG"));
+        assert_eq!(ensure_ext(p("a/x"), "png", &[]), p("a/x.png"));
+        assert_eq!(ensure_ext(p("a/logo.v2"), "png", &[]), p("a/logo.v2.png"));
+        assert_eq!(ensure_ext(p("a/photo.png"), "jpg", &["jpeg"]), p("a/photo.png.jpg"));
+        assert_eq!(ensure_ext(p("a/photo.JPEG"), "jpg", &["jpeg"]), p("a/photo.JPEG"));
+        // A name that would replace a file the dialog never asked about gets a free one instead.
+        let dir = std::env::temp_dir().join(format!("devsuite-tbimg-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.png"), b"keep").unwrap();
+        assert_eq!(save_target(dir.join("x"), "png", &[]), dir.join("x-2.png"));
+        assert_eq!(save_target(dir.join("x.png"), "png", &[]), dir.join("x.png"));
+        assert_eq!(save_target(dir.join("y"), "png", &[]), dir.join("y.png"));
+        assert_eq!(std::fs::read(dir.join("x.png")).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uri_snippets() {
+        let u = "data:image/png;base64,QUJD";
+        assert_eq!(uri_snippet(u, 0), u);
+        assert_eq!(uri_snippet(u, 1), "QUJD");
+        assert_eq!(uri_snippet(u, 2), "background-image: url(\"data:image/png;base64,QUJD\");");
+        assert_eq!(uri_snippet(u, 3), "<img src=\"data:image/png;base64,QUJD\" alt=\"\">");
+        assert_eq!(uri_snippet("no-comma", 1), "");
     }
 }
