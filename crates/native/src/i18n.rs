@@ -8036,6 +8036,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Xuất tệp .ics: các ngày này trong {ICS_YEARS} năm tới, để nhập vào Google Calendar (Cài đặt › Nhập)", "Export an .ics file: these dates over the next {ICS_YEARS} years, to import into Google Calendar (Settings › Import)"),
             ("Xuất ngày âm lịch", "Export lunar dates"),
             ("Đã xuất {n} sự kiện. Nhập tệp trong Google Calendar: Cài đặt › Nhập và xuất.", "Exported {n} events. Import the file in Google Calendar: Settings › Import & export."),
+            ("Tìm mọi bản trong PATH (thẻ Tìm lệnh)", "Find every copy on PATH (Find command tab)"),
+            ("{} · đã chạy {}", "{} · running for {}"),
+            ("Đã chạy {}", "Running for {}"),
         ])
     })
 }
