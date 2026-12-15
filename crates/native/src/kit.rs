@@ -66,6 +66,45 @@ pub fn elide_with(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) 
     cut(lo)
 }
 
+/// Cuts text with "…" in the middle so it fits in `width` at `size`: for paths, URLs and ids,
+/// whose end (the file name, the last segment) matters as much as their start.
+#[allow(dead_code)] // New: for tools showing paths in narrow places.
+pub fn elide_middle(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
+    let font = egui::FontId::proportional(size);
+    elide_middle_with(text, width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
+}
+
+/// The font-free part of `elide_middle`: keeps as many chars as fit, split between the start and
+/// the end (the end gets the odd one), cut between chars, with "…" between them. Gives "" when
+/// not even "…" fits, like `elide_with`.
+pub fn elide_middle_with(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    if width.is_nan() || width <= 0.0 {
+        return String::new();
+    }
+    if text.is_empty() || measure(text) <= width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = |n: usize| {
+        let head = n / 2;
+        let tail = n - head;
+        let mut s: String = chars[..head].iter().collect();
+        s.push('…');
+        s.extend(&chars[chars.len() - tail..]);
+        s
+    };
+    // n chars kept (the whole text does not fit, so at most len - 1).
+    let (mut lo, mut hi) = (0usize, chars.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&cut(mid)) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    if lo == 0 && measure("…") > width {
+        return String::new();
+    }
+    cut(lo)
+}
+
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     crate::theme::mix(a, b, t)
 }
@@ -136,7 +175,8 @@ pub fn icon_btn_on(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, on: bo
     let fg = if on { p.accent } else { mix(p.fg2, p.fg, h) };
     icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0 - d * 1.5)), icon, 16.0, fg);
     focus_ring(ui, p, &resp, rect, 6.0);
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    // In a disabled ui egui shows only the disabled tooltip: keep saying what the button is.
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip).on_disabled_hover_text(tip) }
 }
 
 /// `--accent-bg`: the accent at 22 % (dark) or 13 % (light).
@@ -145,9 +185,9 @@ pub fn accent_bg(p: &Palette) -> Color32 {
 }
 
 
-/// `.btn.primary`.
+/// `.btn.primary`, rounded like `btn` and `primary_btn` (7 px).
 pub fn primary(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::new(1.0, p.accent)).corner_radius(5).min_size(Vec2::new(0.0, 30.0))
+    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(p.accent).stroke(Stroke::new(1.0, p.accent)).corner_radius(7).min_size(Vec2::new(0.0, 30.0))
 }
 
 /// The fill of a solid (white-text) button: `base` darkened a little on hover and more while
@@ -306,6 +346,12 @@ fn toast_life(kind: Kind) -> f64 {
 }
 
 const TOAST_MAX_W: f32 = 420.0;
+
+/// The widest a toast may be in a window `screen_w` wide: `TOAST_MAX_W`, less in a narrow window
+/// so it does not run off the left edge (both margins kept), and never under 120 px.
+fn toast_width(screen_w: f32) -> f32 {
+    TOAST_MAX_W.min(screen_w - TOAST_MARGIN.x * 2.0).max(120.0)
+}
 /// The toasts' bottom-right corner sits this far inside the window's (above the status bar).
 const TOAST_MARGIN: Vec2 = Vec2::new(16.0, 34.0);
 /// A one-line toast and the gap under it, for the estimate before the first draw.
@@ -318,7 +364,7 @@ fn toast_estimate(screen: egui::Rect, n: usize) -> Option<egui::Rect> {
         return None;
     }
     let br = screen.right_bottom() - TOAST_MARGIN;
-    Some(egui::Rect::from_min_max(br - egui::vec2(TOAST_MAX_W, TOAST_ROW_H * n as f32), br).intersect(screen))
+    Some(egui::Rect::from_min_max(br - egui::vec2(toast_width(screen.width()), TOAST_ROW_H * n as f32), br).intersect(screen))
 }
 
 /// The screen rect (egui points, like `Context::content_rect`) the visible toasts cover, or None
@@ -454,7 +500,12 @@ fn shimmer_phase(t: f32, row: usize) -> f32 {
 /// Grey placeholder bars that shimmer while data loads, instead of a bare spinner.
 pub fn skeleton(ui: &mut egui::Ui, p: &Palette, rows: usize) {
     let t = ui.input(|i| i.time) as f32;
-    let w = ui.available_width();
+    // Inside a horizontal scroll area the width is unbounded: fall back to a card's width rather
+    // than allocate an infinite row.
+    let w = match ui.available_width() {
+        w if w.is_finite() => w.max(0.0),
+        _ => 420.0,
+    };
     let base = if p.dark { p.bg3 } else { p.bg2 };
     let hi = mix(base, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.05);
     let moving = may_animate(ui.ctx());
@@ -551,7 +602,7 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
         .pivot(egui::Align2::RIGHT_BOTTOM)
         .fixed_pos(screen.right_bottom() - TOAST_MARGIN)
         .show(ctx, |ui| {
-            ui.set_max_width(TOAST_MAX_W);
+            ui.set_max_width(toast_width(screen.width()));
             for (i, t) in list.iter().enumerate() {
                 let fade = toast_opacity(now - t.born, toast_life(t.kind));
                 let color = kind_color(p, t.kind);
@@ -651,7 +702,16 @@ pub fn section(ui: &mut egui::Ui, p: &Palette, id: &str, title: &str, count: usi
     }
     icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(12.0)), if open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
     let t: String = title.to_uppercase().chars().flat_map(|c| [c, '\u{200A}']).collect();
-    ui.painter().text(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, t, egui::FontId::new(11.0, crate::theme::semibold()), p.fg2);
+    let tfont = egui::FontId::new(11.0, crate::theme::semibold());
+    let cfont = egui::FontId::proportional(11.0);
+    let count_s = count.to_string();
+    // The title is cut with "…" before it runs under the count and the add button (narrow sidebars).
+    let count_w = ui.fonts_mut(|f| f.layout_no_wrap(count_s.clone(), cfont.clone(), p.fg3).size().x);
+    let room = rect.width() - 20.0 - 6.0 - if add_tip.is_some() { 24.0 } else { 0.0 } - count_w - 8.0;
+    let full = t.trim_end_matches('\u{200A}');
+    let shown = elide_with(full, room, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), tfont.clone(), p.fg2).size().x));
+    let resp = if shown != full { resp.on_hover_text(title) } else { resp };
+    ui.painter().text(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, tfont, p.fg2);
     let mut right = rect.right() - 6.0;
     if let Some(tip) = add_tip {
         let r = egui::Rect::from_center_size(egui::pos2(right - 10.0, rect.center().y), Vec2::splat(20.0));
@@ -664,7 +724,7 @@ pub fn section(ui: &mut egui::Ui, p: &Palette, id: &str, title: &str, count: usi
         add = b.on_hover_text(tip).clicked();
         right -= 24.0;
     }
-    ui.painter().text(egui::pos2(right, rect.center().y), egui::Align2::RIGHT_CENTER, count.to_string(), egui::FontId::proportional(11.0), p.fg3);
+    ui.painter().text(egui::pos2(right, rect.center().y), egui::Align2::RIGHT_CENTER, count_s, cfont, p.fg3);
     focus_ring(ui, p, &resp, rect, 5.0);
     if resp.clicked() && !add {
         open = !open;
@@ -691,15 +751,48 @@ pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &
     let (icon_c, extra_c) = row_colors(p, strong, sel);
     icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(14.0)), icon, 14.0, icon_c);
     let font = if strong { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
-    let g = ui.painter().layout_no_wrap(text.to_string(), font, p.fg);
-    let pos = egui::pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0);
+    let xfont = egui::FontId::proportional(11.5);
+    // A name too long for the row is cut with "…" (the caller's tooltip, if any, has the rest)
+    // and the grey extra after it is kept whole when it is short, else dropped: before, both ran
+    // on past the panel edge and the count was clipped away.
+    let room = rect.width() - TREE_TEXT_X - TREE_PAD_R;
+    let measure = |t: &str, f: &egui::FontId| ui.fonts_mut(|fs| fs.layout_no_wrap(t.to_string(), f.clone(), p.fg).size().x);
+    let name_w = if text.is_empty() { 0.0 } else { measure(text, &font) };
+    let extra_w = if extra.is_empty() { 0.0 } else { measure(extra, &xfont) };
+    let (name_room, show_extra) = tree_row_room(room, name_w, extra_w);
+    let name = if name_w > name_room { elide_with(text, name_room, |t| measure(t, &font)) } else { text.to_string() };
+    let g = ui.painter().layout_no_wrap(name, font, p.fg);
+    let pos = egui::pos2(rect.left() + TREE_TEXT_X, rect.center().y - g.size().y / 2.0);
     let w = g.size().x;
     ui.painter().galley(pos, g, p.fg);
-    if !extra.is_empty() {
-        ui.painter().text(egui::pos2(pos.x + w + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, extra, egui::FontId::proportional(11.5), extra_c);
+    if show_extra {
+        ui.painter().text(egui::pos2(pos.x + w + TREE_EXTRA_GAP, rect.center().y), egui::Align2::LEFT_CENTER, extra, xfont, extra_c);
     }
     focus_ring(ui, p, &resp, full, 0.0);
     resp
+}
+
+/// Where a tree row's name starts, the room kept free at its right end, and the gap before the extra.
+const TREE_TEXT_X: f32 = 32.0;
+const TREE_PAD_R: f32 = 6.0;
+const TREE_EXTRA_GAP: f32 = 8.0;
+/// The least a name keeps before the extra gives way to it.
+const TREE_NAME_MIN: f32 = 24.0;
+
+/// The width a tree row's name may take in `room`, and whether the extra (`extra_w` wide, 0 when
+/// there is none) still shows: everything when it fits; else the extra stays whole while the name
+/// keeps at least `TREE_NAME_MIN`, and the name gets the whole room otherwise.
+fn tree_row_room(room: f32, name_w: f32, extra_w: f32) -> (f32, bool) {
+    let room = room.max(0.0);
+    if extra_w <= 0.0 {
+        return (room, false);
+    }
+    let with_extra = room - extra_w - TREE_EXTRA_GAP;
+    if name_w <= with_extra || with_extra >= TREE_NAME_MIN {
+        (with_extra.max(0.0), true)
+    } else {
+        (room, false)
+    }
 }
 
 /// A tree row's icon and extra-text colours: accent or hint grey, kept at 3:1 on the selection
@@ -767,15 +860,19 @@ pub fn seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, i
 pub fn status_bar(ui: &mut egui::Ui, p: &Palette, left: &[String], right: &[String]) {
     egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        // The right items go first so they always show; the left ones take the room left and are
+        // cut with "…" (full text on hover) in a narrow window, instead of running under them.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
-            for t in left {
-                ui.label(RichText::new(t).size(11.5).color(p.fg2));
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for t in right.iter().rev() {
-                    ui.label(RichText::new(t).size(11.5).color(p.fg2));
+                    ui.add(egui::Label::new(RichText::new(t).size(11.5).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    for t in left {
+                        ui.add(egui::Label::new(RichText::new(t).size(11.5).color(p.fg2)).truncate());
+                    }
+                });
             });
         });
     });
@@ -829,14 +926,18 @@ pub fn app_header(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str, accent
 /// `.btn` with a leading icon, flat until hovered (header buttons like "+ Connection").
 pub fn flat_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
-    let w = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 36.0;
+    // An empty label gives a 28 px square with the icon in the middle (it sat 4 px left of it).
+    let w = if label.is_empty() { 28.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) + 36.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     let (h, d) = anim(ui, &resp);
     if h > 0.0 || d > 0.0 {
         ui.painter().rect_filled(rect, 6.0, fx_fill(p, h, d));
     }
-    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(15.0)), icon, 15.0, mix(p.fg2, p.accent, h));
-    ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
+    let icon_x = if label.is_empty() { rect.center().x } else { rect.left() + 14.0 };
+    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(icon_x, rect.center().y), Vec2::splat(15.0)), icon, 15.0, mix(p.fg2, p.accent, h));
+    if !label.is_empty() {
+        ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
+    }
     focus_ring(ui, p, &resp, rect, 6.0);
     resp
 }
@@ -922,10 +1023,13 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
     }
     let radius = (h / 4.4).round();
     if let Some(r) = cells.get(selected) {
+        // Animated as offsets from the track, not screen x: a control that moves (window resize,
+        // scrolling, a right-aligned toolbar) keeps its pill under the selected item instead of
+        // sliding after it.
         let ctx = ui.ctx();
-        let l = ctx.animate_value_with_time(key.with("l"), r.left(), 0.2);
-        let rr = ctx.animate_value_with_time(key.with("r"), r.right(), 0.2);
-        let pill = egui::Rect::from_min_max(egui::pos2(l, r.top()), egui::pos2(rr, r.bottom()));
+        let l = track.left() + ctx.animate_value_with_time(key.with("l"), r.left() - track.left(), 0.2);
+        let rr = track.left() + ctx.animate_value_with_time(key.with("r"), r.right() - track.left(), 0.2);
+        let pill = egui::Rect::from_min_max(egui::pos2(l, r.top()), egui::pos2(rr.max(l), r.bottom()));
         ui.painter().rect_filled(pill.translate(Vec2::new(0.0, 1.0)), radius, Color32::from_black_alpha(if p.dark { 60 } else { 18 }));
         ui.painter().rect_filled(pill, radius, if p.dark { bg4(p) } else { Color32::WHITE });
     }
@@ -1327,6 +1431,59 @@ mod tests {
         assert_eq!(elide_with("abc", 0.0, mono), "");
         assert_eq!(elide_with("abc", -3.0, mono), "");
         assert_eq!(elide_with("abc", f32::NAN, mono), "");
+    }
+
+    #[test]
+    fn elide_middle_keeps_both_ends() {
+        assert_eq!(elide_middle_with("abc", 3.0, mono), "abc");
+        assert_eq!(elide_middle_with("", 3.0, mono), "");
+        // 5 units: 4 chars and "…", split 2 / 2.
+        assert_eq!(elide_middle_with("abcdefgh", 5.0, mono), "ab…gh");
+        // An odd count gives the end the extra char (the file name matters most).
+        assert_eq!(elide_middle_with("abcdefgh", 4.0, mono), "a…gh");
+        assert_eq!(elide_middle_with("abcdefgh", 2.0, mono), "…h");
+        assert_eq!(elide_middle_with("abcdefgh", 1.0, mono), "…");
+        assert_eq!(elide_middle_with("abcdefgh", 0.5, mono), "");
+        assert_eq!(elide_middle_with("abcdefgh", f32::NAN, mono), "");
+        // Cuts between chars of Vietnamese text, never inside a letter.
+        assert_eq!(elide_middle_with("D:\\Tài liệu\\Báo cáo.txt", 9.0, mono), "D:\\T….txt");
+        assert_eq!(elide_middle_with("ệệệệệệ", 5.0, mono), "ệệ…ệệ");
+        // Long text: a binary search, not a measure per char.
+        let text = "x".repeat(1000);
+        let mut calls = 0;
+        let out = elide_middle_with(&text, 101.0, |t| {
+            calls += 1;
+            mono(t)
+        });
+        assert_eq!(out.chars().count(), 101);
+        assert!(calls <= 12, "{calls} measurements");
+    }
+
+    #[test]
+    fn tree_rows_cut_the_name_and_keep_a_short_extra() {
+        // Everything fits.
+        assert_eq!(tree_row_room(200.0, 80.0, 20.0), (200.0 - 20.0 - TREE_EXTRA_GAP, true));
+        // No extra: the name has the whole room.
+        assert_eq!(tree_row_room(200.0, 500.0, 0.0), (200.0, false));
+        // A long name is cut so the count still shows.
+        assert_eq!(tree_row_room(100.0, 500.0, 20.0), (100.0 - 20.0 - TREE_EXTRA_GAP, true));
+        // Too little room for both: the extra gives way.
+        assert_eq!(tree_row_room(40.0, 500.0, 20.0), (40.0, false));
+        // A short name fits beside the extra even in a small room.
+        assert_eq!(tree_row_room(40.0, 10.0, 20.0), (40.0 - 20.0 - TREE_EXTRA_GAP, true));
+        // A panel narrower than the indent gives no room, not a negative one.
+        assert_eq!(tree_row_room(-10.0, 50.0, 0.0), (0.0, false));
+        assert_eq!(tree_row_room(-10.0, 0.0, 20.0).0, 0.0);
+    }
+
+    #[test]
+    fn toasts_fit_narrow_windows() {
+        assert_eq!(toast_width(1200.0), TOAST_MAX_W);
+        assert_eq!(toast_width(300.0), 300.0 - TOAST_MARGIN.x * 2.0);
+        assert_eq!(toast_width(50.0), 120.0);
+        let small = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(300.0, 400.0));
+        let r = toast_estimate(small, 1).unwrap();
+        assert!(r.left() >= TOAST_MARGIN.x - 0.01, "{r:?}");
     }
 
     #[test]
