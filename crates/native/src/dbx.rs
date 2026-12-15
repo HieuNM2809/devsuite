@@ -234,6 +234,15 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
                 }
             }
             out.push_str(" x ");
+        } else if c[i] == '$' && engine.starts_with("postgres") && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) && dollar_end(&c, i).is_some() {
+            // A PostgreSQL `$$ … $$` string: its text (`$$it's$$`) is no code; never closed, the
+            // rest counts as a string.
+            let tag_len = c[i + 1..].iter().position(|x| *x == '$').map_or(1, |k| k + 2);
+            let e = dollar_end(&c, i).unwrap_or(c.len());
+            let closed = e >= i + 2 * tag_len && c[e - tag_len..e] == c[i..i + tag_len];
+            open |= !closed;
+            i = e;
+            out.push_str(" x ");
         } else {
             out.push(c[i]);
             i += 1;
@@ -324,8 +333,9 @@ fn split(sql: &str, engine: &str) -> (Vec<(usize, usize)>, bool) {
                     i = n;
                 }
             }
-        } else if ch == '$' && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) {
-            // `$$ … $$` or `$body$ … $body$`, but not a `$1` parameter.
+        } else if ch == '$' && !bs_escapes(engine) && (i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_')) {
+            // `$$ … $$` or `$body$ … $body$`, but not a `$1` parameter. Not in MySQL, where `$a$`
+            // is a plain name: reading it as a body would hide the statements after it.
             let mut j = i + 1;
             while j < n && (c[j].is_alphanumeric() || c[j] == '_') {
                 j += 1;
@@ -1575,7 +1585,14 @@ fn in_text_or_comment(c: &[char], pos: usize) -> bool {
 /// The completions for `word` from `pool`: names starting with it first (tables and columns before
 /// keywords, shorter first), then names with a part (after `_`) starting with it. Not the word
 /// itself, nothing twice, at most `max`. An empty word gives the whole pool when `all`.
+#[cfg(test)]
 fn suggest(pool: &[(String, &'static str)], word: &str, all: bool, max: usize) -> Vec<(String, &'static str)> {
+    suggest_by(pool, word, all, max, &|_, _| false)
+}
+
+/// `suggest`, with the items `prefer` picks (the columns of the tables the statement reads, or
+/// tables after FROM / JOIN) ahead of the others in each group.
+fn suggest_by(pool: &[(String, &'static str)], word: &str, all: bool, max: usize, prefer: &dyn Fn(&str, &str) -> bool) -> Vec<(String, &'static str)> {
     let lw = word.to_lowercase();
     if lw.is_empty() && !all {
         return vec![];
@@ -1594,7 +1611,7 @@ fn suggest(pool: &[(String, &'static str)], word: &str, all: bool, max: usize) -
         }
     }
     // With nothing typed (Ctrl+Space): tables, then columns, then keywords.
-    let key = |(w, k): &(String, &'static str)| (if lw.is_empty() { usize::from(*k != "table") } else { 0 } + usize::from(*k == "keyword"), w.chars().count());
+    let key = |(w, k): &(String, &'static str)| (usize::from(!prefer(w, k)), if lw.is_empty() { usize::from(*k != "table") } else { 0 } + usize::from(*k == "keyword"), w.chars().count());
     head.sort_by_key(key);
     part.sort_by_key(key);
     head.extend(part);
@@ -1624,7 +1641,7 @@ fn completions(c: &[char], pos: usize, tables: &[Value], words: &[(String, &'sta
             let cols = columns_of(tables, al.get(&owner).map(String::as_str).unwrap_or(&owner));
             if !cols.is_empty() {
                 // Columns keep their table order when nothing is typed yet.
-                return (st, if word.is_empty() { cols.into_iter().take(COMPLETE_MAX).collect() } else { suggest(&cols, &word, true, COMPLETE_MAX) });
+                return (st, if word.is_empty() { cols.into_iter().take(COMPLETE_MAX).collect() } else { suggest_by(&cols, &word, true, COMPLETE_MAX, &|_, _| false) });
             }
         }
         // A dotted name: matched whole.
@@ -1634,11 +1651,69 @@ fn completions(c: &[char], pos: usize, tables: &[Value], words: &[(String, &'sta
         }
         let whole: String = c[q..pos].iter().collect();
         if q < st - 1 && words.iter().any(|(w, _)| w.contains('.')) {
-            return (q, suggest(words, &whole, false, COMPLETE_MAX));
+            return (q, suggest_by(words, &whole, false, COMPLETE_MAX, &|_, _| false));
         }
         return (st, vec![]);
     }
-    (st, suggest(words, &word, force, COMPLETE_MAX))
+    if word.is_empty() && !force {
+        return (st, vec![]);
+    }
+    match complete_context(c, st, tables) {
+        Ctx::Tables => (st, suggest_by(words, &word, force, COMPLETE_MAX, &|_, k| k == "table")),
+        Ctx::Columns(names) => (st, suggest_by(words, &word, force, COMPLETE_MAX, &|w, k| k == "column" && names.iter().any(|n| n.eq_ignore_ascii_case(w)))),
+    }
+}
+
+/// What fits where the word starts: a table (after FROM, JOIN, INTO, UPDATE, TABLE, or a comma
+/// in a FROM list), else a column of the tables the statement reads.
+#[derive(Debug, PartialEq)]
+enum Ctx {
+    Tables,
+    Columns(Vec<String>),
+}
+
+fn complete_context(c: &[char], st: usize, tables: &[Value]) -> Ctx {
+    // The statement around the word, so the tables of other statements do not count.
+    let text: String = c.iter().collect();
+    let (a, b) = statement_at(&text, st, "").filter(|(a, _)| *a <= st).unwrap_or((0, c.len()));
+    // The word before, skipping spaces.
+    let mut k = st.min(c.len());
+    while k > a && c[k - 1].is_whitespace() {
+        k -= 1;
+    }
+    let mut w0 = k;
+    while w0 > a && (c[w0 - 1].is_alphanumeric() || c[w0 - 1] == '_') {
+        w0 -= 1;
+    }
+    let prev: String = c[w0..k].iter().collect::<String>().to_lowercase();
+    if matches!(prev.as_str(), "from" | "join" | "into" | "update" | "table") {
+        return Ctx::Tables;
+    }
+    // `FROM a, b|`: the word after a comma of a FROM list is a table too (the last clause
+    // keyword before it is FROM).
+    if k > a && c[k - 1] == ',' {
+        let before: String = c[a..k].iter().collect::<String>().to_lowercase();
+        let last_kw = ["from", "where", "select", "set", "on", "join", "group", "order", "having", "values", "by"].iter().filter_map(|kw| find_word_last(&before, kw).map(|p| (p, *kw))).max_by_key(|(p, _)| *p);
+        if last_kw.is_some_and(|(_, kw)| kw == "from") {
+            return Ctx::Tables;
+        }
+    }
+    let stmt: String = c[a..b.min(c.len())].iter().collect();
+    let mut names: Vec<String> = vec![];
+    for t in aliases(&stmt).into_values() {
+        for (n, _) in columns_of(tables, &t) {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    Ctx::Columns(names)
+}
+
+/// The byte position of the last whole-word `kw` in `s` (both lower case).
+fn find_word_last(s: &str, kw: &str) -> Option<usize> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    s.rmatch_indices(kw).map(|(i, _)| i).find(|&i| !s[..i].chars().next_back().is_some_and(ident) && !s[i + kw.len()..].chars().next().is_some_and(ident))
 }
 
 /// `kit::elide` for monospace text.
@@ -1801,7 +1876,24 @@ impl Complete {
 
 /// The EXPLAIN statement that returns a plan this module can draw, for an engine.
 pub fn explain_sql(engine: &str, q: &str) -> Option<String> {
-    let q = q.trim().trim_end_matches(';');
+    let q = q.trim().trim_end_matches(';').trim_end();
+    // A statement that is already a plain EXPLAIN gets its plan drawn instead of an error for
+    // `EXPLAIN EXPLAIN`. One with ANALYZE stays as it is: it would run the statement.
+    static PLAIN: OnceLock<regex::Regex> = OnceLock::new();
+    let re = PLAIN.get_or_init(|| regex::Regex::new(r"(?is)^explain\b\s*(?:query\s+plan\b|format\s*=\s*\w+|\([^)]*\))?\s*").unwrap());
+    let q = match re.find(q) {
+        Some(m) => {
+            let rest = &q[m.end()..];
+            let next = rest.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("").to_lowercase();
+            let analyze = m.as_str().to_lowercase().contains("analy");
+            if analyze || rest.is_empty() || matches!(next.as_str(), "analyze" | "analyse" | "verbose" | "extended" | "partitions" | "format" | "query") {
+                q
+            } else {
+                rest
+            }
+        }
+        None => q,
+    };
     match engine {
         "mysql" | "mariadb" => Some(format!("EXPLAIN FORMAT=JSON {q}")),
         "postgres" | "postgresql" => Some(format!("EXPLAIN (FORMAT JSON) {q}")),
@@ -1830,6 +1922,32 @@ pub struct PlanNode {
 const NOTE_SORT: &str = "sắp xếp / nhóm không dùng index";
 /// Note of a plan step that builds a temporary table.
 const NOTE_TEMP: &str = "dùng bảng tạm";
+/// Note of a plan step (EXPLAIN ANALYZE) whose real row count is far from the estimate.
+const NOTE_ESTIMATE: &str = "ước lượng số dòng lệch xa thực tế";
+/// Note of a sort that did not fit in memory (EXPLAIN ANALYZE).
+const NOTE_DISK: &str = "sắp xếp tràn ra đĩa";
+
+/// The planner's row estimate is off by 10× or more (and by at least 100 rows): statistics may
+/// be stale (ANALYZE the table) or the condition is hard to estimate. Only with EXPLAIN ANALYZE.
+fn pg_misestimate(plan: Option<f64>, actual: Option<f64>) -> bool {
+    let (Some(p), Some(a)) = (plan, actual) else { return false };
+    let (lo, hi) = (p.min(a).max(1.0), p.max(a));
+    hi - lo >= 100.0 && hi / lo >= 10.0
+}
+
+/// The step that costs the most on its own (its title and share), for the plan summary; `None`
+/// when no step has a cost share.
+pub fn plan_hottest(n: &PlanNode) -> Option<(&str, f32)> {
+    let mut best: Option<(&str, f32)> = (n.weight > 0.0).then_some((n.title.as_str(), n.weight));
+    for c in &n.children {
+        if let Some(h) = plan_hottest(c) {
+            if best.is_none_or(|b| h.1 > b.1) {
+                best = Some(h);
+            }
+        }
+    }
+    best
+}
 
 fn sv(v: &Value) -> String {
     match v {
@@ -1837,6 +1955,11 @@ fn sv(v: &Value) -> String {
         Value::Null => String::new(),
         _ => v.to_string(),
     }
+}
+
+/// A finite number from a number or a text holding one.
+fn f64_of(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).filter(|f: &f64| f.is_finite())
 }
 
 /// A whole number from a number or a text holding one.
@@ -1894,10 +2017,17 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                         title += &format!(" {a}");
                     }
                     let mut detail = vec![];
-                    for k in ["Total Cost", "Plan Rows", "Index Name", "Index Cond", "Recheck Cond", "Filter", "Join Type", "Hash Cond", "Merge Cond", "Join Filter", "Sort Key", "Group Key", "Actual Total Time", "Actual Rows"] {
+                    for k in ["Total Cost", "Plan Rows", "Index Name", "Index Cond", "Recheck Cond", "Filter", "Rows Removed by Filter", "Join Type", "Hash Cond", "Merge Cond", "Join Filter", "Sort Key", "Sort Method", "Sort Space Used", "Group Key", "Actual Total Time", "Actual Rows", "Actual Loops"] {
                         if !n[k].is_null() {
                             detail.push((k.to_string(), sv(&n[k])));
                         }
+                    }
+                    let mut notes = vec![];
+                    if pg_misestimate(f64_of(&n["Plan Rows"]), f64_of(&n["Actual Rows"])) {
+                        notes.push(NOTE_ESTIMATE);
+                    }
+                    if n["Sort Space Type"] == "Disk" || n["Sort Method"].as_str().is_some_and(|m| m.starts_with("external")) {
+                        notes.push(NOTE_DISK);
                     }
                     let cost = n["Total Cost"].as_f64();
                     let children: Vec<PlanNode> = if depth > 200 { vec![] } else { n["Plans"].as_array().map(|a| a.iter().map(|c| pg(c, total, depth + 1)).collect()).unwrap_or_default() };
@@ -1905,12 +2035,12 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                     // can cost less than its input, hence the floor at 0).
                     let below: f64 = children.iter().filter_map(|c| c.cost).sum();
                     let weight = cost.map_or(0.0, |c| ((c - below).max(0.0) / total) as f32);
-                    PlanNode { warn: n["Node Type"] == "Seq Scan", title, detail, weight, cost, children, ..Default::default() }
+                    PlanNode { warn: n["Node Type"] == "Seq Scan", title, detail, weight, cost, children, notes }
                 }
                 Some(pg(plan, total, 0))
             } else {
                 // MySQL: query_block → nested_loop / table / ordering_operation …
-                let total = v["query_block"]["cost_info"]["query_cost"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.0).max(1e-9);
+                let total = f64_of(&v["query_block"]["cost_info"]["query_cost"]).unwrap_or(1.0).max(1e-9);
                 fn my(key: &str, n: &Value, total: f64, depth: usize) -> PlanNode {
                     let mut node = PlanNode { title: key.replace('_', " "), ..Default::default() };
                     if let Some(t) = n["table_name"].as_str() {
@@ -1929,10 +2059,11 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                         node.notes.push(NOTE_TEMP);
                     }
                     // prefix_cost: this table and the ones joined before it; query_cost: all.
-                    let prefix = n["cost_info"]["prefix_cost"].as_str().and_then(|c| c.parse::<f64>().ok());
-                    if let Some(c) = n["cost_info"]["prefix_cost"].as_str().or(n["cost_info"]["query_cost"].as_str()) {
-                        node.detail.push(("cost".into(), c.to_string()));
-                        node.cost = c.parse::<f64>().ok();
+                    // Costs are texts in MySQL 5.7 / 8, numbers in some versions and in MariaDB.
+                    let prefix = f64_of(&n["cost_info"]["prefix_cost"]);
+                    if let Some(c) = [&n["cost_info"]["prefix_cost"], &n["cost_info"]["query_cost"]].into_iter().find(|c| f64_of(c).is_some()) {
+                        node.detail.push(("cost".into(), sv(c)));
+                        node.cost = f64_of(c);
                     }
                     if let Some(c) = prefix {
                         node.weight = (c / total) as f32;
@@ -2042,7 +2173,28 @@ pub fn plan_ui(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize) {
                 ui.ctx().copy_text(plan_text(n));
                 crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép kế hoạch"));
             }
+            if steps > 1 {
+                if crate::kit::btn(ui, p, "chevron-down", crate::i18n::t("Mở hết")).on_hover_text(crate::i18n::t("Mở mọi bước của kế hoạch")).clicked() {
+                    plan_set_open(ui, n, id, true);
+                }
+                if crate::kit::btn(ui, p, "chevron-right", crate::i18n::t("Thu hết")).on_hover_text(crate::i18n::t("Chỉ để lại bước gốc")).clicked() {
+                    plan_set_open(ui, n, id, false);
+                }
+            }
         });
+        // Where the time goes: the step with the largest own share of the cost.
+        if let Some((title, w)) = plan_hottest(n).filter(|h| h.1 >= 0.005) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(crate::i18n::t("Tốn nhất:")).size(12.0).color(p.fg3));
+                let line = format!("{title} ({:.0}%)", w.clamp(0.0, 1.0) * 100.0);
+                let room = (ui.available_width() - 8.0).max(60.0);
+                let shown = crate::kit::elide(ui, &line, room, 12.0);
+                let r = ui.label(RichText::new(&shown).size(12.0).family(crate::theme::semibold()).color(if w > 0.5 { crate::kit::warn_text(p) } else { p.fg }));
+                if shown != line {
+                    r.on_hover_text(&line);
+                }
+            });
+        }
         if n.children.is_empty() && n.detail.is_empty() {
             ui.add_space(8.0);
             ui.label(RichText::new(crate::i18n::t("Máy chủ không trả bước nào cho câu lệnh này")).color(p.fg2));
@@ -2051,6 +2203,21 @@ pub fn plan_ui(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize) {
         ui.add_space(4.0);
     }
     plan_node(ui, p, n, depth, id);
+}
+
+/// Opens or folds every step with steps under it (the ids `plan_node` keeps their state under);
+/// "fold all" keeps the root open so its first steps still show.
+fn plan_set_open(ui: &egui::Ui, n: &PlanNode, id: egui::Id, open: bool) {
+    fn walk(ui: &egui::Ui, n: &PlanNode, id: egui::Id, open: bool, root: bool) {
+        if n.children.is_empty() {
+            return;
+        }
+        ui.data_mut(|d| d.insert_temp(id.with("open"), open || root));
+        for (k, c) in n.children.iter().enumerate() {
+            walk(ui, c, id.with(k), open, false);
+        }
+    }
+    walk(ui, n, id, open, true);
 }
 
 fn plan_node(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize, id: egui::Id) {
@@ -2153,7 +2320,9 @@ pub fn er_subset(tables: &[Value], filter: &str, max: usize) -> (Vec<Value>, usi
             }
         }
     }
-    let mut out: Vec<Value> = tables.iter().filter(|t| keep.contains(&name(t))).cloned().collect();
+    // Past `max`, neighbours go before the tables that match: those are what was asked for.
+    let hit_names: Vec<String> = hit.iter().map(|t| name(t)).collect();
+    let mut out: Vec<Value> = tables.iter().filter(|t| hit_names.contains(&name(t))).chain(tables.iter().filter(|t| !hit_names.contains(&name(t)) && keep.contains(&name(t)))).cloned().collect();
     out.truncate(max);
     (out, matched)
 }
@@ -2273,6 +2442,8 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
                     out += &format!("ALTER TABLE {} ALTER COLUMN {} TYPE {};\n", q(t), q(c), ty);
                 } else if engine == "mysql" || engine == "mariadb" {
                     out += &format!("ALTER TABLE {} MODIFY COLUMN {} {};\n", q(t), q(c), ty);
+                } else if matches!(engine, "mssql" | "sqlserver") {
+                    out += &format!("ALTER TABLE {} ALTER COLUMN {} {};\n", q(t), q(c), ty);
                 } else {
                     out += &format!("-- {t}.{c}: {ty} (SQLite cannot change a column type in place)\n");
                 }
@@ -2509,6 +2680,8 @@ pub fn fmt_num(f: f64) -> String {
         return f.to_string();
     }
     let raw = if f.fract() == 0.0 && f.abs() < 1e15 { format!("{f:.0}") } else { format!("{f:.4}").trim_end_matches('0').trim_end_matches('.').to_string() };
+    // -0.0, or a tiny negative rounded away: no "-0".
+    let raw = if raw == "-0" { "0".to_string() } else { raw };
     let (sign, body) = raw.strip_prefix('-').map_or(("", raw.as_str()), |b| ("-", b));
     let (int, frac) = body.split_once('.').map_or((body, None), |(a, b)| (a, Some(b)));
     let mut grouped = String::new();
@@ -2617,10 +2790,38 @@ fn parse_csv(text: &str, sep: char) -> Sheet {
         row.push(cell);
         rows.push(row);
     }
-    let columns = if rows.is_empty() { vec![] } else { rows.remove(0) };
+    let mut columns = if rows.is_empty() { vec![] } else { rows.remove(0) };
+    // A row longer than the header (a stray separator, a value with an unquoted comma): its
+    // trailing empty cells go, and filled ones get a column of their own (`column_4`), so the
+    // import fails on an unknown column instead of dropping those values without a word.
+    for r in rows.iter_mut() {
+        while r.len() > columns.len() && r.last().is_some_and(|v| v.is_empty()) {
+            r.pop();
+        }
+        while r.len() > columns.len() {
+            columns.push(format!("column_{}", columns.len() + 1));
+        }
+    }
     // Empty cells become NULL; the rest stay text (the database converts).
     let rows = rows.into_iter().map(|r| r.into_iter().map(|v| if v.is_empty() { Value::Null } else { Value::String(v) }).collect()).collect();
     Sheet { columns, rows }
+}
+
+/// A text file's content: UTF-8 (a BOM dropped), or UTF-16 with a BOM (what Excel's "Unicode
+/// text" and PowerShell write). Other bytes that are no UTF-8: an error naming the encoding to use.
+fn decode_text(bytes: &[u8]) -> Result<String, String> {
+    let utf16 = |be: bool| -> Result<String, String> {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|p| if be { u16::from_be_bytes([p[0], p[1]]) } else { u16::from_le_bytes([p[0], p[1]]) }).collect();
+        String::from_utf16(&units).map_err(|e| e.to_string())
+    };
+    match bytes {
+        [0xFF, 0xFE, ..] => utf16(false),
+        [0xFE, 0xFF, ..] => utf16(true),
+        _ => {
+            let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            String::from_utf8(b.to_vec()).map_err(|_| crate::i18n::t("File không phải UTF-8: hãy lưu lại dưới dạng UTF-8 (CSV UTF-8 trong Excel)").to_string())
+        }
+    }
 }
 
 /// Reads a CSV, TSV, JSON (array of objects) or spreadsheet file.
@@ -2634,7 +2835,7 @@ pub fn read_file(path: &std::path::Path) -> Result<Sheet, String> {
             Ok(Sheet { columns: s.columns, rows: s.rows })
         }
         "json" | "jsonl" | "ndjson" => {
-            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let text = decode_text(&std::fs::read(path).map_err(|e| e.to_string())?)?;
             let items: Vec<Value> = match serde_json::from_str::<Value>(&text) {
                 Ok(Value::Array(a)) => a,
                 Ok(v @ Value::Object(_)) => vec![v],
@@ -2663,7 +2864,7 @@ pub fn read_file(path: &std::path::Path) -> Result<Sheet, String> {
             Ok(Sheet { columns, rows })
         }
         _ => {
-            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let text = decode_text(&std::fs::read(path).map_err(|e| e.to_string())?)?;
             let first = text.lines().next().unwrap_or("");
             let sep = if ext == "tsv" || first.matches('\t').count() > first.matches(',').count() { '\t' } else if first.matches(';').count() > first.matches(',').count() { ';' } else { ',' };
             Ok(parse_csv(&text, sep))
@@ -3423,6 +3624,129 @@ mod tests {
         assert_eq!(suggest(&pool, "na", false, 10).into_iter().map(|x| x.0).collect::<Vec<_>>(), vec!["names", "NAME", "user_name"]);
         assert!(suggest(&pool, "name", false, 10).iter().all(|x| x.0 != "NAME"));
         assert_eq!(suggest(&pool, "", true, 2).len(), 2);
+    }
+
+    #[test]
+    fn dollar_quotes_by_engine() {
+        // MySQL: `$a$` is a name, so the DROP between two of them is its own statement.
+        let sql = "select $a$; drop table t; select $a$";
+        assert_eq!(texts(sql, "mysql").len(), 3);
+        assert_eq!(dangers(sql, "mysql").len(), 1);
+        // PostgreSQL: one body.
+        assert_eq!(texts("select $a$; drop table t; $a$", "postgres").len(), 1);
+        // A quote inside a PostgreSQL body is no open string: a read stays a read.
+        assert!(!is_write("select $$it's$$ as x", "postgres"));
+        assert!(!is_write("select $q$ drop table t $q$", "postgres"));
+        assert!(is_write("select $$x$$; drop table t", "postgres"));
+        // Never closed: held as a write.
+        assert!(is_write("select $$it's", "postgres"));
+        // Elsewhere nothing changes.
+        assert!(is_write("select $$it's$$", "mysql"));
+    }
+
+    #[test]
+    fn explain_wraps() {
+        assert_eq!(explain_sql("postgres", "select 1;").as_deref(), Some("EXPLAIN (FORMAT JSON) select 1"));
+        // A plain EXPLAIN is not doubled.
+        assert_eq!(explain_sql("mysql", "explain select * from t").as_deref(), Some("EXPLAIN FORMAT=JSON select * from t"));
+        assert_eq!(explain_sql("mysql", "EXPLAIN FORMAT=TREE select 1").as_deref(), Some("EXPLAIN FORMAT=JSON select 1"));
+        assert_eq!(explain_sql("sqlite", "explain query plan select 1").as_deref(), Some("EXPLAIN QUERY PLAN select 1"));
+        assert_eq!(explain_sql("postgres", "EXPLAIN (COSTS OFF) select 1").as_deref(), Some("EXPLAIN (FORMAT JSON) select 1"));
+        // With ANALYZE (it would run the statement) it is left alone.
+        assert_eq!(explain_sql("postgres", "explain analyze delete from t").as_deref(), Some("EXPLAIN (FORMAT JSON) explain analyze delete from t"));
+        assert_eq!(explain_sql("postgres", "explain (analyze) delete from t").as_deref(), Some("EXPLAIN (FORMAT JSON) explain (analyze) delete from t"));
+        assert_eq!(explain_sql("postgres", "explain verbose select 1").as_deref(), Some("EXPLAIN (FORMAT JSON) explain verbose select 1"));
+        // A name that starts with "explain" is no keyword.
+        assert_eq!(explain_sql("mysql", "explained").as_deref(), Some("EXPLAIN FORMAT=JSON explained"));
+        assert_eq!(explain_sql("redis", "x"), None);
+    }
+
+    #[test]
+    fn plan_notes_and_hottest() {
+        // EXPLAIN ANALYZE: an estimate 10× off, a sort spilled to disk.
+        let pg = json!({"rows":[[[{"Plan":{"Node Type":"Sort","Total Cost":100.0,"Plan Rows":10,"Actual Rows":5000,"Sort Method":"external merge","Sort Space Type":"Disk","Plans":[{"Node Type":"Seq Scan","Relation Name":"t","Total Cost":90.0,"Plan Rows":5000,"Actual Rows":4800,"Rows Removed by Filter":100000}]}}]]]});
+        let p = parse_plan("postgres", &pg).unwrap();
+        assert_eq!(p.notes, vec![NOTE_ESTIMATE, NOTE_DISK]);
+        assert!(p.children[0].notes.is_empty());
+        assert!(p.children[0].detail.iter().any(|(k, v)| k == "Rows Removed by Filter" && v == "100000"));
+        assert_eq!(plan_hottest(&p).map(|h| h.0), Some("Seq Scan on t"));
+        assert!(!pg_misestimate(Some(1.0), Some(50.0)));
+        assert!(pg_misestimate(Some(0.0), Some(200.0)));
+        assert!(!pg_misestimate(Some(10.0), None));
+        // MySQL / MariaDB with costs as numbers.
+        let my = json!({"query_block":{"cost_info":{"query_cost":8.0},"table":{"table_name":"t","access_type":"ALL","cost_info":{"prefix_cost":8.0}}}});
+        let p = parse_plan("mysql", &json!({"rows":[[my.to_string()]]})).unwrap();
+        assert!((p.children[0].weight - 1.0).abs() < 1e-6);
+        assert_eq!(p.children[0].cost, Some(8.0));
+        // SQLite has no costs.
+        let cols = json!([{"name":"id"},{"name":"parent"},{"name":"notused"},{"name":"detail"}]);
+        assert_eq!(plan_hottest(&parse_plan("sqlite", &json!({"columns": cols, "rows":[[2,0,0,"SCAN t"]]})).unwrap()), None);
+    }
+
+    #[test]
+    fn completion_by_context() {
+        let tables = vec![
+            json!({"table":{"name":"orders"},"columns":[{"name":"id"},{"name":"total"},{"name":"user_id"}]}),
+            json!({"table":{"name":"users"},"columns":[{"name":"id"},{"name":"email"},{"name":"tier"}]}),
+            json!({"table":{"name":"tickets"},"columns":[{"name":"title"}]}),
+        ];
+        let words = completion_words(&tables);
+        let at = |s: &str, force: bool| {
+            let c: Vec<char> = s.chars().collect();
+            completions(&c, c.len(), &tables, &words, force).1.into_iter().map(|(w, _)| w).collect::<Vec<_>>()
+        };
+        // After FROM / JOIN: tables first ("tickets" before the shorter column "tier").
+        assert_eq!(at("select * from users u join ti", false)[0], "tickets");
+        assert_eq!(at("select * from a, t", false)[0], "tickets");
+        // In WHERE: the columns of the tables read come first.
+        assert_eq!(at("select * from users where ti", false)[0], "tier");
+        assert_eq!(at("select * from orders where t", false)[0], "total");
+        // Ctrl+Space in the select list: that table's columns first (shorter first).
+        let c: Vec<char> = "select  from users".chars().collect();
+        let (_, items) = completions(&c, 7, &tables, &words, true);
+        assert_eq!(items.iter().take(3).map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["id", "tier", "email"]);
+        // Other statements of the script do not count.
+        assert_eq!(at("select * from users;\nselect * from orders where t", false)[0], "total");
+        assert_eq!(find_word_last("a from b, from_x", "from"), Some(2));
+    }
+
+    #[test]
+    fn import_files() {
+        let d = scratch_dir("import");
+        // UTF-16 LE with a BOM (Excel "Unicode text"), tab-separated.
+        let mut b = vec![0xFF, 0xFE];
+        b.extend("a\tb\r\n1\tHà\r\n".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        std::fs::write(d.join("x.txt"), &b).unwrap();
+        let s = read_file(&d.join("x.txt")).unwrap();
+        assert_eq!(s.columns, vec!["a", "b"]);
+        assert_eq!(s.rows[0][1], json!("Hà"));
+        // JSON with a UTF-8 BOM (Notepad, PowerShell).
+        std::fs::write(d.join("y.json"), "\u{feff}[{\"a\": 1}]").unwrap();
+        assert_eq!(read_file(&d.join("y.json")).unwrap().rows, vec![vec![json!(1)]]);
+        // Not UTF-8: an error, not garbage.
+        std::fs::write(d.join("z.csv"), [b'a', b',', 0xE0, b'\n']).unwrap();
+        assert!(read_file(&d.join("z.csv")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+        // Rows longer than the header: values get a column, trailing empty cells go.
+        let s = parse_csv("a,b\n1,2,\n3,4,5\n", ',');
+        assert_eq!(s.columns, vec!["a", "b", "column_3"]);
+        assert_eq!(s.rows[0], vec![json!("1"), json!("2")]);
+        assert_eq!(s.rows[1], vec![json!("3"), json!("4"), json!("5")]);
+    }
+
+    #[test]
+    fn er_keeps_matches_and_misc() {
+        let t = |n: &str, refs: &[&str]| json!({"table":{"name":n},"columns":[],"foreign_keys":refs.iter().map(|r| json!({"columns":["x"],"ref_table":r})).collect::<Vec<_>>()});
+        let all = vec![t("a_log", &["orders"]), t("b_log", &["orders"]), t("orders", &[])];
+        let (sub, matched) = er_subset(&all, "orders", 1);
+        assert_eq!(matched, 1);
+        assert_eq!(sub[0]["table"]["name"], json!("orders"));
+        assert_eq!(er_subset(&all, "orders", 9).0.len(), 3);
+        let src = vec![json!({"table":{"name":"t"},"columns":[{"name":"c","data_type":"int"}]})];
+        let d = diff(&src, &[json!({"table":{"name":"t"},"columns":[{"name":"c","data_type":"bigint"}]})]);
+        assert_eq!(diff_sql("mssql", &src, &d), "ALTER TABLE [t] ALTER COLUMN [c] int;\n");
+        assert_eq!(fmt_num(-0.0), "0");
+        assert_eq!(fmt_num(-0.00001), "0");
     }
 
     #[test]
