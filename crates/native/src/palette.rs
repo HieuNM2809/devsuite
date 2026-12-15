@@ -20,6 +20,8 @@ use std::path::PathBuf;
 const ROW_H: f32 = 32.0;
 const HEAD_H: f32 = 24.0;
 const RECENT_MAX: usize = 10;
+/// Entries listed per group for a query (a folder of files must not make every frame slow).
+const SEARCH_MAX: usize = 50;
 
 /// The palette's keys (also listed in the F1 sheet): (keys, what), translated when drawn.
 pub const KEYS: &[(&str, &str)] = &[
@@ -417,7 +419,8 @@ fn prep(s: &str) -> Prep {
             Some(x) if (x.is_lowercase() && c.is_uppercase()) || (!x.is_numeric() && c.is_numeric()) => B_CAMEL,
             _ => 0,
         };
-        p.t.push(fold(c));
+        // A backslash as "/", as in the query: a description holding a Windows path shows "src/main".
+        p.t.push(if c == '\\' { '/' } else { fold(c) });
         p.at.push(i);
         p.bonus.push(b);
         prev = Some(c);
@@ -600,6 +603,12 @@ fn rank(q: &str, items: &[Item], recent: &[String]) -> Vec<(usize, i32, Vec<usiz
     out
 }
 
+/// A group title; a group cut short tells how many of its entries are shown ("Tệp  ·  50 / 230").
+fn head(g: &'static str, show: usize, total: usize) -> String {
+    let extra = if show < total { format!("  ·  {show} / {total}") } else { String::new() };
+    format!("{}{extra}", crate::i18n::t(g))
+}
+
 /// Group names in order of first appearance.
 fn groups<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<&'static str> {
     let mut gs: Vec<&'static str> = vec![];
@@ -684,8 +693,7 @@ impl PaletteUi {
                 // every command.
                 let show = if cmds || list.len() <= 12 { list.len() } else { 8 };
                 if !g.is_empty() {
-                    let extra = if show < list.len() { format!("  ·  {show} / {}", list.len()) } else { String::new() };
-                    rows.push(Row::Head(format!("{}{extra}", crate::i18n::t(g))));
+                    rows.push(Row::Head(head(g, show, list.len())));
                 }
                 rows.extend(list.into_iter().take(show).map(|it| Row::Item(it, vec![], false)));
             }
@@ -697,10 +705,12 @@ impl PaletteUi {
             // Grouped, the group holding the best match first: Enter still runs the best match.
             let ranked: Vec<_> = rank(q, items, &self.recent).into_iter().filter(|(i, _, _)| keep(&items[*i])).collect();
             for g in groups(ranked.iter().map(|(i, _, _)| &items[*i])) {
+                let list: Vec<_> = ranked.iter().filter(|(i, _, _)| items[*i].group == g).collect();
+                let show = list.len().min(SEARCH_MAX);
                 if !g.is_empty() {
-                    rows.push(Row::Head(crate::i18n::t(g).to_string()));
+                    rows.push(Row::Head(head(g, show, list.len())));
                 }
-                rows.extend(ranked.iter().filter(|(i, _, _)| items[*i].group == g).take(50).map(|(i, _, h)| Row::Item(&items[*i], h.clone(), false)));
+                rows.extend(list.into_iter().take(show).map(|(i, _, h)| Row::Item(&items[*i], h.clone(), false)));
             }
         }
         rows
@@ -919,7 +929,8 @@ impl PaletteUi {
                                         // A recent entry under the pointer shows an × that drops it.
                                         let closable = *recent && ui.rect_contains_pointer(r);
                                         // A title or description cut short shows whole under the pointer.
-                                        let cut = paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, &ws, on, resp.hovered() || closable, closable);
+                                        // Rows scrolled out of view are not laid out (hundreds of files).
+                                        let cut = ui.is_rect_visible(r) && paint_row(ui, p, r.shrink2(egui::vec2(6.0, 1.0)), it, hits, &ws, on, resp.hovered() || closable, closable);
                                         let resp = if cut { resp.on_hover_text(if it.desc.is_empty() { it.title.clone() } else { format!("{}\n{}", it.title, it.desc) }) } else { resp };
                                         if closable {
                                             let xr = egui::Rect::from_center_size(egui::pos2(r.right() - 24.0, r.center().y), egui::vec2(22.0, 22.0));
@@ -1121,7 +1132,8 @@ fn hl_job(text: &str, hits: &[usize], size: f32, fg: egui::Color32, accent: egui
             run.clear();
         }
         hit = h;
-        run.push(c);
+        // A tab or line break (a pasted name) would break the one-line row: a space, same position.
+        run.push(if c.is_control() { ' ' } else { c });
     }
     if !run.is_empty() {
         job.append(&run, 0.0, fmt(hit));
@@ -1193,6 +1205,30 @@ mod tests {
         let job = hl_job("a src", &[2, 3, 4], 12.0, fg, acc);
         assert_eq!(job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>(), [fg, acc]);
         assert_eq!(job.sections[0].format.font_id.size, 12.0);
+    }
+
+    #[test]
+    fn windows_paths_and_line_breaks_in_rows() {
+        // A query with "/" lights the Windows path in the description.
+        assert_eq!(desc_hits(&words("src/main"), "x", "C:\\w\\src\\main.rs"), (5..13).collect::<Vec<_>>());
+        // A line break keeps its position but shows as a space: the row stays one line.
+        let (fg, acc) = (egui::Color32::from_gray(20), egui::Color32::from_rgb(0, 90, 200));
+        let job = hl_job("a\nb\tc", &[2], 12.0, fg, acc);
+        assert_eq!(job.text, "a b c");
+        assert_eq!(job.sections.iter().map(|s| s.format.color).collect::<Vec<_>>(), [fg, acc, fg]);
+    }
+
+    #[test]
+    fn a_long_group_says_how_much_is_shown() {
+        let items: Vec<Item> = (0..SEARCH_MAX + 10).map(|i| entry(&format!("file{i}.rs")).group("G")).collect();
+        let pal = PaletteUi { q: "file".into(), ..Default::default() };
+        let rows = pal.rows(&items);
+        assert!(matches!(&rows[0], Row::Head(h) if h.ends_with("  ·  50 / 60")));
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item(..))).count(), SEARCH_MAX);
+        let pal = PaletteUi { q: "file1".into(), ..Default::default() };
+        // file1, file10..19, file21, file31…: fewer than 50, all shown, no count.
+        assert!(matches!(&pal.rows(&items)[0], Row::Head(h) if !h.contains(" / ")));
+        assert_eq!(head("G", 3, 3), crate::i18n::t("G"));
     }
 
     #[test]
