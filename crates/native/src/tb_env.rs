@@ -531,7 +531,9 @@ pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>)
                 }
             }
         } else if let Some(body) = rest.strip_prefix('"') {
-            // Collect up to the closing quote, across lines if needed.
+            // Collect up to the closing quote, across lines if needed. An unclosed quote must not
+            // swallow the rest of the file: the lines after it are read again as their own pairs.
+            let resume = i;
             let mut src = body.to_string();
             let mut val = String::new();
             let mut closed = false;
@@ -567,6 +569,7 @@ pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>)
             }
             if !closed {
                 bad.push((no, raw.to_string()));
+                i = resume;
                 continue;
             }
             val
@@ -687,10 +690,31 @@ pub fn import_backup_text(now: &[RegVal], rows: &[ImportRow], stamp: &str) -> St
 /// The import backups among `names` (file names in the data folder) to delete so that only the
 /// newest `keep` stay. The time stamp in the name sorts by time.
 pub fn import_backups_to_prune(names: &[String], keep: usize) -> Vec<String> {
-    let mut ours: Vec<&String> = names.iter().filter(|n| n.starts_with(IMPORT_BACKUP_PREFIX) && n.ends_with(".env")).collect();
+    backups_to_prune(names, IMPORT_BACKUP_PREFIX, ".env", keep)
+}
+
+/// File names of the user PATH backups start with this.
+const PATH_BACKUP_PREFIX: &str = "native-env-path-backup-";
+/// How many user PATH backups are kept.
+const PATH_BACKUPS_KEPT: usize = 10;
+
+/// The files among `names` named `<prefix><time stamp><ext>` to delete so that only the newest
+/// `keep` stay (the time stamp in the name sorts by time).
+pub fn backups_to_prune(names: &[String], prefix: &str, ext: &str, keep: usize) -> Vec<String> {
+    let mut ours: Vec<&String> = names.iter().filter(|n| n.starts_with(prefix) && n.ends_with(ext)).collect();
     ours.sort();
     let extra = ours.len().saturating_sub(keep);
     ours.into_iter().take(extra).cloned().collect()
+}
+
+/// Deletes the older backups of one kind in `dir`, keeping the newest `keep`.
+fn prune_backups(dir: &Path, prefix: &str, ext: &str, keep: usize) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let names: Vec<String> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        for n in backups_to_prune(&names, prefix, ext, keep) {
+            let _ = std::fs::remove_file(dir.join(n));
+        }
+    }
 }
 
 /// Where a variable of the process comes from.
@@ -903,6 +927,23 @@ pub enum ToolStatus {
     Done { path: PathBuf, version: Option<String>, line: String, code: Option<i32> },
     Timeout { path: PathBuf },
     Failed { path: PathBuf, err: String },
+}
+
+/// The checked tools as plain text for a bug report or a chat: one `Label: version  (path)` line
+/// each, the output's first line when no version was found, `not_found` for tools not on PATH.
+/// Tools still being checked are left out.
+pub fn tools_report(rows: &[(&str, &ToolStatus)], not_found: &str) -> String {
+    let mut out = Vec::new();
+    for (label, st) in rows {
+        let line = match st {
+            ToolStatus::Running => continue,
+            ToolStatus::NotFound => format!("{label}: {not_found}"),
+            ToolStatus::Done { path, version, line, .. } => format!("{label}: {}  ({})", version.as_deref().unwrap_or(line.as_str()), path.display()),
+            ToolStatus::Timeout { path } | ToolStatus::Failed { path, .. } => format!("{label}: ?  ({})", path.display()),
+        };
+        out.push(line);
+    }
+    out.join("\r\n")
 }
 
 /// Runs `path args` with no window and no input, and gives (exit code, stdout, stderr), or None
@@ -1145,8 +1186,11 @@ fn apply_user_path(expected: &str, value: &str, expand: bool) -> Result<PathBuf,
         return Err(t("PATH của người dùng vừa bị thay đổi ở nơi khác. Đóng trình sửa, đọc lại (F5) rồi sửa lại.").to_string());
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let backup = devsuite_server::default_data_dir().join(format!("native-env-path-backup-{stamp}.txt"));
+    let data = devsuite_server::default_data_dir();
+    let backup = data.join(format!("{PATH_BACKUP_PREFIX}{stamp}.txt"));
     crate::theme::write_atomic(&backup, &format!("HKCU\\Environment\\Path ({})\r\n{expected}\r\n", if expand { "REG_EXPAND_SZ" } else { "REG_SZ" }))?;
+    // One backup per write: keep only the newest few.
+    prune_backups(&data, PATH_BACKUP_PREFIX, ".txt", PATH_BACKUPS_KEPT);
     #[cfg(windows)]
     {
         reg::write_user_path(value, expand)?;
@@ -1199,12 +1243,7 @@ fn apply_import(rows: &[ImportRow]) -> Result<PathBuf, (String, usize)> {
     let backup = data.join(format!("{IMPORT_BACKUP_PREFIX}{stamp}.env"));
     crate::theme::write_atomic(&backup, &import_backup_text(&now, rows, &stamp)).map_err(|e| (e, 0))?;
     // Keep only the newest few (older ones held every variable, secrets included).
-    if let Ok(rd) = std::fs::read_dir(&data) {
-        let names: Vec<String> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        for n in import_backups_to_prune(&names, IMPORT_BACKUPS_KEPT) {
-            let _ = std::fs::remove_file(data.join(n));
-        }
-    }
+    prune_backups(&data, IMPORT_BACKUP_PREFIX, ".env", IMPORT_BACKUPS_KEPT);
     #[cfg(windows)]
     {
         let mut written = 0;
@@ -1231,6 +1270,22 @@ fn apply_import(rows: &[ImportRow]) -> Result<PathBuf, (String, usize)> {
 pub fn local_path_like(v: &str) -> bool {
     let b = v.as_bytes();
     b.len() >= 3 && b.len() < 1024 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !v.contains([';', '\n', '\r', '"', '*', '?', '<', '>', '|'])
+}
+
+/// The local paths a value names that do not exist (`exists` asks the file system): the value
+/// itself when it is one path, or each entry of a `;` list (CLASSPATH, PSModulePath…). A value
+/// that looks like a command line (`C:\x\vim.exe -f`) is not a path and is never flagged, nor is
+/// anything that is not an absolute path on a drive.
+pub fn missing_paths(value: &str, exists: impl Fn(&str) -> bool) -> Vec<String> {
+    let looks_like_args = |s: &str| s.contains(" -") || s.contains(" /");
+    let parts: Vec<String> = if value.contains(';') { split_path(value) } else { vec![value.trim().trim_matches('"').to_string()] };
+    let mut out: Vec<String> = Vec::new();
+    for p in parts {
+        if local_path_like(&p) && !looks_like_args(&p) && !exists(&p) && !out.iter().any(|o| o.eq_ignore_ascii_case(&p)) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// A process value and a registry value mean the same: equal without case, or the same existing
@@ -1276,6 +1331,8 @@ pub struct Snapshot {
     pub sys_flags: Vec<EditFlags>,
     /// `sys_path` with `%NAME%` expanded.
     pub sys_dirs: Vec<String>,
+    /// By variable name: the local paths its value names that do not exist.
+    pub broken: HashMap<String, Vec<String>>,
 }
 
 impl Snapshot {
@@ -1333,7 +1390,14 @@ fn load() -> Snapshot {
     let sys_path: Vec<String> = sys.iter().filter(|r| r.name.eq_ignore_ascii_case("PATH")).flat_map(|r| split_path(&r.value)).collect();
     let sys_dirs: Vec<String> = sys_path.iter().map(|e| expand_env(e, lookup)).collect();
     let sys_flags = edit_flags(&sys_path, &[], |e| expand_env(e, lookup), |d| Path::new(d).is_dir());
-    Snapshot { vars, path, pathext, errors, sys_path, sys_flags, sys_dirs, at: chrono::Local::now().format("%H:%M:%S").to_string(), took_ms: t0.elapsed().as_millis() }
+    let broken: HashMap<String, Vec<String>> = vars
+        .iter()
+        .filter_map(|r| {
+            let m = missing_paths(&r.value, |p| Path::new(p).exists());
+            (!m.is_empty()).then(|| (r.name.clone(), m))
+        })
+        .collect();
+    Snapshot { vars, path, pathext, errors, sys_path, sys_flags, sys_dirs, broken, at: chrono::Local::now().format("%H:%M:%S").to_string(), took_ms: t0.elapsed().as_millis() }
 }
 
 // ============================== UI ==============================
@@ -1377,6 +1441,8 @@ pub struct State {
     revealed: HashSet<String>,
     /// Only the variables whose registry value differs from DevSuite's (or not loaded yet).
     stale_only: bool,
+    /// Only the variables whose value names a local path that does not exist.
+    broken_only: bool,
     open_var: Option<String>,
 
     path_problems: bool,
@@ -1772,6 +1838,9 @@ impl State {
         if self.stale_only && snap.vars.iter().all(|r| r.sync == SyncState::Same) {
             self.stale_only = false;
         }
+        if self.broken_only && snap.broken.is_empty() {
+            self.broken_only = false;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             let sw = if w < 560.0 { w } else { (w - 330.0).clamp(200.0, 460.0) };
@@ -1798,6 +1867,7 @@ impl State {
                 OriginFilter::Process => r.origin == Origin::Process,
             })
             .filter(|r| !self.stale_only || r.sync != SyncState::Same)
+            .filter(|r| !self.broken_only || snap.broken.contains_key(&r.name))
             .filter(|r| {
                 let reveal = self.reveal_all || self.revealed.contains(&r.name);
                 // The registry's newer value counts too.
@@ -1815,6 +1885,14 @@ impl State {
                 ui.label(RichText::new(s).size(12.0).color(p.fg3));
             }
             ui.label(RichText::new(tf(format!("Đọc lúc {} · {} ms", snap.at, snap.took_ms))).size(12.0).color(p.fg3));
+            let nb = snap.broken.len();
+            if nb > 0 {
+                let label = if self.broken_only { t("Xem mọi biến").to_string() } else { tf(format!("{nb} biến trỏ tới đường dẫn không tồn tại")) };
+                let r = ui.add(egui::Label::new(RichText::new(label).size(12.0).color(kit::warn_text(p)).underline()).sense(Sense::click()).selectable(false));
+                if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Bấm để chỉ xem các biến có giá trị là thư mục hoặc tệp không còn tồn tại (vd. JAVA_HOME trỏ tới bản JDK đã gỡ).")).clicked() {
+                    self.broken_only = !self.broken_only;
+                }
+            }
         });
         // Copy every shown variable as shell commands (hidden secrets are left out).
         ui.horizontal(|ui| {
@@ -1868,18 +1946,20 @@ impl State {
                     self.search.clear();
                     self.origin = OriginFilter::All;
                     self.stale_only = false;
+                    self.broken_only = false;
                 }
             });
             return;
         }
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             for r in rows {
-                self.var_row(ui, p, ctx, r);
+                let missing = snap.broken.get(&r.name).map(Vec::as_slice).unwrap_or(&[]);
+                self.var_row(ui, p, ctx, r, missing);
             }
         });
     }
 
-    fn var_row(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow) {
+    fn var_row(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow, missing: &[String]) {
         let w = ui.available_width();
         let open = self.open_var.as_deref() == Some(r.name.as_str());
         let secret = is_secret_var(&r.name, &r.value);
@@ -1898,13 +1978,24 @@ impl State {
             SyncState::Same => p.fg,
             _ => kit::warn_text(p),
         };
-        let name = elide_font(ui, &r.name, name_w - 12.0, &mono);
+        // Room at the end of the name column for the "missing path" mark.
+        let mark_w = if missing.is_empty() { 0.0 } else { 16.0 };
+        let name = elide_font(ui, &r.name, name_w - 12.0 - mark_w, &mono);
+        let name_cut = name != r.name;
         ui.painter().text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, name, mono.clone(), name_col);
+        if !missing.is_empty() {
+            let ir = egui::Rect::from_center_size(egui::pos2(x + name_w - 12.0 - mark_w / 2.0 + 4.0, cy), Vec2::splat(13.0));
+            crate::icons::paint(ui, ir, "alert", 13.0, kit::warn_text(p));
+            let tip = if secret && !reveal { t("Giá trị trỏ tới đường dẫn không tồn tại.").to_string() } else { tf(format!("Không tồn tại: {}", missing.join("; "))) };
+            ui.interact(ir.expand(3.0), resp.id.with("missing"), Sense::hover()).on_hover_text(tip);
+        }
         let vx = x + name_w;
         let vw = (rect.right() - btn_w - bw - vx - 8.0).max(0.0);
         let shown = shown_value(&r.name, &r.value, reveal);
         let first = shown.lines().next().unwrap_or("");
-        let val = if shown.is_empty() { t("(trống)").to_string() } else { elide_font(ui, first, vw, &mono) };
+        // A value over several lines shows its first one, marked as cut.
+        let first = if shown.contains(['\n', '\r']) { format!("{} …", first.trim_end()) } else { first.to_string() };
+        let val = if shown.is_empty() { t("(trống)").to_string() } else { elide_font(ui, &first, vw, &mono) };
         ui.painter().text(egui::pos2(vx, cy), egui::Align2::LEFT_CENTER, val, mono, if shown.is_empty() { p.fg3 } else { p.fg2 });
         if show_badge {
             let col = match r.origin {
@@ -1948,6 +2039,8 @@ impl State {
         if resp.clicked() {
             self.open_var = if open { None } else { Some(r.name.clone()) };
         }
+        // The full name when the row had to cut it.
+        let resp = if name_cut { resp.on_hover_text(RichText::new(&r.name).monospace()) } else { resp };
         let resp = match &r.sync {
             SyncState::Changed(_) => resp.on_hover_text(t("Giá trị trong registry khác giá trị DevSuite đang dùng.")),
             SyncState::NotLoaded => resp.on_hover_text(t("Có trong registry nhưng DevSuite chưa nạp: mở lại DevSuite.")),
@@ -1955,11 +2048,11 @@ impl State {
         };
         let _ = resp;
         if open {
-            self.var_details(ui, p, ctx, r, reveal);
+            self.var_details(ui, p, ctx, r, reveal, missing);
         }
     }
 
-    fn var_details(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow, reveal: bool) {
+    fn var_details(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow, reveal: bool, missing: &[String]) {
         egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).outer_margin(egui::Margin { left: 8, right: 4, top: 2, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -1994,6 +2087,18 @@ impl State {
                 ui.add_space(6.0);
                 ui.label(RichText::new(t("Giá trị trong registry:")).size(12.0).color(p.fg2));
                 ui.add(egui::Label::new(RichText::new(shown_value(&r.name, reg, reveal)).monospace().color(p.fg2)).wrap());
+            }
+            if !missing.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    crate::icons::show(ui, "alert", 13.0, kit::warn_text(p));
+                    ui.label(RichText::new(tf(format!("{} đường dẫn không tồn tại: chương trình dùng biến này có thể lỗi.", missing.len()))).size(12.0).color(kit::warn_text(p)));
+                });
+                if reveal || !is_secret_var(&r.name, &r.value) {
+                    for m in missing {
+                        ui.add(egui::Label::new(RichText::new(m).monospace().size(12.0).color(kit::warn_text(p))).wrap());
+                    }
+                }
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -2326,7 +2431,9 @@ impl State {
                         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
                             kit::toast(ctx, kit::Kind::Info, t("Không ghi trong chế độ chụp màn hình."));
                         } else if let Some(path) = rfd::FileDialog::new().set_title(t("Lưu file .env")).set_file_name("user.env").add_filter(".env", &["env"]).save_file() {
-                            match std::fs::write(&path, &text) {
+                            // Atomic: a failed save never leaves a half-written .env over an
+                            // existing file.
+                            match crate::theme::write_atomic(&path, &text) {
                                 Ok(()) => {
                                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {} biến vào {}", pairs.len() - skipped, path.display())));
                                     close = true;
@@ -2906,6 +3013,13 @@ impl State {
             } else {
                 ui.label(RichText::new(tf(format!("Tìm thấy {found} / {} công cụ trong PATH", TOOLS.len()))).size(12.0).color(p.fg2));
             }
+            let can = running == 0 && !self.tools.is_empty();
+            let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "copy", t("Sao chép báo cáo"))).inner;
+            let r = if can { r.on_hover_text(t("Mỗi công cụ một dòng: phiên bản và đường dẫn, để dán vào báo lỗi hoặc tin nhắn")) } else { r.on_disabled_hover_text(t("Chờ kiểm tra xong")) };
+            if r.clicked() {
+                let rows: Vec<(&str, &ToolStatus)> = TOOLS.iter().zip(&self.tools).map(|(s, st)| (s.label, st)).collect();
+                copy(ctx, tools_report(&rows, t("không có trong PATH")), t("Đã sao chép báo cáo công cụ").to_string());
+            }
         });
         ui.add_space(8.0);
         let mut copy_req = None;
@@ -3397,6 +3511,56 @@ mod tests {
         assert!(matches!(kind("NUL"), Some(ImportKind::Skip(_))));
         assert!(matches!(kind("BAD\u{1}"), Some(ImportKind::Skip(_))));
         assert!(plan.iter().filter(|r| r.name != "OK").all(|r| !import_default_pick(r)));
+    }
+
+    #[test]
+    fn an_unclosed_quote_does_not_swallow_the_rest_of_the_file() {
+        let (v, bad) = parse_dotenv("A=1\nB=\"open\nC=3\nD='x'\n");
+        let names: Vec<&str> = v.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(names, vec!["A", "C", "D"]);
+        assert_eq!(bad.iter().map(|b| b.0).collect::<Vec<_>>(), vec![2]);
+        // A closed quote over several lines still works.
+        let (v, bad) = parse_dotenv("M=\"a\nb\"\nN=2");
+        assert!(bad.is_empty());
+        assert_eq!(v, vec![("M".to_string(), "a\nb".to_string()), ("N".to_string(), "2".to_string())]);
+    }
+
+    #[test]
+    fn path_backups_keep_the_newest_ten() {
+        let mut names: Vec<String> = (10..=21).map(|d| format!("native-env-path-backup-202612{d}-120000.txt")).collect();
+        names.push("native-env-user-backup-20260101-000000.env".into());
+        let gone = backups_to_prune(&names, PATH_BACKUP_PREFIX, ".txt", PATH_BACKUPS_KEPT);
+        assert_eq!(gone, vec!["native-env-path-backup-20261210-120000.txt".to_string(), "native-env-path-backup-20261211-120000.txt".to_string()]);
+    }
+
+    #[test]
+    fn missing_paths_in_values() {
+        let there = |p: &str| !p.to_lowercase().contains("gone");
+        assert_eq!(missing_paths(r"C:\jdk-gone", there), s(&[r"C:\jdk-gone"]));
+        assert!(missing_paths(r"C:\jdk21", there).is_empty());
+        assert_eq!(missing_paths(r#""C:\gone dir""#, there), s(&[r"C:\gone dir"]));
+        // Lists: each entry, once.
+        assert_eq!(missing_paths(r"C:\a;C:\gone\x;c:\GONE\x;relative;D:\b", there), s(&[r"C:\gone\x"]));
+        // Not paths: command lines, URLs, words, network shares.
+        assert!(missing_paths(r"C:\gone\vim.exe -f", there).is_empty());
+        assert!(missing_paths(r"C:\gone\code.exe /wait", there).is_empty());
+        assert!(missing_paths("https://gone.example.com", there).is_empty());
+        assert!(missing_paths("gone", there).is_empty());
+        assert!(missing_paths(r"\\server\gone", there).is_empty());
+        assert!(missing_paths("", there).is_empty());
+    }
+
+    #[test]
+    fn tools_report_lines() {
+        let git = ToolStatus::Done { path: PathBuf::from(r"C:\Git\cmd\git.exe"), version: Some("2.45.1".into()), line: "git version 2.45.1.windows.1".into(), code: Some(0) };
+        let odd = ToolStatus::Done { path: PathBuf::from(r"C:\x\py.exe"), version: None, line: "Python was not found".into(), code: Some(9009) };
+        let slow = ToolStatus::Timeout { path: PathBuf::from(r"C:\d\docker.exe") };
+        let rows = [("Git", &git), ("Deno", &ToolStatus::NotFound), ("Python", &odd), ("Docker", &slow), ("Go", &ToolStatus::Running)];
+        assert_eq!(
+            tools_report(&rows, "not on PATH"),
+            "Git: 2.45.1  (C:\\Git\\cmd\\git.exe)\r\nDeno: not on PATH\r\nPython: Python was not found  (C:\\x\\py.exe)\r\nDocker: ?  (C:\\d\\docker.exe)"
+        );
+        assert_eq!(tools_report(&[], "x"), "");
     }
 
     #[test]

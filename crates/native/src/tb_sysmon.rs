@@ -228,6 +228,21 @@ pub fn bind_scope(addr: &str) -> Scope {
     }
 }
 
+/// The address a browser on this machine reaches a listening TCP socket at: `http://localhost:3000`
+/// for every interface, the loopback or the specific address it is bound to otherwise. None for
+/// UDP, for a socket that is not listening, and for port 0.
+pub fn local_url(x: &Port) -> Option<String> {
+    if x.proto != Proto::Tcp || x.state != TCP_LISTEN || x.port == 0 {
+        return None;
+    }
+    let host = match bind_scope(&x.addr) {
+        Scope::Any => "localhost".to_string(),
+        Scope::Loopback | Scope::Specific if x.v6 => format!("[{}]", x.addr),
+        Scope::Loopback | Scope::Specific => x.addr.clone(),
+    };
+    Some(format!("http://{host}:{}", x.port))
+}
+
 pub fn tcp_state(s: u32) -> &'static str {
     match s {
         1 => "CLOSED",
@@ -434,6 +449,35 @@ pub fn sort_ports(v: &mut [&Port], by: PortSort, desc: bool) {
 
 fn addr_key(a: &str) -> Option<std::net::IpAddr> {
     a.parse().ok()
+}
+
+/// The processes of one program added up (Chrome, VS Code and Node run as many processes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppGroup {
+    pub name: String,
+    pub count: usize,
+    pub cpu: f32,
+    pub mem: u64,
+}
+
+/// The processes grouped by executable name (without case), heaviest memory first, ties by name.
+/// PID 0 (the idle process) is left out.
+pub fn group_by_name(procs: &[Proc]) -> Vec<AppGroup> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<AppGroup> = Vec::new();
+    for x in procs.iter().filter(|x| x.pid != 0) {
+        let key = x.name.to_lowercase();
+        let i = *at.entry(key).or_insert_with(|| {
+            out.push(AppGroup { name: x.name.clone(), count: 0, cpu: 0.0, mem: 0 });
+            out.len() - 1
+        });
+        let g = &mut out[i];
+        g.count += 1;
+        g.cpu += x.cpu;
+        g.mem = g.mem.saturating_add(x.mem);
+    }
+    out.sort_by(|a, b| b.mem.cmp(&a.mem).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out
 }
 
 /// A cell of a tab-separated copy: tabs and line breaks become blanks.
@@ -1855,6 +1899,7 @@ impl State {
 
             ui.add_space(16.0);
             let mut go: Option<u32> = None;
+            let mut go_name: Option<String> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
                 let mut by_cpu: Vec<&Proc> = s.procs.iter().filter(|x| x.pid != 0).collect();
@@ -1862,7 +1907,7 @@ impl State {
                 let mut by_mem: Vec<&Proc> = s.procs.iter().collect();
                 sort_procs(&mut by_mem, PSort::Mem, true);
                 for (title, list, cpu) in [(t("Dùng CPU nhiều nhất"), by_cpu, true), (t("Dùng bộ nhớ nhiều nhất"), by_mem, false)] {
-                    card(ui, p, if w * 2.0 + 36.0 <= avail { (avail - 10.0) / 2.0 - 26.0 } else { w }, |ui| {
+                    card(ui, p, w, |ui| {
                         ui.label(RichText::new(title).family(crate::theme::semibold()));
                         ui.add_space(4.0);
                         for x in list.iter().take(6) {
@@ -1881,7 +1926,40 @@ impl State {
                         }
                     });
                 }
+                // Programs that run as many processes (browsers, editors, Node) added up.
+                card(ui, p, w, |ui| {
+                    ui.label(RichText::new(t("Theo ứng dụng (gộp tiến trình cùng tên)")).family(crate::theme::semibold()));
+                    ui.add_space(4.0);
+                    for g in group_by_name(&s.procs).iter().take(6) {
+                        let r = ui
+                            .horizontal(|ui| {
+                                ui.set_min_height(24.0);
+                                // The name leaves room for the count and the size.
+                                let room = (ui.available_width() - 110.0).max(40.0);
+                                ui.scope(|ui| {
+                                    ui.set_max_width(room);
+                                    ui.add(egui::Label::new(RichText::new(&g.name)).truncate().selectable(false));
+                                });
+                                if g.count > 1 {
+                                    ui.label(RichText::new(format!("×{}", g.count)).size(12.0).color(p.fg3));
+                                }
+                                right_label(ui, RichText::new(size(g.mem)).monospace().color(p.fg2));
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        let tip = tf(format!("{} tiến trình · CPU {:.1}% · bấm để lọc danh sách tiến trình theo tên này", g.count, g.cpu));
+                        if r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            go_name = Some(g.name.clone());
+                        }
+                    }
+                });
             });
+            if let Some(name) = go_name {
+                self.tab = Tab::Procs;
+                self.pfilter = name.to_lowercase();
+                self.collapsed.clear();
+                self.scroll_sel = true;
+            }
             if let Some(pid) = go {
                 self.tab = Tab::Procs;
                 self.pfilter.clear();
@@ -1932,12 +2010,12 @@ impl State {
                 "Phím tắt:\nCtrl+F  tìm tiến trình (tên, đường dẫn, PID hoặc pid:1234) · Esc  xoá ô tìm\n↑ / ↓  chọn dòng trên / dưới\n← / →  thu gọn / mở nhánh (dạng cây)\nDelete  dừng tiến trình đang chọn (có hỏi lại)\nBấm tiêu đề cột để sắp xếp (được ghi nhớ)",
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let has = self.sel.is_some_and(|pid| s.procs.iter().any(|x| x.pid == pid));
-                ui.add_enabled_ui(has, |ui| {
-                    if kit::btn(ui, p, "x", t("Dừng tiến trình")).on_hover_text(t("Dừng tiến trình đang chọn (Delete)")).clicked() {
-                        end = self.sel;
-                    }
-                });
+                let has = self.sel.is_some_and(|pid| rows.iter().any(|x| x.pid == pid));
+                let r = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "x", t("Dừng tiến trình"))).inner;
+                let r = if has { r.on_hover_text(t("Dừng tiến trình đang chọn (Delete)")) } else { r.on_disabled_hover_text(t("Chọn một tiến trình trong danh sách trước")) };
+                if r.clicked() {
+                    end = self.sel;
+                }
                 if !rows.is_empty() && kit::icon_btn(ui, p, "copy", t("Sao chép dạng TSV để dán vào bảng tính")).clicked() {
                     let text = procs_tsv(&rows, &[t("Tên"), "PID", "CPU %", t("Bộ nhớ"), t("Luồng"), t("Đường dẫn")]);
                     ui.ctx().copy_text(text);
@@ -1961,8 +2039,10 @@ impl State {
                 self.sel = Some(rows[i].pid);
                 self.scroll_sel = true;
             }
+            // Only a selection the user can see: a process hidden by the filter (or folded away in
+            // the tree) is never offered for ending by a stray Delete.
             if del && focus.is_none() {
-                end = self.sel;
+                end = self.sel.filter(|pid| rows.iter().any(|x| x.pid == *pid));
             }
             // ← / → fold and unfold the selected branch of the tree.
             if self.tree && focus.is_none_or(|f| f == search_id) && self.pfilter.is_empty() {
@@ -2198,6 +2278,11 @@ impl State {
                                     ui.ctx().copy_text(x.pid.to_string());
                                     kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép PID"));
                                 }
+                                if let Some(url) = local_url(x) {
+                                    if kit::btn(ui, p, "external", "").on_hover_text(tf(format!("Mở {url} trong trình duyệt"))).clicked() {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                    }
+                                }
                             });
                         });
                     }
@@ -2217,6 +2302,7 @@ impl State {
             let mut sort_click = None;
             let mut menu: Option<(u32, MenuAct)> = None;
             let mut copy: Option<String> = None;
+            let mut browse: Option<String> = None;
             let mut tb = TableBuilder::new(ui)
                 .id_salt("sysmon-ports")
                 .striped(true)
@@ -2289,6 +2375,17 @@ impl State {
                             copy = Some(x.pid.to_string());
                             ui.close();
                         }
+                        if let Some(url) = local_url(x) {
+                            ui.separator();
+                            if ui.button(tf(format!("Mở {url} trong trình duyệt"))).clicked() {
+                                browse = Some(url.clone());
+                                ui.close();
+                            }
+                            if ui.button(t("Sao chép URL")).clicked() {
+                                copy = Some(url);
+                                ui.close();
+                            }
+                        }
                         ui.separator();
                         if ui.button(t("Xem tiến trình")).clicked() {
                             menu = Some((x.pid, MenuAct::Ports));
@@ -2304,6 +2401,9 @@ impl State {
             if let Some(c) = copy {
                 ui.ctx().copy_text(c);
                 kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép"));
+            }
+            if let Some(url) = browse {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
             if let Some(k) = sort_click {
                 if k == self.port_sort {
@@ -3064,6 +3164,40 @@ mod tests {
         let t = ports_tsv(&[&q, &u], &["P", "A", "Port", "R", "S", "PID", "N"]);
         assert_eq!(t, "P\tA\tPort\tR\tS\tPID\tN\r\nTCP\t0.0.0.0\t5000\t1.2.3.4:443\tESTABLISHED\t9\tnode.exe\r\nUDP\t0.0.0.0\t53\t\t\t4\tdns.exe");
         assert_eq!(procs_tsv(&[], &["A", "B"]), "A\tB");
+    }
+
+    #[test]
+    fn browser_urls_for_listening_ports() {
+        let any = po(Proto::Tcp, 3000, 1, "node.exe", TCP_LISTEN);
+        assert_eq!(local_url(&any).as_deref(), Some("http://localhost:3000"));
+        let mut lo = po(Proto::Tcp, 5173, 1, "node.exe", TCP_LISTEN);
+        lo.addr = "127.0.0.1".into();
+        assert_eq!(local_url(&lo).as_deref(), Some("http://127.0.0.1:5173"));
+        let mut v6 = po(Proto::Tcp, 8080, 1, "java.exe", TCP_LISTEN);
+        (v6.addr, v6.v6) = ("::1".into(), true);
+        assert_eq!(local_url(&v6).as_deref(), Some("http://[::1]:8080"));
+        (v6.addr, v6.v6) = ("::".into(), true);
+        assert_eq!(local_url(&v6).as_deref(), Some("http://localhost:8080"));
+        let mut lan = po(Proto::Tcp, 80, 1, "x.exe", TCP_LISTEN);
+        lan.addr = "192.168.1.5".into();
+        assert_eq!(local_url(&lan).as_deref(), Some("http://192.168.1.5:80"));
+        // Not a web server to open: UDP, connected sockets, port 0.
+        assert_eq!(local_url(&po(Proto::Udp, 53, 1, "dns.exe", 0)), None);
+        assert_eq!(local_url(&po(Proto::Tcp, 51000, 1, "chrome.exe", 5)), None);
+        assert_eq!(local_url(&po(Proto::Tcp, 0, 1, "x.exe", TCP_LISTEN)), None);
+    }
+
+    #[test]
+    fn processes_grouped_by_program() {
+        let procs = vec![pr(0, "Idle", 90.0, 8), pr(10, "chrome.exe", 1.0, 100), pr(11, "Chrome.exe", 2.5, 300), pr(12, "code.exe", 4.0, 350), pr(13, "a.exe", 0.0, 350)];
+        let g = group_by_name(&procs);
+        assert_eq!(g.len(), 3, "the idle process is left out");
+        assert_eq!(g[0], AppGroup { name: "chrome.exe".into(), count: 2, cpu: 3.5, mem: 400 });
+        // Equal memory: by name.
+        assert_eq!((g[1].name.as_str(), g[2].name.as_str()), ("a.exe", "code.exe"));
+        assert!(group_by_name(&[]).is_empty());
+        let huge = vec![pr(1, "x", 0.0, u64::MAX), pr(2, "x", 0.0, 5)];
+        assert_eq!(group_by_name(&huge)[0].mem, u64::MAX);
     }
 
     #[test]
