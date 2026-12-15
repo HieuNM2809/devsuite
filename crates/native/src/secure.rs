@@ -633,8 +633,9 @@ fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str) {
 
 // ---------- Backup ----------
 
-/// Settings files copied as they are, relative to the data folder.
-const FILES: [&str; 18] = ["native.json", "native-themes.json", "native-tb-cheat.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json", "native-linux.json", "native-linux-snippets.json", "native-toolbox.json", "native-tb-notes.json", "native-tb-snippets.json", "native-tb-color.json", "native-tb-time.json", "native-tb-encode.json", "native-tb-regex.json", "native-db-saved.json"];
+/// Settings files copied as they are, relative to the data folder. Gõ Việt's file is safe here:
+/// main.rs applies a pending restore before Gõ Việt reads its settings.
+const FILES: [&str; 19] = ["native.json", "native-themes.json", "native-vietkey.json", "native-tb-cheat.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json", "native-linux.json", "native-linux-snippets.json", "native-toolbox.json", "native-tb-notes.json", "native-tb-snippets.json", "native-tb-color.json", "native-tb-time.json", "native-tb-encode.json", "native-tb-regex.json", "native-db-saved.json"];
 /// Linux hosts in the data folder (each host's `secret` is a DPAPI blob of this PC).
 const HOSTS: &str = "linux/hosts.json";
 /// The same list in a backup, without secrets, under another name: an older DevSuite copies
