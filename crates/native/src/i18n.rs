@@ -8106,6 +8106,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đến commit HEAD", "Go to the HEAD commit"),
             ("Đến commit HEAD (Ctrl+Shift+H). Xoá bộ lọc nếu đang lọc.", "Go to the HEAD commit (Ctrl+Shift+H). Clears the filter if one is set."),
             ("Còn file xung đột: giải quyết và stage chúng trước", "Files still in conflict: resolve and stage them first"),
+            ("… còn {n} mục nữa: lọc {path}[{TREE_CAP}:] để xem", "… {n} more: filter {path}[{TREE_CAP}:] to see them"),
+            ("… còn {n} mục nữa (dùng bộ lọc để xem)", "… {n} more (use the filter to see them)"),
+            ("[{inner}] chưa được hỗ trợ: dùng [0], [-1], [*], [0:5], [0,2] hoặc ['name']", "[{inner}] is not supported: use [0], [-1], [*], [0:5], [0,2] or ['name']"),
+            ("Tệp Hoppscotch không có request nào để nhập", "The Hoppscotch file has no request to import"),
         ])
     })
 }
