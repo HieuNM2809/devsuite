@@ -58,7 +58,133 @@ const BASE_CONFIG: &[&str] = &[
     "protocol.ext.allow=never",
 ];
 
+/// Most stdout one git run may produce (a `log -p` of a huge history, `cat-file` of a big
+/// blob); past it the process is killed instead of filling memory.
+pub const MAX_STDOUT: usize = 256 << 20;
+/// Stderr is kept up to this size (the rest is read and dropped so git never blocks on it).
+const MAX_STDERR: usize = 1 << 20;
+
+/// Bytes that are not valid UTF-8 are carried in a string as U+F780..U+F7FF (U+F700 + byte),
+/// and turned back into the same bytes when the string is sent to git again
+/// ([`encode_lossless`]). So a hunk of a file in a legacy 8-bit encoding (TCVN3, VNI,
+/// Windows-1252…) shown by `/git/diff` can be staged byte-exact with `git apply`, where
+/// U+FFFD replacement characters made the patch fail or, for added lines, wrote U+FFFD into
+/// the index. Real characters in that private-use range are carried as escaped bytes too, so
+/// the round trip is exact for every input.
+const ESC_BASE: u32 = 0xF700;
+
+fn is_escape(c: char) -> bool {
+    (ESC_BASE + 0x80..=ESC_BASE + 0xFF).contains(&(c as u32))
+}
+
+fn push_escaped(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(char::from_u32(ESC_BASE + b as u32).unwrap_or('\u{FFFD}'));
+    }
+}
+
+fn push_valid(out: &mut String, s: &str) {
+    if !s.contains(is_escape) {
+        out.push_str(s);
+        return;
+    }
+    for c in s.chars() {
+        if is_escape(c) {
+            push_escaped(out, c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// Git output as a string without losing bytes that are not UTF-8 (see [`ESC_BASE`]).
+pub fn decode_lossless(bytes: Vec<u8>) -> String {
+    let b = match String::from_utf8(bytes) {
+        Ok(s) if !s.contains(is_escape) => return s,
+        Ok(s) => s.into_bytes(),
+        Err(e) => e.into_bytes(),
+    };
+    let mut out = String::with_capacity(b.len() + 16);
+    let mut rest: &[u8] = &b;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                push_valid(&mut out, s);
+                break;
+            }
+            Err(e) => {
+                let (good, bad) = rest.split_at(e.valid_up_to());
+                push_valid(&mut out, std::str::from_utf8(good).unwrap_or_default());
+                let n = e.error_len().unwrap_or(bad.len()).max(1);
+                push_escaped(&mut out, &bad[..n]);
+                rest = &bad[n..];
+            }
+        }
+    }
+    out
+}
+
+/// The bytes a string from [`decode_lossless`] came from (UTF-8 for everything else).
+pub fn encode_lossless(s: &str) -> Vec<u8> {
+    if !s.contains(is_escape) {
+        return s.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if is_escape(c) {
+            out.push((c as u32 - ESC_BASE) as u8);
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    out
+}
+
+/// Reads `r` to the end, keeping at most `max` bytes. Returns the bytes and whether there was
+/// more. With `drain` the rest is read and dropped; without it reading stops at the limit.
+fn read_capped(r: &mut impl std::io::Read, max: usize, drain: bool) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut over = false;
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = max.saturating_sub(out.len());
+                out.extend_from_slice(&buf[..n.min(room)]);
+                if n > room {
+                    over = true;
+                    if !drain {
+                        break;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    (out, over)
+}
+
+/// Raw result of one git run, for callers that need the bytes.
+pub struct RawOut {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    /// stdout passed `max_stdout`: git was killed and `stdout` holds the first bytes only.
+    pub truncated: bool,
+}
+
 pub fn run_git(repo: &str, args: &[String], input: Option<&str>) -> std::io::Result<Out> {
+    let o = run_git_raw(repo, args, input, MAX_STDOUT)?;
+    if o.truncated {
+        return Err(std::io::Error::other(format!("git output is larger than {} MiB", MAX_STDOUT >> 20)));
+    }
+    Ok(Out { code: o.code, stdout: decode_lossless(o.stdout), stderr: o.stderr })
+}
+
+/// [`run_git`] with the bytes of stdout, cut at `max_stdout` (git is then killed).
+pub fn run_git_raw(repo: &str, args: &[String], input: Option<&str>, max_stdout: usize) -> std::io::Result<RawOut> {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo);
     for c in BASE_CONFIG {
@@ -74,6 +200,9 @@ pub fn run_git(repo: &str, args: &[String], input: Option<&str>) -> std::io::Res
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
         .env("GIT_EDITOR", "true")
+        // `rebase -i` would otherwise start the user's `sequence.editor` (e.g. `code --wait`)
+        // with no window and wait for it forever.
+        .env("GIT_SEQUENCE_EDITOR", "true")
         // `repo` decides the repository, not variables inherited from a parent git process.
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -88,16 +217,27 @@ pub fn run_git(repo: &str, args: &[String], input: Option<&str>) -> std::io::Res
     }
     let mut child = cmd.spawn()?;
     if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
-        let data = data.to_string();
+        let data = encode_lossless(data);
         std::thread::spawn(move || {
-            let _ = stdin.write_all(data.as_bytes());
+            let _ = stdin.write_all(&data);
         });
     }
-    let o = child.wait_with_output()?;
-    Ok(Out {
-        code: o.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    let mut err_pipe = child.stderr.take();
+    let err_reader = std::thread::spawn(move || err_pipe.as_mut().map(|p| read_capped(p, MAX_STDERR, true).0).unwrap_or_default());
+    let (stdout, truncated) = match child.stdout.take() {
+        Some(mut p) => read_capped(&mut p, max_stdout, false),
+        None => (Vec::new(), false),
+    };
+    if truncated {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(RawOut {
+        code: if truncated { -1 } else { status.code().unwrap_or(-1) },
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        truncated,
     })
 }
 
@@ -751,6 +891,35 @@ mod tests {
         assert_eq!(harden_exec(v(&["diff", "HEAD"])), v(&["diff", "--no-ext-diff", "HEAD"]));
         assert_eq!(harden_exec(v(&["--no-pager", "log", "-p"])), v(&["--no-pager", "log", "--no-ext-diff", "-p"]));
         assert_eq!(harden_exec(v(&["status"])), v(&["status"]));
+    }
+
+    #[test]
+    fn output_round_trips_bytes() {
+        // Valid UTF-8 is passed through untouched.
+        assert_eq!(decode_lossless("Tiếng Việt\n".as_bytes().to_vec()), "Tiếng Việt\n");
+        // Windows-1252 / TCVN3 bytes and a cut UTF-8 sequence survive the trip.
+        for bytes in [
+            &b"caf\xe9 \xff\xfe\n+line \xc3"[..],
+            b"\xe1\xba",
+            b"ok",
+            b"",
+            "\u{F7A0} real private-use char".as_bytes(),
+            b"\xef\x9e\xa0\x80",
+        ] {
+            let s = decode_lossless(bytes.to_vec());
+            assert_eq!(encode_lossless(&s), bytes, "{s:?}");
+        }
+        let s = decode_lossless(b"caf\xe9".to_vec());
+        assert_eq!(s, "caf\u{F7E9}");
+        assert_eq!(encode_lossless("plain é"), "plain é".as_bytes());
+    }
+
+    #[test]
+    fn capped_reads() {
+        let (b, over) = read_capped(&mut &b"0123456789"[..], 4, true);
+        assert_eq!((b.as_slice(), over), (&b"0123"[..], true));
+        let (b, over) = read_capped(&mut &b"0123"[..], 4, false);
+        assert_eq!((b.as_slice(), over), (&b"0123"[..], false));
     }
 
     #[test]

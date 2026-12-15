@@ -50,6 +50,15 @@ fn git_any(repo: &str, args: Vec<String>) -> (i32, String) {
     }
 }
 
+/// Most commits one log / history request asks for (a client `limit` of `usize::MAX` used to
+/// overflow `limit + 1`).
+const MAX_ROWS: usize = 200_000;
+
+/// A full object id: 40 hex digits (SHA-1) or 64 (SHA-256 repositories).
+fn is_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 // ================================================================== status
 
 #[derive(Serialize, Default)]
@@ -341,7 +350,8 @@ async fn snapshot(Json(r): Json<SnapReq>) -> Response {
     blocking(move || {
         let repo = r.repo.as_str();
         let mut log_args = s(&["log", "--date-order", "-n"]);
-        log_args.push((r.limit + 1).to_string());
+        let limit = r.limit.clamp(1, MAX_ROWS);
+        log_args.push((limit + 1).to_string());
         log_args.push(LOG_FORMAT.into());
         if r.all {
             log_args.extend(s(&["--branches", "--remotes", "--tags"]));
@@ -370,8 +380,8 @@ async fn snapshot(Json(r): Json<SnapReq>) -> Response {
         let status = parse_status(&st?);
         let refs = parse_refs(&refs, &stash, &remotes);
         let mut commits = if log.0 == 0 { parse_log(&log.1) } else { Vec::new() };
-        let more = commits.len() > r.limit;
-        commits.truncate(r.limit);
+        let more = commits.len() > limit;
+        commits.truncate(limit);
         let count = commits.len();
         let mut rows = Vec::with_capacity(commits.len() + 1);
         let n = status.staged.len() + status.unstaged.len();
@@ -413,7 +423,7 @@ fn parse_name_status(out: &str) -> Vec<ChangedFile> {
     let mut i = 0;
     while i < t.len() {
         let code = t[i].trim();
-        if code.is_empty() || (code.len() == 40 && code.bytes().all(|b| b.is_ascii_hexdigit())) {
+        if code.is_empty() || is_oid(code) {
             i += 1;
             continue;
         }
@@ -665,7 +675,7 @@ async fn blame(Json(r): Json<BlameReq>) -> Response {
                 }
             } else if cur.is_none() {
                 let sha = l.split(' ').next().unwrap_or("");
-                if sha.len() == 40 {
+                if is_oid(sha) {
                     let n = commits.len();
                     let i = *index.entry(sha.to_string()).or_insert_with(|| {
                         commits.push(BlameCommit { sha: sha.into(), ..Default::default() });
@@ -710,7 +720,7 @@ async fn history(Json(r): Json<HistReq>) -> Response {
             "-M".into(),
             "--name-status".into(),
             "-n".into(),
-            r.limit.to_string(),
+            r.limit.clamp(1, MAX_ROWS).to_string(),
             "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s".into(),
             "--".into(),
             r.path.clone(),
@@ -975,17 +985,22 @@ async fn show_file(Json(r): Json<ShowReq>) -> Response {
         let rev = r.rev.trim().trim_end_matches(':');
         rev_arg(rev)?;
         let spec = format!("{rev}:{}", r.path.replace('\\', "/"));
-        let o = run_git(&r.repo, &["show".to_string(), spec], None).map_err(|e| format!("cannot run git: {e}"))?;
+        // Read at most LIMIT + 1 bytes: a huge blob is not loaded whole just to be refused.
+        let o = crate::git::run_git_raw(&r.repo, &["show".to_string(), spec.clone()], None, LIMIT + 1).map_err(|e| format!("cannot run git: {e}"))?;
+        if o.truncated {
+            let size = git_ok(&r.repo, vec!["cat-file".into(), "-s".into(), spec]).ok().and_then(|s| s.trim().parse::<u64>().ok());
+            return Ok(json!({ "missing": false, "binary": false, "tooLarge": true, "content": "", "size": size }));
+        }
         if o.code != 0 {
             return Ok(json!({ "missing": true, "binary": false, "content": "" }));
         }
-        if o.stdout.as_bytes().iter().take(8000).any(|&b| b == 0) {
+        if o.stdout.iter().take(8000).any(|&b| b == 0) {
             return Ok(json!({ "missing": false, "binary": true, "content": "", "size": o.stdout.len() }));
         }
-        if o.stdout.len() > LIMIT {
-            return Ok(json!({ "missing": false, "binary": false, "tooLarge": true, "content": "", "size": o.stdout.len() }));
-        }
-        Ok(json!({ "missing": false, "binary": false, "content": o.stdout, "size": o.stdout.len() }))
+        // Shown next to the working file as the editor read it, so invalid bytes are U+FFFD
+        // here (not the escapes `run_git` uses for patches).
+        let size = o.stdout.len();
+        Ok(json!({ "missing": false, "binary": false, "content": String::from_utf8_lossy(&o.stdout), "size": size }))
     })
     .await
 }
@@ -1080,6 +1095,18 @@ mod tests {
         assert!(rev_arg("").is_ok());
         assert!(rev_arg("--output=/tmp/x").is_err());
         assert!(rev_arg(" -p").is_err());
+    }
+
+    #[test]
+    fn sha256_ids() {
+        assert!(is_oid(&"a".repeat(40)));
+        assert!(is_oid(&"0f".repeat(32)));
+        assert!(!is_oid(&"g".repeat(40)));
+        assert!(!is_oid("abc"));
+        let id = "1".repeat(64);
+        let files = parse_name_status(&format!("{id}\0M\0a.txt\0"));
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "a.txt");
     }
 
     #[test]

@@ -74,10 +74,7 @@ mod imp {
     /// places its dialogs relative to the screen, not to it; one can end up off the visible area
     /// while Arke greys itself out waiting for it. Bring such pop-ups over the docked area.
     pub fn tick() {
-        let g = match DOCK.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
+        let g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(d) = g.as_ref() else { return };
         unsafe {
             let h = d.hwnd as HWND;
@@ -90,7 +87,7 @@ mod imp {
             GetWindowThreadProcessId(h, &mut pid);
             let mut f = Pops { pid, skip: d.hwnd, out: Vec::new() };
             EnumWindows(Some(pops_cb), &mut f as *mut Pops as LPARAM);
-            let mut moved = MOVED.lock().unwrap();
+            let mut moved = MOVED.lock().unwrap_or_else(|e| e.into_inner());
             moved.retain(|w| IsWindow(*w as HWND) != 0);
             for (w, rc) in f.out {
                 if moved.contains(&w) {
@@ -133,7 +130,7 @@ mod imp {
     }
 
     pub fn dock(exe: &Path, r: &DockReq) -> Result<Value, String> {
-        let mut g = DOCK.lock().unwrap();
+        let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Forget an Arke window the user closed (its close button) or that crashed.
         if g.as_ref().is_some_and(|d| unsafe { IsWindow(d.hwnd as HWND) } == 0) {
             if let Some(mut c) = g.take().and_then(|d| d.child) {
@@ -188,10 +185,11 @@ mod imp {
 
     /// DevSuite is closing: give Arke's window back before the DevSuite window goes away.
     pub fn shutdown() {
-        if let Ok(mut g) = DOCK.lock() {
-            if let Some(d) = g.take() {
-                undock(d, true);
-            }
+        // Even when a panic elsewhere poisoned the lock: an Arke window left inside a closing DevSuite
+        // window is lost (Arke keeps running with nothing on screen).
+        let mut g = DOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = g.take() {
+            undock(d, true);
         }
     }
 

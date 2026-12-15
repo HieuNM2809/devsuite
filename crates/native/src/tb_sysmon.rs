@@ -387,6 +387,15 @@ pub enum PortSort {
     Remote,
 }
 
+/// The sort the ports table uses: the remote and state columns exist only when every connection
+/// is shown, so a saved sort on them falls back to the port in the "Đang nghe" view.
+pub fn shown_port_sort(by: PortSort, all: bool) -> PortSort {
+    match by {
+        PortSort::Remote | PortSort::State if !all => PortSort::Port,
+        o => o,
+    }
+}
+
 /// The PID a search names with `pid:1234` (or `pid 1234`), any case.
 pub fn pid_query(q: &str) -> Option<u32> {
     let q = q.trim();
@@ -1806,7 +1815,8 @@ impl State {
                             } else {
                                 tf(format!("Mỗi 5 giây khi cửa sổ không được chọn · {} ms", s.took_ms))
                             };
-                            ui.label(RichText::new(txt).size(11.5).color(p.fg3)).on_hover_text(t("Thời gian của lần đo gần nhất. Chỉ đo khi trang này đang mở."));
+                            // Truncated: the unfocused text is long and must not run under the tabs.
+                            ui.add(egui::Label::new(RichText::new(txt).size(11.5).color(p.fg3)).truncate()).on_hover_text(t("Thời gian của lần đo gần nhất. Chỉ đo khi trang này đang mở."));
                         }
                     }
                 });
@@ -2255,7 +2265,10 @@ impl State {
             })
             .filter(|x| port_matches(x, &q))
             .collect();
-        sort_ports(&mut rows, self.port_sort, self.port_desc);
+        // The remote and state columns are only shown in "Mọi kết nối".
+        let all = self.port_view == PortView::All;
+        let by = shown_port_sort(self.port_sort, all);
+        sort_ports(&mut rows, by, self.port_desc);
         let search_id = egui::Id::NULL.with("sysmon-port-search");
         ui.horizontal_wrapped(|ui| {
             let w = (ui.available_width() - 420.0).clamp(160.0, 300.0);
@@ -2347,22 +2360,23 @@ impl State {
                 kit::empty_state(ui, p, "search", title, help, |_| {});
             }
         } else {
-            let all = self.port_view == PortView::All;
-            let (by, desc) = (self.port_sort, self.port_desc);
+            let desc = self.port_desc;
             let mut sort_click = None;
             let mut menu: Option<(u32, MenuAct)> = None;
             let mut copy: Option<String> = None;
             let mut browse: Option<String> = None;
+            // Narrower address columns below ~760 px so the process name keeps its room.
+            let wide = ui.available_width() >= 760.0;
             let mut tb = TableBuilder::new(ui)
-                .id_salt("sysmon-ports")
+                .id_salt(("sysmon-ports", wide))
                 .striped(true)
                 .sense(egui::Sense::click())
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::exact(62.0))
-                .column(Column::initial(150.0).at_least(80.0).resizable(true).clip(true))
+                .column(Column::initial(if wide { 150.0 } else { 104.0 }).at_least(80.0).resizable(true).clip(true))
                 .column(Column::exact(64.0));
             if all {
-                tb = tb.column(Column::initial(170.0).at_least(80.0).resizable(true).clip(true)).column(Column::exact(104.0));
+                tb = tb.column(Column::initial(if wide { 170.0 } else { 120.0 }).at_least(80.0).resizable(true).clip(true)).column(Column::exact(if wide { 104.0 } else { 92.0 }));
             }
             tb = tb.column(Column::exact(70.0)).column(Column::remainder().at_least(80.0).clip(true));
             tb.header(28.0, |mut h| {
@@ -2456,7 +2470,8 @@ impl State {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
             if let Some(k) = sort_click {
-                if k == self.port_sort {
+                if k == by {
+                    self.port_sort = k;
                     self.port_desc = !self.port_desc;
                 } else {
                     self.port_sort = k;
@@ -3205,6 +3220,28 @@ mod tests {
         sort_ports(&mut v, PortSort::Remote, false);
         // No remote first, then by address value.
         assert_eq!(v.iter().map(|x| x.pid).collect::<Vec<_>>(), [3, 2, 1]);
+    }
+
+    #[test]
+    fn listen_view_falls_back_from_hidden_sort_columns() {
+        assert_eq!(shown_port_sort(PortSort::Remote, false), PortSort::Port);
+        assert_eq!(shown_port_sort(PortSort::State, false), PortSort::Port);
+        assert_eq!(shown_port_sort(PortSort::Remote, true), PortSort::Remote);
+        assert_eq!(shown_port_sort(PortSort::State, true), PortSort::State);
+        for k in [PortSort::Proto, PortSort::Addr, PortSort::Port, PortSort::Pid, PortSort::Name] {
+            assert_eq!(shown_port_sort(k, false), k);
+        }
+    }
+
+    #[test]
+    fn pid_query_is_safe_on_vietnamese_text() {
+        // Multi-byte letters around byte 3 must not panic the prefix check.
+        for q in ["đ", "đi", "pí:1", "ổ cứng", "píd:1", "tiến trình"] {
+            assert_eq!(pid_query(q), None, "{q}");
+            let x = pr(1, "a.exe", 0.0, 0);
+            let _ = proc_matches(&x, q);
+            let _ = port_matches(&po(Proto::Tcp, 80, 1, "a.exe", 2), q);
+        }
     }
 
     #[test]

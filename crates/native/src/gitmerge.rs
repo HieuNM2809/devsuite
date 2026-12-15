@@ -68,6 +68,9 @@ pub struct Merge {
     lines: Vec<usize>,
     /// Select the next marker line in the result editor on the next frame (F8 on that tab).
     jump: bool,
+    /// "<<<<<<<" lines of a block that never closes (kept as common text by `parse`): still
+    /// unresolved, so saving stays blocked until they are fixed by hand.
+    stray: usize,
 }
 
 /// The picks (and a hand-edited result they replaced) before one change.
@@ -209,7 +212,16 @@ fn own_marks(segs: &[Seg]) -> [usize; 4] {
             }
         }
     }
-    marker_kinds(&all)
+    let mut k = marker_kinds(&all);
+    // An opening marker in the common text is an unclosed block, not the file's own line.
+    k[0] = k[0].saturating_sub(stray_opens(segs));
+    k
+}
+
+/// Opening markers left in the common text: `parse` keeps a block that never closes as it was,
+/// and any other "<<<<<<<" outside a block would have opened one.
+fn stray_opens(segs: &[Seg]) -> usize {
+    segs.iter().map(|s| if let Seg::Same(t) = s { t.lines().filter(|l| marker(l, MARKERS[0])).count() } else { 0 }).sum()
 }
 
 /// Reads a conflicted file as text: refuses binary files (a NUL byte, as git decides) and text
@@ -416,7 +428,8 @@ impl Merge {
         let result = build(&segs);
         let base_marks = own_marks(&segs);
         let lines = conflict_lines(&segs);
-        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false }
+        let stray = stray_opens(&segs);
+        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false, stray }
     }
 
     /// The picks now, with the result text when it was edited by hand.
@@ -467,6 +480,11 @@ impl Merge {
         }
         self.cur = s.cur;
         self.scroll = true;
+    }
+
+    /// Conflict `i` has a line-by-line merge to take.
+    fn can_auto(&self, i: usize) -> bool {
+        self.segs.iter().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i).is_some_and(|s| matches!(s, Seg::Conflict { merged: Some(_), .. }))
     }
 
     /// Open conflicts that merge cleanly line by line (see `auto_merge`).
@@ -539,12 +557,13 @@ impl Merge {
         (picks.iter().filter(|p| **p != Pick::None).count(), picks.len())
     }
 
-    /// Conflicts not resolved yet: unpicked ones, or the marked blocks left in a hand-edited result.
+    /// Conflicts not resolved yet: unpicked ones (and unclosed blocks), or the marked blocks left
+    /// in a hand-edited result.
     fn remaining(&self) -> usize {
         if self.manual {
             markers_beyond(&self.result, &self.base_marks)
         } else {
-            self.picks().iter().filter(|p| **p == Pick::None).count()
+            self.picks().iter().filter(|p| **p == Pick::None).count() + self.stray
         }
     }
 
@@ -651,7 +670,7 @@ fn push_capped(stack: &mut Vec<Snap>, s: Snap) {
 const PICK_KEYS: [(egui::Key, Pick); 4] = [(egui::Key::Num1, Pick::Ours), (egui::Key::Num2, Pick::Theirs), (egui::Key::Num3, Pick::Both), (egui::Key::Num4, Pick::BothRev)];
 
 /// The editor's shortcuts: (keys, what they do).
-fn key_help() -> [(&'static str, &'static str); 8] {
+fn key_help() -> [(&'static str, &'static str); 9] {
     [
         ("F7 / Alt+↓", crate::i18n::t("Xung đột sau")),
         ("Shift+F7 / Alt+↑", crate::i18n::t("Xung đột trước")),
@@ -660,6 +679,7 @@ fn key_help() -> [(&'static str, &'static str); 8] {
         ("Ctrl+Y / Ctrl+Shift+Z", crate::i18n::t("Làm lại lựa chọn vừa hoàn tác")),
         ("Alt+1 / Alt+2", crate::i18n::t("Lấy của mình / của họ cho xung đột đang chọn")),
         ("Alt+3 / Alt+4", crate::i18n::t("Lấy cả hai (mình trước / họ trước)")),
+        ("Alt+5", crate::i18n::t("Tự gộp xung đột đang chọn (khi hai bên sửa các dòng khác nhau)")),
         ("Ctrl+S", crate::i18n::t("Lưu & đánh dấu đã giải quyết")),
     ]
 }
@@ -720,10 +740,20 @@ fn pick_w(ui: &egui::Ui, label: &str) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font, Color32::WHITE).size().x) + 22.0
 }
 
+/// A side's colour for text: as is on a dark background, deepened towards the text colour on a
+/// light one (amber, green and teal on white are too faint to read at 11–12 px).
+fn ink(p: &Palette, c: Color32) -> Color32 {
+    if p.dark {
+        c
+    } else {
+        kit::mix(c, p.fg, 0.35)
+    }
+}
+
 /// A small rounded label: text on a tint of `color`.
-fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, color: Color32) -> egui::Response {
     egui::Frame::new().fill(color.gamma_multiply(0.16)).corner_radius(9).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(11.5).color(color).family(crate::theme::semibold()));
+        ui.label(RichText::new(text).size(11.5).color(ink(p, color)).family(crate::theme::semibold()));
     }).response
 }
 
@@ -943,6 +973,16 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                 let r = m.request(Ask::One(cur, pk));
                 out = out.or(r);
             }
+            // Alt+5: the current conflict's line-by-line merge, when it has one.
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Num5)) {
+                let cur = m.cur.min(total - 1);
+                if m.can_auto(cur) {
+                    let r = m.request(Ask::One(cur, Pick::Auto));
+                    out = out.or(r);
+                } else {
+                    kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Xung đột này không tự gộp được: hai bên sửa cùng dòng"));
+                }
+            }
         }
     }
     // Ctrl+S saves when saving is allowed.
@@ -1024,9 +1064,9 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             }
             ui.add_space(6.0);
             if remaining == 0 {
-                chip(ui, crate::i18n::t("Đã giải quyết hết"), OURS);
+                chip(ui, p, crate::i18n::t("Đã giải quyết hết"), OURS);
             } else {
-                chip(ui, &crate::i18n::tf(format!("Còn {remaining} xung đột")), AMBER);
+                chip(ui, p, &crate::i18n::tf(format!("Còn {remaining} xung đột")), AMBER);
             }
             if !m.manual {
                 ui.label(RichText::new(crate::i18n::tf(format!("{done}/{total} đã chọn"))).size(12.0).color(p.fg3));
@@ -1034,7 +1074,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         }
         if m.manual {
             let hint = crate::i18n::t("chọn lại ở tab Xung đột sẽ hỏi trước khi ghi đè");
-            let r = chip(ui, crate::i18n::t("Đã sửa tay"), p.accent);
+            let r = chip(ui, p, crate::i18n::t("Đã sửa tay"), p.accent);
             if row_wide {
                 ui.label(RichText::new(hint).size(12.0).color(p.fg3));
             } else {
@@ -1088,6 +1128,23 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         });
         return out;
     }
+    if total == 0 && m.stray > 0 {
+        // Saving is blocked: say why and where to fix it.
+        let mut fix = false;
+        kit::empty_state(
+            ui,
+            p,
+            "merge",
+            RichText::new(crate::i18n::t("Có khối xung đột không đóng")).family(crate::theme::semibold()).size(15.0),
+            crate::i18n::t("File có dòng <<<<<<< nhưng thiếu ======= hoặc >>>>>>> nên không tách được hai bên. Sửa tay ở tab Kết quả (F8 tìm dấu xung đột), rồi lưu."),
+            |ui| fix = kit::btn(ui, p, "", crate::i18n::t("Mở tab Kết quả")).clicked(),
+        );
+        if fix {
+            m.result_tab = true;
+            m.jump = true;
+        }
+        return out;
+    }
     if total == 0 {
         kit::empty_state(
             ui,
@@ -1135,7 +1192,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(RichText::new(crate::i18n::tf(format!("Xung đột {}/{total}", i + 1))).family(crate::theme::semibold()));
-                            chip(ui, pick_label(*pick), pick_color(*pick));
+                            chip(ui, p, pick_label(*pick), pick_color(*pick));
                             if let Some(l) = m.lines.get(i) {
                                 ui.label(RichText::new(crate::i18n::tf(format!("dòng {l}"))).size(12.0).color(p.fg3)).on_hover_text(crate::i18n::t("Dòng bắt đầu xung đột trong file lúc mở"));
                             }
@@ -1169,7 +1226,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new("●").size(11.0).color(c));
-                                let r = ui.label(RichText::new(title).size(12.0).color(c).family(crate::theme::semibold()));
+                                let r = ui.label(RichText::new(title).size(12.0).color(ink(p, c)).family(crate::theme::semibold()));
                                 if marks.contains(&true) {
                                     r.on_hover_text(legend);
                                 }
@@ -1203,7 +1260,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                         }
                         if let (Pick::Auto, Some(t)) = (*pick, merged) {
                             ui.add_space(4.0);
-                            ui.label(RichText::new(crate::i18n::t("Kết quả tự gộp")).size(12.0).color(AUTO).family(crate::theme::semibold()));
+                            ui.label(RichText::new(crate::i18n::t("Kết quả tự gộp")).size(12.0).color(ink(p, AUTO)).family(crate::theme::semibold()));
                             code_block(ui, p, t, AUTO, true, &[]);
                         }
                         if let Some(b) = base {
@@ -1362,6 +1419,37 @@ mod tests {
         let s = parse(t);
         assert!(matches!(s.first(), Some(Seg::Conflict { .. })), "the closed block stays a conflict");
         assert_eq!(build(&s), t);
+    }
+
+    #[test]
+    fn an_unclosed_block_blocks_saving_until_fixed_by_hand() {
+        // Only an unclosed block: no conflict to pick, but not resolved either.
+        let mut m = Merge::from_text("f.txt", "a\n<<<<<<< HEAD\nours\n=======\ntheirs\n");
+        assert_eq!((m.counts().1, m.remaining()), (0, 1));
+        // Hand edit that keeps the opening line: still unresolved; dropping it resolves.
+        m.result = "a\n<<<<<<< HEAD\nours\n".into();
+        m.manual = true;
+        assert_eq!(m.remaining(), 1);
+        m.result = "a\nours\n".into();
+        assert_eq!(m.remaining(), 0);
+        // After a closed block: both count until picked.
+        let mut m = Merge::from_text("f.txt", "<<<<<<< HEAD\no\n=======\nt\n>>>>>>> x\nmid\n<<<<<<< HEAD\nrest\n");
+        assert_eq!(m.remaining(), 2);
+        m.set_one(0, Pick::Ours);
+        assert_eq!(m.remaining(), 1);
+        // A file with no markers at all stays saveable.
+        assert_eq!(Merge::from_text("f.txt", "plain\n").remaining(), 0);
+    }
+
+    #[test]
+    fn can_auto_only_where_a_line_merge_exists() {
+        // First block: same text on both sides (merges); second: different text, no base.
+        let t = "<<<<<<< HEAD\nx\n=======\nx\n>>>>>>> b\n<<<<<<< HEAD\no\n=======\nt\n>>>>>>> b\n";
+        let m = Merge::from_text("f.txt", t);
+        assert!(m.can_auto(0));
+        assert!(!m.can_auto(1));
+        assert!(!m.can_auto(9));
+        assert!(key_help().iter().any(|(k, _)| k.contains("Alt+5")));
     }
 
     #[test]

@@ -2788,14 +2788,28 @@ fn is_remote(url: &str) -> bool {
     scheme.len() >= 2 && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// The local file a `file://` URL names (`file:///C:/a%20b.md` → `C:/a b.md`).
+/// The local file a `file://` URL names (`file:///C:/a%20b.md` → `C:/a b.md`). None for a file on
+/// another machine (`file://server/share/…`, `file:////server/…`): a network path is never read
+/// by the preview (opening it would send the Windows login to that server).
 fn file_url(url: &str) -> Option<PathBuf> {
     let rest = url.get(..7).filter(|s| s.eq_ignore_ascii_case("file://")).map(|_| &url[7..])?;
-    let path = pct_decode(rest.split(['?', '#']).next().unwrap_or(rest));
-    let path = path.strip_prefix("localhost").filter(|r| r.starts_with('/')).map(str::to_string).unwrap_or(path);
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    // The host: empty or `localhost` only.
+    let (host, raw) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
+    // `file://C:/…` (one slash short) still names a drive.
+    let drive = host.len() == 2 && host.ends_with(':') && host.starts_with(|c: char| c.is_ascii_alphabetic());
+    if !(host.is_empty() || drive || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    let path = pct_decode(if drive { rest } else { raw });
     // `file:///C:/…`: the slash before a drive letter is not part of the path.
     let b = path.as_bytes();
     let path = if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' { path[1..].to_string() } else { path };
+    let sep = |c: char| c == '/' || c == '\\';
+    let mut cs = path.chars();
+    if cs.next().is_some_and(sep) && cs.next().is_some_and(sep) {
+        return None;
+    }
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
@@ -3586,5 +3600,10 @@ mod tests {
         assert_eq!(file_url("file:///home/u/x.md#top"), Some(PathBuf::from("/home/u/x.md")));
         assert_eq!(file_url("https://x"), None);
         assert_eq!(file_url("file://"), None);
+        assert_eq!(file_url("file://C:/x.md"), Some(PathBuf::from("C:/x.md")));
+        // Network paths are never read.
+        for u in ["file://server/share/x.png", "file:////server/share/x.png", "file:///%5C%5Cserver/x.png", "file://localhost//server/x", "file:///\\\\server\\x"] {
+            assert_eq!(file_url(u), None, "{u}");
+        }
     }
 }

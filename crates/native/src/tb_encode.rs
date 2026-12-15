@@ -1227,17 +1227,30 @@ fn hash_bytes(w: &str) -> Option<Vec<u8>> {
     if w.len() >= 8 && w.len() % 2 == 0 && w.chars().all(|c| c.is_ascii_hexdigit()) {
         return hex_decode(w).ok();
     }
+    // A hex digest with a typo is still a hex digest: 64 characters with one 'g' would otherwise
+    // decode as Base64 to 48 bytes and be reported as "the length of SHA-384".
+    if looks_hex(w) {
+        return None;
+    }
     b64_decode(w).ok().filter(|b| matches!(b.len(), 16 | 20 | 32 | 48 | 64))
+}
+
+/// Whether `w` is at least 8 characters, nine in ten of them hex digits: a hex hash, maybe with
+/// a typo. Base64 of a digest has a hex digit in about one character of three.
+fn looks_hex(w: &str) -> bool {
+    let hex = w.chars().filter(|c| c.is_ascii_hexdigit()).count();
+    w.len() >= 8 && hex * 10 >= w.chars().count() * 9
 }
 
 /// The bare hex of a pasted hash, lower case. It is the first word that is a hash in hex or
 /// Base64 (`sha256sum` prints "hash  name", PowerShell "SHA256  HASH  path", Content-MD5 is
-/// Base64), after any `algo:` / `algo=` prefix; failing that, the first word as typed.
+/// Base64), after any `algo:` / `algo=` prefix; failing that, the first word that looks like a
+/// mistyped hex hash, then the first word as typed.
 pub fn normalize_hash(s: &str) -> String {
     let words = || s.split_whitespace().map(strip_algo_prefix).filter(|w| !w.is_empty());
     match words().find_map(hash_bytes) {
         Some(b) => hex_encode(&b, false, false),
-        None => words().next().unwrap_or("").to_ascii_lowercase(),
+        None => words().find(|w| looks_hex(w)).or_else(|| words().next()).unwrap_or("").to_ascii_lowercase(),
     }
 }
 
@@ -2385,10 +2398,17 @@ impl State {
                 ui.horizontal(|ui| {
                     ui.set_min_height(30.0);
                     ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0));
-                    if !info.is_empty() {
-                        ui.label(RichText::new(info).size(11.5).color(p.fg3));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
+                    // Buttons first, then the counts in what is left: in a half-width pane
+                    // "12 345 ký tự · 12 345 byte" and three buttons do not fit, and the counts
+                    // are what may be cut short (the full text shows on hover).
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        buttons(ui);
+                        if !info.is_empty() {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(info).size(11.5).color(p.fg3)).truncate());
+                            });
+                        }
+                    });
                 });
                 ui.add_space(4.0);
                 body(ui, (height - 62.0).max(60.0));
@@ -3810,6 +3830,31 @@ mod tests {
         assert_eq!(compare("AAAAmDzST7DWlj99KOF/cg==", &hs), Cmp::Mismatch(Some(0)));
         assert_eq!(normalize_hash("md5=kAFQmDzST7DWlj99KOF/cg=="), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(compare("   ", &hs), Cmp::Empty);
+    }
+
+    #[test]
+    fn compare_mistyped_hex_is_not_base64() {
+        let hs = hash_all(b"abc");
+        // One wrong character in a SHA-256: 64 characters that also decode as Base64 (48 bytes).
+        let typo = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ag";
+        assert_eq!(compare(typo, &hs), Cmp::Mismatch(Some(2)));
+        assert_eq!(normalize_hash(&format!("SHA256  {typo}  C:\\abc.txt")), typo);
+        // One character missing: no hash has that length.
+        assert_eq!(compare(&typo[..63], &hs), Cmp::Mismatch(None));
+        // Real Base64 digests are still read as such.
+        assert_eq!(compare("kAFQmDzST7DWlj99KOF/cg==", &hs), Cmp::Match(0));
+        assert!(!looks_hex("kAFQmDzST7DWlj99KOF/cg=="));
+        assert!(looks_hex("DEADBEEF"));
+        assert!(!looks_hex("abc"));
+    }
+
+    #[test]
+    fn wrap_lines_edges() {
+        assert_eq!(wrap_lines("", 64), "");
+        assert_eq!(wrap_lines(&"A".repeat(64), 64), "A".repeat(64));
+        assert_eq!(wrap_lines(&"A".repeat(128), 64), format!("{}\n{}", "A".repeat(64), "A".repeat(64)));
+        // Not ASCII: left whole rather than cut inside a character.
+        assert_eq!(wrap_lines(&"é".repeat(40), 4), "é".repeat(40));
     }
 
     #[test]

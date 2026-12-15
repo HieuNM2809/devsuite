@@ -1238,21 +1238,22 @@ fn move_lines(code: &str, a: usize, b: usize, up: bool) -> Option<(String, usize
     if (up && first == 0) || (!up && last + 1 >= lines.len()) {
         return None;
     }
-    let shift = if up {
+    let tail_cr = lines.last().is_some_and(|l| l.ends_with('\r'));
+    let (lo, hi) = if up {
         let l = lines.remove(first - 1);
-        let n = l.chars().count() + 1;
         lines.insert(last, l);
-        -(n as isize)
+        (first - 1, last)
     } else {
         let l = lines.remove(last + 1);
-        let n = l.chars().count() + 1;
         lines.insert(first, l);
-        n as isize
+        (first, last + 1)
     };
-    // A selection ending at the start of the line moved past it may now point past the end.
-    let len = chars.len();
-    let at = |p: usize| ((p as isize + shift).max(0) as usize).min(len);
-    Some((lines.join("\n"), at(a), at(b)))
+    fix_crlf(&mut lines, code.contains("\r\n"), tail_cr, lo, hi);
+    // The selection keeps its line and column; one ending at the start of the line moved past
+    // it ends where that line now starts (or at the end of the text).
+    let (d, at) = (if up { -1isize } else { 1 }, |p: usize| starts.iter().rposition(|&s| s <= p).unwrap_or(0));
+    let pos = |p: usize| line_pos(&lines, (at(p) as isize + d) as usize, p - starts[at(p)]);
+    Some((lines.join("\n"), pos(a), pos(b)))
 }
 
 /// Shift+Alt+↓ / ↑: the lines chars `a..b` touch, copied below themselves; the selection goes
@@ -1263,11 +1264,42 @@ fn duplicate_lines(code: &str, a: usize, b: usize, down: bool) -> (String, usize
     let starts = line_starts(&chars);
     let (first, last) = touched_lines(&starts, a, b);
     let mut lines: Vec<String> = code.split('\n').map(str::to_string).collect();
+    let tail_cr = lines.last().is_some_and(|l| l.ends_with('\r'));
     let block: Vec<String> = lines[first..=last].to_vec();
-    let n: usize = block.iter().map(|l| l.chars().count() + 1).sum();
+    let k = block.len();
     lines.splice(last + 1..last + 1, block);
-    let shift = if down { n } else { 0 };
-    (lines.join("\n"), a + shift, b + shift)
+    fix_crlf(&mut lines, code.contains("\r\n"), tail_cr, first, last + k);
+    let d = if down { k } else { 0 };
+    let at = |p: usize| starts.iter().rposition(|&s| s <= p).unwrap_or(0);
+    let pos = |p: usize| line_pos(&lines, at(p) + d, p - starts[at(p)]);
+    (lines.join("\n"), pos(a), pos(b))
+}
+
+/// In a CRLF text, lines `lo..=hi` after a line command: those now in the middle end in `\r`
+/// and the one now last ends like the old last line did, so no line endings get mixed.
+fn fix_crlf(lines: &mut [String], crlf: bool, tail_cr: bool, lo: usize, hi: usize) {
+    if !crlf {
+        return;
+    }
+    let n = lines.len();
+    for (i, l) in lines.iter_mut().enumerate().take(hi + 1).skip(lo) {
+        let want = if i + 1 == n { tail_cr } else { true };
+        if want && !l.ends_with('\r') {
+            l.push('\r');
+        } else if !want && l.ends_with('\r') {
+            l.pop();
+        }
+    }
+}
+
+/// The char offset of `col` on line `line` of `lines` (clamped to the line's text, before any
+/// `\r`); past the last line, the end of the text.
+fn line_pos(lines: &[String], line: usize, col: usize) -> usize {
+    let start: usize = lines.iter().take(line).map(|l| l.chars().count() + 1).sum();
+    match lines.get(line) {
+        Some(l) => start + col.min(l.trim_end_matches('\r').chars().count()),
+        None => start.saturating_sub(1),
+    }
 }
 
 /// The scale `pixmap` really draws at: `scale`, made smaller when the picture would pass
@@ -1487,15 +1519,24 @@ impl Mermaid {
     pub fn new() -> Self {
         let saved: crate::theme::Kept<Saved> = load_json(&saved_path(), !shot_mode() && !cfg!(test));
         let (s, saved_blocked) = (saved.value, saved.blocked);
-        let code = if s.code.trim().is_empty() { tpl_text(&TEMPLATES[0]).to_string() } else { s.code };
+        // The open file as it is on disk now (None: no file, or one that cannot be read).
+        let file = match s.path.as_deref().map(|p| (std::fs::metadata(p).map(|m| m.len()), p)) {
+            Some((Ok(n), p)) if n <= OPEN_MAX_BYTES => std::fs::read_to_string(p).ok().map(|f| (f, mtime(p))),
+            _ => None,
+        };
+        // No text kept (a lost or cleared store): the open file's own text, else a sample. The
+        // sample must not count as an unsaved edit of the file, or Save would write it there.
+        let blank = s.code.trim().is_empty();
+        let code = match &file {
+            _ if !blank => s.code,
+            Some((f, _)) if !f.trim().is_empty() => f.clone(),
+            _ => tpl_text(&TEMPLATES[0]).to_string(),
+        };
         // The restored text may hold edits that were never saved to the open file: compare, so
         // they count as unsaved and later disk changes are noticed.
-        let (dirty, disk_mtime) = match s.path.as_deref().map(|p| (std::fs::metadata(p).map(|m| m.len()), p)) {
-            Some((Ok(n), p)) if n <= OPEN_MAX_BYTES => match std::fs::read_to_string(p) {
-                Ok(f) => (f != code, mtime(p)),
-                Err(_) => (false, None),
-            },
-            _ => (false, None),
+        let (dirty, disk_mtime) = match file {
+            Some((f, m)) => (!blank && f != code, m),
+            None => (false, None),
         };
         let restored = code.clone();
         let code = std::env::var("DEVSUITE_NATIVE_MERMAID").ok().and_then(|n| TEMPLATES.iter().find(|x| x.0.eq_ignore_ascii_case(&n)).map(|x| tpl_text(x).to_string())).unwrap_or(code);
@@ -3548,7 +3589,8 @@ impl Mermaid {
             } else {
                 (Color32::from_rgb(0xff, 0xeb, 0xe9), Color32::from_rgb(0xf5, 0xb5, 0xb0), Color32::from_rgb(0x82, 0x07, 0x1e))
             };
-            let mut jumped = false;
+            let (mut jumped, mut copy) = (false, false);
+            let narrow = r.width() < 420.0;
             let fr = egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut child, |ui| {
                 ui.set_width(r.width() - 24.0);
                 ui.horizontal(|ui| {
@@ -3571,21 +3613,27 @@ impl Mermaid {
                         if ui.add_enabled(!busy, egui::Button::new(RichText::new(if busy { t("AI đang sửa…") } else { t("Sửa bằng AI") }).size(12.0))).on_hover_text(t("Gửi mã và lỗi tới Claude để sửa")).clicked() {
                             self.ai_start(true);
                         }
-                        if ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
-                            ui.ctx().copy_text(e.clone());
-                            self.note(t("Đã copy thông báo lỗi"));
-                            jumped = true;
+                        // In a narrow preview the copy button moves into the opened banner.
+                        if !narrow && ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
+                            copy = true;
                         }
                         ui.add(egui::Label::new(RichText::new(e.lines().next().unwrap_or(&e)).monospace().size(12.0).color(text)).truncate());
                     });
                 });
                 if full {
-                    egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
+                    if narrow && ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
+                        copy = true;
+                    }
+                    egui::ScrollArea::vertical().max_height(if narrow { 74.0 } else { 100.0 }).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&e).monospace().size(11.5).color(text)).wrap());
                     });
                 }
             });
-            if fr.response.interact(egui::Sense::click()).on_hover_text(t("Bấm để xem đầy đủ")).clicked() && !jumped {
+            if copy {
+                ui.ctx().copy_text(e.clone());
+                self.note(t("Đã copy thông báo lỗi"));
+            }
+            if fr.response.interact(egui::Sense::click()).on_hover_text(t("Bấm để xem đầy đủ")).clicked() && !jumped && !copy {
                 self.error_open = !self.error_open;
             }
         }
@@ -5269,6 +5317,22 @@ mod tests {
         assert_eq!(duplicate_lines("a\nb", 0, 1, true), ("a\na\nb".to_string(), 2, 3));
         assert_eq!(duplicate_lines("a\nb", 0, 1, false), ("a\na\nb".to_string(), 0, 1));
         assert_eq!(duplicate_lines("", 0, 0, true), ("\n".to_string(), 1, 1));
+    }
+
+    #[test]
+    fn line_commands_keep_crlf_endings() {
+        // The last line (no line break) moved up gets one; the line now last loses its \r.
+        assert_eq!(move_lines("a\r\nb", 3, 3, true), Some(("b\r\na".to_string(), 0, 0)));
+        assert_eq!(move_lines("a\r\nb", 0, 1, false), Some(("b\r\na".to_string(), 3, 4)));
+        assert_eq!(move_lines("a\r\nb\r\nc", 0, 0, false), Some(("b\r\na\r\nc".to_string(), 3, 3)));
+        // A text ending in a line break keeps it.
+        assert_eq!(move_lines("a\r\nb\r\n", 3, 3, true), Some(("b\r\na\r\n".to_string(), 0, 0)));
+        assert_eq!(duplicate_lines("a\r\nb", 3, 4, true), ("a\r\nb\r\nb".to_string(), 6, 7));
+        assert_eq!(duplicate_lines("a\r\nb", 3, 4, false), ("a\r\nb\r\nb".to_string(), 3, 4));
+        // A cursor after the \r of a line that becomes last stays inside the text.
+        assert_eq!(move_lines("a\r\nb", 2, 2, false), Some(("b\r\na".to_string(), 4, 4)));
+        // LF text: unchanged behaviour, columns kept on non-ASCII lines.
+        assert_eq!(move_lines("Ưu\nđiểm", 5, 7, true), Some(("điểm\nƯu".to_string(), 2, 4)));
     }
 
     #[test]

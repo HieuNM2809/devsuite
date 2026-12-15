@@ -531,14 +531,22 @@ pub fn ptr_name(ip: IpAddr) -> String {
 
 // ---------- targets and ports ----------
 
+/// Where the "://" after a scheme starts, or None. A "://" further on, inside a path, query or
+/// user part ("a.com/?next=http://b"), does not make what comes before it a scheme.
+fn scheme_end(s: &str) -> Option<usize> {
+    let i = s.find("://")?;
+    if s[..i].contains(['/', '?', '#', '@', '\\']) { None } else { Some(i) }
+}
+
 /// Splits what was typed in a host field into a host and an optional port: drops a scheme, a
 /// path and user info, and reads "[v6]:port" / "host:port". A bare IPv6 address has no port.
 pub fn parse_target(s: &str) -> (String, Option<u16>) {
     let mut s = s.trim();
-    if let Some(i) = s.find("://") {
+    if let Some(i) = scheme_end(s) {
         s = &s[i + 3..];
     }
-    s = s.split(['/', '?', '#']).next().unwrap_or("");
+    // Browsers read "\" as "/" here, as parse_url does: "good.com\@evil.com" goes to good.com.
+    s = s.split(['/', '?', '#', '\\']).next().unwrap_or("");
     if let Some((_, h)) = s.rsplit_once('@') {
         s = h;
     }
@@ -1127,7 +1135,7 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
         }
     }
     let mut rest = s;
-    if let Some(i) = rest.find("://") {
+    if let Some(i) = scheme_end(rest) {
         let sc = &rest[..i];
         if sc.is_empty() || !sc.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !sc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
             let sc = clip(sc, 40);
@@ -1359,7 +1367,8 @@ pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
     let mut out: Vec<(Level, String)> = Vec::new();
     let host = u.host.as_str();
     if !u.user.is_empty() || u.has_password {
-        out.push((Level::Warn, tf(format!("Có phần \"{}@\" trước tên máy: trình duyệt sẽ tới {host}, không phải {}. Đây là mẹo hay gặp trong link lừa đảo.", u.user, u.user))));
+        let user = clip(&u.user, 60);
+        out.push((Level::Warn, tf(format!("Có phần \"{user}@\" trước tên máy: trình duyệt sẽ tới {host}, không phải {user}. Đây là mẹo hay gặp trong link lừa đảo."))));
     }
     if u.has_password {
         out.push((Level::Bad, t("URL chứa mật khẩu (user:pass@): ai thấy link cũng thấy mật khẩu").to_string()));
@@ -1416,11 +1425,13 @@ pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
                 out.push((Level::Bad, t("Có nhãn rỗng (hai dấu chấm liền nhau)").to_string()));
                 break;
             }
+            // A pasted label can be thousands of characters: the message shows its start only.
+            let shown = clip(l, 40);
             if l.len() > 63 {
-                out.push((Level::Bad, tf(format!("Nhãn \"{l}\" dài {} ký tự, tối đa 63", l.len()))));
+                out.push((Level::Bad, tf(format!("Nhãn \"{shown}\" dài {} ký tự, tối đa 63", l.len()))));
             }
             if l.starts_with('-') || l.ends_with('-') {
-                out.push((Level::Bad, tf(format!("Nhãn \"{l}\" không được bắt đầu hay kết thúc bằng dấu -"))));
+                out.push((Level::Bad, tf(format!("Nhãn \"{shown}\" không được bắt đầu hay kết thúc bằng dấu -"))));
             }
             if let Some(bad) = l.chars().find(|c| !(c.is_ascii_alphanumeric() || *c == '-' || *c == '_')) {
                 out.push((Level::Bad, tf(format!("Ký tự \"{bad}\" không hợp lệ trong tên máy"))));
@@ -2040,6 +2051,12 @@ fn copy(ctx: &egui::Context, text: impl Into<String>) {
 
 /// A label / value row with a copy button; the value is monospace and cut with "…" when narrow.
 fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, color: Option<Color32>) {
+    kv_with(ui, p, label, value, color, None);
+}
+
+/// [`kv`] with one more icon button after the copy button (icon, tooltip); true when it is clicked.
+fn kv_with(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, color: Option<Color32>, extra: Option<(&str, &str)>) -> bool {
+    let mut hit = false;
     ui.horizontal(|ui| {
         ui.set_min_height(26.0);
         let lw = (ui.available_width() * 0.34).clamp(88.0, 170.0);
@@ -2047,7 +2064,8 @@ fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, color: Option<Co
             ui.set_min_width(lw);
             ui.add(egui::Label::new(RichText::new(label).size(12.5).color(p.fg2)).truncate());
         });
-        let vw = (ui.available_width() - 32.0).max(40.0);
+        let buttons = if extra.is_some() { 64.0 } else { 32.0 };
+        let vw = (ui.available_width() - buttons).max(40.0);
         ui.allocate_ui_with_layout(egui::vec2(vw, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_width(vw);
             let r = ui.add(egui::Label::new(RichText::new(value).monospace().color(color.unwrap_or(p.fg))).truncate());
@@ -2056,7 +2074,11 @@ fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, color: Option<Co
         if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
             copy(ui.ctx(), value);
         }
+        if let Some((icon, tip)) = extra {
+            hit = kit::icon_btn(ui, p, icon, tip).clicked();
+        }
     });
+    hit
 }
 
 /// The detail rows of a network, (label, value), as the CIDR tab shows and copies them.
@@ -2654,6 +2676,7 @@ impl State {
             kit::empty_state(ui, p, "search", t("Tra địa chỉ IP của một tên miền"), t("Nhập tên miền rồi nhấn Enter; có thể dán cả URL."), |_| {});
             return;
         };
+        let mut open_cidr: Option<String> = None;
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 title(ui, &r.host);
@@ -2681,9 +2704,16 @@ impl State {
             for a in &r.addrs {
                 let kind = if a.is_ipv4() { "A" } else { "AAAA" };
                 let class = classify(*a);
-                kv(ui, p, &format!("{kind} · {}", class.label()), &a.to_string(), None);
+                if kv_with(ui, p, &format!("{kind} · {}", class.label()), &a.to_string(), None, Some(("calculator", t("Mở trong máy tính CIDR")))) {
+                    open_cidr = Some(a.to_string());
+                }
             }
         });
+        if let Some(c) = open_cidr {
+            push_recent(&mut self.s.recent_cidr, &c);
+            self.s.cidr = c;
+            self.s.tab = Tab::Cidr;
+        }
     }
 
     // ----- ports -----
@@ -3917,5 +3947,34 @@ mod tests {
         assert!(parse_ports(&"9".repeat(1000)).unwrap_err().chars().count() < 80);
         assert!(parse_url(&format!("http://a.com:{}", "x".repeat(1000))).unwrap_err().chars().count() < 80);
         assert!(parse_url(&format!("{}://a.com", "é".repeat(1000))).unwrap_err().chars().count() < 80);
+    }
+
+    #[test]
+    fn scheme_only_at_the_start() {
+        // A "://" inside the query or path used to be read as the end of a scheme: the whole
+        // link was refused ("'example.com/r?next=https' không phải scheme").
+        let u = parse_url("example.com/r?next=https://evil.com").unwrap();
+        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.path.as_str()), ("", "example.com", "/r"));
+        assert_eq!(u.query, vec![("next".into(), "https://evil.com".into())]);
+        let u = parse_url("a.com/go/http://b.com").unwrap();
+        assert_eq!((u.host.as_str(), u.path.as_str()), ("a.com", "/go/http://b.com"));
+        let u = parse_url("https://a.com/x#go=http://b.com").unwrap();
+        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.fragment.as_str()), ("https", "a.com", "go=http://b.com"));
+        assert_eq!(parse_target("example.com/?u=http://x"), ("example.com".into(), None));
+        assert_eq!(parse_target("user@host.com:22/?r=ssh://x"), ("host.com".into(), Some(22)));
+        assert_eq!(parse_target("good.com\\@evil.com"), ("good.com".into(), None));
+        assert_eq!(parse_target("https://good.com\\@evil.com:8443"), ("good.com".into(), None));
+        assert!(parse_url("1http://x").is_err());
+    }
+
+    #[test]
+    fn long_labels_and_users_are_clipped() {
+        let long = "a".repeat(5000);
+        let checks = url_checks(&parse_url(&format!("https://{long}.com/")).unwrap());
+        assert!(checks.iter().any(|c| c.0 == Level::Bad), "{checks:?}");
+        assert!(checks.iter().all(|c| c.1.chars().count() < 200), "{checks:?}");
+        let checks = url_checks(&parse_url(&format!("https://{long}@example.com/")).unwrap());
+        assert!(checks.iter().any(|c| c.0 == Level::Warn && c.1.contains("example.com")));
+        assert!(checks.iter().all(|c| c.1.chars().count() < 300), "{checks:?}");
     }
 }

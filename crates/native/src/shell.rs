@@ -146,7 +146,7 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Phím tắt")).size(18.0).family(theme::semibold()));
             ui.add_space(12.0);
-            let r = ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("shortcuts-q")).hint_text(t("Lọc…")).desired_width(220.0).min_size(egui::vec2(0.0, 24.0)));
+            let r = ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("shortcuts-q")).hint_text(t("Lọc…")).desired_width((ui.available_width() - 40.0).clamp(80.0, 220.0)).min_size(egui::vec2(0.0, 24.0)));
             // Typing filters straight away.
             if !r.has_focus() && !r.lost_focus() {
                 r.request_focus();
@@ -164,7 +164,9 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
                 kit::empty_state(ui, p, "keyboard", RichText::new(crate::i18n::tf(format!("Không có kết quả cho “{}”", q.trim()))).size(14.0).color(p.fg), t("Thử từ khác hoặc ngắn hơn. Gõ không dấu cũng được."), |_| {});
                 return;
             }
-            ui.columns(2, |cols| {
+            // One column in a narrow window: two would leave the texts a few letters each.
+            let n = if ui.available_width() >= 600.0 { 2 } else { 1 };
+            ui.columns(n, |cols| {
                 let mut h = [0.0f32; 2];
                 for (g, list) in SHORTCUTS {
                     let rows: Vec<&(&str, &str)> = list.iter().filter(|(k, w)| row_matches(&ql, g, k, w)).collect();
@@ -172,7 +174,7 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
                         continue;
                     }
                     // Fill the shorter column.
-                    let c = if h[0] <= h[1] { 0 } else { 1 };
+                    let c = if n == 2 && h[1] < h[0] { 1 } else { 0 };
                     h[c] += 30.0 + rows.len() as f32 * 26.0;
                     let ui = &mut cols[c];
                     ui.add_space(6.0);
@@ -247,6 +249,24 @@ fn note_matches(n: &kit::Note, kind: u8, q: &str) -> bool {
     (kind == 0 || kind == k) && (q.is_empty() || fold_text(&n.text).contains(q) || fold_text(&n.tool).contains(q))
 }
 
+/// How many notes there are of each filter kind: [all, errors, done, info].
+fn kind_counts(list: &[kit::Note]) -> [usize; 4] {
+    let mut c = [list.len(), 0, 0, 0];
+    for n in list {
+        c[match n.kind {
+            kit::Kind::Error => 1,
+            kit::Kind::Ok => 2,
+            kit::Kind::Info => 3,
+        }] += 1;
+    }
+    c
+}
+
+/// A filter segment's label with its count ("Lỗi 3"), or the bare label when there are none.
+fn seg_label(label: &str, n: usize) -> String {
+    if n == 0 { label.to_string() } else { format!("{label} {n}") }
+}
+
 /// The notes as plain text, one per line, oldest first (for the clipboard).
 fn notes_text(list: &[&kit::Note]) -> String {
     list.iter()
@@ -278,8 +298,12 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
     let filtered = view.kind != 0 || !ql.is_empty();
     let now = chrono::Local::now().timestamp();
     let screen = ctx.content_rect();
-    let h = (screen.height() - 40.0).clamp(200.0, 560.0);
-    let area = egui::Area::new(egui::Id::NULL.with("notes-panel")).order(egui::Order::Foreground).fixed_pos(egui::pos2(left + 8.0, screen.bottom() - h - 12.0)).show(ctx, |ui| {
+    // Fits a short or narrow window: never above the top edge nor past the right one.
+    let h = (screen.height() - 40.0).clamp(200.0, 560.0).min(screen.height() - 20.0).max(120.0);
+    let w = (screen.right() - left - 24.0).clamp(240.0, 380.0);
+    let top = (screen.bottom() - h - 12.0).max(screen.top() + 8.0);
+    let counts = kind_counts(&list);
+    let area = egui::Area::new(egui::Id::NULL.with("notes-panel")).order(egui::Order::Foreground).fixed_pos(egui::pos2(left + 8.0, top)).show(ctx, |ui| {
         egui::Frame::new()
             .fill(p.bg)
             .stroke(Stroke::new(1.0, p.border))
@@ -287,7 +311,7 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
             .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(if p.dark { 120 } else { 40 }) })
             .inner_margin(12)
             .show(ui, |ui| {
-                ui.set_width(380.0);
+                ui.set_width(w - 24.0);
                 ui.set_height(h - 24.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t("Thông báo")).size(15.0).family(theme::semibold()));
@@ -317,10 +341,27 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                 });
                 if !list.is_empty() {
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        kit::seg(ui, p, &mut view.kind, &[(0, t("Tất cả")), (1, t("Lỗi")), (2, t("Thành công")), (3, t("Thông tin"))]);
-                        ui.add(egui::TextEdit::singleline(&mut view.q).id(egui::Id::NULL.with("notes-q")).hint_text(t("Lọc…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 28.0)));
-                    });
+                    // Each kind shows how many notes it has, so errors stand out before filtering.
+                    // (Not "all": the header has the total. Not in a narrow panel: no room.)
+                    let labels: Vec<String> = ["Tất cả", "Lỗi", "Thành công", "Thông tin"].into_iter().zip(counts).enumerate().map(|(i, (l, n))| if i == 0 || w < 340.0 { t(l).to_string() } else { seg_label(t(l), n) }).collect();
+                    let filter = |ui: &mut egui::Ui, q: &mut String| {
+                        ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("notes-q")).hint_text(t("Lọc…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 28.0)));
+                    };
+                    let placed = ui
+                        .horizontal(|ui| {
+                            kit::seg(ui, p, &mut view.kind, &[(0, labels[0].as_str()), (1, labels[1].as_str()), (2, labels[2].as_str()), (3, labels[3].as_str())]);
+                            // The filter goes on its own line when the segments leave it too little room.
+                            let fits = ui.available_width() >= 120.0;
+                            if fits {
+                                filter(ui, &mut view.q);
+                            }
+                            fits
+                        })
+                        .inner;
+                    if !placed {
+                        ui.add_space(4.0);
+                        filter(ui, &mut view.q);
+                    }
                 }
                 ui.separator();
                 if list.is_empty() {
@@ -355,7 +396,8 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                                 kit::toast(ctx, kit::Kind::Ok, t("Đã copy"));
                             }
                         }
-                        fr.response.context_menu(|ui| {
+                        // The frame only senses hover, so a plain `context_menu` never opened.
+                        fr.response.container_context_menu(|ui| {
                             if ui.button(t("Copy nội dung")).clicked() {
                                 ui.ctx().copy_text(n.text.clone());
                                 ui.close();
@@ -368,8 +410,12 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
     });
     // Not while a dialog (the shortcut sheet) is over it.
     let free = ctx.memory(|m| m.top_modal_layer().is_none());
-    // Click outside closes.
-    if free && ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x > left) {
+    // Click outside closes; not a click in a popup above it (a note's right-click menu), which
+    // would close the panel before the menu's button could take the click.
+    // (Menus share the panel's Foreground order, so any other layer there counts.)
+    let panel = area.response.layer_id;
+    let over_popup = |pos: egui::Pos2| ctx.layer_id_at(pos).is_some_and(|l| l.order >= egui::Order::Foreground && l != panel);
+    if free && ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x > left && !over_popup(p)) {
         *open = false;
     }
     // Esc clears the filter text first, then closes.
@@ -387,10 +433,36 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
     }
 }
 
+#[cfg(windows)]
+mod win_reg {
+    // Declared here: the windows crate gates the registry behind Win32_System_Registry, which
+    // this crate does not enable.
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn RegGetValueW(key: isize, sub_key: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut core::ffi::c_void, len: *mut u32) -> i32;
+    }
+    pub const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    pub const RRF_RT_REG_DWORD: u32 = 0x10;
+}
+
 /// Windows' accent colour (Settings → Personalisation → Colours), if it can be read.
+///
+/// Read straight from the registry: it is asked on the UI thread (start, the settings toggle),
+/// where starting `reg.exe` cost a visible hitch. `reg query` stays as the fallback.
 pub fn windows_accent() -> Option<[u8; 3]> {
     #[cfg(windows)]
     {
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (key, value) = (wide(r"Software\Microsoft\Windows\DWM"), wide("AccentColor"));
+        let (mut v, mut len) = (0u32, 4u32);
+        let rc = unsafe { win_reg::RegGetValueW(win_reg::HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), win_reg::RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut u32 as *mut _, &mut len) };
+        if rc == 0 {
+            return Some(accent_rgb(v));
+        }
+        // ERROR_FILE_NOT_FOUND: no accent set, nothing more to try.
+        if rc == 2 {
+            return None;
+        }
         use std::os::windows::process::CommandExt;
         let out = std::process::Command::new("reg").args(["query", r"HKCU\Software\Microsoft\Windows\DWM", "/v", "AccentColor"]).creation_flags(0x0800_0000).output().ok()?;
         parse_accent(&String::from_utf8_lossy(&out.stdout))
@@ -411,7 +483,12 @@ fn parse_accent(text: &str) -> Option<[u8; 3]> {
     }
     let hex = words.next()?;
     let v = u32::from_str_radix(hex.strip_prefix("0x").or_else(|| hex.strip_prefix("0X"))?, 16).ok()?;
-    Some([(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8])
+    Some(accent_rgb(v))
+}
+
+/// RGB from the AccentColor DWORD (stored as ABGR).
+fn accent_rgb(v: u32) -> [u8; 3] {
+    [(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8]
 }
 
 // ---------- One DevSuite at a time ----------
@@ -572,6 +649,22 @@ mod tests {
         assert_eq!(ago_at(now - 125, now), crate::i18n::tf(format!("{} phút trước", 2)));
         assert_eq!(ago_at(now - 2 * 3600, now), "13:00");
         assert_eq!(ago_at(now - 26 * 3600, now), "12/12 13:00");
+    }
+
+    #[test]
+    fn accent_dword_is_abgr() {
+        assert_eq!(accent_rgb(0xffd7_7800), [0x00, 0x78, 0xd7]);
+        assert_eq!(accent_rgb(0x0012_3456), [0x56, 0x34, 0x12]);
+    }
+
+    #[test]
+    fn kinds_are_counted_for_the_filter_labels() {
+        let note = |kind| kit::Note { kind, text: String::new(), at: 0, tool: String::new() };
+        let list = [note(kit::Kind::Error), note(kit::Kind::Error), note(kit::Kind::Info)];
+        assert_eq!(kind_counts(&list), [3, 2, 0, 1]);
+        assert_eq!(kind_counts(&[]), [0; 4]);
+        assert_eq!(seg_label("Lỗi", 2), "Lỗi 2");
+        assert_eq!(seg_label("Thành công", 0), "Thành công");
     }
 
     #[test]

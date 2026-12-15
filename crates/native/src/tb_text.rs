@@ -670,9 +670,21 @@ pub mod ops {
         pub num_skip_empty: bool,
     }
 
-    /// The key two lines are compared by when looking for duplicates.
+    /// The key two lines are compared by when looking for duplicates. Loose keys also see a
+    /// precomposed (NFC) and a decomposed (NFD) spelling as one: a list copied from macOS or a
+    /// file name and the same list typed on Windows look alike but differ code point by code
+    /// point.
     fn dup_key(l: &str, loose: bool) -> String {
-        if loose { l.trim().to_lowercase() } else { l.to_string() }
+        if !loose {
+            return l.to_string();
+        }
+        let k = l.trim();
+        if k.is_ascii() { k.to_lowercase() } else { to_nfc(k).to_lowercase() }
+    }
+
+    /// A word as a counting key: lower case, and precomposed when it has accents.
+    fn word_key(w: &str) -> String {
+        if w.is_ascii() { w.to_lowercase() } else { to_nfc(w).to_lowercase() }
     }
 
     /// Word-wraps one line at `width` visible characters: breaks at spaces (not at no-break
@@ -1012,7 +1024,8 @@ pub mod ops {
         for w in s.split(|c: char| !(c.is_alphanumeric() || is_mark(c) || c == '\'' || c == '’')) {
             let w = w.trim_matches(|c| c == '\'' || c == '’');
             if w.chars().count() >= 2 && w.chars().any(char::is_alphabetic) {
-                *m.entry(w.to_lowercase()).or_default() += 1;
+                // NFC and NFD spellings of a word count as the same word.
+                *m.entry(word_key(w)).or_default() += 1;
             }
         }
         let mut v: Vec<(String, usize)> = m.into_iter().collect();
@@ -1027,11 +1040,13 @@ pub mod ops {
         s.lines().enumerate().map(|(i, l)| (i + 1, glen(l))).fold((0, 0), |best, x| if x.1 > best.1 { x } else { best })
     }
 
-    /// Distinct words (case ignored) and the average word length in characters.
+    /// Distinct words (case and NFC / NFD ignored) and the average word length in visible
+    /// characters. Combining marks belong to the word: trimming them as punctuation cut the
+    /// accent off a decomposed "café", which then counted as "cafe".
     pub fn word_shape(s: &str) -> (usize, f64) {
-        let words: Vec<&str> = s.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).collect();
-        let distinct: std::collections::HashSet<String> = words.iter().map(|w| w.to_lowercase()).collect();
-        let avg = if words.is_empty() { 0.0 } else { words.iter().map(|w| w.chars().count()).sum::<usize>() as f64 / words.len() as f64 };
+        let words: Vec<&str> = s.split_whitespace().map(|w| w.trim_matches(|c: char| !(c.is_alphanumeric() || is_mark(c)))).filter(|w| w.chars().any(char::is_alphanumeric)).collect();
+        let distinct: std::collections::HashSet<String> = words.iter().map(|w| word_key(w)).collect();
+        let avg = if words.is_empty() { 0.0 } else { words.iter().map(|w| glen(w)).sum::<usize>() as f64 / words.len() as f64 };
         (distinct.len(), avg)
     }
 
@@ -2182,6 +2197,28 @@ pub mod ops {
             by_len.sort_by(|a, b| glen(a).cmp(&glen(b)).then_with(|| coll_cmp(a, b)));
             assert_eq!(line_tool(&s, Lines::ByLength, &lo()), by_len.join("\n"));
         }
+
+        #[test]
+        fn loose_keys_ignore_the_normalization_form() {
+            let (nfc, nfd) = ("Việt Nam", to_nfd("Việt Nam"));
+            // Loose: precomposed and decomposed spellings are the same line; strict: they differ.
+            assert_eq!(line_tool(&format!("{nfc}\n{nfd} \n"), Lines::Dedupe, &LineOpts { loose: true, ..lo() }), format!("{nfc}\n"));
+            assert_eq!(line_tool(&format!("{nfc}\n{nfd}"), Lines::Dedupe, &lo()), format!("{nfc}\n{nfd}"));
+            let (out, st) = compare_lists(&format!("{nfd}\nHuế"), "việt nam", true, CmpOut::OnlyA);
+            assert_eq!((out.as_str(), st.both), ("Huế", 1));
+        }
+
+        #[test]
+        fn word_counts_keep_decomposed_accents() {
+            let nfd = to_nfd("café");
+            // The trailing accent is part of the word, and both spellings are one distinct word.
+            let (distinct, avg) = word_shape(&format!("café {nfd} cafe"));
+            assert_eq!(distinct, 2);
+            assert!((avg - 4.0).abs() < 1e-9);
+            assert_eq!(top_words(&format!("Café {nfd}"), 5), vec![("café".to_string(), 2)]);
+            // Punctuation is still trimmed; a lone mark or symbol is not a word.
+            assert_eq!(word_shape("(xin) \u{301} -- chào!").0, 2);
+        }
     }
 }
 // ---- ops end
@@ -2936,7 +2973,7 @@ impl State {
         }
         if matches!(self.opts.lines, L::Dedupe | L::Unique | L::CountDup) {
             ui.end_row();
-            ui.checkbox(&mut self.opts.line_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối"));
+            ui.checkbox(&mut self.opts.line_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối")).on_hover_text(t("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một"));
         }
         match self.opts.lines {
             L::Wrap => {
@@ -3093,7 +3130,7 @@ impl State {
     fn compare_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         use ops::CmpOut;
         kit::seg(ui, p, &mut self.opts.cmp_out, &[(CmpOut::OnlyA, t("Chỉ có trong A")), (CmpOut::OnlyB, t("Chỉ có trong B")), (CmpOut::Both, t("Có trong cả hai")), (CmpOut::Union, t("Gộp, không trùng"))]);
-        ui.checkbox(&mut self.opts.cmp_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối"));
+        ui.checkbox(&mut self.opts.cmp_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối")).on_hover_text(t("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một"));
     }
 
     fn lorem_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3353,8 +3390,15 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
                 for (v, l) in row {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(cw, 64.0), Sense::hover());
                     ui.painter().rect(r, 8.0, p.bg, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                    ui.painter().text(r.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, v, egui::FontId::new(20.0, crate::theme::bold()), p.fg);
-                    ui.painter().text(r.left_bottom() + egui::vec2(12.0, -10.0), egui::Align2::LEFT_BOTTOM, *l, egui::FontId::proportional(12.0), p.fg2);
+                    // A long value ("12 phút 30 giây", a big byte count) shrinks to fit its card
+                    // instead of running into the next one; a long label is cut with "…".
+                    let room = (cw - 24.0).max(20.0);
+                    let natural = ui.fonts_mut(|f| f.layout_no_wrap(v.clone(), egui::FontId::new(20.0, crate::theme::bold()), p.fg).size().x);
+                    let size = if natural > room { (20.0 * room / natural).max(12.0) } else { 20.0 };
+                    let painter = ui.painter().with_clip_rect(r.shrink(1.0));
+                    painter.text(r.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, v, egui::FontId::new(size, crate::theme::bold()), p.fg);
+                    let label = kit::elide(ui, l, room, 12.0);
+                    painter.text(r.left_bottom() + egui::vec2(12.0, -10.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(12.0), p.fg2);
                 }
             });
             ui.add_space(8.0);

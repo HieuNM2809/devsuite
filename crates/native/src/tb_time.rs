@@ -371,7 +371,10 @@ fn city_zone_label(c: &City, when: DateTime<Utc>, en: bool) -> String {
 
 fn zone_combo(ui: &mut egui::Ui, zone: &mut Zone) {
     let (now, en) = (Utc::now(), crate::i18n::english());
-    egui::ComboBox::from_id_salt("tb-time-zone").width(190.0).height(420.0).selected_text(zone_label(*zone)).show_ui(ui, |ui| {
+    let label = zone_label(*zone);
+    // Truncated on one line: a long city name ("Los Angeles / San Francisco · UTC-07:00 · DST")
+    // would otherwise wrap and make the toolbar row taller.
+    let r = egui::ComboBox::from_id_salt("tb-time-zone").width(210.0).height(420.0).truncate().selected_text(label.clone()).show_ui(ui, |ui| {
         ui.selectable_value(zone, Zone::Local, zone_label(Zone::Local));
         ui.selectable_value(zone, Zone::Utc, "UTC");
         ui.separator();
@@ -385,9 +388,8 @@ fn zone_combo(ui: &mut egui::Ui, zone: &mut Zone) {
         for m in OFFSETS {
             ui.selectable_value(zone, Zone::Fixed(m), offset_label(m));
         }
-    })
-    .response
-    .on_hover_text(t("Múi giờ để đọc ngày giờ không có độ lệch và để hiển thị kết quả. Chọn một thành phố để giờ mùa hè được tính đúng theo từng ngày."));
+    });
+    r.response.on_hover_text(format!("{label}\n{}", t("Múi giờ để đọc ngày giờ không có độ lệch và để hiển thị kết quả. Chọn một thành phố để giờ mùa hè được tính đúng theo từng ngày.")));
 }
 
 /// The "add a city" button and its menu: a search field (name or offset, Enter adds the first
@@ -531,10 +533,14 @@ impl State {
         card(ui, p, |ui| {
             head(ui, p, t("Chuyển đổi"), |_| {});
             if input_row(ui, p, &mut self.input, t("Số Unix, ISO 8601, RFC 2822 hoặc 2024-05-01 10:00")) {
+                // Seconds: a unit picked for an earlier number would misread it.
                 self.input = now.timestamp().to_string();
+                self.unit = None;
             }
             ui.add_space(4.0);
             if self.input.trim().is_empty() {
+                // A cleared input starts over with the unit guessed by size.
+                self.unit = None;
                 ui.label(RichText::new(t("Ví dụ (bấm để thử):")).size(12.0).color(p.fg3));
                 ui.horizontal_wrapped(|ui| {
                     for ex in ["1700000000", "1700000000123", "2024-05-01T10:00:00Z", "Wed, 01 May 2024 10:00:00 +0700", "2024-05-01 10:00", "1 May 2024 10:00", "3 days ago", "hôm qua", "+2h 30m", "14:30"] {
@@ -559,6 +565,28 @@ impl State {
                 })
                 .response
                 .on_hover_text(t("Tự động: dưới 10¹¹ là giây, dưới 10¹⁴ là mili giây, dưới 10¹⁷ là micro giây, lớn hơn là nano giây; 8 chữ số như 20240501 là ngày."));
+                // What the number would be in each unit, so the right one is easy to spot.
+                let cur = match parse_instant_as(&self.input, now, zone, self.unit) {
+                    Ok((_, Source::Unix(u))) => Some(u),
+                    _ => self.unit,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (u, d) in unit_readings(&self.input) {
+                        let name = match u {
+                            Unit::Seconds => t("giây"),
+                            Unit::Millis => "ms",
+                            Unit::Micros => "µs",
+                            Unit::Nanos => "ns",
+                        };
+                        let when = d.map_or_else(|| "—".to_string(), |d| in_zone(d, zone).format("%Y-%m-%d %H:%M").to_string());
+                        let on = cur == Some(u);
+                        let r = ui.add(egui::Label::new(RichText::new(format!("{name}: {when}")).monospace().size(11.5).color(if on { p.fg } else { p.fg3 })).sense(egui::Sense::click()));
+                        if r.on_hover_text(t("Bấm để đọc số này theo đơn vị này")).clicked() {
+                            self.unit = Some(u);
+                        }
+                    }
+                });
             }
         });
 
@@ -1929,6 +1957,19 @@ fn compact_date(s: &str) -> Option<NaiveDate> {
 /// Whether the input is a bare number, which can be read in a chosen Unix unit.
 pub fn is_bare_number(s: &str) -> bool {
     parse_unix(s.trim()).is_some()
+}
+
+/// A bare number read in each Unix unit: the moment it names, or None when that is out of range.
+/// Empty when the input is not a bare number.
+pub fn unit_readings(s: &str) -> Vec<(Unit, Option<DateTime<Utc>>)> {
+    let s = s.trim();
+    if parse_unix(s).is_none() {
+        return Vec::new();
+    }
+    [Unit::Seconds, Unit::Millis, Unit::Micros, Unit::Nanos]
+        .into_iter()
+        .map(|u| (u, parse_unix_as(s, Some(u)).and_then(|(ns, _)| from_nanos(ns)).filter(|d| in_range(*d))))
+        .collect()
 }
 
 const NAIVE_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S%.f", "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M:%S%.f", "%d/%m/%Y %H:%M"];
@@ -4490,5 +4531,20 @@ mod tests {
         let s = random_string(&big, 8, &mut rng).unwrap();
         assert_eq!(s.chars().count(), 8);
         assert_eq!(random_string("aab", 4, &mut counter()).unwrap().chars().filter(|c| !"ab".contains(*c)).count(), 0);
+    }
+
+    #[test]
+    fn a_number_is_shown_in_every_unit() {
+        let r = unit_readings(" 1700000000 ");
+        assert_eq!(r.iter().map(|x| x.0).collect::<Vec<_>>(), [Unit::Seconds, Unit::Millis, Unit::Micros, Unit::Nanos]);
+        assert_eq!(r[0].1, Some(utc(2023, 11, 14, 22, 13, 20)));
+        assert_eq!(r[1].1.map(|d| d.timestamp_millis()), Some(1_700_000_000));
+        assert_eq!(r[3].1.map(|d| d.timestamp_nanos_opt()), Some(Some(1_700_000_000)));
+        // Too large in seconds is out of range there, but still a date in nanoseconds.
+        let r = unit_readings("1700000000000000000");
+        assert_eq!(r[0].1, None);
+        assert_eq!(r[3].1, Some(utc(2023, 11, 14, 22, 13, 20)));
+        // Not a bare number: nothing to show.
+        assert!(unit_readings("2024-05-01").is_empty() && unit_readings("").is_empty());
     }
 }

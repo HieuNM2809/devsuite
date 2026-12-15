@@ -56,7 +56,17 @@ fn load_cfg(st: &AppState) -> Config {
 }
 fn save_cfg(st: &AppState, c: &Config) -> std::io::Result<()> {
     std::fs::create_dir_all(&st.data_dir)?;
-    std::fs::write(cfg_path(st), serde_json::to_string_pretty(c).unwrap_or_default())
+    write_atomic(&cfg_path(st), serde_json::to_string_pretty(c).unwrap_or_default().as_bytes())
+}
+/// Writes `path` through a temp file and a rename, so a crash or full disk mid-write leaves the
+/// old file instead of a truncated one (which would silently forget the chosen Arke).
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 /// Trims a user-typed path and, on Windows, turns forward slashes into backslashes.
 fn native_path(s: &str) -> PathBuf {
@@ -233,15 +243,18 @@ struct InstallReq {
 
 /// Downloads the portable exe in the background; poll /arke/progress.
 async fn install(State(st): State<AppState>, Json(r): Json<InstallReq>) -> Response {
-    let busy = matches!(PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.state.as_str()), Some("downloading" | "verifying"));
-    if busy {
-        return err(StatusCode::CONFLICT, "Đang tải Arke");
-    }
     let dir = native_path(&r.dir);
     if !dir.is_absolute() {
         return err(StatusCode::BAD_REQUEST, "Thư mục phải là đường dẫn đầy đủ, ví dụ D:\\tools\\Arke");
     }
-    set_progress(|p| *p = Progress { state: "downloading".into(), message: "Đang hỏi GitHub bản mới nhất…".into(), ..Default::default() });
+    // Check and claim under one lock, so two quick clicks cannot start two downloads into the same .part file.
+    {
+        let mut g = PROGRESS.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.as_ref().map(|p| p.state.as_str()), Some("downloading" | "verifying")) {
+            return err(StatusCode::CONFLICT, "Đang tải Arke");
+        }
+        *g = Some(Progress { state: "downloading".into(), message: "Đang hỏi GitHub bản mới nhất…".into(), ..Default::default() });
+    }
     tokio::spawn(async move {
         let res = download(&st, &dir).await;
         set_progress(|p| match res {
@@ -274,7 +287,7 @@ async fn download(st: &AppState, dir: &Path) -> Result<String, String> {
     if let Some(len) = resp.content_length() {
         set_progress(|p| p.total = len);
     }
-    let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(&part).map_err(|e| format!("Không ghi được {}: {e}", part.display()))?;
     let mut hasher = Sha256::new();
     let mut done = 0u64;
     loop {
@@ -282,15 +295,26 @@ async fn download(st: &AppState, dir: &Path) -> Result<String, String> {
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(e) => {
+                drop(file);
                 let _ = std::fs::remove_file(&part);
                 return Err(format!("Tải bị gián đoạn: {e}"));
             }
         };
         use std::io::Write;
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        if let Err(e) = file.write_all(&chunk) {
+            // Disk full or the folder went away: do not leave a half-written .part behind.
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("Không ghi được {}: {e}", part.display()));
+        }
         hasher.update(&chunk);
         done += chunk.len() as u64;
         set_progress(|p| p.done = done);
+    }
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("Không ghi được {}: {e}", part.display()));
     }
     drop(file);
     set_progress(|p| { p.state = "verifying".into(); p.message = "Đang kiểm tra SHA-256…".into(); });
@@ -300,13 +324,12 @@ async fn download(st: &AppState, dir: &Path) -> Result<String, String> {
         return Err(format!("SHA-256 không khớp (mong đợi {expected}, nhận {got}) — đã xoá file tải về"));
     }
     let exe = dir.join("arke.exe");
-    if exe.exists() {
-        if let Err(e) = std::fs::remove_file(&exe) {
-            let _ = std::fs::remove_file(&part);
-            return Err(format!("Không thay được arke.exe cũ (Arke đang chạy?): {e}"));
-        }
+    // rename replaces an existing arke.exe in one step, so a failure (Arke running) keeps the old copy
+    // instead of deleting it first and leaving no Arke at all.
+    if let Err(e) = std::fs::rename(&part, &exe) {
+        let _ = std::fs::remove_file(&part);
+        return Err(if exe.exists() { format!("Không thay được arke.exe cũ (Arke đang chạy?): {e}") } else { format!("Không đặt được {}: {e}", exe.display()) });
     }
-    std::fs::rename(&part, &exe).map_err(|e| e.to_string())?;
     let mut c = load_cfg(st);
     c.exe = Some(exe);
     c.dir = Some(dir.to_path_buf());
@@ -406,5 +429,17 @@ mod tests {
     #[test]
     fn default_dir_is_absolute() {
         assert!(super::default_dir().is_absolute());
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("devsuite-arke-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("arke.json");
+        super::write_atomic(&f, b"{\"a\":1}").unwrap();
+        super::write_atomic(&f, b"{}").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"{}");
+        assert!(!dir.join("arke.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

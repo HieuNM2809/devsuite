@@ -138,7 +138,7 @@ fn clip_name(s: &str) -> String {
 }
 
 /// Saved dates as read from the file, kept to what can be shown: a name, a lunar day 1–30 and
-/// month 1–12, no repeats, at most `YEARLY_MAX`.
+/// month 1–12, no repeats, at most `YEARLY_MAX`, in lunar calendar order.
 fn clean_yearly(v: Vec<Yearly>) -> Vec<Yearly> {
     let mut out: Vec<Yearly> = Vec::new();
     for mut y in v {
@@ -151,7 +151,14 @@ fn clean_yearly(v: Vec<Yearly>) -> Vec<Yearly> {
             break;
         }
     }
+    sort_yearly(&mut out);
     out
+}
+
+/// Saved dates in lunar calendar order (month, day, then name), so a long list reads like the
+/// year it covers.
+fn sort_yearly(v: &mut [Yearly]) {
+    v.sort_by(|a, b| (a.month, a.day).cmp(&(b.month, b.day)).then_with(|| a.name.cmp(&b.name)));
 }
 
 /// The saved dates kept on `date` (lunar date `l`): in the regular month (never the leap repeat),
@@ -1530,12 +1537,15 @@ impl Calendar {
             return;
         }
         ui.add_space(6.0);
+        let head_text = crate::i18n::tf(format!("Ngày {ld}/{lm} âm lịch các năm tới"));
         ui.horizontal(|ui| {
-            let head = ui.label(RichText::new(crate::i18n::tf(format!("Ngày {ld}/{lm} âm lịch các năm tới"))).strong().size(12.0).color(p.fg2));
+            let head = ui.label(RichText::new(&head_text).strong().size(12.0).color(p.fg2));
             head.on_hover_text(crate::i18n::t("Cho ngày giỗ, sinh nhật âm lịch: tính theo tháng thường (không theo tháng nhuận); tháng thiếu không có ngày 30 thì lấy ngày 29."));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép danh sách")).clicked() {
-                    let text = list.iter().map(|(y, d)| format!("{} · {}", can_chi(*y), solar_text(*d))).collect::<Vec<_>>().join("\n");
+                    // Headed by the lunar date, so the pasted list says what it lists.
+                    let rows = list.iter().map(|(y, d)| format!("{} · {}", can_chi(*y), solar_text(*d)));
+                    let text = std::iter::once(head_text.clone()).chain(rows).collect::<Vec<_>>().join("\n");
                     ui.ctx().copy_text(text);
                     crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép danh sách"));
                 }
@@ -1585,6 +1595,7 @@ impl Calendar {
             };
             if why.is_none() && (b.clicked() || enter) {
                 self.dates.push(item);
+                sort_yearly(&mut self.dates);
                 self.new_name.clear();
                 self.dates_changed(ui.ctx());
                 crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã lưu ngày âm lịch"));
@@ -2893,6 +2904,42 @@ mod tests {
         assert_eq!(relative_days(5), countdown(5));
         assert_eq!(relative_days(-1), crate::i18n::t("Hôm qua"));
         assert_eq!(relative_days(-3), crate::i18n::tf("3 ngày trước".to_string()));
+    }
+
+    #[test]
+    fn saved_dates_in_lunar_order() {
+        let v = clean_yearly(vec![yd("Giỗ bà", 10, 3), yd("Sinh nhật", 5, 8), yd("Giỗ ông", 10, 3), yd("Tết", 1, 1), yd("Rằm", 15, 1)]);
+        assert_eq!(v, vec![yd("Tết", 1, 1), yd("Rằm", 15, 1), yd("Giỗ bà", 10, 3), yd("Giỗ ông", 10, 3), yd("Sinh nhật", 5, 8)]);
+        let mut w = v.clone();
+        w.push(yd("A", 1, 2));
+        sort_yearly(&mut w);
+        assert_eq!(w[2], yd("A", 1, 2));
+        assert_eq!(w.len(), 6);
+    }
+
+    #[test]
+    fn lunar_anniversaries_every_start() {
+        // From any day of a few years, every lunar date gets its n next days: one per lunar year,
+        // in a row, each on or after the start and in that year's regular month.
+        let mut from = ymd(2023, 1, 1);
+        while from < ymd(2027, 1, 1) {
+            for (day, month) in [(1, 1), (30, 12), (15, 6), (30, 2), (29, 11)] {
+                let v = next_anniversaries(day, month, from, 5);
+                assert_eq!(v.len(), 5, "{from} {day}/{month}");
+                for w in v.windows(2) {
+                    assert_eq!(w[1].0, w[0].0 + 1, "{from} {day}/{month}: {v:?}");
+                }
+                for (y, d) in &v {
+                    assert!(*d >= from);
+                    let l = solar_to_lunar(d.day(), d.month(), d.year());
+                    assert_eq!((l.month, l.year, l.leap), (month, *y, false), "{from} {day}/{month}");
+                }
+                // The lunar year before the first one: already past.
+                let before = lunar_anniversary(day, month, v[0].0 - 1).unwrap();
+                assert!(before < from, "{from} {day}/{month}");
+            }
+            from += chrono::Duration::days(17);
+        }
     }
 
     #[test]
