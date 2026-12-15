@@ -1,0 +1,5 @@
+("Hết thời gian đăng nhập SSH vào", "SSH login timed out for"),
+("bị hỏng: sửa hoặc xoá file rồi thử lại", "is damaged: fix or delete the file, then try again"),
+("Không đọc được", "Cannot read"),
+("Không lưu được host key vào", "Cannot save the host key to"),
+("Không mã hoá được mật khẩu (DPAPI)", "Cannot encrypt the password (DPAPI)"),
