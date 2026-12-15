@@ -8255,6 +8255,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("YAML dạng khối; chuỗi được đặt trong nháy khi có thể bị đọc thành số, true/false hoặc null.", "Block-style YAML; strings are quoted when they could read as a number, true/false or null."),
             ("SHUTDOWN dừng máy chủ", "SHUTDOWN stops the server"),
             ("File JSON phải là một mảng các object (hoặc mỗi dòng một object)", "The JSON file must be an array of objects (or one object per line)"),
+            ("Lọc JSON (dạng Pretty và Cây): $.items[0].name, $.items[*].id, $..id, $['a key']\nLát cắt: $.items[0:10] (10 phần tử đầu), $.items[-3:] (3 phần tử cuối)\nNhiều trường: $.items[*]['id','name']", "JSON filter (Pretty and Tree views): $.items[0].name, $.items[*].id, $..id, $['a key']\nSlices: $.items[0:10] (first 10 items), $.items[-3:] (last 3 items)\nSeveral fields: $.items[*]['id','name']"),
+            ("Postman · OpenAPI / Swagger · Insomnia · HAR · .http / .rest · .env", "Postman · OpenAPI / Swagger · Insomnia · HAR · .http / .rest · .env"),
         ])
     })
 }
