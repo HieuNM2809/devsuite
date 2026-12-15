@@ -8274,6 +8274,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thanh bên cần ít nhất một tool", "The sidebar needs at least one tool"),
             ("Công cụ trên thanh bên (kéo hoặc dùng mũi tên để đổi thứ tự):", "Tools on the sidebar (drag, or use the arrows to reorder):"),
             ("Kéo để đổi độ rộng · bấm đúp: chia đều", "Drag to resize · double-click: split evenly"),
+            ("Cổng SSH phải từ 1 đến 65535", "SSH port must be between 1 and 65535"),
         ])
     })
 }
