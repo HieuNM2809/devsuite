@@ -8094,6 +8094,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dòng tô màu: đã đổi so với bản gốc", "Tinted lines: changed from the base"),
             ("Dòng tô màu: không có ở bên kia", "Tinted lines: not on the other side"),
             ("Chưa lưu: còn {} xung đột chưa giải quyết", "Not saved: {} conflicts still unresolved"),
+            ("Mở AI coding agent trong tab mới", "Open an AI coding agent in a new tab"),
+            ("Số dòng cuộn lại (tab mới)", "Scrollback lines (new tabs)"),
+            ("Các tab đang mở giữ số dòng cũ. Càng nhiều dòng càng tốn bộ nhớ.", "Open tabs keep their current length. More lines use more memory."),
         ])
     })
 }
