@@ -318,6 +318,11 @@ fn quote_ident(engine: &str, name: &str) -> String {
     }
 }
 
+/// Column names quoted for `engine`, comma-separated (empty names left out).
+fn ident_list(engine: &str, names: &[&str]) -> String {
+    names.iter().filter(|n| !n.is_empty()).map(|n| quote_ident(engine, n)).collect::<Vec<_>>().join(", ")
+}
+
 /// A plain decimal number as SQL reads it: digits with an optional sign, point and exponent, and
 /// finite. Not `nan` / `inf` / `infinity`, which Rust parses but SQL would read as a column name.
 fn is_plain_number(t: &str) -> bool {
@@ -455,8 +460,9 @@ fn build_changes(rs: &Value, pk: &[String], e: &Edit) -> Vec<Value> {
     let mut out = vec![];
     let mut by_row: std::collections::BTreeMap<usize, serde_json::Map<String, Value>> = Default::default();
     for ((r, c), v) in &e.cells {
-        if !e.deletes.contains(r) && *r < rows.len() {
-            by_row.entry(*r).or_default().insert(cols[*c].clone(), v.clone());
+        // An edit of a column the page no longer has is left out rather than panicking.
+        if let Some(name) = cols.get(*c).filter(|_| !e.deletes.contains(r) && *r < rows.len()) {
+            by_row.entry(*r).or_default().insert(name.clone(), v.clone());
         }
     }
     for (r, values) in by_row {
@@ -468,7 +474,7 @@ fn build_changes(rs: &Value, pk: &[String], e: &Edit) -> Vec<Value> {
         }
     }
     for row in &e.inserts {
-        let values: serde_json::Map<String, Value> = row.iter().enumerate().filter_map(|(i, v)| v.clone().map(|v| (cols[i].clone(), v))).collect();
+        let values: serde_json::Map<String, Value> = row.iter().enumerate().filter_map(|(i, v)| Some((cols.get(i)?.clone(), v.clone()?))).collect();
         out.push(json!({ "op": "insert", "values": values }));
     }
     out
@@ -637,6 +643,12 @@ pub struct Database {
     closed: Vec<crate::dbx::Buffer>,
     /// A tab with unsaved row edits whose close waits for a confirmation.
     close_ask: Option<usize>,
+    /// Saved connections being deleted: (name, request). A failure says so and reloads the list,
+    /// where the connection shows again.
+    del_reqs: Vec<(String, Pending)>,
+    /// The environment of the connection being saved, set when its profile is written (kept here
+    /// so that leaving the form while it saves does not lose it).
+    save_env: Option<String>,
 }
 
 /// The query tabs are written every 1.5 s only while Database is shown: write the last edits when
@@ -718,6 +730,8 @@ impl Database {
             pop_seq: 0,
             closed: vec![],
             close_ask: None,
+            del_reqs: vec![],
+            save_env: None,
         }
     }
 
@@ -930,6 +944,19 @@ impl Database {
             }
             None => true,
         });
+        let mut reload = false;
+        self.del_reqs.retain(|(name, p)| match p.poll() {
+            Some(Ok(_)) => false,
+            Some(Err(e)) => {
+                kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không xoá được kết nối “{name}”: {e}")));
+                reload = true;
+                false
+            }
+            None => true,
+        });
+        if reload && self.conns_req.is_none() {
+            self.conns_req = Some(backend::get(ctx, "strata:/connections"));
+        }
         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.scripts).into_iter().map(|s| {
             let r = s.req.poll();
             (s, r)
@@ -1114,8 +1141,9 @@ impl Database {
             match (save, r) {
                 (true, Ok(v)) => {
                     let id = v["id"].as_str().map(str::to_string).or_else(|| self.form.as_ref().and_then(|f| f.raw["id"].as_str().map(str::to_string)));
-                    if let (Some(id), Some(f)) = (id, self.form.as_ref()) {
-                        if let Err(e) = crate::dbx::set_env(&id, &f.env) {
+                    let env = self.save_env.take().or_else(|| self.form.as_ref().map(|f| f.env.clone()));
+                    if let (Some(id), Some(env)) = (id, env) {
+                        if let Err(e) = crate::dbx::set_env(&id, &env) {
                             kit::toast(ctx, kit::Kind::Error, e);
                         }
                     }
@@ -1127,9 +1155,15 @@ impl Database {
                         f.test = Some((crate::i18n::tf(format!("Đã kết nối: {} ({} ms)", v["server"]["version"].as_str().unwrap_or(""), v["elapsed_ms"])), false));
                     }
                 }
-                (_, Err(e)) => {
-                    if let Some(f) = self.form.as_mut() {
-                        f.test = Some((crate::i18n::tf(format!("Lỗi kết nối: {e}")), true));
+                (save, Err(e)) => {
+                    if save {
+                        self.save_env = None;
+                    }
+                    match self.form.as_mut() {
+                        Some(f) => f.test = Some((crate::i18n::tf(format!("Lỗi kết nối: {e}")), true)),
+                        // The form was left while it saved: the failure would go unseen.
+                        None if save => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không lưu được kết nối: {e}"))),
+                        None => {}
                     }
                 }
             }
@@ -1338,8 +1372,12 @@ impl Database {
                             let mut job = egui::text::LayoutJob::default();
                             hl_append(&mut job, &db, &f, egui::text::TextFormat { font_id: egui::FontId::proportional(13.0), color: p.fg, ..Default::default() }, p);
                             let r = egui::CollapsingHeader::new(job).id_salt((&id, &db)).open((fresh && obj_hit).then_some(true)).show(ui, |ui| {
+                                // Open with nothing loaded or loading (left open from before the
+                                // connection was closed or refreshed): load it now, instead of an
+                                // animated skeleton that would wait (and repaint) forever.
                                 let Some(dn) = dn else {
-                                    kit::skeleton(ui, p, 2);
+                                    tree_wait(ui, p);
+                                    actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
                                     return;
                                 };
                                 if let Some(e) = &dn.error {
@@ -1433,7 +1471,8 @@ impl Database {
                                     ui.label(RichText::new(crate::i18n::t("Không có đối tượng")).size(12.0).color(p.fg3));
                                 }
                             });
-                            if r.header_response.clicked() && dn.is_none_or(|x| x.objects.is_none() && x.req.is_none()) {
+                            // Not loaded yet: the body asks for it once it shows (see above).
+                            if r.header_response.clicked() && dn.is_some_and(|x| x.objects.is_none() && x.req.is_none()) {
                                 actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
                             }
                             r.header_response.context_menu(|ui| {
@@ -1505,6 +1544,10 @@ impl Database {
                         actions.push(TreeAct::Edit(c.clone()));
                         ui.close();
                     }
+                    if ui.button(crate::i18n::t("Nhân bản kết nối…")).on_hover_text(crate::i18n::t("Mở một kết nối mới với cùng thiết lập (trừ mật khẩu) để sửa rồi lưu")).clicked() {
+                        actions.push(TreeAct::Dup(c.clone()));
+                        ui.close();
+                    }
                     ui.menu_button(crate::i18n::t("Môi trường"), |ui| {
                         let cur = crate::dbx::env_of(&id);
                         for (k, label) in crate::dbx::ENVS {
@@ -1561,6 +1604,7 @@ impl Database {
                 TreeAct::Cluster(id) => self.open_cluster(ctx, &id),
                 TreeAct::Query(id, db) => self.new_query(&id, db),
                 TreeAct::Edit(c) => self.form = Some(form_from(&c)),
+                TreeAct::Dup(c) => self.form = Some(dup_form(&c)),
                 TreeAct::SetEnv(id, env) => {
                     if let Err(e) = crate::dbx::set_env(&id, &env) {
                         kit::toast(ctx, kit::Kind::Error, e);
@@ -1628,7 +1672,7 @@ impl Database {
         match answer {
             Some(true) => {
                 self.confirm_del = None;
-                let _ = backend::call(ctx, "DELETE", &format!("strata:/connections/{}", enc(&id)), None);
+                self.del_reqs.push((name.clone(), backend::call(ctx, "DELETE", &format!("strata:/connections/{}", enc(&id)), None)));
                 self.nodes.remove(&id);
                 self.tabs.retain(|t| t.conn != id);
                 self.active = self.active.min(self.tabs.len().saturating_sub(1));
@@ -1807,9 +1851,12 @@ impl Database {
                             _ => "▦",
                         };
                         // A tab in its own window stays here, dimmed and marked ↗; a click shows its window.
+                        // A long name (a query tab's, a schema-qualified table) is cut, whole on hover.
+                        let short = kit::elide(ui, &t.title, 240.0, 14.0);
+                        let cut = short != t.title;
                         let (label, col) = match t.popped {
-                            Some(_) => (format!("{icon} {} ↗", t.title), p.fg3),
-                            None => (format!("{icon} {}", t.title), if on { p.fg } else { p.fg2 }),
+                            Some(_) => (format!("{icon} {short} ↗"), p.fg3),
+                            None => (format!("{icon} {short}"), if on { p.fg } else { p.fg2 }),
                         };
                         let b = ui.add(egui::Button::new(RichText::new(label).color(col)).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).min_size(egui::vec2(0.0, 26.0)));
                         let b = if t.popped.is_some() { b.on_hover_text(crate::i18n::t("Đang mở trong cửa sổ riêng: bấm để hiện cửa sổ đó")) } else { b };
@@ -1830,7 +1877,9 @@ impl Database {
                         let is_query = matches!(t.kind, TabKind::Query { .. });
                         let can_pop = can_pop_out(&t.kind);
                         let popped = t.popped.is_some();
-                        b.on_hover_text(crate::i18n::t("Chuột phải: đổi tên, nhân bản, đóng · Ctrl+T tab truy vấn mới · Ctrl+W đóng · Ctrl+Shift+T mở lại tab vừa đóng · Ctrl+Tab tab sau")).context_menu(|ui| {
+                        let keys = crate::i18n::t("Chuột phải: đổi tên, nhân bản, đóng · Ctrl+T tab truy vấn mới · Ctrl+W đóng · Ctrl+Shift+T mở lại tab vừa đóng · Ctrl+Tab tab sau");
+                        let tip = if cut { format!("{}\n{keys}", t.title) } else { keys.to_string() };
+                        b.on_hover_text(tip).context_menu(|ui| {
                             if is_query {
                                 ui.label(RichText::new(crate::i18n::t("Tên tab")).size(11.5).color(p.fg3));
                                 let r = ui.add(egui::TextEdit::singleline(&mut t.title).desired_width(220.0));
@@ -2123,11 +2172,20 @@ impl Database {
             });
             ui.label(RichText::new(crate::i18n::t("SSH tunnel và các tuỳ chọn khác giữ nguyên như đã đặt trong app Strata.")).size(12.0).color(p.fg3));
             ui.add_space(8.0);
+            // A form that cannot work (no file, no host, a port that is not a port) is not sent:
+            // a bad port used to be saved as 0 without a word.
+            let problem = form_problem(f);
+            if let Some(why) = problem {
+                ui.label(RichText::new(crate::i18n::t(why)).size(12.5).color(kit::warn_text(p)));
+                ui.add_space(4.0);
+            }
+            let ok = !busy && problem.is_none();
+            let why_not = problem.map(crate::i18n::t).unwrap_or_else(|| crate::i18n::t("Đang chờ server trả lời"));
             ui.horizontal(|ui| {
-                if ui.add_enabled_ui(!busy, |ui| kit::primary_btn(ui, p, "save", crate::i18n::t("Lưu"))).inner.clicked() && !busy {
+                if ui.add_enabled_ui(ok, |ui| kit::primary_btn(ui, p, "save", crate::i18n::t("Lưu"))).inner.on_disabled_hover_text(why_not).clicked() && ok {
                     save = true;
                 }
-                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "check", crate::i18n::t("Kiểm tra"))).inner.clicked() && !busy {
+                if ui.add_enabled_ui(ok, |ui| kit::btn(ui, p, "check", crate::i18n::t("Kiểm tra"))).inner.on_disabled_hover_text(why_not).clicked() && ok {
                     test = true;
                 }
                 if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -2157,6 +2215,9 @@ impl Database {
         if save || test {
             let body = form_body(f);
             f.test = None;
+            if save {
+                self.save_env = Some(f.env.clone());
+            }
             self.form_req = Some((save, if save { backend::post(ctx, "strata:/connections", body) } else { backend::post(ctx, "strata:/connections/test", body) }));
         }
     }
@@ -2175,6 +2236,8 @@ enum TreeAct {
     Cluster(String),
     Query(String, Option<String>),
     Edit(Value),
+    /// A new connection with the settings of this one.
+    Dup(Value),
     SetEnv(String, String),
     Er(String, String),
     Compare(String, String),
@@ -2301,6 +2364,38 @@ fn form_from(c: &Value) -> Form {
     }
 }
 
+/// Why a connection form cannot be saved or tested yet (a Vietnamese source text for `i18n::t`).
+fn form_problem(f: &Form) -> Option<&'static str> {
+    if f.kind == "sqlite" {
+        return f.file.trim().is_empty().then_some("Nhập đường dẫn tệp SQLite");
+    }
+    // A profile made in Strata may connect by URL instead of host and port.
+    let by_url = f.raw["url"].as_str().is_some_and(|u| !u.trim().is_empty());
+    if f.host.trim().is_empty() && !by_url {
+        return Some("Nhập máy chủ");
+    }
+    let port = f.port.trim();
+    // Empty: the engine's default port.
+    if !port.is_empty() && !port.parse::<u16>().is_ok_and(|n| n > 0) {
+        return Some("Cổng phải là số từ 1 đến 65535");
+    }
+    None
+}
+
+/// A new connection form with the settings of `c` (SSH and options included): a copy, saved as a
+/// new connection. The password is not copied; the profile only says one is stored.
+fn dup_form(c: &Value) -> Form {
+    let mut f = form_from(c);
+    if let Some(o) = f.raw.as_object_mut() {
+        for k in ["id", "has_password", "password", "open"] {
+            o.remove(k);
+        }
+    }
+    let name = f.name.trim().to_string();
+    f.name = crate::i18n::tf(format!("{name} (bản sao)"));
+    f
+}
+
 /// The profile to save: the stored one (keeps SSH and options) with the form's fields on top.
 fn form_body(f: &Form) -> Value {
     let mut v = if f.raw.is_object() { f.raw.clone() } else { json!({}) };
@@ -2339,7 +2434,9 @@ fn load_data(ctx: &egui::Context, t: &mut Tab) {
     t.error = None;
 }
 
-fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab) {
+/// Draws a table tab; returns SQL to open in a new query tab: (database, text).
+fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab) -> Option<(String, String)> {
+    let mut open_sql = None;
     let mut reload = false;
     let conn = t.conn.clone();
     if let Some((kind, v)) = job_poll(t) {
@@ -2356,7 +2453,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let busy = t.job.is_some();
     let (edit, note, job, nav, guard) = (&mut t.edit, &mut t.note, &mut t.job, &mut t.nav, &mut t.guard);
     let engine = t.engine.clone();
-    let TabKind::Table { db, schema, name, view, page, page_size, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return };
+    let TabKind::Table { db, schema, name, view, page, page_size, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return None };
     // The page shown before this frame: a reload that would drop unsaved edits goes back to it.
     let (page_before, size_before) = (*page, *page_size);
     ui.horizontal(|ui| {
@@ -2407,6 +2504,8 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 }
             }
             let pending = edit.count();
+            // A page is loading (the one shown is the previous one).
+            let loading = data_req.is_some();
             let pk = pk_of(data.as_ref(), structure.as_ref());
             let pk_known = !pk.is_empty() || structure.is_some();
             let col_list: Vec<(String, String)> = data
@@ -2439,7 +2538,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                 }
                 kit::tb_sep(ui, p);
-                if ui.add_enabled_ui(ncols > 0 && !busy, |ui| kit::flat_btn(ui, p, "plus", crate::i18n::t("Dòng"))).inner.on_hover_text(crate::i18n::t("Thêm dòng mới")).clicked() {
+                if ui.add_enabled_ui(ncols > 0 && !busy && !loading, |ui| kit::flat_btn(ui, p, "plus", crate::i18n::t("Dòng"))).inner.on_hover_text(crate::i18n::t("Thêm dòng mới")).on_disabled_hover_text(crate::i18n::t("Chờ tải xong trang dữ liệu")).clicked() && !loading {
                     edit.inserts.push(vec![None; ncols]);
                 }
                 ui.add_enabled_ui(!busy, |ui| {
@@ -2457,6 +2556,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         }
                     });
                 });
+                // The page as a statement to adapt: the same filter, sort and page, nothing runs.
+                if sql && kit::flat_btn(ui, p, "code", "SQL").on_hover_text(crate::i18n::t("Mở câu SELECT của trang đang xem (lọc, sắp xếp, trang) trong tab truy vấn mới; chưa chạy")).clicked() {
+                    open_sql = Some((db.clone(), view_select_sql(&engine, schema.as_deref(), name, filter, sort, *page, *page_size)));
+                }
                 if pk.is_empty() && pk_known && ncols > 0 {
                     ui.label(RichText::new(crate::i18n::t("Không có khoá chính: chỉ thêm được dòng, không sửa được")).size(12.0).color(p.fg3));
                 }
@@ -2681,7 +2784,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     _ => name.clone(),
                 };
                 ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
-                    grid_ui_ex(ui, p, r, ("table", name.as_str()), sort, &mut out, Some((edit, !pk.is_empty())), (&target, &engine));
+                    // Read-only while a page is on its way: an edit made on the rows shown now
+                    // would land on the rows of the page that replaces them.
+                    let ed = if loading { None } else { Some((&mut *edit, !pk.is_empty())) };
+                    grid_ui_ex(ui, p, r, ("table", name.as_str()), sort, &mut out, ed, (&target, &engine));
                 });
                 if pending > 0 && (out.sort.is_some() || out.filter.is_some()) {
                     // Sorting or filtering reloads the page, which would drop the edits.
@@ -2709,7 +2815,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 ui.horizontal(|ui| {
                     ui.set_height(foot - 2.0);
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if kit::icon_btn(ui, p, "plus", crate::i18n::t("Thêm dòng")).clicked() && ncols > 0 && !busy {
+                    if kit::icon_btn(ui, p, "plus", crate::i18n::t("Thêm dòng")).clicked() && ncols > 0 && !busy && !loading {
                         edit.inserts.push(vec![None; ncols]);
                     }
                     if kit::icon_btn(ui, p, "check", crate::i18n::t("Lưu thay đổi (Ctrl+S)")).clicked() && pending > 0 && !busy {
@@ -2856,6 +2962,35 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         t.edit.clear();
         load_data(ctx, t);
     }
+    open_sql
+}
+
+/// The SELECT of a table page as the Data view loads it: its WHERE, its ORDER BY, and the page
+/// as LIMIT / OFFSET (OFFSET … FETCH on SQL Server).
+fn view_select_sql(engine: &str, schema: Option<&str>, name: &str, filter: &str, sort: &[(String, bool)], page: u64, page_size: u64) -> String {
+    let mut s = format!("SELECT *\nFROM {}", crate::dbx::qualified(engine, schema, name));
+    // Each clause on its own line: a "--" comment at the end of the filter ends there.
+    let w = filter.trim();
+    if !w.is_empty() {
+        s.push_str(&format!("\nWHERE {w}"));
+    }
+    let order: Vec<String> = sort.iter().filter(|(c, _)| !c.is_empty()).map(|(c, d)| format!("{} {}", quote_ident(engine, c), if *d { "DESC" } else { "ASC" })).collect();
+    let size = page_size.max(1);
+    let offset = page.saturating_mul(size);
+    if matches!(engine, "mssql" | "sqlserver") {
+        let by = if order.is_empty() { "(SELECT NULL)".to_string() } else { order.join(", ") };
+        s.push_str(&format!("\nORDER BY {by}\nOFFSET {offset} ROWS FETCH NEXT {size} ROWS ONLY"));
+    } else {
+        if !order.is_empty() {
+            s.push_str(&format!("\nORDER BY {}", order.join(", ")));
+        }
+        s.push_str(&format!("\nLIMIT {size}"));
+        if offset > 0 {
+            s.push_str(&format!(" OFFSET {offset}"));
+        }
+    }
+    s.push_str(";\n");
+    s
 }
 
 /// A table's structure: columns (with a filter and a copy of their definitions), then the indexes
@@ -2884,6 +3019,12 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
                     let text = shown.iter().map(|c| crate::dbx::column_def(engine, c)).collect::<Vec<_>>().join(",\n");
                     ui.ctx().copy_text(text);
                     kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} cột", shown.len())));
+                }
+                // For a SELECT list or an INSERT: `a`, `b`, `c`.
+                if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép tên các cột")).on_hover_text(crate::i18n::t("Các cột đang hiện, cách nhau bằng dấu phẩy, đã đặt trong dấu trích dẫn của engine")).clicked() {
+                    let names: Vec<&str> = shown.iter().filter_map(|c| c["name"].as_str()).collect();
+                    ui.ctx().copy_text(ident_list(engine, &names));
+                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} cột", names.len())));
                 }
                 let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(crate::i18n::t("Lọc cột theo tên hoặc kiểu…")).desired_width(220.0).min_size(egui::vec2(0.0, 30.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -3703,7 +3844,9 @@ fn tab_body(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, tab: &mut Tab, 
                 out.open_sql = Some((v.dst.0.clone(), v.dst.1.clone(), sql));
             }
         } else if matches!(tab.kind, TabKind::Table { .. }) {
-            table_tab_ui(ui, p, ctx, tab);
+            if let Some((db, sql)) = table_tab_ui(ui, p, ctx, tab) {
+                out.open_sql = Some((tab.conn.clone(), db, sql));
+            }
         } else {
             query_tab_ui(ui, p, ctx, tab);
         }
@@ -3729,6 +3872,9 @@ fn tab_body(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, tab: &mut Tab, 
                     x.batch = None;
                     // Not sent: nothing to note on its history entry.
                     x.hist = None;
+                } else {
+                    // A held save or import: its "Importing…" note would stay forever.
+                    tab.note = Some((crate::i18n::t("Đã huỷ").to_string(), false));
                 }
                 tab.guard = None;
             }
@@ -3904,6 +4050,12 @@ fn shown_value(rows: &[Value], e: Option<&Edit>, i: usize, ci: usize) -> Value {
     }
 }
 
+/// Row `i` as indented JSON, column name → the value shown (pending edits included).
+fn row_json(cols: &[String], rows: &[Value], e: Option<&Edit>, i: usize) -> String {
+    let vals: Vec<Value> = (0..cols.len()).map(|c| shown_value(rows, e, i, c)).collect();
+    serde_json::to_string_pretty(&crate::dbx::row_object(cols, &Value::Array(vals))).unwrap_or_default()
+}
+
 /// What a copy key asks for: Ctrl+C (egui's Copy event) is `Some(false)`, plain TSV; Ctrl+Shift+C
 /// (no Copy event, a C key with Ctrl and Shift) is `Some(true)`, TSV with the column names.
 fn copy_kind(copy_event: bool, cmd: bool, shift: bool, c_key: bool) -> Option<bool> {
@@ -3982,6 +4134,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     // Server-side filters exist only for a table's data.
     let filterable = edit.is_some();
     let mut commit: Option<(usize, usize, Value)> = None;
+    // A cell put back to its loaded value (from its menu).
+    let mut reverted = false;
     let sel_id = egui::Id::NULL.with(("grid-sel", id));
     let mut s: GridSel = ui.ctx().data(|d| d.get_temp(sel_id)).unwrap_or_default();
     if s.shape != (rows.len(), ncols) {
@@ -4092,8 +4246,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         }
                         if s.on && total > 0 {
                             if ui.add_enabled_ui(r < rows.len(), |ui| kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép dòng dạng JSON (tên cột → giá trị)"))).inner.clicked() && r < rows.len() {
-                                let vals: Vec<Value> = (0..ncols).map(|c| shown_value(rows, edit.as_ref().map(|e| &*e.0), r, c)).collect();
-                                ui.ctx().copy_text(serde_json::to_string_pretty(&crate::dbx::row_object(&cols, &Value::Array(vals))).unwrap_or_default());
+                                ui.ctx().copy_text(row_json(&cols, rows, edit.as_ref().map(|e| &*e.0), r));
                                 kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép dòng"));
                             }
                             if ui.add_enabled_ui(r < last.0, |ui| kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Dòng sau"))).inner.clicked() && r < last.0 {
@@ -4326,8 +4479,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                     row.col(|ui| {
                         let orig = if ins.is_none() { rows[i][ci].clone() } else { Value::Null };
                         let (v, changed, default) = match (&edit, ins) {
-                            (Some((e, _)), Some(k)) => match &e.inserts[k][ci] {
-                                Some(v) => (v.clone(), true, false),
+                            (Some((e, _)), Some(k)) => match e.inserts.get(k).and_then(|r| r.get(ci)).cloned().flatten() {
+                                Some(v) => (v, true, false),
                                 None => (Value::Null, false, true),
                             },
                             (Some((e, _)), None) => match e.cells.get(&(i, ci)) {
@@ -4426,8 +4579,13 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                         ui.close();
                                     }
                                     if changed && ui.button(crate::i18n::t("Hoàn lại ô")).clicked() {
+                                        reverted = true;
                                         match ins {
-                                            Some(k) => e.inserts[k][ci] = None,
+                                            Some(k) => {
+                                                if let Some(x) = e.inserts.get_mut(k).and_then(|r| r.get_mut(ci)) {
+                                                    *x = None;
+                                                }
+                                            }
                                             None => {
                                                 e.cells.remove(&(i, ci));
                                             }
@@ -4531,8 +4689,10 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                     }
                                 });
                             }
+                            // As the row detail panel copies it: column name → the value shown
+                            // (pending edits included), not the bare array of loaded values.
                             if ins.is_none() && ui.button(crate::i18n::t("Sao chép dòng dạng JSON")).clicked() {
-                                ui.ctx().copy_text(rows[i].to_string());
+                                ui.ctx().copy_text(row_json(&cols, rows, edit.as_ref().map(|e| &*e.0), i));
                                 ui.close();
                             }
                         });
@@ -4663,13 +4823,19 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     if (s.on, s.bounds()) != before {
         ui.ctx().request_repaint();
     }
+    // A value typed, set to NULL or put back changes what the footer counted, though the number
+    // of edited cells (part of its key) may stay the same: count again.
+    if commit.is_some() || reverted {
+        s.stats = None;
+        ui.ctx().request_repaint();
+    }
     ui.ctx().data_mut(|d| d.insert_temp(sel_id, s));
     if let (Some((i, ci, v)), Some((e, _))) = (commit, edit) {
         e.editing = None;
         match i.checked_sub(rows.len()) {
             Some(k) => {
-                if let Some(r) = e.inserts.get_mut(k) {
-                    r[ci] = Some(v);
+                if let Some(x) = e.inserts.get_mut(k).and_then(|r| r.get_mut(ci)) {
+                    *x = Some(v);
                 }
             }
             None => {
@@ -5221,6 +5387,65 @@ mod tests {
         // On another connection it is another tab.
         push_closed(&mut list, closed_buffer(&query_tab("c2", "select 5")).unwrap());
         assert_eq!(list.iter().filter(|b| b.sql == "select 5").count(), 2);
+    }
+
+    #[test]
+    fn page_as_select() {
+        let s = view_select_sql("mysql", None, "kh", " id > 3 ", &[("ten".into(), false), ("id".into(), true)], 2, 100);
+        assert_eq!(s, "SELECT *\nFROM `kh`\nWHERE id > 3\nORDER BY `ten` ASC, `id` DESC\nLIMIT 100 OFFSET 200;\n");
+        // First page: no OFFSET; no filter, no sort: neither clause.
+        assert_eq!(view_select_sql("postgres", Some("app"), "kh", "", &[], 0, 200), "SELECT *\nFROM \"app\".\"kh\"\nLIMIT 200;\n");
+        // A comment ending the filter does not swallow the clauses after it.
+        assert!(view_select_sql("sqlite", None, "t", "a = 1 -- x", &[("a".into(), false)], 0, 100).contains("-- x\nORDER BY"));
+        // SQL Server pages with OFFSET … FETCH, which needs an ORDER BY.
+        assert_eq!(view_select_sql("mssql", None, "t", "", &[], 1, 50), "SELECT *\nFROM [t]\nORDER BY (SELECT NULL)\nOFFSET 50 ROWS FETCH NEXT 50 ROWS ONLY;\n");
+        // A page size of 0 and a huge page do not panic.
+        assert!(view_select_sql("mysql", None, "t", "", &[], u64::MAX, 0).contains("LIMIT 1 OFFSET"));
+    }
+
+    #[test]
+    fn connection_form_checks() {
+        let base = Form { kind: "mysql".into(), host: "127.0.0.1".into(), port: "3306".into(), ..Default::default() };
+        assert_eq!(form_problem(&base), None);
+        // An empty port means the default one.
+        assert_eq!(form_problem(&Form { port: " ".into(), ..base.clone() }), None);
+        for bad in ["0", "70000", "33o6", "-1"] {
+            assert!(form_problem(&Form { port: bad.into(), ..base.clone() }).is_some(), "{bad}");
+        }
+        assert!(form_problem(&Form { host: "  ".into(), ..base.clone() }).is_some());
+        // A Strata profile that connects by URL needs no host.
+        assert_eq!(form_problem(&Form { host: String::new(), raw: json!({ "url": "mysql://h/db" }), ..base.clone() }), None);
+        let lite = Form { kind: "sqlite".into(), ..Default::default() };
+        assert!(form_problem(&lite).is_some());
+        assert_eq!(form_problem(&Form { file: "D:\\a.db".into(), ..lite }), None);
+        // A copy: same settings, no id, no password, a new name.
+        let c = json!({ "id": "x1", "name": "Prod DB", "kind": "postgres", "host": "h", "port": 5432, "has_password": true, "ssh": { "host": "jump" } });
+        let d = dup_form(&c);
+        assert_eq!((d.kind.as_str(), d.host.as_str(), d.port.as_str()), ("postgres", "h", "5432"));
+        assert!(d.name.contains("Prod DB") && d.name != "Prod DB");
+        assert!(d.raw.get("id").is_none() && d.raw.get("has_password").is_none());
+        let body = form_body(&d);
+        assert_eq!(body["ssh"]["host"], "jump");
+        assert!(body.get("id").is_none() && body.get("password").is_none());
+    }
+
+    #[test]
+    fn rows_and_names_copied() {
+        assert_eq!(ident_list("mysql", &["id", "", "a`b"]), "`id`, `a``b`");
+        assert_eq!(ident_list("postgres", &["Tên"]), "\"Tên\"");
+        let cols = vec!["id".to_string(), "city".to_string()];
+        let rows = vec![json!([1, "Huế"])];
+        let mut e = Edit::default();
+        e.cells.insert((0, 1), json!("Hà Nội"));
+        let v: Value = serde_json::from_str(&row_json(&cols, &rows, Some(&e), 0)).unwrap();
+        assert_eq!(v, json!({ "id": 1, "city": "Hà Nội" }));
+        // Edits of a column the page does not have, or a too long new row, are left out.
+        let rs = json!({ "columns": [{ "name": "id" }], "rows": [[1]] });
+        let mut e = Edit::default();
+        e.cells.insert((0, 5), json!("x"));
+        e.inserts.push(vec![Some(json!(2)), Some(json!(3))]);
+        let ch = build_changes(&rs, &["id".to_string()], &e);
+        assert_eq!(ch, vec![json!({ "op": "insert", "values": { "id": 2 } })]);
     }
 
     #[test]
