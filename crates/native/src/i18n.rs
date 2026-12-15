@@ -8177,6 +8177,15 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bảng màu “{}” ({} màu) sẽ bị xoá. Nút Hoàn tác lấy lại được cho tới khi đóng ứng dụng.", "Palette “{}” ({} colours) will be deleted. Undo can bring it back until the app is closed."),
             ("Dán CSS, SCSS, Tailwind, JSON, mã Flutter / GLSL hoặc danh sách mã màu; mọi mã #hex, rgb(), hsl(), oklch(), Color(0x…), vec3() được lấy ra", "Paste CSS, SCSS, Tailwind, JSON, Flutter / GLSL code or a list of colour codes; every #hex, rgb(), hsl(), oklch(), Color(0x…), vec3() code is picked out"),
             ("Phím tắt (ngoài ô nhập)\nCtrl+V  dán màu; nhiều màu thì mở ô Nhập từ văn bản\nCtrl+Shift+C  sao chép mã hex\nCtrl+Shift+S  lưu màu đang chọn\nCtrl+Z  hoàn tác lần xoá màu / bảng màu\nPhím mũi tên  chỉnh ô màu / thanh đang chọn (Shift: bước lớn)\nEsc  huỷ hút màu", "Shortcuts (outside text boxes)\nCtrl+V  paste a colour; several colours open Import from text\nCtrl+Shift+C  copy the hex code\nCtrl+Shift+S  save the current colour\nCtrl+Z  undo a colour / palette delete\nArrow keys  adjust the focused colour square / strip (Shift: big step)\nEsc  cancel the eyedropper"),
+            ("Ghép từ cột", "From columns"),
+            ("Thiếu dấu } trong mẫu ghép", "Missing } in the template"),
+            ("Thiếu tên cột trong {}", "Missing column name in {}"),
+            ("Không có cột \"{}\"", "No column \"{}\""),
+            ("Không dùng được cột \"{}\": chỉ ghép được cột ghép đứng trước", "Cannot use column \"{}\": only template columns before this one can be used"),
+            ("Mẫu ghép trống", "Template is empty"),
+            ("Mẫu ghép quá dài (tối đa 500)", "Template too long (max 500)"),
+            ("{tên_cột} chèn giá trị cột ấy của cùng dòng, {#} là số thứ tự dòng, {{ và }} viết dấu ngoặc", "{column_name} inserts that column's value from the same row, {#} is the row number, {{ and }} write braces"),
+            ("Kết quả này làm từ các cột trước khi đổi; bấm Tạo dữ liệu để cập nhật", "This output is from the columns before your edits; press Generate to update"),
         ])
     })
 }
