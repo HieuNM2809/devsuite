@@ -185,6 +185,16 @@ pub fn upsert(custom: &mut Vec<Custom>, key: Option<&str>, code: &str, desc: &st
     }
 }
 
+/// Whether the add / edit form (`key` None for a new entry) holds text that replacing it would
+/// lose: a new entry with any text, or an edit that differs from the saved entry (as it would be
+/// saved). An edit of an entry deleted meanwhile counts as new.
+pub fn form_dirty(custom: &[Custom], key: Option<&str>, code: &str, desc: &str) -> bool {
+    match key.and_then(|k| custom.iter().find(|c| c.key == k)) {
+        Some(c) => norm_code(code) != norm_code(&c.code) || norm_desc(desc) != norm_desc(&c.desc),
+        None => !code.trim().is_empty() || !desc.trim().is_empty(),
+    }
+}
+
 /// Removes one of the user's entries and its star; true when it was there.
 pub fn remove_custom(custom: &mut Vec<Custom>, favs: &mut Vec<String>, key: &str) -> bool {
     let before = custom.len();
@@ -555,7 +565,7 @@ pub struct State {
     /// The entry of the user's own deleted last, its index, its place in the favourites (if it
     /// was starred) and until when (egui time) the undo bar shows.
     undo: Option<(Custom, usize, Option<usize>, f64)>,
-    pending_toast: Option<String>,
+    pending_toast: Option<(kit::Kind, String)>,
     /// The data file exists but could not be read: saving would replace the user's entries.
     save_blocked: bool,
     /// A copy of the damaged data file was kept (so "Ghi đè" needs no new one).
@@ -627,7 +637,7 @@ impl State {
         let k = crate::theme::load_or_keep::<Saved>(&data_path(), !cfg!(test));
         self.save_blocked = k.blocked;
         self.bad_copy = k.copy.is_some();
-        self.pending_toast = k.problem;
+        self.pending_toast = k.problem.map(|m| (kit::Kind::Error, m));
         if k.blocked {
             return;
         }
@@ -838,8 +848,23 @@ impl State {
         self.view.iter().position(|&(si, ei)| id_at(&self.custom, si, ei) == *id)
     }
 
+    /// False (and the open form keeps its text and takes the focus) when the form holds unsaved
+    /// text: a new form must never silently replace it.
+    fn form_free(&mut self) -> bool {
+        let Some(ed) = &mut self.editor else { return true };
+        if !form_dirty(&self.custom, ed.key.as_deref(), &ed.code, &ed.desc) {
+            return true;
+        }
+        ed.focus = true;
+        self.pending_toast = Some((kit::Kind::Info, t("Lưu hoặc huỷ mục đang soạn trước").to_string()));
+        false
+    }
+
     /// Opens the form for a new entry of the user's own.
     fn start_new(&mut self) {
+        if !self.form_free() {
+            return;
+        }
         self.editor = Some(Editor { key: None, code: String::new(), desc: String::new(), focus: true });
         if self.pick != Pick::Custom || !self.query.is_empty() {
             self.open(Pick::Custom);
@@ -847,6 +872,9 @@ impl State {
     }
 
     fn start_edit(&mut self, ei: usize) {
+        if !self.form_free() {
+            return;
+        }
         if let Some(c) = self.custom.get(ei) {
             self.editor = Some(Editor { key: Some(c.key.clone()), code: c.code.clone(), desc: c.desc.clone(), focus: true });
         }
@@ -904,6 +932,9 @@ impl State {
     fn copy_to_mine(&mut self, si: usize, ei: usize) {
         let Some(it) = item(&self.custom, si, ei) else { return };
         let (code, desc) = (it.code.to_string(), it.desc);
+        if !self.form_free() {
+            return;
+        }
         self.start_new();
         if let Some(ed) = &mut self.editor {
             ed.code = code;
@@ -946,9 +977,6 @@ impl State {
         }
         let ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
-        if let Some(m) = self.pending_toast.take() {
-            kit::toast(&ctx, kit::Kind::Error, m);
-        }
         self.save_tick(&ctx, now);
         let page = ui.max_rect();
         if let Some((_, at)) = &self.copied {
@@ -990,6 +1018,10 @@ impl State {
                     crate::tb_notes::UndoAct::Keep => {}
                 }
             }
+        }
+        // Last, so a message set this frame (a load problem, a form kept) shows now.
+        if let Some((k, m)) = self.pending_toast.take() {
+            kit::toast(&ctx, k, m);
         }
     }
 
@@ -1226,7 +1258,10 @@ impl State {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(t("Mô tả")).size(12.0).color(p.fg2));
-            ui.add(egui::TextEdit::singleline(&mut ed.desc).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).hint_text(t("Một dòng giải thích (tuỳ chọn)")));
+            let desc = ui.add(egui::TextEdit::singleline(&mut ed.desc).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).hint_text(t("Một dòng giải thích (tuỳ chọn)")));
+            // Esc counts only in the form's own fields (a field gives up the focus on Esc): Esc in
+            // the search box or a menu must not throw the typed text away.
+            let in_form = [&code, &desc].iter().any(|r| r.has_focus() || r.lost_focus());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let ok = !ed.code.trim().is_empty();
@@ -1241,7 +1276,7 @@ impl State {
             if ce && !ed.code.trim().is_empty() {
                 save = true;
             }
-            if esc {
+            if esc && in_form {
                 cancel = true;
             }
         });
@@ -2305,6 +2340,20 @@ mod tests {
         // Indentation inside a snippet is kept.
         upsert(&mut c, None, "a:\n  b", "", 2).unwrap();
         assert_eq!(c[3].code, "a:\n  b");
+    }
+
+    #[test]
+    fn a_form_with_unsaved_text_is_dirty() {
+        let c = own();
+        assert!(!form_dirty(&c, None, " \n", "  "), "an empty new form");
+        assert!(form_dirty(&c, None, "ls", ""));
+        assert!(form_dirty(&c, None, "", "mô tả"));
+        // An edit as it would be saved: trimmed code, one-line description.
+        assert!(!form_dirty(&c, Some("a"), "\nnpm run dev -- --port 5174  \n", " Chạy máy chủ\n phát triển "));
+        assert!(form_dirty(&c, Some("a"), "npm run dev", "Chạy máy chủ phát triển"));
+        assert!(form_dirty(&c, Some("b"), "git log --author=me", "mới"));
+        // The entry was deleted meanwhile: its text would be lost.
+        assert!(form_dirty(&c, Some("gone"), "x", ""));
     }
 
     #[test]
