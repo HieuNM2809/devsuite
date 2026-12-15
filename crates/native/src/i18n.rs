@@ -7857,6 +7857,22 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã nạp {} vào đầu vào", "Loaded {} into the input"),
             ("Tệp không phải văn bản UTF-8 (byte lỗi ở vị trí {}): dùng Base64 / Hex mã hoá cho tệp nhị phân", "The file is not UTF-8 text (bad byte at position {}): use Base64 / Hex encode for binary files"),
             ("Mở tệp: dữ liệu (Base64 / Hex mã hoá, Hash) hoặc văn bản (các chế độ khác)", "Open file: data (Base64 / Hex encode, Hash) or text (other modes)"),
+            ("Bấm để xem các năm tới", "Click to see the coming years"),
+            ("Không ghi được tệp cài đặt lịch: ngày đã lưu chỉ giữ đến khi đóng ứng dụng.", "Could not write the calendar settings file: saved dates are kept only until the app closes."),
+            ("Lưu ngày âm này để nhắc hằng năm (giỗ, sinh nhật âm lịch)", "Save this lunar date as a yearly reminder (death anniversary, lunar birthday)"),
+            ("Ngày đã lưu", "Saved dates"),
+            ("Nhập tên trước", "Enter a name first"),
+            ("Nhắc ngày này hằng năm trong lịch âm", "Remind me of this date every year in the lunar calendar"),
+            ("Tên, vd: Giỗ ông nội", "Name, e.g. Grandfather's death anniversary"),
+            ("Xoá ngày này", "Delete this date"),
+            ("Đã lưu ngày này với tên này", "This date is already saved with this name"),
+            ("Đã lưu ngày âm lịch", "Lunar date saved"),
+            ("Đã đủ 100 ngày: xoá bớt để lưu thêm", "100 dates saved: delete some to add more"),
+            ("Ngày âm lịch đã lưu ({n})", "Saved lunar dates ({n})"),
+            ("Tuần {week}", "Week {week}"),
+            ("{d}/{m} âm lịch", "{d}/{m} lunar"),
+            ("{k} ngày trước", "{k} days ago"),
+            ("Đã xoá: {}", "Deleted: {}"),
         ])
     })
 }
