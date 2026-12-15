@@ -86,7 +86,7 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     if text.is_empty() {
         return Err(tr("Không có gì để nhập").into());
     }
-    let stem = file_name.trim_end_matches(".json").trim_end_matches(".yaml").trim_end_matches(".yml").trim_end_matches(".har").trim_end_matches(".http").trim_end_matches(".rest").trim_end_matches(".postman_collection").trim_end_matches(".postman_environment");
+    let stem = import_stem(file_name);
     let ext = file_name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default();
     // A VS Code REST Client / JetBrains HTTP Client file.
     if ext == "http" || ext == "rest" {
@@ -147,7 +147,22 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
     if is_hopp_collection(&j) || j.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(is_hopp_collection)) {
         return hoppscotch(&j, stem).map(Imported::Collection);
     }
+    // Insomnia 10+ exports (`type: collection.insomnia.rest/5.0`, YAML).
+    if j["type"].as_str().is_some_and(|t| t.starts_with("collection.insomnia.rest/") || t.starts_with("spec.insomnia.rest/")) {
+        return insomnia_v5(&j, stem).map(Imported::Collection);
+    }
     Err(tr("Không nhận ra tệp: cần một collection hoặc môi trường Postman, hay một tài liệu OpenAPI / Swagger").into())
+}
+
+/// A file name without the import extensions it may carry (in any case: `Shop.JSON` → `Shop`).
+fn import_stem(file_name: &str) -> &str {
+    const EXTS: [&str; 9] = [".json", ".yaml", ".yml", ".har", ".http", ".rest", ".postman_collection", ".postman_environment", ".insomnia"];
+    let mut stem = file_name;
+    // `x.postman_collection.json` loses both.
+    while let Some(e) = EXTS.iter().find(|e| stem.len() >= e.len() && stem.get(stem.len() - e.len()..).is_some_and(|t| t.eq_ignore_ascii_case(e))) {
+        stem = &stem[..stem.len() - e.len()];
+    }
+    stem
 }
 
 /// The variables of a `.env` file (`KEY=value`, `export KEY=value`, `# comments`, single- or
@@ -227,8 +242,15 @@ const HTTP_METHODS: [&str; 9] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"
 fn http_request_line(line: &str, bare: bool) -> Option<(String, String)> {
     let l = line.trim();
     let (first, rest) = l.split_once(char::is_whitespace).map_or((l, ""), |(a, b)| (a, b.trim()));
-    let (method, url) = if HTTP_METHODS.contains(&first) {
-        (first, rest)
+    let upper = first.to_ascii_uppercase();
+    // REST Client reads `get https://…` too; a lower-case word counts only before a full URL
+    // or a {{variable}}, so prose ("delete this", "get /a") is not taken for a request.
+    let url_next = || {
+        let r = rest.to_ascii_lowercase();
+        r.starts_with("http://") || r.starts_with("https://") || r.starts_with("{{")
+    };
+    let (method, url) = if HTTP_METHODS.contains(&first) || (HTTP_METHODS.contains(&upper.as_str()) && url_next()) {
+        (upper.as_str(), rest)
     } else {
         let lower = l.to_ascii_lowercase();
         if !(bare && (lower.starts_with("http://") || lower.starts_with("https://") || l.starts_with("{{"))) {
@@ -577,6 +599,8 @@ fn insomnia_request(q: &Value) -> Value {
             if p["type"] == "file" {
                 row["type"] = json!("file");
                 row["fileName"] = json!(text_of(&p["fileName"]));
+                // Insomnia keeps the file's full path; Relay sends the file at `src`.
+                row["src"] = json!(text_of(&p["fileName"]));
             } else {
                 row["type"] = json!("text");
             }
@@ -594,6 +618,15 @@ fn insomnia_request(q: &Value) -> Value {
         r["body"]["mode"] = json!("raw");
         r["body"]["raw"] = json!(insomnia_vars(text));
         r["body"]["rawLang"] = json!(if mime.contains("json") { "json" } else if mime.contains("xml") { "xml" } else if mime.contains("html") { "html" } else { "text" });
+    } else if let Some(f) = b["fileName"].as_str().filter(|f| !f.is_empty()) {
+        // A "Binary File" body.
+        r["body"]["mode"] = json!("binary");
+        r["body"]["file"] = json!(f);
+    }
+    // Values Insomnia keeps for the URL's `:name` path parameters.
+    let known = rows(&q["pathParameters"]);
+    if !known.is_empty() {
+        r["pathVars"] = Value::Array(path_vars(&url, &known));
     }
     r["auth"] = insomnia_auth(&q["authentication"]);
     r
@@ -646,6 +679,45 @@ fn insomnia(j: &Value, stem: &str) -> Result<Value, String> {
     }
     let mut seen = HashSet::new();
     let items: Vec<Value> = kids(None).into_iter().filter_map(|k| build(k, &kids, &mut seen, 0)).collect();
+    if count_requests(&Value::Array(items.clone())) == 0 {
+        return Err(tr("Tệp Insomnia không có request HTTP nào để nhập").into());
+    }
+    c["items"] = Value::Array(items);
+    Ok(c)
+}
+
+/// An Insomnia 10+ export (`type: collection.insomnia.rest/5.0`): a tree under `collection`
+/// (folders hold `children`), the base environment under `environments`. Requests read as in
+/// the older format; WebSocket and gRPC requests are left out.
+fn insomnia_v5(j: &Value, stem: &str) -> Result<Value, String> {
+    let name = j["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(if stem.trim().is_empty() { "Insomnia import" } else { stem });
+    let mut c = collection(name);
+    c["description"] = json!(text_of(&j["meta"]["description"]));
+    // One base environment (an object); a list is read as its first entry.
+    let env = if j["environments"].is_array() { &j["environments"][0] } else { &j["environments"] };
+    let mut vars = vec![];
+    insomnia_env_rows(&env["data"], "", &mut vars, 0);
+    c["variables"] = Value::Array(vars);
+    fn node(n: &Value, depth: usize) -> Option<Value> {
+        let id = text_of(&n["meta"]["id"]);
+        if n["children"].is_array() || id.starts_with("fld_") {
+            let mut f = folder(n["name"].as_str().filter(|x| !x.trim().is_empty()).unwrap_or("Folder"));
+            f["description"] = json!(text_of(&n["meta"]["description"]));
+            f["auth"] = insomnia_auth(&n["authentication"]);
+            let kids = if depth < 64 { n["children"].as_array().map(Vec::as_slice).unwrap_or(&[]) } else { &[][..] };
+            f["items"] = Value::Array(kids.iter().filter_map(|k| node(k, depth + 1)).collect());
+            return Some(f);
+        }
+        if !n["url"].is_string() || id.starts_with("ws-req") || id.starts_with("greq") || !n["protoMethodName"].is_null() {
+            return None;
+        }
+        let mut q = n.clone();
+        if q["description"].is_null() {
+            q["description"] = n["meta"]["description"].clone();
+        }
+        Some(insomnia_request(&q))
+    }
+    let items: Vec<Value> = j["collection"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter_map(|n| node(n, 0)).collect();
     if count_requests(&Value::Array(items.clone())) == 0 {
         return Err(tr("Tệp Insomnia không có request HTTP nào để nhập").into());
     }
@@ -916,8 +988,11 @@ fn postman_item(it: &Value) -> Value {
             r["body"]["formdata"] = Value::Array(b["formdata"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().map(|x| {
                 let mut row = kv(x["key"].as_str().unwrap_or(""), &text_of(&x["value"]), "", x["disabled"].as_bool() != Some(true));
                 if x["type"] == "file" {
+                    let src = x["src"].as_array().and_then(|a| a.first()).map(text_of).unwrap_or_else(|| text_of(&x["src"]));
                     row["type"] = json!("file");
-                    row["fileName"] = json!(x["src"].as_array().and_then(|a| a.first()).map(text_of).unwrap_or_else(|| text_of(&x["src"])));
+                    // Relay sends the file at `src`; `fileName` is kept for older readers.
+                    row["src"] = json!(src);
+                    row["fileName"] = json!(src);
                 } else {
                     row["type"] = json!("text");
                 }
@@ -927,6 +1002,10 @@ fn postman_item(it: &Value) -> Value {
         "graphql" => {
             r["body"]["mode"] = json!("graphql");
             r["body"]["graphql"] = json!({ "query": text_of(&b["graphql"]["query"]), "variables": text_of(&b["graphql"]["variables"]) });
+        }
+        "file" => {
+            r["body"]["mode"] = json!("binary");
+            r["body"]["file"] = json!(text_of(&b["file"]["src"]));
         }
         _ => {}
     }
@@ -1057,7 +1136,9 @@ fn pm_item(node: &Value, skipped: &mut usize) -> Option<Value> {
                         .iter()
                         .filter(|x| x["key"].as_str().is_some_and(|k| !k.is_empty()))
                         .map(|x| {
-                            let mut o = if x["type"] == "file" { json!({ "key": text_of(&x["key"]), "type": "file", "src": text_of(&x["fileName"]) }) } else { json!({ "key": text_of(&x["key"]), "value": text_of(&x["value"]), "type": "text" }) };
+                            // Relay keeps a file part's path at `src` (`fileName` in older imports).
+                            let src = Some(text_of(&x["src"])).filter(|s| !s.is_empty()).unwrap_or_else(|| text_of(&x["fileName"]));
+                            let mut o = if x["type"] == "file" { json!({ "key": text_of(&x["key"]), "type": "file", "src": src }) } else { json!({ "key": text_of(&x["key"]), "value": text_of(&x["value"]), "type": "text" }) };
                             if x["enabled"].as_bool() == Some(false) {
                                 o["disabled"] = json!(true);
                             }
@@ -1067,6 +1148,8 @@ fn pm_item(node: &Value, skipped: &mut usize) -> Option<Value> {
                     r["body"] = json!({ "mode": "formdata", "formdata": rows });
                 }
                 "graphql" => r["body"] = json!({ "mode": "graphql", "graphql": { "query": text_of(&b["graphql"]["query"]), "variables": text_of(&b["graphql"]["variables"]) } }),
+                // A binary body was dropped from exports before.
+                "binary" => r["body"] = json!({ "mode": "file", "file": { "src": text_of(&b["file"]) } }),
                 _ => {}
             }
             Some(json!({ "name": name, "request": r }))
@@ -1458,19 +1541,52 @@ struct Line<'a> {
     raw: &'a str,
 }
 
+/// Whether a quote at byte `i` starts a quoted scalar. In YAML a quote only opens at the start
+/// of a token: the `'` of a plain `don't` is a letter (taking it for a quote hid the rest of the
+/// line's comment, or ran a flow list on to the end of the file).
+fn opens_quote(b: &[u8], i: usize) -> bool {
+    i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'[' | b'{' | b',' | b':')
+}
+
+/// Walks YAML text by quoting state: `f(i, byte)` sees every byte outside quoted scalars and
+/// returns true to stop there (its index is returned). `''` inside single quotes and `\x`
+/// inside double quotes stay inside.
+fn yaml_scan(s: &str, mut f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
+    let b = s.as_bytes();
+    let (mut sq, mut dq) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if dq => i += 1,
+            b'"' if dq => dq = false,
+            b'\'' if sq => {
+                if b.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    sq = false;
+                }
+            }
+            _ if sq || dq => {}
+            b'"' if opens_quote(b, i) => dq = true,
+            b'\'' if opens_quote(b, i) => sq = true,
+            c => {
+                if f(i, c) {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Cuts a ` #` comment outside quotes.
 fn strip_comment(s: &str) -> &str {
-    let (mut sq, mut dq) = (false, false);
     let b = s.as_bytes();
-    for i in 0..b.len() {
-        match b[i] {
-            b'\'' if !dq => sq = !sq,
-            b'"' if !sq && (i == 0 || b[i - 1] != b'\\') => dq = !dq,
-            b'#' if !sq && !dq && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t') => return s[..i].trim_end(),
-            _ => {}
-        }
+    match yaml_scan(s, |i, c| c == b'#' && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t')) {
+        Some(i) => s[..i].trim_end(),
+        None => s.trim_end(),
     }
-    s.trim_end()
 }
 
 pub fn yaml(text: &str) -> Result<Value, String> {
@@ -1515,8 +1631,9 @@ fn key_split(s: &str) -> Option<(String, &str)> {
     if b.first().is_some_and(|c| *c == b'"' || *c == b'\'') {
         let q = b[0];
         let mut i = 1;
-        while i < b.len() && b[i] != q {
-            i += if b[i] == b'\\' && q == b'"' { 2 } else { 1 };
+        while i < b.len() && (b[i] != q || (q == b'\'' && b.get(i + 1) == Some(&b'\''))) {
+            // `''` inside single quotes is a quote, `\x` inside double quotes an escape.
+            i += if (b[i] == b'\\' && q == b'"') || (b[i] == b'\'' && q == b'\'') { 2 } else { 1 };
         }
         let rest = s.get(i + 1..)?.trim_start();
         let rest = rest.strip_prefix(':')?;
@@ -1725,16 +1842,15 @@ fn strip_anchor(s: &str) -> &str {
 }
 
 fn balanced(s: &str) -> bool {
-    let (mut depth, mut sq, mut dq) = (0i32, false, false);
-    for c in s.chars() {
+    let mut depth = 0i32;
+    yaml_scan(s, |_, c| {
         match c {
-            '\'' if !dq => sq = !sq,
-            '"' if !sq => dq = !dq,
-            '[' | '{' if !sq && !dq => depth += 1,
-            ']' | '}' if !sq && !dq => depth -= 1,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
             _ => {}
         }
-    }
+        false
+    });
     depth <= 0
 }
 
@@ -1859,7 +1975,18 @@ impl Flow<'_> {
         let start = self.i;
         if let Some(&q) = self.b.get(self.i).filter(|c| **c == b'"' || **c == b'\'') {
             self.i += 1;
-            while self.i < self.b.len() && self.b[self.i] != q {
+            loop {
+                if self.i >= self.b.len() {
+                    break;
+                }
+                if self.b[self.i] == q {
+                    // `''` is a quote inside a single-quoted scalar, not its end.
+                    if q == b'\'' && self.b.get(self.i + 1) == Some(&b'\'') {
+                        self.i += 2;
+                        continue;
+                    }
+                    break;
+                }
                 self.i += if self.b[self.i] == b'\\' && q == b'"' { 2 } else { 1 };
             }
             self.i = (self.i + 1).min(self.b.len());
@@ -5539,5 +5666,119 @@ mod import_more_tests {
         live.close();
         assert_eq!(live.log.iter().filter(|m| m.text == "Đã ngắt kết nối").count(), 1, "a second close adds nothing");
         let _ = hold.join();
+    }
+}
+
+#[cfg(test)]
+mod pass11_tests {
+    use super::*;
+
+    #[test]
+    fn import_stems_ignore_case() {
+        assert_eq!(import_stem("Shop.JSON"), "Shop");
+        assert_eq!(import_stem("a.postman_collection.json"), "a");
+        assert_eq!(import_stem("Api.Yml"), "Api");
+        assert_eq!(import_stem("naïve.json"), "naïve");
+        assert_eq!(import_stem(".json"), "");
+        assert_eq!(import_stem("x.txt"), "x.txt");
+    }
+
+    #[test]
+    fn http_files_take_lower_case_methods() {
+        let Ok(Imported::Collection(c)) = import_text("post https://a.example/x\nContent-Type: application/json\n\n{\"a\":1}\n", "t.http") else { panic!("not read") };
+        assert_eq!((c["items"][0]["method"].as_str(), c["items"][0]["url"].as_str()), (Some("POST"), Some("https://a.example/x")));
+        assert_eq!(c["items"][0]["body"]["raw"], "{\"a\":1}");
+        // A word that is a method, not followed by a URL, is not a request line.
+        assert!(http_request_line("delete this", false).is_none());
+        assert!(http_request_line("get {{host}}/a", false).is_some());
+    }
+
+    #[test]
+    fn file_bodies_survive_postman_export_and_import() {
+        let mut col = collection("Files");
+        let mut bin = request("Upload", "PUT", "https://h/u");
+        bin["body"]["mode"] = json!("binary");
+        bin["body"]["file"] = json!("C:/data/a.bin");
+        let mut form = request("Form", "POST", "https://h/f");
+        form["body"]["mode"] = json!("formdata");
+        form["body"]["formdata"] = json!([{ "key": "f", "type": "file", "src": "C:/data/b.png", "value": "", "enabled": true }]);
+        col["items"] = json!([bin, form]);
+        let (pm, _) = export_postman(&col);
+        assert_eq!(pm["item"][0]["request"]["body"], json!({ "mode": "file", "file": { "src": "C:/data/a.bin" } }));
+        assert_eq!(pm["item"][1]["request"]["body"]["formdata"][0]["src"], "C:/data/b.png");
+        let Ok(Imported::Collection(back)) = import_text(&pm.to_string(), "") else { panic!("does not read back") };
+        assert_eq!((back["items"][0]["body"]["mode"].as_str(), back["items"][0]["body"]["file"].as_str()), (Some("binary"), Some("C:/data/a.bin")));
+        assert_eq!(back["items"][1]["body"]["formdata"][0]["src"], "C:/data/b.png");
+    }
+
+    #[test]
+    fn insomnia_v5_yaml_becomes_a_collection() {
+        let y = r#"type: collection.insomnia.rest/5.0
+name: Shop API
+meta:
+  id: wrk_1
+  description: The shop
+collection:
+  - name: Users
+    meta:
+      id: fld_1
+    authentication:
+      type: bearer
+      token: "{{ _.token }}"
+    children:
+      - url: "{{ _.base }}/users/:id"
+        name: Get user
+        meta:
+          id: req_1
+          description: One user
+        method: GET
+        headers:
+          - name: Accept
+            value: application/json
+        pathParameters:
+          - name: id
+            value: "7"
+      - url: wss://h/feed
+        name: Feed
+        meta:
+          id: ws-req_1
+  - url: https://h/upload
+    name: Upload
+    meta:
+      id: req_2
+    method: post
+    body:
+      mimeType: application/octet-stream
+      fileName: C:/data/a.bin
+environments:
+  name: Base Environment
+  meta:
+    id: env_1
+  data:
+    base: https://api.example.com
+    token: abc
+"#;
+        let Ok(Imported::Collection(c)) = import_text(y, "shop.yaml") else { panic!("{:?}", yaml(y)) };
+        assert_eq!(c["name"], "Shop API");
+        assert_eq!(c["description"], "The shop");
+        assert_eq!(c["variables"][0], json!({ "key": "base", "value": "https://api.example.com", "description": "", "enabled": true }));
+        assert_eq!(c["variables"][1]["type"], "secret");
+        let users = &c["items"][0];
+        assert_eq!((users["type"].as_str(), users["auth"]["bearer"]["token"].as_str()), (Some("folder"), Some("{{token}}")));
+        assert_eq!(users["items"].as_array().unwrap().len(), 1, "the WebSocket request is left out");
+        let g = &users["items"][0];
+        assert_eq!((g["url"].as_str(), g["description"].as_str()), (Some("{{base}}/users/:id"), Some("One user")));
+        assert_eq!(g["headers"][0]["key"], "Accept");
+        assert_eq!(g["pathVars"][0]["value"], "7");
+        let up = &c["items"][1];
+        assert_eq!((up["method"].as_str(), up["body"]["mode"].as_str(), up["body"]["file"].as_str()), (Some("POST"), Some("binary"), Some("C:/data/a.bin")));
+    }
+
+    #[test]
+    fn yaml_quotes_open_only_at_a_token_start() {
+        let v = yaml("a: don't # note\nb: [it's, 'x''y', \"q\\\"r\"]\nc: 1\n'it''s': 2\n").unwrap();
+        assert_eq!(v, json!({ "a": "don't", "b": ["it's", "x'y", "q\"r"], "c": 1, "it's": 2 }));
+        assert_eq!(strip_comment("k: 'a # b' # c"), "k: 'a # b'");
+        assert_eq!(strip_comment("k: \"a\\\" # b\" # c"), "k: \"a\\\" # b\"");
     }
 }
