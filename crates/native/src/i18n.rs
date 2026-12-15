@@ -7788,6 +7788,20 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tính nhanh, Enter để copy kết quả", "Quick maths, Enter copies the result"),
             ("Enter để copy", "Enter to copy"),
             ("Enter để copy · 0x{}", "Enter to copy · 0x{}"),
+            ("Mẫu dùng gần đây", "Recently used patterns"),
+            ("Chưa có mẫu gần đây: mẫu hợp lệ được ghi lại khi bạn rời ô nhập mẫu", "No recent patterns yet: a valid pattern is recorded when you leave the pattern field"),
+            ("Chèn đoạn đang bôi đen vào mẫu, các ký tự đặc biệt đã được thoát", "Insert the highlighted text into the pattern, with special characters escaped"),
+            ("Bôi đen một đoạn trong văn bản thử để chèn nó vào mẫu", "Highlight some of the test text to insert it into the pattern"),
+            ("Chỉ chèn {} ký tự đầu của đoạn đã chọn", "Only the first {} characters of the selection were inserted"),
+            ("Xoá (có thể hoàn tác)", "Clear (can be undone)"),
+            ("Ô này đang trống", "This side is empty"),
+            ("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm lần nữa để làm lại)", "Undo: bring back what was here before clearing, pasting or opening a file (click again to redo)"),
+            ("Hiện dấu cách (·) và tab (→): thấy được khác biệt vô hình như tab thay cho dấu cách, khoảng trắng cuối dòng", "Show spaces (·) and tabs (→): reveals invisible differences such as tabs instead of spaces, or trailing spaces"),
+            ("Sao chép dòng bên trái", "Copy left line"),
+            ("Sao chép dòng bên phải", "Copy right line"),
+            ("Sao chép thay đổi này sang trái (Alt+←)", "Copy this change to the left (Alt+←)"),
+            ("Sao chép thay đổi này sang phải (Alt+→)", "Copy this change to the right (Alt+→)"),
+            ("Đang so sánh lại, chờ một chút", "Comparing again, one moment"),
         ])
     })
 }
