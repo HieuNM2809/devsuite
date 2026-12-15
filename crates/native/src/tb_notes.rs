@@ -1055,6 +1055,64 @@ pub fn toggle_task(text: &mut String, off: usize) -> bool {
     true
 }
 
+/// A key the note body handles itself before its text field sees it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BodyKey {
+    /// Enter: continues a list, task list or quote; on an empty item it ends the list.
+    Enter,
+    /// Ctrl+B: `**…**` around the selection, or off again.
+    Bold,
+    /// Ctrl+I: `*…*` around the selection, or off again.
+    Italic,
+}
+
+/// The body after `key` with the selection `sel` (char indexes), or None when the key should do
+/// what it always does (Enter outside a list). Same rules as the Markdown page.
+pub fn body_edit(body: &str, sel: (usize, usize), key: BodyKey) -> Option<crate::tb_markdown::Edited> {
+    use crate::tb_markdown::{enter_list, wrap_inline};
+    match key {
+        BodyKey::Enter => enter_list(body, sel),
+        BodyKey::Bold => Some(wrap_inline(body, sel, "**", t("chữ đậm"))),
+        BodyKey::Italic => Some(wrap_inline(body, sel, "*", t("chữ nghiêng"))),
+    }
+}
+
+/// Enter in a list and Ctrl+B / Ctrl+I while the body has the focus, done before the field sees
+/// the key. Returns whether the body changed.
+fn body_keys(ctx: &egui::Context, body: &mut String) -> bool {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    let id = egui::Id::NULL.with("tb-notes-body");
+    if !ctx.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    let Some(sel) = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()).map(|r| {
+        let (a, b) = (r.primary.index.0, r.secondary.index.0);
+        (a.min(b), a.max(b))
+    }) else {
+        return false;
+    };
+    // Enter only when nothing else was typed this frame: the edit is made on the text as it is now.
+    let typing = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_))));
+    let key = if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::B))) {
+        BodyKey::Bold
+    } else if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::I))) {
+        BodyKey::Italic
+    } else if !typing && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()) {
+        BodyKey::Enter
+    } else {
+        return false;
+    };
+    let Some(e) = body_edit(body, sel, key) else { return false };
+    if key == BodyKey::Enter {
+        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    }
+    *body = e.text;
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(e.sel.0), egui::text::CCursor::new(e.sel.1))));
+    st.store(ctx, id);
+    true
+}
+
 /// `[[title]]` links in the rendered view: which titles exist, and the one clicked.
 struct Links<'a> {
     exists: &'a dyn Fn(&str) -> bool,
@@ -1500,7 +1558,9 @@ impl State {
     fn new_note(&mut self, ctx: &egui::Context) {
         let now = now_ms();
         let id = self.data.new_id();
-        self.data.notes.push(Note { id, created: now, updated: now, ..Default::default() });
+        // Under a tag filter the new note takes the tag, so it stays in the filtered list.
+        let tags = self.tag_filter.iter().cloned().collect();
+        self.data.notes.push(Note { id, created: now, updated: now, tags, ..Default::default() });
         self.select(Some(id));
         self.view = View::Notes;
         self.rendered = false;
@@ -1775,7 +1835,7 @@ impl State {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
                 View::Notes => {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
                     if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
@@ -2265,6 +2325,9 @@ impl State {
             }
             open_link = lk.open;
         } else {
+            if body_keys(&ctx, &mut self.data.notes[idx].body) {
+                changed = true;
+            }
             egui::ScrollArea::vertical().id_salt(("tb-notes-edit", self.sel)).auto_shrink([false; 2]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                     let h = ui.available_height().max(120.0);
@@ -2323,12 +2386,13 @@ impl State {
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let bw = 70.0;
+                // The "Thêm" button's own width (as kit::btn sizes it), so it is never clipped.
+                let bw = ui.fonts_mut(|f| f.layout_no_wrap(t("Thêm").to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.new_task)
                         .id(egui::Id::NULL.with("tb-notes-newtask"))
                         .hint_text(t("Thêm việc… (Enter) — @mai, @25/12, @+3 đặt hạn; ! ưu tiên cao"))
-                        .desired_width((ui.available_width() - bw - 8.0).max(80.0))
+                        .desired_width((ui.available_width() - bw - ui.spacing().item_spacing.x - 1.0).max(80.0))
                         .min_size(egui::vec2(0.0, 30.0))
                         .align(egui::Align2::LEFT_CENTER),
                 );
@@ -2433,11 +2497,14 @@ impl State {
                         if kit::icon_btn(ui, p, "trash", t("Chuyển vào Thùng rác")).clicked() {
                             trash = Some(id);
                         }
-                        if arrow_btn(ui, p, false, k + 1 < ids.len(), t("Chuyển xuống")).clicked() {
-                            mv = Some((id, ids[k + 1], true));
-                        }
-                        if arrow_btn(ui, p, true, k > 0, t("Chuyển lên")).clicked() {
-                            mv = Some((id, ids[k - 1], false));
+                        // On a narrow row the text keeps the room; the handle still drags.
+                        if row_w >= 420.0 {
+                            if arrow_btn(ui, p, false, k + 1 < ids.len(), t("Chuyển xuống")).clicked() {
+                                mv = Some((id, ids[k + 1], true));
+                            }
+                            if arrow_btn(ui, p, true, k > 0, t("Chuyển lên")).clicked() {
+                                mv = Some((id, ids[k - 1], false));
+                            }
                         }
                         // Due date: a chip, or a small field while editing.
                         let editing_due = self.edit_due.as_ref().is_some_and(|e| e.0 == id);
@@ -3052,6 +3119,21 @@ mod tests {
         assert_eq!((d.id, d.created, d.updated, d.pinned), (9, 123, 123, false));
         assert!(d.title.starts_with("Nhật ký") && d.title.len() > "Nhật ký".len());
         assert_eq!((d.body.as_str(), d.tags.clone()), (n.body.as_str(), n.tags.clone()));
+    }
+
+    #[test]
+    fn body_keys_continue_lists_and_wrap_the_selection() {
+        let e = body_edit("- [ ] mua sữa", (13, 13), BodyKey::Enter).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("- [ ] mua sữa\n- [ ] ", (20, 20)));
+        let e = body_edit("- a\n- ", (6, 6), BodyKey::Enter).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("- a\n", (4, 4)), "an empty item ends the list");
+        assert!(body_edit("chữ thường", (10, 10), BodyKey::Enter).is_none(), "a plain line keeps its Enter");
+        let e = body_edit("say hello now", (4, 9), BodyKey::Bold).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("say **hello** now", (6, 11)));
+        let e = body_edit(&e.text, e.sel, BodyKey::Bold).unwrap();
+        assert_eq!(e.text, "say hello now", "a second Ctrl+B takes it off");
+        let e = body_edit("một từ", (4, 6), BodyKey::Italic).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("một *từ*", (5, 7)));
     }
 
     #[test]

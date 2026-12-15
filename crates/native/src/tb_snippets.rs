@@ -716,6 +716,8 @@ pub struct State {
     /// The library file could not be read: nothing is saved over it until the user starts a
     /// new library or a reload works.
     load_error: Option<String>,
+    /// A copy of the file that could not be read was kept (made when it was loaded).
+    bad_copy: bool,
     /// The "new folder" field in the editor's folder menu.
     folder_input: String,
     /// Bumped on every change of the library: the filtered view is rebuilt when it moves.
@@ -760,6 +762,7 @@ impl Default for State {
             fav_only: false,
             sort: SnipSort::Updated,
             load_error: None,
+            bad_copy: false,
             folder_input: String::new(),
             rev: 0,
             view_key: None,
@@ -805,6 +808,7 @@ impl State {
                 }
             }
             Loaded::Bad(e, bak) => {
+                self.bad_copy |= bak.is_some();
                 let msg = match bak {
                     Some(b) => tf(format!("Tệp đoạn mã bị lỗi ({}), đã sao lưu sang {}", e, b.display())),
                     None => tf(format!("Không đọc được tệp đoạn mã: {}", e)),
@@ -1126,7 +1130,7 @@ impl State {
                 ui.add_space(((ui.available_width() - 260.0) / 2.0).max(0.0));
                 retry = kit::btn(ui, p, "refresh", t("Thử lại")).clicked();
                 fresh = kit::btn(ui, p, "plus", t("Bắt đầu thư viện mới"))
-                    .on_hover_text(t("Dùng thư viện mẫu và lưu đè lên tệp hiện tại. Bản sao của tệp cũ (nếu tạo được) vẫn được giữ."))
+                    .on_hover_text(t("Dùng thư viện mẫu và lưu đè lên tệp hiện tại, sau khi giữ một bản sao của tệp cũ (không tạo được bản sao thì không ghi đè)."))
                     .clicked();
             });
         });
@@ -1136,7 +1140,17 @@ impl State {
                 kit::toast(ui.ctx(), kit::Kind::Error, e.clone());
             }
         } else if fresh {
-            let _ = back_up(&data_path());
+            // Never write over the unreadable file without a copy of it: a locked or unreadable
+            // file that cannot be copied stays as it is.
+            if !self.bad_copy {
+                match crate::tb_notes::copy_aside(&data_path()) {
+                    Ok(_) => self.bad_copy = true,
+                    Err(e) => {
+                        kit::toast(ui.ctx(), kit::Kind::Error, tf(format!("Không tạo được bản sao của tệp cũ nên chưa ghi đè: {}", e)));
+                        return;
+                    }
+                }
+            }
             self.load_error = None;
             self.snippets = starters();
             self.selected = self.snippets.first().map(|s| s.id);
@@ -1582,7 +1596,8 @@ impl State {
             }
             ui.add_space(8.0);
             // The code, highlighted.
-            let footer_h = 26.0;
+            // Narrow, the footer's stats may need a second row.
+            let footer_h = if narrow { 46.0 } else { 26.0 };
             let code_h = (ui.available_height() - footer_h - 6.0).max(120.0);
             let lang = lang_of(&self.snippets[i].lang);
             let (dark, fg) = (p.dark, p.fg);
@@ -1636,15 +1651,25 @@ impl State {
                     ui.add_space(6.0);
                     ui.label(RichText::new(tf(format!("{} chỗ khớp tìm kiếm", hits))).size(11.5).color(p.accent));
                 }
+                let used = (s.uses > 0).then(|| {
+                    let last = chrono::DateTime::from_timestamp(s.last_used, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string()).unwrap_or_default();
+                    tf(format!("Đã dùng {} lần, gần nhất {}", s.uses, last))
+                });
+                let date = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default();
+                let stats = tf(format!("{} dòng · {} ký tự · {}", s.code.lines().count().max(1), s.code.chars().count(), date));
+                // The stats sit on the right; when the variables leave too little room they go to
+                // a row of their own instead of being drawn over the badges.
+                let font = egui::FontId::proportional(11.5);
+                let need = [Some(&stats), used.as_ref()].into_iter().flatten().map(|x| ui.fonts_mut(|f| f.layout_no_wrap(x.clone(), font.clone(), p.fg3).size().x) + 16.0).sum::<f32>();
+                if ui.available_width() < need {
+                    ui.end_row();
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if s.uses > 0 {
-                        let last = chrono::DateTime::from_timestamp(s.last_used, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string()).unwrap_or_default();
-                        ui.label(RichText::new(tf(format!("Đã dùng {} lần, gần nhất {}", s.uses, last))).size(11.5).color(p.fg3));
+                    if let Some(u) = used {
+                        ui.label(RichText::new(u).size(11.5).color(p.fg3));
                         ui.label(RichText::new("·").size(11.5).color(p.fg3));
                     }
-                    let date = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default();
-                    let lines = s.code.lines().count().max(1);
-                    ui.label(RichText::new(tf(format!("{} dòng · {} ký tự · {}", lines, s.code.chars().count(), date))).size(11.5).color(p.fg3));
+                    ui.label(RichText::new(stats).size(11.5).color(p.fg3));
                 });
             });
         });
@@ -1682,7 +1707,12 @@ impl State {
                 let n = form.fields.len();
                 egui::Grid::new("tb-snip-fill-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     for (k, (ph, v)) in form.fields.iter_mut().enumerate() {
-                        ui.label(RichText::new(ph.label()).color(p.fg2)).on_hover_text(if ph.number().is_some() { tf(format!("Vị trí ${}", ph.name)) } else { format!("${{{}}}", ph.name) });
+                        // A long `${1:text}` label is shortened so the field keeps its room.
+                        let full = ph.label();
+                        let shown = kit::elide(ui, &full, 112.0, 13.0);
+                        let tip = if ph.number().is_some() { tf(format!("Vị trí ${}", ph.name)) } else { format!("${{{}}}", ph.name) };
+                        let tip = if shown != full { format!("{full}\n{tip}") } else { tip };
+                        ui.label(RichText::new(shown).size(13.0).color(p.fg2)).on_hover_text(tip);
                         let r = ui.add_sized([w - 130.0, 30.0], egui::TextEdit::singleline(v).hint_text(ph.default.as_str()).align(egui::Align2::LEFT_CENTER));
                         if k == 0 && form.focus {
                             r.request_focus();
