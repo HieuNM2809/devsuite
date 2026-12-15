@@ -7873,6 +7873,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("{d}/{m} âm lịch", "{d}/{m} lunar"),
             ("{k} ngày trước", "{k} days ago"),
             ("Đã xoá: {}", "Deleted: {}"),
+            ("Dòng {n}: cần một request (METHOD URL), một biến @tên = giá trị hoặc ###", "Line {n}: expected a request (METHOD URL), an @name = value variable or ###"),
+            ("Tệp .http không có request nào để nhập", "The .http file has no requests to import"),
+            ("Thiếu dấu ]", "Missing ]"),
         ])
     })
 }
