@@ -8270,6 +8270,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chuột phải: sao chép đường dẫn, mở thư mục chứa", "Right-click: copy path, show in folder"),
             ("Đã copy đường dẫn", "Path copied"),
             ("Mở Explorer và chọn file này", "Open Explorer with this file selected"),
+            ("Kéo để đổi thứ tự · chuột phải: ẩn", "Drag to reorder · right-click: hide"),
+            ("Thanh bên cần ít nhất một tool", "The sidebar needs at least one tool"),
+            ("Công cụ trên thanh bên (kéo hoặc dùng mũi tên để đổi thứ tự):", "Tools on the sidebar (drag, or use the arrows to reorder):"),
+            ("Kéo để đổi độ rộng · bấm đúp: chia đều", "Drag to resize · double-click: split evenly"),
         ])
     })
 }
