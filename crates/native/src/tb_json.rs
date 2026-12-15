@@ -483,6 +483,99 @@ pub fn path_at(s: &str, offset: usize) -> String {
     out
 }
 
+/// The index just past the value starting at byte `i` of valid JSON text (strings, containers
+/// and scalars; brackets inside strings are skipped). None when the text ends first.
+fn skip_value(b: &[u8], i: usize) -> Option<usize> {
+    let skip_str = |mut j: usize| -> Option<usize> {
+        j += 1;
+        while j < b.len() {
+            match b[j] {
+                b'\\' => j += 2,
+                b'"' => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        None
+    };
+    match *b.get(i)? {
+        b'"' => skip_str(i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j < b.len() {
+                match b[j] {
+                    b'"' => {
+                        j = skip_str(j)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(j + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            None
+        }
+        _ => {
+            let mut j = i;
+            while j < b.len() && !matches!(b[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
+                j += 1;
+            }
+            (j > i).then_some(j)
+        }
+    }
+}
+
+/// Where the node at `steps` (see `resolve`) is written in the valid JSON text `s`: the byte
+/// offset of its key for an object entry, of its first char otherwise. None when the steps do
+/// not fit the text (it changed).
+pub fn locate(s: &str, steps: &[u32]) -> Option<usize> {
+    let b = s.as_bytes();
+    let ws = |mut i: usize| {
+        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = ws(if s.starts_with('\u{feff}') { 3 } else { 0 });
+    let mut key_at = None;
+    for &step in steps {
+        let open = *b.get(i)?;
+        if open != b'{' && open != b'[' {
+            return None;
+        }
+        i = ws(i + 1);
+        for k in 0..=step {
+            if matches!(b.get(i), None | Some(b'}' | b']')) {
+                return None;
+            }
+            key_at = None;
+            if open == b'{' {
+                key_at = Some(i);
+                i = ws(skip_value(b, i)?);
+                if b.get(i) != Some(&b':') {
+                    return None;
+                }
+                i = ws(i + 1);
+            }
+            if k == step {
+                break;
+            }
+            i = ws(skip_value(b, i)?);
+            if b.get(i) != Some(&b',') {
+                return None;
+            }
+            i = ws(i + 1);
+        }
+    }
+    Some(key_at.unwrap_or(i))
+}
+
 // ---------- writing ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1717,6 +1810,15 @@ fn snum(s: &Value, k: &str) -> Option<f64> {
     }
 }
 
+/// A numeric keyword as written, for exact comparisons (`num_cmp`): f64 would call
+/// 9007199254740993 equal to a maximum of 9007199254740992.
+fn snum_text<'a>(s: &'a Value, k: &str) -> Option<&'a str> {
+    match sget(s, k) {
+        Some(Value::Num(n)) => Some(n.as_str()),
+        _ => None,
+    }
+}
+
 fn type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -1744,7 +1846,8 @@ fn json_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Num(_), Value::Num(_)) => same_scalar(a, b),
         (Value::Arr(x), Value::Arr(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q)),
-        (Value::Obj(x), Value::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.iter().any(|(k2, v2)| k == k2 && json_eq(v, v2))),
+        // By canonical text: a repeated key cannot make {"a":1,"a":1} equal {"a":1,"b":2}.
+        (Value::Obj(_), Value::Obj(_)) => canon(a, false) == canon(b, false),
         _ => a == b,
     }
 }
@@ -1835,16 +1938,17 @@ impl<'a> Checker<'a> {
         match v {
             Value::Num(n) => {
                 let x = num_val(n);
-                if let Some(lim) = snum(s, "minimum").filter(|l| x < *l) {
+                let limit = |k: &str, bad: fn(std::cmp::Ordering) -> bool| snum_text(s, k).filter(|l| num_cmp(n, l).is_some_and(bad));
+                if let Some(lim) = limit("minimum", std::cmp::Ordering::is_lt) {
                     self.push(path, steps, tf(format!("{} nhỏ hơn minimum {}", n, lim)));
                 }
-                if let Some(lim) = snum(s, "maximum").filter(|l| x > *l) {
+                if let Some(lim) = limit("maximum", std::cmp::Ordering::is_gt) {
                     self.push(path, steps, tf(format!("{} lớn hơn maximum {}", n, lim)));
                 }
-                if let Some(lim) = snum(s, "exclusiveMinimum").filter(|l| x <= *l) {
+                if let Some(lim) = limit("exclusiveMinimum", std::cmp::Ordering::is_le) {
                     self.push(path, steps, tf(format!("{} phải lớn hơn {}", n, lim)));
                 }
-                if let Some(lim) = snum(s, "exclusiveMaximum").filter(|l| x >= *l) {
+                if let Some(lim) = limit("exclusiveMaximum", std::cmp::Ordering::is_ge) {
                     self.push(path, steps, tf(format!("{} phải nhỏ hơn {}", n, lim)));
                 }
                 if let Some(d) = snum(s, "multipleOf").filter(|d| *d > 0.0) {
@@ -3539,11 +3643,13 @@ struct Saved {
     in_delim: Delim,
     csv_dir: CsvDir,
     split: f32,
+    /// The editor's share of the height in the narrow (stacked) layout.
+    split_v: f32,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { indent: Indent::Two, view: View::Tree, lang: Lang::TypeScript, root: "Root".into(), flatten: true, out_delim: Delim::Comma, in_delim: Delim::Auto, csv_dir: CsvDir::ToCsv, split: 0.5 }
+        Saved { indent: Indent::Two, view: View::Tree, lang: Lang::TypeScript, root: "Root".into(), flatten: true, out_delim: Delim::Comma, in_delim: Delim::Auto, csv_dir: CsvDir::ToCsv, split: 0.5, split_v: 0.45 }
     }
 }
 
@@ -3698,6 +3804,8 @@ pub struct State {
     s: Saved,
     saved: Saved,
     undo: Option<String>,
+    /// The text an undo replaced, put back by "Làm lại" (cleared by any new change).
+    redo: Option<String>,
     action: Bg<u64, (String, Result<String, String>)>,
     seq: u64,
     jump: Option<usize>,
@@ -3768,6 +3876,7 @@ impl Default for State {
             saved: s.clone(),
             s,
             undo: None,
+            redo: None,
             action: Bg::default(),
             seq: 0,
             jump: None,
@@ -3975,6 +4084,7 @@ impl State {
         if keep_undo && !old.trim().is_empty() {
             self.undo = Some(old);
         }
+        self.redo = None;
         self.force_edit = false;
         self.cursor = None;
         self.bump(true);
@@ -4212,6 +4322,18 @@ impl State {
         });
     }
 
+    /// Puts the editor's cursor on a node of the document `gen` (the views' version): only when
+    /// that is still the editor's text, else the place could be wrong.
+    fn show_in_editor(&mut self, ctx: &egui::Context, gen: u64, steps: &[u32]) {
+        match if gen == self.gen { locate(&self.input, steps) } else { None } {
+            Some(off) => {
+                self.jump = Some(off);
+                self.big_goto = Some(line_col(&self.input, off).0.saturating_sub(1));
+            }
+            None => kit::toast(ctx, kit::Kind::Error, t("Nội dung đã đổi hoặc đang có lỗi: không tìm được vị trí trong ô soạn thảo")),
+        }
+    }
+
     /// Copies a text made on a worker thread (it may be big): the clipboard gets it when done.
     fn copy_bg(&mut self, ctx: &egui::Context, what: &str, make: impl FnOnce() -> String + Send + 'static) {
         self.seq += 1;
@@ -4284,7 +4406,11 @@ impl State {
                 egui::Rect::from_x_y_ranges(x - 3.0..=x + 3.0, full.y_range()),
             )
         } else {
-            let y = full.top() + (full.height() * 0.45).max(160.0).min(full.height() - 120.0);
+            // Each pane keeps some room; a very short window never gets an upside-down rect.
+            let h = full.height().max(0.0);
+            let lo = 160f32.min(h * 0.5);
+            let hi = (h - 120.0).max(lo);
+            let y = full.top() + (h * self.s.split_v).clamp(lo, hi);
             (
                 egui::Rect::from_min_max(full.min + Vec2::new(0.0, 1.0), egui::pos2(full.max.x, y - 3.0)),
                 egui::Rect::from_min_max(egui::pos2(full.min.x, y + 3.0), full.max),
@@ -4311,7 +4437,13 @@ impl State {
             }
             ui.painter().vline(split_rect.center().x, full.y_range(), Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
         } else {
-            ui.painter().hline(full.x_range(), split_rect.center().y, Stroke::new(1.0, p.border));
+            // The stacked layout's splitter is dragged too (it showed a resize cursor but did not move).
+            if let (true, Some(pos)) = (r.dragged(), r.interact_pointer_pos()) {
+                if full.height() > 0.0 {
+                    self.s.split_v = ((pos.y - full.top()) / full.height()).clamp(0.2, 0.8);
+                }
+            }
+            ui.painter().hline(full.x_range(), split_rect.center().y, Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
         }
         self.persist(ui);
     }
@@ -4324,12 +4456,14 @@ impl State {
         let has = !self.input.trim().is_empty();
         let busy = self.action.busy();
         let valid = self.cur().is_some_and(|c| c.doc.is_ok());
+        // Why the text buttons are greyed out, on hover.
+        let why = if busy { t("Đang xử lý…") } else { t("Chưa có nội dung") };
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 ui.add_enabled_ui(has && !busy, |ui| {
-                    if kit::btn(ui, p, "brackets", t("Định dạng")).on_hover_text(t("Định dạng lại với thụt lề đã chọn (Shift+Alt+F)")).clicked() {
+                    if kit::btn(ui, p, "brackets", t("Định dạng")).on_hover_text(t("Định dạng lại với thụt lề đã chọn (Shift+Alt+F)")).on_disabled_hover_text(why).clicked() {
                         act = Some(Act::Format);
                     }
                 });
@@ -4337,14 +4471,15 @@ impl State {
                     act = Some(Act::Format);
                 }
                 ui.add_enabled_ui(has && !busy, |ui| {
-                    if kit::btn(ui, p, "collapse", t("Rút gọn")).on_hover_text(t("Bỏ mọi khoảng trắng (Shift+Alt+M)")).clicked() {
+                    if kit::btn(ui, p, "collapse", t("Rút gọn")).on_hover_text(t("Bỏ mọi khoảng trắng (Shift+Alt+M)")).on_disabled_hover_text(why).clicked() {
                         act = Some(Act::Minify);
                     }
-                    if kit::btn(ui, p, "filter", t("Sắp xếp khoá")).on_hover_text(t("Sắp xếp khoá của mọi đối tượng theo thứ tự chữ cái")).clicked() {
+                    if kit::btn(ui, p, "filter", t("Sắp xếp khoá")).on_hover_text(t("Sắp xếp khoá của mọi đối tượng theo thứ tự chữ cái")).on_disabled_hover_text(why).clicked() {
                         act = Some(Act::Sort);
                     }
                     if kit::btn(ui, p, "zap", t("Sửa JSON"))
                         .on_hover_text(t("Sửa \"gần JSON\": chú thích, nháy đơn, khoá không nháy, dấu phẩy thừa/thiếu, True/None, ngoặc chưa đóng (có thể hoàn tác)"))
+                        .on_disabled_hover_text(why)
                         .clicked()
                     {
                         act = Some(Act::Repair);
@@ -4353,35 +4488,49 @@ impl State {
                         act = Some(a);
                     }
                     kit::tb_sep(ui, p);
-                    if kit::btn(ui, p, "", "Escape").on_hover_text(t("Biến toàn bộ nội dung thành một chuỗi JSON (\"…\" với \\n, \\\")")).clicked() {
+                    if kit::btn(ui, p, "", "Escape").on_hover_text(t("Biến toàn bộ nội dung thành một chuỗi JSON (\"…\" với \\n, \\\")")).on_disabled_hover_text(why).clicked() {
                         act = Some(Act::Escape);
                     }
-                    if kit::btn(ui, p, "", "Unescape").on_hover_text(t("Lấy nội dung của một chuỗi JSON (bỏ dấu nháy và ký tự thoát)")).clicked() {
+                    if kit::btn(ui, p, "", "Unescape").on_hover_text(t("Lấy nội dung của một chuỗi JSON (bỏ dấu nháy và ký tự thoát)")).on_disabled_hover_text(why).clicked() {
                         act = Some(Act::Unescape);
                     }
                 });
                 kit::tb_sep(ui, p);
-                if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
+                if kit::btn(ui, p, "folder", t("Mở tệp…")).on_hover_text(t("Mở tệp JSON (Ctrl+O)")).clicked() {
                     open = true;
                 }
+                let empty = t("Chưa có nội dung");
                 ui.add_enabled_ui(has, |ui| {
-                    if kit::btn(ui, p, "save", t("Lưu…")).on_hover_text(t("Lưu nội dung ô soạn thảo ra tệp (Ctrl+S)")).clicked() {
+                    if kit::btn(ui, p, "save", t("Lưu…")).on_hover_text(t("Lưu nội dung ô soạn thảo ra tệp (Ctrl+S)")).on_disabled_hover_text(empty).clicked() {
                         save = true;
                     }
-                    if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
+                    if kit::btn(ui, p, "copy", t("Sao chép")).on_hover_text(t("Sao chép toàn bộ nội dung ô soạn thảo")).on_disabled_hover_text(empty).clicked() {
                         copy(&ctx, self.input.clone(), t("Đã sao chép JSON"));
                     }
-                    if kit::btn(ui, p, "trash", t("Xoá")).clicked() {
+                    if kit::btn(ui, p, "trash", t("Xoá")).on_hover_text(t("Xoá nội dung ô soạn thảo (có thể hoàn tác)")).on_disabled_hover_text(empty).clicked() {
                         let old = std::mem::take(&mut self.input);
                         self.undo = Some(old);
+                        self.redo = None;
                         self.force_edit = false;
+                        self.cursor = None;
                         self.bump(true);
                     }
                 });
+                // One step back and forth: undo keeps what it replaced, so it can be redone.
                 if self.undo.is_some() && !busy && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Trả lại nội dung trước thao tác vừa rồi")).clicked() {
                     if let Some(u) = self.undo.take() {
-                        self.input = u;
+                        let cur = std::mem::replace(&mut self.input, u);
+                        self.redo = (!cur.trim().is_empty()).then_some(cur);
                         self.force_edit = false;
+                        self.cursor = None;
+                        self.bump(true);
+                    }
+                }
+                if self.redo.is_some() && !busy && kit::btn(ui, p, "arrow-right", t("Làm lại")).on_hover_text(t("Đưa lại nội dung vừa hoàn tác")).clicked() {
+                    if let Some(r) = self.redo.take() {
+                        self.undo = Some(std::mem::replace(&mut self.input, r));
+                        self.force_edit = false;
+                        self.cursor = None;
                         self.bump(true);
                     }
                 }
@@ -4540,6 +4689,8 @@ impl State {
             self.cursor = cursor;
         }
         if changed {
+            // Typing makes a redo meaningless (it would throw the typing away).
+            self.redo = None;
             self.bump(false);
         }
     }
@@ -4767,6 +4918,8 @@ impl State {
         }
         let ind = self.s.indent;
         let mut copy_req: Option<CopyReq> = None;
+        // A node to put the editor's cursor on.
+        let mut show_req: Option<Vec<u32>> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if kit::btn(ui, p, "chevron-down", t("Mở tất cả")).clicked() {
@@ -4789,6 +4942,9 @@ impl State {
                     });
                     if kit::btn(ui, p, "copy", t("Giá trị")).clicked() {
                         copy_req = Some((sel.clone(), Some(ind)));
+                    }
+                    if kit::icon_btn(ui, p, "edit", t("Hiện trong ô soạn thảo")).clicked() {
+                        show_req = Some(sel.clone());
                     }
                     let room = ui.available_width().max(60.0);
                     ui.label(RichText::new(kit::elide(ui, &path, room, 12.5)).monospace().color(p.fg2)).on_hover_text(path);
@@ -5001,6 +5157,10 @@ impl State {
                         pending_query = Some(path_of(doc, steps));
                         ui.close();
                     }
+                    if ui.button(t("Hiện trong ô soạn thảo")).clicked() {
+                        show_req = Some(steps.to_vec());
+                        ui.close();
+                    }
                 });
             }
         });
@@ -5014,6 +5174,9 @@ impl State {
         if let Some(q) = pending_query {
             self.q_text = q;
             self.s.view = View::Query;
+        }
+        if let Some(s) = show_req {
+            self.show_in_editor(&ctx, g.gen, &s);
         }
         if !current {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -5207,6 +5370,7 @@ impl State {
         let row_h = 26.0;
         let [_, sc, nc, lc] = syn(p);
         let mut reveal = None;
+        let mut show_req: Option<Vec<u32>> = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical().id_salt("tbj-hits").auto_shrink(false).show_rows(ui, row_h, hits.len(), |ui, range| {
             let w = ui.available_width();
@@ -5242,9 +5406,24 @@ impl State {
                         copy_req = Some((steps.to_vec(), Some(ind)));
                     }
                 }
-                if resp.on_hover_text(t("Bấm để xem trong cây")).clicked() && !hovered_icon(ui, rect) {
+                let resp = resp.on_hover_text(t("Bấm để xem trong cây"));
+                if resp.clicked() && !hovered_icon(ui, rect) {
                     reveal = Some(steps.clone());
                 }
+                resp.context_menu(|ui| {
+                    if ui.button(t("Xem trong cây")).clicked() {
+                        reveal = Some(steps.clone());
+                        ui.close();
+                    }
+                    if ui.button(t("Hiện trong ô soạn thảo")).clicked() {
+                        show_req = Some(steps.clone());
+                        ui.close();
+                    }
+                    if ui.button(t("Sao chép đường dẫn")).clicked() {
+                        copy(&ctx, path.clone(), t("Đã sao chép đường dẫn"));
+                        ui.close();
+                    }
+                });
             }
         });
         if let Some(req) = copy_req {
@@ -5252,6 +5431,9 @@ impl State {
         }
         if let Some(s) = reveal {
             self.reveal(&s);
+        }
+        if let Some(s) = show_req {
+            self.show_in_editor(&ctx, g.gen, &s);
         }
     }
 
@@ -5391,7 +5573,8 @@ impl State {
             return;
         };
         let mut save = false;
-        ui.horizontal(|ui| {
+        // Wrapped: the note was clipped at the right edge of a narrow pane.
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if kit::btn(ui, p, "copy", t("Sao chép mã")).clicked() {
                 copy(&ctx, code.to_string(), t("Đã sao chép mã"));
@@ -5429,15 +5612,17 @@ impl State {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             ui.label(RichText::new(t("Tài liệu B")).family(crate::theme::semibold()).size(13.0));
             ui.label(RichText::new(t("so với nội dung ô soạn thảo (A)")).size(12.0).color(p.fg3));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.diff_b.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá tài liệu B")).clicked() {
-                    clear = true;
-                }
-                if !self.diff_b.trim().is_empty() && kit::btn(ui, p, "swap", t("Hoán đổi")).on_hover_text(t("Đổi chỗ A và B (có thể hoàn tác A)")).clicked() {
-                    swap = true;
-                }
+            let (has_b, any_b) = (!self.diff_b.trim().is_empty(), !self.diff_b.is_empty());
+            right_group(ui, "diff-head", |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
                     open = true;
+                }
+                if has_b && kit::btn(ui, p, "swap", t("Hoán đổi")).on_hover_text(t("Đổi chỗ A và B (có thể hoàn tác A)")).clicked() {
+                    swap = true;
+                }
+                if any_b && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá tài liệu B")).clicked() {
+                    clear = true;
                 }
             });
         });
@@ -5545,8 +5730,9 @@ impl State {
             if busy {
                 ui.add(egui::Spinner::new().size(13.0).color(p.accent));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.checkbox(&mut self.diff_unordered, RichText::new(t("Bỏ qua thứ tự trong mảng")).size(12.5))
+            let unordered = &mut self.diff_unordered;
+            right_group(ui, "diff-order", |ui| {
+                ui.checkbox(unordered, RichText::new(t("Bỏ qua thứ tự trong mảng")).size(12.5))
                     .on_hover_text(t("[1, 2] và [2, 1] được xem là giống nhau: phần tử chỉ được báo khi bên kia không có phần tử bằng nó"));
             });
         });
@@ -5695,15 +5881,17 @@ impl State {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             ui.label(RichText::new("JSON Schema").family(crate::theme::semibold()).size(13.0));
             ui.label(RichText::new(t("kiểm tra nội dung ô soạn thảo theo schema")).size(12.0).color(p.fg3));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.schema_text.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá schema")).clicked() {
-                    clear = true;
+            let any = !self.schema_text.is_empty();
+            right_group(ui, "schema-head", |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
+                    open = true;
                 }
                 if kit::btn(ui, p, "zap", t("Sinh từ tài liệu")).on_hover_text(t("Tạo schema từ JSON hiện tại làm điểm bắt đầu")).clicked() {
                     gen_from_doc = true;
                 }
-                if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
-                    open = true;
+                if any && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá schema")).clicked() {
+                    clear = true;
                 }
             });
         });
@@ -5954,6 +6142,22 @@ impl State {
             }
         });
     }
+}
+
+/// Puts the widgets `add` makes at the right end of the current row of a `horizontal_wrapped` ui,
+/// or on a row of their own when they do not fit: a right-to-left layout there drew them over the
+/// labels on the left in a narrow pane. Their width is remembered from the last frame.
+fn right_group(ui: &mut egui::Ui, salt: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let id = egui::Id::NULL.with(("tbj-right-group", salt));
+    let room = ui.available_width();
+    match ui.ctx().data(|d| d.get_temp::<f32>(id)) {
+        Some(w) if w + 1.0 <= room => ui.add_space(room - w - 1.0),
+        Some(_) => ui.end_row(),
+        // Not measured yet: drawn on the left once, in place from the next frame.
+        None => ui.ctx().request_repaint(),
+    }
+    let w = ui.horizontal(add).response.rect.width();
+    ui.ctx().data_mut(|d| d.insert_temp(id, w));
 }
 
 /// True when the pointer is over a row's action buttons (the last 60 px of the row).
@@ -6603,5 +6807,53 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(errs(&big, r#"{"uniqueItems": true}"#).is_empty());
         assert!(t0.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn locates_nodes_in_text() {
+        let s = r#"{"a": [1, {"b": "x,]\"}"}], "c": {"d": null}}"#;
+        assert_eq!(locate(s, &[]), Some(0));
+        assert_eq!(locate(s, &[0]), Some(1));
+        assert_eq!(locate(s, &[0, 1]), s.find("{\"b\""));
+        assert_eq!(locate(s, &[0, 1, 0]), s.find("\"b\""));
+        // The string holding ",]" and an escaped quote is skipped whole.
+        assert_eq!(locate(s, &[1]), s.find("\"c\""));
+        assert_eq!(locate(s, &[1, 0]), s.find("\"d\""));
+        assert_eq!(locate(s, &[0, 2]), None);
+        assert_eq!(locate(s, &[0, 0, 0]), None);
+        assert_eq!(locate(s, &[2]), None);
+        // Every node of a document, written minified, pretty and with a BOM.
+        let doc = p(r#"{"k": [true, {"x y": [[], {}], "é": "ü\n"}, -1.5e3], "z": {"q": [null, "a"]}, "": 0}"#);
+        let rows = flatten(&doc, &|_| true, 1000);
+        assert_eq!(rows.len(), 14);
+        for text in [to_text(&doc, Indent::Min), to_text(&doc, Indent::Two), format!("\u{feff} \n{}", to_text(&doc, Indent::Tab))] {
+            for steps in rows.iter() {
+                let off = locate(&text, steps).unwrap_or_else(|| panic!("{steps:?} in {text}"));
+                let end = skip_value(text.as_bytes(), off).unwrap();
+                let got = parse(&text[off..end]).unwrap();
+                match steps.split_last().map(|(l, parent)| (*l, resolve(&doc, parent))) {
+                    Some((l, Some(Value::Obj(o)))) => assert_eq!(got, Value::Str(o[l as usize].0.clone())),
+                    _ => assert_eq!(&got, resolve(&doc, steps).unwrap()),
+                }
+            }
+            // Cut text never panics.
+            for cut in (0..=text.len()).filter(|c| text.is_char_boundary(*c)) {
+                for steps in rows.iter() {
+                    let _ = locate(&text[..cut], steps);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schema_limits_are_exact_and_dup_keys_count() {
+        assert_eq!(errs("9007199254740993", r#"{"maximum": 9007199254740992}"#), vec!["$: 9007199254740993 lớn hơn maximum 9007199254740992"]);
+        assert!(errs("9007199254740992", r#"{"maximum": 9007199254740992}"#).is_empty());
+        assert!(errs("1e2", r#"{"maximum": 100, "minimum": 100.0}"#).is_empty());
+        assert_eq!(errs("0.0", r#"{"exclusiveMinimum": 0}"#), vec!["$: 0.0 phải lớn hơn 0"]);
+        assert_eq!(errs("-0.5", r#"{"minimum": -0.25}"#), vec!["$: -0.5 nhỏ hơn minimum -0.25"]);
+        // A repeated key does not make two different objects equal.
+        assert_eq!(errs(r#"{"a": 1, "a": 1}"#, r#"{"const": {"a": 1, "b": 2}}"#).len(), 1);
+        assert!(errs(r#"{"b": 2, "a": 1.0}"#, r#"{"enum": [{"a": 1, "b": 2}]}"#).is_empty());
     }
 }
