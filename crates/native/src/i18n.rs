@@ -7971,6 +7971,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hay gặp nhất", "Most frequent"),
             ("Các giá trị hay gặp (nhấp để lọc theo giá trị đầu):", "Frequent values (click to filter by the first):"),
             ("Không có giá trị nào lặp lại", "No value repeats"),
+            ("Sao chép diff", "Copy diff"),
+            ("Sao chép diff của file này dạng patch", "Copy this file's diff as a patch"),
+            ("Đã sao chép diff", "Diff copied"),
+            ("Bỏ qua khoảng trắng", "Ignore whitespace"),
+            ("Không dùng cho thay đổi chưa commit: stage từng khối cần diff đầy đủ", "Not for uncommitted changes: staging hunks needs the full diff"),
+            ("Cả file", "Whole file"),
+            ("{n} dòng ngữ cảnh", "{n} context lines"),
+            ("Số dòng không đổi hiện quanh mỗi thay đổi", "Unchanged lines shown around each change"),
+            ("Chỉ khác khoảng trắng", "Only whitespace differs"),
+            ("Nhập URL của repository", "Enter the repository URL"),
+            ("Thư mục đích không tồn tại", "The target folder does not exist"),
+            ("Đã có một thư mục không trống trùng tên ở đó", "A non-empty folder with that name is already there"),
         ])
     })
 }
