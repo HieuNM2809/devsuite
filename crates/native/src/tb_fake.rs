@@ -263,11 +263,6 @@ impl Kind {
             Kind::Username => t("Tên đăng nhập"),
         }
     }
-
-    /// Numbers are right-aligned in the preview and in Markdown.
-    pub fn numeric(self) -> bool {
-        matches!(self, Kind::Int | Kind::Decimal | Kind::Seq)
-    }
 }
 
 /// Where the people, phones, addresses and companies are from.
@@ -377,8 +372,9 @@ pub enum Gen {
     Bool(u8),
     /// Days from the common era.
     Date(i32, i32),
-    /// Unix seconds, and whether to write ISO 8601 ("T" between date and time).
-    DateTime(i64, i64, bool),
+    /// Unix seconds, and how to write them: 0 "2024-05-01 13:45:00", 1 ISO 8601 (a "T" between
+    /// date and time), 2 Unix seconds, 3 Unix milliseconds (the last two as numbers).
+    DateTime(i64, i64, u8),
     Enum(Vec<String>, bool),
     Lorem(u8),
     LoremVi(u8),
@@ -392,6 +388,13 @@ pub enum Gen {
     Gender(u8),
     /// Ends with the row number when unique.
     Username { unique: bool },
+}
+
+impl Gen {
+    /// Whether the values are numbers (right-aligned in the preview and in Markdown).
+    pub fn numeric(&self) -> bool {
+        matches!(self, Gen::Int(..) | Gen::Decimal(..) | Gen::Seq(..) | Gen::Enum(_, true) | Gen::DateTime(_, _, 2 | 3))
+    }
 }
 
 /// Parses a decimal number into units of 10^-decimals ("12.5" with 2 decimals is 1250).
@@ -485,7 +488,7 @@ pub fn compile_kind_in(c: &Column, loc: Locale) -> Result<Gen, String> {
             let lo = parse_datetime(&c.min, false).ok_or_else(bad)?;
             let hi = parse_datetime(&c.max, true).ok_or_else(bad)?;
             let (lo, hi) = range(Some(lo), Some(hi))?;
-            Gen::DateTime(lo, hi, c.option == 1)
+            Gen::DateTime(lo, hi, c.option.min(3))
         }
         Kind::Enum => {
             let items = enum_items(&c.list);
@@ -857,7 +860,15 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
         Gen::Decimal(lo, hi, d) => Val::Num(rng.range(*lo, *hi), *d),
         Gen::Bool(pct) => Val::Bool(rng.chance(*pct)),
         Gen::Date(lo, hi) => Val::Str(date_text(rng.range(*lo as i64, *hi as i64) as i32)),
-        Gen::DateTime(lo, hi, iso) => Val::Str(datetime_text(rng.range(*lo, *hi), *iso)),
+        Gen::DateTime(lo, hi, style) => {
+            let secs = rng.range(*lo, *hi);
+            match *style {
+                2 => Val::Int(secs),
+                // The milliseconds come after the seconds in the stream: the same instant as style 2.
+                3 => Val::Int(secs.saturating_mul(1000).saturating_add(rng.below(1000) as i64)),
+                _ => Val::Str(datetime_text(secs, *style == 1)),
+            }
+        }
         Gen::Enum(items, numeric) => {
             let s = rng.pick(items);
             match s.parse::<i64>() {
@@ -1096,6 +1107,7 @@ fn sql_type(k: Kind, g: &Gen, d: Dialect) -> String {
         Gen::Decimal(_, _, dec) => (format!("DECIMAL(20,{dec})"), format!("NUMERIC(20,{dec})"), "REAL"),
         Gen::Bool(_) => ("BOOLEAN".into(), "BOOLEAN".into(), "INTEGER"),
         Gen::Date(..) => ("DATE".into(), "DATE".into(), "TEXT"),
+        Gen::DateTime(_, _, 2 | 3) => ("BIGINT".into(), "BIGINT".into(), "INTEGER"),
         Gen::DateTime(..) => ("DATETIME".into(), "TIMESTAMP".into(), "TEXT"),
         Gen::Uuid => ("CHAR(36)".into(), "UUID".into(), "TEXT"),
         Gen::Pattern(p) if p.len() > 255 => ("TEXT".into(), "TEXT".into(), "TEXT"),
@@ -1178,8 +1190,8 @@ pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &Ato
                 out.push_str(&format!(" {} |", md_cell(n)));
             }
             out.push_str("\n|");
-            for k in &spec.kinds {
-                out.push_str(if k.numeric() { " ---: |" } else { " --- |" });
+            for g in &spec.gens {
+                out.push_str(if g.numeric() { " ---: |" } else { " --- |" });
             }
             out.push('\n');
         }
@@ -1251,7 +1263,7 @@ pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &Ato
         lines,
         text: out,
         headers: names.clone(),
-        numeric: spec.kinds.iter().map(|k| k.numeric()).collect(),
+        numeric: spec.gens.iter().map(Gen::numeric).collect(),
         preview,
         rows,
         seed,
@@ -1995,7 +2007,7 @@ impl State {
                 });
                 // Saved sets.
                 let b = kit::btn(ui, p, "save", t("Bộ cột"));
-                egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                let open = egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     ui.set_min_width(260.0);
                     if self.saved.sets.is_empty() {
                         ui.label(RichText::new(t("Chưa lưu bộ cột nào")).color(p.fg3));
@@ -2062,7 +2074,12 @@ impl State {
                             self.export_templates(ui.ctx());
                         }
                     });
-                });
+                })
+                .is_some();
+                // A delete armed in the menu is not still armed the next time it opens.
+                if !open {
+                    self.confirm_set = None;
+                }
                 if self.keep
                     && kit::btn(ui, p, "alert", t("Chưa lưu cài đặt"))
                         .on_hover_text(t("Tệp cài đặt native-tb-fake.json bị hỏng hoặc không đọc được nên được giữ nguyên, thay đổi lúc này không được lưu. Bấm để ghi đè tệp bằng cài đặt hiện tại."))
@@ -2228,29 +2245,24 @@ impl State {
         let email_en = self.saved.current.columns.iter().find(|c| matches!(c.kind, Kind::NameVi | Kind::NameEn)).is_some_and(|c| c.kind == Kind::NameEn);
         let loc = self.saved.current.locale;
         let c = &mut self.saved.current.columns[i];
+        // The row's icon buttons (24 px, 2 px apart) and the type picker. A card too narrow for
+        // name, type and buttons on one line puts the type on a line of its own, instead of
+        // pushing the buttons past the card's right edge (the 380 px wide-layout pane did).
+        let tools = 2 + usize::from(n > 1 && i > 0) + usize::from(n > 1 && i + 1 < n);
+        let tools_w = tools as f32 * 26.0;
+        const KIND_W: f32 = 150.0;
+        let narrow = ui.available_width() - 20.0 - KIND_W - tools_w - 3.0 * 6.0 < 110.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new(format!("{}", i + 1)).size(11.5).color(p.fg3)).on_hover_text(t("Thứ tự cột"));
-            let tools = 4.0 * 30.0;
-            let name_w = (ui.available_width() - 170.0 - tools - 12.0).max(70.0);
+            let rest = ui.available_width() - tools_w - 12.0;
+            let name_w = if narrow { rest.max(60.0) } else { (rest - KIND_W - 6.0).max(70.0) };
             let r = field(ui, &mut c.name, name_w, t("tên_cột"));
             if focus {
                 r.request_focus();
             }
-            let before = c.kind;
-            egui::ComboBox::from_id_salt(("tb-fake-kind", i)).width(150.0).height(440.0).selected_text(c.kind.label_in(loc)).show_ui(ui, |ui| {
-                for (gi, (group, kinds)) in Kind::GROUPS.iter().enumerate() {
-                    if gi > 0 {
-                        ui.add_space(4.0);
-                    }
-                    ui.label(RichText::new(t(group)).size(11.0).color(p.fg3));
-                    for k in *kinds {
-                        ui.selectable_value(&mut c.kind, *k, k.label_in(loc));
-                    }
-                }
-            });
-            if c.kind != before {
-                c.reset_params();
+            if !narrow {
+                kind_combo(ui, p, c, i, loc, KIND_W);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -2270,6 +2282,13 @@ impl State {
                 }
             });
         });
+        if narrow {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let w = ui.available_width().min(240.0);
+                kind_combo(ui, p, c, i, loc, w);
+            });
+        }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
@@ -2374,6 +2393,25 @@ impl State {
     }
 }
 
+/// The type picker of a column, grouped; a new type puts the parameters back to its defaults.
+fn kind_combo(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Locale, w: f32) {
+    let before = c.kind;
+    egui::ComboBox::from_id_salt(("tb-fake-kind", i)).width(w).height(440.0).selected_text(c.kind.label_in(loc)).show_ui(ui, |ui| {
+        for (gi, (group, kinds)) in Kind::GROUPS.iter().enumerate() {
+            if gi > 0 {
+                ui.add_space(4.0);
+            }
+            ui.label(RichText::new(t(group)).size(11.0).color(p.fg3));
+            for k in *kinds {
+                ui.selectable_value(&mut c.kind, *k, k.label_in(loc));
+            }
+        }
+    });
+    if c.kind != before {
+        c.reset_params();
+    }
+}
+
 /// The parameters of a column, by kind.
 fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Locale) {
     let en = loc == Locale::En;
@@ -2435,10 +2473,8 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             field(ui, &mut c.min, 130.0, "YYYY-MM-DD HH:MM");
             cap(ui, p, t("đến"));
             field(ui, &mut c.max, 130.0, "YYYY-MM-DD HH:MM");
-            let mut iso = c.option == 1;
-            if ui.checkbox(&mut iso, "ISO 8601").on_hover_text(t("Viết dạng 2024-05-01T13:45:00")).changed() {
-                c.option = iso as u8;
-            }
+            // Same values as the old ISO checkbox (0 / 1), so saved columns keep their style.
+            combo(ui, ("tb-fake-o", i), &mut c.option, &["2024-05-01 13:45:00", "2024-05-01T13:45:00", t("Unix (giây)"), t("Unix (mili giây)")], 170.0);
         }
         Kind::Enum => {
             let w = (ui.available_width() - 120.0).max(160.0);
@@ -2859,6 +2895,38 @@ mod tests {
         assert_eq!(gen_value(&Gen::Seq(i64::MAX, 1), &mut r, 3, &who, false), Val::Int(i64::MAX));
         assert_eq!(gen_value(&Gen::Bool(100), &mut r, 0, &who, false), Val::Bool(true));
         assert_eq!(gen_value(&Gen::Bool(0), &mut r, 0, &who, false), Val::Bool(false));
+    }
+
+    #[test]
+    fn datetimes_as_unix_timestamps() {
+        // 2024-01-01T00:00:00Z is 1704067200; a date alone as "to" runs to 23:59:59.
+        let col = |style: u8| {
+            Column::new("t", Kind::DateTime).with(|c| {
+                c.min = "2024-01-01".into();
+                c.max = "2024-01-01".into();
+                c.option = style;
+            })
+        };
+        let who = person(&mut Rng::new(1));
+        let secs = compile_kind(&col(2)).unwrap();
+        let ms = compile_kind(&col(3)).unwrap();
+        assert_eq!(secs, Gen::DateTime(1_704_067_200, 1_704_153_599, 2));
+        assert_eq!(compile_kind(&col(9)).unwrap(), Gen::DateTime(1_704_067_200, 1_704_153_599, 3));
+        for r in 0..50 {
+            let Val::Int(s) = gen_value(&secs, &mut Rng::new(r), 0, &who, false) else { panic!() };
+            let Val::Int(m) = gen_value(&ms, &mut Rng::new(r), 0, &who, false) else { panic!() };
+            assert!((1_704_067_200..=1_704_153_599).contains(&s), "{s}");
+            // The same stream gives the same instant, with milliseconds added.
+            assert_eq!(m / 1000, s);
+        }
+        assert!(secs.numeric() && ms.numeric() && !compile_kind(&col(1)).unwrap().numeric());
+        // Numbers in JSON, BIGINT in SQL, right-aligned in Markdown.
+        let cols = vec![Column::new("id", Kind::Seq), col(2)];
+        let v: serde_json::Value = serde_json::from_str(&run(&cols, 3, 1, &opts(Format::Json)).text).unwrap();
+        assert!(v[0]["t"].is_i64());
+        let o = OutOpts { format: Format::Sql, dialect: Dialect::Postgres, create_table: true, ..OutOpts::default() };
+        assert!(run(&cols, 1, 1, &o).text.contains("\"t\" BIGINT NOT NULL"));
+        assert_eq!(run(&cols, 1, 1, &opts(Format::Markdown)).text.lines().nth(1), Some("| ---: | ---: |"));
     }
 
     #[test]
