@@ -7891,6 +7891,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dán hai cột từ Excel (tên file ⇥ nội dung) để tự đặt tên cho từng file.", "Paste two columns from Excel (file name ⇥ content) to name each file."),
             ("File không có dòng nào", "The file has no lines"),
             ("Đã thêm {n} dòng", "Added {n} lines"),
+            ("Tên không được chứa : * ? \" < > |", "Name cannot contain : * ? \" < > |"),
+            ("Đi tới dòng {n}, cột {c}", "Go to line {n}, column {c}"),
+            ("Nhập số dòng từ 1 đến {max} (dòng:cột để tới một cột)", "Type a line number from 1 to {max} (line:column to go to a column)"),
+            ("Editor: Sắp xếp dòng tăng dần", "Editor: Sort Lines Ascending"),
+            ("Editor: Sắp xếp dòng giảm dần", "Editor: Sort Lines Descending"),
+            ("Editor: Xoá dòng trùng lặp", "Editor: Delete Duplicate Lines"),
+            ("Editor: Chuyển sang CHỮ HOA", "Editor: Transform to UPPERCASE"),
+            ("Editor: Chuyển sang chữ thường", "Editor: Transform to lowercase"),
+            ("Editor: Viết Hoa Chữ Đầu Mỗi Từ", "Editor: Transform to Title Case"),
+            ("Các dòng đã đúng thứ tự", "Lines are already in order"),
+            ("Không có dòng trùng lặp", "No duplicate lines"),
         ])
     })
 }
