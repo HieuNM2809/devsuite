@@ -2150,6 +2150,9 @@ impl State {
 
     fn path_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
         if self.editor.is_some() {
+            // A jump from Tìm lệnh lands on the open editor: drop the pending scroll so it does
+            // not fire much later, when that row is opened by hand.
+            self.scroll_path = false;
             self.editor_ui(ui, p, ctx, snap);
             return;
         }
@@ -3280,6 +3283,28 @@ mod tests {
         let want: Vec<(String, String)> = vars.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(back, want);
         assert_eq!(to_dotenv(&[("BAD NAME", "x"), ("A=B", "y"), ("OK", "1")]), ("OK=1\n".to_string(), 2));
+    }
+
+    #[test]
+    fn dotenv_round_trip_unusual_values() {
+        let vars = [
+            ("TÊN", "Nguyễn Văn Ánh"),
+            ("TAB_END", "a\t"),
+            ("LEAD", "  x"),
+            ("DOLLAR", "$HOME/bin"),
+            ("CRLF", "a\r\nb"),
+            ("BOTH", "it's\nhere"),
+            ("BACKTICK", "`x`"),
+            ("TAB_HASH", "a\t#b"),
+        ];
+        let (text, skipped) = to_dotenv(&vars);
+        assert_eq!(skipped, 0);
+        // Every value stays on its own line.
+        assert_eq!(text.lines().count(), vars.len());
+        let (back, bad) = parse_dotenv(&text);
+        assert!(bad.is_empty(), "{bad:?}");
+        let want: Vec<(String, String)> = vars.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(back, want);
     }
 
     #[test]
