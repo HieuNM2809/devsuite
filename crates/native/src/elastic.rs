@@ -6786,6 +6786,6 @@ mod tests {
     fn float_epoch_times() {
         let a = fmt_time(&json!(1714979289123u64));
         assert_eq!(fmt_time(&json!(1714979289123.0f64)), a);
-        assert_eq!(fmt_time(&json!(1.0e300)), "1e300");
+        assert_eq!(fmt_time(&json!(1.0e300)), "1e+300", "out of range: the number as written");
     }
 }

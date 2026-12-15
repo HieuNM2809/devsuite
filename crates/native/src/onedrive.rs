@@ -3256,8 +3256,12 @@ impl OneDrive {
             err = None;
         }
         ctx.data_mut(|d| match err {
-            Some(e) => d.insert_temp(err_id, e),
-            None => d.remove::<String>(err_id),
+            Some(e) => {
+                d.insert_temp(err_id, e);
+            }
+            None => {
+                d.remove::<String>(err_id);
+            }
         });
     }
 

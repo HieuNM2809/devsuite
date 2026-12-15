@@ -1329,7 +1329,7 @@ enum Msg {
     /// Saved Markdown: the path, the hash of the text written and the file's stamp after it.
     Saved(PathBuf, u64, Result<Option<Stamp>, String>),
     /// Not saved: the file changed on disk since it was opened or last saved here.
-    Conflict(PathBuf),
+    Conflict,
     Exported(PathBuf, Result<(), String>),
     Cancelled,
     /// The open file looked at again: its stamp and, when that is not the one known, its text.
@@ -1804,7 +1804,7 @@ impl State {
                 std::thread::spawn(move || {
                     let now = stamp_of(&path);
                     let msg = if expect.is_some() && now.is_some() && now != expect {
-                        Msg::Conflict(path)
+                        Msg::Conflict
                     } else {
                         let r = crate::theme::write_atomic(&path, &text).map(|_| stamp_of(&path));
                         Msg::Saved(path, h, r)
@@ -1988,7 +1988,7 @@ impl State {
                     self.after_save = None;
                     kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được {}: {e}", file_name(&path))));
                 }
-                Msg::Conflict(_) => self.confirm = Some(Pending::Overwrite),
+                Msg::Conflict => self.confirm = Some(Pending::Overwrite),
                 Msg::Disk(path, st, text) => self.disk_seen(ctx, path, st, text, now),
                 Msg::Exported(path, Ok(())) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất HTML: {}", file_name(&path)))),
                 Msg::Exported(path, Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không xuất được {}: {e}", file_name(&path)))),

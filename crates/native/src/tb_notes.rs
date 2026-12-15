@@ -586,6 +586,11 @@ pub fn search_line(n: &Note, query: &str) -> Option<String> {
     if q.is_empty() {
         return None;
     }
+    // Only for a body that has every word, as the search itself asks; a line then shows where
+    // the first of them is.
+    if q.split_whitespace().any(|w| crate::tb_snippets::match_ranges(&n.body, w).is_empty()) {
+        return None;
+    }
     for line in n.body.lines() {
         let l = plain_line(line);
         let Some(r) = crate::tb_snippets::match_ranges(&l, &q).into_iter().next() else { continue };
