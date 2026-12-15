@@ -1,0 +1,2 @@
+("Kéo để đổi thứ tự · Ctrl+bấm: chia đôi · Shift+bấm: cửa sổ riêng · chuột phải: thêm", "Drag to reorder · Ctrl+click: split view · Shift+click: own window · right-click: more"),
+("Cửa sổ đang hẹp: thanh bên tạm hiện kiểu Icon + chữ.", "The window is narrow: the sidebar shows icons with labels for now."),
