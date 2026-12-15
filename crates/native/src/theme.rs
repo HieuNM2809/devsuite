@@ -23,10 +23,11 @@ const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-// fg3 (hints, counts, placeholder text) is held to 3:1 on every light surface it sits on, not just
-// the background: #8a939d read 2.5:1 on Paper's buttons (bg3) and 2.3:1 on the selection.
-const LIGHT_FG: (Color32, Color32, Color32) = (hex(0x1f2328), hex(0x57606a), hex(0x747d87));
-const DARK_FG: (Color32, Color32, Color32) = (hex(0xdfe1e5), hex(0xa8acb3), hex(0x7d828a));
+// fg3 (hints, counts, captions) is 11-12 px text in hundreds of places, so it is held to WCAG AA
+// 4.5:1 on the background, the surfaces and the toolbar (and 3:1 on buttons): #747d87 / #7d828a read
+// 3.5-4.2:1. fg2 moved one step further from fg3 so the three levels stay apart.
+const LIGHT_FG: (Color32, Color32, Color32) = (hex(0x1f2328), hex(0x4f5761), hex(0x616972));
+const DARK_FG: (Color32, Color32, Color32) = (hex(0xdfe1e5), hex(0xb0b4ba), hex(0x92969d));
 
 macro_rules! light {
     ($id:expr, $label:expr, $bg:expr, $bg2:expr, $bg3:expr, $panel:expr, $border:expr, $accent:expr, $sel:expr) => {
@@ -41,15 +42,19 @@ macro_rules! dark {
     };
 }
 
+// Accents are used as text (links, active tabs, matches) on bg / bg2 / panel, so they hold 4.5:1
+// there; light ones also carry white button labels at 4.5:1. The dark accents cannot do both (see
+// CHECKS): they are as light as text needs and `accent_fill` darkens them for white labels. The
+// dark selection is deep enough for secondary text on a selected row (#2f4a7a gave 3.9:1).
 pub const PRESETS: &[Palette] = &[
-    light!("white", "White", 0xffffff, 0xf3f4f6, 0xe9ebee, 0xf7f8fa, 0xd8dce1, 0x2f6fe4, 0xcfe0ff),
-    light!("paper", "Paper (warm)", 0xfffdf8, 0xf6f1e7, 0xece5d6, 0xfaf6ee, 0xe2d9c7, 0x2f6fe4, 0xcfe0ff),
-    light!("mist", "Mist (soft blue)", 0xfbfcfe, 0xeef2f8, 0xe2e8f2, 0xf3f6fb, 0xd6deea, 0x2f6fe4, 0xcfe0ff),
-    light!("mint", "Mint", 0xfbfefc, 0xedf6f1, 0xdfeee6, 0xf3faf6, 0xd2e5da, 0x1f8a5b, 0xcdeedd),
-    light!("rose", "Rose", 0xfffbfc, 0xfbf0f3, 0xf4e2e8, 0xfdf5f7, 0xecd6de, 0xc2456e, 0xf6d3df),
-    dark!("dark", "Dark", 0x1e1f22, 0x2b2d30, 0x313338, 0x232428, 0x3a3c41, 0x4f8cff, 0x2f4a7a),
-    dark!("midnight", "Midnight (navy)", 0x0f1626, 0x172033, 0x1e2940, 0x131b2c, 0x26324a, 0x4f8cff, 0x24406e),
-    dark!("graphite", "Graphite (black)", 0x121212, 0x1b1b1c, 0x232325, 0x161617, 0x2c2c2f, 0x4f8cff, 0x2f4a7a),
+    light!("white", "White", 0xffffff, 0xf3f4f6, 0xe9ebee, 0xf7f8fa, 0xd8dce1, 0x2e69d6, 0xcfe0ff),
+    light!("paper", "Paper (warm)", 0xfffdf8, 0xf6f1e7, 0xece5d6, 0xfaf6ee, 0xe2d9c7, 0x2e69d6, 0xcfe0ff),
+    light!("mist", "Mist (soft blue)", 0xfbfcfe, 0xeef2f8, 0xe2e8f2, 0xf3f6fb, 0xd6deea, 0x2e69d6, 0xcfe0ff),
+    light!("mint", "Mint", 0xfbfefc, 0xedf6f1, 0xdfeee6, 0xf3faf6, 0xd2e5da, 0x1f7d55, 0xcdeedd),
+    light!("rose", "Rose", 0xfffbfc, 0xfbf0f3, 0xf4e2e8, 0xfdf5f7, 0xecd6de, 0xbb436b, 0xf6d3df),
+    dark!("dark", "Dark", 0x1e1f22, 0x2b2d30, 0x313338, 0x232428, 0x3a3c41, 0x5691ff, 0x2d4671),
+    dark!("midnight", "Midnight (navy)", 0x0f1626, 0x172033, 0x1e2940, 0x131b2c, 0x26324a, 0x5691ff, 0x24406e),
+    dark!("graphite", "Graphite (black)", 0x121212, 0x1b1b1c, 0x232325, 0x161617, 0x2c2c2f, 0x5691ff, 0x2d4671),
 ];
 
 /// A preset by id, or a saved custom theme (`custom:<name>`); White when neither exists.
@@ -269,6 +274,13 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// The fill for a solid button with a white label: the accent, darkened until the label has 4.5:1
+/// (WCAG AA for 13 px text). The light presets' accents already pass and come back unchanged.
+#[allow(dead_code)] // New: for kit's solid buttons, which still fill with p.accent.
+pub fn accent_fill(p: &Palette) -> Color32 {
+    readable(p.accent, Color32::WHITE, Color32::BLACK, 4.5)
+}
+
 /// `--bg4`: one step above bg3 (hover on buttons).
 pub fn bg4(p: &Palette) -> Color32 {
     mix(p.bg3, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.05)
@@ -326,7 +338,7 @@ pub fn customize(base: Palette, bg: Option<[u8; 3]>, accent: Option<[u8; 3]>) ->
         let surfaces = [p.bg, p.bg2, p.bg3, p.panel];
         p.fg = readable_on(fg.0, &surfaces, step, 4.5);
         p.fg2 = readable_on(fg.1, &surfaces, p.fg, 4.5);
-        p.fg3 = readable_on(fg.2, &[p.bg, p.bg2], p.fg, 3.0);
+        p.fg3 = readable_on(fg.2, &[p.bg, p.bg2], p.fg, 4.5);
         p.sel = mix(c, p.accent, if dark { 0.32 } else { 0.2 });
     }
     if let Some([r, g, b]) = accent {
@@ -342,7 +354,7 @@ pub fn strata(p: &Palette) -> Palette {
         return *p;
     }
     if !p.dark {
-        return Palette { accent: hex(0x7c5cff), sel: hex(0xe4ddff), ..*p };
+        return Palette { accent: hex(0x7155e6), sel: hex(0xe4ddff), ..*p };
     }
     Palette {
         bg: hex(0x0b0e14),
@@ -350,11 +362,12 @@ pub fn strata(p: &Palette) -> Palette {
         bg3: hex(0x181e2c),
         panel: hex(0x10141d),
         border: hex(0x232a3b),
-        accent: hex(0x7c5cff),
+        // Lighter than the light theme's violet: #7c5cff was 4.2:1 as text on the panel.
+        accent: hex(0x9980ff),
         sel: hex(0x2b2f55),
         fg: hex(0xe6e8ee),
         fg2: hex(0xa3aab8),
-        fg3: hex(0x6f788a),
+        fg3: hex(0x7e8697),
         ..*p
     }
 }
@@ -365,7 +378,7 @@ pub fn relay(p: &Palette) -> Palette {
         return *p;
     }
     if p.dark {
-        return Palette { accent: hex(0x8b7bff), sel: hex(0x34305e), ..*p };
+        return Palette { accent: hex(0x9283ff), sel: hex(0x34305e), ..*p };
     }
     Palette {
         bg: hex(0xffffff),
@@ -374,7 +387,7 @@ pub fn relay(p: &Palette) -> Palette {
         panel: hex(0xf6f7fb),
         // #e3e6ee was 1.249:1 on white, too faint for an outline.
         border: hex(0xe2e5ed),
-        accent: hex(0x6e5ce8),
+        accent: hex(0x6a59df),
         sel: hex(0xe3e3f8),
         ..*p
     }
@@ -417,8 +430,9 @@ pub struct Check {
     pub min: f32,
 }
 
-/// White on accent (primary buttons) is held to 3:1, not 4.5: the dark presets' #4f8cff gives
-/// 3.22:1, and a blue dark enough for 4.5 would cut accent text on Dark from 5.1:1 to 3.7:1.
+/// White on accent is held to 3:1 here, not 4.5: on a dark theme one colour cannot be both 4.5:1
+/// text on the surfaces and 4.5:1 under a white label (Dark's #5691ff is 4.5 and 3.05). Solid
+/// buttons should fill with `accent_fill`, which meets 4.5. Hints are body-size text: 4.5:1.
 pub const CHECKS: &[Check] = &[
     Check { key: "fg-bg", label: "Chữ trên nền", pair: |p| (p.fg, p.bg), min: 4.5 },
     Check { key: "fg-bg2", label: "Chữ trên bề mặt", pair: |p| (p.fg, p.bg2), min: 4.5 },
@@ -426,7 +440,7 @@ pub const CHECKS: &[Check] = &[
     Check { key: "fg-panel", label: "Chữ trên thanh công cụ", pair: |p| (p.fg, p.panel), min: 4.5 },
     Check { key: "fg2-bg", label: "Chữ phụ trên nền", pair: |p| (p.fg2, p.bg), min: 4.5 },
     Check { key: "fg2-bg2", label: "Chữ phụ trên bề mặt", pair: |p| (p.fg2, p.bg2), min: 4.5 },
-    Check { key: "fg3-bg", label: "Gợi ý trên nền", pair: |p| (p.fg3, p.bg), min: 3.0 },
+    Check { key: "fg3-bg", label: "Gợi ý trên nền", pair: |p| (p.fg3, p.bg), min: 4.5 },
     Check { key: "disabled-bg", label: "Chữ bị vô hiệu trên nền", pair: |p| (mix(p.bg, p.fg, DISABLED_ALPHA), p.bg), min: 3.0 },
     Check { key: "accent-bg", label: "Màu nhấn trên nền", pair: |p| (p.accent, p.bg), min: 3.0 },
     Check { key: "white-accent", label: "Chữ trắng trên nút chính", pair: |p| (Color32::WHITE, p.accent), min: 3.0 },
@@ -566,7 +580,7 @@ fn palette_with(t: &CustomTheme, id: &'static str, label: &'static str) -> Palet
     // Like the presets: secondary text about a quarter of the way to the background, hints half.
     let fg2 = mix(text, bg, 0.28);
     p.fg2 = readable(readable(fg2, bg, text, 4.5), surface, text, 4.5);
-    p.fg3 = readable(mix(text, bg, 0.5), bg, text, 3.0);
+    p.fg3 = readable(mix(text, bg, 0.5), bg, text, 4.5);
     p
 }
 
@@ -1749,6 +1763,54 @@ mod tests {
             }
         }
         assert!(fails.is_empty(), "contrast too low:\n{}", fails.join("\n"));
+    }
+
+    /// WCAG AA for text (4.5:1) wherever the shared widgets put it in a built-in theme: main and
+    /// secondary text on every surface and the selection, hints and accent text on the background,
+    /// the surfaces and the toolbar, plus white labels on solid buttons.
+    #[test]
+    fn built_in_themes_meet_wcag_aa_for_text() {
+        let mut all = palettes();
+        for p in PRESETS {
+            all.push((format!("high_contrast(strata({}))", p.id), high_contrast(strata(p))));
+            all.push((format!("high_contrast(relay({}))", p.id), high_contrast(relay(p))));
+        }
+        let mut fails = Vec::new();
+        for (name, p) in all {
+            let mut need = |what: &str, a: Color32, b: Color32, min: f32| {
+                let r = contrast(a, b);
+                if r < min {
+                    fails.push(format!("{name}: {what} is {r:.3}, needs {min}"));
+                }
+            };
+            for (s, on) in [("bg", p.bg), ("bg2", p.bg2), ("bg3", p.bg3), ("panel", p.panel), ("bg4", bg4(&p)), ("sel", p.sel)] {
+                need(&format!("fg on {s}"), p.fg, on, 4.5);
+                need(&format!("fg2 on {s}"), p.fg2, on, 4.5);
+            }
+            for (s, on) in [("bg", p.bg), ("bg2", p.bg2), ("panel", p.panel)] {
+                need(&format!("fg3 on {s}"), p.fg3, on, 4.5);
+                need(&format!("accent on {s}"), p.accent, on, 4.5);
+            }
+            need("fg3 on bg3", p.fg3, p.bg3, 3.0);
+            need("fg3 on sel", p.fg3, p.sel, 3.0);
+            need("white on accent_fill", Color32::WHITE, accent_fill(&p), 4.5);
+            if !p.dark {
+                // Light accents carry white labels as they are.
+                need("white on accent", Color32::WHITE, p.accent, 4.5);
+                assert_eq!(accent_fill(&p), p.accent, "{name}");
+            }
+        }
+        assert!(fails.is_empty(), "below WCAG AA:\n{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn accent_fill_keeps_the_hue() {
+        for p in PRESETS.iter().filter(|p| p.dark) {
+            let f = accent_fill(p);
+            assert!(contrast(Color32::WHITE, f) >= 4.5, "{}", p.id);
+            // Darker than the accent, still blue.
+            assert!(luminance(f) < luminance(p.accent) && f.b() > f.r() && f.b() > f.g(), "{}: {f:?}", p.id);
+        }
     }
 
     #[test]
