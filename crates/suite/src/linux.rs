@@ -68,13 +68,45 @@ fn store_dir(st: &AppState) -> PathBuf {
 }
 
 fn load_hosts(st: &AppState) -> Vec<Host> {
-    std::fs::read_to_string(store_dir(st).join("hosts.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    load_hosts_strict(st).unwrap_or_default()
+}
+
+/// The saved hosts; an unreadable or damaged file is an error, so a save never replaces every
+/// host with just the one being saved.
+fn load_hosts_strict(st: &AppState) -> Result<Vec<Host>, String> {
+    let p = store_dir(st).join("hosts.json");
+    match std::fs::read_to_string(&p) {
+        Ok(s) if s.trim().is_empty() => Ok(Vec::new()),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("File {} bị hỏng ({e}): sửa hoặc xoá file rồi thử lại", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("Không đọc được {}: {e}", p.display())),
+    }
+}
+
+/// Writes through a temporary file and a rename, so a crash never leaves a half-written file.
+fn write_atomic(path: &std::path::Path, data: &str) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn save_hosts(st: &AppState, hosts: &[Host]) -> std::io::Result<()> {
-    let d = store_dir(st);
-    std::fs::create_dir_all(&d)?;
-    std::fs::write(d.join("hosts.json"), serde_json::to_string_pretty(hosts).unwrap_or_default())
+    let json = serde_json::to_string_pretty(hosts).map_err(std::io::Error::other)?;
+    write_atomic(&store_dir(st).join("hosts.json"), &json)
+}
+
+/// Serialises read-modify-write of hosts.json and known_hosts.json (two saves at once used to
+/// drop one of them).
+fn store_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+fn known_lock() -> &'static std::sync::Mutex<()> {
+    static L: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 fn public(h: &Host) -> Value {
@@ -111,7 +143,11 @@ async fn save_host(State(st): State<AppState>, Json(r): Json<SaveReq>) -> Respon
     if r.host.trim().is_empty() || r.user.trim().is_empty() {
         return err(StatusCode::BAD_REQUEST, "host and user are required");
     }
-    let mut hosts = load_hosts(&st);
+    let _guard = store_lock().lock().await;
+    let mut hosts = match load_hosts_strict(&st) {
+        Ok(h) => h,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
     let id = if r.id.is_empty() { crate::random_token()[..12].to_string() } else { r.id.clone() };
     let mut h = hosts.iter().find(|h| h.id == id).cloned().unwrap_or_default();
     h.id = id.clone();
@@ -123,7 +159,16 @@ async fn save_host(State(st): State<AppState>, Json(r): Json<SaveReq>) -> Respon
     h.key_path = r.key_path.trim().into();
     h.group = r.group.trim().into();
     if let Some(s) = r.secret {
-        h.secret = if s.is_empty() { String::new() } else { hex::encode(dpapi::protect(s.as_bytes())) };
+        h.secret = if s.is_empty() {
+            String::new()
+        } else {
+            let enc = dpapi::protect(s.as_bytes());
+            if enc.is_empty() {
+                // Saving the host without it would look like success and fail at the next login.
+                return err(StatusCode::INTERNAL_SERVER_ERROR, "Không mã hoá được mật khẩu (DPAPI)");
+            }
+            hex::encode(enc)
+        };
     }
     hosts.retain(|x| x.id != id);
     hosts.push(h.clone());
@@ -141,7 +186,11 @@ struct IdReq {
 }
 
 async fn delete_host(State(st): State<AppState>, Json(r): Json<IdReq>) -> Response {
-    let mut hosts = load_hosts(&st);
+    let _guard = store_lock().lock().await;
+    let mut hosts = match load_hosts_strict(&st) {
+        Ok(h) => h,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
     hosts.retain(|h| h.id != r.id);
     if let Err(e) = save_hosts(&st, &hosts) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -165,6 +214,41 @@ struct Client {
     key_id: String,
     /// Fingerprint seen during the handshake, for error messages.
     seen: Arc<std::sync::Mutex<Option<String>>>,
+    /// Why the key was refused when it is not a changed key (the pin file cannot be read).
+    refused: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Outcome of checking a host key against the pinned fingerprints.
+#[derive(Debug, PartialEq)]
+enum Pin {
+    /// Same key as pinned.
+    Match,
+    /// A different key is pinned for this host.
+    Changed,
+    /// First connection: trust it and save this file content.
+    New(String),
+    /// The pin file exists but cannot be read; trusting the key would also drop every pin.
+    Unreadable(String),
+}
+
+/// `file`: the pin file's text, `None` when there is none yet.
+fn pin_check(file: Option<&str>, key_id: &str, fp: &str) -> Pin {
+    let mut known: HashMap<String, String> = match file {
+        None => HashMap::new(),
+        Some(t) if t.trim().is_empty() => HashMap::new(),
+        Some(t) => match serde_json::from_str(t) {
+            Ok(m) => m,
+            Err(e) => return Pin::Unreadable(e.to_string()),
+        },
+    };
+    match known.get(key_id) {
+        Some(k) if k == fp => Pin::Match,
+        Some(_) => Pin::Changed,
+        None => {
+            known.insert(key_id.to_string(), fp.to_string());
+            Pin::New(serde_json::to_string_pretty(&known).unwrap_or_default())
+        }
+    }
 }
 
 impl russh::client::Handler for Client {
@@ -176,19 +260,32 @@ impl russh::client::Handler for Client {
             K::PublicKey { key, .. } => key.fingerprint(HashAlg::Sha256).to_string(),
             K::Certificate(c) => c.public_key().fingerprint(HashAlg::Sha256).to_string(),
         };
-        *self.seen.lock().unwrap() = Some(fp.clone());
-        let mut known: HashMap<String, String> =
-            std::fs::read_to_string(&self.known).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        match known.get(&self.key_id) {
-            Some(k) => Ok(*k == fp),
-            None => {
-                // Trust on first use.
-                known.insert(self.key_id.clone(), fp);
-                if let Some(d) = self.known.parent() {
-                    let _ = std::fs::create_dir_all(d);
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp.clone());
+        let _g = known_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let file = match std::fs::read_to_string(&self.known) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Không đọc được {}: {e}", self.known.display()));
+                return Ok(false);
+            }
+        };
+        match pin_check(file.as_deref(), &self.key_id, &fp) {
+            Pin::Match => Ok(true),
+            Pin::Changed => Ok(false),
+            Pin::New(text) => {
+                // Trust on first use. A pin that cannot be saved would be trusted again blindly
+                // next time, so the connection is refused instead.
+                if let Err(e) = write_atomic(&self.known, &text) {
+                    *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("Không lưu được host key vào {}: {e}", self.known.display()));
+                    return Ok(false);
                 }
-                let _ = std::fs::write(&self.known, serde_json::to_string_pretty(&known).unwrap_or_default());
                 Ok(true)
+            }
+            Pin::Unreadable(e) => {
+                *self.refused.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("File {} bị hỏng ({e}): sửa hoặc xoá file rồi thử lại", self.known.display()));
+                Ok(false)
             }
         }
     }
@@ -208,17 +305,26 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
         ..Default::default()
     });
     let seen = Arc::new(std::sync::Mutex::new(None));
-    let handler = Client { known: store_dir(st).join("known_hosts.json"), key_id: format!("{}:{}", h.host, h.port), seen: seen.clone() };
+    let refused = Arc::new(std::sync::Mutex::new(None));
+    let handler = Client {
+        known: store_dir(st).join("known_hosts.json"),
+        key_id: format!("{}:{}", h.host, h.port),
+        seen: seen.clone(),
+        refused: refused.clone(),
+    };
     let addr = (h.host.as_str(), h.port);
     let mut session = tokio::time::timeout(Duration::from_secs(15), russh::client::connect(config, addr, handler))
         .await
         .map_err(|_| format!("Hết thời gian kết nối tới {}:{}", h.host, h.port))?
         .map_err(|e| match e {
+            russh::Error::UnknownKey if refused.lock().map(|r| r.is_some()).unwrap_or(false) => {
+                refused.lock().ok().and_then(|mut r| r.take()).unwrap_or_default()
+            }
             russh::Error::UnknownKey => format!(
                 "Host key của {}:{} đã THAY ĐỔI (hiện tại {}). Có thể bị tấn công MITM hoặc server được cài lại. Xoá dòng của host trong {} nếu bạn chắc chắn.",
                 h.host,
                 h.port,
-                seen.lock().unwrap().clone().unwrap_or_default(),
+                seen.lock().map(|s| s.clone()).unwrap_or_default().unwrap_or_default(),
                 store_dir(st).join("known_hosts.json").display()
             ),
             e => format!("Không kết nối được {}:{}: {e}", h.host, h.port),
@@ -250,21 +356,45 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
 
 async fn handle_for(st: &AppState, id: &str) -> Result<(Host, Handle), String> {
     let h = load_hosts(st).into_iter().find(|h| h.id == id).ok_or("Không tìm thấy host")?;
-    let mut p = pool().lock().await;
-    if let Some(c) = p.get(id) {
+    if let Some(c) = pool().lock().await.get(id) {
         if !c.is_closed() {
             return Ok((h, c.clone()));
         }
     }
-    let c = connect(st, &h).await?;
+    // The pool lock is not held while connecting: one slow or dead host used to block every
+    // request to every other host. The whole login (not only the TCP connect) has a deadline.
+    let c = tokio::time::timeout(CONNECT_DEADLINE, connect(st, &h))
+        .await
+        .map_err(|_| format!("Hết thời gian đăng nhập SSH vào {}:{}", h.host, h.port))??;
+    let mut p = pool().lock().await;
+    if let Some(other) = p.get(id) {
+        // Another request connected meanwhile: share its connection, drop ours.
+        if !other.is_closed() {
+            return Ok((h, other.clone()));
+        }
+    }
     p.insert(id.to_string(), c.clone());
     Ok((h, c))
 }
+
+const CONNECT_DEADLINE: Duration = Duration::from_secs(40);
+/// Output kept from one command; past it the command's channel is closed.
+const MAX_STDOUT: usize = 16 << 20;
+const MAX_STDERR: usize = 1 << 20;
 
 pub struct ExecOut {
     code: Option<u32>,
     stdout: String,
     stderr: String,
+    /// The output passed [`MAX_STDOUT`] and was cut there.
+    truncated: bool,
+}
+
+/// Appends `data` to `buf` up to `max` bytes; false when something did not fit.
+fn push_capped(buf: &mut Vec<u8>, data: &[u8], max: usize) -> bool {
+    let room = max.saturating_sub(buf.len());
+    buf.extend_from_slice(&data[..data.len().min(room)]);
+    data.len() <= room
 }
 
 async fn run(handle: &Handle, cmd: &str, stdin: Option<String>, timeout: Duration) -> Result<ExecOut, String> {
@@ -272,27 +402,50 @@ async fn run(handle: &Handle, cmd: &str, stdin: Option<String>, timeout: Duratio
     ch.exec(true, cmd.as_bytes()).await.map_err(|e| e.to_string())?;
     if let Some(input) = stdin {
         ch.data(input.as_bytes()).await.map_err(|e| e.to_string())?;
-        ch.eof().await.map_err(|e| e.to_string())?;
     }
-    let (mut out, mut errb, mut code) = (Vec::new(), Vec::new(), None);
+    // Always end stdin: a command that reads it (`cat`, a prompt) gets EOF instead of hanging
+    // until the timeout.
+    ch.eof().await.map_err(|e| e.to_string())?;
+    let (mut out, mut errb, mut code, mut truncated) = (Vec::new(), Vec::new(), None, false);
     let read = async {
         while let Some(msg) = ch.wait().await {
             match msg {
-                russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                russh::ChannelMsg::ExtendedData { data, .. } => errb.extend_from_slice(&data),
+                russh::ChannelMsg::Data { data } => {
+                    if !push_capped(&mut out, &data, MAX_STDOUT) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                russh::ChannelMsg::ExtendedData { data, .. } => {
+                    push_capped(&mut errb, &data, MAX_STDERR);
+                }
                 russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
                 _ => {}
             }
-            if out.len() > 16 * 1024 * 1024 {
-                break;
-            }
         }
     };
-    if tokio::time::timeout(timeout, read).await.is_err() {
+    let timed_out = tokio::time::timeout(timeout, read).await.is_err();
+    if timed_out || truncated {
+        // The command may still be running and writing: close its channel instead of leaving it
+        // open (and stalled) on the shared connection.
         let _ = ch.close().await;
+    }
+    if timed_out {
         return Err(format!("Lệnh chạy quá {} giây", timeout.as_secs()));
     }
-    Ok(ExecOut { code, stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&errb).into_owned() })
+    Ok(ExecOut { code, stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&errb).into_owned(), truncated })
+}
+
+/// The command line run for `/linux/exec`. With sudo the command runs in `sh -c`, its stdin
+/// set to /dev/null first: when sudo does not ask for the password (cached, NOPASSWD) the
+/// password sent on stdin is never read by the command itself.
+fn sudo_command(cmd: &str, password: bool) -> String {
+    let quoted = format!("exec </dev/null; {cmd}").replace('\'', r"'\''");
+    if password {
+        format!("sudo -S -p '' sh -c '{quoted}'")
+    } else {
+        format!("sudo -n sh -c '{quoted}'")
+    }
 }
 
 /// Runs `cmd` on host `id`; retries once on a fresh connection if the pooled one died.
@@ -300,10 +453,9 @@ async fn exec_on(st: &AppState, id: &str, cmd: &str, sudo: bool, timeout: Durati
     for attempt in 0..2 {
         let (h, handle) = handle_for(st, id).await?;
         let (cmd, input) = if sudo && h.user != "root" {
-            let quoted = cmd.replace('\'', r"'\''");
             match (h.auth.as_str(), secret_of(&h)) {
-                ("password", Some(pw)) => (format!("sudo -S -p '' sh -c '{quoted}'"), Some(format!("{pw}\n"))),
-                _ => (format!("sudo -n sh -c '{quoted}'"), None),
+                ("password", Some(pw)) => (sudo_command(cmd, true), Some(format!("{pw}\n"))),
+                _ => (sudo_command(cmd, false), None),
             }
         } else {
             (cmd.to_string(), None)
@@ -333,7 +485,7 @@ struct ExecReq {
 async fn exec(State(st): State<AppState>, Json(r): Json<ExecReq>) -> Response {
     let t = Duration::from_secs(r.timeout.unwrap_or(120).clamp(1, 3600));
     match exec_on(&st, &r.id, &r.cmd, r.sudo, t).await {
-        Ok(o) => Json(json!({ "code": o.code, "stdout": o.stdout, "stderr": o.stderr })).into_response(),
+        Ok(o) => Json(json!({ "code": o.code, "stdout": o.stdout, "stderr": o.stderr, "truncated": o.truncated })).into_response(),
         Err(e) => err(StatusCode::BAD_GATEWAY, e),
     }
 }
@@ -563,6 +715,10 @@ fn d_cols() -> u32 {
 fn d_rows() -> u32 {
     32
 }
+/// A terminal size from the client, kept in the range the local terminal accepts.
+fn pty_dim(v: u64) -> u32 {
+    v.clamp(2, 1000) as u32
+}
 
 /// WebSocket ↔ remote PTY. Binary frames carry terminal data; text frames carry
 /// `{"resize":[cols,rows]}` (same protocol as /api/term).
@@ -578,7 +734,7 @@ async fn shell(State(st): State<AppState>, ws: WebSocketUpgrade, Query(q): Query
         };
         let ch = async {
             let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
-            ch.request_pty(false, "xterm-256color", q.cols, q.rows, 0, 0, &[]).await.map_err(|e| e.to_string())?;
+            ch.request_pty(false, "xterm-256color", pty_dim(q.cols as u64), pty_dim(q.rows as u64), 0, 0, &[]).await.map_err(|e| e.to_string())?;
             ch.request_shell(false).await.map_err(|e| e.to_string())?;
             Ok::<_, String>(ch)
         }
@@ -604,9 +760,9 @@ async fn shell(State(st): State<AppState>, ws: WebSocketUpgrade, Query(q): Query
                     Some(Ok(Message::Text(t))) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&t) {
                             if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
-                                let c = r.first().and_then(|x| x.as_u64()).unwrap_or(80) as u32;
-                                let rws = r.get(1).and_then(|x| x.as_u64()).unwrap_or(24) as u32;
-                                let _ = ch.window_change(c, rws, 0, 0).await;
+                                let c = r.first().and_then(|x| x.as_u64()).unwrap_or(80);
+                                let rws = r.get(1).and_then(|x| x.as_u64()).unwrap_or(24);
+                                let _ = ch.window_change(pty_dim(c), pty_dim(rws), 0, 0).await;
                             } else if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
                                 if ch.data(d.as_bytes()).await.is_err() { break; }
                             }
@@ -728,6 +884,37 @@ mod tests {
         assert_eq!(super::docker_state_of("Removal In Progress"), "removing");
         assert_eq!(super::docker_state_of("Dead"), "dead");
         assert_eq!(super::docker_state_of("??"), "");
+    }
+
+    #[test]
+    fn host_key_pins() {
+        use super::{pin_check, Pin};
+        let Pin::New(text) = pin_check(None, "h:22", "SHA256:a") else { panic!("first use should pin") };
+        assert_eq!(pin_check(Some(&text), "h:22", "SHA256:a"), Pin::Match);
+        assert_eq!(pin_check(Some(&text), "h:22", "SHA256:b"), Pin::Changed);
+        // A second host is added next to the first, which stays pinned.
+        let Pin::New(two) = pin_check(Some(&text), "g:2222", "SHA256:c") else { panic!() };
+        assert_eq!(pin_check(Some(&two), "h:22", "SHA256:b"), Pin::Changed);
+        assert!(matches!(pin_check(Some("  \n"), "h:22", "x"), Pin::New(_)));
+        // A damaged file is never replaced by a new one holding only this host.
+        assert!(matches!(pin_check(Some("{\"h:22\": \"SHA256:a\""), "h:22", "SHA256:b"), Pin::Unreadable(_)));
+    }
+
+    #[test]
+    fn sudo_never_feeds_the_password_to_the_command() {
+        let c = super::sudo_command("cat /etc/it's", true);
+        assert_eq!(c, r"sudo -S -p '' sh -c 'exec </dev/null; cat /etc/it'\''s'");
+        assert!(super::sudo_command("id", false).starts_with("sudo -n sh -c 'exec </dev/null; id'"));
+    }
+
+    #[test]
+    fn output_caps() {
+        let mut b = Vec::new();
+        assert!(super::push_capped(&mut b, b"abc", 5));
+        assert!(!super::push_capped(&mut b, b"def", 5));
+        assert_eq!(b, b"abcde");
+        assert_eq!(super::pty_dim(0), 2);
+        assert_eq!(super::pty_dim(u64::MAX), 1000);
     }
 
     #[test]

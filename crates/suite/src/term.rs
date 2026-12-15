@@ -73,7 +73,9 @@ fn agent_command(cmd: &str) -> (String, Vec<String>) {
         (ps.into(), vec!["-NoLogo".into(), "-NoExit".into(), "-Command".into(), cmd.into()])
     } else {
         let sh = default_shell();
-        (sh.clone(), vec!["-c".into(), format!("{cmd}; exec {sh} -l")])
+        // $SHELL may contain spaces or quotes: pass it as one quoted word.
+        let q = sh.replace('\'', r"'\''");
+        (sh.clone(), vec!["-c".into(), format!("{cmd}; exec '{q}' -l")])
     }
 }
 /// True when the agent command can be found on PATH (npm installs add .cmd / .ps1 shims on Windows).
@@ -270,8 +272,14 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
     }
     let _ = child.kill();
     drop(in_tx);
+    // Closing the pseudo console also ends programs the shell started (ConPTY sends them
+    // CTRL_CLOSE_EVENT; a Unix pty hangs them up).
     drop(master);
     send_task.abort();
+    // Reap the shell so it does not stay a zombie / keep its process handle open.
+    tokio::task::spawn_blocking(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
