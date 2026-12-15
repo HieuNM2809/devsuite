@@ -689,6 +689,10 @@ impl Api {
     fn close_tabs(&mut self, uids: &[u64]) {
         let gone: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| uids.contains(&t.uid)).map(|(i, _)| i).collect();
         self.active = active_after(self.tabs.len(), self.active, &gone);
+        // A request still on its way is stopped (its connection closes), not left running.
+        for t in self.tabs.iter_mut().filter(|t| uids.contains(&t.uid)) {
+            t.cancel_send();
+        }
         self.tabs.retain(|t| !uids.contains(&t.uid));
     }
 
@@ -1094,8 +1098,13 @@ impl Api {
         if let Some((m, e)) = self.status.clone() {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(m).size(12.0).color(if e { kit::bad_text(p) } else { p.fg2 }));
-                    if kit::icon_btn(ui, p, "x", "").clicked() {
+                    // A long message (a whole network error) is cut so the close button stays in view.
+                    let w = (ui.available_width() - 40.0).max(60.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(w);
+                        ui.add(egui::Label::new(RichText::new(&m).size(12.0).color(if e { kit::bad_text(p) } else { p.fg2 })).truncate()).on_hover_text(&m);
+                    });
+                    if kit::icon_btn(ui, p, "x", tr("Ẩn thông báo")).clicked() {
                         self.status = None;
                     }
                 });
@@ -1257,13 +1266,14 @@ impl Api {
         let envs: Vec<(String, String)> = state["environments"].as_array().map(|a| a.iter().map(|e| (e["id"].as_str().unwrap_or("").to_string(), e["name"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
         let cur = state["activeEnv"].as_str().map(str::to_string);
         let label = envs.iter().find(|(id, _)| Some(id) == cur.as_ref()).map(|(_, n)| n.clone()).unwrap_or_else(|| tr("Không dùng môi trường").into());
+        let mut picked: Option<Value> = None;
         egui::ComboBox::from_id_salt("api-env").selected_text(RichText::new(label).size(12.5)).width(190.0).show_ui(ui, |ui| {
             if ui.selectable_label(cur.is_none(), tr("Không dùng môi trường")).clicked() {
-                state["activeEnv"] = Value::Null;
+                picked = Some(Value::Null);
             }
             for (id, name) in &envs {
                 if ui.selectable_label(cur.as_deref() == Some(id), name).clicked() {
-                    state["activeEnv"] = json!(id);
+                    picked = Some(json!(id));
                 }
             }
         });
@@ -1297,6 +1307,24 @@ impl Api {
         });
         if let Some(id) = edit {
             self.env_edit = Some(id);
+        }
+        if let Some(v) = picked {
+            let ctx = ui.ctx().clone();
+            self.set_active_env(&ctx, v);
+        }
+    }
+
+    /// Picks the environment in use (Null: none). Relay keeps the choice, so it is saved right
+    /// away (before, it was lost on restart); with environment edits not saved yet, it goes with
+    /// that save instead of saving those edits behind the user's back.
+    fn set_active_env(&mut self, ctx: &egui::Context, v: Value) {
+        let Some(s) = self.state.as_mut() else { return };
+        if s["activeEnv"] == v {
+            return;
+        }
+        s["activeEnv"] = v;
+        if !self.state_dirty {
+            self.save_state(ctx);
         }
     }
 
@@ -1384,6 +1412,8 @@ impl Api {
             Close(usize),
             Others(usize),
             All,
+            Right(usize),
+            Saved,
             Dup(usize),
             PopOut(u64),
         }
@@ -1395,7 +1425,10 @@ impl Api {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     // Tabs in their own window are not in the bar until they come back.
+                    let saved_n = self.tabs.iter().filter(|t| !t.popped && !t.dirty).count();
+                    let all: Vec<(u64, bool)> = self.tabs.iter().map(|t| (t.uid, t.popped)).collect();
                     for (i, t) in self.tabs.iter().enumerate().filter(|(_, t)| !t.popped) {
+                        let right_n = tabs_right_of(&all, i).len();
                         let on = i == self.active;
                         let m = if t.req["type"] == "ws" { live_kind(t.req["url"].as_str().unwrap_or("")) } else { t.req["method"].as_str().unwrap_or("GET") };
                         let name = t.req["name"].as_str().unwrap_or("");
@@ -1455,6 +1488,14 @@ impl Api {
                                 act = Some(A::Others(i));
                                 ui.close();
                             }
+                            if ui.add_enabled(right_n > 0, egui::Button::new(crate::i18n::t("Đóng các tab bên phải"))).clicked() {
+                                act = Some(A::Right(i));
+                                ui.close();
+                            }
+                            if ui.add_enabled(saved_n > 0, egui::Button::new(crate::i18n::t("Đóng các tab không có thay đổi"))).on_hover_text(crate::i18n::t("Các tab có thay đổi chưa lưu vẫn mở")).clicked() {
+                                act = Some(A::Saved);
+                                ui.close();
+                            }
                             if ui.button(tr("Đóng tất cả tab")).clicked() {
                                 act = Some(A::All);
                                 ui.close();
@@ -1496,6 +1537,16 @@ impl Api {
                 self.request_close(self.tabs.iter().filter(|t| !t.popped).map(|t| t.uid).filter(|u| *u != keep).collect());
             }
             Some(A::All) => self.request_close(self.tabs.iter().filter(|t| !t.popped).map(|t| t.uid).collect()),
+            Some(A::Right(i)) => {
+                self.active = i;
+                let all: Vec<(u64, bool)> = self.tabs.iter().map(|t| (t.uid, t.popped)).collect();
+                self.request_close(tabs_right_of(&all, i));
+            }
+            // Tabs without changes close at once; nothing to ask about.
+            Some(A::Saved) => {
+                let uids: Vec<u64> = self.tabs.iter().filter(|t| !t.popped && !t.dirty).map(|t| t.uid).collect();
+                self.close_tabs(&uids);
+            }
             Some(A::PopOut(uid)) => self.pop_out_tab(uid),
             Some(A::Dup(i)) => {
                 let mut req = self.tabs[i].req.clone();
@@ -1544,6 +1595,8 @@ impl Api {
         let cur = state["activeEnv"].as_str().map(str::to_string);
         let mut pick: Option<Value> = None;
         let mut edit: Option<String> = None;
+        let mut dup: Option<String> = None;
+        let mut del: Option<(String, String)> = None;
         let globals_n = state["globals"].as_array().map_or(0, Vec::len);
         for (id, name, n) in std::iter::once(("\u{1}".to_string(), "Globals".to_string(), globals_n)).chain(envs) {
             let is_globals = id == "\u{1}";
@@ -1572,14 +1625,34 @@ impl Api {
                         edit = Some(id.clone());
                         ui.close();
                     }
+                    if ui.button(tr("Nhân bản")).clicked() {
+                        dup = Some(id.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(RichText::new(tr("Xoá")).color(kit::bad_text(p))).clicked() {
+                        del = Some((id.clone(), name.clone()));
+                        ui.close();
+                    }
                 });
             }
         }
-        if let Some(v) = pick {
-            state["activeEnv"] = v;
-        }
         if let Some(e) = edit {
             self.env_edit = Some(e);
+        }
+        if let Some(id) = dup {
+            if let Some(new) = self.state.as_mut().and_then(|s| dup_env(&mut s["environments"], &id)) {
+                // Opens in the editor, to rename it; saved with Save there.
+                self.env_edit = Some(new);
+                self.state_dirty = true;
+            }
+        }
+        if let Some((id, name)) = del {
+            self.modal = Some(Modal::DeleteEnv { id, name });
+        }
+        if let Some(v) = pick {
+            let ctx = ui.ctx().clone();
+            self.set_active_env(&ctx, v);
         }
         ui.add_space(8.0);
         ui.label(RichText::new(tr("Môi trường đang dùng (chọn ở góc trên bên phải) điền các {{biến}}. Tests có thể đặt biến từ phản hồi.")).size(11.5).color(p.fg3));
@@ -1653,9 +1726,7 @@ impl Api {
             self.save_state(ctx);
         }
         if activate {
-            if let Some(s) = self.state.as_mut() {
-                s["activeEnv"] = json!(id);
-            }
+            self.set_active_env(ctx, json!(id));
         }
         if delete {
             let name = self.state.as_ref().and_then(|s| s["environments"].as_array()?.iter().find(|e| e["id"] == id.as_str())?["name"].as_str().map(str::to_string)).unwrap_or_default();
@@ -1940,6 +2011,7 @@ impl Api {
     fn runner_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut close = false;
         let mut rerun = false;
+        let mut rerun_failed = false;
         let Some(run) = self.runner.as_mut() else { return };
         let total = run.queue.len();
         let done = run.rows.len();
@@ -1957,6 +2029,9 @@ impl Api {
                         }
                     } else {
                         rerun = kit::primary_btn(ui, p, "play", tr("Chạy lại")).clicked();
+                        if run.rows.iter().any(row_failed) {
+                            rerun_failed = kit::btn(ui, p, "refresh", crate::i18n::t("Chạy lại request lỗi")).on_hover_text(crate::i18n::t("Chỉ gửi lại các request bị lỗi HTTP hoặc trượt test ở lần chạy này")).clicked();
+                        }
                     }
                 });
             });
@@ -2056,6 +2131,10 @@ impl Api {
                 }
             });
         });
+        if rerun_failed {
+            run.queue = failed_queue(&run.queue, &run.rows);
+            rerun = true;
+        }
         if rerun {
             run.rows.clear();
             run.next = 0;
@@ -2411,6 +2490,21 @@ impl Api {
             self.save_state(ctx);
         }
         if let Some(id) = delete {
+            // Every request inside goes too: their tabs close, or, with unsaved edits, stay open
+            // as new requests (Save then asks where), instead of pointing at nothing.
+            let mut gone = HashSet::new();
+            if let Some(n) = self.state.as_ref().and_then(|s| find_node(s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]), &id)) {
+                subtree_ids(n, &mut gone);
+            }
+            gone.insert(id.clone());
+            let (kept, close) = tabs_of_deleted(&self.tabs, &gone);
+            for t in self.tabs.iter_mut().filter(|t| kept.contains(&t.uid)) {
+                t.id = None;
+            }
+            if !kept.is_empty() {
+                self.status = Some((tf(format!("{} tab có thay đổi chưa lưu vẫn mở dạng request mới", kept.len())), false));
+            }
+            self.close_tabs(&close);
             if let Some(state) = self.state.as_mut() {
                 if let Some(a) = state["collections"].as_array_mut() {
                     let before = a.len();
@@ -2420,8 +2514,6 @@ impl Api {
                     }
                 }
             }
-            self.tabs.retain(|t| t.id.as_deref() != Some(id.as_str()));
-            self.active = self.active.min(self.tabs.len().saturating_sub(1));
             self.save_state(ctx);
         }
         if !close && self.modal.is_none() {
@@ -2565,6 +2657,12 @@ fn row_failed(r: &RunRow) -> bool {
     r.error || r.tests.iter().any(|t| !t.1)
 }
 
+/// The requests of a run that failed (HTTP / network error or a failing test), for "Run failed
+/// again". Rows come back in queue order, one per request sent, so row k is queue[k].
+fn failed_queue(queue: &[(Option<String>, Value)], rows: &[RunRow]) -> Vec<(Option<String>, Value)> {
+    rows.iter().zip(queue).filter(|(r, _)| row_failed(r)).map(|(_, q)| q.clone()).collect()
+}
+
 /// The run as a Markdown report: totals, then one table row per request.
 fn run_report(title: &str, rows: &[RunRow], elapsed: u128) -> String {
     let (pass, fail) = rows.iter().flat_map(|r| r.tests.iter()).fold((0, 0), |(a, b), t| if t.1 { (a + 1, b) } else { (a, b + 1) });
@@ -2658,6 +2756,12 @@ fn popup_title(req: &Value) -> String {
 fn nearest_shown(shown: &[bool], active: usize) -> usize {
     let a = active.min(shown.len().saturating_sub(1));
     (a..shown.len()).find(|i| shown[*i]).or_else(|| (0..a).rev().find(|i| shown[*i])).unwrap_or(a)
+}
+
+/// "Close tabs to the right": the tabs after `i` in the bar, as (uid, in its own window) pairs;
+/// those in their own window stay open.
+fn tabs_right_of(tabs: &[(u64, bool)], i: usize) -> Vec<u64> {
+    tabs.iter().skip(i + 1).filter(|(_, popped)| !popped).map(|(u, _)| *u).collect()
 }
 
 /// Ctrl+Tab over the tabs in the bar only (those in their own window are skipped).
@@ -2887,6 +2991,35 @@ fn remove_node(items: &mut Value, id: &str) -> bool {
     arr.iter_mut().any(|it| it.get_mut("items").is_some_and(|c| remove_node(c, id)))
 }
 
+/// Copies an environment (new id, "<name> Copy") right after itself; returns the copy's id.
+fn dup_env(envs: &mut Value, id: &str) -> Option<String> {
+    let arr = envs.as_array_mut()?;
+    let i = arr.iter().position(|e| e["id"] == id)?;
+    let mut c = arr[i].clone();
+    let new = new_id();
+    c["id"] = json!(new);
+    c["name"] = json!(format!("{} Copy", c["name"].as_str().unwrap_or("")));
+    arr.insert(i + 1, c);
+    Some(new)
+}
+
+/// The ids of everything inside a node (not the node's own).
+fn subtree_ids(node: &Value, out: &mut HashSet<String>) {
+    for it in node["items"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        if let Some(id) = it["id"].as_str() {
+            out.insert(id.to_string());
+        }
+        subtree_ids(it, out);
+    }
+}
+
+/// Tabs of deleted requests: (unsaved ones that stay open unlinked, saved ones that close).
+fn tabs_of_deleted(tabs: &[Tab], gone: &HashSet<String>) -> (Vec<u64>, Vec<u64>) {
+    let hit = tabs.iter().filter(|t| t.id.as_ref().is_some_and(|i| gone.contains(i)));
+    let (kept, close): (Vec<&Tab>, Vec<&Tab>) = hit.partition(|t| t.dirty);
+    (kept.iter().map(|t| t.uid).collect(), close.iter().map(|t| t.uid).collect())
+}
+
 fn fresh_ids(v: &mut Value) {
     if v.get("id").is_some() {
         v["id"] = json!(new_id());
@@ -3046,14 +3179,7 @@ fn resolve(s: &str, vars: &HashMap<String, String>) -> String {
                 break;
             };
             let name = after[..j].trim();
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let v = match name {
-                "$guid" | "$randomUUID" => Some(uuid_v4()),
-                "$timestamp" => Some(now.as_secs().to_string()),
-                "$isoTimestamp" => Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-                "$randomInt" => Some((now.subsec_nanos() % 1000).to_string()),
-                n => vars.get(n).cloned(),
-            };
+            let v = dynamic_var(name).or_else(|| vars.get(name).cloned());
             match v {
                 Some(v) => out.push_str(&v),
                 None => out.push_str(&rest[i..i + 2 + j + 2]),
@@ -3078,11 +3204,49 @@ fn resolve_once_more(s: &str, vars: &HashMap<String, String>) -> String {
     out
 }
 
-fn uuid_v4() -> String {
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let h = format!("{:032x}", n ^ (n.rotate_left(64)).wrapping_mul(0x9e3779b97f4a7c15_u128));
-    format!("{}-{}-4{}-a{}-{}", &h[0..8], &h[8..12], &h[13..16], &h[17..20], &h[20..32])
+/// A random number. The clock alone repeated: Windows' clock ticks every 100 ns, so two
+/// `{{$guid}}` in one body came out equal and `{{$randomInt}}` was always a multiple of 100.
+/// Each call hashes a counter with fresh random keys (std's RandomState), no extra crate.
+fn rand_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    h.finish()
 }
+
+/// A version 4 UUID (random, RFC 4122 variant).
+fn uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&rand_u64().to_le_bytes());
+    b[8..].copy_from_slice(&rand_u64().to_le_bytes());
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// Postman's generated variables, a new value each time: None when `name` is not one of them.
+fn dynamic_var(name: &str) -> Option<String> {
+    const ALNUM: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    Some(match name {
+        "$guid" | "$randomUUID" => uuid_v4(),
+        "$timestamp" => now.as_secs().to_string(),
+        "$isoTimestamp" => chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        // 0 to 1000, as in Postman.
+        "$randomInt" => (rand_u64() % 1001).to_string(),
+        "$randomAlphaNumeric" => (ALNUM[(rand_u64() % ALNUM.len() as u64) as usize] as char).to_string(),
+        "$randomBoolean" => (rand_u64() & 1 == 1).to_string(),
+        // example.com is reserved for examples: test mail never reaches a real person.
+        "$randomEmail" => format!("user{}@example.com", rand_u64() % 1_000_000),
+        _ => return None,
+    })
+}
+
+/// The generated variables: shown as known (accent) in the editors; any other {{$name}} is sent as written.
+const DYNAMIC_VARS: [&str; 8] = ["$guid", "$randomUUID", "$timestamp", "$isoTimestamp", "$randomInt", "$randomAlphaNumeric", "$randomBoolean", "$randomEmail"];
 
 /// What the request view asks the tool to do.
 #[derive(Default)]
@@ -3117,7 +3281,7 @@ fn var_job(s: &str, vars: &HashMap<String, String>, p: &Palette, font: egui::Fon
             break;
         };
         let name = after[..j].trim();
-        let known = name.starts_with('$') || vars.contains_key(name);
+        let known = DYNAMIC_VARS.contains(&name) || vars.contains_key(name);
         let c = if known { p.accent } else { kit::bad_text(p) };
         job.append(&rest[i..i + j + 4], 0.0, egui::TextFormat { font_id: font.clone(), color: c, background: c.gamma_multiply(0.14), ..Default::default() });
         rest = &after[j + 2..];
@@ -3142,7 +3306,7 @@ fn vars_hover(resp: egui::Response, s: &str, vars: &HashMap<String, String>, p: 
 
 /// `{{name}}` and its value, or that nothing defines it.
 fn var_line(ui: &mut egui::Ui, p: &Palette, n: &str, vars: &HashMap<String, String>) {
-    let v = if n.starts_with('$') {
+    let v = if DYNAMIC_VARS.contains(&n) {
         Some(tr("(tạo khi gửi)").to_string())
     } else if is_secret_var(vars, n) && vars.contains_key(n) {
         Some(crate::i18n::t("•••• (biến bí mật)").to_string())
@@ -3172,7 +3336,7 @@ fn with_vars(job: egui::text::LayoutJob, vars: &HashMap<String, String>, p: &Pal
             if at < x {
                 out.append(&job.text[at..x], 0.0, sec.format.clone());
             }
-            let c = if name.starts_with('$') || vars.contains_key(name) { p.accent } else { kit::bad_text(p) };
+            let c = if DYNAMIC_VARS.contains(&name.as_str()) || vars.contains_key(name) { p.accent } else { kit::bad_text(p) };
             out.append(&job.text[x..y], 0.0, egui::TextFormat { color: c, background: c.gamma_multiply(0.14), ..sec.format.clone() });
             at = y;
         }
@@ -3987,7 +4151,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "filter", 13.0, p.fg3);
                 ui.add(egui::TextEdit::singleline(&mut t.res_hfilter).hint_text(tr("Lọc header")).desired_width(220.0));
-                if !t.res_hfilter.is_empty() && kit::icon_btn(ui, p, "x", "").clicked() {
+                if !t.res_hfilter.is_empty() && kit::icon_btn(ui, p, "x", tr("Xoá bộ lọc")).clicked() {
                     t.res_hfilter.clear();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -7064,6 +7228,84 @@ mod popup_tests {
         assert_eq!(popup_title(&json!({ "type": "ws", "url": "wss://x/socket", "name": "Echo" })), "WS Echo");
         assert_ne!(popup_viewport(1), popup_viewport(2));
         assert_eq!(popup_viewport(7), kit::popup_viewport_id(&("api-tab", 7u64)));
+    }
+}
+
+#[cfg(test)]
+mod pass9_tests {
+    use super::*;
+
+    #[test]
+    fn generated_variables_differ_every_time() {
+        let ids: HashSet<String> = (0..300).map(|_| uuid_v4()).collect();
+        assert_eq!(ids.len(), 300, "two {{$guid}} in one tick came out equal");
+        for u in ids.iter().take(20) {
+            let b = u.as_bytes();
+            assert_eq!(u.len(), 36, "{u}");
+            assert_eq!((b[8], b[13], b[14], b[18], b[23]), (b'-', b'-', b'4', b'-', b'-'), "{u}");
+            assert!(matches!(b[19], b'8' | b'9' | b'a' | b'b'), "{u}");
+        }
+        let ints: Vec<u64> = (0..300).map(|_| dynamic_var("$randomInt").unwrap().parse().unwrap()).collect();
+        assert!(ints.iter().all(|n| *n <= 1000));
+        assert!(ints.iter().any(|n| n % 100 != 0), "only multiples of 100: {ints:?}");
+        let s = resolve("{{$guid}} {{ $guid }}", &HashMap::new());
+        let (a, b) = s.split_once(' ').unwrap();
+        assert_ne!(a, b);
+        assert!(matches!(dynamic_var("$randomBoolean").as_deref(), Some("true" | "false")));
+        let c = dynamic_var("$randomAlphaNumeric").unwrap();
+        assert!(c.len() == 1 && c.chars().all(|x| x.is_ascii_alphanumeric()), "{c}");
+        assert!(dynamic_var("$randomEmail").unwrap().ends_with("@example.com"));
+        assert_eq!(dynamic_var("$nope"), None);
+        assert_eq!(dynamic_var("plain"), None);
+        // An unknown generated name is sent as written; a variable still wins over nothing.
+        assert_eq!(resolve("{{$nope}}", &HashMap::new()), "{{$nope}}");
+        assert_eq!(resolve("{{x}}", &HashMap::from([("x".to_string(), "1".to_string())])), "1");
+        for n in DYNAMIC_VARS {
+            assert!(dynamic_var(n).is_some(), "{n}");
+        }
+    }
+
+    #[test]
+    fn deleting_a_folder_handles_the_tabs_inside() {
+        let ws = json!({ "collections": [{ "type": "collection", "id": "c", "items": [
+            { "type": "folder", "id": "f", "items": [{ "type": "request", "id": "r1" }, { "type": "folder", "id": "f2", "items": [{ "type": "request", "id": "r2" }] }] },
+            { "type": "request", "id": "r3" }] }] });
+        let f = find_node(ws["collections"].as_array().unwrap(), "f").unwrap();
+        let mut gone = HashSet::new();
+        subtree_ids(f, &mut gone);
+        assert_eq!(gone, HashSet::from(["r1".to_string(), "f2".to_string(), "r2".to_string()]));
+        gone.insert("f".into());
+        let mut dirty = Tab::new(Some("r1".into()), json!({}));
+        dirty.dirty = true;
+        let clean = Tab::new(Some("r2".into()), json!({}));
+        let other = Tab::new(Some("r3".into()), json!({}));
+        let new = Tab::new(None, json!({}));
+        let (d, c) = (dirty.uid, clean.uid);
+        let (kept, close) = tabs_of_deleted(&[dirty, clean, other, new], &gone);
+        assert_eq!((kept, close), (vec![d], vec![c]));
+    }
+
+    #[test]
+    fn environment_copy_tabs_to_the_right_and_failed_runs() {
+        let mut envs = json!([{ "id": "a", "name": "Dev", "values": [{ "key": "k", "value": "v" }] }, { "id": "b", "name": "Prod" }]);
+        let id = dup_env(&mut envs, "a").unwrap();
+        assert_eq!(envs[1]["id"], id.as_str());
+        assert_eq!((&envs[1]["name"], &envs[1]["values"]), (&json!("Dev Copy"), &envs[0]["values"]));
+        assert_eq!(envs[2]["id"], "b");
+        assert_ne!(id, "a");
+        assert_eq!(dup_env(&mut envs, "zz"), None);
+        assert_eq!(dup_env(&mut Value::Null, "a"), None);
+        // Tab 2 is in its own window: it stays.
+        let tabs = [(10, false), (11, false), (12, true), (13, false)];
+        assert_eq!(tabs_right_of(&tabs, 0), vec![11, 13]);
+        assert_eq!(tabs_right_of(&tabs, 3), Vec::<u64>::new());
+        assert_eq!(tabs_right_of(&tabs, 9), Vec::<u64>::new());
+        let row = |error: bool, pass: bool| RunRow { name: "n".into(), method: "GET".into(), url: "u".into(), status: "200".into(), ms: 1, tests: vec![("t".into(), pass, "x".into())], error };
+        let queue: Vec<(Option<String>, Value)> = (0..4).map(|k| (Some(format!("r{k}")), json!({ "k": k }))).collect();
+        // Stopped after three: the fourth never ran and is not "failed".
+        let rows = vec![row(false, true), row(true, true), row(false, false)];
+        let again = failed_queue(&queue, &rows);
+        assert_eq!(again.iter().map(|q| q.0.clone().unwrap()).collect::<Vec<_>>(), ["r1", "r2"]);
     }
 }
 
