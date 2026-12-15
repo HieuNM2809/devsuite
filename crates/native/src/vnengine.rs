@@ -687,7 +687,11 @@ impl Typer {
         // No shorter key list gives what is left ("được" → "đượ"): build the keys from the text,
         // so the next letter or tone still works on this word.
         let keys = keys_for(&left, o.method);
-        let same = |a: &str, b: &str| a.replace('ư', "u") == b.replace('ư', "u");
+        // The keys may give "uơ" for a shown "ươ" (any case), or the tone on the other vowel
+        // ("hòa" with the classic setting for a shown "hoà" that lost its n): the next key is
+        // diffed against what is shown, so these still edit the word right.
+        let norm = |s: &str| retone(&s.replace('ư', "u").replace('Ư', "U"), true);
+        let same = |a: &str, b: &str| norm(a) == norm(b);
         if same(&render(&keys, o), &left) {
             self.keys = keys;
             self.rebuilt = true;
@@ -2603,5 +2607,272 @@ mod tests {
             let keys: Vec<char> = keys_for(syl, Method::Telex);
             assert_eq!(retone(syl, false), render(&keys, &Opts { modern: false, ..Default::default() }), "{syl}");
         }
+    }
+
+    /// Random text for the fuzz tests: Vietnamese letters (whole), VIQR marks, a backslash, d and
+    /// đ, digits, other alphabets, an emoji and loose combining marks.
+    const FUZZ_TEXT: &str = "aăâeêioôơuưydđAĂÂEÊIOÔƠUƯYDĐáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵÁÀẢÃẠẤẦẨẪẬẮẰẲẴẶÉÈẺẼẸẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌỐỒỔỖỘỚỜỞỠỢÚÙỦŨỤỨỪỬỮỰÝỲỶỸỴbcghklmnpqrstvxwzBCGHKLMNPQRSTVXWZ^(+'`?~.\\\\  0123456789,!-İßñÑ😀\u{300}\u{301}\u{302}\u{303}\u{306}\u{309}\u{31b}\u{323}\u{340}\u{341}\n";
+
+    fn rand_text(r: &mut Lcg, abc: &[char], max: usize) -> String {
+        (0..r.next(max + 1)).map(|_| abc[r.next(abc.len())]).collect()
+    }
+
+    #[test]
+    fn fuzz_text_conversions_round_trip() {
+        // VIQR gives back the composed text; compose and retone are stable; nothing panics.
+        let abc: Vec<char> = FUZZ_TEXT.chars().collect();
+        let mut r = Lcg(99);
+        let mut bad = vec![];
+        for _ in 0..20000 {
+            let s = rand_text(&mut r, &abc, 30);
+            let c = compose(&s);
+            if compose(&c) != c {
+                bad.push(format!("compose twice {s:?} -> {c:?}"));
+            }
+            if compose(&decompose(&s)) != c {
+                bad.push(format!("compose(decompose) {s:?}"));
+            }
+            let q = to_viqr(&s);
+            if from_viqr(&q) != c {
+                bad.push(format!("viqr {s:?} -> {q:?} -> {:?} (want {c:?})", from_viqr(&q)));
+            }
+            // What the reader made is written and read back the same (composed: to_viqr composes).
+            let u = compose(&from_viqr(&s));
+            if from_viqr(&to_viqr(&u)) != u {
+                bad.push(format!("viqr read {s:?} -> {u:?}"));
+            }
+            for m in [true, false] {
+                let a = retone(&s, m);
+                if retone(&a, m) != a || strip_marks(&a) != strip_marks(&s) {
+                    bad.push(format!("retone {m} {s:?} -> {a:?}"));
+                }
+            }
+            let _ = title_case(&s);
+            if bad.len() > 20 {
+                break;
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn fuzz_viqr_text_that_looks_like_marks() {
+        // ASCII text full of ^ ( + ' ` ? ~ . \ and dd: written and read back unchanged.
+        let abc: Vec<char> = "aeiouydDAEIOUYbcnt^(+'`?~.\\\\ :/,-\n\"".chars().collect();
+        let mut r = Lcg(4242);
+        for _ in 0..30000 {
+            let s = rand_text(&mut r, &abc, 40);
+            let q = to_viqr(&s);
+            assert_eq!(from_viqr(&q), s, "{s:?} -> {q:?}");
+        }
+    }
+
+    #[test]
+    fn fuzz_simulate_and_the_typer() {
+        // Any text through the simulation, and any keys (Backspace, digits, capitals, letters of
+        // other layouts) through the typer: no panic, no edit past the word, screen and typer agree.
+        let abc: Vec<char> = FUZZ_TEXT.chars().chain("adeowsfrxjzAWDSF".chars()).collect();
+        let mut r = Lcg(5);
+        for i in 0..6000 {
+            let s = rand_text(&mut r, &abc, 16);
+            let o = Opts { method: if i % 2 == 0 { Method::Telex } else { Method::Vni }, modern: i % 3 == 0, spell: i % 5 != 0, auto_cap: i % 7 == 0, restore: i % 4 != 0 };
+            let _ = simulate(&s, &o, |w| (w == "vn").then(|| "Việt Nam".to_string()));
+        }
+        let keys: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<<<<<ñé".chars().collect();
+        let mut r = Lcg(31337);
+        for round in 0..8000 {
+            let o = Opts { method: if round % 2 == 0 { Method::Telex } else { Method::Vni }, modern: round % 3 == 0, spell: round % 5 != 0, auto_cap: false, restore: round % 4 != 0 };
+            let mut ty = Typer::default();
+            let mut screen = String::new();
+            let mut typed = String::new();
+            let mut plain = true;
+            for _ in 0..1 + r.next(30) {
+                let k = keys[r.next(keys.len())];
+                typed.push(k);
+                if k == '<' {
+                    plain = false;
+                    screen.pop();
+                    ty.backspace(&o);
+                } else if let Some(e) = ty.key(k, &o) {
+                    assert!(e.back <= screen.chars().count(), "{:?} {typed}: deletes more than the word", o.method);
+                    for _ in 0..e.back {
+                        screen.pop();
+                    }
+                    screen.push_str(&e.text);
+                } else {
+                    screen.push(k);
+                }
+                assert_eq!(ty.shown(), screen, "{:?} {typed}", o.method);
+                if plain && typed.chars().count() < 24 {
+                    assert_eq!(screen, run(&typed, &o), "{:?} {typed}", o.method);
+                }
+            }
+            if let Some(e) = ty.finish(&o) {
+                assert!(e.back <= screen.chars().count(), "{:?} {typed}: restore deletes more than the word", o.method);
+            }
+        }
+    }
+
+    /// The text without its tone, and the tone.
+    fn tone_of(s: &str) -> (String, u8) {
+        let mut t = 0;
+        let mut out = String::new();
+        for c in s.chars() {
+            match split_letter(c) {
+                Some((b, m, tt)) if m != Mark::Bar => {
+                    t = t.max(tt);
+                    let v = base(&L { c: b, up: false, m, w: false });
+                    if c.is_uppercase() {
+                        out.extend(v.to_uppercase());
+                    } else {
+                        out.push(v);
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        (out, t)
+    }
+
+    #[test]
+    fn every_initial_with_every_rhyme_and_tone() {
+        // Each initial, rhyme and tone the spelling check allows, in both methods and tone
+        // styles: the keys give that syllable (also in capitals), it is not restored, and it goes
+        // through VIQR and the tone-place converter unchanged.
+        let mut bad = vec![];
+        let mut n = 0;
+        for ini in INITIALS.iter().chain(&[""]) {
+            for rh in RHYMES {
+                // q alone, "gi" + i…, "qu" + u… are no syllables; "uơ" needs a consonant before it.
+                if *ini == "q" || (*ini == "gi" && (rh.starts_with('i') || *rh == "uơ")) || (*ini == "qu" && rh.starts_with('u')) || (ini.is_empty() && *rh == "uơ") {
+                    continue;
+                }
+                let plain = format!("{ini}{rh}");
+                let stop = ["c", "ch", "p", "t"].iter().any(|e| plain.ends_with(e));
+                for t in 0..=5u8 {
+                    if stop && t != 1 && t != 5 {
+                        continue;
+                    }
+                    for m in [Method::Telex, Method::Vni] {
+                        // Telex "oo" is ô: "oong" takes the o three times (see undo_by_typing_twice).
+                        if m == Method::Telex && rh.starts_with("oo") {
+                            continue;
+                        }
+                        for modern in [true, false] {
+                            let o = Opts { method: m, modern, ..Default::default() };
+                            let mut keys = keys_for(&plain, m);
+                            if t > 0 {
+                                keys.push(match m {
+                                    Method::Telex => ['s', 'f', 'r', 'x', 'j'][t as usize - 1],
+                                    Method::Vni => (b'0' + t) as char,
+                                });
+                            }
+                            n += 1;
+                            let ks: String = keys.iter().collect();
+                            let got = render(&keys, &o);
+                            if tone_of(&got) != (plain.clone(), t) {
+                                bad.push(format!("{m:?} {ks} -> {got} (want {plain}, tone {t})"));
+                                continue;
+                            }
+                            if restore_word(&keys, &o).is_some() {
+                                bad.push(format!("{m:?} {ks} -> {got} is restored"));
+                            }
+                            let up: Vec<char> = keys.iter().map(|k| k.to_ascii_uppercase()).collect();
+                            if render(&up, &o) != got.to_uppercase() {
+                                bad.push(format!("{m:?} {ks} in capitals -> {}", render(&up, &o)));
+                            }
+                            if from_viqr(&to_viqr(&got)) != got {
+                                bad.push(format!("viqr {got} -> {}", to_viqr(&got)));
+                            }
+                            if retone(&retone(&got, !modern), modern) != got {
+                                bad.push(format!("retone {got}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n > 80000, "only {n}");
+        bad.truncate(40);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn backspace_then_the_rest_of_the_word_again() {
+        // Any end of a real word deleted and typed again gives the word back: in capitals too
+        // ("ƯƠ" was frozen), and with the classic tone place ("hoàn" minus "n" was frozen).
+        let mut bad = vec![];
+        for syl in SYLLABLES.split_whitespace() {
+            for w in [syl.to_string(), title_case(syl), syl.to_uppercase()] {
+                for m in [Method::Telex, Method::Vni] {
+                    for modern in [true, false] {
+                        let o = Opts { method: m, modern, ..Default::default() };
+                        let w = retone(&w, modern);
+                        let keys: String = keys_for(&w, m).iter().collect();
+                        let n = w.chars().count();
+                        for cut in 1..n {
+                            let mut s = Screen::new(o);
+                            s.keys(&keys);
+                            s.keys(&"<".repeat(cut));
+                            let rest: String = w.chars().skip(n - cut).collect();
+                            let again: String = keys_for(&rest, m).iter().collect();
+                            if s.keys(&again) != w {
+                                bad.push(format!("{m:?} modern {modern}: {keys} minus {cut} + {again} -> {}", s.text));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bad.truncate(40);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("THUWOWNG<<"), "THƯƠ");
+        assert_eq!(s.keys("R"), "THUỞ");
+        let mut s = Screen::new(Opts { modern: false, ..Default::default() });
+        assert_eq!(s.keys("hoafn<"), "hoà");
+        assert_eq!(s.keys("n"), "hoàn");
+        assert_eq!(s.keys("<<<"), "h");
+        assert_eq!(s.keys("oaf"), "hòa");
+    }
+
+    #[test]
+    fn sentences_typed_come_out_as_written() {
+        // Real words with capitals and punctuation, typed as keys through the simulation (with
+        // the restore on): the text comes out exactly.
+        let syls: Vec<&str> = SYLLABLES.split_whitespace().collect();
+        let mut r = Lcg(77);
+        let mut bad = vec![];
+        for m in [Method::Telex, Method::Vni] {
+            for modern in [true, false] {
+                let o = Opts { method: m, modern, ..Default::default() };
+                for _ in 0..500 {
+                    let (mut text, mut keys) = (String::new(), String::new());
+                    for j in 0..1 + r.next(6) {
+                        let w = retone(syls[r.next(syls.len())], modern);
+                        let w = match r.next(4) {
+                            0 => title_case(&w),
+                            1 => w.to_uppercase(),
+                            _ => w,
+                        };
+                        if j > 0 {
+                            let sep = [" ", ", ", ". ", "; ", "\n", " (", ") "][r.next(7)];
+                            text.push_str(sep);
+                            keys.push_str(sep);
+                        }
+                        text.push_str(&w);
+                        keys.extend(keys_for(&w, m));
+                    }
+                    text.push(' ');
+                    keys.push(' ');
+                    let got = simulate(&keys, &o, |_| None);
+                    if got != text {
+                        bad.push(format!("{m:?} {keys:?} -> {got:?} (want {text:?})"));
+                    }
+                }
+            }
+        }
+        bad.truncate(40);
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }
