@@ -1542,12 +1542,17 @@ impl OneDrive {
                         // Cut items are dimmed until pasted, as in Explorer.
                         let name_fg = if cut.contains(&e.path) { p.fg3 } else { p.fg };
                         // Long names end in "…", the whole name on hover.
-                        ui.add(egui::Label::new(RichText::new(&e.name).family(crate::theme::semibold()).color(name_fg)).truncate());
-                        if searching {
-                            let rel = rel_parent(&e.path, &base);
-                            if !rel.is_empty() {
-                                ui.add(egui::Label::new(RichText::new(rel).size(11.5).color(p.fg3)).truncate());
-                            }
+                        let name = egui::Label::new(RichText::new(&e.name).family(crate::theme::semibold()).color(name_fg)).truncate();
+                        let rel = if searching { rel_parent(&e.path, &base) } else { String::new() };
+                        if rel.is_empty() {
+                            ui.add(name);
+                        } else {
+                            // A long name leaves room for where the result is (it would take it all).
+                            let avail = ui.available_width();
+                            let rel_w = ui.painter().layout_no_wrap(rel.clone(), egui::FontId::proportional(11.5), p.fg3).size().x;
+                            let name_w = name_room(avail, rel_w, ui.spacing().item_spacing.x);
+                            ui.allocate_ui_with_layout(egui::vec2(name_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(name));
+                            ui.add(egui::Label::new(RichText::new(rel).size(11.5).color(p.fg3)).truncate());
                         }
                     });
                     if sc.state {
@@ -1567,7 +1572,13 @@ impl OneDrive {
                     }
                     if sc.modified {
                         row.col(|ui| {
-                            ui.label(RichText::new(fmt_time(e.mtime)).color(p.fg2));
+                            let shown = fmt_time(e.mtime);
+                            let full = fmt_date(e.mtime);
+                            let r = ui.label(RichText::new(&shown).color(p.fg2));
+                            // "3 ngày trước", "Hôm qua 09:12": the exact date on hover.
+                            if !full.is_empty() && full != shown {
+                                r.on_hover_text(full);
+                            }
                         });
                     }
                     if sc.size {
@@ -2581,8 +2592,12 @@ fn list_nodes(dir: &Path) -> std::io::Result<Vec<Node>> {
         .collect())
 }
 
+/// The full date and time ("" when unknown: 0, or past what a date can hold).
 fn fmt_date(secs: u64) -> String {
     use chrono::{Local, TimeZone};
+    if secs == 0 {
+        return String::new();
+    }
     // A time past what a date can hold (a broken attribute) shows nothing, not 1969.
     let Ok(secs) = i64::try_from(secs) else { return String::new() };
     Local.timestamp_opt(secs, 0).single().map(|t| t.format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default()
@@ -2634,9 +2649,13 @@ fn fmt_time(secs: u64) -> String {
 }
 
 /// A modified time as the list shows it, by calendar day (23:00 yesterday is "Hôm qua", not
-/// "Hôm nay"); a time in the future, or a week or more ago, as the full date.
+/// "Hôm nay"); a time in the future, or a week or more ago, as the full date; "" when unknown
+/// (0: the file system gave none, not 1970).
 fn fmt_time_at(secs: u64, now: chrono::DateTime<chrono::Local>) -> String {
     use chrono::{Local, TimeZone};
+    if secs == 0 {
+        return String::new();
+    }
     let Some(t) = Local.timestamp_opt(secs.min(i64::MAX as u64) as i64, 0).single() else { return String::new() };
     let days = (now.date_naive() - t.date_naive()).num_days();
     match days {
@@ -4625,6 +4644,16 @@ fn share(part: u64, total: u64) -> f32 {
     if total == 0 { 0.0 } else { (part as f64 / total as f64).clamp(0.0, 1.0) as f32 }
 }
 
+/// The most a search result's name may take of `avail` so its folder (`rel_w` wide, after a
+/// `gap`) still shows: all but the folder, the folder taking at most 45%.
+fn name_room(avail: f32, rel_w: f32, gap: f32) -> f32 {
+    if !avail.is_finite() || avail <= 0.0 {
+        return 0.0;
+    }
+    let rel = if rel_w.is_finite() { rel_w.max(0.0) } else { avail };
+    (avail - rel.min(avail * 0.45) - gap.max(0.0)).max(0.0)
+}
+
 /// The speed (bytes a second) and the seconds left of a paste `done` of `total` bytes after
 /// `secs`: `None` for the first second or before anything is copied (too early to tell).
 fn paste_eta(done: u64, total: u64, secs: f64) -> Option<(u64, u64)> {
@@ -5550,6 +5579,24 @@ mod tests {
         assert_eq!(fmt_time_at(secs(at(10, 9, 0)), now), "10/03/2026 09:00");
         assert_eq!(fmt_time_at(secs(at(11, 9, 0)), now), "11/03/2026 09:00");
         assert_eq!(fmt_time_at(u64::MAX, now), "");
+        // No time from the file system: blank, not 01/01/1970.
+        assert_eq!(fmt_time_at(0, now), "");
+        assert_eq!(fmt_date(0), "");
+        assert_eq!(fmt_date(u64::MAX), "");
+        assert_eq!(fmt_date(secs(at(3, 23, 0))), "03/03/2026 23:00");
+    }
+
+    #[test]
+    fn search_names_leave_room_for_their_folder() {
+        // A short folder: the name gets all the rest.
+        assert_eq!(name_room(400.0, 60.0, 8.0), 332.0);
+        // A long folder takes at most 45%.
+        assert_eq!(name_room(400.0, 1000.0, 8.0), 212.0);
+        assert_eq!(name_room(400.0, f32::INFINITY, 8.0), 212.0);
+        assert_eq!(name_room(400.0, f32::NAN, 0.0), 220.0);
+        assert_eq!(name_room(0.0, 50.0, 8.0), 0.0);
+        assert_eq!(name_room(f32::NAN, 50.0, 8.0), 0.0);
+        assert_eq!(name_room(5.0, 50.0, 8.0), 0.0);
     }
 
     #[test]
