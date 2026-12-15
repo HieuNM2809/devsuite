@@ -7988,6 +7988,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã sao chép danh sách IN gồm {} giá trị", "Copied an IN list of {} values"),
             ("Sao chép thành danh sách SQL IN (…)", "Copy as SQL IN (…) list"),
             ("Bảng chưa có dòng nào: bấm “Dòng” hoặc dán (Ctrl+V) để thêm", "The table has no rows yet: click “Row” or paste (Ctrl+V) to add some"),
+            ("Bấm Lưu phiên bản để ghim nội dung hiện tại", "Click Save version to pin the current text"),
+            ("Đến dòng", "Go to line"),
+            ("Dòng hoặc dòng:cột (1–{lines})", "Line or line:column (1–{lines})"),
+            ("Đã tải lại {name}: file vừa thay đổi trên đĩa", "Reloaded {name}: the file changed on disk"),
         ])
     })
 }
