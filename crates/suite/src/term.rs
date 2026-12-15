@@ -209,6 +209,15 @@ fn spawn_shell(
 
 async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
     let (master, mut child, mut reader, mut writer) = tokio::task::spawn_blocking(move || spawn_shell(q)).await??;
+    // ConPTY keeps the output pipe open after the shell exits, so the reader never sees EOF and
+    // `exit` used to leave a dead, silent tab. Watch the process itself instead.
+    let mut killer = child.clone_killer();
+    let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        // Also reaps the shell, so it does not stay a zombie / keep its process handle open.
+        let _ = child.wait();
+        let _ = exit_tx.send(());
+    });
 
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
@@ -238,7 +247,7 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
     });
 
     let (mut sink, mut stream) = socket.split();
-    let send_task = tokio::spawn(async move {
+    let mut send_task = tokio::spawn(async move {
         while let Some(chunk) = out_rx.recv().await {
             if sink.send(Message::Binary(chunk.into())).await.is_err() {
                 break;
@@ -247,7 +256,18 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
         let _ = sink.send(Message::Close(None)).await;
     });
 
-    while let Some(Ok(msg)) = stream.next().await {
+    let mut exited = false;
+    loop {
+        let msg = tokio::select! {
+            m = stream.next() => match m {
+                Some(Ok(m)) => m,
+                _ => break,
+            },
+            _ = &mut exit_rx => {
+                exited = true;
+                break;
+            }
+        };
         match msg {
             Message::Binary(b) => {
                 if in_tx.send(b.to_vec()).await.is_err() {
@@ -270,16 +290,22 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
             _ => {}
         }
     }
-    let _ = child.kill();
+    if !exited {
+        let _ = killer.kill();
+    }
     drop(in_tx);
     // Closing the pseudo console also ends programs the shell started (ConPTY sends them
-    // CTRL_CLOSE_EVENT; a Unix pty hangs them up).
+    // CTRL_CLOSE_EVENT; a Unix pty hangs them up) and ends the output pipe.
     drop(master);
-    send_task.abort();
-    // Reap the shell so it does not stay a zombie / keep its process handle open.
-    tokio::task::spawn_blocking(move || {
-        let _ = child.wait();
-    });
+    if exited {
+        // Let the shell's last words and the Close frame reach the page, which then shows that
+        // the process ended.
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut send_task).await.is_err() {
+            send_task.abort();
+        }
+    } else {
+        send_task.abort();
+    }
     Ok(())
 }
 
