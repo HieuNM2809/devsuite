@@ -351,6 +351,45 @@ fn sidebar_mode(saved: &str, width: f32) -> &'static str {
     }
 }
 
+/// Between two sidebar tools, and the height of the arrows row under a list that does not fit.
+const NAV_GAP: f32 = 2.0;
+const NAV_MORE: f32 = 20.0;
+/// Width of the settings popup's content.
+const SETTINGS_W: f32 = 330.0;
+/// The narrowest a split pane gets, when the window has room for two that wide.
+const SPLIT_MIN: f32 = 320.0;
+
+/// How many of `n` sidebar tools, `row` high, show whole in `room`, and whether some are left over
+/// (room for the arrows row is then kept). At least one shows, however little room there is.
+fn nav_fit(n: usize, room: f32, row: f32) -> (usize, bool) {
+    let rows = |h: f32| (((h + NAV_GAP) / (row + NAV_GAP) + 0.001).floor() as usize).max(1);
+    if n <= rows(room) {
+        (n, false)
+    } else {
+        (rows(room - NAV_GAP - NAV_MORE), true)
+    }
+}
+
+/// The first tool to show so that tool `i` is among the `fit` on screen, moving as little as possible.
+fn nav_reveal(first: usize, fit: usize, i: usize) -> usize {
+    first.min(i).max((i + 1).saturating_sub(fit))
+}
+
+/// Wheel travel to whole tools: `dy` points more (positive: up) on top of `acc`, one tool every
+/// `step` points. Returns the tools to move by (positive: down) and the travel left over.
+fn nav_wheel(acc: f32, dy: f32, step: f32) -> (isize, f32) {
+    let acc = acc - dy;
+    let n = (acc / step).trunc();
+    (n as isize, acc - n * step)
+}
+
+/// Width of the left pane for the saved share: 20-80 %, and no pane under `SPLIT_MIN` (halves
+/// when the window is too narrow for two).
+fn split_width(total: f32, frac: f32) -> f32 {
+    let min = SPLIT_MIN.min(total * 0.5);
+    (total * frac.clamp(0.2, 0.8)).max(min).min(total - min).round()
+}
+
 /// What a click on a sidebar tool does with Ctrl or Shift held.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum NavClick {
@@ -698,8 +737,14 @@ struct App {
     win_w: f32,
     /// Height of the sidebar foot (settings, bell…) last frame: the tool list scrolls above it.
     foot_h: f32,
-    /// The tool the sidebar last scrolled into view.
-    nav_seen: Option<Tool>,
+    /// The tool the sidebar last scrolled into view, and how many tools fitted then.
+    nav_seen: Option<(Tool, usize)>,
+    /// First tool shown in a sidebar too short for all of them (it scrolls by whole tools).
+    nav_first: usize,
+    /// Wheel travel not yet turned into a whole tool.
+    nav_wheel: f32,
+    /// When a drag last moved the list by one tool (seconds).
+    nav_step: f64,
 }
 
 impl App {
@@ -725,7 +770,7 @@ impl App {
             settings.tool = t;
         }
         // Test switches: DEVSUITE_NATIVE_SPLIT=<tool>, DEVSUITE_NATIVE_SIDEBAR=compact|normal|wide,
-        // DEVSUITE_NATIVE_PANEL=shortcuts|notes.
+        // DEVSUITE_NATIVE_PANEL=shortcuts|notes|settings.
         if let Ok(s) = std::env::var("DEVSUITE_NATIVE_SPLIT") {
             settings.split = Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&s));
         }
@@ -773,12 +818,15 @@ impl App {
             lock: secure::Lock::new(locked),
             restart: false,
             backups: secure::BackupPanel::default(),
-            open_settings: false,
+            open_settings: panel == "settings",
             theme_editor_open: false,
             settings_bad,
             win_w: f32::INFINITY,
             foot_h: 190.0,
             nav_seen: None,
+            nav_first: 0,
+            nav_wheel: 0.0,
+            nav_step: 0.0,
         };
         secure::probe_hello();
         match restored {
@@ -1077,28 +1125,68 @@ impl App {
             let mut menu_act: Option<(Tool, &'static str)> = None;
             let mut click_act: Option<(Tool, NavClick)> = None;
             let tools = self.settings.visible();
-            // The list scrolls when the window is too short for every tool above the foot.
-            let room = (ui.available_height() - self.foot_h - 6.0).max(48.0);
-            let scroll = egui::ScrollArea::vertical().id_salt("sidebar-tools").max_height(room).auto_shrink([false, true]).scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() }).show(ui, |ui| {
+            // Too short a window for every tool above the foot: the list shows whole tools only and
+            // scrolls by whole tools, with arrows under it saying how many more there are.
+            let row_h = match mode {
+                "compact" => 40.0,
+                "wide" => 34.0,
+                _ => 48.0,
+            };
+            let pitch = row_h + NAV_GAP;
+            let (fit, more) = nav_fit(tools.len(), ui.available_height() - self.foot_h - 6.0, row_h);
+            let last_first = tools.len() - fit;
+            // A tool picked by key or palette (or pushed out by a shorter window) is scrolled into view.
+            if self.nav_seen != Some((active_tool, fit)) {
+                self.nav_seen = Some((active_tool, fit));
+                if let Some(i) = tools.iter().position(|t| *t == active_tool) {
+                    self.nav_first = nav_reveal(self.nav_first, fit, i);
+                }
+            }
+            let list_h = (fit as f32 * pitch - NAV_GAP).max(0.0);
+            let (view, _) = ui.allocate_exact_size(egui::vec2(side_w - 8.0, list_h), egui::Sense::hover());
+            if more {
+                let wheel_area = egui::Rect::from_min_max(view.min, view.max + egui::vec2(0.0, NAV_GAP + NAV_MORE));
+                let dy = if ui.rect_contains_pointer(wheel_area) { ctx.input(|i| i.smooth_scroll_delta().y) } else { 0.0 };
+                let (steps, rest) = nav_wheel(self.nav_wheel, dy, pitch * 0.75);
+                self.nav_wheel = rest;
+                self.nav_first = self.nav_first.saturating_add_signed(steps);
+                // An entry dragged past the end of the list moves the list along.
+                if let Some(pos) = ctx.pointer_interact_pos().filter(|_| self.drag.is_some()) {
+                    let dir = if pos.y > view.bottom() { 1 } else if pos.y < view.top() { -1 } else { 0 };
+                    if dir != 0 {
+                        let now = ctx.input(|i| i.time);
+                        if now - self.nav_step > 0.25 {
+                            self.nav_step = now;
+                            self.nav_first = self.nav_first.saturating_add_signed(dir);
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+            self.nav_first = self.nav_first.min(last_first);
+            let scrolled = ctx.animate_value_with_time(egui::Id::NULL.with("nav-scroll"), self.nav_first as f32 * pitch, 0.12);
+            let mut list = ui.new_child(egui::UiBuilder::new().id_salt("sidebar-tools").max_rect(egui::Rect::from_min_size(egui::pos2(view.left(), view.top() - scrolled), egui::vec2(view.width(), tools.len() as f32 * pitch))).layout(egui::Layout::top_down(egui::Align::Min)));
+            // Half the gap is kept above and below for the drop line; the next tool starts after it.
+            let list_clip = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), view.y_range().expand(NAV_GAP / 2.0)).intersect(ui.clip_rect());
+            list.set_clip_rect(list_clip);
+            let nav = {
+                let ui = &mut list;
                 // Where the list starts, scrolled: the pill moves with the list, not after it.
-                let origin = ui.min_rect().top();
+                let origin = view.top() - scrolled;
                 let mut rects: Vec<(Tool, egui::Rect)> = vec![];
                 for (i, t) in tools.iter().copied().enumerate() {
                     let on = active_tool == t;
-                    let size = match mode {
-                        "compact" => egui::vec2(44.0, 40.0),
-                        "wide" => egui::vec2(side_w - 8.0, 34.0),
-                        _ => egui::vec2(56.0, 48.0),
-                    };
+                    let size = egui::vec2(if mode == "compact" { 44.0 } else { side_w - 8.0 }, row_h);
                     let (slot, resp) = ui.allocate_exact_size(egui::vec2(side_w - 8.0, size.y), egui::Sense::click_and_drag());
                     let rect = egui::Rect::from_center_size(slot.center(), size);
                     rects.push((t, rect));
                     if on {
                         active_rect = Some(rect);
-                        // A tool picked by key or palette is scrolled into view.
-                        if self.nav_seen != Some(t) {
-                            ui.scroll_to_rect(slot, None);
-                        }
+                    }
+                    // Tab reached a tool that is scrolled away.
+                    if resp.gained_focus() && more {
+                        self.nav_first = nav_reveal(self.nav_first, fit, i);
+                        ctx.request_repaint();
                     }
                     let dragging = self.drag == Some(t);
                     let popped = self.popped(t);
@@ -1131,6 +1219,7 @@ impl App {
                             ui.painter().text(rect.center() + egui::vec2(0.0, 13.5), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), fg);
                         }
                     }
+                    kit::focus_ring(ui, &p, &resp, rect, 8.0);
                     // A tool in its own window gets a small window mark, clear of the label (a tool
                     // in its own window is never in split view, so it never meets the split dot).
                     if popped {
@@ -1184,9 +1273,15 @@ impl App {
                 // Drag to reorder: a line shows where the entry will land.
                 if let Some(d) = self.drag {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    // Esc puts the entry back.
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        self.drag = None;
+                    }
                     match ctx.pointer_interact_pos() {
-                        Some(pos) if !rects.is_empty() => {
-                            let idx = rects.iter().filter(|(_, r)| r.center().y < pos.y).count();
+                        Some(pos) if !rects.is_empty() && self.drag.is_some() => {
+                            // Never past a tool that is not on screen: the drop line always shows.
+                            let y = pos.y.clamp(view.top(), view.bottom());
+                            let idx = rects.iter().filter(|(_, r)| r.center().y < y).count();
                             let y = if idx == 0 { rects[0].1.top() - 1.0 } else { rects[idx - 1].1.bottom() + 1.0 };
                             ui.painter().hline(ui.max_rect().x_range().shrink(6.0), y, egui::Stroke::new(2.0, p.accent));
                             let (released, down) = ctx.input(|i| (i.pointer.any_released(), i.pointer.any_down()));
@@ -1209,8 +1304,43 @@ impl App {
                     }
                 }
                 active_rect.map(|ar: egui::Rect| (ar, origin))
-            });
-            self.nav_seen = Some(active_tool);
+            };
+            // Arrows to the tools above and below, with their number (and names on hover).
+            if more {
+                let (strip, _) = ui.allocate_exact_size(egui::vec2(side_w - 8.0, NAV_MORE), egui::Sense::hover());
+                let (above, below) = (self.nav_first.min(last_first), last_first - self.nav_first.min(last_first));
+                let both = above > 0 && below > 0;
+                let (left, right) = strip.split_left_right_at_fraction(0.5);
+                for (down, n, rect) in [(false, above, if both { left } else { strip }), (true, below, if both { right } else { strip })] {
+                    if n == 0 {
+                        continue;
+                    }
+                    let resp = ui.interact(rect, ui.scope_id().with(("nav-more", down)), egui::Sense::click());
+                    let (h, _) = kit::anim(ui, &resp);
+                    if h > 0.0 {
+                        ui.painter().rect_filled(rect, 6.0, p.bg3.gamma_multiply(h));
+                    }
+                    kit::focus_ring(ui, &p, &resp, rect, 6.0);
+                    let hidden = if down { &tools[tools.len() - below..] } else { &tools[..above] };
+                    // In the accent colour when the tool in use is that way.
+                    let fg = if hidden.contains(&active_tool) { p.accent } else { kit::mix(p.fg2, p.fg, h) };
+                    let icon = if down { "chevron-down" } else { "chevron-up" };
+                    let wide_enough = !both || mode == "wide";
+                    let c = rect.center() - egui::vec2(if wide_enough { 8.0 } else { 0.0 }, 0.0);
+                    icons::paint(ui, egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), icon, 14.0, fg);
+                    if wide_enough {
+                        ui.painter().text(c + egui::vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, n.to_string(), egui::FontId::new(11.0, theme::semibold()), fg);
+                    }
+                    let names = hidden.iter().map(|t| t.display()).collect::<Vec<_>>().join(", ");
+                    let tip = if down { crate::i18n::tf(format!("Còn {n} công cụ ở dưới: {names}")) } else { crate::i18n::tf(format!("Còn {n} công cụ ở trên: {names}")) };
+                    if resp.on_hover_text(tip).clicked() {
+                        // A page, keeping one tool in common.
+                        let page = fit.saturating_sub(1).max(1);
+                        self.nav_first = if down { (self.nav_first + page).min(last_first) } else { self.nav_first.saturating_sub(page) };
+                        ctx.request_repaint();
+                    }
+                }
+            }
             match click_act {
                 Some((t, NavClick::Split)) => self.open_split(t),
                 Some((t, NavClick::PopOut)) => self.pop_out(t),
@@ -1232,38 +1362,34 @@ impl App {
                 }
                 _ => {}
             }
-            if let Some((ar, origin)) = scroll.inner {
+            if let Some((ar, origin)) = nav {
                 // Animated in list coordinates, so scrolling never makes the pill trail behind.
                 let y = origin + ctx.animate_value_with_time(egui::Id::NULL.with("nav-pill"), ar.top() - origin, 0.22);
                 let pill = egui::Rect::from_min_size(egui::pos2(ar.left(), y), ar.size());
                 let bar = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left() - 2.0, y + ar.height() * 0.2), egui::vec2(3.0, ar.height() * 0.6));
                 // Clipped to the list (the bar sits in the panel margin, left of it).
-                let clip = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), scroll.inner_rect.y_range());
-                pill_layer.with_clip_rect(clip).set(pill_slot, egui::Shape::Vec(vec![egui::Shape::rect_filled(pill, 8.0, kit::accent_bg(&p)), egui::Shape::rect_filled(bar, 2.0, p.accent)]));
+                pill_layer.with_clip_rect(list_clip).set(pill_slot, egui::Shape::Vec(vec![egui::Shape::rect_filled(pill, 8.0, kit::accent_bg(&p)), egui::Shape::rect_filled(bar, 2.0, p.accent)]));
             }
-            // More tools below or above: a soft edge says the list scrolls.
-            let (top, more) = (scroll.state.clamped_offset().y > 1.0, scroll.state.clamped_offset().y + scroll.inner_rect.height() < scroll.content_size.y - 1.0);
-            for (show, y, down) in [(top, scroll.inner_rect.top(), true), (more, scroll.inner_rect.bottom(), false)] {
-                if show {
-                    let x = ui.max_rect().x_range();
-                    for k in 0..8 {
-                        let a = (1.0 - k as f32 / 8.0) * 0.9;
-                        let yy = if down { y + k as f32 } else { y - k as f32 - 1.0 };
-                        ui.painter().hline(x, yy, egui::Stroke::new(1.0, p.panel.gamma_multiply(a)));
-                    }
-                }
-            }
-            let foot = ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                ui.add_space(4.0);
-                let btn = rail_btn(ui, &p, "settings", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, thanh bên, hiển thị"), false);
+            let settings_id = egui::Id::NULL.with("settings-popup");
+            let side_x = egui::Rangef::new(ui.max_rect().left() - 4.0, ui.max_rect().left() - 4.0 + side_w);
+            let vk = vietkey::running();
+            // The wide sidebar has room for the foot buttons in one row, which leaves the height to
+            // the tools; the rails stack them.
+            let bw = if mode == "wide" { ((side_w - 8.0) / (4.0 + vk as u8 as f32 + split.is_some() as u8 as f32)).floor().min(40.0) } else { 40.0 };
+            let mut foot_items = |ui: &mut egui::Ui| {
+                let tip = format!("{} (Ctrl+,)", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, thanh bên, hiển thị"));
+                let btn = rail_btn(ui, &p, "settings", &tip, bw, egui::Popup::is_id_open(ui.ctx(), settings_id));
                 // Asked for by the command palette.
                 if std::mem::take(&mut self.open_settings) {
-                    egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&btn));
+                    egui::Popup::open_id(ui.ctx(), settings_id);
                 }
-                egui::Popup::menu(&btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
+                // Beside the sidebar, so a change of its order or style is seen at once. Plain
+                // widgets, not menu rows: buttons keep their frame and their own width.
+                let anchor = egui::Rect::from_x_y_ranges(side_x, btn.rect.y_range());
+                egui::Popup::menu(&btn).id(settings_id).anchor(anchor).align(egui::RectAlign::RIGHT_END).gap(6.0).layout(egui::Layout::top_down(egui::Align::Min)).style(|_: &mut egui::Style| {}).width(SETTINGS_W).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
                 // Notification centre, with the unread count.
                 let (_, unread) = kit::notes(ui.ctx());
-                let bell = rail_btn(ui, &p, "bell", crate::i18n::t("Thông báo (Ctrl+Shift+N)"), self.notes);
+                let bell = rail_btn(ui, &p, "bell", crate::i18n::t("Thông báo (Ctrl+Shift+N)"), bw, self.notes);
                 if unread > 0 {
                     let c = bell.rect.right_top() + egui::vec2(-9.0, 7.0);
                     let txt = if unread > 9 { "9+".to_string() } else { unread.to_string() };
@@ -1273,25 +1399,25 @@ impl App {
                 if bell.clicked() {
                     self.notes = !self.notes;
                 }
-                if rail_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)"), self.shortcuts).clicked() {
+                if rail_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)"), bw, self.shortcuts).clicked() {
                     self.shortcuts = true;
                 }
                 // The tool on screen in its own window (same as Ctrl+Alt+P).
                 match popout_target(active_tool) {
                     Some(t) => {
-                        if rail_btn(ui, &p, "external", crate::i18n::t("Mở tool đang xem trong cửa sổ riêng (Ctrl+Alt+P)"), false).clicked() {
+                        if rail_btn(ui, &p, "external", crate::i18n::t("Mở tool đang xem trong cửa sổ riêng (Ctrl+Alt+P)"), bw, false).clicked() {
                             self.pop_out(t);
                         }
                     }
                     None => {
                         let tip = crate::i18n::tf(format!("{} không mở được trong cửa sổ riêng", active_tool.display()));
-                        ui.add_enabled_ui(false, |ui| rail_btn(ui, &p, "external", &tip, false).on_disabled_hover_text(tip.as_str()));
+                        ui.add_enabled_ui(false, |ui| rail_btn(ui, &p, "external", &tip, bw, false).on_disabled_hover_text(tip.as_str()));
                     }
                 }
                 // Gõ Việt: V / E, click to switch (right-click opens its tab).
-                if vietkey::running() {
+                if vk {
                     let on = vietkey::is_on();
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(32.0, 24.0), egui::Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(bw.min(32.0), 24.0), egui::Sense::click());
                     let (h, _) = kit::anim(ui, &resp);
                     let fill = if on { p.accent } else { kit::mix(p.bg3, theme::bg4(&p), h) };
                     ui.painter().rect_filled(r.shrink(1.0 - h), 6.0, fill);
@@ -1304,8 +1430,19 @@ impl App {
                         self.select(Tool::Vietkey);
                     }
                 }
-                if split.is_some() && rail_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)"), true).clicked() {
+                if split.is_some() && rail_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)"), bw, true).clicked() {
                     self.close_split();
+                }
+            };
+            let foot = ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if mode == "wide" {
+                    ui.allocate_ui_with_layout(egui::vec2(side_w - 8.0, 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        foot_items(ui);
+                    });
+                } else {
+                    foot_items(ui);
                 }
             });
             let h = foot.response.rect.height();
@@ -1319,13 +1456,16 @@ impl App {
     /// The settings popup: language, appearance, sidebar, display.
     fn settings_menu(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        ui.set_min_width(280.0);
+        // A fixed width: long notes wrap, and the popup never changes width while it is open.
+        ui.set_width(SETTINGS_W);
         let mut changed = false;
         let head = |ui: &mut egui::Ui, t: &str| {
             ui.add_space(4.0);
             ui.label(RichText::new(t).size(11.0).family(theme::semibold()).color(p.fg3));
         };
-        egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 80.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 80.0).auto_shrink([false, true]).show(ui, |ui| {
+            // Clear of the floating scroll bar.
+            ui.set_width(ui.available_width() - 10.0);
             head(ui, crate::i18n::t("Ngôn ngữ"));
             let mut lang = if self.settings.lang == "en" { "en" } else { "vi" };
             if kit::seg(ui, &p, &mut lang, &[("vi", "Tiếng Việt"), ("en", "English")]) {
@@ -1405,7 +1545,9 @@ impl App {
             ui.separator();
             head(ui, crate::i18n::t("Hiển thị"));
             ui.horizontal(|ui| {
-                ui.label(crate::i18n::t("Mật độ"));
+                // One column for the labels, so the two controls line up.
+                let w = ui.label(crate::i18n::t("Mật độ")).rect.width();
+                ui.add_space((60.0 - w).max(0.0));
                 let mut d = match self.settings.density.as_str() { "compact" => "compact", "comfy" => "comfy", _ => "normal" };
                 if kit::seg(ui, &p, &mut d, &[("compact", crate::i18n::t("Gọn")), ("normal", crate::i18n::t("Vừa")), ("comfy", crate::i18n::t("Thoáng"))]) {
                     self.settings.density = d.into();
@@ -1413,7 +1555,8 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
-                ui.label(crate::i18n::t("Cỡ chữ"));
+                let w = ui.label(crate::i18n::t("Cỡ chữ")).rect.width();
+                ui.add_space((60.0 - w).max(0.0));
                 let mut sc = [0.9f32, 1.0, 1.1, 1.25].into_iter().map(|s| (s * 100.0).round() as u32).find(|s| (self.settings.ui_scale * 100.0 - *s as f32).abs() < 1.0).unwrap_or(0);
                 if kit::seg(ui, &p, &mut sc, &[(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%")]) {
                     self.settings.ui_scale = sc as f32 / 100.0;
@@ -1486,8 +1629,9 @@ impl App {
                 if ui.checkbox(&mut self.settings.lock_on_start, crate::i18n::t("Khoá khi mở DevSuite")).changed() {
                     changed = true;
                 }
+                // Under its label: five choices beside it would be cut.
+                ui.label(crate::i18n::t("Tự khoá sau"));
                 ui.horizontal(|ui| {
-                    ui.label(crate::i18n::t("Tự khoá sau"));
                     if kit::seg(ui, &p, &mut self.settings.lock_idle, &[(0u32, crate::i18n::t("Tắt")), (5, crate::i18n::t("5 phút")), (15, crate::i18n::t("15 phút")), (30, crate::i18n::t("30 phút")), (60, crate::i18n::t("1 giờ"))]) {
                         changed = true;
                     }
@@ -1500,7 +1644,8 @@ impl App {
             ui.label(RichText::new(crate::i18n::t("Mật khẩu DB nằm trong Windows Credential Manager; mật khẩu máy Linux mã hoá bằng DPAPI. Cả hai chỉ tài khoản Windows này mở được.")).size(11.5).color(p.fg3));
             ui.separator();
             head(ui, crate::i18n::t("Sao lưu (OneDrive)"));
-            match secure::backup_root() {
+            // A screenshot never shows the user's own OneDrive folder and backups.
+            match secure::backup_root().filter(|_| self.shot.is_none()) {
                 None => {
                     ui.label(RichText::new(crate::i18n::t("Không thấy thư mục OneDrive trên máy này.")).size(12.0).color(p.fg3));
                 }
@@ -1595,12 +1740,21 @@ impl App {
             ui.label(RichText::new(crate::i18n::t("Đóng cửa sổ đó hoặc bấm “Đưa về” để dùng lại ở đây.")).size(12.5).color(p.fg2));
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                let w = 300.0;
+                // Centred by the row's width last frame.
+                let key = egui::Id::NULL.with("popped-row-w");
+                let w = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(300.0);
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                if kit::btn(ui, &p, "external", crate::i18n::t("Đến cửa sổ đó")).clicked() {
+                let go = kit::btn(ui, &p, "external", crate::i18n::t("Đến cửa sổ đó"));
+                let back = kit::flat_btn(ui, &p, "arrow-left", crate::i18n::t("Đưa về cửa sổ chính"));
+                let now = back.rect.right() - go.rect.left();
+                if (now - w).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(key, now));
+                    ui.ctx().request_repaint();
+                }
+                if go.clicked() {
                     act = Some(false);
                 }
-                if kit::flat_btn(ui, &p, "arrow-left", crate::i18n::t("Đưa về cửa sổ chính")).clicked() {
+                if back.clicked() {
                     act = Some(true);
                 }
             });
@@ -1763,7 +1917,7 @@ impl App {
             self.tool_ui(main, &mut child, frame, actions);
             return;
         };
-        let lw = (area.width() * self.settings.split_frac.clamp(0.2, 0.8)).round();
+        let lw = split_width(area.width(), self.settings.split_frac);
         let lr = egui::Rect::from_min_max(area.min, egui::pos2(area.min.x + lw - 1.0, area.max.y));
         let rr = egui::Rect::from_min_max(egui::pos2(area.min.x + lw + 1.0, area.min.y), area.max);
         // The pane clicked last gets the keyboard.
@@ -1833,7 +1987,7 @@ impl App {
             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
         if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
-            self.settings.split_frac = ((pos.x - area.min.x) / area.width()).clamp(0.2, 0.8);
+            self.settings.split_frac = split_width(area.width(), (pos.x - area.min.x) / area.width()) / area.width();
         }
         if resp.drag_stopped() {
             self.save_settings();
@@ -1891,7 +2045,7 @@ impl App {
         } else {
             items.push(cmd("vietkey", t("Gõ Việt: chạy bộ gõ"), "", "vk:start").kw("Vietkey telex vni"));
         }
-        items.push(cmd("settings", t("Mở cài đặt"), "", "app:settings").kw("settings preferences cài đặt"));
+        items.push(cmd("settings", t("Mở cài đặt"), "Ctrl+,", "app:settings").kw("settings preferences cài đặt"));
         items.push(cmd("keyboard", t("Xem phím tắt"), "F1", "app:shortcuts"));
         items.push(cmd("bell", t("Mở thông báo"), "Ctrl+Shift+N", "app:notes"));
         items.push(cmd("lock", t("Khoá DevSuite (Windows Hello)"), "Ctrl+Alt+L", "app:lock"));
@@ -2145,6 +2299,10 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::N)) {
                 self.notes = !self.notes;
             }
+            // Ctrl+, settings, as in most editors (opened by the sidebar).
+            if ctx.input_mut(|i| !i.modifiers.alt && !i.modifiers.shift && i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma)) {
+                self.open_settings = true;
+            }
         }
         // The palette and the shortcut sheet sit over the tools, which draw first: the keys are
         // held back from the tools (and the shell's own shortcuts) until the overlay draws.
@@ -2210,7 +2368,7 @@ impl eframe::App for App {
         let fade = ctx.animate_value_with_time(egui::Id::NULL.with("tool-fade"), 0.0, 0.18);
         if fade > 0.001 {
             let r = ui.ctx().content_rect();
-            let r = egui::Rect::from_min_max(egui::pos2(r.min.x + self.side_w() + 4.0, r.min.y), r.max);
+            let r = egui::Rect::from_min_max(egui::pos2(r.min.x + self.side_w(), r.min.y), r.max);
             ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("fade"))).rect_filled(r, 0.0, p.bg.gamma_multiply(fade));
         }
         if let Some(keys) = held {
@@ -2374,8 +2532,8 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// A button at the foot of the sidebar: a 20 px icon, the size of the tool icons above it.
-fn rail_btn(ui: &mut egui::Ui, p: &theme::Palette, icon: &str, tip: &str, on: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 34.0), egui::Sense::click());
+fn rail_btn(ui: &mut egui::Ui, p: &theme::Palette, icon: &str, tip: &str, width: f32, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::click());
     let (h, d) = kit::anim(ui, &resp);
     if on {
         ui.painter().rect_filled(rect, 8.0, kit::accent_bg(p));
@@ -2384,6 +2542,7 @@ fn rail_btn(ui: &mut egui::Ui, p: &theme::Palette, icon: &str, tip: &str, on: bo
     }
     let fg = if on { p.accent } else { lerp_color(p.fg3, p.fg, h) };
     icons::paint(ui, egui::Rect::from_center_size(rect.center() + egui::vec2(0.0, d), egui::vec2(RAIL_ICON, RAIL_ICON)), icon, RAIL_ICON, fg);
+    kit::focus_ring(ui, p, &resp, rect, 8.0);
     resp.on_hover_text(tip)
 }
 
@@ -2455,6 +2614,37 @@ mod shell_tests {
         assert_eq!(sidebar_mode("normal", 2000.0), "normal");
         assert_eq!(sidebar_mode("something else", 2000.0), "normal");
         assert_eq!(sidebar_mode("wide", f32::INFINITY), "wide");
+    }
+
+    #[test]
+    fn a_short_sidebar_shows_whole_tools_only() {
+        // 12 tools of 48 px, 2 px apart: 598 px.
+        assert_eq!(nav_fit(12, 598.0, 48.0), (12, false));
+        assert_eq!(nav_fit(12, 597.0, 48.0), (11, true));
+        // 390 px (a 900x600 window): 368 px beside the arrows row, 7 tools take 348.
+        assert_eq!(nav_fit(12, 390.0, 48.0), (7, true));
+        assert_eq!(nav_fit(12, -20.0, 48.0), (1, true));
+        assert_eq!(nav_fit(1, 0.0, 48.0), (1, false));
+        assert_eq!(nav_fit(0, 100.0, 48.0), (0, false));
+        // Scrolled only as far as needed.
+        assert_eq!(nav_reveal(0, 7, 3), 0);
+        assert_eq!(nav_reveal(0, 7, 9), 3);
+        assert_eq!(nav_reveal(5, 7, 2), 2);
+        assert_eq!(nav_reveal(5, 7, 5), 5);
+        // The wheel moves by whole tools and keeps the rest.
+        assert_eq!(nav_wheel(0.0, -40.0, 32.0), (1, 8.0));
+        assert_eq!(nav_wheel(8.0, 8.0, 32.0), (0, 0.0));
+        assert_eq!(nav_wheel(0.0, 70.0, 32.0), (-2, -6.0));
+    }
+
+    #[test]
+    fn split_panes_keep_a_usable_width() {
+        assert_eq!(split_width(1400.0, 0.5), 700.0);
+        assert_eq!(split_width(1400.0, 0.1), 320.0);
+        assert_eq!(split_width(2000.0, 0.0), 400.0);
+        assert_eq!(split_width(836.0, 0.8), 516.0);
+        assert_eq!(split_width(600.0, 0.2), 300.0);
+        assert_eq!(split_width(0.0, 0.5), 0.0);
     }
 
     #[test]
