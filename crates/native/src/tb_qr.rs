@@ -2102,7 +2102,7 @@ fn show_load_problems(ctx: &egui::Context) {
 }
 
 fn load_history() -> Vec<HistoryItem> {
-    if shot() {
+    if shot_on_user_data() {
         return Vec::new();
     }
     let v: Vec<HistoryItem> = load_kept(&history_path(), &KEEP_HISTORY);
@@ -2453,8 +2453,14 @@ fn shot() -> bool {
     std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
 }
 
+/// A screenshot run that could read the user's own files: those are never shown. One with its own
+/// data folder loads what is in it.
+fn shot_on_user_data() -> bool {
+    shot() && std::env::var_os("DEVSUITE_NATIVE_DATA_DIR").is_none()
+}
+
 fn load_settings() -> Settings {
-    if shot() {
+    if shot_on_user_data() {
         return Settings::default();
     }
     load_kept::<Settings>(&saved_path(), &KEEP_SETTINGS).sane()
@@ -2640,6 +2646,9 @@ impl State {
             self.saved = self.s.clone();
             self.history = load_history();
             show_load_problems(ui.ctx());
+            if shot() {
+                self.shot_content();
+            }
         }
         self.poll_saving(ui.ctx());
         self.poll_jobs(ui.ctx());
@@ -2648,10 +2657,12 @@ impl State {
         let code = enc.as_ref().and_then(|r| r.as_ref().ok().cloned());
         if let Some(c) = &code {
             self.run_check(ui.ctx(), c, &payload);
-            // Ctrl+S saves the PNG, Ctrl+Shift+C copies the picture (outside text boxes).
+            // Ctrl+S saves the PNG, in a text box too: that is where the code was just typed.
+            // Ctrl+Shift+C copies the picture outside text boxes. A question on screen holds both.
             let ctx = ui.ctx().clone();
-            if !ctx.egui_wants_keyboard_input() {
-                let (save, copy) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)));
+            if !self.confirm_clear {
+                let typing = ctx.egui_wants_keyboard_input();
+                let (save, copy) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), !typing && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)));
                 if save && self.save_png(&ctx, c, &payload) {
                     self.remember(&payload);
                 }
@@ -2662,7 +2673,10 @@ impl State {
             }
         }
 
+        // No gap between the bar, the line under it and the two columns.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p, &payload, code.as_deref());
+        ui.spacing_mut().item_spacing.y = gap;
 
         let avail = ui.available_rect_before_wrap();
         if avail.width() >= TWO_COLUMNS_MIN {
@@ -2672,7 +2686,10 @@ impl State {
             ui.painter().vline(left.right() + 0.5, avail.y_range(), Stroke::new(1.0, p.border));
             ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
                 egui::ScrollArea::vertical().id_salt("tb-qr-form").auto_shrink([false, false]).show(ui, |ui| {
-                    egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| self.form(ui, p, &payload));
+                    egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+                        self.form(ui, p, &payload);
+                        self.look_form(ui, p);
+                    });
                 });
             });
             ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
@@ -2690,13 +2707,15 @@ impl State {
         } else {
             egui::ScrollArea::vertical().id_salt("tb-qr-narrow").auto_shrink([false, false]).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-                    let h = ui.available_width().clamp(220.0, 380.0) + 90.0;
+                    // What to type comes first: an empty preview filled the window and hid the box.
+                    self.form(ui, p, &payload);
+                    ui.add_space(12.0);
+                    let h = if matches!(enc, Some(Ok(_))) { ui.available_width().clamp(220.0, 380.0) + 90.0 } else { 200.0 };
                     egui::Frame::new().fill(p.bg2).corner_radius(10).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         self.preview(ui, p, enc.as_ref(), h);
                     });
-                    ui.add_space(12.0);
-                    self.form(ui, p, &payload);
+                    self.look_form(ui, p);
                 });
             });
         }
@@ -2720,6 +2739,24 @@ impl State {
             } else {
                 ui.ctx().request_repaint_after(wait - at.elapsed());
             }
+        }
+    }
+
+    /// Screenshot runs: DEVSUITE_NATIVE_QR_TAB picks the form (Text, Wifi, Contact, …) and
+    /// DEVSUITE_NATIVE_QR_TEXT fills its main box, so the page can be seen with a code on it.
+    fn shot_content(&mut self) {
+        if let Some(v) = std::env::var("DEVSUITE_NATIVE_QR_TAB").ok().and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()) {
+            self.s.preset = v;
+        }
+        let Ok(text) = std::env::var("DEVSUITE_NATIVE_QR_TEXT") else { return };
+        match self.s.preset {
+            Preset::Text => self.text = text,
+            Preset::Wifi => self.wifi.ssid = text,
+            Preset::Contact => self.contact.given = text,
+            Preset::Email => self.email.to = text,
+            Preset::Phone => self.phone.number = text,
+            Preset::Event => self.event.start = text,
+            Preset::Batch => self.batch_text = text.replace("\\n", "\n"),
         }
     }
 
@@ -3073,8 +3110,10 @@ impl State {
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, payload: &str, code: Option<&QrCode>) {
         kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let room = ui.available_width();
                 let items = [
                     (Preset::Text, t("Văn bản / URL")),
                     (Preset::Wifi, t("Wi-Fi")),
@@ -3097,52 +3136,54 @@ impl State {
                 } else {
                     kit::seg(ui, p, &mut self.s.preset, &items);
                 }
-                ui.add_space(4.0);
+                // The actions share the switch's row when all of them fit; otherwise they start a
+                // row of their own, instead of leaving the last one or two on the next line.
+                let btn_w = |label: &str| ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
+                let scan_w = btn_w(t("Quét ảnh…")).max(btn_w(t("Đang quét…")));
+                let actions = scan_w + btn_w(t("Sao chép ảnh")) + btn_w(t("Lưu PNG")) + btn_w(t("Lưu SVG")) + btn_w(t("Sao chép nội dung")) + 13.0 + 30.0 + 16.0 + 7.0 * 8.0;
+                let (new_row, short) = toolbar_fit(room, need, actions);
+                if new_row {
+                    ui.end_row();
+                }
+                // `add_enabled`, not `add_enabled_ui`: buttons in a nested ui wrap inside it.
                 let scanning = self.scan_rx.is_some();
-                ui.add_enabled_ui(!scanning, |ui| {
-                    let r = kit::btn(ui, p, "search", if scanning { t("Đang quét…") } else { t("Quét ảnh…") });
-                    if r.on_hover_text(t("Đọc mã QR trong một ảnh (Ctrl+O). Có thể kéo thả hoặc dán ảnh (Ctrl+V) vào trang.")).clicked() {
-                        self.scan_dialog(ui.ctx());
-                    }
-                });
+                let r = ui.add_enabled(!scanning, |ui: &mut egui::Ui| kit::btn(ui, p, "search", if scanning { t("Đang quét…") } else { t("Quét ảnh…") }));
+                if r.on_hover_text(t("Đọc mã QR trong một ảnh (Ctrl+O). Có thể kéo thả hoặc dán ảnh (Ctrl+V) vào trang.")).clicked() {
+                    self.scan_dialog(ui.ctx());
+                }
                 kit::tb_sep(ui, p);
-                let enabled = code.is_some();
                 let mut made = false;
-                ui.add_enabled_ui(enabled, |ui| {
-                    if kit::btn(ui, p, "image", t("Sao chép ảnh")).on_hover_text(t("Sao chép mã QR vào bộ nhớ tạm dưới dạng ảnh (Ctrl+Shift+C)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
-                        if let Some(c) = code {
-                            self.copy_image(ui.ctx(), c);
-                            made = true;
-                        }
-                    }
-                    if kit::btn(ui, p, "save", t("Lưu PNG")).on_hover_text(t("Lưu ảnh PNG (Ctrl+S)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
-                        if let Some(c) = code {
-                            made |= self.save_png(ui.ctx(), c, payload);
-                        }
-                    }
-                    if kit::btn(ui, p, "file", t("Lưu SVG")).on_hover_text(t("Lưu ảnh vectơ SVG (sắc nét ở mọi cỡ)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
-                        if let Some(c) = code {
-                            made |= self.save_svg(ui.ctx(), c, payload);
-                        }
-                    }
-                    if kit::btn(ui, p, "code", "").on_hover_text(t("Sao chép mã SVG (để dán vào HTML hoặc Figma)")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
-                        if let Some(c) = code {
-                            let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
-                            let svg = render_svg(c, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
-                            ui.ctx().copy_text(svg);
-                            kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép mã SVG"));
-                            made = true;
-                        }
-                    }
-                });
-                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt (ngoài ô nhập)\nCtrl+S  lưu PNG\nCtrl+Shift+C  sao chép ảnh mã QR\nCtrl+O  quét mã QR từ file ảnh\nCtrl+V  dán ảnh để quét · kéo thả ảnh vào trang để quét"));
-                ui.add_enabled_ui(!payload.is_empty(), |ui| {
-                    if kit::btn(ui, p, "copy", t("Sao chép nội dung")).on_hover_text(t("Sao chép chuỗi được mã hoá trong mã QR")).clicked() {
-                        ui.ctx().copy_text(payload.to_string());
-                        kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép nội dung"));
+                let action = |ui: &mut egui::Ui, icon: &'static str, label: &'static str, tip: &'static str| ui.add_enabled(code.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, icon, label)).on_hover_text(tip).on_disabled_hover_text(t("Chưa có mã QR")).clicked();
+                let copy_img = action(ui, "image", t("Sao chép ảnh"), t("Sao chép mã QR vào bộ nhớ tạm dưới dạng ảnh (Ctrl+Shift+C)"));
+                let png = action(ui, "save", t("Lưu PNG"), t("Lưu ảnh PNG (Ctrl+S)"));
+                let svg = action(ui, "file", t("Lưu SVG"), t("Lưu ảnh vectơ SVG (sắc nét ở mọi cỡ)"));
+                let svg_code = action(ui, "code", "", t("Sao chép mã SVG (để dán vào HTML hoặc Figma)"));
+                if let Some(c) = code {
+                    if copy_img {
+                        self.copy_image(ui.ctx(), c);
                         made = true;
                     }
-                });
+                    if png {
+                        made |= self.save_png(ui.ctx(), c, payload);
+                    }
+                    if svg {
+                        made |= self.save_svg(ui.ctx(), c, payload);
+                    }
+                    if svg_code {
+                        let uri = self.logo.as_ref().and_then(|l| logo_data_uri(&l.img));
+                        let svg = render_svg(c, self.s.margin as usize, self.s.module_px as usize, self.s.fg, self.s.bg, uri.as_deref().map(|u| (u, self.s.logo_pct)));
+                        ui.ctx().copy_text(svg);
+                        kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép mã SVG"));
+                        made = true;
+                    }
+                }
+                let r = ui.add_enabled(!payload.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "copy", if short { "" } else { t("Sao chép nội dung") }));
+                if r.on_hover_text(t("Sao chép chuỗi được mã hoá trong mã QR")).on_disabled_hover_text(t("Chưa có mã QR")).clicked() {
+                    ui.ctx().copy_text(payload.to_string());
+                    kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép nội dung"));
+                    made = true;
+                }
+                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt\nCtrl+S  lưu PNG (cả khi đang gõ)\nNgoài ô nhập:\nCtrl+Shift+C  sao chép ảnh mã QR\nCtrl+O  quét mã QR từ file ảnh\nCtrl+V  dán ảnh để quét · kéo thả ảnh vào trang để quét"));
                 if made && code.is_some() {
                     self.remember(payload);
                 }
@@ -3344,6 +3385,15 @@ impl State {
             });
         }
 
+    }
+
+    /// The code's look (level, size, colours, logo) and the history: under the form, or under the
+    /// preview in a narrow window.
+    fn look_form(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.spacing_mut().interact_size.y = 30.0;
+        // Room for the label before a slider and its value after it.
+        ui.spacing_mut().slider_width = (ui.available_width() - 210.0).clamp(100.0, 240.0);
         ui.add_space(14.0);
         heading(ui, p, t("Mức sửa lỗi"));
         kit::seg(ui, p, &mut self.s.ecl, &[(Ecl::L, "L · 7%"), (Ecl::M, "M · 15%"), (Ecl::Q, "Q · 25%"), (Ecl::H, "H · 30%")]);
@@ -3365,10 +3415,14 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new(t("Mã")).color(p.fg2));
-            egui::color_picker::color_edit_button_srgb(ui, &mut self.s.fg).on_hover_text(t("Màu mô-đun tối"));
+            // White on a white page (or black on a dark one) has no edge of its own.
+            let edge = Stroke::new(1.0, crate::theme::border2(p));
+            let r = egui::color_picker::color_edit_button_srgb(ui, &mut self.s.fg).on_hover_text(t("Màu mô-đun tối"));
+            ui.painter().rect_stroke(r.rect, 6.0, edge, egui::StrokeKind::Inside);
             ui.add_space(8.0);
             ui.label(RichText::new(t("Nền")).color(p.fg2));
-            egui::color_picker::color_edit_button_srgb(ui, &mut self.s.bg).on_hover_text(t("Màu nền và lề"));
+            let r = egui::color_picker::color_edit_button_srgb(ui, &mut self.s.bg).on_hover_text(t("Màu nền và lề"));
+            ui.painter().rect_stroke(r.rect, 6.0, edge, egui::StrokeKind::Inside);
             ui.add_space(8.0);
             if kit::icon_btn(ui, p, "swap", t("Đổi màu mã và màu nền")).clicked() {
                 std::mem::swap(&mut self.s.fg, &mut self.s.bg);
@@ -3484,12 +3538,15 @@ impl State {
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép nội dung"));
                     }
                     ui.label(RichText::new(when).size(11.0).color(p.fg3));
-                    let w = ui.available_width() - 4.0;
-                    let r = ui.add(egui::Label::new(RichText::new(kit::elide(ui, &title, w, 12.5)).size(12.5).color(p.fg)).sense(egui::Sense::click()));
-                    let preview: String = h.payload.chars().take(300).collect();
-                    if r.on_hover_text(tf(format!("Bấm để tạo lại mã này (mức {})\n\n{preview}", h.ecl.letter()))).clicked() {
-                        load = Some(i);
-                    }
+                    // Left to right again, or a short title sits at the right, by its date.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let w = ui.available_width() - 4.0;
+                        let r = ui.add(egui::Label::new(RichText::new(kit::elide(ui, &title, w, 12.5)).size(12.5).color(p.fg)).selectable(false).sense(egui::Sense::click()));
+                        let preview: String = h.payload.chars().take(300).collect();
+                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tf(format!("Bấm để tạo lại mã này (mức {})\n\n{preview}", h.ecl.letter()))).clicked() {
+                            load = Some(i);
+                        }
+                    });
                 });
             });
         }
@@ -3683,12 +3740,10 @@ impl State {
                 ui.painter().image(l.tex.id(), egui::Rect::from_center_size(r.center(), Vec2::new(lw * k, lh * k)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 ui.label(RichText::new(kit::elide(ui, &l.name, 140.0, 12.0)).size(12.0).color(p.fg2)).on_hover_text(&l.name);
             }
-            ui.add_enabled_ui(!loading, |ui| {
-                let label = if loading { t("Đang mở…") } else if self.logo.is_some() { t("Đổi logo…") } else { t("Chọn logo…") };
-                if kit::btn(ui, p, "image", label).clicked() {
-                    self.pick_logo(ui.ctx());
-                }
-            });
+            let label = if loading { t("Đang mở…") } else if self.logo.is_some() { t("Đổi logo…") } else { t("Chọn logo…") };
+            if ui.add_enabled(!loading, |ui: &mut egui::Ui| kit::btn(ui, p, "image", label)).clicked() {
+                self.pick_logo(ui.ctx());
+            }
             if self.logo.is_some() && kit::btn(ui, p, "trash", t("Bỏ logo")).clicked() {
                 self.logo = None;
             }
@@ -3717,6 +3772,9 @@ impl State {
 
     fn preview(&self, ui: &mut egui::Ui, p: &Palette, enc: Option<&Encoded>, height: f32) {
         let width = ui.available_width();
+        // The empty state's icon tile is bg2, the colour of this pane: draw it in bg instead.
+        let mut tile = *p;
+        tile.bg2 = p.bg;
         match enc {
             None => {
                 ui.allocate_ui(Vec2::new(width, height), |ui| {
@@ -3730,14 +3788,14 @@ impl State {
                         Preset::Event => t("Nhập thời gian bắt đầu của sự kiện."),
                         Preset::Batch => t("Nhập mỗi dòng một nội dung; mã của dòng đầu hiện ở đây."),
                     };
-                    kit::empty_state(ui, p, "qr", RichText::new(t("Chưa có mã QR")).size(15.0).color(p.fg), help, |_| {});
+                    kit::empty_state(ui, &tile, "qr", RichText::new(t("Chưa có mã QR")).size(15.0).color(p.fg), help, |_| {});
                 });
             }
             Some(Err(EncodeError::TooLong { len, max })) => {
                 ui.allocate_ui(Vec2::new(width, height), |ui| {
                     ui.set_min_size(Vec2::new(width, height));
                     let help = tf(format!("{len} byte, tối đa {max} byte ở mức {}. Hãy rút gọn nội dung hoặc chọn mức sửa lỗi thấp hơn.", self.s.ecl.letter()));
-                    kit::empty_state(ui, p, "alert", RichText::new(t("Nội dung quá dài cho một mã QR")).size(15.0).color(p.fg), &help, |_| {});
+                    kit::empty_state(ui, &tile, "alert", RichText::new(t("Nội dung quá dài cho một mã QR")).size(15.0).color(p.fg), &help, |_| {});
                 });
             }
             Some(Ok(code)) => {
@@ -3751,22 +3809,28 @@ impl State {
                     let margin = self.s.margin as usize;
                     let scale = export_scale(code.size, margin, self.s.module_px as usize, MAX_EXPORT_PX);
                     let px = (code.size + 2 * margin) * scale;
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true).with_main_align(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for s in [
-                            tf(format!("Phiên bản {}", code.version)),
-                            tf(format!("{0}×{0} mô-đun", code.size)),
-                            tf(format!("Mức {} · ~{}%", code.ecl.letter(), code.ecl.recovery())),
-                            tf(format!("{} / {} byte", code.data_len, code.capacity())),
-                            tf(format!("PNG {px}×{px} px")),
-                        ] {
-                            kit::badge(ui, p, &s);
-                        }
-                    });
+                    let badges = [
+                        tf(format!("Phiên bản {}", code.version)),
+                        tf(format!("{0}×{0} mô-đun", code.size)),
+                        tf(format!("Mức {} · ~{}%", code.ecl.letter(), code.ecl.recovery())),
+                        tf(format!("{} / {} byte", code.data_len, code.capacity())),
+                        tf(format!("PNG {px}×{px} px")),
+                    ];
+                    // Badges are frames, which never wrap by themselves, and a wrapping row is not
+                    // centred: the rows are made here from the measured widths (text + 2 × 6 px).
+                    let widths: Vec<f32> = badges.iter().map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.clone(), egui::FontId::proportional(11.0), p.fg2).size().x) + 12.0).collect();
+                    ui.spacing_mut().interact_size.y = 20.0;
+                    for (row, w) in badge_rows(&widths, 6.0, width) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                            for s in &badges[row] {
+                                kit::badge(ui, p, s);
+                            }
+                        });
+                    }
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        // Centred: the row's own width is not known until drawn, so estimate.
-                        ui.add_space(((ui.available_width() - 260.0) / 2.0).max(0.0));
+                    kit::centered_row(ui, |ui| {
                         match self.check.as_ref().and_then(|c| c.1) {
                             None => {
                                 ui.add(egui::Spinner::new().size(12.0).color(p.fg3));
@@ -3785,7 +3849,7 @@ impl State {
                         }
                     });
                     if self.saving.is_some() {
-                        ui.horizontal(|ui| {
+                        kit::centered_row(ui, |ui| {
                             ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                             ui.label(RichText::new(t("Đang lưu ảnh…")).size(11.5).color(p.fg2));
                         });
@@ -3849,6 +3913,31 @@ impl State {
 }
 
 // --- Small form helpers -------------------------------------------------------------------
+
+/// How the toolbar's actions sit in `room` next to a switch `seg` wide: (on a row of their own,
+/// the last label dropped because even a whole row is too short).
+fn toolbar_fit(room: f32, seg: f32, actions: f32) -> (bool, bool) {
+    (seg + 8.0 + actions > room, actions > room)
+}
+
+/// Splits items `widths` wide into rows no wider than `room`: each row's items and its width.
+fn badge_rows(widths: &[f32], gap: f32, room: f32) -> Vec<(std::ops::Range<usize>, f32)> {
+    let mut rows = Vec::new();
+    let (mut start, mut w) = (0, 0.0);
+    for (i, x) in widths.iter().enumerate() {
+        let next = if i == start { *x } else { w + gap + x };
+        if i > start && next > room {
+            rows.push((start..i, w));
+            (start, w) = (i, *x);
+        } else {
+            w = next;
+        }
+    }
+    if start < widths.len() {
+        rows.push((start..widths.len(), w));
+    }
+    rows
+}
 
 fn heading(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(RichText::new(text).size(13.0).font(egui::FontId::new(13.0, crate::theme::semibold())).color(p.fg));
@@ -4417,6 +4506,26 @@ mod pass9_tests {
         assert_eq!(batch_file_text(b"\xEF\xBB\xBFa\r\nb\n"), "a\r\nb\n");
         assert_eq!(batch_lines(&batch_file_text(b"\xEF\xBB\xBFa\r\nb\n")), vec!["a", "b"]);
         assert_eq!(batch_file_text(b"x\xFFy"), "x\u{FFFD}y");
+    }
+}
+
+#[cfg(test)]
+mod pass12_tests {
+    use super::*;
+
+    #[test]
+    fn badges_break_into_rows_that_fit() {
+        assert_eq!(badge_rows(&[], 6.0, 100.0), vec![]);
+        assert_eq!(badge_rows(&[40.0, 40.0, 40.0], 10.0, 100.0), vec![(0..2, 90.0), (2..3, 40.0)]);
+        // One wider than the room has a row of its own, never an empty row before it.
+        assert_eq!(badge_rows(&[150.0, 20.0, 30.0], 10.0, 100.0), vec![(0..1, 150.0), (1..3, 60.0)]);
+    }
+
+    #[test]
+    fn toolbar_actions_move_as_one_group() {
+        assert_eq!(toolbar_fit(1600.0, 542.0, 690.0), (false, false));
+        assert_eq!(toolbar_fit(1080.0, 542.0, 690.0), (true, false));
+        assert_eq!(toolbar_fit(580.0, 542.0, 690.0), (true, true));
     }
 }
 

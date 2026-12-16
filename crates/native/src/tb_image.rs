@@ -990,6 +990,8 @@ enum Msg {
     Copy(egui::ColorImage),
     /// The encoded size for the export settings with this key.
     Estimate(u64, Result<u64, String>),
+    /// The highest JPEG quality under the size limit and its size; None when even quality 1 is over.
+    Quality(Result<Option<(u8, u64)>, String>),
     /// A favicon pack written: (folder, files, bytes).
     Favicon(Result<(PathBuf, usize, u64), String>),
     /// A QR code looked for in the image: its text, or None when none could be read.
@@ -1204,6 +1206,8 @@ pub struct State {
     // export
     fmt: OutFmt,
     quality: u8,
+    /// The size limit (KB) for "find the quality" (JPEG).
+    max_kb: u32,
     ico: [bool; ICO_PRESETS.len()],
     confirm_over: Option<PathBuf>,
     // base64
@@ -1275,6 +1279,7 @@ impl Default for State {
             crop_anchor: None,
             fmt: saved.as_ref().map_or(OutFmt::Png, |s| s.fmt),
             quality: saved.as_ref().map_or(85, |s| s.quality.clamp(1, 100)),
+            max_kb: 500,
             ico,
             confirm_over: None,
             uri_fmt: UriFmt::Original,
@@ -1311,6 +1316,28 @@ impl Drop for State {
             self.save_settings();
         }
     }
+}
+
+/// The highest quality (1..=100) whose size is at most `limit`, with that size; None when even
+/// quality 1 is over it. `size` encodes at a quality; sizes grow with it, so a binary search is
+/// enough (at most 8 encodes).
+pub fn best_quality(limit: u64, mut size: impl FnMut(u8) -> Result<u64, String>) -> Result<Option<(u8, u64)>, String> {
+    let first = size(1)?;
+    if first > limit {
+        return Ok(None);
+    }
+    let (mut best, mut lo, mut hi) = ((1u8, first), 2u8, 100u8);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let n = size(mid)?;
+        if n <= limit {
+            best = (mid, n);
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(Some(best))
 }
 
 fn tex_opts() -> egui::TextureOptions {
@@ -1637,6 +1664,15 @@ impl State {
                     kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép ảnh"));
                 }
                 Msg::Estimate(key, r) => self.estimate = Some((key, r)),
+                Msg::Quality(Ok(Some((q, n)))) => {
+                    self.quality = q;
+                    if self.fmt == OutFmt::Jpeg {
+                        self.estimate = Some((self.estimate_key(), Ok(n)));
+                    }
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Chất lượng {q}: {}", human_size(n))));
+                }
+                Msg::Quality(Ok(None)) => kit::toast(ctx, kit::Kind::Error, t("Không nén được xuống mức này — hãy thu nhỏ ảnh trước (tab Sửa)")),
+                Msg::Quality(Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
                 Msg::Qr(r) => {
                     match &r {
                         Some(_) => kit::toast(ctx, kit::Kind::Ok, t("Đã đọc được mã QR")),
@@ -1667,6 +1703,9 @@ impl State {
         self.adj_tex = None;
         self.qr = None;
         self.estimate = None;
+        // A question about the image just replaced must not write this one over its file.
+        self.confirm_over = None;
+        self.fav_confirm = None;
         self.set_dims_fields();
     }
 
@@ -1857,19 +1896,28 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         show_load_problems(&ctx);
+        if self.settings_seen.is_none() && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            self.shot_content(&ctx);
+        }
         self.poll(&ctx);
         self.poll_batch(&ctx);
         self.input(&ctx);
+        // No gap between the bar and the line under it.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p);
-        ui.add_space(6.0);
+        ui.spacing_mut().item_spacing.y = gap;
         let avail = ui.available_rect_before_wrap();
-        let narrow = avail.width() < 640.0;
+        // The panes keep off the page's edges (the tool panel's border was cut at the right and
+        // at the bottom).
+        let body = avail.shrink2(Vec2::new(10.0, 10.0).min(avail.size() * 0.5).max(Vec2::ZERO));
+        let narrow = body.width() < 640.0;
         let (view, tools) = if narrow {
-            let h = (avail.height() * 0.5).max(220.0).min(avail.height());
-            (Rect::from_min_size(avail.min, Vec2::new(avail.width(), h)), Rect::from_min_max(Pos2::new(avail.left(), avail.top() + h + 8.0), avail.max))
+            // With no image the preview only holds a hint and a button: the tools get the room.
+            let h = if self.doc.is_some() { (body.height() * 0.5).max(220.0) } else { 190.0 }.min(body.height());
+            (Rect::from_min_size(body.min, Vec2::new(body.width(), h)), Rect::from_min_max(Pos2::new(body.left(), body.top() + h + 8.0), body.max))
         } else {
-            let split = avail.right() - SIDE_W;
-            (Rect::from_min_max(avail.min, Pos2::new(split - 10.0, avail.bottom())), Rect::from_min_max(Pos2::new(split, avail.top()), avail.max))
+            let split = body.right() - SIDE_W;
+            (Rect::from_min_max(body.min, Pos2::new(split - 10.0, body.bottom())), Rect::from_min_max(Pos2::new(split, body.top()), body.max))
         };
         ui.scope_builder(egui::UiBuilder::new().max_rect(view), |ui| self.preview_ui(ui, p));
         if tools.height() > 40.0 {
@@ -1882,73 +1930,86 @@ impl State {
         self.autosave_settings(&ctx);
     }
 
+    /// Screenshot runs: DEVSUITE_NATIVE_IMAGE_OPEN opens a file and DEVSUITE_NATIVE_IMAGE_TAB
+    /// (1 … 6, as Alt+1 … Alt+6) picks the tab, so the page can be seen with an image on it.
+    fn shot_content(&mut self, ctx: &egui::Context) {
+        if let Some(i) = std::env::var("DEVSUITE_NATIVE_IMAGE_TAB").ok().and_then(|s| s.parse::<usize>().ok()) {
+            self.tab = TAB_ORDER[i.clamp(1, TAB_ORDER.len()) - 1];
+        }
+        if let Some(path) = std::env::var_os("DEVSUITE_NATIVE_IMAGE_OPEN") {
+            self.open_path(ctx, PathBuf::from(path));
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            self.toolbar_row(ui, p);
+        });
+        ui.painter().hline(ui.max_rect().x_range(), ui.min_rect().bottom() - 0.5, Stroke::new(1.0, p.border));
+    }
+
+    fn toolbar_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let has = self.doc.is_some();
         let idle = self.busy.is_none();
+        // In a narrow pane Save and Fit are icons (their words are in the tooltips): one row.
+        let words = ui.available_width() >= 740.0;
+        ui.spacing_mut().interact_size.y = CTRL_H;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing = Vec2::new(if words { 6.0 } else { 5.0 }, 6.0);
             if kit::btn(ui, p, "folder", t("Mở ảnh…")).on_hover_text(t("Mở ảnh (Ctrl+O) — hoặc dán (Ctrl+V), kéo thả file")).clicked() {
                 self.open_dialog(&ctx);
             }
-            ui.add_enabled_ui(has && idle, |ui| {
-                if kit::btn(ui, p, "save", t("Lưu thành…")).on_hover_text(t("Lưu ảnh với định dạng ở tab Xuất (Ctrl+S)")).clicked() {
-                    self.save_dialog(&ctx);
-                }
-                if kit::btn(ui, p, "copy", "").on_hover_text(t("Sao chép ảnh vào clipboard (Ctrl+Shift+C)")).clicked() {
-                    self.copy_image(&ctx);
-                }
-            });
+            // `add_enabled`, not `add_enabled_ui`: buttons in a nested ui wrap inside it, into a
+            // column at the right edge. The tooltip says what a disabled button is, too.
+            let tool = |ui: &mut egui::Ui, on: bool, icon: &'static str, label: &'static str, tip: &'static str| ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label)).on_hover_text(tip).on_disabled_hover_text(tip).clicked();
+            if tool(ui, has && idle, "save", if words { t("Lưu thành…") } else { "" }, t("Lưu ảnh với định dạng ở tab Xuất (Ctrl+S)")) {
+                self.save_dialog(&ctx);
+            }
+            if tool(ui, has && idle, "copy", "", t("Sao chép ảnh vào clipboard (Ctrl+Shift+C)")) {
+                self.copy_image(&ctx);
+            }
             kit::tb_sep(ui, p);
             let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty());
-            ui.add_enabled_ui(can_undo && idle, |ui| {
-                if kit::btn(ui, p, "history", "").on_hover_text(t("Hoàn tác (Ctrl+Z)")).clicked() {
-                    self.undo(&ctx);
-                }
-            });
+            if tool(ui, can_undo && idle, "history", "", t("Hoàn tác (Ctrl+Z)")) {
+                self.undo(&ctx);
+            }
             let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
-            ui.add_enabled_ui(can_redo && idle, |ui| {
-                if kit::btn(ui, p, "arrow-right", "").on_hover_text(t("Làm lại (Ctrl+Y hoặc Ctrl+Shift+Z)")).clicked() {
-                    self.redo(&ctx);
-                }
-            });
+            if tool(ui, can_redo && idle, "arrow-right", "", t("Làm lại (Ctrl+Y hoặc Ctrl+Shift+Z)")) {
+                self.redo(&ctx);
+            }
             let edited = self.doc.as_ref().is_some_and(|d| d.edited);
-            ui.add_enabled_ui(edited && idle, |ui| {
-                if kit::btn(ui, p, "refresh", "").on_hover_text(t("Khôi phục ảnh gốc")).clicked() {
-                    self.revert(&ctx);
-                }
-            });
+            if tool(ui, edited && idle, "refresh", "", t("Khôi phục ảnh gốc")) {
+                self.revert(&ctx);
+            }
             kit::tb_sep(ui, p);
-            ui.add_enabled_ui(has, |ui| {
-                if kit::btn(ui, p, "minus", "").on_hover_text(t("Thu nhỏ (−)")).clicked() {
-                    self.zoom_by(0.8, None);
-                }
-                let label = format!("{:.0}%", self.cur_zoom() * 100.0);
+            if tool(ui, has, "minus", "", t("Thu nhỏ (−)")) {
+                self.zoom_by(0.8, None);
+            }
+            let label = format!("{:.0}%", self.cur_zoom() * 100.0);
+            let pct = ui.add_enabled(has, |ui: &mut egui::Ui| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(52.0, CTRL_H), Sense::click());
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::monospace(12.5), p.fg2);
-                if resp.on_hover_text(t("Bấm để về 100% (phím 1)")).clicked() {
-                    self.set_zoom(1.0, None);
-                }
-                if kit::btn(ui, p, "plus", "").on_hover_text(t("Phóng to (+)")).clicked() {
-                    self.zoom_by(1.25, None);
-                }
-                if kit::btn(ui, p, "collapse", t("Vừa khung")).on_hover_text(t("Vừa khung (phím 0, hoặc nhấp đúp vào ảnh)")).clicked() {
-                    self.zoom = None;
-                    self.pan = Vec2::ZERO;
-                }
-                kit::tb_sep(ui, p);
-                let r = kit::icon_btn_on(ui, p, "droplet", t("Chọn màu: bấm vào ảnh để sao chép mã hex"), self.picking);
-                if r.clicked() {
-                    self.picking = !self.picking;
-                }
+                resp
             });
+            if pct.on_hover_text(t("Bấm để về 100% (phím 1)")).clicked() {
+                self.set_zoom(1.0, None);
+            }
+            if tool(ui, has, "plus", "", t("Phóng to (+)")) {
+                self.zoom_by(1.25, None);
+            }
+            if tool(ui, has, "collapse", if words { t("Vừa khung") } else { "" }, t("Vừa khung (phím 0, hoặc nhấp đúp vào ảnh)")) {
+                self.zoom = None;
+                self.pan = Vec2::ZERO;
+            }
+            kit::tb_sep(ui, p);
+            let picking = self.picking;
+            if ui.add_enabled(has, |ui: &mut egui::Ui| kit::icon_btn_on(ui, p, "droplet", t("Chọn màu: bấm vào ảnh để sao chép mã hex"), picking)).clicked() {
+                self.picking = !self.picking;
+            }
             // The page's keyboard shortcuts.
             crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nR / Shift+R  xoay phải, xoay trái\nAlt+1 … Alt+6  đổi tab công cụ"));
-            if let Some(b) = &self.busy {
-                ui.add_space(6.0);
-                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
-                ui.label(RichText::new(b.as_str()).color(p.fg2));
-            }
         });
     }
 
@@ -1977,6 +2038,21 @@ impl State {
             ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
                 if let Some(b) = &self.busy {
                     kit::loading(ui, p, b);
+                } else if full.height() < 270.0 {
+                    // The full empty state is ~250 px tall: its button and formats were cut off.
+                    let mut open = false;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((full.height() - 146.0) / 2.0).max(2.0));
+                        crate::icons::show(ui, "image", 28.0, p.accent);
+                        ui.label(RichText::new(t("Chưa có ảnh")).size(15.0).color(p.fg));
+                        ui.label(RichText::new(t("Mở một ảnh, dán ảnh hoặc data URI (Ctrl+V), hoặc kéo thả file vào đây")).color(p.fg2));
+                        ui.add_space(4.0);
+                        open = ui.add(kit::primary(t("Mở ảnh…"), p)).clicked();
+                        note(ui, p, "PNG · JPEG · GIF · WebP · BMP · ICO · SVG");
+                    });
+                    if open {
+                        self.open_dialog(&ctx);
+                    }
                 } else {
                     let mut open = false;
                     kit::empty_state(ui, p, "image", RichText::new(t("Chưa có ảnh")).size(15.0).color(p.fg), t("Mở một ảnh, dán ảnh hoặc data URI (Ctrl+V), hoặc kéo thả file vào đây"), |ui| {
@@ -2096,6 +2172,11 @@ impl State {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let fg = p.fg2;
+                // What is running: here, so the toolbar never changes its height.
+                if let Some(b) = &self.busy {
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                    ui.label(RichText::new(b.as_str()).size(12.0).color(fg));
+                }
                 ui.label(RichText::new(format!("{w} × {h} px")).size(12.0).color(fg));
                 ui.label(RichText::new(format!("{:.0}%", z * 100.0)).size(12.0).color(p.fg3));
                 if let Some((x, y, c)) = self.hover {
@@ -2170,11 +2251,13 @@ impl State {
         let alpha = doc.img.color().has_alpha();
         let edited = doc.edited;
         let mut apply_orient = None;
+        // What the label column leaves for a value.
+        let val_w = (ui.available_width() - 98.0).max(80.0);
         egui::Grid::new("tb-image-info").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             let row = |ui: &mut egui::Ui, k: &str, v: String| {
                 ui.label(RichText::new(k).color(p.fg2));
                 // A long file name is cut to the panel, in full on hover.
-                let short = kit::elide(ui, &v, 190.0, 13.0);
+                let short = kit::elide(ui, &v, val_w, 13.0);
                 let r = ui.label(RichText::new(&short).color(p.fg));
                 if short != v {
                     r.on_hover_text(&v);
@@ -2230,8 +2313,11 @@ impl State {
             egui::Grid::new("tb-image-exif").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 for (k, v) in &info.meta {
                     ui.label(RichText::new(*k).color(p.fg2));
-                    let r = ui.add(egui::Label::new(RichText::new(v).color(p.fg)).sense(Sense::click()));
-                    if r.on_hover_text(t("Bấm để sao chép")).clicked() {
+                    // A grid cell never wraps: a long value (a lens name) ran past the panel.
+                    let short = kit::elide(ui, v, val_w, 13.0);
+                    let r = ui.add(egui::Label::new(RichText::new(&short).color(p.fg)).sense(Sense::click()));
+                    let tip = if short == *v { t("Bấm để sao chép").to_string() } else { format!("{v}\n{}", t("Bấm để sao chép")) };
+                    if r.on_hover_text(tip).clicked() {
                         ctx.copy_text(v.clone());
                         kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {v}")));
                     }
@@ -2432,6 +2518,7 @@ impl State {
         ui.separator();
         heading(ui, p, t("Điều chỉnh màu"));
         let mut a = self.adj;
+        ui.spacing_mut().slider_width = (ui.available_width() - 165.0).clamp(100.0, 220.0);
         egui::Grid::new("tb-image-adjust").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             let gray = a.gray;
             for (label, v, on) in [(t("Độ sáng"), &mut a.brightness, true), (t("Tương phản"), &mut a.contrast, true), (t("Bão hoà"), &mut a.saturation, !gray)] {
@@ -2459,13 +2546,11 @@ impl State {
                     self.adj = Adjust::default();
                 }
             }
-            ui.add_enabled_ui(has_adj, |ui| {
-                if kit::btn(ui, p, "refresh", t("Đặt lại")).clicked() {
-                    self.adj = Adjust::default();
-                }
-                let peek = kit::btn(ui, p, "eye", t("Giữ để xem gốc")).on_hover_text(t("Giữ chuột trên nút để so với ảnh gốc"));
-                self.adj_peek = peek.is_pointer_button_down_on();
-            });
+            if ui.add_enabled(has_adj, |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", t("Đặt lại"))).clicked() {
+                self.adj = Adjust::default();
+            }
+            let peek = ui.add_enabled(has_adj, |ui: &mut egui::Ui| kit::btn(ui, p, "eye", t("Giữ để xem gốc"))).on_hover_text(t("Giữ chuột trên nút để so với ảnh gốc"));
+            self.adj_peek = peek.is_pointer_button_down_on();
         });
         note(ui, p, t("Xem trước trên bản thu nhỏ; chỉ khi bấm Áp dụng ảnh mới bị sửa."));
     }
@@ -2508,6 +2593,15 @@ impl State {
                 ui.horizontal(|ui| {
                     ui.label(t("Chất lượng"));
                     ui.add(egui::Slider::new(&mut self.quality, 1..=100));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(t("Tối đa"));
+                    ui.add_sized([84.0, CTRL_H], egui::DragValue::new(&mut self.max_kb).range(1..=100_000).speed(5.0).suffix(" KB"));
+                    let idle = self.busy.is_none();
+                    let r = ui.add_enabled(idle, |ui: &mut egui::Ui| kit::btn(ui, p, "search", t("Tìm chất lượng")));
+                    if r.on_hover_text(t("Tìm chất lượng cao nhất mà file không vượt dung lượng này")).on_disabled_hover_text(t("Đang bận — đợi việc hiện tại xong")).clicked() {
+                        self.find_quality(&ctx);
+                    }
                 });
                 note(ui, p, t("JPEG không có alpha: vùng trong suốt thành nền trắng."));
             }
@@ -2719,10 +2813,8 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             if kit::btn(ui, p, "folder", t("Mở file SVG…")).clicked() {
                 if let Some(path) = rfd::FileDialog::new().set_title(t("Mở SVG")).add_filter("SVG", &["svg", "svgz"]).pick_file() {
-                    // Opened through the worker: it reads, rasterises and fills this tab.
-                    self.svg_text.clear();
-                    self.svg_w = 0;
-                    self.svg_h = 0;
+                    // Opened through the worker: it reads, rasterises and fills this tab. What is
+                    // typed here stays until then (a file that does not open used to erase it).
                     self.open_path(&ctx, path);
                 }
             }
@@ -2803,6 +2895,15 @@ impl State {
         let Some(doc) = &self.doc else { return };
         let (img, fmt, q, ico) = (doc.img.clone(), self.fmt, self.quality, self.ico_selected());
         self.spawn(ctx, t("Đang ước tính…"), move || Msg::Estimate(key, encode(&img, fmt, q, &ico).map(|b| b.len() as u64)));
+    }
+
+    /// Finds the best JPEG quality under `max_kb` on the worker.
+    fn find_quality(&mut self, ctx: &egui::Context) {
+        let Some(doc) = &self.doc else { return };
+        let (img, limit) = (doc.img.clone(), self.max_kb as u64 * 1024);
+        self.spawn(ctx, t("Đang tìm chất lượng…"), move || {
+            Msg::Quality(best_quality(limit, |q| encode(&img, OutFmt::Jpeg, q, &[]).map(|b| b.len() as u64)))
+        });
     }
 
     fn add_batch_files(&mut self, paths: Vec<PathBuf>) {
@@ -3634,6 +3735,26 @@ mod pass9_tests {
         assert_eq!(uri_snippet(u, 2), "background-image: url(\"data:image/png;base64,QUJD\");");
         assert_eq!(uri_snippet(u, 3), "<img src=\"data:image/png;base64,QUJD\" alt=\"\">");
         assert_eq!(uri_snippet("no-comma", 1), "");
+    }
+}
+
+#[cfg(test)]
+mod pass12_tests {
+    use super::*;
+
+    #[test]
+    fn best_quality_is_the_highest_under_the_limit() {
+        let mut tries = 0;
+        let r = best_quality(5_000, |q| {
+            tries += 1;
+            Ok(q as u64 * 100)
+        });
+        assert_eq!(r, Ok(Some((50, 5_000))));
+        assert!(tries <= 8, "{tries}");
+        assert_eq!(best_quality(99, |q| Ok(q as u64 * 100)), Ok(None));
+        assert_eq!(best_quality(100, |q| Ok(q as u64 * 100)), Ok(Some((1, 100))));
+        assert_eq!(best_quality(u64::MAX, |q| Ok(q as u64)), Ok(Some((100, 100))));
+        assert_eq!(best_quality(10, |_| Err("x".into())), Err("x".into()));
     }
 }
 
