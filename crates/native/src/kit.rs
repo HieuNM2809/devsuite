@@ -139,6 +139,7 @@ pub fn tb_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, enabled: 
     icons::paint(ui, egui::Rect::from_center_size(rect.center_top() + egui::vec2(0.0, 14.0 - lift), Vec2::splat(18.0)), icon, 18.0, fg);
     ui.painter().text(rect.center_top() + egui::vec2(0.0, 32.0), egui::Align2::CENTER_CENTER, label, font, fg);
     focus_ring(ui, p, &resp, rect, 7.0);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     resp
 }
 
@@ -151,6 +152,29 @@ const DISABLED_CONTRAST: f32 = 3.0;
 /// replaces, which fell to ~1.85:1 on light themes.
 pub fn disabled_fg(p: &Palette) -> Color32 {
     crate::theme::readable(mix(p.fg2, p.panel, 0.7), p.panel, p.fg2, DISABLED_CONTRAST)
+}
+
+/// `fg` faded toward `on` (what it is drawn on) as far as it still reads at `DISABLED_CONTRAST`.
+fn faded(fg: Color32, on: Color32) -> Color32 {
+    crate::theme::readable(mix(fg, on, 0.7), on, fg, DISABLED_CONTRAST)
+}
+
+/// Runs `paint` without egui's 50 % fade of a disabled ui, for widgets that paint their own
+/// disabled colours: faded twice, their labels could not be read. An outer fade (a window
+/// closing) stays.
+fn undimmed(ui: &mut egui::Ui, paint: impl FnOnce(&mut egui::Ui)) {
+    let op = ui.opacity();
+    if !ui.is_enabled() {
+        let alpha = ui.visuals().disabled_alpha().max(0.01);
+        ui.set_opacity((op / alpha).min(1.0));
+    }
+    paint(ui);
+    ui.set_opacity(op);
+}
+
+/// Tells screen readers what a painted button is: egui names only its own widgets.
+fn name_button(resp: &egui::Response, name: &str) {
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), name));
 }
 
 /// `.tb-sep`: a 1 px divider 26 px tall.
@@ -172,9 +196,10 @@ pub fn icon_btn_on(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, on: bo
     } else if h > 0.0 || d > 0.0 {
         ui.painter().rect_filled(rect, 6.0, fx_fill(p, h, d));
     }
-    let fg = if on { p.accent } else { mix(p.fg2, p.fg, h) };
-    icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0 - d * 1.5)), icon, 16.0, fg);
+    let fg = if !ui.is_enabled() { disabled_fg(p) } else if on { p.accent } else { mix(p.fg2, p.fg, h) };
+    undimmed(ui, |ui| icons::paint(ui, rect, icon, 16.0, fg));
     focus_ring(ui, p, &resp, rect, 6.0);
+    name_button(&resp, tip);
     // In a disabled ui egui shows only the disabled tooltip: keep saying what the button is.
     if tip.is_empty() { resp } else { resp.on_hover_text(tip).on_disabled_hover_text(tip) }
 }
@@ -208,19 +233,25 @@ fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     let (h, d) = if enabled { anim(ui, &resp) } else { (0.0, 0.0) };
     let r = rect.translate(Vec2::new(0.0, d));
-    let fill = if enabled { solid_fill(base, h, d) } else { mix(base, p.bg, 0.45) };
+    let (fill, fg) = if enabled { (solid_fill(base, h, d), Color32::WHITE) } else { (p.bg3, faded(p.fg2, p.bg3)) };
     if !p.dark && enabled {
         ui.painter().rect_filled(r.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha((22.0 * (1.0 - d)) as u8));
     }
-    ui.painter().rect_filled(r, 7.0, fill);
-    let mut x = r.center().x - (iw + gap + tw) / 2.0;
-    if iw > 0.0 {
-        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + iw / 2.0, r.center().y), Vec2::splat(15.0)), icon, 15.0, Color32::WHITE);
-        x += iw + gap;
-    }
-    if tw > 0.0 {
-        ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, Color32::WHITE);
-    }
+    undimmed(ui, |ui| {
+        ui.painter().rect_filled(r, 7.0, fill);
+        if !enabled {
+            ui.painter().rect_stroke(r, 7.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        }
+        let mut x = r.center().x - (iw + gap + tw) / 2.0;
+        if iw > 0.0 {
+            icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + iw / 2.0, r.center().y), Vec2::splat(15.0)), icon, 15.0, fg);
+            x += iw + gap;
+        }
+        if tw > 0.0 {
+            ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
+        }
+    });
+    name_button(&resp, label);
     // White on the accent would hide a white ring: the ring sits just outside the button.
     if resp.focused_via().is_some_and(|f| f != egui::FocusDirection::None) {
         ui.painter().rect_stroke(r.expand(2.0), 9.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
@@ -234,10 +265,15 @@ pub fn primary_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> e
     solid_btn(ui, p, crate::theme::accent_fill(p), icon, label)
 }
 
+/// `RED` darkened until a white label has 4.5:1 on it (3.9:1 as it is).
+fn danger_fill() -> Color32 {
+    crate::theme::readable(RED, Color32::WHITE, Color32::BLACK, 4.5)
+}
+
 /// A destructive action (delete, drop, force push) as a solid red 30 px button.
 #[allow(dead_code)] // New: for confirmations in the tools.
 pub fn danger_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
-    solid_btn(ui, p, RED, icon, label)
+    solid_btn(ui, p, danger_fill(), icon, label)
 }
 
 
@@ -252,7 +288,8 @@ pub fn empty_state(ui: &mut egui::Ui, p: &Palette, icon: &str, title: impl Into<
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.28).max(20.0));
         let (r, _) = ui.allocate_exact_size(Vec2::splat(60.0), Sense::hover());
-        ui.painter().rect_filled(r, 14.0, p.bg2);
+        // A tint of the accent, not bg2: that tile vanished on the pages whose background is bg2.
+        ui.painter().rect_filled(r, 14.0, accent_bg(p));
         icons::paint(ui, r, icon, 30.0, p.accent);
         ui.add_space(14.0);
         ui.label(title);
@@ -825,7 +862,7 @@ fn bg4(p: &Palette) -> Color32 {
 pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &str, strong: bool, sel: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
     // Selection and hover run edge to edge of the panel, as in the WebView app's lists.
-    let full = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), rect.y_range());
+    let full = egui::Rect::from_x_y_ranges(tree_band(ui.clip_rect().x_range(), rect.x_range()), rect.y_range());
     let (h, d) = anim(ui, &resp);
     if sel {
         ui.painter().rect_filled(full, 0.0, p.sel);
@@ -854,6 +891,20 @@ pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &
     }
     focus_ring(ui, p, &resp, full, 0.0);
     resp
+}
+
+/// How far past its row a tree row's band may reach to meet the panel's edge: an indent on the
+/// left, the panel's padding and scroll bar on the right.
+const TREE_BLEED_L: f32 = 64.0;
+const TREE_BLEED_R: f32 = 24.0;
+
+/// The x range of a tree row's selection band: out to the panel's edges (`clip`) when they are
+/// just past the row. A list that is only part of its clip area (columns side by side in one
+/// panel) keeps the band in its own row, instead of painting it across the pane next to it.
+fn tree_band(clip: egui::Rangef, row: egui::Rangef) -> egui::Rangef {
+    let left = if row.min - clip.min <= TREE_BLEED_L { clip.min } else { row.min };
+    let right = if clip.max - row.max <= TREE_BLEED_R { clip.max } else { row.max };
+    egui::Rangef::new(left, right)
 }
 
 /// Where a tree row's name starts, the room kept free at its right end, and the gap before the extra.
@@ -986,7 +1037,12 @@ const HEADER_ITEM_GAP: f32 = 8.0;
 /// `add` puts its widgets against the same 12 px right edge in every tool. Widgets taller than
 /// the bar are clipped rather than growing it.
 pub fn app_header(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str, accent: Color32, add: impl FnOnce(&mut egui::Ui)) {
+    // No gap under the bar: the 5 px item spacing left a strip of page colour between the bar's line
+    // and the toolbar below. Allocated without it rather than moved back up by it, so a caller that
+    // already set its spacing to 0 gets the same place.
+    let gap_y = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADER_H), Sense::hover());
+    ui.spacing_mut().item_spacing.y = gap_y;
     ui.painter().rect_filled(bar, 0.0, p.panel);
     let inner = bar.shrink2(Vec2::new(HEADER_PAD_X, 0.0));
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
@@ -1018,25 +1074,32 @@ pub fn flat_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui
         ui.painter().rect_filled(rect, 6.0, fx_fill(p, h, d));
     }
     let icon_x = if label.is_empty() { rect.center().x } else { rect.left() + 14.0 };
-    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(icon_x, rect.center().y), Vec2::splat(15.0)), icon, 15.0, mix(p.fg2, p.accent, h));
-    if !label.is_empty() {
-        ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
-    }
+    let (icon_c, fg) = if ui.is_enabled() { (mix(p.fg2, p.accent, h), p.fg) } else { (disabled_fg(p), disabled_fg(p)) };
+    undimmed(ui, |ui| {
+        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(icon_x, rect.center().y), Vec2::splat(15.0)), icon, 15.0, icon_c);
+        if !label.is_empty() {
+            ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
+        }
+    });
+    name_button(&resp, label);
     focus_ring(ui, p, &resp, rect, 6.0);
     resp
 }
 
 /// `.badge`: a small rounded count.
 pub fn badge(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
-    // Kept on one line: in a narrow column (a vertical layout wraps labels) a badge broke into a
-    // tall pill one word wide. Not selectable, so a drag over it does not start a text selection.
-    egui::Frame::new()
-        .fill(p.bg3)
-        .corner_radius(9)
-        .inner_margin(egui::Margin::symmetric(6, 0))
-        .show(ui, |ui| ui.add(egui::Label::new(RichText::new(text).size(11.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend).selectable(false)))
-        .response
+    // Painted at its own size: as a Frame in a row it took the row's whole height, a tall pill.
+    // One line always, and at least as wide as tall, so a single digit sits in a circle.
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), p.fg2);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new((g.size().x + 12.0).max(BADGE_H), BADGE_H), Sense::hover());
+    ui.painter().rect_filled(rect, BADGE_H / 2.0, p.bg3);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, p.fg2);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    resp
 }
+
+/// The height of a `badge`, whatever row it sits in.
+const BADGE_H: f32 = 18.0;
 
 /// An outlined button with an optional leading icon: the fill fades in on hover, the border takes
 /// the accent, and it sinks 1 px while pressed. `label` may be empty for an icon-only square.
@@ -1049,21 +1112,26 @@ pub fn btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Res
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     let (h, d) = anim(ui, &resp);
     let r = rect.translate(Vec2::new(0.0, d));
+    let enabled = ui.is_enabled();
     let fill = mix(mix(p.bg2, p.bg3, h), bg4(p), d);
-    let stroke = mix(crate::theme::border2(p), p.accent, h * 0.7);
-    if !p.dark {
+    let stroke = if enabled { mix(crate::theme::border2(p), p.accent, h * 0.7) } else { p.border };
+    // The label in the text colour: in fg2 an enabled button looked disabled.
+    let (fg, icon_c) = if enabled { (p.fg, mix(p.fg2, p.accent, h)) } else { (faded(p.fg2, p.bg2), faded(p.fg2, p.bg2)) };
+    if !p.dark && enabled {
         ui.painter().rect_filled(r.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha((14.0 * (1.0 - d)) as u8));
     }
-    ui.painter().rect(r, 7.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-    let fg = mix(p.fg2, p.fg, h);
-    let mut x = r.center().x - (iw + gap + tw) / 2.0;
-    if iw > 0.0 {
-        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + iw / 2.0, r.center().y), Vec2::splat(15.0)), icon, 15.0, mix(fg, p.accent, h));
-        x += iw + gap;
-    }
-    if tw > 0.0 {
-        ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
-    }
+    undimmed(ui, |ui| {
+        ui.painter().rect(r, 7.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        let mut x = r.center().x - (iw + gap + tw) / 2.0;
+        if iw > 0.0 {
+            icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + iw / 2.0, r.center().y), Vec2::splat(15.0)), icon, 15.0, icon_c);
+            x += iw + gap;
+        }
+        if tw > 0.0 {
+            ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
+        }
+    });
+    name_button(&resp, label);
     focus_ring(ui, p, &resp, r, 7.0);
     resp
 }
@@ -1119,6 +1187,7 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
         x += w;
     }
     let radius = (h / 4.4).round();
+    let (pill_fill, on_fg) = seg_pill(p);
     if let Some(r) = cells.get(selected) {
         // Animated as offsets from the track, not screen x: a control that moves (window resize,
         // scrolling, a right-aligned toolbar) keeps its pill under the selected item instead of
@@ -1128,14 +1197,15 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
         let rr = track.left() + ctx.animate_value_with_time(key.with("r"), r.right() - track.left(), 0.2);
         let pill = egui::Rect::from_min_max(egui::pos2(l, r.top()), egui::pos2(rr.max(l), r.bottom()));
         ui.painter().rect_filled(pill.translate(Vec2::new(0.0, 1.0)), radius, Color32::from_black_alpha(if p.dark { 60 } else { 18 }));
-        ui.painter().rect_filled(pill, radius, if p.dark { bg4(p) } else { Color32::WHITE });
+        ui.painter().rect_filled(pill, radius, pill_fill);
     }
     let mut picked = None;
     for (i, r) in cells.iter().enumerate() {
         let resp = ui.interact(*r, key.with(i), Sense::click());
         let (hv, _) = anim(ui, &resp);
         let on = i == selected;
-        let fg = if on { p.accent } else { mix(p.fg2, p.fg, hv) };
+        let fg = if on { on_fg } else { mix(p.fg2, p.fg, hv) };
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, resp.enabled(), on, items[i]));
         ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).text(r.center(), egui::Align2::CENTER_CENTER, &labels[i], font.clone(), fg);
         focus_ring(ui, p, &resp, *r, radius);
         let resp = if labels[i] != items[i] { resp.on_hover_text(items[i]) } else { resp };
@@ -1144,6 +1214,14 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
         }
     }
     picked
+}
+
+/// The selected pill of a segmented control and its label: white on light themes; on dark ones a
+/// step clearly above the track (bg4 could hardly be told from it), the accent lightened to read
+/// at 4.5:1 on it.
+fn seg_pill(p: &Palette) -> (Color32, Color32) {
+    let pill = if p.dark { mix(p.bg3, Color32::WHITE, 0.1) } else { Color32::WHITE };
+    (pill, crate::theme::readable(p.accent, pill, p.fg, 4.5))
 }
 
 /// The smallest padding a segmented cell keeps around its label (the natural one is 22–26 px).
@@ -1267,6 +1345,62 @@ mod tests {
             let c = accent_bg(p);
             let want = if p.dark { 0.22 } else { 0.13 };
             assert!((c.a() as f32 / 255.0 - want).abs() < 0.005, "{}: alpha {}", p.id, c.a());
+        }
+    }
+
+    #[test]
+    fn tree_bands_stay_in_their_list() {
+        let r = egui::Rangef::new;
+        // A panel with 8 px padding (and a row indented in it): edge to edge.
+        assert_eq!(tree_band(r(64.0, 334.0), r(72.0, 326.0)), r(64.0, 334.0));
+        assert_eq!(tree_band(r(64.0, 334.0), r(108.0, 326.0)), r(64.0, 334.0));
+        // A list in the left part of a wide pane: only its own row.
+        assert_eq!(tree_band(r(300.0, 1920.0), r(300.0, 496.0)), r(300.0, 496.0));
+        assert_eq!(tree_band(r(300.0, 1920.0), r(1500.0, 1910.0)), r(1500.0, 1920.0));
+    }
+
+    #[test]
+    fn painted_buttons_and_pills_read_on_every_theme() {
+        use crate::theme::contrast;
+        assert!(contrast(Color32::WHITE, danger_fill()) >= 4.5);
+        for p in all_palettes() {
+            let (pill, fg) = seg_pill(&p);
+            assert!(contrast(fg, pill) >= 4.5, "{}: selected segment {:.2}", p.id, contrast(fg, pill));
+            for on in [p.bg2, p.bg3] {
+                let c = faded(p.fg2, on);
+                assert!(contrast(c, on) >= DISABLED_CONTRAST, "{}: disabled label", p.id);
+                assert!(contrast(c, on) < contrast(p.fg, on), "{}: disabled looks enabled", p.id);
+            }
+        }
+    }
+
+    /// The header ends where the next widget starts, with the default spacing and with none; a
+    /// badge keeps its height in a tall row.
+    #[test]
+    fn header_leaves_no_gap_and_badges_keep_their_height() {
+        let p = crate::theme::PRESETS[0];
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut seen = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for gap in [5.0, 0.0] {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = gap;
+                    let top = ui.cursor().top();
+                    app_header(ui, &p, "zap", "Test", p.accent, |_| {});
+                    seen.push((ui.cursor().top() - top, ui.spacing().item_spacing.y - gap));
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.set_min_height(40.0);
+                seen.push((badge(ui, &p, "0").rect.height(), 0.0));
+            });
+        });
+        out.textures_delta.clear();
+        assert!(seen.len() >= 3);
+        for (i, (a, b)) in seen.iter().enumerate() {
+            let want = if i % 3 == 2 { BADGE_H } else { HEADER_H };
+            assert!((a - want).abs() < 0.01 && b.abs() < 0.01, "{i}: {a} {b}");
         }
     }
 

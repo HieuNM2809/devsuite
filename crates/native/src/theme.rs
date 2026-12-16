@@ -124,12 +124,15 @@ pub fn visuals(p: &Palette) -> Visuals {
     w.noninteractive.fg_stroke = Stroke::new(1.0, p.fg);
     w.noninteractive.corner_radius = r;
     w.inactive.bg_fill = p.bg3;
-    w.inactive.weak_bg_fill = p.bg3;
+    // Combo boxes and egui buttons look like `kit::btn` beside them: bg2, bg3 on hover.
+    w.inactive.weak_bg_fill = p.bg2;
     w.inactive.bg_stroke = Stroke::new(1.0, border2(p));
-    w.inactive.fg_stroke = Stroke::new(1.0, p.fg);
+    // Not text (that is `override_text_color`): the combo arrow, the check mark and the outline of
+    // a slider's handle, which were solid black marks on light themes.
+    w.inactive.fg_stroke = Stroke::new(1.0, p.fg2);
     w.inactive.corner_radius = r;
     w.hovered.bg_fill = bg4;
-    w.hovered.weak_bg_fill = bg4;
+    w.hovered.weak_bg_fill = p.bg3;
     w.hovered.bg_stroke = Stroke::new(1.0, mix(border2(p), p.accent, 0.45));
     w.hovered.fg_stroke = Stroke::new(1.0, p.fg);
     w.hovered.corner_radius = r;
@@ -146,6 +149,7 @@ pub fn visuals(p: &Palette) -> Visuals {
     w.open.corner_radius = r;
     v.widgets.hovered.expansion = 0.0;
     v.widgets.active.expansion = 0.0;
+    v.handle_shape = egui::style::HandleShape::Circle;
     v
 }
 
@@ -1203,33 +1207,67 @@ impl ThemeEditor {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Palette> {
         use crate::i18n::t;
         let mut out = None;
-        self.store_banner(ui, p);
-        self.top_row(ui, p);
-        ui.add_space(8.0);
-
         let preview = preview_palette(&self.theme);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(270.0);
-                caption(ui, p, t("MÀU"));
-                self.color_rows(ui, &preview);
-                ui.add_space(8.0);
-                caption(ui, p, t("ĐỘ TƯƠNG PHẢN"));
-                self.contrast_ui(ui, p, &preview);
-            });
+        // The body scrolls and the actions stay under it: in a low window the whole editor is taller
+        // than the screen, and its lower half was cut off with no way to reach it. The footer's
+        // height (one or two rows) is last frame's.
+        let foot_id = egui::Id::NULL.with("theme-editor-footer-h");
+        let foot = ui.data(|d| d.get_temp::<f32>(foot_id)).unwrap_or(48.0);
+        let body_h = editor_body_h(ui.ctx().content_rect().height(), foot);
+        egui::ScrollArea::vertical().id_salt("theme-editor-body").max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+            self.store_banner(ui, p);
+            self.top_row(ui, p);
+            ui.add_space(8.0);
+            match editor_left_w(ui.available_width()) {
+                Some(left) => {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = EDITOR_GAP;
+                        ui.vertical(|ui| {
+                            ui.set_width(left);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            self.settings_col(ui, p, &preview);
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            caption(ui, p, t("XEM TRƯỚC"));
+                            preview_card(ui, &preview, &mut self.sample);
+                        });
+                    });
+                }
+                None => {
+                    self.settings_col(ui, p, &preview);
+                    ui.add_space(10.0);
+                    caption(ui, p, t("XEM TRƯỚC"));
+                    preview_card(ui, &preview, &mut self.sample);
+                }
+            }
             ui.add_space(10.0);
-            ui.vertical(|ui| {
-                caption(ui, p, t("XEM TRƯỚC"));
-                preview_card(ui, &preview, &mut self.sample);
-            });
+            ui.separator();
+            self.saved_list(ui, p, &mut out);
         });
-
-        ui.add_space(10.0);
-        self.actions(ui, p, &preview, &mut out);
-        ui.add_space(10.0);
-        ui.separator();
-        self.saved_list(ui, p, &mut out);
+        let h = ui
+            .scope(|ui| {
+                ui.separator();
+                self.actions(ui, p, &preview, &mut out);
+            })
+            .response
+            .rect
+            .height();
+        if (h - foot).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(foot_id, h));
+            ui.ctx().request_repaint();
+        }
         out
+    }
+
+    /// The colours and their contrast checks.
+    fn settings_col(&mut self, ui: &mut egui::Ui, p: &Palette, preview: &Palette) {
+        use crate::i18n::t;
+        caption(ui, p, t("MÀU"));
+        self.color_rows(ui, preview);
+        ui.add_space(8.0);
+        caption(ui, p, t("ĐỘ TƯƠNG PHẢN"));
+        self.contrast_ui(ui, p, preview);
     }
 
     /// The red banner shown while native-themes.json could not be read.
@@ -1270,8 +1308,8 @@ impl ThemeEditor {
     fn top_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         use crate::i18n::{t, tf};
         use crate::kit;
-        ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.label(t("Bắt đầu từ"));
             egui::ComboBox::from_id_salt("theme-editor-base").selected_text(t("Chọn…")).width(170.0).show_ui(ui, |ui| {
                 for pal in all_themes() {
@@ -1354,23 +1392,22 @@ impl ThemeEditor {
         }
         let mut apply = None;
         for (c, r) in &issues {
+            // The text wraps in the column with its fix under it: side by side they ran under the preview.
+            let line = egui::RichText::new(tf(format!("⚠ {}: {:.2}:1, cần {}:1", t(c.label), r, c.min))).size(12.0).color(warn_color(p));
+            ui.add(egui::Label::new(line).wrap());
+            let Some((slot, col)) = suggest(&self.theme, c.key) else {
+                ui.label(egui::RichText::new(t("dùng Tự sửa")).size(11.0).color(p.fg3)).on_hover_text(t("Cần đổi nhiều màu cùng lúc: bấm “Tự sửa tương phản”"));
+                continue;
+            };
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
-                ui.label(egui::RichText::new(tf(format!("⚠ {}: {:.2}:1, cần {}:1", t(c.label), r, c.min))).size(12.0).color(warn_color(p)));
-                let sug = suggest(&self.theme, c.key);
-                if sug.is_none() {
-                    ui.label(egui::RichText::new(t("dùng Tự sửa")).size(11.0).color(p.fg3)).on_hover_text(t("Cần đổi nhiều màu cùng lúc: bấm “Tự sửa tương phản”"));
+                let (sw, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                ui.painter().rect(sw, 3.0, col, Stroke::new(1.0, border2(p)), egui::StrokeKind::Inside);
+                let tip = tf(format!("Đổi {} thành {}", t(SLOTS[slot]).to_lowercase(), to_hex(col)));
+                if kit::btn(ui, p, "", &to_hex(col)).on_hover_text(tip).clicked() {
+                    apply = Some((slot, col));
                 }
-                if let Some((slot, col)) = sug {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let tip = tf(format!("Đổi {} thành {}", t(SLOTS[slot]).to_lowercase(), to_hex(col)));
-                        if kit::btn(ui, p, "", &to_hex(col)).on_hover_text(tip).clicked() {
-                            apply = Some((slot, col));
-                        }
-                        let (sw, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                        ui.painter().rect(sw, 3.0, col, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                    });
-                }
+                ui.label(egui::RichText::new(t(SLOTS[slot])).size(12.0).color(p.fg2));
             });
         }
         if let Some((slot, col)) = apply {
@@ -1383,8 +1420,7 @@ impl ThemeEditor {
         use crate::i18n::{t, tf};
         use crate::kit;
         let has_issues = !contrast_issues(preview).is_empty();
-        ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
+        ui.horizontal_wrapped(|ui| {
             let save = kit::primary(t("Lưu và dùng"), p).min_size(egui::vec2(0.0, 30.0));
             if ui.add_enabled(self.theme.valid(), save).clicked() {
                 match save_custom(&self.theme) {
@@ -1453,11 +1489,12 @@ impl ThemeEditor {
             ui.label(egui::RichText::new(t("Chưa có giao diện tuỳ chỉnh. Chỉnh màu rồi bấm “Lưu và dùng”.")).size(12.0).color(p.fg3));
             return;
         }
-        egui::ScrollArea::vertical().id_salt("theme-editor-saved").max_height(168.0).auto_shrink([false, true]).show(ui, |ui| {
+        ui.vertical(|ui| {
             for th in &saved {
                 let editing = th.name == self.theme.name.trim();
                 let fill = if editing { kit::accent_bg(p) } else { Color32::TRANSPARENT };
                 egui::Frame::new().fill(fill).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.set_min_height(30.0);
                         swatches(ui, p, th);
@@ -1485,12 +1522,14 @@ impl ThemeEditor {
                             return;
                         }
                         if self.confirm_delete.as_deref() == Some(th.name.as_str()) {
-                            ui.label(egui::RichText::new(tf(format!("Xoá {}? Không hoàn tác được.", th.name))).color(warn_color(p)));
+                            // A long name is cut: the question ran under its two buttons.
+                            let short = kit::elide(ui, &th.name, (ui.available_width() - 330.0).max(60.0), 13.0);
+                            ui.label(egui::RichText::new(tf(format!("Xoá {short}? Không hoàn tác được."))).color(warn_color(p))).on_hover_text(&th.name);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if kit::btn(ui, p, "", t("Huỷ")).clicked() {
                                     self.confirm_delete = None;
                                 }
-                                let del = egui::Button::new(egui::RichText::new(t("Xoá")).color(Color32::WHITE)).fill(danger_fill()).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
+                                let del = egui::Button::new(egui::RichText::new(t("Xoá")).color(Color32::WHITE)).fill(danger_fill()).corner_radius(7).min_size(egui::vec2(0.0, 30.0));
                                 if ui.add(del).clicked() {
                                     self.confirm_delete = None;
                                     match delete_custom(&th.name) {
@@ -1506,7 +1545,7 @@ impl ThemeEditor {
                             });
                             return;
                         }
-                        let label = egui::RichText::new(kit::elide(ui, &th.name, 170.0, 13.0)).color(p.fg);
+                        let label = egui::RichText::new(kit::elide(ui, &th.name, (ui.available_width() - 320.0).clamp(60.0, 200.0), 13.0)).color(p.fg);
                         let label = if p.id == th.id() { label.family(semibold()) } else { label };
                         ui.label(label).on_hover_text(&th.name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1533,6 +1572,24 @@ impl ThemeEditor {
             }
         });
     }
+}
+
+/// The editor's two columns: the preview card's width (its border included) and the gap before it.
+const PREVIEW_W: f32 = 322.0;
+const EDITOR_GAP: f32 = 16.0;
+/// The editor window's content width, less in a narrow window.
+const EDITOR_W: f32 = 660.0;
+
+/// The width of the settings column beside the preview, or None when the two must be stacked.
+fn editor_left_w(avail: f32) -> Option<f32> {
+    let left = (avail - PREVIEW_W - EDITOR_GAP).floor();
+    (left >= 240.0).then_some(left)
+}
+
+/// The height the editor's body may take in a window `screen_h` tall, above a footer `foot` tall:
+/// the rest is the title bar, the window's margins and some air around it.
+fn editor_body_h(screen_h: f32, foot: f32) -> f32 {
+    (screen_h - foot - 90.0).max(120.0)
 }
 
 /// A small grey caps heading.
@@ -1659,7 +1716,7 @@ fn preview_table(ui: &mut egui::Ui, pp: &Palette) {
 fn preview_code(ui: &mut egui::Ui, pp: &Palette) {
     let code = "// tổng các đơn hàng\nfn total(items: &[Order]) -> u64 {\n    items.iter().map(|o| o.price * 2).sum()\n}\nlet msg = \"xin chào\";";
     let colors = crate::syntax::Colors::new(pp.dark, pp.fg);
-    let job = crate::syntax::job(code, crate::syntax::Lang::Rust, &colors, &egui::FontId::monospace(12.0));
+    let job = crate::syntax::job(code, crate::syntax::Lang::Rust, &colors, &egui::FontId::monospace(11.0));
     egui::Frame::new().fill(pp.bg2).stroke(Stroke::new(1.0, pp.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(job).extend());
@@ -1682,11 +1739,18 @@ pub fn reset_editor(ctx: &egui::Context) {
 
 /// The editor in its own window ("Tuỳ chỉnh giao diện"). Closing it resets the editor.
 pub fn editor_window(ctx: &egui::Context, open: &mut bool, current: &Palette) -> Option<Palette> {
+    // Screenshot runs open it with DEVSUITE_NATIVE_THEME_EDITOR=1.
+    let mut shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() && std::env::var_os("DEVSUITE_NATIVE_THEME_EDITOR").is_some();
+    let open = if shot { &mut shot } else { open };
     if !*open {
         return None;
     }
     let mut out = None;
-    egui::Window::new(crate::i18n::t("Tuỳ chỉnh giao diện")).id(egui::Id::NULL.with("theme-editor-window")).open(open).collapsible(false).resizable(false).default_width(640.0).show(ctx, |ui| {
+    let screen = ctx.content_rect();
+    let w = EDITOR_W.min(screen.width() - 40.0).max(200.0);
+    let win = egui::Window::new(crate::i18n::t("Tuỳ chỉnh giao diện")).id(egui::Id::NULL.with("theme-editor-window")).open(open).collapsible(false).resizable(false);
+    win.pivot(egui::Align2::CENTER_CENTER).default_pos(screen.center()).default_width(w).show(ctx, |ui| {
+        ui.set_width(w);
         out = editor_ui(ui, current);
     });
     if !*open {
@@ -1710,6 +1774,17 @@ mod tests {
             out.push((format!("high_contrast({})", p.id), high_contrast(*p)));
         }
         out
+    }
+
+    #[test]
+    fn the_editor_fits_small_windows() {
+        // Side by side at its own width, stacked when the preview leaves no room for the settings.
+        assert_eq!(editor_left_w(EDITOR_W), Some(322.0));
+        assert_eq!(editor_left_w(578.0), Some(240.0));
+        assert_eq!(editor_left_w(577.0), None);
+        // The minimum window (900x600) holds the body, the footer and the title bar.
+        assert_eq!(editor_body_h(600.0, 48.0), 462.0);
+        assert_eq!(editor_body_h(200.0, 48.0), 120.0);
     }
 
     #[test]
