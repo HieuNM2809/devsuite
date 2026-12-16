@@ -8346,6 +8346,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không có database nào", "No databases"),
             ("Tab truy vấn mới (Ctrl+T)", "New query tab (Ctrl+T)"),
             ("Không có thay đổi nào chưa lưu", "No unsaved changes"),
+            ("Chọn thư mục repository", "Choose a repository folder"),
+            ("Chọn thư mục chứa bản clone", "Choose the folder to clone into"),
         ])
     })
 }
