@@ -8340,6 +8340,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không đọc được \"{}\": đã giữ bản nháp chưa lưu", "Could not read \"{}\": the unsaved draft was kept"),
             ("Thả file để mở tab, thả thư mục để mở thư mục đó", "Drop files to open them as tabs, or a folder to open it"),
             ("Đang tự xuống dòng: bấm để tắt (Alt+Z)", "Word wrap is on: click to turn it off (Alt+Z)"),
+            ("Form kết nối còn nội dung chưa lưu: Lưu hoặc Huỷ trước", "The connection form has unsaved changes: Save or Cancel it first"),
+            ("Tab đã mở phía sau form kết nối: Lưu hoặc Huỷ form để xem", "The tab opened behind the connection form: Save or Cancel the form to see it"),
+            ("Chọn database", "Choose a database"),
+            ("Không có database nào", "No databases"),
+            ("Tab truy vấn mới (Ctrl+T)", "New query tab (Ctrl+T)"),
+            ("Không có thay đổi nào chưa lưu", "No unsaved changes"),
         ])
     })
 }
