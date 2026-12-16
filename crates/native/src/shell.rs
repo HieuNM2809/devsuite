@@ -142,11 +142,12 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
         q.clear();
     }
     let m = egui::Modal::new(egui::Id::NULL.with("shortcuts")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(12).inner_margin(20)).show(ctx, |ui| {
-        ui.set_width(760.0f32.min(ctx.content_rect().width() - 80.0).max(280.0));
-        ui.horizontal(|ui| {
+        ui.set_width(900.0f32.min(ctx.content_rect().width() - 80.0).max(280.0));
+        // A row of a set height: in one that grows, the later (taller) widgets sit lower.
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.label(RichText::new(t("Phím tắt")).size(18.0).family(theme::semibold()));
             ui.add_space(12.0);
-            let r = ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("shortcuts-q")).hint_text(t("Lọc…")).desired_width((ui.available_width() - 40.0).clamp(80.0, 220.0)).min_size(egui::vec2(0.0, 24.0)));
+            let r = ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("shortcuts-q")).hint_text(t("Lọc…")).desired_width((ui.available_width() - 40.0).clamp(80.0, 260.0)).min_size(egui::vec2(0.0, 30.0)));
             // Typing filters straight away.
             if !r.has_focus() && !r.lost_focus() {
                 r.request_focus();
@@ -157,46 +158,48 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         let ql = fold_text(q.trim());
-        egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.7).show(ui, |ui| {
+        // The height is set, not asked for: a modal offers its last size (400 px the first time),
+        // so the list stayed at 400 px however tall the window was. It also keeps the sheet still
+        // while the filter shortens the list.
+        let h = sheet_height(ctx.content_rect().height());
+        egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(h).max_height(h).show(ui, |ui| {
+            // The filter keeps the keyboard focus: the keys it does not use scroll the list.
+            let page = h - SHEET_ROW;
+            let by = ui.input(|i| {
+                let k = |k: egui::Key| i.num_presses(k) as f32;
+                (k(egui::Key::ArrowUp) - k(egui::Key::ArrowDown)) * SHEET_ROW * 2.0 + (k(egui::Key::PageUp) - k(egui::Key::PageDown)) * page
+            });
+            if by != 0.0 {
+                ui.scroll_with_delta(egui::vec2(0.0, by));
+            }
             if !SHORTCUTS.iter().any(|(g, list)| list.iter().any(|(k, w)| row_matches(&ql, g, k, w))) {
                 kit::empty_state(ui, p, "keyboard", RichText::new(crate::i18n::tf(format!("Không có kết quả cho “{}”", q.trim()))).size(14.0).color(p.fg), t("Thử từ khác hoặc ngắn hơn. Gõ không dấu cũng được."), |_| {});
                 return;
             }
             // One column in a narrow window: two would leave the texts a few letters each.
             let n = if ui.available_width() >= 600.0 { 2 } else { 1 };
+            // The gap between the columns: at the usual 6 px the keys of one touched the texts of
+            // the next.
+            // Room on the right for the scroll bar, which floats over the content.
+            ui.set_max_width(ui.available_width() - 12.0);
+            ui.spacing_mut().item_spacing = egui::vec2(36.0, 0.0);
             ui.columns(n, |cols| {
-                let mut h = [0.0f32; 2];
+                let mut used = [0.0f32; 2];
                 for (g, list) in SHORTCUTS {
                     let rows: Vec<&(&str, &str)> = list.iter().filter(|(k, w)| row_matches(&ql, g, k, w)).collect();
                     if rows.is_empty() {
                         continue;
                     }
                     // Fill the shorter column.
-                    let c = if n == 2 && h[1] < h[0] { 1 } else { 0 };
-                    h[c] += 30.0 + rows.len() as f32 * 26.0;
+                    let c = if n == 2 && used[1] < used[0] { 1 } else { 0 };
+                    used[c] += SHEET_HEAD + rows.len() as f32 * SHEET_ROW;
                     let ui = &mut cols[c];
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(t(g).to_uppercase()).size(11.0).family(theme::semibold()).color(p.accent));
-                    ui.add_space(2.0);
+                    let (head, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), SHEET_HEAD), egui::Sense::hover());
+                    ui.painter().text(egui::pos2(head.left(), head.bottom() - 13.0), egui::Align2::LEFT_CENTER, t(g).to_uppercase(), egui::FontId::new(11.0, theme::semibold()), p.accent);
                     for (k, w) in rows {
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(24.0);
-                            // The keys keep their width; the text takes the rest (cut with … if need be).
-                            let gap = ui.spacing().item_spacing.x;
-                            let keys_w: f32 = k.split(" / ").map(|part| ui.fonts_mut(|f| f.layout_no_wrap(t(part).to_string(), egui::FontId::monospace(11.5), p.fg2).size().x) + 14.0 + gap).sum();
-                            let lw = (ui.available_width() - keys_w - 8.0).max(60.0);
-                            ui.allocate_ui_with_layout(egui::vec2(lw, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.set_min_width(lw);
-                                ui.add(egui::Label::new(RichText::new(t(w)).color(p.fg)).truncate()).on_hover_text(t(w));
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                for part in k.split(" / ").collect::<Vec<_>>().into_iter().rev() {
-                                    keycap(ui, p, part);
-                                }
-                            });
-                        });
+                        shortcut_row(ui, p, k, w);
                     }
                 }
             });
@@ -207,10 +210,37 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
     }
 }
 
-fn keycap(ui: &mut egui::Ui, p: &Palette, k: &'static str) {
-    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(5).inner_margin(egui::Margin::symmetric(6, 1)).show(ui, |ui| {
-        ui.label(RichText::new(t(k)).size(11.5).monospace().color(p.fg2));
-    });
+/// The height of a row of the shortcut sheet, and of a group's title with the space over it.
+const SHEET_ROW: f32 = 28.0;
+const SHEET_HEAD: f32 = 34.0;
+
+/// The height of the sheet's list in a window `window` px tall: what is left under the sheet's
+/// own title and margins (about 90 px) and some of the dimmed window around it.
+fn sheet_height(window: f32) -> f32 {
+    (window - 170.0).clamp(160.0, 760.0)
+}
+
+/// One shortcut: the text on the left (cut with … and shown whole on hover when it does not fit),
+/// its keys on the right, all centred on the same line.
+fn shortcut_row(ui: &mut egui::Ui, p: &Palette, keys: &'static str, what: &'static str) {
+    let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), SHEET_ROW), egui::Sense::hover());
+    if !ui.is_rect_visible(row) {
+        return;
+    }
+    let mut right = row.right();
+    for part in keys.split(" / ").collect::<Vec<_>>().into_iter().rev() {
+        let g = ui.painter().layout_no_wrap(t(part).to_string(), egui::FontId::monospace(11.5), p.fg2);
+        let cap = egui::Rect::from_min_max(egui::pos2(right - g.size().x - 14.0, row.center().y - 11.0), egui::pos2(right, row.center().y + 11.0));
+        ui.painter().rect(cap, 5.0, p.bg2, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        ui.painter().galley(cap.center() - g.size() / 2.0, g, p.fg2);
+        right = cap.left() - 6.0;
+    }
+    let shown = kit::elide(ui, t(what), right - 10.0 - row.left(), 13.0);
+    let cut = shown != t(what);
+    ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(13.0), p.fg);
+    if cut {
+        resp.on_hover_text(t(what));
+    }
 }
 
 /// When a note was logged, as shown: "just now", minutes ago, the time today, else the date too
@@ -237,6 +267,36 @@ struct NotesView {
     kind: u8,
     q: String,
     armed: Option<f64>,
+    /// What was just copied (a note's `note_key`, 0 for "copy all") and when: its button shows a
+    /// tick. Not a toast, which would add itself to the very list being copied.
+    copied: Option<(u64, f64)>,
+    /// Long notes shown whole (`note_key`).
+    expanded: Vec<u64>,
+}
+
+/// How long a copy button shows its tick.
+const COPIED_SECS: f64 = 1.5;
+/// A note longer than this many lines is cut, with a button to show the rest.
+const NOTE_ROWS: usize = 6;
+/// The most text of a note drawn, cut and whole: a server can answer with megabytes of error page.
+const NOTE_CHARS: usize = 2_000;
+const NOTE_CHARS_MAX: usize = 20_000;
+
+/// Tells a note's card apart (never 0). Without its time, which moves while the same message keeps
+/// coming.
+fn note_key(n: &kit::Note) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (n.tool.as_str(), n.text.as_str()).hash(&mut h);
+    h.finish().max(1)
+}
+
+/// The first `max` characters of `s`, and whether there were more.
+fn head_chars(s: &str, max: usize) -> (&str, bool) {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => (&s[..i], true),
+        None => (s, false),
+    }
 }
 
 /// Whether a note passes the filter (`q` folded by `fold_text`).
@@ -314,12 +374,22 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
     if view.armed.is_some_and(|a| now_t - a > 4.0) {
         view.armed = None;
     }
+    let copied = view.copied.filter(|(_, at)| now_t - at < COPIED_SECS);
+    view.copied = copied;
+    if let Some((_, at)) = copied {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((COPIED_SECS - (now_t - at)).max(0.05)));
+    }
+    let is_copied = |key: u64| copied.is_some_and(|(k, _)| k == key);
     kit::notes_read(ctx);
     let (list, _) = kit::notes(ctx);
     let ql = fold_text(view.q.trim());
     let shown: Vec<&kit::Note> = list.iter().filter(|n| note_matches(n, view.kind, &ql)).collect();
     let filtered = view.kind != 0 || !ql.is_empty();
     let now = chrono::Local::now().timestamp();
+    // "3 minutes ago" moves on while the panel stays open with nothing else going on.
+    if shown.iter().any(|n| now - n.at < 3600) {
+        ctx.request_repaint_after(std::time::Duration::from_secs(30));
+    }
     let screen = ctx.content_rect();
     // Fits a short or narrow window: never above the top edge nor past the right one.
     let h = (screen.height() - 40.0).clamp(200.0, 560.0).min(screen.height() - 20.0).max(120.0);
@@ -336,7 +406,9 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
             .show(ui, |ui| {
                 ui.set_width(w - 24.0);
                 ui.set_height(h - 24.0);
-                ui.horizontal(|ui| {
+                // A row of a set height: in one that grows to its 30 px button, the close button
+                // (placed first) sat higher than the rest.
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.label(RichText::new(t("Thông báo")).size(15.0).family(theme::semibold()));
                     let count = if filtered { format!("{} / {}", shown.len(), list.len()) } else { list.len().to_string() };
                     ui.label(RichText::new(count).color(p.fg3));
@@ -352,13 +424,22 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                                     view.armed = None;
                                 }
                                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                            } else if kit::btn(ui, p, "trash", t("Xoá hết")).clicked() {
-                                view.armed = Some(now_t);
+                            } else {
+                                let mut r = kit::btn(ui, p, "trash", t("Xoá hết"));
+                                if filtered {
+                                    r = r.on_hover_text(crate::i18n::tf(format!("Xoá cả {} thông báo, kể cả những thông báo đang bị lọc bớt", list.len())));
+                                }
+                                if r.clicked() {
+                                    view.armed = Some(now_t);
+                                }
                             }
                         }
-                        if !shown.is_empty() && kit::icon_btn(ui, p, "copy", t("Copy tất cả")).clicked() {
-                            ui.ctx().copy_text(notes_text(&shown));
-                            kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã copy {} mục", shown.len())));
+                        if !shown.is_empty() {
+                            let (icon, tip) = if is_copied(0) { ("check", t("Đã copy")) } else { ("copy", t("Copy tất cả")) };
+                            if kit::icon_btn(ui, p, icon, tip).clicked() {
+                                ui.ctx().copy_text(notes_text(&shown));
+                                view.copied = Some((0, now_t));
+                            }
                         }
                     });
                 });
@@ -368,7 +449,7 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                     // (Not "all": the header has the total. Not in a narrow panel: no room.)
                     let labels: Vec<String> = ["Tất cả", "Lỗi", "Thành công", "Thông tin"].into_iter().zip(counts).enumerate().map(|(i, (l, n))| if i == 0 || w < 340.0 { t(l).to_string() } else { seg_label(t(l), n) }).collect();
                     let filter = |ui: &mut egui::Ui, q: &mut String| {
-                        ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("notes-q")).hint_text(t("Lọc…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 28.0)));
+                        ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("notes-q")).hint_text(t("Lọc…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
                     };
                     let placed = ui
                         .horizontal(|ui| {
@@ -404,27 +485,52 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                         };
                         // The side bar reads at 3:1 on the card in every theme.
                         let color = theme::readable(base, p.bg2, p.fg, 3.0);
-                        // Room on the right for the copy button.
-                        let fr = egui::Frame::new().fill(p.bg2).corner_radius(8).inner_margin(egui::Margin { left: 12, right: 32, top: 7, bottom: 7 }).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(&n.text).color(p.fg)).wrap());
+                        let key = note_key(n);
+                        // Room on the left for the kind's icon (a colour alone does not tell the
+                        // kinds apart for everyone), on the right for the copy button.
+                        let fr = egui::Frame::new().fill(p.bg2).corner_radius(8).inner_margin(egui::Margin { left: 34, right: 38, top: 8, bottom: 7 }).show(ui, |ui| {
+                            let w = ui.available_width();
+                            ui.set_width(w);
+                            let whole = view.expanded.contains(&key);
+                            let (text, more) = head_chars(&n.text, if whole { NOTE_CHARS_MAX } else { NOTE_CHARS });
+                            let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::proportional(13.0), p.fg, w);
+                            if !whole {
+                                job.wrap.max_rows = NOTE_ROWS;
+                            }
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            let long = whole || more || galley.elided;
+                            ui.add(egui::Label::new(galley).show_tooltip_when_elided(false));
                             let meta = format!("{} · {}", if n.tool.is_empty() { "DevSuite" } else { &n.tool }, ago_at(n.at, now));
                             if times > 1 {
                                 ui.label(RichText::new(format!("{meta} · ×{times}")).size(11.0).color(p.fg3)).on_hover_text(crate::i18n::tf(format!("Lặp lại {times} lần liên tiếp")));
                             } else {
                                 ui.label(RichText::new(meta).size(11.0).color(p.fg3));
                             }
+                            if long {
+                                let more = RichText::new(if whole { t("Thu gọn") } else { t("Hiện toàn bộ") }).size(12.0).color(theme::readable(p.accent, p.bg2, p.fg, 4.5));
+                                if ui.add(egui::Label::new(more).selectable(false).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    if whole {
+                                        view.expanded.retain(|k| *k != key);
+                                    } else {
+                                        view.expanded.push(key);
+                                    }
+                                }
+                            }
                         });
                         let r = fr.response.rect;
                         ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(3.0, r.height())), egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, color);
-                        if ui.rect_contains_pointer(r) {
-                            let br = egui::Rect::from_min_size(egui::pos2(r.right() - 28.0, r.top() + 4.0), egui::vec2(24.0, 24.0));
+                        // Level with the first line of the text.
+                        crate::icons::paint(ui, egui::Rect::from_center_size(r.min + egui::vec2(19.0, 17.0), egui::Vec2::splat(16.0)), kit::kind_icon(n.kind), 16.0, color);
+                        if ui.rect_contains_pointer(r) || is_copied(key) {
+                            // Clear of the scroll bar, which is 8 px wide under the pointer.
+                            let br = egui::Rect::from_min_size(egui::pos2(r.right() - 36.0, r.top() + 5.0), egui::vec2(24.0, 24.0));
                             // A child Ui, not `ui.put`: that moves the list's cursor back up to the
                             // button, so the notes below a hovered one slid up over it.
                             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(br).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                            if kit::icon_btn(&mut child, p, "copy", t("Copy nội dung")).clicked() {
+                            let (icon, tip) = if is_copied(key) { ("check", t("Đã copy")) } else { ("copy", t("Copy nội dung")) };
+                            if kit::icon_btn(&mut child, p, icon, tip).clicked() {
                                 ui.ctx().copy_text(n.text.clone());
-                                kit::toast(ctx, kit::Kind::Ok, t("Đã copy"));
+                                view.copied = Some((key, now_t));
                             }
                         }
                         // The frame only senses hover, so a plain `context_menu` never opened.
@@ -729,6 +835,27 @@ mod tests {
         other.tool = "API".into();
         assert_eq!(collapse_runs(&[&list[0], &other]).len(), 2);
         assert!(collapse_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn long_notes_are_cut_between_characters() {
+        assert_eq!(head_chars("đường", 5), ("đường", false));
+        assert_eq!(head_chars("đường", 2), ("đư", true));
+        assert_eq!(head_chars("", 3), ("", false));
+    }
+
+    #[test]
+    fn a_note_keeps_its_key_when_it_comes_again() {
+        let n = |text: &str, at: i64| kit::Note { kind: kit::Kind::Info, text: text.into(), at, tool: "API".into() };
+        assert_eq!(note_key(&n("a", 1)), note_key(&n("a", 99)));
+        assert_ne!(note_key(&n("a", 1)), note_key(&n("b", 1)));
+    }
+
+    #[test]
+    fn the_sheet_fits_the_window() {
+        assert_eq!(sheet_height(600.0), 430.0);
+        assert_eq!(sheet_height(2000.0), 760.0);
+        assert_eq!(sheet_height(100.0), 160.0);
     }
 
     #[test]

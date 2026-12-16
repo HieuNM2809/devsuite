@@ -346,13 +346,19 @@ fn locked_wait(hello: Option<bool>, since: Duration) -> Option<Duration> {
     }
 }
 
+/// When the app was locked, as shown: the time, with the date once it is another day (a PC left
+/// locked over a weekend).
+fn locked_at(at: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    at.format(if at.date() == now.date() { "%H:%M" } else { "%H:%M %d/%m/%Y" }).to_string()
+}
+
 /// The lock screen and its timers.
 pub struct Lock {
     pub locked: bool,
     /// When the lock screen appeared: the automatic prompt waits a moment.
     since: Instant,
     /// Wall-clock time of locking, shown on the screen.
-    at: String,
+    at: chrono::NaiveDateTime,
     rx: Option<Receiver<Result<Verdict, String>>>,
     err: Option<String>,
     /// Last input from the user, on the `now_ms` clock (sleep counts as idle).
@@ -360,6 +366,8 @@ pub struct Lock {
     asked: bool,
     /// Test switch: no automatic Windows Hello prompt.
     no_prompt: bool,
+    /// Test switch: the state drawn (DEVSUITE_NATIVE_LOCK=nohello|busy|error), else empty.
+    demo: String,
     /// For a toast on the next frame (`lock` has no context).
     notice: Option<String>,
     /// The idle lock found no Windows Hello: said once per run.
@@ -374,12 +382,16 @@ impl Lock {
     pub fn new(locked: bool) -> Self {
         // Nothing waits for it: the lock screen shows at once and follows the answer.
         probe_hello();
+        // Test switch, see `demo`.
+        let demo = std::env::var("DEVSUITE_NATIVE_LOCK").unwrap_or_default();
         let test = std::env::var_os("DEVSUITE_NATIVE_LOCK").is_some();
         let was = !test && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && lock_flag().is_file();
-        let mut s = Self { locked: false, since: Instant::now(), at: String::new(), rx: None, err: None, last_input: os::now_ms(), asked: false, no_prompt: test, notice: None, idle_warned: false, hidden: vec![], provisional: false };
+        let mut s = Self { locked: false, since: Instant::now(), at: chrono::Local::now().naive_local(), rx: None, err: None, last_input: os::now_ms(), asked: false, no_prompt: test, demo, notice: None, idle_warned: false, hidden: vec![], provisional: false };
         if test {
             s.locked = true;
-            s.at = chrono::Local::now().format("%H:%M").to_string();
+            if s.demo == "error" {
+                s.err = Some(verdict_text(Verdict::Canceled).into());
+            }
         } else if locked || was {
             // Strict: also without Windows Hello (Remote Desktop, a policy). Opening unlocked
             // there would make closing and restarting the app a way around the lock.
@@ -409,7 +421,7 @@ impl Lock {
         self.provisional = how == Engage::Provisional;
         self.locked = true;
         self.since = Instant::now();
-        self.at = chrono::Local::now().format("%H:%M").to_string();
+        self.at = chrono::Local::now().naive_local();
         self.asked = false;
         self.err = None;
         set_flag(true);
@@ -529,15 +541,20 @@ impl Lock {
                 ctx.request_repaint_after(wait);
             }
         }
-        let avail = hello_state();
-        let busy = self.rx.is_some();
+        let avail = if self.demo == "nohello" { Some(false) } else { hello_state() };
+        let busy = self.rx.is_some() || self.demo == "busy";
+        // Enter on another button presses that one: it must not also ask for Windows Hello.
+        let mut on_other = false;
         let mut go = false;
         let mut quit = false;
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             // Worked out outside the scroll area, whose own height is the content's. It scrolls
             // when a short window cannot hold the error and the no-Windows-Hello help: the
             // "close DevSuite" button must never fall off the bottom.
-            let top = ((ui.available_height() - 340.0) * 0.45).max(24.0);
+            // The help shown without Windows Hello makes the content taller: it starts higher, so a
+            // small window holds all of it.
+            let content = if avail == Some(false) { 500.0 } else { 340.0 };
+            let top = ((ui.available_height() - content) * 0.45).max(32.0);
             egui::ScrollArea::vertical().id_salt("lock-screen").auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(top);
@@ -547,14 +564,13 @@ impl Lock {
                     ui.painter().circle_filled(badge.center(), 54.0, p.accent.gamma_multiply(glow[1]));
                     ui.painter().rect_filled(badge, 22.0, kit::accent_bg(p));
                     crate::icons::paint(ui, badge, "lock", 38.0, p.accent);
-                    ui.add_space(26.0);
+                    // The glow reaches 22 px under the badge.
+                    ui.add_space(38.0);
                     ui.label(RichText::new(t("DevSuite đang khoá")).family(crate::theme::semibold()).size(22.0).color(p.fg));
                     ui.add_space(6.0);
                     ui.label(RichText::new(t("Xác minh bằng Windows Hello (khuôn mặt, vân tay hoặc PIN) để tiếp tục.")).size(13.0).color(p.fg2));
-                    if !self.at.is_empty() {
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(tf(format!("Đã khoá lúc {}", self.at))).size(11.5).color(p.fg3));
-                    }
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(tf(format!("Đã khoá lúc {}", locked_at(self.at, chrono::Local::now().naive_local())))).size(11.5).color(p.fg3));
                     ui.add_space(22.0);
                     let label = if busy { t("Đang chờ Windows Hello…") } else { t("Mở khoá bằng Windows Hello") };
                     if ui.add_enabled(!busy, kit::primary(label, p).corner_radius(8).min_size(egui::vec2(260.0, 40.0))).clicked() {
@@ -589,21 +605,28 @@ impl Lock {
                             ui.add(egui::Label::new(RichText::new(t("Windows Hello không dùng được lúc này (chưa thiết lập, bị chính sách tắt, hoặc đang dùng Remote Desktop). DevSuite vẫn khoá: hãy mở khoá ngay trên máy này khi Windows Hello dùng được, hoặc đóng DevSuite.")).size(12.5).color(p.fg2)).wrap());
                         });
                         ui.add_space(8.0);
-                        if kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows")).clicked() {
+                        let r = kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows"));
+                        on_other |= r.has_focus();
+                        if r.clicked() {
                             let _ = std::process::Command::new("explorer.exe").arg("ms-settings:signinoptions").spawn();
                         }
                         ui.add_space(6.0);
-                        if kit::btn(ui, p, "", t("Đóng DevSuite")).clicked() {
+                        let r = kit::btn(ui, p, "", t("Đóng DevSuite"));
+                        on_other |= r.has_focus();
+                        if r.clicked() {
                             quit = true;
                         }
                     }
-                    ui.add_space(18.0);
-                    ui.label(RichText::new(t("Nhấn Enter để mở khoá")).size(11.5).color(p.fg3));
+                    // Not while Enter does nothing (the prompt is up) or would only fail.
+                    if !busy && avail != Some(false) {
+                        ui.add_space(14.0);
+                        ui.label(RichText::new(t("Nhấn Enter để mở khoá")).size(11.5).color(p.fg3));
+                    }
                     ui.add_space(24.0);
                 });
             });
         });
-        if go || (!busy && ctx.input(|i| i.key_pressed(egui::Key::Enter))) {
+        if go || (!busy && !on_other && ctx.input(|i| i.key_pressed(egui::Key::Enter))) {
             self.ask(&ctx);
         }
         if quit {
@@ -1457,6 +1480,14 @@ enum Confirm {
     Delete(Backup),
 }
 
+/// Test switch: DEVSUITE_NATIVE_PANEL=backup|backup-restore|backup-delete draws the backup list (and
+/// the confirmation of its first backup) on its own, as Settings is a menu no screenshot can open.
+/// Only with DEVSUITE_NATIVE_BACKUP_DIR set, so it never lists the user's own backups.
+fn demo() -> &'static str {
+    static DEMO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DEMO.get_or_init(|| std::env::var("DEVSUITE_NATIVE_PANEL").ok().filter(|v| v.starts_with("backup") && std::env::var_os("DEVSUITE_NATIVE_BACKUP_DIR").is_some()).unwrap_or_default())
+}
+
 /// Work on the backups running in the background; one at a time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Job {
@@ -1484,9 +1515,43 @@ pub struct BackupPanel {
     confirm: Option<Confirm>,
     checking: Option<Receiver<(PathBuf, Result<String, String>)>>,
     job: Option<(Job, Receiver<Result<String, String>>)>,
+    /// The test switch opened its dialog.
+    demo_asked: bool,
 }
 
+/// The height of the backup list: four rows and half of the next, so it shows there is more.
+const LIST_H: f32 = 210.0;
+
 impl BackupPanel {
+    /// Opens the confirmation; a restore is checked in the background meanwhile.
+    fn ask(&mut self, ctx: &egui::Context, c: Confirm) {
+        if let Confirm::Restore(b, None) = &c {
+            let dir = b.dir.clone();
+            self.checking = Some(spawn(ctx, move || {
+                let r = check(&dir);
+                (dir, r)
+            }));
+        }
+        self.confirm = Some(c);
+    }
+
+    /// The panel on its own, for screenshots (see `demo`).
+    fn demo_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(root) = backup_root() else { return };
+        egui::Area::new(egui::Id::NULL.with("backup-demo")).fixed_pos(egui::pos2(90.0, 80.0)).show(ctx, |ui| {
+            egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(12).show(ui, |ui| {
+                ui.set_width(360.0);
+                self.ui(ui, p, &root);
+            });
+        });
+        if demo() != "backup" && !self.demo_asked {
+            if let Some(b) = self.list.first().cloned() {
+                self.demo_asked = true;
+                self.ask(ctx, if demo() == "backup-delete" { Confirm::Delete(b) } else { Confirm::Restore(b, None) });
+            }
+        }
+    }
+
     /// Reads the list again in the background (the old one stays shown meanwhile).
     pub fn refresh(&mut self, ctx: &egui::Context) {
         if self.listing.is_some() || self.root.as_os_str().is_empty() {
@@ -1615,12 +1680,13 @@ impl BackupPanel {
             if !self.list.is_empty() && kit::btn(ui, p, "folder", "").on_hover_text(t("Mở thư mục sao lưu trong Explorer")).clicked() {
                 let _ = std::process::Command::new("explorer.exe").arg(&self.root).spawn();
             }
-            if self.listing.is_some() || making {
+            // Not for the silent re-reading of a list already shown: it made the row jump.
+            if !self.loaded || making {
                 kit::spinner(ui, 14.0, p.accent);
             }
             if let Some(b) = self.list.first() {
                 // Cut to the row: a long computer name ran past the popup's right edge.
-                let full = tf(format!("Lần gần nhất: {} · {}", b.at, b.machine));
+                let full = tf(format!("Lần gần nhất: {} · {}", nice_at(&b.at, chrono::Local::now().date_naive()), b.machine));
                 let shown = kit::elide(ui, &full, ui.available_width(), 12.0);
                 let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg2));
                 if shown != full {
@@ -1636,7 +1702,9 @@ impl BackupPanel {
         } else {
             let here = machine();
             let mut pick = None;
-            egui::ScrollArea::vertical().id_salt("backup-list").max_height(210.0).show(ui, |ui| {
+            // The minimum too: Settings scrolls itself, and this far down it has no height left to
+            // offer, so the list shrank to a row and a half.
+            egui::ScrollArea::vertical().id_salt("backup-list").min_scrolled_height(LIST_H).max_height(LIST_H).show(ui, |ui| {
                 for b in &self.list {
                     if let Some(c) = backup_row(ui, p, b, b.machine == here) {
                         pick = Some(c);
@@ -1644,14 +1712,7 @@ impl BackupPanel {
                 }
             });
             if let Some(c) = pick {
-                if let Confirm::Restore(b, None) = &c {
-                    let dir = b.dir.clone();
-                    self.checking = Some(spawn(&ctx, move || {
-                        let r = check(&dir);
-                        (dir, r)
-                    }));
-                }
-                self.confirm = Some(c);
+                self.ask(&ctx, c);
                 ui.close();
             }
             ui.label(RichText::new(tf(format!("Giữ {} bản mới nhất của mỗi máy; bản cũ hơn được tự xoá.", KEEP))).size(11.0).color(p.fg3));
@@ -1664,6 +1725,9 @@ impl BackupPanel {
     pub fn dialog(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
         if self.poll(ctx) {
             return true;
+        }
+        if !demo().is_empty() {
+            self.demo_ui(ctx, p);
         }
         let Some(c) = self.confirm.clone() else { return false };
         let staging = self.job.as_ref().is_some_and(|j| j.0 == Job::Stage);
@@ -1678,7 +1742,7 @@ impl BackupPanel {
             ui.set_width(440.0f32.min(ctx.content_rect().width() - 80.0).max(200.0));
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("{} · {}", b.at, details(b))).color(p.fg2));
+            ui.label(RichText::new(format!("{} · {}", nice_at(&b.at, chrono::Local::now().date_naive()), details(b))).color(p.fg2));
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.fg3)).wrap());
             let wait = match &c {
@@ -1705,10 +1769,15 @@ impl BackupPanel {
                 _ => {}
             }
             ui.add_space(12.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let go = ui
+            // A row of a set height: `with_layout` alone takes all the height the dialog had, and
+            // centred the buttons in it with a gap above.
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut go = ui
                     .add_enabled_ui(ok, |ui| if danger { kit::danger_btn(ui, p, "trash", t("Xoá")) } else { kit::primary_btn(ui, p, "history", t("Khôi phục và mở lại")) })
                     .inner;
+                if self.job.as_ref().is_some_and(|j| j.0 == Job::Make) {
+                    go = go.on_disabled_hover_text(t("Đang sao lưu…"));
+                }
                 if ok && go.clicked() {
                     act = 1;
                 }
@@ -1753,6 +1822,17 @@ fn can_confirm(c: &Confirm, busy: bool) -> bool {
     !busy && !matches!(c, Confirm::Restore(_, None | Some(Err(_))))
 }
 
+/// A backup's "%Y-%m-%d %H:%M" for reading: "Hôm nay 09:30", "Hôm qua 09:30", else as it is (also
+/// what does not parse: the manifest is a file anyone can edit).
+fn nice_at(at: &str, today: chrono::NaiveDate) -> String {
+    let Ok(d) = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M") else { return at.to_string() };
+    match (today - d.date()).num_days() {
+        0 => format!("{} {}", t("Hôm nay"), d.format("%H:%M")),
+        1 => format!("{} {}", t("Hôm qua"), d.format("%H:%M")),
+        _ => at.to_string(),
+    }
+}
+
 /// "PC-01 · 7 file · 12.3 KB".
 fn details(b: &Backup) -> String {
     format!("{} · {}", b.machine, tf(format!("{} file · {}", b.files, fmt_size(b.bytes))))
@@ -1762,19 +1842,25 @@ fn details(b: &Backup) -> String {
 /// opens its dialog unchecked: the caller checks it in the background.
 fn backup_row(ui: &mut egui::Ui, p: &Palette, b: &Backup, here: bool) -> Option<Confirm> {
     let w = ui.available_width().max(240.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::hover());
+    let (rect, row) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::hover());
     if ui.rect_contains_pointer(rect) {
         ui.painter().rect_filled(rect, 6.0, p.bg3);
     }
     let x = rect.left() + 8.0;
-    ui.painter().text(egui::pos2(x, rect.top() + 13.0), egui::Align2::LEFT_CENTER, &b.at, egui::FontId::proportional(13.0), p.fg);
+    let room = w - 88.0;
+    let when = kit::elide(ui, &nice_at(&b.at, chrono::Local::now().date_naive()), room, 13.0);
+    ui.painter().text(egui::pos2(x, rect.top() + 13.0), egui::Align2::LEFT_CENTER, when, egui::FontId::proportional(13.0), p.fg);
     let mut info = details(b);
     if here {
         info = tf(format!("{info} (máy này)"));
     }
-    let info = kit::elide(ui, &info, w - 80.0, 11.5);
-    ui.painter().text(egui::pos2(x, rect.top() + 29.0), egui::Align2::LEFT_CENTER, info, egui::FontId::proportional(11.5), if here { p.fg2 } else { p.fg3 });
-    let del = egui::Rect::from_center_size(egui::pos2(rect.right() - 18.0, rect.center().y), egui::vec2(24.0, 24.0));
+    let shown = kit::elide(ui, &info, room, 11.5);
+    if shown != info {
+        row.on_hover_text(&info);
+    }
+    ui.painter().text(egui::pos2(x, rect.top() + 29.0), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), if here { p.fg2 } else { p.fg3 });
+    // Clear of the scroll bar, which is 8 px wide under the pointer.
+    let del = egui::Rect::from_center_size(egui::pos2(rect.right() - 26.0, rect.center().y), egui::vec2(24.0, 24.0));
     let res = del.translate(egui::vec2(-28.0, 0.0));
     let mut out = None;
     for (r, icon, tip, which) in [(res, "history", t("Khôi phục bản sao lưu này…"), 0), (del, "trash", t("Xoá bản sao lưu này…"), 1)] {
@@ -1785,6 +1871,7 @@ fn backup_row(ui: &mut egui::Ui, p: &Palette, b: &Backup, here: bool) -> Option<
         }
         let col = if which == 1 { kit::mix(p.fg2, kit::RED, h) } else { kit::mix(p.fg2, p.accent, h) };
         crate::icons::paint(ui, r, icon, 15.0, col);
+        kit::focus_ring(ui, p, &resp, r, 6.0);
         if resp.on_hover_text(tip).clicked() {
             out = Some(if which == 0 { Confirm::Restore(b.clone(), None) } else { Confirm::Delete(b.clone()) });
         }
@@ -1949,6 +2036,20 @@ mod tests {
         ltx.send((base.clone(), vec![])).unwrap();
         panel.poll(&ctx);
         assert!(!panel.again && panel.listing.is_some() && panel.loaded);
+    }
+
+    #[test]
+    fn dates_are_said_the_short_way() {
+        let day = |d| chrono::NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+        assert_eq!(nice_at("2026-03-02 09:30", day(2)), format!("{} 09:30", t("Hôm nay")));
+        assert_eq!(nice_at("2026-02-28 23:59", day(1)), format!("{} 23:59", t("Hôm qua")));
+        assert_eq!(nice_at("2026-02-27 09:30", day(1)), "2026-02-27 09:30");
+        // Tomorrow (a clock changed) and nonsense are left alone.
+        assert_eq!(nice_at("2026-03-03 09:30", day(2)), "2026-03-03 09:30");
+        assert_eq!(nice_at("hôm nào", day(2)), "hôm nào");
+        let at = day(1).and_hms_opt(18, 5, 0).unwrap();
+        assert_eq!(locked_at(at, day(1).and_hms_opt(23, 0, 0).unwrap()), "18:05");
+        assert_eq!(locked_at(at, day(2).and_hms_opt(8, 0, 0).unwrap()), "18:05 01/03/2026");
     }
 
     #[test]
