@@ -3791,7 +3791,7 @@ fn tag_box(ui: &mut egui::Ui, text: &str, font: egui::FontId, fg: Color32, fill:
     let (rect, resp) = ui.allocate_exact_size(g.size() + pad * 2.0, sense);
     ui.painter().rect_filled(rect, 10.0, fill);
     ui.painter().galley(rect.min + pad, g, fg);
-    resp.widget_info(|| egui::WidgetInfo::labeled(if sense.senses_click() { egui::WidgetType::Button } else { egui::WidgetType::Label }, true, text));
+    resp.widget_info(|| egui::WidgetInfo::labeled(if sense.senses_click() { egui::Role::Button } else { egui::Role::Label }, true, text));
     resp
 }
 

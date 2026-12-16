@@ -3551,7 +3551,7 @@ fn lbl(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
     let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), p.fg2));
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(g.size().x, 30.0), Sense::hover());
     ui.painter().galley(egui::pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, p.fg2);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
     resp
 }
 
