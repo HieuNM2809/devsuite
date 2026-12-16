@@ -109,6 +109,8 @@ enum TabKind {
 /// Extras of a query tab: completion, EXPLAIN plan.
 #[derive(Default)]
 struct QueryX {
+    /// The list of databases next to the Database box.
+    dbs: DbPick,
     complete: crate::dbx::Complete,
     /// Tables with columns of the database the completion is for.
     schema: Option<(String, Vec<Value>)>,
@@ -230,6 +232,9 @@ struct ErView {
 }
 
 struct CompareView {
+    /// The database lists next to the source and target boxes.
+    src_dbs: DbPick,
+    dst_dbs: DbPick,
     src: (String, String),
     dst: (String, String),
     src_req: Option<Pending>,
@@ -460,6 +465,14 @@ fn pk_of(data: Option<&Value>, structure: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The key only when the page shows every column of it. With a part missing, an UPDATE or DELETE
+/// would match on the rest alone and change other rows too: then rows are not editable.
+fn usable_pk(pk: Vec<String>, data: Option<&Value>) -> Vec<String> {
+    let cols = data.and_then(|d| d["result"]["columns"].as_array());
+    let shown = |k: &String| cols.is_some_and(|a| a.iter().any(|c| c["name"] == k.as_str()));
+    if pk.iter().all(shown) { pk } else { vec![] }
+}
+
 fn cell_text(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
@@ -575,7 +588,7 @@ fn guard_ui(ctx: &egui::Context, p: &Palette, g: &Guard) -> Option<bool> {
     let red = crate::dbx::env_color("prod").unwrap_or(kit::RED);
     let mut answer = None;
     let m = egui::Modal::new(egui::Id::NULL.with("db-guard")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(2.0, if g.prod { red } else { kit::AMBER })).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-        ui.set_width(520.0);
+        ui.set_width(modal_w(ctx, 520.0));
         if g.prod {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("PRODUCTION").family(crate::theme::bold()).color(Color32::WHITE).background_color(red));
@@ -662,6 +675,8 @@ struct Form {
     env: String,
     /// The last test: (message, failed).
     test: Option<(String, bool)>,
+    /// What the form held when it was opened (`form_state`), to tell whether anything was typed.
+    start: Value,
 }
 
 pub struct Database {
@@ -793,6 +808,23 @@ impl Database {
         }
     }
 
+    /// Opens the connection form. One that holds typed changes, or is being saved (its answer
+    /// closes the form shown), is never replaced: it says so instead.
+    fn start_form(&mut self, ctx: &egui::Context, mut f: Form) {
+        if self.form_req.as_ref().is_some_and(|(save, _)| *save) {
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Đang chờ server trả lời"));
+            return;
+        }
+        if self.form.as_ref().is_some_and(|f| form_state(f) != f.start) {
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Form kết nối còn nội dung chưa lưu: Lưu hoặc Huỷ trước"));
+            return;
+        }
+        // A test of the form before this one must not answer in this one.
+        self.form_req = None;
+        f.start = form_state(&f);
+        self.form = Some(f);
+    }
+
     fn conn(&self, id: &str) -> Option<&Value> {
         self.conns.iter().find(|c| c["id"] == id)
     }
@@ -905,6 +937,18 @@ impl Database {
             popped: None,
         });
         self.active = self.tabs.len() - 1;
+    }
+
+    /// A new query tab on the active tab's connection and database (Ctrl+T, + in the strip).
+    fn new_query_here(&mut self) {
+        let Some(t) = self.tabs.get(self.active.min(self.tabs.len().saturating_sub(1))) else { return };
+        let db = match &t.kind {
+            TabKind::Query { db, .. } => db.clone(),
+            TabKind::Table { db, .. } => Some(db.clone()),
+            _ => None,
+        };
+        let conn = t.conn.clone();
+        self.new_query(&conn, db);
     }
 
     /// The query tabs to keep between sessions: connection, database, title and text.
@@ -1038,6 +1082,8 @@ impl Database {
             self.conns_req = None;
             match r {
                 Ok(v) => {
+                    // Read again after a failure: the old message would stay over the list.
+                    self.error = None;
                     self.conns = v.as_array().cloned().unwrap_or_default();
                     if !self.restored {
                         self.restore_buffers();
@@ -1070,6 +1116,20 @@ impl Database {
                             }
                         }
                     }
+                    // Test switch DEVSUITE_NATIVE_DB_VIEW=form|compare: the form of the first connection (a new one
+                    // when there is none), or the schema comparison on it.
+                    match std::env::var("DEVSUITE_NATIVE_DB_VIEW").as_deref() {
+                        Ok("form") => {
+                            let f = self.conns.first().map_or_else(blank_form, form_from);
+                            self.start_form(ctx, f);
+                        }
+                        Ok("compare") => {
+                            if let Some(id) = &first {
+                                self.open_compare(id, "main");
+                            }
+                        }
+                        _ => {}
+                    }
                     if let (Some(demo), Some(id)) = (self.demo.take(), first) {
                         let (target, sql) = match demo.split_once(';') {
                             Some((a, b)) => (a.to_string(), Some(b.to_string())),
@@ -1079,6 +1139,18 @@ impl Database {
                             self.load_dbs(ctx, &id);
                             self.load_objects(ctx, &id, db);
                             self.open_table(ctx, &id, db, &json!({ "name": table }));
+                            // Test switch DEVSUITE_NATIVE_DB_VIEW=structure|ddl (with DEVSUITE_NATIVE_DB_OPEN): that view of the table.
+                            let want = std::env::var("DEVSUITE_NATIVE_DB_VIEW").unwrap_or_default();
+                            if let Some(TabKind::Table { view, ddl_req, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
+                                match want.as_str() {
+                                    "structure" => *view = TableView::Structure,
+                                    "ddl" => {
+                                        *view = TableView::Ddl;
+                                        *ddl_req = Some(backend::get(ctx, &format!("strata:/connections/{}/ddl?db={}&schema=&name={}", enc(&id), enc(db), enc(table))));
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some(q) = sql {
                                 self.new_query(&id, Some(db.to_string()));
                                 if let Some(TabKind::Query { sql, req, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
@@ -1236,6 +1308,7 @@ impl Database {
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.bg);
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        let shown_tab = (self.tabs.len(), self.active);
         // Strata's top bar: product name, + Connection, New query, search.
         let first = self.conns.first().and_then(|c| c["id"].as_str()).map(str::to_string);
         let mut new_conn = false;
@@ -1246,22 +1319,35 @@ impl Database {
             kit::app_header(ui, p, "database", "Strata DB Studio", Color32::from_rgb(0x4f, 0x8c, 0xff), |ui| {
                 new_conn = kit::btn(ui, p, "plus", crate::i18n::t("Kết nối")).on_hover_text(crate::i18n::t("Kết nối mới")).clicked();
                 new_query = first.is_some() && kit::btn(ui, p, "file", crate::i18n::t("Truy vấn mới")).on_hover_text(crate::i18n::t("Tab truy vấn trên kết nối đầu tiên")).clicked();
-                let w = (ui.available_width() * 0.5).min(420.0);
-                ui.add_space(((ui.available_width() - w) / 2.0 - 60.0).max(8.0));
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(crate::i18n::t("Tìm kết nối, database, bảng…")).desired_width(w));
-                if let Some((name, env)) = active_conn.as_ref().filter(|(n, _)| !n.is_empty()) {
-                    ui.add_space(8.0);
-                    let col = crate::dbx::env_color(env);
-                    if let Some(c) = col {
-                        ui.label(RichText::new(format!(" {} ", crate::dbx::env_short(env))).size(11.0).family(crate::theme::bold()).color(Color32::WHITE).background_color(c));
-                    }
-                    let tip = if env == "prod" { crate::i18n::t("Kết nối production: lệnh thay đổi dữ liệu cần xác nhận") } else { crate::i18n::t("Kết nối của tab đang mở") };
-                    ui.label(RichText::new(kit::elide(ui, name, 220.0, 13.0)).family(crate::theme::semibold()).color(col.unwrap_or(p.fg2))).on_hover_text(tip);
+                // The connection's room at the right edge is measured first; the search box sits in
+                // the middle of the bar when it fits there, else it fills what is left.
+                let bar = ui.max_rect();
+                let font = egui::FontId::new(13.0, crate::theme::semibold());
+                let conn = active_conn.as_ref().filter(|(n, _)| !n.is_empty()).map(|(name, env)| (name, env, fit_text(ui, name, (bar.width() * 0.2).clamp(80.0, 220.0), &font)));
+                let side = conn.as_ref().map_or(0.0, |(_, env, short)| {
+                    let chip = if crate::dbx::env_color(env).is_some() { text_w(ui, &format!(" {} ", crate::dbx::env_short(env)), &egui::FontId::new(11.0, crate::theme::bold())) + 8.0 } else { 0.0 };
+                    text_w(ui, short, &font) + chip + 14.0
+                });
+                let lo = ui.cursor().left() + 4.0;
+                if let Some((x, w)) = header_box(lo, bar.right() - side, bar.center().x, 420.0) {
+                    ui.add_space(x - ui.cursor().left());
+                    ui.add(egui::TextEdit::singleline(&mut self.filter).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tìm kết nối, database, bảng…")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+                }
+                if let Some((name, env, short)) = conn {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let col = crate::dbx::env_color(env);
+                        let tip = if env == "prod" { crate::i18n::t("Kết nối production: lệnh thay đổi dữ liệu cần xác nhận") } else { crate::i18n::t("Kết nối của tab đang mở") };
+                        let tip = if short == *name { tip.to_string() } else { format!("{name}\n{tip}") };
+                        ui.add(egui::Label::new(RichText::new(&short).font(font.clone()).color(col.unwrap_or(p.fg2))).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(tip);
+                        if let Some(c) = col {
+                            ui.add(egui::Label::new(RichText::new(format!(" {} ", crate::dbx::env_short(env))).size(11.0).family(crate::theme::bold()).color(Color32::WHITE).background_color(c)).wrap_mode(egui::TextWrapMode::Extend));
+                        }
+                    });
                 }
             });
         });
         if new_conn {
-            self.form = Some(Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() });
+            self.start_form(&ctx, blank_form());
         }
         if new_query {
             if let Some(c) = first {
@@ -1294,7 +1380,18 @@ impl Database {
             let right = vec![crate::i18n::tf(format!("{} tab đang mở", self.tabs.len())), "Strata DB Studio".to_string()];
             kit::status_bar(ui, p, &left, &right);
         });
-        egui::Panel::left("db-tree").resizable(true).default_size(270.0).frame(egui::Frame::new().fill(p.panel).inner_margin(8)).show(ui, |ui| self.tree_ui(ui, p, &ctx));
+        let tree_max = (ui.available_width() * 0.5).max(220.0);
+        egui::Panel::left("db-tree").resizable(true).default_size(270.0).size_range(200.0..=tree_max).frame(egui::Frame::new().fill(p.panel).inner_margin(8)).show(ui, |ui| self.tree_ui(ui, p, &ctx));
+        // The form covers the tabs: opening one from the tree looked like nothing happened.
+        if shown_tab != (self.tabs.len(), self.active) && self.form_req.is_none() {
+            if let Some(f) = &self.form {
+                if form_state(f) == f.start {
+                    self.form = None;
+                } else {
+                    kit::toast(&ctx, kit::Kind::Info, crate::i18n::t("Tab đã mở phía sau form kết nối: Lưu hoặc Huỷ form để xem"));
+                }
+            }
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             if self.form.is_some() {
                 self.form_ui(ui, p, &ctx);
@@ -1320,15 +1417,16 @@ impl Database {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
             ctx.memory_mut(|m| m.request_focus(search_id));
         }
-        ui.horizontal(|ui| {
+        let mut new_conn = false;
+        line(ui, 30.0, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Tải lại danh sách kết nối")).clicked() {
                     self.conns_req = Some(backend::get(ctx, "strata:/connections"));
                 }
                 if kit::btn(ui, p, "plus", "").on_hover_text(crate::i18n::t("Kết nối mới")).clicked() {
-                    self.form = Some(Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() });
+                    new_conn = true;
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut self.filter).id(search_id).hint_text(crate::i18n::t("Tìm trong cây (Ctrl+P)")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(6, 7)));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.filter).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(crate::i18n::t("Tìm trong cây (Ctrl+P)")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(6, 7)));
                 // Esc clears the search.
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.filter.clear();
@@ -1336,9 +1434,12 @@ impl Database {
                 r.on_hover_text(crate::i18n::t("Tìm kết nối, database và bảng đã tải; Esc xoá"));
             });
         });
+        if new_conn {
+            self.start_form(ctx, blank_form());
+        }
         ui.add_space(4.0);
         if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(err_col(p)));
+            ui.add(egui::Label::new(RichText::new(e).color(err_col(p))).wrap());
         }
         let f = self.filter.trim().to_lowercase();
         // The search changed: open the nodes that hold a match (once, so they can still be closed).
@@ -1361,6 +1462,8 @@ impl Database {
             crate::dbx::tree_match(hit(db), objs.as_deref())
         };
         let mut actions: Vec<TreeAct> = vec![];
+        // Test switch DEVSUITE_NATIVE_DB_VIEW=tree: the loaded nodes are shown open.
+        let demo_tree = std::env::var("DEVSUITE_NATIVE_DB_VIEW").is_ok_and(|v| v == "tree");
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.conns.is_empty() && self.conns_req.is_some() {
                 kit::skeleton(ui, p, 4);
@@ -1381,7 +1484,7 @@ impl Database {
                 if searching && crate::dbx::tree_match(hit(cname), below.as_deref()) == Some(false) {
                     continue;
                 }
-                let open_conn = (fresh && searching && below.as_ref().is_some_and(|b| b.contains(&Some(true)))).then_some(true);
+                let open_conn = (fresh && searching && below.as_ref().is_some_and(|b| b.contains(&Some(true))) || demo_tree && node.is_some()).then_some(true);
                 shown_conns += 1;
                 let group = c["group"].as_str().unwrap_or("").trim().to_string();
                 if last_group.as_ref() != Some(&group) {
@@ -1391,7 +1494,13 @@ impl Database {
                     }
                     last_group = Some(group);
                 }
-                let head = egui::CollapsingHeader::new(conn_title(kind, cname, p, &f))
+                // A long name is cut (whole on hover): it made the panel wider, and ran under the dot
+                // and the environment pill at the right.
+                let env = crate::dbx::env_of(&id);
+                let pill = if crate::dbx::env_color(&env).is_some() { text_w(ui, crate::dbx::env_short(&env), &egui::FontId::new(9.5, crate::theme::bold())) + 16.0 } else { 0.0 };
+                let room = ui.available_width() - ui.spacing().indent - 78.0 - pill;
+                let short = fit_text(ui, cname, room.max(40.0), &egui::FontId::new(13.0, crate::theme::semibold()));
+                let head = egui::CollapsingHeader::new(conn_title(kind, &short, p, &f))
                     .id_salt(&id)
                     .default_open(false)
                     .open(open_conn)
@@ -1428,8 +1537,10 @@ impl Database {
                             let dn = node.db_nodes.get(&db);
                             let obj_hit = dn.and_then(|x| x.objects.as_ref()).is_some_and(|os| os.iter().any(|o| hit(&obj_label(o))));
                             let mut job = egui::text::LayoutJob::default();
-                            hl_append(&mut job, &db, &f, egui::text::TextFormat { font_id: egui::FontId::proportional(13.0), color: p.fg, ..Default::default() }, p);
-                            let r = egui::CollapsingHeader::new(job).id_salt((&id, &db)).open((fresh && obj_hit).then_some(true)).show(ui, |ui| {
+                            let font = egui::FontId::proportional(13.0);
+                            let db_short = fit_text(ui, &db, (ui.available_width() - ui.spacing().indent - 10.0).max(40.0), &font);
+                            hl_append(&mut job, &db_short, &f, egui::text::TextFormat { font_id: font, color: p.fg, ..Default::default() }, p);
+                            let r = egui::CollapsingHeader::new(job).id_salt((&id, &db)).open((fresh && obj_hit || demo_tree).then_some(true)).show(ui, |ui| {
                                 // Open with nothing loaded or loading (left open from before the
                                 // connection was closed or refreshed): load it now, instead of an
                                 // animated skeleton that would wait (and repaint) forever.
@@ -1533,6 +1644,9 @@ impl Database {
                                     ui.label(RichText::new(crate::i18n::t("Không có đối tượng")).size(12.0).color(p.fg3));
                                 }
                             });
+                            if db_short != db {
+                                r.header_response.clone().on_hover_text(&db);
+                            }
                             // Not loaded yet: the body asks for it once it shows (see above).
                             if r.header_response.clicked() && dn.is_some_and(|x| x.objects.is_none() && x.req.is_none()) {
                                 actions.push(TreeAct::LoadObjects(id.clone(), db.clone()));
@@ -1576,7 +1690,6 @@ impl Database {
                 {
                     let r = head.header_response.rect;
                     let bar = egui::Rect::from_min_size(egui::pos2(r.left() - 4.0, r.top() + 3.0), egui::vec2(2.5, r.height() - 6.0));
-                    let env = crate::dbx::env_of(&id);
                     let col = crate::dbx::env_color(&env).or_else(|| c["color"].as_str().and_then(|h| Color32::from_hex(h).ok())).unwrap_or_else(|| kind_color(kind));
                     ui.painter().rect_filled(bar, 1.0, col);
                     let mut right = ui.max_rect().right() - 10.0;
@@ -1585,6 +1698,9 @@ impl Database {
                         right -= 10.0;
                     }
                     crate::dbx::env_pill(ui.painter(), egui::pos2(right, r.center().y), &env);
+                }
+                if short != cname {
+                    head.header_response.clone().on_hover_text(cname);
                 }
                 if head.header_response.clicked() && node.is_none_or(|n| n.dbs.is_none() && n.req.is_none()) {
                     actions.push(TreeAct::LoadDbs(id.clone()));
@@ -1631,6 +1747,10 @@ impl Database {
                 });
             }
             if self.conns.is_empty() && self.conns_req.is_none() {
+                // After a failed load the list is unknown, not empty (the error is shown above).
+                if self.error.is_some() {
+                    return;
+                }
                 ui.label(RichText::new(crate::i18n::t("Chưa có kết nối nào.")).color(p.fg2));
             } else if searching && shown_conns == 0 {
                 ui.add_space(6.0);
@@ -1665,8 +1785,8 @@ impl Database {
                 TreeAct::Script(id, db, o, kind) => self.script_to_editor(ctx, &id, &db, &o, kind),
                 TreeAct::Cluster(id) => self.open_cluster(ctx, &id),
                 TreeAct::Query(id, db) => self.new_query(&id, db),
-                TreeAct::Edit(c) => self.form = Some(form_from(&c)),
-                TreeAct::Dup(c) => self.form = Some(dup_form(&c)),
+                TreeAct::Edit(c) => self.start_form(ctx, form_from(&c)),
+                TreeAct::Dup(c) => self.start_form(ctx, dup_form(&c)),
                 TreeAct::SetEnv(id, env) => {
                     if let Err(e) = crate::dbx::set_env(&id, &env) {
                         kit::toast(ctx, kit::Kind::Error, e);
@@ -1857,40 +1977,17 @@ impl Database {
             let mut reopen = false;
             // Every tab was closed in this run: a way back to the last query, as Ctrl+Shift+T.
             let can_reopen = !self.closed.is_empty();
-            kit::empty_state(ui, p, "database", welcome_title(p), crate::i18n::t("MySQL, PostgreSQL, SQLite, MongoDB, Redis và Elasticsearch. Mở một bảng từ cây bên trái, hoặc bắt đầu một truy vấn."), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let w = if can_reopen { 470.0 } else { 290.0 };
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    new_conn = ui.add(kit::primary(format!("+  {}", crate::i18n::t("Kết nối mới")), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked();
-                    new_query = first.is_some() && kit::btn(ui, p, "file", crate::i18n::t("Truy vấn mới")).clicked();
+            let keys_new = first.is_some() && !asking && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::T));
+            welcome_ui(ui, p, |ui| {
+                kit::centered_row(ui, |ui| {
+                    new_conn = kit::primary_btn(ui, p, "plus", crate::i18n::t("Kết nối mới")).clicked();
+                    new_query = first.is_some() && kit::btn(ui, p, "file", crate::i18n::t("Truy vấn mới")).on_hover_text("Ctrl+T").clicked();
                     reopen = can_reopen && kit::btn(ui, p, "history", crate::i18n::t("Mở lại tab vừa đóng")).on_hover_text("Ctrl+Shift+T").clicked();
                 });
-                ui.add_space(22.0);
-                // Wrapped: in a narrow view the third card went off the right edge.
-                ui.horizontal_wrapped(|ui| {
-                    let cards = [
-                        ("Trình soạn truy vấn", "Ctrl+Enter chạy câu lệnh tại con trỏ, Ctrl+Shift+Enter chạy cả script."),
-                        ("Lưới dữ liệu", "Sửa ô, thêm và xoá dòng, sao chép ô dạng CSV / JSON / INSERT, xuất bảng. Ctrl+C sao chép, Ctrl+Shift+C sao chép kèm tiêu đề, F2 sửa ô."),
-                        ("Cấu trúc", "Cột, khoá và index của từng bảng, cùng DDL."),
-                    ];
-                    let w = 3.0 * 210.0 + 2.0 * 12.0;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    for (t, d) in cards {
-                        egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(14).show(ui, |ui| {
-                            ui.set_width(182.0);
-                            ui.set_min_height(76.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(crate::i18n::t(t)).family(crate::theme::semibold()));
-                                // fg2: fg3 is too faint on the grey card.
-                                ui.label(RichText::new(crate::i18n::t(d)).size(12.0).color(p.fg2));
-                            });
-                        });
-                        ui.add_space(4.0);
-                    }
-                });
             });
+            new_query |= keys_new;
             if new_conn {
-                self.form = Some(Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() });
+                self.start_form(ctx, blank_form());
             }
             if new_query {
                 if let Some(c) = first {
@@ -1908,6 +2005,7 @@ impl Database {
         let mut close_right: Option<usize> = None;
         // (tab, true = into its own window / false = back into the strip).
         let mut pop: Option<(usize, bool)> = None;
+        let mut add_tab = false;
         let mut reopen = false;
         let can_reopen = !self.closed.is_empty();
         // The "recently closed" submenu: (index in `closed`, label, SQL on hover), newest first.
@@ -1929,13 +2027,7 @@ impl Database {
             self.active = step_shown(&popped, from, next_tab).unwrap_or((from + if next_tab { 1 } else { n_tabs - 1 }) % n_tabs);
         }
         if new_tab {
-            let a = self.active.min(n_tabs - 1);
-            let (conn, db) = match &self.tabs[a].kind {
-                TabKind::Query { db, .. } => (self.tabs[a].conn.clone(), db.clone()),
-                TabKind::Table { db, .. } => (self.tabs[a].conn.clone(), Some(db.clone())),
-                _ => (self.tabs[a].conn.clone(), None),
-            };
-            self.new_query(&conn, db);
+            self.new_query_here();
             return;
         }
         if close_tab {
@@ -1944,7 +2036,14 @@ impl Database {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt("db-tabs").show(ui, |ui| {
-                ui.horizontal(|ui| {
+                // A tab opened or picked elsewhere (the tree, Ctrl+Tab) may be past the edge.
+                let seen_id = egui::Id::NULL.with("db-tab-seen");
+                let now = (self.active, n_tabs);
+                let moved = ui.data(|d| d.get_temp::<(usize, usize)>(seen_id)) != Some(now);
+                if moved {
+                    ui.data_mut(|d| d.insert_temp(seen_id, now));
+                }
+                line(ui, 28.0, |ui| {
                     for (i, t) in self.tabs.iter_mut().enumerate() {
                         let on = i == self.active;
                         let icon = match t.kind {
@@ -1963,6 +2062,9 @@ impl Database {
                             None => (format!("{icon} {short}"), if on { p.fg } else { p.fg2 }),
                         };
                         let b = ui.add(egui::Button::new(RichText::new(label).color(col)).fill(if on { p.bg } else { Color32::TRANSPARENT }).stroke(if on { egui::Stroke::new(1.0, p.border) } else { egui::Stroke::NONE }).min_size(egui::vec2(0.0, 26.0)));
+                        if on && moved {
+                            b.scroll_to_me(None);
+                        }
                         let b = if t.popped.is_some() { b.on_hover_text(crate::i18n::t("Đang mở trong cửa sổ riêng: bấm để hiện cửa sổ đó")) } else { b };
                         // The connection's environment: a coloured line under the tab.
                         if let Some(c) = crate::dbx::env_color(&crate::dbx::env_of(&t.conn)) {
@@ -2043,9 +2145,14 @@ impl Database {
                             close = Some(i);
                         }
                     }
+                    add_tab = kit::icon_btn(ui, p, "plus", crate::i18n::t("Tab truy vấn mới (Ctrl+T)")).clicked();
                 });
             });
         });
+        if add_tab {
+            self.new_query_here();
+            return;
+        }
         if reopen {
             self.reopen_closed(ctx);
             return;
@@ -2121,8 +2228,7 @@ impl Database {
             let title = self.tabs[i].title.clone();
             let mut back = false;
             kit::empty_state(ui, p, "external", crate::i18n::tf(format!("“{title}” đang mở trong cửa sổ riêng")), crate::i18n::t("Chạy truy vấn và sửa dữ liệu ngay trong cửa sổ đó. Đóng cửa sổ hoặc bấm Đưa về cửa sổ chính để tab quay lại đây."), |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(((ui.available_width() - 330.0) / 2.0).max(0.0));
+                kit::centered_row(ui, |ui| {
                     if kit::primary_btn(ui, p, "external", crate::i18n::t("Hiện cửa sổ")).clicked() {
                         ctx.send_viewport_cmd_to(pop_viewport(n), egui::ViewportCommand::Focus);
                     }
@@ -2194,7 +2300,7 @@ impl Database {
             engine,
             nav: NavUi::default(),
             title: format!("{} · {db}", crate::i18n::t("So sánh")),
-            kind: TabKind::Compare(Box::new(CompareView { src: (conn.to_string(), db.to_string()), dst: (conn.to_string(), String::new()), src_req: None, dst_req: None, src_tables: None, dst_tables: None, diffs: vec![], sql: String::new(), error: None, ran: None })),
+            kind: TabKind::Compare(Box::new(CompareView { src: (conn.to_string(), db.to_string()), dst: (conn.to_string(), String::new()), src_req: None, dst_req: None, src_tables: None, dst_tables: None, diffs: vec![], sql: String::new(), error: None, ran: None, src_dbs: DbPick::default(), dst_dbs: DbPick::default() })),
             error: None,
             edit: Edit::default(),
             job: None,
@@ -2253,9 +2359,12 @@ impl Database {
             ui.add_space(8.0);
             // Fields shrink with a narrow view (labels take ~120 px) instead of running off it.
             let w = (ui.available_width() - 130.0).clamp(160.0, 340.0);
-            egui::Grid::new("db-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+            fn field(text: &mut String) -> egui::TextEdit<'_> {
+                egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 30.0))
+            }
+            egui::Grid::new("db-form").num_columns(2).min_row_height(30.0).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.label(crate::i18n::t("Tên"));
-                ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(w));
+                ui.add(field(&mut f.name).desired_width(w));
                 ui.end_row();
                 ui.label(crate::i18n::t("Loại"));
                 let before = f.kind.clone();
@@ -2278,31 +2387,38 @@ impl Database {
                 ui.end_row();
                 if f.kind == "sqlite" {
                     ui.label(crate::i18n::t("Tệp"));
-                    ui.add(egui::TextEdit::singleline(&mut f.file).hint_text("D:\\data\\app.db").desired_width(w));
+                    line(ui, 30.0, |ui| {
+                        ui.add(field(&mut f.file).hint_text("D:\\data\\app.db").desired_width((w - 38.0).max(120.0)));
+                        if kit::btn(ui, p, "folder", "").on_hover_text(crate::i18n::t("Chọn tệp…")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new().set_title(crate::i18n::t("Chọn tệp…")).add_filter("SQLite", &["db", "sqlite", "sqlite3", "db3"]).add_filter("*", &["*"]).pick_file() {
+                                f.file = path.display().to_string();
+                            }
+                        }
+                    });
                     ui.end_row();
                 } else {
                     ui.label(crate::i18n::t("Máy chủ"));
-                    ui.add(egui::TextEdit::singleline(&mut f.host).desired_width(w));
+                    ui.add(field(&mut f.host).desired_width(w));
                     ui.end_row();
                     ui.label(crate::i18n::t("Cổng"));
-                    ui.add(egui::TextEdit::singleline(&mut f.port).desired_width(90.0));
+                    ui.add(field(&mut f.port).desired_width(90.0));
                     ui.end_row();
                     ui.label(crate::i18n::t("Người dùng"));
-                    ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(w));
+                    ui.add(field(&mut f.user).desired_width(w));
                     ui.end_row();
                     ui.label(crate::i18n::t("Mật khẩu"));
                     let saved = f.raw["has_password"].as_bool().unwrap_or(false);
-                    ui.add(egui::TextEdit::singleline(&mut f.password).password(true).hint_text(if saved { crate::i18n::t("đã lưu (để trống để giữ nguyên)") } else { "" }).desired_width(w));
+                    ui.add(field(&mut f.password).password(true).hint_text(if saved { crate::i18n::t("đã lưu (để trống để giữ nguyên)") } else { "" }).desired_width(w));
                     ui.end_row();
                     ui.label(crate::i18n::t("Database"));
-                    ui.add(egui::TextEdit::singleline(&mut f.database).hint_text(crate::i18n::t("không bắt buộc")).desired_width(w));
+                    ui.add(field(&mut f.database).hint_text(crate::i18n::t("không bắt buộc")).desired_width(w));
                     ui.end_row();
                     ui.label(crate::i18n::t("TLS"));
                     ui.checkbox(&mut f.tls, crate::i18n::t("Dùng TLS/SSL"));
                     ui.end_row();
                 }
                 ui.label(crate::i18n::t("Nhóm"));
-                ui.add(egui::TextEdit::singleline(&mut f.group).hint_text(crate::i18n::t("không bắt buộc")).desired_width(w));
+                ui.add(field(&mut f.group).hint_text(crate::i18n::t("không bắt buộc")).desired_width(w));
                 ui.end_row();
                 ui.label(crate::i18n::t("Môi trường"));
                 ui.horizontal(|ui| {
@@ -2357,6 +2473,10 @@ impl Database {
         }
         if cancel {
             self.form = None;
+            // Only a test is dropped; a save goes on and reports when it is done.
+            if self.form_req.as_ref().is_some_and(|(save, _)| !*save) {
+                self.form_req = None;
+            }
             return;
         }
         if save || test {
@@ -2526,7 +2646,18 @@ fn form_from(c: &Value) -> Form {
         group: s("group"),
         env: crate::dbx::env_of(&s("id")),
         test: None,
+        start: Value::Null,
     }
+}
+
+/// The form of a new connection.
+fn blank_form() -> Form {
+    Form { kind: "mysql".into(), port: "3306".into(), host: "127.0.0.1".into(), ..Default::default() }
+}
+
+/// Everything the form would save, to compare with what it held when it was opened.
+fn form_state(f: &Form) -> Value {
+    json!([form_body(f), f.port, f.env])
 }
 
 /// Why a connection form cannot be saved or tested yet (a Vietnamese source text for `i18n::t`).
@@ -2618,14 +2749,16 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let busy = t.job.is_some();
     let (edit, note, job, nav, guard) = (&mut t.edit, &mut t.note, &mut t.job, &mut t.nav, &mut t.guard);
     let engine = t.engine.clone();
+    let sql_engine = is_sql(&engine);
     let TabKind::Table { db, schema, name, view, page, page_size, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return None };
     // The page shown before this frame: a reload that would drop unsaved edits goes back to it.
     let (page_before, size_before) = (*page, *page_size);
-    ui.horizontal(|ui| {
+    let mut fetch = None;
+    line(ui, 32.0, |ui| {
         // A long name is cut so the view switch stays on screen; whole on hover.
         let full = format!("{db} › {name}");
-        let short = kit::elide(ui, &full, (ui.available_width() - 260.0).max(120.0), 15.0);
-        let r = ui.label(RichText::new(&short).family(crate::theme::semibold()).size(15.0));
+        let short = fit_text(ui, &full, (ui.available_width() - 290.0).max(90.0), &egui::FontId::new(15.0, crate::theme::semibold()));
+        let r = ui.add(egui::Label::new(RichText::new(&short).family(crate::theme::semibold()).size(15.0)).wrap_mode(egui::TextWrapMode::Extend));
         if short != full {
             r.on_hover_text(&full);
         }
@@ -2641,7 +2774,26 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 *ddl_req = Some(backend::get(ctx, &format!("strata:/connections/{}/ddl?{q}", enc(&conn))));
             }
         }
+        // Structure and DDL were read once per tab: after an ALTER they stayed out of date.
+        if *view != TableView::Data {
+            let waiting = if *view == TableView::Structure { structure_req.is_some() } else { ddl_req.is_some() };
+            if waiting {
+                kit::spinner(ui, 14.0, p.accent);
+            } else if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                fetch = Some(*view);
+            }
+        }
     });
+    if let Some(v) = fetch {
+        let structural = v == TableView::Structure;
+        let what = if structural { "describe" } else { "ddl" };
+        let r = backend::get(ctx, &format!("strata:/connections/{}/{what}?db={}&schema={}&name={}", enc(&conn), enc(db), enc(schema.as_deref().unwrap_or("")), enc(name)));
+        if structural {
+            *structure_req = Some(r);
+        } else {
+            *ddl_req = Some(r);
+        }
+    }
     ui.add_space(4.0);
     match *view {
         TableView::Data => {
@@ -2680,7 +2832,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             // A page is loading (the one shown is the previous one).
             let loading = data_req.is_some();
             let saving = job.as_ref().is_some_and(|(k, _)| *k == "save");
-            let pk = pk_of(data.as_ref(), structure.as_ref());
+            let pk = usable_pk(pk_of(data.as_ref(), structure.as_ref()), data.as_ref());
             let pk_known = !pk.is_empty() || structure.is_some();
             let col_list: Vec<(String, String)> = data
                 .as_ref()
@@ -2693,7 +2845,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             let where_id = egui::Id::NULL.with(("db-where", conn.as_str(), name.as_str()));
             // Toolbar (Navicat's data toolbar): filter, sort, add row, export, then pending edits.
             // Wraps when narrow, so Save and the pending count are never cut off.
-            ui.horizontal_wrapped(|ui| {
+            tool_row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let flabel = if filter.trim().is_empty() { crate::i18n::t("Lọc").to_string() } else { crate::i18n::tf(format!("Lọc ({})", n_filters.max(1))) };
                 if toggle_btn(ui, p, "filter", &flabel, nav.show_filter).on_hover_text(crate::i18n::t("Trình lọc (Ctrl+F)")).clicked() || ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
@@ -2713,9 +2865,11 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                 }
                 kit::tb_sep(ui, p);
-                if ui.add_enabled_ui(ncols > 0 && !busy && !loading, |ui| kit::flat_btn(ui, p, "plus", crate::i18n::t("Dòng"))).inner.on_hover_text(crate::i18n::t("Thêm dòng mới")).on_disabled_hover_text(crate::i18n::t("Chờ tải xong trang dữ liệu")).clicked() && !loading {
+                if gated(ui, ncols > 0 && !busy && !loading, crate::i18n::t("Dòng"), |ui| kit::flat_btn(ui, p, "plus", crate::i18n::t("Dòng"))).on_hover_text(crate::i18n::t("Thêm dòng mới")).on_disabled_hover_text(crate::i18n::t("Chờ tải xong trang dữ liệu")).clicked() && !loading {
                     edit.inserts.push(vec![None; ncols]);
                 }
+                let w = text_w(ui, crate::i18n::t("Xuất"), &egui::FontId::proportional(13.0)) + 46.0;
+                wrap_for(ui, w);
                 ui.add_enabled_ui(!busy, |ui| {
                     let b = kit::flat_btn(ui, p, "export", crate::i18n::t("Xuất"));
                     egui::Popup::menu(&b).show(|ui| {
@@ -2736,23 +2890,23 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     open_sql = Some((db.clone(), view_select_sql(&engine, schema.as_deref(), name, filter, sort, *page, *page_size)));
                 }
                 if pk.is_empty() && pk_known && ncols > 0 {
-                    ui.label(RichText::new(crate::i18n::t("Không có khoá chính: chỉ thêm được dòng, không sửa được")).size(12.0).color(p.fg3));
+                    note_label(ui, p, crate::i18n::t("Không có khoá chính: chỉ thêm được dòng, không sửa được"), false);
                 }
                 if pending > 0 {
                     kit::tb_sep(ui, p);
-                    ui.label(RichText::new(crate::i18n::tf(format!("{pending} thay đổi chưa lưu"))).family(crate::theme::semibold()).color(kit::warn_text(p)));
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("{pending} thay đổi chưa lưu"))).family(crate::theme::semibold()).color(kit::warn_text(p))).wrap_mode(egui::TextWrapMode::Extend));
                     let body = data.as_ref().map(|d| json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) }));
-                    if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "", crate::i18n::t("Xem SQL"))).inner.clicked() && !busy {
+                    if gated(ui, !busy, crate::i18n::t("Xem SQL"), |ui| kit::btn(ui, p, "", crate::i18n::t("Xem SQL"))).clicked() && !busy {
                         if let Some(b) = body.clone() {
                             *job = Some(("preview", backend::post(ctx, &format!("strata:/connections/{}/changes/preview", enc(&conn)), b)));
                         }
                     }
-                    if ui.add_enabled_ui(!busy, |ui| kit::primary_btn(ui, p, "save", crate::i18n::t("Lưu"))).inner.on_hover_text("Ctrl+S").clicked() && !busy || (ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) && !busy) {
+                    if gated(ui, !busy, crate::i18n::t("Lưu"), |ui| kit::primary_btn(ui, p, "save", crate::i18n::t("Lưu"))).on_hover_text("Ctrl+S").clicked() && !busy || (ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) && !busy) {
                         if let Some(b) = body {
                             post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
-                    if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "", crate::i18n::t("Bỏ thay đổi"))).inner.clicked() && !busy {
+                    if gated(ui, !busy, crate::i18n::t("Bỏ thay đổi"), |ui| kit::btn(ui, p, "", crate::i18n::t("Bỏ thay đổi"))).clicked() && !busy {
                         edit.clear();
                     }
                 }
@@ -2770,7 +2924,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                 }
                 if let Some((m, e)) = note.as_ref() {
-                    ui.label(RichText::new(m).size(12.0).color(if *e { err_col(p) } else { p.fg2 }));
+                    note_label(ui, p, m, *e);
                 }
             });
             // Filter Wizard
@@ -2793,12 +2947,12 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         }
                         let mut remove = None;
                         for (k, c) in nav.conds.iter_mut().enumerate() {
-                            ui.horizontal_wrapped(|ui| {
+                            tool_row(ui, |ui| {
                                 ui.checkbox(&mut c.on, "");
                                 if k == 0 {
-                                    ui.add_sized([62.0, 22.0], egui::Label::new(RichText::new("WHERE").monospace().color(p.accent)));
+                                    ui.add_sized([68.0, 22.0], egui::Label::new(RichText::new("WHERE").monospace().color(p.accent)));
                                 } else {
-                                    egui::ComboBox::from_id_salt(("f-join", k)).width(50.0).selected_text(if c.or { "OR" } else { "AND" }).show_ui(ui, |ui| {
+                                    egui::ComboBox::from_id_salt(("f-join", k)).width(68.0).selected_text(if c.or { "OR" } else { "AND" }).show_ui(ui, |ui| {
                                         ui.selectable_value(&mut c.or, false, "AND");
                                         ui.selectable_value(&mut c.or, true, "OR");
                                     });
@@ -2835,7 +2989,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         }
                     }
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
+                    tool_row(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if sql && !nav.raw && kit::flat_btn(ui, p, "plus", crate::i18n::t("Thêm điều kiện")).clicked() {
                             nav.conds.push(Cond { on: true, col: col_list.first().map(|c| c.0.clone()).unwrap_or_default(), ..Default::default() });
@@ -2855,15 +3009,15 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                                 nav.raw = raw;
                             }
                         }
-                        if sql && !nav.raw {
-                            let w = build_where(&engine, &nav.conds);
-                            if !w.is_empty() {
-                                // One line, cut at the panel's edge; the whole clause on hover.
-                                let full = format!("WHERE {w}");
-                                ui.add(egui::Label::new(RichText::new(&full).monospace().size(11.5).color(p.fg3)).truncate()).on_hover_text(full);
-                            }
-                        }
                     });
+                    if sql && !nav.raw {
+                        let w = build_where(&engine, &nav.conds);
+                        if !w.is_empty() {
+                            // A line of its own, cut at the panel's edge; the whole clause on hover.
+                            let full = format!("WHERE {w}");
+                            ui.add(egui::Label::new(RichText::new(&full).monospace().size(11.5).color(p.fg2)).truncate()).on_hover_text(full);
+                        }
+                    }
                 });
                 if clear {
                     nav.conds.clear();
@@ -2889,8 +3043,8 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     let n = nav.sorts.len();
                     let mut swap = None;
                     for (k, (col, desc)) in nav.sorts.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([62.0, 22.0], egui::Label::new(RichText::new(if k == 0 { "ORDER BY" } else { crate::i18n::t("rồi") }).monospace().color(p.accent)));
+                        line(ui, 30.0, |ui| {
+                            ui.add_sized([68.0, 22.0], egui::Label::new(RichText::new(if k == 0 { "ORDER BY" } else { crate::i18n::t("rồi") }).monospace().color(p.accent)));
                             egui::ComboBox::from_id_salt(("s-col", k)).width(170.0).selected_text(col.as_str()).height(360.0).show_ui(ui, |ui| {
                                 for (c, _) in &col_list {
                                     ui.selectable_value(col, c.clone(), c);
@@ -3007,14 +3161,16 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     if kit::icon_btn(ui, p, "plus", crate::i18n::t("Thêm dòng")).clicked() && ncols > 0 && !busy && !loading {
                         edit.inserts.push(vec![None; ncols]);
                     }
-                    if kit::icon_btn(ui, p, "check", crate::i18n::t("Lưu thay đổi (Ctrl+S)")).clicked() && pending > 0 && !busy {
+                    let can_save = pending > 0 && !busy;
+                    let none = crate::i18n::t("Không có thay đổi nào chưa lưu");
+                    if ui.add_enabled_ui(can_save, |ui| kit::icon_btn(ui, p, "check", crate::i18n::t("Lưu thay đổi (Ctrl+S)"))).inner.on_disabled_hover_text(none).clicked() && can_save {
                         if let Some(d) = data.as_ref() {
                             let b = json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) });
                             post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
                     // Not while a save is on its way: its answer clears the edits and reloads.
-                    if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi")).clicked() && pending > 0 && !busy {
+                    if ui.add_enabled_ui(can_save, |ui| kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi"))).inner.on_disabled_hover_text(none).clicked() && can_save {
                         edit.clear();
                     }
                     if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
@@ -3030,14 +3186,13 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     let st = r["statement"].as_str().unwrap_or("").lines().next().unwrap_or("").to_string();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        if let Some(t) = total {
-                            ui.label(RichText::new(crate::i18n::tf(format!("{t} bản ghi"))).size(12.0).color(p.fg2));
-                        }
-                        // Which rows of the table this page holds, as "201–400".
+                        // Which rows of the table this page holds, then how many there are:
+                        // "201–400 · 500 rows". One label: as two they ran into each other.
                         let on_page = r["rows"].as_array().map_or(0, Vec::len);
-                        if let Some((a, b)) = page_rows(*page, *page_size, on_page) {
-                            ui.label(RichText::new(format!("{a}–{b}")).size(12.0).monospace().color(p.fg2));
-                        }
+                        let range = page_rows(*page, *page_size, on_page).map(|(a, b)| format!("{a}–{b}"));
+                        let count = total.map(|t| crate::i18n::tf(format!("{t} bản ghi")));
+                        let text = [range, count].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
                         ui.add_space(10.0);
                         // Rows per page, as TablePlus / HeidiSQL let you pick.
                         let mut size = *page_size;
@@ -3059,13 +3214,13 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         ui.add_space(6.0);
                         let last = pages.map(|x| x - 1);
                         let can_next = pages.is_none_or(|x| *page + 1 < x);
-                        if kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối")).clicked() && can_next {
+                        if ui.add_enabled_ui(can_next && last.is_some(), |ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).inner.clicked() && can_next {
                             if let Some(l) = last {
                                 *page = l;
                                 reload = true;
                             }
                         }
-                        if kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau")).clicked() && can_next {
+                        if ui.add_enabled_ui(can_next, |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).inner.clicked() && can_next {
                             *page += 1;
                             reload = true;
                         }
@@ -3080,15 +3235,19 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                             *page = pg.saturating_sub(1);
                             reload = true;
                         }
-                        if kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước")).clicked() && *page > 0 {
+                        if ui.add_enabled_ui(*page > 0, |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).inner.clicked() && *page > 0 {
                             *page -= 1;
                             reload = true;
                         }
-                        if kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu")).clicked() && *page > 0 {
+                        if ui.add_enabled_ui(*page > 0, |ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).inner.clicked() && *page > 0 {
                             *page = 0;
                             reload = true;
                         }
-                        ui.add(egui::Label::new(RichText::new(st).monospace().size(11.0).color(p.fg3)).truncate());
+                        // Left out when only a few letters of it would fit; the whole of it on hover.
+                        if ui.available_width() > 130.0 && !st.is_empty() {
+                            ui.add_space(6.0);
+                            ui.add(egui::Label::new(RichText::new(&st).monospace().size(11.0).color(p.fg3)).truncate()).on_hover_text(&st);
+                        }
                     });
                 });
             }
@@ -3115,16 +3274,27 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
                 *ddl_req = Some(backend::get(ctx, &format!("strata:/connections/{}/ddl?{q}", enc(&conn))));
             }
-            if let Some(d) = ddl.as_mut() {
-                egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(d).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+            if let Some(d) = ddl.as_ref().filter(|_| ddl_req.is_none()) {
+                line(ui, 30.0, |ui| {
+                    if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép DDL")).clicked() {
+                        ctx.copy_text(d.clone());
+                        kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép DDL"));
+                    }
+                    if sql_engine && kit::btn(ui, p, "file", crate::i18n::t("Mở trong tab Query")).on_hover_text(crate::i18n::t("Mở trong tab truy vấn mới, chưa chạy")).clicked() {
+                        open_sql = Some((db.clone(), d.clone()));
+                    }
+                });
+                ui.add_space(4.0);
+                // Read only (selectable): text typed here went nowhere.
+                egui::ScrollArea::vertical().id_salt("ddl").auto_shrink(false).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut d.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                 });
             }
         }
     }
     if let Some(list) = t.edit.preview.clone() {
         let m = egui::Modal::new(egui::Id::NULL.with("db-preview")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
-            ui.set_width(640.0);
+            ui.set_width(modal_w(ctx, 640.0));
             ui.label(RichText::new(crate::i18n::t("SQL sẽ chạy khi Lưu")).family(crate::theme::semibold()).size(16.0));
             ui.add_space(8.0);
             let joined: String = list.iter().map(|x| format!("{};", x.trim_end().trim_end_matches(';'))).collect::<Vec<_>>().join("\n");
@@ -3134,10 +3304,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button(crate::i18n::t("Sao chép")).clicked() {
+                if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép")).clicked() {
                     ui.ctx().copy_text(joined.clone());
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.button(crate::i18n::t("Đóng")).clicked()).inner
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| kit::btn(ui, p, "", crate::i18n::t("Đóng")).clicked()).inner
             })
             .inner
         });
@@ -3214,7 +3384,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
         });
     };
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        line(ui, 30.0, |ui| {
             title(ui, crate::i18n::t("Cột"), cols.len());
             // Narrow: icon buttons, so they do not run over the title.
             let narrow = ui.available_width() < 700.0;
@@ -3233,7 +3403,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
                     ui.ctx().copy_text(ident_list(engine, &names));
                     kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép {} cột", names.len())));
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(crate::i18n::t("Lọc cột theo tên hoặc kiểu…")).desired_width(if narrow { 150.0 } else { 220.0 }).min_size(egui::vec2(0.0, 30.0)));
+                let r = ui.add(egui::TextEdit::singleline(&mut q).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Lọc cột theo tên hoặc kiểu…")).desired_width(if narrow { 150.0 } else { 220.0 }).min_size(egui::vec2(0.0, 30.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     q.clear();
                 }
@@ -3302,9 +3472,15 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
         let card = |ui: &mut egui::Ui, tag: &str, tag_col: Color32, name: &str, what: String, ddl: String| {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                line(ui, 28.0, |ui| {
                     ui.label(RichText::new(format!(" {tag} ")).size(10.5).family(crate::theme::bold()).color(Color32::WHITE).background_color(tag_col));
-                    ui.label(RichText::new(if name.is_empty() { crate::i18n::t("(không tên)") } else { name }).family(crate::theme::semibold()));
+                    // Cut before the copy button at the right; whole on hover.
+                    let full = if name.is_empty() { crate::i18n::t("(không tên)") } else { name };
+                    let short = fit_text(ui, full, (ui.available_width() - 40.0).max(40.0), &egui::FontId::new(13.0, crate::theme::semibold()));
+                    let r = ui.label(RichText::new(&short).size(13.0).family(crate::theme::semibold()));
+                    if short != full {
+                        r.on_hover_text(full);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép DDL")).on_hover_ui(|ui| {
                             ui.label(RichText::new(&ddl).monospace().size(12.0));
@@ -3319,7 +3495,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
             ui.add_space(6.0);
         };
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        line(ui, 30.0, |ui| {
             title(ui, crate::i18n::t("Chỉ mục"), idx.len());
             if !idx.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3339,7 +3515,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
             card(ui, tag, col, i["name"].as_str().unwrap_or(""), format!("({})", list.join(", ")), crate::dbx::index_ddl(engine, schema, table, i));
         }
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        line(ui, 30.0, |ui| {
             title(ui, crate::i18n::t("Khoá ngoại"), fks.len());
             if !fks.is_empty() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3398,7 +3574,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let running_write = x.ran.as_ref().is_some_and(|(_, q)| crate::dbx::is_write(q, &engine));
     let mut cancel_run = false;
     // Wraps in a narrow tab (a popped-out window, a wide tree) instead of cutting off the right end.
-    ui.horizontal_wrapped(|ui| {
+    tool_row(ui, |ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let can = req.is_none() && guard.is_none() && !sql.trim().is_empty();
         if prod {
@@ -3407,7 +3583,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         if ui.add_enabled(can, kit::primary(format!("▶  {}", crate::i18n::t("Chạy")), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(crate::i18n::t("Chạy đoạn đang chọn, hoặc câu lệnh tại con trỏ (Ctrl+Enter)")).clicked() {
             run = Some(false);
         }
-        if ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "play", crate::i18n::t("Chạy tất cả"))).inner.on_hover_text(crate::i18n::t("Chạy cả script, từng câu lệnh một: mỗi câu một tab kết quả, dừng ở lỗi đầu tiên (Ctrl+Shift+Enter)")).clicked() && can {
+        if gated(ui, can, crate::i18n::t("Chạy tất cả"), |ui| kit::btn(ui, p, "play", crate::i18n::t("Chạy tất cả"))).on_hover_text(crate::i18n::t("Chạy cả script, từng câu lệnh một: mỗi câu một tab kết quả, dừng ở lỗi đầu tiên (Ctrl+Shift+Enter)")).clicked() && can {
             run = Some(true);
         }
         // A script running: which statement, and a way to stop after it.
@@ -3417,10 +3593,10 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 b.stop();
             }
         }
-        if crate::dbx::explain_sql(&engine, "x").is_some() && ui.add_enabled_ui(can && x.plan_req.is_none(), |ui| kit::btn(ui, p, "table", crate::i18n::t("Kế hoạch"))).inner.on_hover_text(crate::i18n::t("Kế hoạch thực thi dạng cây (Ctrl+E)")).clicked() && can && x.plan_req.is_none() {
+        if crate::dbx::explain_sql(&engine, "x").is_some() && gated(ui, can && x.plan_req.is_none(), crate::i18n::t("Kế hoạch"), |ui| kit::btn(ui, p, "table", crate::i18n::t("Kế hoạch"))).on_hover_text(crate::i18n::t("Kế hoạch thực thi dạng cây (Ctrl+E)")).clicked() && can && x.plan_req.is_none() {
             explain = true;
         }
-        if is_sql(&engine) && ui.add_enabled_ui(!sql.trim().is_empty(), |ui| kit::btn(ui, p, "brackets", crate::i18n::t("Định dạng"))).inner.on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() && !sql.trim().is_empty() {
+        if is_sql(&engine) && gated(ui, !sql.trim().is_empty(), crate::i18n::t("Định dạng"), |ui| kit::btn(ui, p, "brackets", crate::i18n::t("Định dạng"))).on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() && !sql.trim().is_empty() {
             *sql = crate::dbx::format_sql(sql);
         }
         if is_sql(&engine) {
@@ -3620,9 +3796,15 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             }
         });
         kit::tb_sep(ui, p);
+        // The label, the box and its list stay together on one row.
+        let w = text_w(ui, crate::i18n::t("Database:"), &egui::FontId::proportional(13.0)) + 160.0 + 30.0 + 16.0;
+        wrap_for(ui, w);
         ui.label(RichText::new(crate::i18n::t("Database:")).color(p.fg2));
         let mut d = db.clone().unwrap_or_default();
-        ui.add(egui::TextEdit::singleline(&mut d).hint_text(crate::i18n::t("mặc định")).desired_width(160.0).min_size(egui::vec2(0.0, 30.0)));
+        ui.add(egui::TextEdit::singleline(&mut d).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("mặc định")).desired_width(160.0).min_size(egui::vec2(0.0, 30.0)));
+        if let Some(n) = x.dbs.ui(ui, p, ctx, &conn, d.trim()) {
+            d = n;
+        }
         *db = if d.trim().is_empty() { None } else { Some(d) };
         if req.is_some() && x.batch.is_none() {
             kit::spinner(ui, 14.0, p.accent);
@@ -3634,6 +3816,8 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         if let Some(r) = results {
             let set = r["results"].as_array().and_then(|a| a.get((*result_idx).min(a.len().saturating_sub(1)))).cloned();
             if let Some(set) = set.filter(|s| s["columns"].as_array().is_some_and(|c| !c.is_empty())) {
+                let w = text_w(ui, crate::i18n::t("Xuất"), &egui::FontId::proportional(13.0)) + 50.0;
+                wrap_for(ui, w);
                 ui.add_enabled_ui(t.job.is_none(), |ui| {
                     let b = kit::btn(ui, p, "export", crate::i18n::t("Xuất")).on_hover_text(crate::i18n::t("Lưu kết quả đang xem (đã lọc, sắp xếp) ra file"));
                     egui::Popup::menu(&b).show(|ui| {
@@ -3659,7 +3843,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             }
         }
         if let Some((m, e)) = t.note.as_ref() {
-            ui.label(RichText::new(m).size(12.0).color(if *e { err_col(p) } else { p.fg2 }));
+            note_label(ui, p, m, *e);
         }
     });
     if cancel_run {
@@ -3919,7 +4103,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         x.view = Some((key, Value::Object(v)));
     }
     let shown_n = if local { x.view.as_ref().and_then(|(_, v)| v["rows"].as_array()).map_or(0, Vec::len) } else { total };
-    ui.horizontal(|ui| {
+    line(ui, 30.0, |ui| {
         if let Some(m) = set["message"].as_str() {
             ui.label(RichText::new(m).color(p.fg2));
         }
@@ -3944,7 +4128,9 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
                     ui.ctx().memory_mut(|m| m.request_focus(find_id));
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut x.find).id(find_id).hint_text(crate::i18n::t("Lọc dòng… (Ctrl+F)")).desired_width(200.0).min_size(egui::vec2(0.0, 30.0)));
+                // Narrower when the counts and "Clear sort" leave less room.
+                let w = (ui.available_width() - if x.sort.is_empty() { 4.0 } else { 130.0 }).clamp(90.0, 200.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut x.find).align(egui::Align2::LEFT_CENTER).id(find_id).hint_text(crate::i18n::t("Lọc dòng… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     x.find.clear();
                 }
@@ -4541,7 +4727,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                     ui.vertical_centered(|ui| ui.label(RichText::new(crate::i18n::t("Chọn một ô để xem cả dòng ở đây")).color(p.fg3)));
                     return;
                 }
-                ui.add(egui::TextEdit::singleline(&mut s.form_q).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
+                ui.add(egui::TextEdit::singleline(&mut s.form_q).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
                 ui.add_space(4.0);
                 let q = s.form_q.trim().to_lowercase();
                 let r = s.cur.0;
@@ -4650,7 +4836,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
         h.finish()
     };
     egui::ScrollArea::horizontal().id_salt(("grid-h", id)).auto_shrink(false).show(ui, |ui| {
-        let mut tb = TableBuilder::new(ui).id_salt(("grid", id, cols_key, s.fit)).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
+        let mut tb = TableBuilder::new(ui).id_salt(("grid", id, cols_key, s.fit)).min_scrolled_height(60.0).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
         for w in &widths {
             tb = tb.column(Column::initial(*w).at_least(40.0).clip(true));
         }
@@ -5029,7 +5215,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
         };
         let mut keep = true;
         let m = egui::Modal::new(sel_id.with("view")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(16)).show(ui.ctx(), |ui| {
-            ui.set_width(720.0);
+            ui.set_width(modal_w(ui.ctx(), 720.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&cols[c]).family(crate::theme::semibold()).size(15.0));
                 let what = if ty.is_empty() { crate::i18n::tf(format!("dòng {}", r + 1)) } else { format!("{ty} · {}", crate::i18n::tf(format!("dòng {}", r + 1))) };
@@ -5056,25 +5242,25 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             ui.horizontal(|ui| {
                 ui.label(RichText::new(count).size(11.5).color(p.fg3));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(crate::i18n::t("Đóng")).clicked() {
+                    if kit::btn(ui, p, "", crate::i18n::t("Đóng")).clicked() {
                         keep = false;
                     }
                     if can {
-                        if ui.add(kit::primary(crate::i18n::t("Áp dụng"), p)).on_hover_text(crate::i18n::t("Đưa giá trị vào ô; Lưu mới ghi vào bảng")).clicked() {
+                        if kit::primary_btn(ui, p, "check", crate::i18n::t("Áp dụng")).on_hover_text(crate::i18n::t("Đưa giá trị vào ô; Lưu mới ghi vào bảng")).clicked() {
                             commit = Some((r, c, parse_val(&text, &ty, Some(&loaded))));
                             keep = false;
                         }
-                        if ui.button(crate::i18n::t("Đặt NULL")).clicked() {
+                        if kit::btn(ui, p, "", crate::i18n::t("Đặt NULL")).clicked() {
                             commit = Some((r, c, Value::Null));
                             keep = false;
                         }
                     }
-                    if ui.button(crate::i18n::t("Sao chép")).clicked() {
+                    if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép")).clicked() {
                         ui.ctx().copy_text(if can { text.clone() } else { shown.clone() });
                     }
                     if let Some(j) = &json {
                         if can {
-                            if ui.button(crate::i18n::t("Định dạng JSON")).clicked() {
+                            if kit::btn(ui, p, "", crate::i18n::t("Định dạng JSON")).clicked() {
                                 if let Ok(t) = serde_json::to_string_pretty(j) {
                                     text = t;
                                 }
@@ -5133,7 +5319,7 @@ fn conn_title(kind: &str, name: &str, p: &Palette, q: &str) -> egui::text::Layou
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     // Monospace and padded to 4 letters, so every badge has the same width and the names line up.
-    let badge = TextFormat { font_id: egui::FontId::monospace(10.5), color: Color32::WHITE, background: kind_color(kind), ..Default::default() };
+    let badge = TextFormat { font_id: egui::FontId::monospace(10.5), color: Color32::WHITE, background: kind_color(kind), valign: egui::Align::Center, ..Default::default() };
     let abbr = kind_abbr(kind);
     let pad = 4usize.saturating_sub(abbr.chars().count());
     job.append(&format!(" {}{abbr}{} ", " ".repeat(pad / 2), " ".repeat(pad - pad / 2)), 0.0, badge);
@@ -5233,10 +5419,203 @@ fn history_clear() {
 }
 
 /// "Welcome to Strata DB Studio" with the product name in Strata's purple-blue.
-fn welcome_title(p: &Palette) -> egui::text::LayoutJob {
+/// The view with no tab open: what the tool does, its first actions and three feature cards.
+/// Scrolls when the window is too short, keeps 24 px free at both sides, and sits a little above
+/// the middle (its height is remembered from the last time it was drawn).
+fn welcome_ui(ui: &mut egui::Ui, p: &Palette, actions: impl FnOnce(&mut egui::Ui)) {
+    let view_h = ui.available_height();
+    egui::ScrollArea::vertical().id_salt("db-welcome").auto_shrink(false).show(ui, |ui| {
+        let hid = egui::Id::NULL.with("db-welcome-h");
+        let last: Option<f32> = ui.data(|d| d.get_temp(hid));
+        let w = (ui.available_width() - 48.0).clamp(160.0, 680.0);
+        ui.add_space(last.map_or(16.0, |h| ((view_h - h) * 0.42).max(16.0)));
+        let top = ui.cursor().top();
+        let area = egui::Rect::from_min_size(egui::pos2(ui.max_rect().center().x - w / 2.0, top), egui::vec2(w, 2000.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(60.0, 60.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 14.0, p.bg2);
+            crate::icons::paint(ui, r, "database", 30.0, p.accent);
+            ui.add_space(12.0);
+            // Smaller in a narrow view, so the title stays on one line.
+            ui.label(welcome_title(p, if w < 600.0 { 24.0 } else { 30.0 }));
+            ui.add_space(4.0);
+            ui.label(RichText::new(crate::i18n::t("MySQL, PostgreSQL, SQLite, MongoDB, Redis và Elasticsearch. Mở một bảng từ cây bên trái, hoặc bắt đầu một truy vấn.")).color(p.fg2));
+            ui.add_space(12.0);
+            actions(ui);
+            ui.add_space(18.0);
+            feature_cards(ui, p, w);
+            ui.add_space(8.0);
+        });
+        let h = ui.cursor().top() - top;
+        if last.is_none_or(|l| (l - h).abs() > 0.5) {
+            ui.data_mut(|d| d.insert_temp(hid, h));
+            ui.ctx().request_discard("db welcome measured its height");
+        }
+    });
+}
+
+/// Three cards of the same height: side by side when there is room, else one under the other.
+fn feature_cards(ui: &mut egui::Ui, p: &Palette, width: f32) {
+    const CARDS: [(&str, &str); 3] = [
+        ("Trình soạn truy vấn", "Ctrl+Enter chạy câu lệnh tại con trỏ, Ctrl+Shift+Enter chạy cả script."),
+        ("Lưới dữ liệu", "Sửa ô, thêm và xoá dòng, sao chép ô dạng CSV / JSON / INSERT, xuất bảng. Ctrl+C sao chép, Ctrl+Shift+C sao chép kèm tiêu đề, F2 sửa ô."),
+        ("Cấu trúc", "Cột, khoá và index của từng bảng, cùng DDL."),
+    ];
+    let cols = if width >= 600.0 { CARDS.len() } else { 1 };
+    // Tighter when stacked, so the whole view fits the smallest window (900x600) without scrolling.
+    let (gap, pad) = if cols > 1 { (12.0, 14.0) } else { (8.0, 10.0) };
+    let rows = CARDS.len().div_ceil(cols);
+    let w = (width - gap * (cols - 1) as f32) / cols as f32;
+    let texts: Vec<_> = CARDS
+        .iter()
+        .map(|(t, d)| {
+            let pt = ui.painter();
+            let title = pt.layout(crate::i18n::t(t).to_string(), egui::FontId::new(13.0, crate::theme::semibold()), p.fg, w - 2.0 * pad);
+            // fg2: fg3 is too faint on the grey card.
+            let body = pt.layout(crate::i18n::t(d).to_string(), egui::FontId::proportional(12.0), p.fg2, w - 2.0 * pad);
+            (title, body)
+        })
+        .collect();
+    let h = texts.iter().map(|(t, d)| t.size().y + 4.0 + d.size().y).fold(0.0, f32::max) + 2.0 * pad;
+    let (area, _) = ui.allocate_exact_size(egui::vec2(width, h * rows as f32 + gap * (rows - 1) as f32), egui::Sense::hover());
+    for (k, (t, d)) in texts.into_iter().enumerate() {
+        let min = area.min + egui::vec2((k % cols) as f32 * (w + gap), (k / cols) as f32 * (h + gap));
+        ui.painter().rect(egui::Rect::from_min_size(min, egui::vec2(w, h)), 8.0, p.bg2, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        let at = min + egui::vec2(pad, pad);
+        let below = at + egui::vec2(0.0, t.size().y + 4.0);
+        ui.painter().galley(at, t, p.fg);
+        ui.painter().galley(below, d, p.fg2);
+    }
+}
+
+/// Where the header's search box goes between `lo` and `hi`: (left, width), centred on `center`
+/// while a box of 220 px or more fits there, else filling the room (at most `max`). None when
+/// there is too little room (the tree has the same search).
+fn header_box(lo: f32, hi: f32, center: f32, max: f32) -> Option<(f32, f32)> {
+    let room = hi - lo;
+    if room < 140.0 {
+        return None;
+    }
+    let sym = 2.0 * (center - lo).min(hi - center);
+    let w = if sym >= 220.0 { sym.min(max) } else { room.min(max) };
+    Some(((center - w / 2.0).min(hi - w).max(lo), w))
+}
+
+/// The width of one line of text.
+fn text_w(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x)
+}
+
+/// Text cut with "…" to `width`, measured in its real font (kit::elide measures the regular one,
+/// narrower than the semibold used for names).
+fn fit_text(ui: &egui::Ui, text: &str, width: f32, font: &egui::FontId) -> String {
+    if text_w(ui, text, font) <= width { text.to_string() } else { kit::elide_with(text, width, |t| text_w(ui, t, font)) }
+}
+
+/// A row `h` tall from the start: what it holds is centred in that height. A plain
+/// `ui.horizontal` starts lower than the 30 px controls, so labels before them sat too high.
+fn line<R>(ui: &mut egui::Ui, h: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), egui::Layout::left_to_right(egui::Align::Center), add).inner
+}
+
+/// A toolbar: rows 30 px tall that wrap in a narrow view.
+fn tool_row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), add).inner
+}
+
+/// Goes to the next row of a `tool_row` when `w` does not fit in this one. Needed before a nested
+/// Ui (`add_enabled_ui`, a group): egui wraps widgets, not those, and one running past the edge
+/// made everything under the toolbar wider than the view.
+fn wrap_for(ui: &mut egui::Ui, w: f32) {
+    if ui.cursor().left() > ui.max_rect().left() + 0.5 && ui.available_size_before_wrap().x < w {
+        ui.end_row();
+        ui.set_row_height(30.0);
+    }
+}
+
+/// A toolbar button that can be disabled, wrapped as one piece (see `wrap_for`).
+fn gated(ui: &mut egui::Ui, on: bool, label: &str, add: impl FnOnce(&mut egui::Ui) -> egui::Response) -> egui::Response {
+    let w = text_w(ui, label, &egui::FontId::proportional(13.0)) + 50.0;
+    wrap_for(ui, w);
+    ui.add_enabled_ui(on, add).inner
+}
+
+/// The last message of a tab, in its toolbar: on one row when it fits in one.
+fn note_label(ui: &mut egui::Ui, p: &Palette, text: &str, bad: bool) {
+    let w = text_w(ui, text, &egui::FontId::proportional(12.0)).min(ui.max_rect().width());
+    wrap_for(ui, w);
+    ui.label(RichText::new(text).size(12.0).color(if bad { err_col(p) } else { p.fg2 }));
+}
+
+/// The width of a dialog: `w`, or less in a small window.
+fn modal_w(ctx: &egui::Context, w: f32) -> f32 {
+    w.min(ctx.content_rect().width() - 72.0).max(240.0)
+}
+
+/// A button listing a connection's databases, next to a box where the name can also be typed.
+/// The list is asked for each time the menu opens, so it is never out of date.
+#[derive(Default)]
+struct DbPick {
+    open: bool,
+    req: Option<Pending>,
+    list: Vec<String>,
+    err: Option<String>,
+}
+
+impl DbPick {
+    /// Draws the button; the name picked.
+    fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, conn: &str, cur: &str) -> Option<String> {
+        if let Some(r) = self.req.as_ref().and_then(Pending::poll) {
+            self.req = None;
+            match r {
+                Ok(v) => self.list = v.as_array().into_iter().flatten().filter_map(|d| d["name"].as_str().map(str::to_string)).collect(),
+                Err(e) => self.err = Some(e),
+            }
+        }
+        let b = kit::btn(ui, p, "chevron-down", "").on_hover_text(crate::i18n::t("Chọn database"));
+        let mut pick = None;
+        let mut drawn = false;
+        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            drawn = true;
+            if !self.open {
+                self.open = true;
+                self.list.clear();
+                self.err = None;
+                self.req = Some(backend::get(ctx, &format!("strata:/connections/{}/databases", enc(conn))));
+            }
+            ui.set_min_width(200.0);
+            ui.set_max_width(360.0);
+            if self.req.is_some() {
+                ui.horizontal(|ui| {
+                    kit::spinner(ui, 12.0, p.accent);
+                    ui.label(RichText::new(crate::i18n::t("Đang tải…")).size(12.0).color(p.fg2));
+                });
+            } else if let Some(e) = &self.err {
+                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(err_col(p))).wrap());
+            } else if self.list.is_empty() {
+                ui.label(RichText::new(crate::i18n::t("Không có database nào")).color(p.fg3));
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for n in &self.list {
+                    if ui.selectable_label(n == cur, n).clicked() {
+                        pick = Some(n.clone());
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if !drawn && self.open {
+            self.open = false;
+            self.req = None;
+        }
+        pick
+    }
+}
+
+fn welcome_title(p: &Palette, size: f32) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
-    let font = egui::FontId::new(30.0, crate::theme::bold());
+    let font = egui::FontId::new(size, crate::theme::bold());
     job.append(crate::i18n::t("Chào mừng đến với "), 0.0, TextFormat { font_id: font.clone(), color: p.fg, ..Default::default() });
     // Large text needs 3:1: on light themes the brand colours are darkened just enough.
     let brand = |c: Color32| crate::theme::readable(c, p.bg, p.fg, 3.0);
@@ -5291,13 +5670,14 @@ fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
         }
     }
     let mut save = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{} › ER", v.db)).family(crate::theme::semibold()).size(15.0));
+    // Wraps when narrow: the buttons ran past the edge, and the diagram was fitted to that wider room.
+    tool_row(ui, |ui| {
+        ui.add(egui::Label::new(RichText::new(format!("{} › ER", v.db)).family(crate::theme::semibold()).size(15.0)).wrap_mode(egui::TextWrapMode::Extend));
         if v.tables > 0 {
             kit::badge(ui, p, &format!("{} {}", v.tables, crate::i18n::t("bảng")));
         }
         ui.add_space(8.0);
-        let r = ui.add(egui::TextEdit::singleline(&mut v.filter).hint_text(crate::i18n::t("Lọc bảng: orders, user…")).desired_width(200.0));
+        let r = ui.add(egui::TextEdit::singleline(&mut v.filter).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Lọc bảng: orders, user…")).desired_width(200.0).min_size(egui::vec2(0.0, 30.0)));
         if r.changed() {
             let (sub, _) = crate::dbx::er_subset(&v.all, &v.filter, ER_MAX);
             v.shown = sub.len();
@@ -5315,22 +5695,19 @@ fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
         if kit::icon_btn(ui, p, "plus", crate::i18n::t("Phóng to")).clicked() {
             v.zoom = (v.zoom * 1.25).min(4.0);
         }
-        if ui.button("100%").clicked() {
+        if kit::btn(ui, p, "", "100%").clicked() {
             v.zoom = 1.0;
         }
-        if ui.button(crate::i18n::t("Vừa khung")).clicked() {
+        if kit::btn(ui, p, "", crate::i18n::t("Vừa khung")).clicked() {
             v.fit = true;
             v.drawn = None;
         }
         kit::tb_sep(ui, p);
-        if ui.add_enabled(!v.text.is_empty(), egui::Button::new(crate::i18n::t("Sao chép Mermaid"))).on_hover_text(crate::i18n::t("Dán vào tab Mermaid để sửa")).clicked() {
+        if gated(ui, !v.text.is_empty(), crate::i18n::t("Sao chép Mermaid"), |ui| kit::btn(ui, p, "copy", crate::i18n::t("Sao chép Mermaid"))).on_hover_text(crate::i18n::t("Dán vào tab Mermaid để sửa")).clicked() {
             ctx.copy_text(v.text.clone());
             kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã sao chép mã Mermaid"));
         }
-        save = ui.add_enabled(!v.text.is_empty(), egui::Button::new(crate::i18n::t("Lưu PNG…"))).clicked();
-        if v.req.is_some() {
-            ui.spinner();
-        }
+        save = gated(ui, !v.text.is_empty(), crate::i18n::t("Lưu PNG…"), |ui| kit::btn(ui, p, "save", crate::i18n::t("Lưu PNG…"))).clicked();
     });
     ui.add_space(6.0);
     if let Some(e) = v.error.clone() {
@@ -5350,6 +5727,11 @@ fn er_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut ErView) {
     }
     if v.tables == 0 {
         kit::empty_state(ui, p, "table", crate::i18n::t("Không có bảng"), crate::i18n::t("Database này chưa có bảng nào."), |_| {});
+        return;
+    }
+    if v.shown == 0 {
+        // Else an empty frame with only the database name in it.
+        kit::empty_state(ui, p, "search", crate::i18n::t("Không có gì khớp."), "", |_| {});
         return;
     }
     // Rasterise at 2× the zoom (sharp on HiDPI); redraw when the zoom or theme changes.
@@ -5434,8 +5816,8 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
     }
     ui.label(RichText::new(crate::i18n::t("So sánh schema")).family(crate::theme::semibold()).size(15.0));
     ui.add_space(6.0);
-    let pick = |ui: &mut egui::Ui, label: &'static str, sel: &mut (String, String), id: &str| {
-        ui.horizontal(|ui| {
+    let pick = |ui: &mut egui::Ui, label: &'static str, sel: &mut (String, String), dbs: &mut DbPick, id: &str| {
+        tool_row(ui, |ui| {
             ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(crate::i18n::t(label)).color(p.fg2)));
             let name = conns.iter().find(|c| c.0 == sel.0).map(|c| c.1.clone()).unwrap_or_default();
             egui::ComboBox::from_id_salt(id).selected_text(name).width(220.0).show_ui(ui, |ui| {
@@ -5443,15 +5825,19 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
                     ui.selectable_value(&mut sel.0, cid.clone(), cname);
                 }
             });
-            ui.add(egui::TextEdit::singleline(&mut sel.1).hint_text("database").desired_width(180.0));
+            wrap_for(ui, 180.0 + 30.0 + 12.0);
+            ui.add(egui::TextEdit::singleline(&mut sel.1).align(egui::Align2::LEFT_CENTER).hint_text("database").desired_width(180.0).min_size(egui::vec2(0.0, 30.0)));
+            if let Some(n) = dbs.ui(ui, p, ctx, &sel.0, sel.1.trim()) {
+                sel.1 = n;
+            }
         });
     };
-    pick(ui, "Nguồn", &mut v.src, "cmp-src");
-    pick(ui, "Đích", &mut v.dst, "cmp-dst");
+    pick(ui, "Nguồn", &mut v.src, &mut v.src_dbs, "cmp-src");
+    pick(ui, "Đích", &mut v.dst, &mut v.dst_dbs, "cmp-dst");
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let can = !v.src.1.trim().is_empty() && !v.dst.1.trim().is_empty() && v.src_req.is_none() && v.dst_req.is_none();
-        if ui.add_enabled(can, kit::primary(crate::i18n::t("So sánh"), p)).clicked() {
+        if ui.add_enabled_ui(can, |ui| kit::primary_btn(ui, p, "", crate::i18n::t("So sánh"))).inner.clicked() && can {
             v.error = None;
             v.diffs.clear();
             v.sql.clear();
@@ -5461,7 +5847,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
             v.src_req = Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(&v.src.0), enc(v.src.1.trim()))));
             v.dst_req = Some(backend::get(ctx, &format!("strata:/connections/{}/er?db={}", enc(&v.dst.0), enc(v.dst.1.trim()))));
         }
-        if ui.button("⇅").on_hover_text(crate::i18n::t("Đổi nguồn và đích")).clicked() {
+        if kit::btn(ui, p, "swap", "").on_hover_text(crate::i18n::t("Đổi nguồn và đích")).clicked() {
             std::mem::swap(&mut v.src, &mut v.dst);
         }
     });
@@ -5501,19 +5887,20 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
                     Diff::ColumnExtra(t, c) => ("−", red_c, format!("{t}.{c}  — {}", crate::i18n::t("cột chỉ có ở đích"))),
                     Diff::TypeDiffers(t, c, a, b) => ("~", amber, format!("{t}.{c}: {b} → {a}")),
                 };
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.label(RichText::new(sign).monospace().strong().color(col));
-                    ui.label(RichText::new(text).monospace().size(12.5));
+                    // Wraps under itself, in the column beside its sign.
+                    ui.vertical(|ui| ui.add(egui::Label::new(RichText::new(text).monospace().size(12.5)).wrap()));
                 });
             }
         });
         let ui = &mut cols[1];
-        ui.horizontal(|ui| {
+        tool_row(ui, |ui| {
             ui.label(RichText::new(crate::i18n::t("SQL cho đích")).family(crate::theme::semibold()));
-            if ui.button(crate::i18n::t("Sao chép")).clicked() {
+            if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép")).clicked() {
                 ui.ctx().copy_text(v.sql.clone());
             }
-            if ui.button(crate::i18n::t("Mở trong tab Query")).on_hover_text(crate::i18n::t("Xem lại rồi tự chạy; không có gì bị xoá")).clicked() {
+            if kit::btn(ui, p, "file", crate::i18n::t("Mở trong tab Query")).on_hover_text(crate::i18n::t("Xem lại rồi tự chạy; không có gì bị xoá")).clicked() {
                 open = Some(v.sql.clone());
             }
         });
@@ -5767,6 +6154,41 @@ mod tests {
         let body = form_body(&d);
         assert_eq!(body["ssh"]["host"], "jump");
         assert!(body.get("id").is_none() && body.get("password").is_none());
+    }
+
+    #[test]
+    fn key_needs_all_its_columns() {
+        let page = json!({ "result": { "columns": [{ "name": "a" }, { "name": "b" }], "rows": [] } });
+        let k = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(usable_pk(k(&["a", "b"]), Some(&page)), k(&["a", "b"]));
+        assert!(usable_pk(k(&["a", "c"]), Some(&page)).is_empty());
+        assert!(usable_pk(k(&["a"]), None).is_empty());
+    }
+
+    #[test]
+    fn form_changes_are_noticed() {
+        let mut f = form_from(&json!({ "id": "x1", "name": "A", "kind": "mysql", "host": "h", "port": 3306 }));
+        f.start = form_state(&f);
+        assert_eq!(form_state(&f), f.start);
+        // A test result is not an edit; a bad port is one, though it is saved as 0 like an empty one.
+        f.test = Some(("ok".into(), false));
+        assert_eq!(form_state(&f), f.start);
+        f.port = "33o6".into();
+        assert_ne!(form_state(&f), f.start);
+        f.port = "3306".into();
+        f.env = "other".into();
+        assert_ne!(form_state(&f), f.start);
+    }
+
+    #[test]
+    fn header_search_place() {
+        // Room on both sides of the middle: centred there.
+        assert_eq!(header_box(100.0, 1300.0, 700.0, 420.0), Some((490.0, 420.0)));
+        // Less room on one side: narrower, still centred.
+        assert_eq!(header_box(340.0, 880.0, 480.0, 420.0), Some((340.0, 280.0)));
+        // Nothing left around the middle: it fills the room.
+        assert_eq!(header_box(470.0, 780.0, 480.0, 420.0), Some((470.0, 310.0)));
+        assert_eq!(header_box(470.0, 560.0, 480.0, 420.0), None);
     }
 
     #[test]
