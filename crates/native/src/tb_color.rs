@@ -1487,6 +1487,14 @@ fn checker(ui: &egui::Ui, rect: Rect, cell: f32) {
     }
 }
 
+/// The checkerboard under a rounded shape: the squares stop short of the corners (they showed as
+/// grey ears outside the rounding), on a rounded base in their average grey.
+fn checker_round(ui: &egui::Ui, rect: Rect, cell: f32, radius: f32) {
+    ui.painter().rect_filled(rect, radius, Color32::from_gray(227));
+    // A square inset by r·(1 − 1/√2) just touches the corner arcs.
+    checker(ui, rect.shrink(radius * 0.3), cell);
+}
+
 /// A horizontal gradient through `colors`, evenly spaced.
 fn hgrad(rect: Rect, colors: &[Color32]) -> egui::Mesh {
     let mut mesh = egui::Mesh::default();
@@ -1612,7 +1620,7 @@ fn swatch(ui: &mut egui::Ui, p: &Palette, c: Rgba, size: f32) -> egui::Response 
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let (h, _) = kit::anim(ui, &resp);
     if c.a < 1.0 {
-        checker(ui, rect, (size / 4.0).max(4.0));
+        checker_round(ui, rect, (size / 4.0).max(4.0), 5.0);
     }
     ui.painter().rect_filled(rect, 5.0, c32(c));
     ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, kit::mix(p.border, p.accent, h)), egui::StrokeKind::Inside);
@@ -1648,6 +1656,43 @@ fn card(ui: &mut egui::Ui, p: &Palette, title: &str, add: impl FnOnce(&mut egui:
         add(ui);
     });
     ui.add_space(12.0);
+}
+
+/// A wrapping row of small swatches: as tall as they are, not as tall as a 30 px control.
+fn swatch_row(ui: &mut egui::Ui, size: f32, gap: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = size;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            add(ui);
+        });
+    });
+}
+
+/// A text cell of a fixed width in a 30 px row, so the cells under it line up.
+fn cell(ui: &mut egui::Ui, w: f32, text: &str, font: egui::FontId, color: Color32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+    ui.painter().text(pos2(r.left(), r.center().y), egui::Align2::LEFT_CENTER, text, font, color);
+    resp
+}
+
+/// A pass / fail pill, painted as one widget: a Frame in a wrapping row never moves to the next
+/// line, it runs past the right edge.
+fn pass_pill(ui: &mut egui::Ui, p: &Palette, ok: bool, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(12.0);
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x);
+    let (r, resp) = ui.allocate_exact_size(vec2(tw + 13.0 + 5.0 + 20.0, 24.0), Sense::hover());
+    let col = if ok { kit::GREEN } else { kit::RED };
+    ui.painter().rect_filled(r, 12.0, col.gamma_multiply(if p.dark { 0.22 } else { 0.13 }));
+    crate::icons::paint(ui, Rect::from_center_size(pos2(r.left() + 16.5, r.center().y), Vec2::splat(13.0)), if ok { "check" } else { "alert" }, 13.0, if ok { kit::ok_text(p) } else { kit::bad_text(p) });
+    ui.painter().text(pos2(r.left() + 28.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
+    resp
+}
+
+/// Screenshot runs only: where the page is scrolled to (DEVSUITE_NATIVE_COLOR_SCROLL=900).
+fn shot_scroll() -> Option<f32> {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT")?;
+    std::env::var("DEVSUITE_NATIVE_COLOR_SCROLL").ok()?.parse().ok()
 }
 
 fn small(text: &str, p: &Palette) -> RichText {
@@ -1767,9 +1812,19 @@ impl State {
 
         self.shortcuts(&ctx);
         self.confirm_modal(&ctx, p);
+        // No gap between the bar and the line under it.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(y) = shot_scroll() {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| {
             egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                // Rows as tall as the 30 px controls: the first label of a row sat above the
+                // middle of the boxes after it, and the drop-downs were shorter than the buttons.
+                ui.spacing_mut().interact_size.y = 30.0;
                 let w = ui.available_width();
                 if w >= 760.0 {
                     let left = 300.0;
@@ -1870,10 +1925,15 @@ impl State {
         let ctx = ui.ctx().clone();
         kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
+            ui.spacing_mut().item_spacing.y = 6.0;
             ui.horizontal_wrapped(|ui| {
                 let cur = self.color();
+                // In a narrow pane the timed picker is "3s" and the text box gives way, so the
+                // bar stays one row.
+                let narrow = ui.available_width() < 745.0;
                 swatch(ui, p, cur, 30.0).on_hover_text(fmt_hex(cur));
-                let w = ui.available_width().clamp(140.0, 260.0);
+                let w = if narrow { (ui.available_width() - 372.0).clamp(140.0, 260.0) } else { 260.0 };
                 let r = field(ui, &mut self.input, w, t("#hex, rgb(), hsl(), oklch(), tên màu…"), self.input_bad);
                 if r.changed() {
                     if self.input.trim().is_empty() {
@@ -1895,24 +1955,25 @@ impl State {
                 }
                 kit::tb_sep(ui, p);
                 let can_pick = cfg!(windows);
-                ui.add_enabled_ui(can_pick, |ui| {
-                    // A disabled button only shows its disabled tooltip: the reason goes there.
-                    let hold = kit::btn(ui, p, "eye", t("Giữ để hút màu"))
-                        .on_hover_text(t("Giữ chuột trên nút này, kéo con trỏ tới điểm cần lấy trên màn hình rồi thả"))
-                        .on_disabled_hover_text(t("Chỉ có trên Windows"));
-                    if hold.is_pointer_button_down_on() {
-                        if self.dropper.is_none() {
-                            self.dropper = Some(Dropper::start(&ctx, true));
-                        }
-                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                    } else if self.dropper.as_ref().is_some_and(|d| d.hold) {
-                        self.finish_dropper(&ctx);
+                // `add_enabled`, not `add_enabled_ui`: buttons in a nested ui wrap inside it, into a
+                // column at the right edge. A disabled button only shows its disabled tooltip: the
+                // reason goes there.
+                let hold = ui
+                    .add_enabled(can_pick, |ui: &mut egui::Ui| kit::btn(ui, p, "color", t("Giữ để hút màu")))
+                    .on_hover_text(t("Giữ chuột trên nút này, kéo con trỏ tới điểm cần lấy trên màn hình rồi thả"))
+                    .on_disabled_hover_text(t("Chỉ có trên Windows"));
+                if hold.is_pointer_button_down_on() {
+                    if self.dropper.is_none() {
+                        self.dropper = Some(Dropper::start(&ctx, true));
                     }
-                    let timed = kit::btn(ui, p, "history", t("Hút sau 3 giây"));
-                    if timed.on_hover_text(t("Đếm ngược 3 giây rồi lấy màu của điểm ảnh dưới con trỏ (Esc để huỷ)")).on_disabled_hover_text(t("Chỉ có trên Windows")).clicked() && self.dropper.is_none() {
-                        self.dropper = Some(Dropper::start(&ctx, false));
-                    }
-                });
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                } else if self.dropper.as_ref().is_some_and(|d| d.hold) {
+                    self.finish_dropper(&ctx);
+                }
+                let timed = ui.add_enabled(can_pick, |ui: &mut egui::Ui| kit::btn(ui, p, "timer", if narrow { "3s" } else { t("Hút sau 3 giây") }));
+                if timed.on_hover_text(t("Đếm ngược 3 giây rồi lấy màu của điểm ảnh dưới con trỏ (Esc để huỷ)")).on_disabled_hover_text(t("Chỉ có trên Windows")).clicked() && self.dropper.is_none() {
+                    self.dropper = Some(Dropper::start(&ctx, false));
+                }
                 if kit::btn(ui, p, "plus", t("Lưu màu")).on_hover_text(t("Thêm màu đang chọn vào Màu đã lưu (Ctrl+Shift+S)")).clicked() {
                     self.save_swatch(cur);
                 }
@@ -1962,7 +2023,9 @@ impl State {
         let c = self.color();
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-            checker(ui, rect, 7.0);
+            if c.a < 1.0 {
+                checker_round(ui, rect, 7.0, 8.0);
+            }
             ui.painter().rect_filled(rect, 8.0, c32(c));
             ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
             ui.vertical(|ui| {
@@ -1988,7 +2051,8 @@ impl State {
     fn formats(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let c = self.color();
         let mut rows: Vec<(&str, String)> = vec![
-            ("HEX", fmt_hex(c)),
+            // Without the alpha: HEX8 below has it (the two rows said the same).
+            ("HEX", fmt_hex(c.with_alpha(1.0))),
             ("RGB", fmt_rgb(c)),
             ("HSL", fmt_hsl(c)),
             ("HSV", fmt_hsv(c)),
@@ -2005,11 +2069,25 @@ impl State {
         rows.push(("Flutter", fmt_flutter(c)));
         rows.push(("SwiftUI", fmt_swiftui(c)));
         rows.push(("GLSL", fmt_glsl(c)));
+        // Two columns in a wide window: the copy button was a whole screen away from its value.
+        if ui.available_width() >= 940.0 {
+            let half = rows.len().div_ceil(2);
+            let (left, right) = rows.split_at(half);
+            ui.columns(2, |cols| {
+                Self::format_rows(&mut cols[0], p, left);
+                Self::format_rows(&mut cols[1], p, right);
+            });
+        } else {
+            Self::format_rows(ui, p, &rows);
+        }
+    }
+
+    fn format_rows(ui: &mut egui::Ui, p: &Palette, rows: &[(&str, String)]) {
         for (label, value) in rows {
+            let label = *label;
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
-                let (lr, lresp) = ui.allocate_exact_size(vec2(64.0, 30.0), Sense::hover());
-                ui.painter().text(pos2(lr.left(), lr.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::new(11.5, crate::theme::semibold()), p.fg3);
+                let lresp = cell(ui, 64.0, label, egui::FontId::new(11.5, crate::theme::semibold()), p.fg3);
                 match label {
                     "Android" => drop(lresp.on_hover_text(t("Tài nguyên XML của Android: #AARRGGBB, độ trong suốt đứng đầu"))),
                     "Flutter" => drop(lresp.on_hover_text("Flutter / Jetpack Compose")),
@@ -2021,7 +2099,9 @@ impl State {
                         copy(ui, value.clone());
                     }
                     let room = ui.available_width() - 6.0;
-                    let shown = kit::elide(ui, &value, room, 13.0);
+                    // Measured in the font it is drawn in (monospace is wider).
+                    let mono = egui::FontId::monospace(13.0);
+                    let shown = kit::elide_with(value, room, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono.clone(), p.fg).size().x));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let r = ui.add(egui::Label::new(RichText::new(shown).monospace().size(13.0).color(p.fg)).sense(Sense::click()));
                         if r.on_hover_text(t("Bấm để sao chép")).clicked() {
@@ -2109,16 +2189,7 @@ impl State {
             ui.label(RichText::new(format!("{} : 1", num(ratio, 2))).family(crate::theme::bold()).size(22.0).color(p.fg));
             ui.add_space(8.0);
             for (label, need) in [(t("AA thường"), 4.5), (t("AA lớn"), 3.0), (t("AAA thường"), 7.0), (t("AAA lớn"), 4.5)] {
-                let ok = ratio >= need;
-                let col = if ok { kit::GREEN } else { kit::RED };
-                egui::Frame::new().fill(col.gamma_multiply(if p.dark { 0.22 } else { 0.13 })).corner_radius(11).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        crate::icons::show(ui, if ok { "check" } else { "alert" }, 13.0, col);
-                        ui.label(RichText::new(label).size(12.0).color(p.fg));
-                    });
-                })
-                .response
+                pass_pill(ui, p, ratio >= need, label)
                 .on_hover_text(tf(format!("Cần ít nhất {}:1", num(need, 1))));
             }
         });
@@ -2161,12 +2232,12 @@ impl State {
             // Wrapped: in a narrow window the buttons go to the next line instead of past the card.
             ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(30.0);
-                ui.label(RichText::new(label).size(12.0).color(p.fg3));
+                cell(ui, 56.0, label, egui::FontId::proportional(12.0), p.fg3);
                 if swatch(ui, p, s, 24.0).on_hover_text(t("Dùng màu này")).clicked() {
                     apply = Some(s);
                 }
                 ui.label(RichText::new(fmt_hex(s)).monospace().color(p.fg));
-                ui.label(small(&format!("{} : 1", num(contrast(s, bg), 2)), p));
+                cell(ui, 50.0, &format!("{} : 1", num(contrast(s, bg), 2)), egui::FontId::proportional(11.5), p.fg2);
                 if kit::btn(ui, p, "check", t("Dùng")).clicked() {
                     apply = Some(s);
                 }
@@ -2206,8 +2277,7 @@ impl State {
         let mut pick = None;
         for (label, colors) in rows {
             ui.label(small(label, p));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            swatch_row(ui, 30.0, 6.0, |ui| {
                 for s in colors {
                     let r = swatch(ui, p, s, 30.0);
                     r.context_menu(|ui| {
@@ -2244,8 +2314,7 @@ impl State {
         } else {
             let mut load = None;
             let mut remove = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            swatch_row(ui, 28.0, 6.0, |ui| {
                 for (i, s) in self.swatches.iter().enumerate() {
                     let r = swatch(ui, p, *s, 28.0);
                     if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
@@ -2351,7 +2420,7 @@ impl State {
                     let shown = kind.map_or(*c, |kd| simulate(*c, kd));
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
                     if shown.a < 1.0 {
-                        checker(ui, r, 6.0);
+                        checker_round(ui, r, 6.0, 3.0);
                     }
                     ui.painter().rect_filled(r, 3.0, c32(shown));
                     let tip = if kind.is_some() { format!("{} · {} → {}", i + 1, fmt_hex(*c), fmt_hex(shown)) } else { format!("{} · {}", i + 1, fmt_hex(*c)) };
@@ -2563,11 +2632,10 @@ impl State {
                 changed = true;
             }
             let can_remove = self.grad_stops.len() > 2;
-            ui.add_enabled_ui(can_remove, |ui| {
-                if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá điểm này (Delete)")).on_disabled_hover_text(t("Cần ít nhất 2 điểm màu")).clicked() {
-                    remove = true;
-                }
-            });
+            let r = ui.add_enabled(can_remove, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", ""));
+            if r.on_hover_text(t("Xoá điểm này (Delete)")).on_disabled_hover_text(t("Cần ít nhất 2 điểm màu")).clicked() {
+                remove = true;
+            }
         });
         if remove && self.grad_stops.len() > 2 {
             self.grad_stops.remove(i);
@@ -2577,14 +2645,13 @@ impl State {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let full = self.grad_stops.len() >= MAX_STOPS;
-            ui.add_enabled_ui(!full, |ui| {
-                if kit::btn(ui, p, "plus", t("Thêm điểm")).on_hover_text(t("Thêm một điểm vào khoảng trống rộng nhất")).on_disabled_hover_text(tf(format!("Tối đa {MAX_STOPS} điểm màu"))).clicked() {
-                    let s = new_stop(&self.grad_stops);
-                    self.grad_stops.push(s);
-                    self.grad_sel = self.grad_stops.len() - 1;
-                    changed = true;
-                }
-            });
+            let r = ui.add_enabled(!full, |ui: &mut egui::Ui| kit::btn(ui, p, "plus", t("Thêm điểm")));
+            if r.on_hover_text(t("Thêm một điểm vào khoảng trống rộng nhất")).on_disabled_hover_text(tf(format!("Tối đa {MAX_STOPS} điểm màu"))).clicked() {
+                let s = new_stop(&self.grad_stops);
+                self.grad_stops.push(s);
+                self.grad_sel = self.grad_stops.len() - 1;
+                changed = true;
+            }
             if kit::btn(ui, p, "swap", t("Đảo chiều")).clicked() {
                 reverse_stops(&mut self.grad_stops);
                 changed = true;
@@ -2697,8 +2764,7 @@ impl State {
         }
         ui.add_space(6.0);
         let mut pick = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        swatch_row(ui, 26.0, 4.0, |ui| {
             for (k, c) in &entries {
                 if swatch(ui, p, *c, 26.0).on_hover_text(format!("{k}: {}", hex_any(*c))).clicked() {
                     pick = Some(*c);
@@ -2731,11 +2797,14 @@ impl State {
                     }
                 }
             }
-            kit::tb_sep(ui, p);
+            // No divider left alone at a row's end.
+            if ui.available_width() > 13.0 + 140.0 + 12.0 {
+                kit::tb_sep(ui, p);
+            }
             let w = 140.0;
             field(ui, &mut self.pal_name, w, t("Tên bảng màu"), false);
             let full = self.palettes.len() >= MAX_PALETTES;
-            let r = ui.add_enabled(!full, egui::Button::new(t("Lưu bảng màu")).min_size(vec2(0.0, 30.0)));
+            let r = ui.add_enabled(!full, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu bảng màu")));
             let r = r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt"));
             if r.clicked() {
                 let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
@@ -2784,8 +2853,7 @@ impl State {
             return;
         }
         let mut pick = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        swatch_row(ui, 20.0, 3.0, |ui| {
             for c in &found {
                 if swatch(ui, p, *c, 20.0).on_hover_text(fmt_hex(*c)).clicked() {
                     pick = Some(*c);
@@ -2795,7 +2863,7 @@ impl State {
         ui.label(small(&tf(format!("Tìm thấy {} màu", found.len())), p));
         ui.horizontal_wrapped(|ui| {
             let full = self.palettes.len() >= MAX_PALETTES;
-            let r = ui.add_enabled(!full, egui::Button::new(t("Lưu bảng màu")).min_size(vec2(0.0, 30.0)));
+            let r = ui.add_enabled(!full, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu bảng màu")));
             if r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt")).clicked() {
                 let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
                 self.palettes.insert(0, NamedPalette { name: name.clone(), colors: found.iter().map(|c| fmt_hex8(*c)).collect() });
@@ -2862,8 +2930,7 @@ impl State {
                     }
                 });
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+            swatch_row(ui, 20.0, 3.0, |ui| {
                 for s in &pal.colors {
                     let Some(c) = parse(s) else { continue };
                     if swatch(ui, p, c, 20.0).on_hover_text(fmt_hex(c)).clicked() {
