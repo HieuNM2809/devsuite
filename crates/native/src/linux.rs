@@ -117,6 +117,9 @@ struct Prefs {
     collapsed: Vec<String>,
     #[serde(default)]
     pinned: Vec<String>,
+    /// Long log and output lines run on to the right instead of wrapping.
+    #[serde(default)]
+    no_wrap: bool,
 }
 
 fn default_refresh() -> u32 {
@@ -125,7 +128,7 @@ fn default_refresh() -> u32 {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { refresh: default_refresh(), collapsed: vec![], pinned: vec![] }
+        Prefs { refresh: default_refresh(), collapsed: vec![], pinned: vec![], no_wrap: false }
     }
 }
 
@@ -348,6 +351,8 @@ pub struct Linux {
     /// native-linux-snippets.json could not be read or parsed at start: it is kept as it is and
     /// never written in this run.
     snips_blocked: bool,
+    /// Long log and output lines run on to the right (scrolled sideways) instead of wrapping.
+    no_wrap: bool,
 }
 
 impl Linux {
@@ -358,9 +363,11 @@ impl Linux {
         if let Some(problem) = &snips.problem {
             crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("{problem}. File này sẽ không bị ghi đè trong lần chạy này.")));
         }
-        Self {
+        // Test switch: made-up servers and data, nothing is read and nothing connects.
+        let demo = if shot { std::env::var("DEVSUITE_NATIVE_LINUX_DEMO").ok() } else { None };
+        let mut me = Self {
             hosts: vec![],
-            hosts_req: Some(backend::get(ctx, "/linux/hosts")),
+            hosts_req: demo.is_none().then(|| backend::get(ctx, "/linux/hosts")),
             selected: None,
             overview: None,
             overview_req: None,
@@ -425,13 +432,121 @@ impl Linux {
             pinned: prefs.pinned,
             cmd_meta: None,
             snip_q: String::new(),
+            no_wrap: prefs.no_wrap,
+        };
+        if let Some(view) = demo {
+            me.fill_demo(&view);
+        }
+        me
+    }
+
+    /// DEVSUITE_NATIVE_LINUX_DEMO=<view> in a screenshot run: overview, processes, services,
+    /// network, logs, command, form, confirm or error. Auto refresh is off, so nothing is read.
+    fn fill_demo(&mut self, view: &str) {
+        let now = std::time::Instant::now();
+        self.refresh = 0;
+        self.hosts = [("a1", "web-01", "deploy", "web-01.example.com", "Production"), ("a2", "db-01 primary", "postgres", "10.0.0.12", "Production"), ("a3", "staging with a rather long name", "root", "staging.example.com", "Staging"), ("a4", "nas", "admin", "10.0.0.40", "")]
+            .iter()
+            .map(|(id, name, user, host, group)| json!({ "id": id, "name": name, "user": user, "host": host, "port": 22, "auth": "password", "keyPath": "", "group": group, "hasSecret": true }))
+            .collect();
+        self.pinned = vec!["a2".into()];
+        self.selected = Some("a1".into());
+        self.conn = [("a1", Conn::Up), ("a2", Conn::Busy), ("a3", Conn::Down)].into_iter().map(|(k, c)| (k.to_string(), c)).collect();
+        if view == "error" {
+            self.conn.insert("a1".into(), Conn::Down);
+            self.error = Some("Connection refused (demo)".into());
+            return;
+        }
+        const GB: u64 = 1 << 30;
+        let disk = |mount: &str, fs: &str, size: u64, pct: u64| json!({ "fs": fs, "type": "ext4", "size": size * GB, "used": size * GB * pct / 100, "avail": size * GB * (100 - pct) / 100, "pct": pct, "mount": mount });
+        let disks = vec![disk("/", "/dev/sda1", 80, 62), disk("/var/lib/docker", "/dev/sdb1", 200, 93), disk("/mnt/backup-archive-2026", "/dev/sdc1", 2000, 78)];
+        let mut services = vec![
+            json!({ "name": "nginx", "active": "active", "sub": "running", "desc": "A high performance web server and a reverse proxy server" }),
+            json!({ "name": "backup-nightly", "active": "failed", "sub": "failed", "desc": "Nightly backup" }),
+            json!({ "name": "systemd-networkd-wait-online", "active": "inactive", "sub": "dead", "desc": "Wait for Network to be Configured" }),
+            json!({ "name": "worker", "active": "activating", "sub": "auto-restart", "desc": "Queue worker" }),
+        ];
+        services.extend((1..=40).map(|n| json!({ "name": format!("php-fpm@{n}"), "active": "active", "sub": "running", "desc": "The PHP FastCGI Process Manager" })));
+        let ports: Vec<Value> = (0..24)
+            .map(|n| {
+                let proto = if n % 5 == 4 { "udp" } else { "tcp" };
+                json!({ "proto": proto, "local": format!("0.0.0.0:{}", 22 + n * 431) })
+            })
+            .collect();
+        self.overview = Some(json!({
+            "hostname": "web-01", "os": "Ubuntu 24.04.1 LTS", "kernel": "6.8.0-45-generic", "arch": "x86_64", "uptime": 1_234_567.0, "load": [1.42, 1.10, 0.87], "ncpu": 8, "cpu": 37.5,
+            "mem": { "total": 16 * GB, "used": 11 * GB, "swapTotal": 4 * GB, "swapUsed": GB / 2 },
+            "disks": disks,
+            "services": services,
+            "net": [
+                { "iface": "lo", "state": "UNKNOWN", "addrs": ["127.0.0.1/8", "::1/128"] },
+                { "iface": "eth0", "state": "UP", "addrs": ["10.0.0.11/24", "fe80::5054:ff:fe12:3456/64"] },
+                { "iface": "br-9f3c2a7d1e44", "state": "DOWN", "addrs": ["172.18.0.1/16"] }
+            ],
+            "ports": ports,
+            "docker": [
+                { "id": "3f2a9c1b7d10", "name": "web", "image": "nginx:1.27-alpine", "state": "running", "status": "Up 3 days (healthy)" },
+                { "id": "9b1c7e22aa01", "name": "api-gateway-production-blue", "image": "registry.example.com/team/api-gateway:2026.12.1", "state": "running", "status": "Up 4 hours" },
+                { "id": "77aa01c3de55", "name": "importer", "image": "importer:latest", "state": "exited", "status": "Exited (137) 2 hours ago" },
+                { "id": "12fe88b0c9d2", "name": "cache", "image": "redis:7", "state": "paused", "status": "Up 3 days (Paused)" }
+            ],
+            "users": ["deploy   pts/0   2026-12-16 08:12 (10.0.0.5)"], "systemd": true
+        }));
+        let wave = |n: u32| {
+            let w = (n as f32 * 0.35).sin();
+            [38.0 + 22.0 * w, 66.0 + 4.0 * w, 20.0 + 12.0 * w]
+        };
+        self.hist.insert("a1".into(), (0..60).map(wave).collect());
+        self.overview_at = Some(now);
+        self.overview_ok_at = Some(now);
+        self.procs = (1..=60u32)
+            .map(|n| Proc {
+                pid: 900 + n * 37,
+                user: if n % 3 == 0 { "www-data".into() } else { "systemd-resolve".into() },
+                cpu: Some(96.0 / n as f32),
+                mem: Some(24.0 / n as f32),
+                rss: Some(GB / u64::from(n)),
+                time: "12-04:11:09".into(),
+                cmd: format!("/usr/sbin/php-fpm8.3 --nodaemonize --fpm-config /etc/php/8.3/fpm/pool.d/worker-{n}.conf"),
+            })
+            .collect();
+        self.procs_at = Some(now);
+        self.log_targets[0] = "/var/log/nginx/error.log".into();
+        self.log_text = (0..80)
+            .map(|n| {
+                let at = format!("2026-12-16T08:{:02}:00Z", n % 60);
+                match n % 7 {
+                    3 => format!("{at} [warn] an upstream response is buffered to a temporary file while reading upstream, client: 10.0.0.{n}, server: example.com, request: GET /reports/{n}/export?format=csv\n"),
+                    5 => format!("{at} [error] connect() failed (111: Connection refused) while connecting to upstream\n"),
+                    _ => format!("{at} [notice] worker process {n} started\n"),
+                }
+            })
+            .collect();
+        self.cmd = "df -h".into();
+        self.cmd_text = "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda1        80G   50G   30G  62% /\n/dev/sdb1       200G  186G   14G  93% /var/lib/docker\n".into();
+        self.cmd_lines = self.cmd_text.lines().count();
+        self.cmd_out = Some(json!({ "code": 0 }));
+        self.cmd_meta = Some(CmdMeta { host: "a1".into(), cmd: self.cmd.clone(), sudo: false, host_name: "web-01".into(), started: now, took: Some(std::time::Duration::from_millis(420)) });
+        self.tab = match view {
+            "processes" => Tab::Processes,
+            "services" => Tab::Services,
+            "network" => Tab::Network,
+            "logs" => Tab::Logs,
+            "command" => Tab::Command,
+            _ => Tab::Overview,
+        };
+        if view == "form" {
+            self.form = self.host().map(|h| form_from_host(h, false));
+        }
+        if view == "confirm" {
+            self.ask(docker_confirm("rm", "web", &json!({ "image": "nginx:1.27-alpine", "state": "running" })));
         }
     }
 
     fn save_prefs(&self) {
         let mut collapsed: Vec<String> = self.collapsed.iter().cloned().collect();
         collapsed.sort();
-        save_json(&prefs_path(), &Prefs { refresh: self.refresh, collapsed, pinned: self.pinned.clone() });
+        save_json(&prefs_path(), &Prefs { refresh: self.refresh, collapsed, pinned: self.pinned.clone(), no_wrap: self.no_wrap });
     }
 
     fn save_snips(&self) {
@@ -814,9 +929,13 @@ impl Linux {
 
         // Host list
         egui::Panel::left("linux-hosts").resizable(true).default_size(230.0).min_size(170.0).frame(egui::Frame::new().fill(p.panel).inner_margin(10)).show(ui, |ui| {
-            let (_, add) = crate::kit::section(ui, p, "linux-servers", crate::i18n::t("Danh sách server"), self.hosts.len(), true, Some(crate::i18n::t("Thêm server")));
+            let (open, add) = crate::kit::section(ui, p, "linux-servers", crate::i18n::t("Danh sách server"), self.hosts.len(), true, Some(crate::i18n::t("Thêm server")));
             if add {
                 self.form = Some(Form { port: "22".into(), ..Default::default() });
+            }
+            // Folded: the chevron used to turn while the list stayed.
+            if !open {
+                return;
             }
             ui.add_space(6.0);
             if self.hosts.is_empty() {
@@ -837,7 +956,7 @@ impl Linux {
             }
             let search_id = egui::Id::NULL.with("linux-host-search");
             if self.hosts.len() > 1 || !self.search.is_empty() {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(search_id).hint_text(crate::i18n::t("Tìm… (Ctrl+F)")).desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(search_id).hint_text(crate::i18n::t("Tìm… (Ctrl+F)")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
                 esc_clears(ui, &r, &mut self.search);
                 ui.add_space(4.0);
             }
@@ -882,6 +1001,7 @@ impl Linux {
                     }
                     // On the selection fill the accent icon and grey address lose contrast: use fg / fg2.
                     crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(18.0, 18.0)), "server", 18.0, if on { p.fg } else { p.fg2 });
+                    crate::kit::focus_ring(ui, p, &resp, rect, 6.0);
                     // Long names and addresses end in "…" inside a narrow list.
                     let room = rect.width() - 40.0;
                     let name = crate::kit::elide(ui, h["name"].as_str().unwrap_or(""), room, 13.0);
@@ -957,7 +1077,8 @@ impl Linux {
             if let Some(form) = self.form.as_mut() {
                 let mut close = false;
                 let mut save = false;
-                form_ui(ui, p, form, &mut save, &mut close, self.save_req.is_some());
+                // A short window scrolls to the Save button instead of cutting it off.
+                egui::ScrollArea::vertical().id_salt("linux-form-scroll").auto_shrink(false).show(ui, |ui| form_ui(ui, p, form, &mut save, &mut close, self.save_req.is_some()));
                 if close {
                     self.form = None;
                 }
@@ -1003,7 +1124,7 @@ impl Linux {
             }
             for (what, host, _) in &self.act_req {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                    crate::kit::spinner(ui, 12.0, p.accent);
                     // Started on another server: say which.
                     let text = match self.hosts.iter().find(|x| x["id"] == host.as_str()).and_then(|x| x["name"].as_str()) {
                         Some(n) if self.selected.as_deref() != Some(host.as_str()) => format!("{n}: {what}"),
@@ -1013,7 +1134,9 @@ impl Linux {
                 });
             }
             ui.add_space(10.0);
-            let Some(o) = self.overview.clone() else {
+            // Taken out while its tab draws (a copy of a big server's data every frame is slow) and
+            // put back below.
+            let Some(o) = self.overview.take() else {
                 if self.overview_req.is_some() && !matches!(self.tab, Tab::Command | Tab::Logs) {
                     crate::kit::loading(ui, p, crate::i18n::t("Đang kết nối…"));
                 } else if let Some(e) = self.error.clone() {
@@ -1077,6 +1200,7 @@ impl Linux {
                 Tab::Logs => self.logs_ui(ui, p, &o, &ctx),
                 Tab::Command => self.command_ui(ui, p, &ctx),
             }
+            self.overview = Some(o);
         });
         self.confirm_ui(&ctx, p);
         self.delete_ui(&ctx, p);
@@ -1279,9 +1403,12 @@ impl Linux {
         let state = self.selected.as_ref().and_then(|id| self.conn.get(id)).copied();
         let badge_w = if state.is_some() { 110.0 } else { 0.0 };
         let one_row = ui.available_width() >= name_w + 150.0 + badge_w + tabs_w + BUTTONS_W;
-        ui.horizontal(|ui| {
+        row(ui, false, |ui| {
             let name_room = (ui.available_width() - BUTTONS_W - badge_w).max(60.0);
-            ui.add(egui::Label::new(RichText::new(crate::kit::elide(ui, &name, name_room, 14.5)).family(crate::theme::bold()).size(14.5).color(p.fg))).on_hover_text(&name);
+            // Measured in the bold font it is drawn in; the address is on its hover too, for a
+            // window too narrow to show it.
+            let short_name = crate::kit::elide_with(&name, name_room, |t| measure(ui, t, egui::FontId::new(14.5, crate::theme::bold())));
+            ui.add(egui::Label::new(RichText::new(short_name).family(crate::theme::bold()).size(14.5).color(p.fg))).on_hover_text(format!("{name}\n{addr}"));
             conn_badge(ui, p, state, self.overview_ok_at.filter(|_| self.overview.is_some()).map(|t| t.elapsed().as_secs()), self.refresh);
             let room = if one_row { 150.0f32.max(ui.available_width() - tabs_w - BUTTONS_W - 12.0) } else { ui.available_width() - BUTTONS_W };
             let short = crate::kit::elide(ui, &addr, room.min(260.0), 12.5);
@@ -1384,7 +1511,7 @@ impl Linux {
         let basic = !self.procs.is_empty() && self.procs.iter().all(|x| x.cpu.is_none());
         let mut refresh = false;
         let mut copy_tsv = false;
-        ui.horizontal(|ui| {
+        row(ui, false, |ui| {
             let w = (ui.available_width() * 0.45).clamp(140.0, 280.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(egui::Id::NULL.with("linux-pfilter")).hint_text(crate::i18n::t("Lọc theo lệnh, người dùng, PID…")).desired_width(w));
             esc_clears(ui, &r, &mut self.pfilter);
@@ -1403,7 +1530,7 @@ impl Linux {
                 }
             }
             if self.procs_req.is_some() {
-                ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                crate::kit::spinner(ui, 12.0, p.accent);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 refresh = crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked();
@@ -1433,6 +1560,14 @@ impl Linux {
             ui.label(RichText::new(crate::i18n::t("Không có tiến trình nào khớp bộ lọc.")).size(12.5).color(p.fg2));
             ui.add_space(4.0);
         }
+        // Nothing was read (the error is above): no empty table under it.
+        if self.procs.is_empty() && self.procs_err.is_some() {
+            if refresh {
+                self.procs_err = None;
+                self.load_procs(ctx);
+            }
+            return;
+        }
         let (by, desc) = (self.psort, self.pdesc);
         let mut kill: Option<(u32, String)> = None;
         let mut pcopy: Option<String> = None;
@@ -1442,7 +1577,7 @@ impl Linux {
         card(ui, p, |ui| {
             // The table's own default stops at 800 px: on a tall window it fills the pane instead.
             let avail = ui.available_height();
-            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true).max_scroll_height((avail - 36.0).max(120.0));
+            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true).min_scrolled_height(60.0).max_scroll_height((avail - 46.0).max(60.0));
             for c in &cols {
                 tb = tb.column(match c {
                     PCol::Pid => Column::exact(64.0),
@@ -1557,9 +1692,9 @@ impl Linux {
     }
 
     fn services_ui(&mut self, ui: &mut egui::Ui, p: &Palette, o: &Value, ctx: &egui::Context) {
-        let all = o["services"].as_array().cloned().unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            let w = (ui.available_width() * 0.45).clamp(140.0, 260.0);
+        let all: &[Value] = o["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        row(ui, true, |ui| {
+            let w = (ui.available_width() * 0.34).clamp(140.0, 260.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.filter).id(egui::Id::NULL.with("linux-sfilter")).hint_text(crate::i18n::t("Lọc dịch vụ…")).desired_width(w));
             esc_clears(ui, &r, &mut self.filter);
             // How many units each state has, so a failed one is seen without picking the filter.
@@ -1582,18 +1717,18 @@ impl Linux {
         let mut act: Option<(String, &str)> = None;
         // The description is left out first when there is no room (it shows on hover instead).
         let wide = ui.available_width() >= 900.0;
-        // Five buttons need 250 px: a narrow pane gets one menu button instead of clipping them.
-        let compact = ui.available_width() < 640.0;
+        // A very narrow pane gets one menu button instead of five icons.
+        let compact = ui.available_width() < 500.0;
         let (good_c, bad_c, warn_c) = (good(p), bad(p), warn(p));
         card(ui, p, |ui| {
             let avail = ui.available_height();
-            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true).max_scroll_height((avail - 36.0).max(120.0));
+            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true).min_scrolled_height(60.0).max_scroll_height((avail - 46.0).max(60.0));
             tb = if wide { tb.column(Column::exact(230.0).clip(true)) } else { tb.column(Column::remainder().at_least(120.0).clip(true)) };
             tb = tb.column(Column::exact(80.0)).column(Column::exact(80.0));
             if wide {
                 tb = tb.column(Column::remainder().clip(true));
             }
-            tb.column(Column::exact(if compact { 40.0 } else { 250.0 }))
+            tb.column(Column::exact(if compact { 40.0 } else { icons_width(5) }))
                 .header(28.0, |mut h| {
                     let mut titles = vec![crate::i18n::t("Dịch vụ"), "Active", crate::i18n::t("Trạng thái")];
                     if wide {
@@ -1646,10 +1781,15 @@ impl Linux {
                                 for a in ["start", "stop", "restart", "status", "log"] {
                                     // Starting a running unit or stopping a stopped one does nothing.
                                     let why = svc_action_blocked(a, active);
-                                    let r = ui.add_enabled(why.is_none(), egui::Button::new(a).small());
-                                    let r = match why {
-                                        Some(w) => r.on_disabled_hover_text(w),
-                                        None => r,
+                                    let r = if compact {
+                                        let r = ui.add_enabled(why.is_none(), egui::Button::new(verb_tip(a)).frame_when_inactive(false));
+                                        match why {
+                                            Some(w) => r.on_disabled_hover_text(w),
+                                            None => r,
+                                        }
+                                    } else {
+                                        let tip = why.map_or_else(|| verb_tip(a).to_string(), |w| format!("{}\n{w}", verb_tip(a)));
+                                        ui.add_enabled_ui(why.is_none(), |ui| crate::kit::icon_btn(ui, p, verb_icon(a), &tip)).inner
                                     };
                                     if r.clicked() {
                                         act = Some((name.clone(), a));
@@ -1657,7 +1797,7 @@ impl Linux {
                                 }
                             };
                             if compact {
-                                let more = ui.add(egui::Button::new("…").small()).on_hover_text(crate::i18n::t("Thao tác"));
+                                let more = crate::kit::icon_btn(ui, p, "more", crate::i18n::t("Thao tác"));
                                 egui::Popup::menu(&more).show(|ui| {
                                     ui.set_min_width(110.0);
                                     buttons(ui);
@@ -1672,6 +1812,8 @@ impl Linux {
         if let Some((name, a)) = act {
             match a {
                 // Read-only: status in Run command, the unit's journal in Logs.
+                // One command at a time: a second one would drop the first one's output.
+                "status" if self.cmd_req.is_some() => crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Một lệnh khác đang chạy: đợi nó xong rồi thử lại.")),
                 "status" => self.run(ctx, format!("systemctl status --no-pager -n 30 -- {}", sh_quote(&format!("{name}.service"))), false),
                 "log" => self.open_log(ctx, LogKind::Journal, name),
                 _ => {
@@ -1756,7 +1898,7 @@ impl Linux {
         let armed = self.hist_clear_armed;
         let mut arm = false;
         let mut menu_open = false;
-        ui.horizontal(|ui| {
+        row(ui, false, |ui| {
             let picker = crate::kit::btn(ui, p, "history", "").on_hover_text(crate::i18n::t("Lệnh đã lưu và lịch sử (↑ / ↓ trong ô lệnh)"));
             menu_open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&picker));
             egui::Popup::menu(&picker).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
@@ -1844,6 +1986,10 @@ impl Linux {
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
+                    // Ready for the next command, like a shell (a risky one opens its question).
+                    if risky(&self.cmd).is_none() {
+                        r.request_focus();
+                    }
                 }
             });
         });
@@ -1874,13 +2020,19 @@ impl Linux {
         ui.add_space(6.0);
         if self.cmd_req.is_some() {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                crate::kit::spinner(ui, 12.0, p.accent);
                 ui.label(RichText::new(crate::i18n::t("Đang chạy…")).color(p.fg2));
+                // The spinner repaints, so the time counts up.
+                if let Some(m) = &self.cmd_meta {
+                    ui.label(RichText::new(format!("{} s", m.started.elapsed().as_secs())).size(12.0).color(p.fg3));
+                }
             });
         }
         // "Chạy lại": the last command again, on the server it ran on (only while that one is shown).
         let again: Option<(String, bool)> = self.cmd_meta.as_ref().filter(|m| self.selected.as_deref() == Some(m.host.as_str()) && !m.cmd.trim().is_empty()).map(|m| (m.cmd.clone(), m.sudo));
         let mut rerun: Option<(String, bool)> = None;
+        let mut toggle_wrap = false;
+        let wrap_lines = !self.no_wrap;
         if let Some(o) = &self.cmd_out {
             let code = o["code"].as_i64().unwrap_or(-1);
             // Filtered: only the matching lines are shown, copied and saved.
@@ -1894,7 +2046,7 @@ impl Linux {
             // Ctrl+S saves the output (the Logs tab has its own).
             let keys_free = self.confirm.is_none() && self.del_ask.is_none() && self.snip_edit.is_none();
             let mut save = keys_free && !text.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-            ui.horizontal(|ui| {
+            row(ui, false, |ui| {
                 ui.label(RichText::new(format!("exit {code}")).family(crate::theme::semibold()).color(if code == 0 { good(p) } else { bad(p) }));
                 let n = self.cmd_lines;
                 let lines = if filtered.is_some() { crate::i18n::tf(format!("{} / {n} dòng", text.lines().count())) } else { crate::i18n::tf(format!("{n} dòng")) };
@@ -1907,8 +2059,8 @@ impl Linux {
                     }
                     if !meta.is_empty() {
                         // A long server name must not push the run-again, copy and save buttons
-                        // and the filter (about 330 px) off the row.
-                        let room = (ui.available_width() - 330.0).max(40.0);
+                        // and the filter (about 370 px) off the row.
+                        let room = (ui.available_width() - 370.0).max(40.0);
                         let short = crate::kit::elide(ui, &meta, room, 12.0);
                         let r = ui.label(RichText::new(&short).size(12.0).color(p.fg3));
                         if short != meta {
@@ -1932,6 +2084,7 @@ impl Linux {
                     let empty = text.is_empty();
                     save |= ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "download", "")).inner.on_hover_text(crate::i18n::t("Lưu kết quả ra file… (Ctrl+S)")).clicked();
                     copy = ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "copy", "")).inner.on_hover_text(crate::i18n::t("Sao chép kết quả")).clicked();
+                    toggle_wrap = wrap_btn(ui, p, wrap_lines);
                     // Only worth it once there is something to search.
                     if self.cmd_lines > 1 || !self.out_filter.is_empty() {
                         let r = ui.add(egui::TextEdit::singleline(&mut self.out_filter).id(egui::Id::NULL.with("linux-ofilter")).hint_text(crate::i18n::t("Lọc kết quả… (Ctrl+F)")).desired_width((ui.available_width() * 0.5).clamp(120.0, 240.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
@@ -1959,21 +2112,24 @@ impl Linux {
             // While filtering, the hits are marked in the lines shown.
             let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                 let mut job = output_job(buf.as_str(), &q, false, egui::TextStyle::Monospace.resolve(ui.style()), p);
-                job.wrap.max_width = wrap;
+                job.wrap.max_width = if wrap_lines { wrap } else { f32::INFINITY };
                 ui.fonts_mut(|f| f.layout_job(job))
             };
             card(ui, p, |ui| {
                 egui::ScrollArea::both().id_salt("linux-cmd-out").auto_shrink(false).show(ui, |ui| {
                     let mut te = egui::TextEdit::multiline(&mut tail).font(egui::TextStyle::Monospace).text_color(p.fg).desired_width(f32::INFINITY).frame(egui::Frame::NONE);
-                    if !q.is_empty() {
+                    if !q.is_empty() || !wrap_lines {
                         te = te.layouter(&mut layouter);
                     }
                     ui.add(te);
                 });
             });
         } else if self.cmd_req.is_none() {
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gõ lệnh rồi bấm Enter. ↑ / ↓ gọi lại lệnh đã chạy trên server này; nút đồng hồ mở lệnh đã lưu.")).size(12.5).color(p.fg3)).wrap());
+            crate::kit::empty_state(ui, p, "terminal", RichText::new(crate::i18n::t("Chưa chạy lệnh nào.")).family(crate::theme::semibold()), crate::i18n::t("Gõ lệnh rồi bấm Enter. ↑ / ↓ gọi lại lệnh đã chạy trên server này; nút đồng hồ mở lệnh đã lưu."), |_| {});
+        }
+        if toggle_wrap {
+            self.no_wrap = !self.no_wrap;
+            self.save_prefs();
         }
         if let Some((c, s)) = rerun {
             if self.cmd_req.is_none() {
@@ -1986,7 +2142,7 @@ impl Linux {
     /// The end of a log file, a unit's journal or a container's log; Follow re-reads it every 3 s.
     fn logs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, o: &Value, ctx: &egui::Context) {
         let mut go = false;
-        ui.horizontal_wrapped(|ui| {
+        row(ui, true, |ui| {
             let before = self.log_kind;
             crate::kit::seg(ui, p, &mut self.log_kind, &[(LogKind::File, "File"), (LogKind::Journal, "journalctl"), (LogKind::Docker, "Docker")]);
             if self.log_kind != before {
@@ -1994,6 +2150,7 @@ impl Linux {
                 self.log_hint.clear();
                 self.log_err = None;
                 self.log_req = None;
+                self.log_at = None;
                 self.log_follow = false;
                 self.log_paused = false;
                 self.log_pending = None;
@@ -2025,6 +2182,8 @@ impl Linux {
                 self.log_targets[k] = s;
                 go = true;
             }
+            // The count and its unit stay on one line.
+            keep_together(ui, 124.0);
             egui::ComboBox::from_id_salt("linux-log-n").width(70.0).selected_text(self.log_lines.to_string()).show_ui(ui, |ui| {
                 for n in [100, 200, 500, 1000, 2000] {
                     ui.selectable_value(&mut self.log_lines, n, n.to_string());
@@ -2035,6 +2194,8 @@ impl Linux {
             let timed = self.log_kind != LogKind::File;
             let before_since = self.log_since;
             let label = LOG_SINCE.iter().find(|(m, _)| *m == self.log_since).map_or("", |(_, l)| crate::i18n::t(l));
+            // A nested ui never wraps by itself: it would run off the right edge.
+            keep_together(ui, 130.0);
             let r = ui.add_enabled_ui(timed, |ui| {
                 egui::ComboBox::from_id_salt("linux-log-since").width(100.0).selected_text(if timed { label } else { crate::i18n::t("Mọi lúc") }).show_ui(ui, |ui| {
                     for (m, l) in LOG_SINCE {
@@ -2079,21 +2240,17 @@ impl Linux {
         let mut copy = false;
         let mut save = save_key && !self.log_text.is_empty();
         let mut pause = pause_key && !self.log_text.is_empty();
-        ui.horizontal(|ui| {
+        let mut toggle_wrap = false;
+        let wrap_lines = !self.no_wrap;
+        row(ui, false, |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut self.log_filter).id(egui::Id::NULL.with("linux-lfilter")).hint_text(crate::i18n::t("Lọc…")).desired_width((ui.available_width() * 0.3).clamp(120.0, 240.0)));
             esc_clears(ui, &r, &mut self.log_filter);
             crate::kit::seg(ui, p, &mut self.log_level, &[(0, crate::i18n::t("Tất cả")), (1, crate::i18n::t("Cảnh báo")), (2, crate::i18n::t("Lỗi"))]);
-            if !self.log_text.is_empty() {
-                let (n, total) = (shown.lines().count(), self.log_text.lines().count());
-                ui.label(RichText::new(crate::i18n::tf(format!("{n} / {total} dòng"))).size(12.0).color(p.fg3));
-            }
-            if self.log_req.is_some() {
-                ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let has = !self.log_text.is_empty();
                 save |= ui.add_enabled_ui(has, |ui| crate::kit::btn(ui, p, "download", "")).inner.on_hover_text(crate::i18n::t("Lưu ra file… (Ctrl+S)")).clicked();
                 copy = ui.add_enabled_ui(has, |ui| crate::kit::btn(ui, p, "copy", "")).inner.on_hover_text(crate::i18n::t("Sao chép các dòng đang hiện")).clicked();
+                toggle_wrap = wrap_btn(ui, p, wrap_lines);
                 let (icon, tip) = if self.log_paused { ("play", crate::i18n::t("Tiếp tục cập nhật (F8)")) } else { ("pause", crate::i18n::t("Tạm dừng: giữ nguyên nội dung đang xem (F8)")) };
                 pause |= ui.add_enabled_ui(has || self.log_paused, |ui| crate::kit::btn(ui, p, icon, "")).inner.on_hover_text(tip).clicked();
                 if self.log_paused {
@@ -2107,8 +2264,26 @@ impl Linux {
                 }
             });
         });
-        if let Some(cmd) = log_cmd_since(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines, self.log_since) {
-            ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if self.log_sudo { "sudo " } else { "" })).monospace().size(11.5).color(p.fg3)).truncate());
+        // The line count and the command share a line: in the row above, the count ran under the
+        // buttons of a narrow window.
+        let cmd = log_cmd_since(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines, self.log_since);
+        if cmd.is_some() || !self.log_text.is_empty() {
+            ui.horizontal(|ui| {
+                if self.log_req.is_some() {
+                    crate::kit::spinner(ui, 12.0, p.accent);
+                }
+                if !self.log_text.is_empty() {
+                    let (n, total) = (shown.lines().count(), self.log_text.lines().count());
+                    ui.label(RichText::new(crate::i18n::tf(format!("{n} / {total} dòng"))).size(12.0).color(p.fg2));
+                }
+                if let Some(cmd) = cmd {
+                    ui.add(egui::Label::new(RichText::new(format!("{}{cmd}", if self.log_sudo { "sudo " } else { "" })).monospace().size(11.5).color(p.fg3)).truncate());
+                }
+            });
+        }
+        if toggle_wrap {
+            self.no_wrap = !self.no_wrap;
+            self.save_prefs();
         }
         if copy {
             ctx.copy_text(shown.to_string());
@@ -2137,7 +2312,13 @@ impl Linux {
         ui.add_space(4.0);
         if self.log_text.is_empty() && self.log_req.is_none() {
             if self.log_err.is_none() {
-                ui.label(RichText::new(crate::i18n::t("Chọn file log, unit systemd hoặc container Docker rồi bấm Xem.")).color(p.fg2));
+                // Read and empty is not the same as not read yet.
+                let (title, help) = if self.log_at.is_some() {
+                    (crate::i18n::t("Nhật ký trống"), crate::i18n::t("Lệnh đọc chạy được nhưng không có dòng nào."))
+                } else {
+                    (crate::i18n::t("Chưa mở nhật ký nào"), crate::i18n::t("Chọn file log, unit systemd hoặc container Docker rồi bấm Xem."))
+                };
+                crate::kit::empty_state(ui, p, "log", RichText::new(title).family(crate::theme::semibold()), help, |_| {});
             }
             return;
         }
@@ -2148,7 +2329,7 @@ impl Linux {
         // Errors red, warnings amber, filter hits marked; selectable so lines can be copied.
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let mut job = output_job(buf.as_str(), &q, true, egui::FontId::monospace(12.0), p);
-            job.wrap.max_width = wrap;
+            job.wrap.max_width = if wrap_lines { wrap } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
         };
         card(ui, p, |ui| {
@@ -2166,6 +2347,7 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
     card(ui, p, |ui| {
         // Inputs shrink with a narrow window instead of running past the card.
         let w = (ui.available_width() - 150.0).clamp(140.0, 320.0);
+        ui.spacing_mut().interact_size.y = 30.0;
         egui::Grid::new("linux-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
             ui.label(crate::i18n::t("Tên hiển thị"));
             ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(crate::i18n::t("tuỳ chọn")).desired_width(w));
@@ -2199,7 +2381,19 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             ui.end_row();
             if f.key {
                 ui.label(crate::i18n::t("Tệp khoá"));
-                ui.add(egui::TextEdit::singleline(&mut f.key_path).hint_text("C:\\Users\\me\\.ssh\\id_ed25519").desired_width(w));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut f.key_path).hint_text("C:\\Users\\me\\.ssh\\id_ed25519").desired_width(w - 36.0));
+                    if crate::kit::btn(ui, p, "folder", "").on_hover_text(crate::i18n::t("Chọn file khoá…")).clicked() {
+                        let mut d = rfd::FileDialog::new().set_title(crate::i18n::t("Chọn file khoá…"));
+                        // ssh keeps its keys there.
+                        if let Some(dir) = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".ssh")).filter(|d| d.is_dir()) {
+                            d = d.set_directory(dir);
+                        }
+                        if let Some(picked) = d.pick_file() {
+                            f.key_path = picked.display().to_string();
+                        }
+                    }
+                });
                 ui.end_row();
             }
             ui.label(if f.key { "Passphrase" } else { crate::i18n::t("Mật khẩu") });
@@ -2216,14 +2410,14 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
     // Ctrl+Enter saves, Esc cancels.
     let (enter, esc) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy && ready, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).on_hover_text("Ctrl+Enter").clicked() || (enter && ready && !busy) {
+        if ui.add_enabled(!busy && ready, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).on_hover_text("Ctrl+Enter").on_disabled_hover_text(if busy { crate::i18n::t("Đang lưu…") } else { crate::i18n::t("Cần máy chủ, người dùng và cổng hợp lệ") }).clicked() || (enter && ready && !busy) {
             *save = true;
         }
         if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).on_hover_text("Esc").clicked() || (esc && !busy) {
             *close = true;
         }
         if busy {
-            ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+            crate::kit::spinner(ui, 12.0, p.accent);
         }
     });
     if let Some(e) = &f.err {
@@ -2427,42 +2621,115 @@ fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(8.0);
 }
 
-/// A gauge card; `big` replaces the "NN%" figure, `spark` adds the recent history under the bar.
-fn meter(ui: &mut egui::Ui, p: &Palette, title: &str, pct: f32, big: Option<String>, detail: String, spark: Option<&[f32]>) -> egui::Response {
-    egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
-        ui.set_width(220.0);
-        // The frame sits in a wrapped row and would lay its lines out side by side.
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title.to_uppercase()).size(11.5).color(p.fg3));
-            ui.label(RichText::new(big.unwrap_or_else(|| format!("{pct:.0}%"))).size(24.0).family(crate::theme::semibold()));
-            let color = if pct > 90.0 { bad(p) } else if pct > 70.0 { warn(p) } else { p.accent };
-            ui.add(egui::ProgressBar::new((pct / 100.0).clamp(0.0, 1.0)).fill(color).desired_height(6.0));
-            if let Some(vals) = spark {
-                ui.add_space(4.0);
-                sparkline(ui, p, vals);
-            }
-            ui.add(egui::Label::new(RichText::new(detail).size(12.0).color(p.fg3)).truncate());
-        });
+/// A toolbar row whose controls are all 30 px tall: with the default 26 px the first small widget
+/// is centred on a lower row than the taller ones after it, so labels sat 2 px too high.
+fn row<R>(ui: &mut egui::Ui, wrap: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 30.0;
+        if wrap { ui.horizontal_wrapped(add).inner } else { ui.horizontal(add).inner }
     })
-    .response
+    .inner
 }
 
-/// A rounded chip tinted with `c`: icon and text, `tip` on hover.
+/// In a wrapping row: starts a new line when the next `w` px do not fit on this one.
+fn keep_together(ui: &mut egui::Ui, w: f32) {
+    if ui.available_size_before_wrap().x < w && ui.cursor().left() > ui.max_rect().left() + 0.5 {
+        ui.end_row();
+        ui.set_row_height(30.0);
+    }
+}
+
+/// The toggle for wrapping long lines, outlined in the accent while on; true when clicked.
+fn wrap_btn(ui: &mut egui::Ui, p: &Palette, on: bool) -> bool {
+    let tip = if on { crate::i18n::t("Đang ngắt dòng dài: bấm để giữ nguyên dòng và cuộn ngang") } else { crate::i18n::t("Đang giữ nguyên dòng: bấm để ngắt dòng dài theo khung") };
+    let r = crate::kit::btn(ui, p, "wrap", "").on_hover_text(tip);
+    if on {
+        ui.painter().rect_stroke(r.rect, 7.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+    }
+    r.clicked()
+}
+
+/// The width of `n` 24 px icon buttons with 6 px between them.
+fn icons_width(n: usize) -> f32 {
+    (n as f32 * 30.0 - 6.0).max(0.0)
+}
+
+/// The icon of a service or container action.
+fn verb_icon(verb: &str) -> &'static str {
+    match verb {
+        "start" => "play",
+        "stop" => "stop",
+        "restart" => "refresh",
+        "status" => "info",
+        "rm" => "trash",
+        _ => "log",
+    }
+}
+
+/// What a service or container action does, for its tooltip.
+fn verb_tip(verb: &str) -> &'static str {
+    match verb {
+        "start" => crate::i18n::t("Khởi động"),
+        "stop" => crate::i18n::t("Dừng lại"),
+        "restart" => crate::i18n::t("Khởi động lại"),
+        "status" => crate::i18n::t("Xem trạng thái chi tiết"),
+        "rm" => crate::i18n::t("Xoá container"),
+        _ => crate::i18n::t("Xem nhật ký"),
+    }
+}
+
+/// How many of `n` cards at least `min` wide sit in one row `width` wide with `gap` between them;
+/// four that do not all fit make two pairs rather than three and one.
+fn card_cols(width: f32, n: usize, min: f32, gap: f32) -> usize {
+    let fit = (((width + gap) / (min + gap)).floor().max(1.0) as usize).min(n.max(1));
+    if n == 4 && fit == 3 { 2 } else { fit }
+}
+
+/// A gauge in the overview.
+struct Meter<'a> {
+    title: &'a str,
+    pct: f32,
+    /// Replaces the "NN%" figure.
+    big: Option<String>,
+    detail: String,
+    /// The recent history, drawn at the bottom.
+    spark: Option<&'a [f32]>,
+    tip: Option<String>,
+}
+
+/// A gauge card as wide as its column.
+fn meter(ui: &mut egui::Ui, p: &Palette, m: &Meter) {
+    let r = egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(RichText::new(m.title.to_uppercase()).size(11.5).color(p.fg3)).truncate());
+        ui.label(RichText::new(m.big.clone().unwrap_or_else(|| format!("{:.0}%", m.pct))).size(24.0).family(crate::theme::semibold()));
+        let color = if m.pct > 90.0 { bad(p) } else if m.pct > 70.0 { warn(p) } else { p.accent };
+        ui.add(egui::ProgressBar::new((m.pct / 100.0).clamp(0.0, 1.0)).fill(color).desired_height(6.0));
+        ui.add(egui::Label::new(RichText::new(&m.detail).size(12.0).color(p.fg3)).truncate());
+        ui.add_space(4.0);
+        if let Some(vals) = m.spark {
+            sparkline(ui, p, vals);
+        } else {
+            // As tall as the cards beside it.
+            ui.allocate_exact_size(egui::vec2(1.0, 28.0), egui::Sense::hover());
+        }
+    });
+    if let Some(t) = &m.tip {
+        r.response.on_hover_text(t);
+    }
+}
+
+/// A rounded chip tinted with `c`: icon and text, `tip` on hover. Painted in one allocation, so
+/// it moves to the next line of a wrapping row (a `Frame` there runs off the right edge instead).
 fn alert_chip(ui: &mut egui::Ui, p: &Palette, c: Color32, icon: &str, text: &str, tip: Option<String>) {
-    let r = egui::Frame::new()
-        .fill(crate::kit::mix(p.bg2, c, if p.dark { 0.18 } else { 0.1 }))
-        .stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, c, 0.4)))
-        .corner_radius(13)
-        .inner_margin(egui::Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                crate::icons::paint(ui, ir, icon, 13.0, c);
-                ui.label(RichText::new(text).size(12.5).color(p.fg));
-            });
-        })
-        .response;
+    let font = egui::FontId::proportional(12.5);
+    let short = crate::kit::elide(ui, text, ui.max_rect().width() - 42.0, 12.5);
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(short.clone(), font.clone(), p.fg).size().x);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(tw + 40.0, 28.0), egui::Sense::hover());
+    ui.painter().rect(rect, 14.0, crate::kit::mix(p.bg2, c, if p.dark { 0.18 } else { 0.1 }), egui::Stroke::new(1.0, crate::kit::mix(p.border, c, 0.4)), egui::StrokeKind::Inside);
+    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), egui::Vec2::splat(14.0)), icon, 13.0, c);
+    ui.painter().text(egui::pos2(rect.left() + 29.0, rect.center().y), egui::Align2::LEFT_CENTER, &short, font, p.fg);
+    let r = if short != text { r.on_hover_text(text) } else { r };
     if let Some(t) = tip {
         r.on_hover_text(t);
     }
@@ -2476,19 +2743,12 @@ fn conn_badge(ui: &mut egui::Ui, p: &Palette, state: Option<Conn>, age: Option<u
         Conn::Busy => (warn(p), crate::i18n::t("Đang kết nối…")),
         Conn::Down => (bad(p), crate::i18n::t("Mất kết nối")),
     };
-    let r = egui::Frame::new()
-        .fill(crate::kit::mix(p.bg2, c, if p.dark { 0.16 } else { 0.09 }))
-        .corner_radius(11)
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, c);
-                ui.label(RichText::new(text).size(11.5).color(p.fg2));
-            });
-        })
-        .response;
+    let font = egui::FontId::proportional(11.5);
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), p.fg2).size().x);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(tw + 30.0, 22.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 11.0, crate::kit::mix(p.bg2, c, if p.dark { 0.16 } else { 0.09 }));
+    ui.painter().circle_filled(egui::pos2(rect.left() + 12.0, rect.center().y), 3.5, c);
+    ui.painter().text(egui::pos2(rect.left() + 21.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, p.fg2);
     let mut tip = match age {
         Some(s) => crate::i18n::tf(format!("Cập nhật {}", ago_label(s))),
         None => String::new(),
@@ -2538,7 +2798,7 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]], tit
         let alerts = health_alerts(o);
         // A missing core count (an older or odd backend) reads "?" instead of "null".
         let ncpu = o["ncpu"].as_u64().map_or("?".to_string(), |n| n.to_string());
-        ui.horizontal_wrapped(|ui| {
+        row(ui, true, |ui| {
             if alerts.is_empty() {
                 alert_chip(ui, p, good(p), "check", crate::i18n::t("Không có gì bất thường"), None);
             }
@@ -2561,38 +2821,53 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]], tit
             }
         });
         ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            // System card, as in the WebView app's overview.
-            egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
-                ui.set_width(300.0);
-                // The grid goes under the title, not beside it (the row around is wrapped).
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(crate::i18n::t("HỆ THỐNG")).size(11.5).color(p.fg3));
-                    egui::Grid::new("linux-sys").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
-                        for (k, v) in [("Hostname", text_or_dash(o, "hostname")), ("OS", text_or_dash(o, "os")), ("Kernel", kernel_line(o)), ("Uptime", fmt_uptime(o["uptime"].as_f64().unwrap_or(0.0)))] {
-                            ui.label(RichText::new(k).size(12.5).color(p.fg2));
-                            // Long OS names end in "…"; the whole value shows on hover.
-                            ui.add(egui::Label::new(RichText::new(&v).size(12.5)).truncate()).on_hover_text(&v);
-                            ui.end_row();
-                        }
-                    });
+        // The system strip over the gauges. Both are laid out in columns of the pane's width: in a
+        // wrapping row the frames never wrapped and the last ones were cut off at the right edge.
+        card(ui, p, |ui| {
+            let facts = [("Hostname", text_or_dash(o, "hostname")), ("OS", text_or_dash(o, "os")), ("Kernel", kernel_line(o)), ("Uptime", fmt_uptime(o["uptime"].as_f64().unwrap_or(0.0)))];
+            let gap = ui.spacing().item_spacing.x;
+            for line in facts.chunks(card_cols(ui.available_width(), facts.len(), 170.0, gap)) {
+                ui.columns(line.len(), |cols| {
+                    for (ui, (k, v)) in cols.iter_mut().zip(line) {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(*k).size(11.5).color(p.fg3));
+                        // Long OS names end in "…"; the whole value shows on hover.
+                        ui.add(egui::Label::new(RichText::new(v).family(crate::theme::semibold())).truncate());
+                    }
                 });
-            });
-            let cpu_hist: Vec<f32> = hist.iter().map(|s| s[0]).collect();
-            let mem_hist: Vec<f32> = hist.iter().map(|s| s[1]).collect();
-            let load_hist: Vec<f32> = hist.iter().map(|s| s[2]).collect();
-            meter(ui, p, "CPU", o["cpu"].as_f64().unwrap_or(0.0) as f32, None, format!("{ncpu} cores · load {}", load.join(" ")), Some(&cpu_hist));
-            meter(ui, p, crate::i18n::t("Bộ nhớ"), used as f32 * 100.0 / total as f32, None, format!("{} / {}", crate::onedrive::fmt_size(used), crate::onedrive::fmt_size(total)), Some(&mem_hist));
-            // Load as a share of the cores: the bar fills at one waiting task per core.
-            if !load.is_empty() {
-                let lp = load_pct(o);
-                meter(ui, p, crate::i18n::t("Tải hệ thống"), lp, Some(load[0].clone()), format!("{} · {ncpu} cores", load.join(" / ")), Some(&load_hist))
-                    .on_hover_text(crate::i18n::tf(format!("Tải 1 / 5 / 15 phút. {lp:.0}% số lõi đang bận; trên 100% là có việc phải chờ.")));
             }
-            let st = mem["swapTotal"].as_u64().unwrap_or(0);
-            if st > 0 {
-                let su = mem["swapUsed"].as_u64().unwrap_or(0);
-                meter(ui, p, "Swap", su as f32 * 100.0 / st as f32, None, format!("{} / {}", crate::onedrive::fmt_size(su), crate::onedrive::fmt_size(st)), None);
+        });
+        let cpu_hist: Vec<f32> = hist.iter().map(|s| s[0]).collect();
+        let mem_hist: Vec<f32> = hist.iter().map(|s| s[1]).collect();
+        let load_hist: Vec<f32> = hist.iter().map(|s| s[2]).collect();
+        let size = crate::onedrive::fmt_size;
+        // No CPU figure (an unreadable /proc/stat) is not 0 %.
+        let cpu = o["cpu"].as_f64();
+        let mut meters = vec![
+            Meter { title: "CPU", pct: cpu.unwrap_or(0.0) as f32, big: cpu.is_none().then(|| "—".to_string()), detail: format!("{ncpu} cores · load {}", load.join(" ")), spark: Some(&cpu_hist), tip: None },
+            Meter { title: crate::i18n::t("Bộ nhớ"), pct: used as f32 * 100.0 / total as f32, big: None, detail: format!("{} / {}", size(used), size(total)), spark: Some(&mem_hist), tip: None },
+        ];
+        // Load as a share of the cores: the bar fills at one waiting task per core.
+        if !load.is_empty() {
+            let lp = load_pct(o);
+            let tip = crate::i18n::tf(format!("Tải 1 / 5 / 15 phút. {lp:.0}% số lõi đang bận; trên 100% là có việc phải chờ."));
+            meters.push(Meter { title: crate::i18n::t("Tải hệ thống"), pct: lp, big: Some(load[0].clone()), detail: format!("{} · {ncpu} cores", load.join(" / ")), spark: Some(&load_hist), tip: Some(tip) });
+        }
+        let st = mem["swapTotal"].as_u64().unwrap_or(0);
+        if st > 0 {
+            let su = mem["swapUsed"].as_u64().unwrap_or(0);
+            meters.push(Meter { title: "Swap", pct: su as f32 * 100.0 / st as f32, big: None, detail: format!("{} / {}", size(su), size(st)), spark: None, tip: None });
+        }
+        let per_row = card_cols(ui.available_width(), meters.len(), 170.0, 8.0);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for line in meters.chunks(per_row) {
+                ui.columns(per_row, |cols| {
+                    for (ui, m) in cols.iter_mut().zip(line) {
+                        meter(ui, p, m);
+                    }
+                });
+                ui.add_space(3.0);
             }
         });
         ui.add_space(8.0);
@@ -2611,7 +2886,7 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]], tit
                     let mount = d["mount"].as_str().unwrap_or("");
                     ui.add_sized([(w * 0.25).clamp(70.0, 180.0), 20.0], egui::Label::new(RichText::new(mount).family(crate::theme::semibold())).truncate()).on_hover_text(format!("{mount}\n{}", d["fs"].as_str().unwrap_or("")));
                     let color = if pct > 90.0 { bad(p) } else if pct > 75.0 { warn(p) } else { p.accent };
-                    ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_width((w * 0.3).clamp(60.0, 260.0)).desired_height(8.0));
+                    ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_width((w * 0.35).clamp(60.0, 420.0)).desired_height(8.0));
                     ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!(
                         "{pct:.0}% · trống {} / {} · {}",
                         crate::onedrive::fmt_size(d["avail"].as_u64().unwrap_or(0)),
@@ -2654,7 +2929,7 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
                 ui.horizontal(|ui| {
                     ui.add_sized([110.0, 20.0], egui::Label::new(RichText::new(n["iface"].as_str().unwrap_or("")).family(crate::theme::semibold())).truncate());
                     let state = n["state"].as_str().unwrap_or("");
-                    ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(state).color(if state == "UP" { good(p) } else { p.fg2 })));
+                    ui.add_sized([84.0, 20.0], egui::Label::new(RichText::new(state).color(if state == "UP" { good(p) } else { p.fg2 })));
                     let all = addrs.join("  ");
                     ui.add(egui::Label::new(RichText::new(&all).monospace()).truncate()).on_hover_text(addrs.join("\n"));
                 });
@@ -2663,7 +2938,7 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
         let docker = o["docker"].as_array().cloned().unwrap_or_default();
         if !docker.is_empty() {
             let running = docker.iter().filter(|d| d["state"] == "running" || (d["state"].is_null() && d["status"].as_str().unwrap_or("").starts_with("Up"))).count();
-            ui.horizontal_wrapped(|ui| {
+            row(ui, true, |ui| {
                 ui.label(RichText::new("Container Docker").family(crate::theme::semibold()));
                 ui.label(RichText::new(crate::i18n::tf(format!("{running} đang chạy / {}", docker.len()))).size(12.0).color(p.fg3));
                 ui.add_space(8.0);
@@ -2694,7 +2969,7 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
                         // Name, image and status share what the action buttons leave.
                         let w = ui.available_width();
                         let acts = docker_actions(&state);
-                        let acts_w = 42.0 * (acts.len() + 3) as f32;
+                        let acts_w = icons_width(acts.len() + 3);
                         // What the dot and buttons leave; a narrow pane drops the status column (it
                         // shows on the name's hover) rather than pushing the buttons off the edge.
                         let rest = (w - acts_w - 18.0).max(60.0);
@@ -2712,19 +2987,19 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
                             ui.add_sized([status_w, 20.0], egui::Label::new(RichText::new(status).color(color)).truncate()).on_hover_text(format!("{state}\n{status}"));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("rm").on_hover_text(crate::i18n::t("Xoá container")).clicked() {
+                            if crate::kit::icon_btn(ui, p, verb_icon("rm"), verb_tip("rm")).clicked() {
                                 act = Some(("rm", name.clone()));
                             }
                             for &a in acts.iter().rev() {
-                                if ui.small_button(a).clicked() {
+                                if crate::kit::icon_btn(ui, p, verb_icon(a), verb_tip(a)).clicked() {
                                     act = Some((a, name.clone()));
                                 }
                             }
-                            if ui.small_button("log").clicked() {
+                            if crate::kit::icon_btn(ui, p, verb_icon("log"), verb_tip("log")).clicked() {
                                 act = Some(("log", name.clone()));
                             }
                             let id = d["id"].as_str().unwrap_or("");
-                            if !id.is_empty() && ui.small_button("ID").on_hover_text(crate::i18n::tf(format!("Chép ID container: {id}"))).clicked() {
+                            if !id.is_empty() && crate::kit::icon_btn(ui, p, "copy", &crate::i18n::tf(format!("Chép ID container: {id}"))).clicked() {
                                 ui.ctx().copy_text(id.to_string());
                                 crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã chép ID container"));
                             }
@@ -2747,18 +3022,14 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
             ui.horizontal_wrapped(|ui| {
                 // By port number; a click copies the address.
                 for (proto, local) in &ports {
-                    let r = egui::Frame::new()
-                        .fill(p.bg2)
-                        .stroke(egui::Stroke::new(1.0, p.border))
-                        .corner_radius(10)
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(format!("{proto} {local}")).monospace().size(12.0).color(p.fg));
-                        })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(crate::i18n::t("Bấm để sao chép địa chỉ"));
+                    // Painted in one allocation so the chips wrap (a `Frame` in a row does not).
+                    let galley = ui.fonts_mut(|f| f.layout_no_wrap(format!("{proto} {local}"), egui::FontId::monospace(12.0), p.fg));
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(galley.size().x + 18.0, 24.0), egui::Sense::click());
+                    let edge = if r.hovered() { p.accent } else { p.border };
+                    ui.painter().rect(rect, 10.0, p.bg2, egui::Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.fg);
+                    crate::kit::focus_ring(ui, p, &r, rect, 10.0);
+                    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Bấm để sao chép địa chỉ"));
                     if r.clicked() {
                         ui.ctx().copy_text(local.clone());
                         crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép: {local}")));
@@ -2777,7 +3048,7 @@ fn docker_confirm(verb: &str, name: &str, d: &Value) -> Confirm {
     let live = matches!(docker_state(d).as_str(), "running" | "paused" | "restarting");
     let (title, ok) = match verb {
         "start" => (crate::i18n::tf(format!("Khởi động container {name}?")), crate::i18n::t("Khởi động")),
-        "stop" => (crate::i18n::tf(format!("Dừng container {name}?")), crate::i18n::t("Dừng")),
+        "stop" => (crate::i18n::tf(format!("Dừng container {name}?")), crate::i18n::t("Dừng lại")),
         "rm" => (crate::i18n::tf(format!("Xoá container {name}?")), crate::i18n::t("Xoá")),
         _ => (crate::i18n::tf(format!("Khởi động lại container {name}?")), crate::i18n::t("Khởi động lại")),
     };
@@ -3962,6 +4233,18 @@ mod tests {
         let down = json!({ "name": "db", "state": "exited", "status": "Exited (1) 2 hours ago" });
         assert!(docker_matches(&up, DockFilter::Running) && !docker_matches(&up, DockFilter::Stopped));
         assert!(docker_matches(&down, DockFilter::Stopped) && docker_matches(&down, DockFilter::All));
+    }
+
+    #[test]
+    fn overview_cards_fit_the_width() {
+        // Four gauges of 170 px with 8 px gaps need 704 px.
+        assert_eq!(card_cols(704.0, 4, 170.0, 8.0), 4);
+        assert_eq!(card_cols(703.0, 4, 170.0, 8.0), 2);
+        assert_eq!(card_cols(550.0, 3, 170.0, 8.0), 3);
+        assert_eq!(card_cols(400.0, 3, 170.0, 8.0), 2);
+        assert_eq!(card_cols(50.0, 4, 170.0, 8.0), 1);
+        assert_eq!(card_cols(500.0, 0, 170.0, 8.0), 1);
+        assert_eq!(icons_width(5), 144.0);
     }
 
     #[test]
