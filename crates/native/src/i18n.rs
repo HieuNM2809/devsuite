@@ -8367,6 +8367,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Phím", "Keys"),
             ("Đổi hướng sơ đồ (ngang / dọc)", "Turn the diagram (across / down)"),
             ("Sửa LR ↔ TD, RL ↔ BT ở dòng đầu", "Changes LR ↔ TD, RL ↔ BT on the first line"),
+            ("Các dòng", "Lines"),
+            ("{} dòng chữ", "{} lines"),
+            ("Số từ", "Words"),
+            ("Từ đơn", "Words"),
+            ("Mẫu số", "Format"),
+            ("Lưu kết quả ra tệp", "Save result to file"),
+            ("Không có gì để lưu", "Nothing to save"),
         ])
     })
 }
