@@ -8323,6 +8323,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bỏ mọi bộ lọc", "Clear all filters"),
             ("Kết quả {} / {}", "Match {} / {}"),
             ("Ô nhập đang trống", "The input is empty"),
+            ("Năm trước", "Previous year"),
+            ("Năm sau", "Next year"),
+            ("Chọn tháng khác", "Pick another month"),
+            ("Về các ngày trong tháng", "Back to the days of the month"),
+            ("Tháng {m}", "Month {m}"),
+            ("ÂL {lm}", "Lunar {lm}"),
         ])
     })
 }
