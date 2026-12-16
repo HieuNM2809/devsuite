@@ -8299,6 +8299,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thả tệp JSON (hoặc CSV) để mở", "Drop a JSON (or CSV) file to open it"),
             ("Thay đổi kế tiếp / trước", "Next / previous change"),
             ("Đang định dạng…", "Formatting…"),
+            ("Còn {n} công cụ ở dưới: {names}", "{n} more tools below: {names}"),
+            ("Còn {n} công cụ ở trên: {names}", "{n} more tools above: {names}"),
         ])
     })
 }
