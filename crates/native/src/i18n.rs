@@ -8301,6 +8301,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đang định dạng…", "Formatting…"),
             ("Còn {n} công cụ ở dưới: {names}", "{n} more tools below: {names}"),
             ("Còn {n} công cụ ở trên: {names}", "{n} more tools above: {names}"),
+            ("Tạm ngưng", "Pause"),
         ])
     })
 }
