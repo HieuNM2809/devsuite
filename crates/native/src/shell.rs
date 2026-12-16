@@ -16,6 +16,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+\\", "Bật/tắt xem hai công cụ cạnh nhau"),
             ("Ctrl+Alt+P", "Mở tool đang xem trong cửa sổ riêng; trong cửa sổ riêng: đưa về cửa sổ chính"),
             ("F1", "Bảng phím tắt này"),
+            ("Ctrl+,", "Mở cài đặt"),
             ("Ctrl+Shift+N", "Trung tâm thông báo"),
             ("Ctrl+Alt+L", "Khoá DevSuite (Windows Hello)"),
         ],
