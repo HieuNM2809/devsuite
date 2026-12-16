@@ -306,6 +306,13 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
     if !own_bg {
         theme.background = format!("#{:02x}{:02x}{:02x}", look.bg[0], look.bg[1], look.bg[2]);
         theme.pie_colors = (if look.dark { PIE_DARK } else { PIE_LIGHT }).map(str::to_string);
+        // Labels sit on their lines: a plate in the page's color reads as a gap in the line.
+        theme.edge_label_background = theme.background.clone();
+        if look.dark {
+            // Gray text on gray: the main branch and the first actor.
+            theme.git_colors[0] = "#4f7fc4".into();
+            theme.git_branch_label_colors[0] = "#ffffff".into();
+        }
     }
     for src in [&config, &front, &init] {
         if let Some(v) = src.get("themeVariables") {
@@ -313,6 +320,14 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
         }
     }
     let mut layout = mermaid_rs_renderer::LayoutConfig::default();
+    if hex(&theme.background).is_some_and(|[r, g, b, _]| (r as u32 + g as u32 + b as u32) < 384) {
+        // These two types have fixed light colors of their own.
+        let r = &mut layout.requirement;
+        (r.fill, r.label_color) = (theme.primary_color.clone(), theme.primary_text_color.clone());
+        (r.edge_stroke, r.edge_label_color, r.edge_label_background) = (theme.line_color.clone(), theme.primary_text_color.clone(), theme.background.clone());
+        layout.mindmap.root_fill = Some("#4f7fc4".into());
+        layout.mindmap.root_text = Some("#ffffff".into());
+    }
     for src in [&config, &front, &init] {
         for scope in [src, &src["flowchart"]] {
             if let Some(n) = scope["nodeSpacing"].as_f64() {
@@ -335,7 +350,7 @@ fn to_svg(code: &str, look: &Look) -> Result<(String, [u8; 4]), String> {
     let kind = kind_of(&src).map(|k| k.0);
     let ink = opts.theme.primary_text_color.clone();
     let page = opts.theme.background.clone();
-    let head = diagram_title(code, kind).map(|s| (s, opts.theme.text_color.clone(), opts.theme.background.clone()));
+    let head = diagram_title(code, kind).or_else(|| (kind == Some("Pie")).then(|| pie_title(code))?).map(|s| (s, opts.theme.text_color.clone(), opts.theme.background.clone()));
     // The parser can panic on odd input; keep that inside this job.
     let svg = std::panic::catch_unwind(move || render_src(&src, kind, opts)).map_err(|_| t("Không vẽ được sơ đồ (lỗi trình vẽ)").to_string())??;
     let svg = if svg.contains(BLOCK_SPACE) { svg.replace(BLOCK_SPACE, " ") } else { svg };
@@ -363,9 +378,1093 @@ fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOp
         Ok(()) | Err(mr::ParseError::UnknownParticipant { .. }) => {}
         Err(e) => return Err(e.to_string()),
     }
-    let parsed = mr::parse_mermaid(src).map_err(|e| parse_error(src, &e.to_string()))?;
-    let layout = mr::compute_layout(&parsed.graph, &opts.theme, &opts.layout);
-    Ok(mr::render_svg(&layout, &opts.theme, &opts.layout))
+    let mut graph = mr::parse_mermaid(src).map_err(|e| parse_error(src, &e.to_string()))?.graph;
+    // Drawn in its own band by `add_title` (the renderer's ran into the circle).
+    graph.pie_title = None;
+    if graph.kind == mr::ir::DiagramKind::Er {
+        // `: "ordered in"` is the label ordered in.
+        for l in graph.edges.iter_mut().filter_map(|e| e.label.as_mut()) {
+            *l = l.trim().trim_matches('"').to_string();
+        }
+    }
+    let mut layout = mr::compute_layout(&graph, &opts.theme, &opts.layout);
+    tidy(&mut layout, &graph, &opts, src.contains("UpdateRelStyle"));
+    let ends = er_ends(&mut layout, &opts.theme);
+    let svg = mr::render_svg(&layout, &opts.theme, &opts.layout);
+    Ok(mend_svg(layout.kind, svg, &layout, &opts.theme, &ends))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Second pass over the renderer's layout. mermaid-rs places nodes well, but its edges meet a
+// diamond beside its corner, run behind other boxes and leave their labels next to the line; some
+// other types overlap their own text. Everything here moves boxes, lines and labels before the
+// SVG is written, or mends the SVG where the renderer offers no field to change.
+// ---------------------------------------------------------------------------------------------
+
+type Pt = (f32, f32);
+
+/// Right, down, left, up.
+const DIRS: [Pt; 4] = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+/// Lines keep this far from boxes they do not touch.
+const EDGE_GAP: f32 = 8.0;
+/// Grid points looked at for all edges of one diagram; past it the rest keep the renderer's route.
+const ROUTE_BUDGET: usize = 250_000;
+const ROUTE_MAX_NODES: usize = 120;
+
+/// A place where an edge may touch a box; `cost` in px of detour.
+#[derive(Clone, Copy, Debug)]
+struct Port {
+    p: Pt,
+    dir: usize,
+    cost: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Seg {
+    a: Pt,
+    b: Pt,
+    edge: usize,
+}
+
+fn bx(x: f32, y: f32, w: f32, h: f32) -> egui::Rect {
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
+
+/// Do the open insides of two boxes meet?
+fn boxes_meet(a: egui::Rect, b: egui::Rect) -> bool {
+    a.min.x < b.max.x - 0.01 && b.min.x < a.max.x - 0.01 && a.min.y < b.max.y - 0.01 && b.min.y < a.max.y - 0.01
+}
+
+/// Does an upright or level segment run through the inside of a box?
+fn seg_hits(a: Pt, b: Pt, r: egui::Rect) -> bool {
+    a.0.min(b.0) < r.max.x - 0.01 && a.0.max(b.0) > r.min.x + 0.01 && a.1.min(b.1) < r.max.y - 0.01 && a.1.max(b.1) > r.min.y + 0.01
+}
+
+fn flat_sides(n: &mermaid_rs_renderer::layout::NodeLayout) -> bool {
+    use mermaid_rs_renderer::ir::NodeShape as S;
+    matches!(n.shape, S::Rectangle | S::RoundRect | S::Subroutine | S::ActorBox | S::Text)
+}
+
+/// The middle of each side (the corner of a diamond), then, on boxes with straight sides, points
+/// off the middle for edges that would otherwise share it.
+fn ports(n: &mermaid_rs_renderer::layout::NodeLayout, toward: Option<&mermaid_rs_renderer::layout::NodeLayout>) -> Vec<Port> {
+    use mermaid_rs_renderer::ir::NodeShape as S;
+    let (cx, cy) = (n.x + n.width / 2.0, n.y + n.height / 2.0);
+    let (hw, hh) = match n.shape {
+        S::Circle | S::DoubleCircle => (n.width.min(n.height) / 2.0, n.width.min(n.height) / 2.0),
+        // Slanted sides: half way up they sit inside the box by half the slant.
+        S::Parallelogram | S::ParallelogramAlt | S::Trapezoid | S::TrapezoidAlt => (n.width * 0.41, n.height / 2.0),
+        _ => (n.width / 2.0, n.height / 2.0),
+    };
+    let mut out: Vec<Port> = DIRS.iter().enumerate().map(|(dir, d)| Port { p: (cx + d.0 * hw, cy + d.1 * hh), dir, cost: 0.0 }).collect();
+    // Straight top and bottom, round or pointed sides: only a small shift to line up.
+    let caps = matches!(n.shape, S::Stadium | S::Hexagon | S::Cylinder);
+    if let Some(t) = toward.filter(|_| caps) {
+        let c = t.x + t.width / 2.0;
+        if (c - cx).abs() > 0.5 && (c - cx).abs() < 10.0 && n.width > 50.0 {
+            out.extend([1, 3].map(|dir| Port { p: (c, out[dir].p.1), dir, cost: 0.0 }));
+        }
+    }
+    if flat_sides(n) {
+        let other = toward.map(|t| (t.x + t.width / 2.0, t.y + t.height / 2.0));
+        for dir in 0..4 {
+            let base = out[dir].p;
+            // Along the side: (middle, half length).
+            let level = dir % 2 == 1;
+            let (mid, half) = if level { (cx, hw) } else { (cy, hh) };
+            let mut at: Vec<(f32, f32)> = vec![];
+            // Straight across from the other box's middle.
+            if let Some(o) = other {
+                let c = if level { o.0 } else { o.1 };
+                if (c - mid).abs() > 0.5 && (c - mid).abs() < half - 11.0 {
+                    at.push((c, if (c - mid).abs() < 10.0 { 0.0 } else { 8.0 }));
+                }
+            }
+            // The same offset on every box, so two boxes in line stay in line.
+            let q = if half >= 44.0 { 28.0 } else { half * 0.6 };
+            if half - q > 5.0 {
+                at.extend([(mid - q, 6.0 + q), (mid + q, 6.0 + q)]);
+            }
+            out.extend(at.into_iter().map(|(v, cost)| Port { p: if level { (v, base.1) } else { (base.0, v) }, dir, cost }));
+        }
+    }
+    out
+}
+
+/// May two edges run on the same line? Those that leave one box (or reach one) with the same look
+/// fan out from a common trunk; anything else on top of another edge would read as one line.
+fn share_line(a: &mermaid_rs_renderer::layout::EdgeLayout, b: &mermaid_rs_renderer::layout::EdgeLayout) -> bool {
+    if a.style != b.style || a.override_style.stroke != b.override_style.stroke || (a.from == b.from) == (a.to == b.to) {
+        return false;
+    }
+    if a.from == b.from {
+        a.arrow_start == b.arrow_start && a.arrow_start_kind == b.arrow_start_kind && a.start_decoration == b.start_decoration && a.start_label.is_none() && b.start_label.is_none()
+    } else {
+        a.arrow_end == b.arrow_end && a.arrow_end_kind == b.arrow_end_kind && a.end_decoration == b.end_decoration && a.end_label.is_none() && b.end_label.is_none()
+    }
+}
+
+/// Opens `d` px at coordinate `c` (x, or y when `down`): what lies past it moves, what spans it grows.
+fn stretch(l: &mut mermaid_rs_renderer::Layout, down: bool, c: f32, d: f32) {
+    let m = |v: f32| if v > c { v + d } else { v };
+    let span = |a: &mut f32, len: &mut f32| {
+        let end = m(*a + *len);
+        *a = m(*a);
+        *len = end - *a;
+    };
+    let pt = |p: &mut Pt| if down { p.1 = m(p.1) } else { p.0 = m(p.0) };
+    for n in l.nodes.values_mut() {
+        if down { span(&mut n.y, &mut n.height) } else { span(&mut n.x, &mut n.width) }
+    }
+    for s in &mut l.subgraphs {
+        if down { span(&mut s.y, &mut s.height) } else { span(&mut s.x, &mut s.width) }
+    }
+    for e in &mut l.edges {
+        e.points.iter_mut().for_each(pt);
+        for a in [&mut e.label_anchor, &mut e.start_label_anchor, &mut e.end_label_anchor].into_iter().flatten() {
+            pt(a);
+        }
+    }
+    if let mermaid_rs_renderer::layout::DiagramData::Graph { state_notes } = &mut l.diagram {
+        for n in state_notes {
+            if down { span(&mut n.y, &mut n.height) } else { span(&mut n.x, &mut n.width) }
+        }
+    }
+}
+
+/// Node boxes lines must go around (id empty for notes).
+fn obstacles(l: &mermaid_rs_renderer::Layout) -> Vec<(String, egui::Rect)> {
+    let mut v: Vec<(String, egui::Rect)> = l.nodes.values().filter(|n| !n.hidden && n.anchor_subgraph.is_none()).map(|n| (n.id.clone(), bx(n.x, n.y, n.width, n.height))).collect();
+    if let mermaid_rs_renderer::layout::DiagramData::Graph { state_notes } = &l.diagram {
+        v.extend(state_notes.iter().map(|n| (String::new(), bx(n.x, n.y, n.width, n.height))));
+    }
+    v
+}
+
+/// The share of the theme's font size edge labels are drawn at.
+fn label_scale(l: &mermaid_rs_renderer::Layout) -> f32 {
+    if l.kind == mermaid_rs_renderer::ir::DiagramKind::State { 0.85 } else { 1.0 }
+}
+
+/// The box an edge ends at: a node's, or a whole group's when the edge names the group.
+fn end_box(l: &mermaid_rs_renderer::Layout, id: &str) -> Option<mermaid_rs_renderer::layout::NodeLayout> {
+    let n = l.nodes.get(id)?;
+    let Some(s) = n.anchor_subgraph else { return (!n.hidden).then(|| n.clone()) };
+    let s = l.subgraphs.get(s)?;
+    let mut n = n.clone();
+    (n.x, n.y, n.width, n.height, n.shape) = (s.x, s.y, s.width, s.height, mermaid_rs_renderer::ir::NodeShape::Rectangle);
+    Some(n)
+}
+
+/// Widens the gaps between boxes that are too short for the edge's label and arrow.
+fn open_gaps(l: &mut mermaid_rs_renderer::Layout, flow: usize) {
+    use mermaid_rs_renderer::ir::{DiagramKind as K, EdgeArrowhead as H, EdgeDecoration as D};
+    let k = label_scale(l);
+    for i in 0..l.edges.len() {
+        let e = &l.edges[i];
+        if e.from == e.to {
+            continue;
+        }
+        let (Some(a), Some(b)) = (end_box(l, &e.from), end_box(l, &e.to)) else { continue };
+        let (ra, rb) = (bx(a.x, a.y, a.width, a.height), bx(b.x, b.y, b.width, b.height));
+        let gap = |down: bool| if down { ra.min.y.max(rb.min.y) - ra.max.y.min(rb.max.y) } else { ra.min.x.max(rb.min.x) - ra.max.x.min(rb.max.x) };
+        let mut down = flow % 2 == 1;
+        if gap(down) <= 0.0 {
+            down = !down;
+        }
+        let g = gap(down);
+        if g <= 0.0 {
+            continue;
+        }
+        let size = |t: &Option<mermaid_rs_renderer::layout::TextBlock>| t.as_ref().map(|t| if down { t.height * k } else { t.width * k });
+        let mut need = 32.0 + size(&e.label).map_or(0.0, |s| s + 24.0);
+        // Edges that fan out or in also bend on the way to their label.
+        let fan = l.edges.iter().filter(|x| x.from == e.from).count().max(l.edges.iter().filter(|x| x.to == e.to).count());
+        if e.label.is_some() && fan > 1 {
+            need += if fan > 2 { 40.0 } else { 22.0 };
+        }
+        need += size(&e.start_label).map_or(0.0, |s| s + 4.0) + size(&e.end_label).map_or(0.0, |s| s + 4.0);
+        if l.kind == K::Er {
+            need += 34.0;
+        }
+        for big in [matches!(e.arrow_end_kind, Some(H::OpenTriangle)), matches!(e.arrow_start_kind, Some(H::OpenTriangle)), matches!(e.start_decoration, Some(D::Diamond | D::DiamondFilled)), matches!(e.end_decoration, Some(D::Diamond | D::DiamondFilled))] {
+            need += if big { 12.0 } else { 0.0 };
+        }
+        if g >= need {
+            continue;
+        }
+        let side = |r: egui::Rect| if down { (r.min.y, r.max.y) } else { (r.min.x, r.max.x) };
+        let (lo, hi) = (side(ra).1.min(side(rb).1), side(ra).0.max(side(rb).0));
+        let boxes: Vec<(f32, f32)> = obstacles(l).iter().map(|o| side(o.1)).collect();
+        // A cut that goes through no box, nearest the middle of the gap.
+        let mut cuts: Vec<f32> = vec![lo, (lo + hi) / 2.0, hi - 0.01];
+        cuts.extend(boxes.iter().flat_map(|b| [b.0 - 0.01, b.1]).filter(|v| *v >= lo && *v < hi));
+        cuts.sort_by(|x, y| (x - (lo + hi) / 2.0).abs().total_cmp(&(y - (lo + hi) / 2.0).abs()));
+        if let Some(c) = cuts.into_iter().find(|c| !boxes.iter().any(|b| b.0 <= *c && b.1 > *c)) {
+            stretch(l, down, c, need - g);
+            continue;
+        }
+        // Boxes in other ranks are in the way of a cut: a box with no other edge moves by itself.
+        let mut ends = [(e.from.clone(), ra, rb), (e.to.clone(), rb, ra)];
+        ends.reverse();
+        if !l.subgraphs.is_empty() {
+            continue;
+        }
+        for (id, me, other) in ends {
+            if l.edges.iter().filter(|x| x.from == id || x.to == id).count() != 1 {
+                continue;
+            }
+            let d = (need - g) * if side(me).0 >= side(other).1 { 1.0 } else { -1.0 };
+            let to = me.translate(if down { egui::vec2(0.0, d) } else { egui::vec2(d, 0.0) });
+            if obstacles(l).iter().any(|o| o.0 != id && boxes_meet(o.1, to.expand(EDGE_GAP))) {
+                continue;
+            }
+            if let Some(n) = l.nodes.get_mut(&id) {
+                (n.x, n.y) = (to.min.x, to.min.y);
+            }
+            break;
+        }
+    }
+}
+
+/// A route from one box to the other along a sparse grid (A*): short, few bends, around every box,
+/// not on top of or across other edges. None when there is none within the budget.
+#[allow(clippy::too_many_arguments)]
+fn route(src: (egui::Rect, &[Port]), dst: (egui::Rect, &[Port]), boxes: &[egui::Rect], titles: &[egui::Rect], lanes: (&[f32], &[f32]), segs: &[(Seg, bool)], (bend_late, room): (bool, f32), flow: usize, budget: &mut usize) -> Option<Vec<Pt>> {
+    let grid = |lanes: &[f32], axis: fn(&Port) -> f32| -> Vec<f32> {
+        let mut v: Vec<f32> = vec![];
+        let mut own: Vec<f32> = src.1.iter().chain(dst.1).map(axis).collect();
+        own.sort_by(f32::total_cmp);
+        own.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+        v.extend(lanes.iter().filter(|x| !own.iter().any(|o| (o - **x).abs() < 1.5)));
+        v.extend(own);
+        v.sort_by(f32::total_cmp);
+        v.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+        v
+    };
+    let (xs, ys) = (grid(lanes.0, |p| p.p.0), grid(lanes.1, |p| p.p.1));
+    let near = |v: &[f32], x: f32| v.iter().enumerate().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |i| i.0);
+    let (nx, ny) = (xs.len(), ys.len());
+    let at = |ix: usize, iy: usize, d: usize| (iy * nx + ix) * 4 + d;
+    let goals: Vec<(usize, usize, usize, f32)> = dst.1.iter().map(|p| (near(&xs, p.p.0), near(&ys, p.p.1), (p.dir + 2) % 4, p.cost)).collect();
+    let h = |ix: usize, iy: usize| goals.iter().map(|g| (xs[g.0] - xs[ix]).abs() + (ys[g.1] - ys[iy]).abs()).fold(f32::INFINITY, f32::min);
+    let mut best = vec![f32::INFINITY; nx * ny * 4];
+    let mut from = vec![u32::MAX; nx * ny * 4];
+    // Costs in 1/64 px so the heap can order them.
+    let key = |c: f32| std::cmp::Reverse((c * 64.0) as u64);
+    let mut heap = std::collections::BinaryHeap::new();
+    for p in src.1 {
+        let s = at(near(&xs, p.p.0), near(&ys, p.p.1), p.dir);
+        if p.cost < best[s] {
+            best[s] = p.cost;
+            heap.push((key(p.cost + h(near(&xs, p.p.0), near(&ys, p.p.1))), s));
+        }
+    }
+    // Along a port's own line, outside the box: the only way past the gap kept around it.
+    let on_port = |a: Pt, b: Pt, ps: &[Port]| {
+        ps.iter().any(|p| {
+            let (ax, across) = if p.dir % 2 == 0 { ((a.0, b.0, p.p.0), (a.1, b.1, p.p.1)) } else { ((a.1, b.1, p.p.1), (a.0, b.0, p.p.0)) };
+            let out = if p.dir < 2 { ax.0.min(ax.1) >= ax.2 - 1.0 } else { ax.0.max(ax.1) <= ax.2 + 1.0 };
+            out && (across.0 - across.2).abs() < 1.0 && (across.1 - across.2).abs() < 1.0
+        })
+    };
+    let blocked = |a: Pt, b: Pt| {
+        boxes.iter().any(|r| seg_hits(a, b, r.expand(EDGE_GAP)) && !((*r == src.0 && on_port(a, b, src.1)) || (*r == dst.0 && on_port(a, b, dst.1))))
+    };
+    let mut goal = None;
+    while let Some((k, s)) = heap.pop() {
+        if *budget == 0 {
+            return None;
+        }
+        let (ix, iy, d) = ((s / 4) % nx, s / 4 / nx, s % 4);
+        let g = best[s];
+        if k.0 > key(g + h(ix, iy)).0 {
+            continue;
+        }
+        *budget -= 1;
+        if goals.iter().any(|q| (q.0, q.1, q.2) == (ix, iy, d)) {
+            goal = Some(s);
+            break;
+        }
+        for nd in [d, (d + 1) % 4, (d + 3) % 4] {
+            let (jx, jy) = match nd {
+                0 if ix + 1 < nx => (ix + 1, iy),
+                1 if iy + 1 < ny => (ix, iy + 1),
+                2 if ix > 0 => (ix - 1, iy),
+                3 if iy > 0 => (ix, iy - 1),
+                _ => continue,
+            };
+            let (a, b) = ((xs[ix], ys[iy]), (xs[jx], ys[jy]));
+            if blocked(a, b) {
+                continue;
+            }
+            let len = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+            let mut c = g + len;
+            if nd != d {
+                // Turning on the source's port itself would run along its side.
+                if from[s] == u32::MAX {
+                    continue;
+                }
+                // A turn right at a box leaves no room for the arrow head.
+                let p = egui::pos2(a.0, a.1);
+                c += if src.0.distance_to_pos(p).min(dst.0.distance_to_pos(p)) < room { 54.0 } else { 24.0 };
+            }
+            if nd % 2 != flow % 2 {
+                // Sideways runs sit near the source (fan-out) or near the target (fan-in).
+                let edge = if bend_late { dst.0 } else { src.0 };
+                let off = if flow % 2 == 0 { (a.0 - edge.center().x).abs() } else { (a.1 - edge.center().y).abs() };
+                c += (off * 0.002).min(1.0) * len.min(40.0);
+            }
+            for (o, shared) in segs {
+                let level = (a.1 - b.1).abs() < 0.01;
+                let o_level = (o.a.1 - o.b.1).abs() <= (o.a.0 - o.b.0).abs();
+                if level == o_level {
+                    let (gap, a0, a1, b0, b1) = if level { (a.1 - o.a.1, a.0.min(b.0), a.0.max(b.0), o.a.0.min(o.b.0), o.a.0.max(o.b.0)) } else { (a.0 - o.a.0, a.1.min(b.1), a.1.max(b.1), o.a.1.min(o.b.1), o.a.1.max(o.b.1)) };
+                    let on = a1.min(b1) - a0.max(b0);
+                    if gap.abs() < 6.0 && on > 0.01 {
+                        c += if *shared && gap.abs() < 1.0 { 0.0 } else { 8.0 * on };
+                    }
+                } else if !*shared && a.0.min(b.0) < o.a.0.max(o.b.0) && a.0.max(b.0) >= o.a.0.min(o.b.0) && a.1.min(b.1) < o.a.1.max(o.b.1) && a.1.max(b.1) >= o.a.1.min(o.b.1) {
+                    c += 40.0;
+                }
+            }
+            if titles.iter().any(|r| seg_hits(a, b, *r)) {
+                c += 100.0;
+            }
+            let t = at(jx, jy, nd);
+            // Ports off the middle cost a little when the path ends there.
+            let end = goals.iter().find(|q| (q.0, q.1, q.2) == (jx, jy, nd)).map_or(0.0, |q| q.3);
+            if c + end < best[t] {
+                best[t] = c + end;
+                from[t] = s as u32;
+                heap.push((key(c + end + h(jx, jy)), t));
+            }
+        }
+    }
+    let mut s = goal?;
+    let mut path = vec![(xs[(s / 4) % nx], ys[s / 4 / nx])];
+    while from[s] != u32::MAX {
+        s = from[s] as usize;
+        path.push((xs[(s / 4) % nx], ys[s / 4 / nx]));
+    }
+    path.reverse();
+    Some(straighten(path))
+}
+
+/// Without the points in the middle of a straight run.
+fn straighten(path: Vec<Pt>) -> Vec<Pt> {
+    let mut out: Vec<Pt> = vec![];
+    for p in path {
+        if out.last().is_some_and(|q| (q.0 - p.0).abs() < 0.01 && (q.1 - p.1).abs() < 0.01) {
+            continue;
+        }
+        if let [.., a, b] = out[..] {
+            if ((b.0 - a.0) * (p.1 - b.1) - (b.1 - a.1) * (p.0 - b.0)).abs() < 0.01 {
+                out.pop();
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Cuts `d` px off the last segment (room for an arrow head drawn past the line's end).
+fn trim_end(path: &mut [Pt], d: f32) {
+    let n = path.len();
+    if n < 2 || d <= 0.0 {
+        return;
+    }
+    let (a, b) = (path[n - 2], path[n - 1]);
+    let len = (b.0 - a.0).hypot(b.1 - a.1);
+    if len > d + 1.0 {
+        path[n - 1] = (b.0 - (b.0 - a.0) * d / len, b.1 - (b.1 - a.1) * d / len);
+    }
+}
+
+/// Routes every edge between two plain boxes again and puts its labels on the line.
+fn clean_edges(l: &mut mermaid_rs_renderer::Layout, flow: usize) {
+    use mermaid_rs_renderer::ir::{DiagramKind as K, EdgeArrowhead as H, EdgeDecoration as D};
+    if l.edges.is_empty() || l.nodes.len() > ROUTE_MAX_NODES || l.edges.len() > 2 * ROUTE_MAX_NODES {
+        return;
+    }
+    open_gaps(l, flow);
+    let obs = obstacles(l);
+    let boxes: Vec<egui::Rect> = obs.iter().map(|o| o.1).collect();
+    let titles: Vec<egui::Rect> = l.subgraphs.iter().filter(|s| !s.label.trim().is_empty()).map(|s| bx(s.x + (s.width - s.label_block.width) / 2.0, s.y + 8.0, s.label_block.width, s.label_block.height + 6.0)).collect();
+    let gap = |l: &mermaid_rs_renderer::Layout, e: &mermaid_rs_renderer::layout::EdgeLayout| -> Option<(f32, f32)> {
+        let (a, b) = (end_box(l, &e.from)?, end_box(l, &e.to)?);
+        let (ra, rb) = (bx(a.x, a.y, a.width, a.height), bx(b.x, b.y, b.width, b.height));
+        // An edge between a group and something inside it keeps the renderer's line.
+        if ra.contains_rect(rb) || rb.contains_rect(ra) {
+            return None;
+        }
+        let g = match flow { 0 => rb.min.x - ra.max.x, 1 => rb.min.y - ra.max.y, 2 => ra.min.x - rb.max.x, _ => ra.min.y - rb.max.y };
+        Some((g, ra.center().distance(rb.center())))
+    };
+    // Forward edges first, short ones before long ones: they get the straight lines.
+    let mut order: Vec<(bool, f32, usize)> = l.edges.iter().enumerate().filter(|(_, e)| e.from != e.to).filter_map(|(i, e)| gap(l, e).map(|(g, d)| (g <= 0.0, d, i))).collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let todo: Vec<usize> = order.iter().map(|o| o.2).collect();
+    let mut segs: Vec<Seg> = vec![];
+    let add = |segs: &mut Vec<Seg>, i: usize, pts: &[Pt]| segs.extend(pts.windows(2).map(|w| Seg { a: w[0], b: w[1], edge: i }));
+    for (i, e) in l.edges.iter().enumerate() {
+        if !todo.contains(&i) {
+            add(&mut segs, i, &e.points);
+        }
+    }
+    let mut used: Vec<(String, Pt, usize)> = vec![];
+    let mut budget = ROUTE_BUDGET;
+    let block = l.kind == K::Block;
+    let mut lines: Vec<Vec<Pt>> = vec![vec![]; l.edges.len()];
+    for i in todo.iter().copied() {
+        let Some(g) = gap(l, &l.edges[i]) else { continue };
+        let path = match edge_path(l, i, g.0 > 0.0, flow, (&boxes, &titles, &[]), &segs, &used, &mut budget) {
+            Some(p) => p,
+            // The block grid joins middles: keep the line, from border to border.
+            None if block => {
+                let e = &l.edges[i];
+                let (Some(a), Some(b)) = (end_box(l, &e.from), end_box(l, &e.to)) else { continue };
+                border_line(bx(a.x, a.y, a.width, a.height), bx(b.x, b.y, b.width, b.height))
+            }
+            None => {
+                add(&mut segs, i, &l.edges[i].points);
+                continue;
+            }
+        };
+        add(&mut segs, i, &path);
+        used.push((l.edges[i].from.clone(), path[0], i));
+        used.push((l.edges[i].to.clone(), path[path.len() - 1], i));
+        lines[i] = path;
+    }
+    let kind = l.kind;
+    let set = |e: &mut mermaid_rs_renderer::layout::EdgeLayout, mut path: Vec<Pt>| {
+        let inset = |on: bool, head: Option<H>, deco: Option<D>| match (kind, head, deco) {
+            (K::Class, Some(H::OpenTriangle), _) if on => 17.0,
+            (K::Class, Some(H::ClassDependency), _) if on => 5.0,
+            (K::Class, None, _) if on => 4.0,
+            (K::Flowchart, _, Some(D::Circle | D::Cross)) => 6.0,
+            // Its arrow head is drawn past the line's end, under the block.
+            (K::Block, _, _) if on => 6.0,
+            _ => 0.0,
+        };
+        trim_end(&mut path, inset(e.arrow_end, e.arrow_end_kind, e.end_decoration));
+        path.reverse();
+        trim_end(&mut path, inset(e.arrow_start, e.arrow_start_kind, e.start_decoration));
+        path.reverse();
+        e.points = path;
+    };
+    let back: Vec<bool> = l.edges.iter().map(|e| gap(l, e).is_some_and(|g| g.0 <= 0.0)).collect();
+    for (i, path) in lines.iter().enumerate().filter(|(_, p)| p.len() > 1) {
+        set(&mut l.edges[i], path.clone());
+    }
+    let mut taken = end_labels(l, &boxes, &titles, &segs);
+    // Edges the pass above left alone have labels too.
+    let rest: Vec<usize> = (0..l.edges.len()).filter(|i| !todo.contains(i)).collect();
+    for i in todo.into_iter().chain(rest) {
+        let Some((cost, mut c, mut r)) = label_spot(l, i, &boxes, &titles, &taken, &segs) else { continue };
+        if cost >= 700.0 && lines[i].len() > 1 {
+            // Its label lands on another label: go round that one with room for this text.
+            let wide: Vec<egui::Rect> = taken.iter().filter(|t| boxes_meet(**t, r)).map(|t| t.expand2(egui::vec2(r.width() / 2.0 - EDGE_GAP + 4.0, r.height() / 2.0 - EDGE_GAP + 4.0).max(egui::Vec2::ZERO))).collect();
+            let others: Vec<Seg> = segs.iter().filter(|s| s.edge != i).copied().collect();
+            let ends: Vec<(String, Pt, usize)> = used.iter().filter(|u| u.2 != i).cloned().collect();
+            if let Some(p) = edge_path(l, i, !back[i], flow, (&boxes, &titles, &wide), &others, &ends, &mut budget) {
+                let old = l.edges[i].points.clone();
+                set(&mut l.edges[i], p.clone());
+                let mut new_segs = others;
+                add(&mut new_segs, i, &p);
+                match label_spot(l, i, &boxes, &titles, &taken, &new_segs) {
+                    Some(n) if n.0 < cost => {
+                        (c, r) = (n.1, n.2);
+                        segs = new_segs;
+                    }
+                    _ => l.edges[i].points = old,
+                }
+            }
+        }
+        taken.push(r);
+        l.edges[i].label_anchor = Some(c);
+    }
+    fit_page(l);
+}
+
+/// One edge's route: which sides it uses, the lanes open to it, then `route`. `around` is (boxes,
+/// group titles to avoid, labels to go round).
+#[allow(clippy::too_many_arguments)]
+fn edge_path(l: &mermaid_rs_renderer::Layout, i: usize, forward: bool, flow: usize, around: (&[egui::Rect], &[egui::Rect], &[egui::Rect]), segs: &[Seg], used: &[(String, Pt, usize)], budget: &mut usize) -> Option<Vec<Pt>> {
+    let e = &l.edges[i];
+    let (a, b) = (end_box(l, &e.from)?, end_box(l, &e.to)?);
+    let (ra, rb) = (bx(a.x, a.y, a.width, a.height), bx(b.x, b.y, b.width, b.height));
+    // Which sides read best: along the flow going forward, facing sides for neighbours in one
+    // rank, and anything but the flow sides for an edge that goes back.
+    let side_cost = |dir: usize, start: bool, flat: bool| -> f32 {
+        let want = if start { flow } else { (flow + 2) % 4 };
+        if forward {
+            if dir == want { 0.0 } else if dir % 2 == flow % 2 { 90.0 } else if !start { 75.0 } else if flat { 60.0 } else { 45.0 }
+        } else {
+            let (p, q) = if start { (ra, rb) } else { (rb, ra) };
+            let facing = match dir { 0 => q.min.x >= p.max.x, 1 => q.min.y >= p.max.y, 2 => q.max.x <= p.min.x, _ => q.max.y <= p.min.y };
+            let apart = if flow % 2 == 1 { ra.max.y <= rb.min.y || rb.max.y <= ra.min.y } else { ra.max.x <= rb.min.x || rb.max.x <= ra.min.x };
+            if dir % 2 == flow % 2 { if apart { 50.0 } else { 30.0 } } else if facing || apart { 0.0 } else { 20.0 }
+        }
+    };
+    let priced = |id: &str, n: &mermaid_rs_renderer::layout::NodeLayout, t: &mermaid_rs_renderer::layout::NodeLayout, start: bool| -> Vec<Port> {
+        let mut v = ports(n, Some(t));
+        for p in &mut v {
+            p.cost += side_cost(p.dir, start, flat_sides(n));
+            if used.iter().any(|u| u.0 == id && (u.1 .0 - p.p.0).abs() < 4.0 && (u.1 .1 - p.p.1).abs() < 4.0 && !share_line(e, &l.edges[u.2])) {
+                p.cost += 60.0;
+            }
+        }
+        v
+    };
+    let (pa, pb) = (priced(&e.from, &a, &b, true), priced(&e.to, &b, &a, false));
+    // Lanes beside the boxes around this edge, and half way between its ends.
+    let area = ra.union(rb).expand(if around.0.len() <= 25 { 4000.0 } else { 220.0 });
+    let (mut xs, mut ys) = (vec![(ra.max.x.min(rb.max.x) + ra.min.x.max(rb.min.x)) / 2.0], vec![(ra.max.y.min(rb.max.y) + ra.min.y.max(rb.min.y)) / 2.0]);
+    for r in around.0.iter().chain(around.2).filter(|r| r.intersects(area)) {
+        for d in [12.0, 20.0, 34.0] {
+            xs.extend([r.min.x - d, r.max.x + d]);
+            ys.extend([r.min.y - d, r.max.y + d]);
+        }
+    }
+    let outs = l.edges.iter().filter(|x| x.from == e.from).count();
+    let ins = l.edges.iter().filter(|x| x.to == e.to).count();
+    // The first bend clears the arrow head, or the small label beside that end.
+    let room = [&e.start_label, &e.end_label].into_iter().flatten().fold(16.0f32, |m, t| m.max(t.height + 8.0));
+    let seen: Vec<(Seg, bool)> = segs.iter().map(|s| (*s, share_line(e, &l.edges[s.edge]))).collect();
+    let mut all: Vec<egui::Rect> = around.0.iter().chain(around.2).copied().collect();
+    for (n, r) in [(&a, ra), (&b, rb)] {
+        if n.anchor_subgraph.is_some() {
+            all.push(r);
+        }
+    }
+    route((ra, &pa), (rb, &pb), &all, around.1, (&xs, &ys), &seen, (ins > outs, room), flow, budget).filter(|p| p.len() > 1)
+}
+
+/// The line between two boxes' middles, cut at their borders.
+fn border_line(a: egui::Rect, b: egui::Rect) -> Vec<Pt> {
+    let cut = |r: egui::Rect, to: egui::Pos2| {
+        let (c, d) = (r.center(), to - r.center());
+        let k = (r.width() / 2.0 / d.x.abs().max(1e-3)).min(r.height() / 2.0 / d.y.abs().max(1e-3)).min(1.0);
+        (c.x + d.x * k, c.y + d.y * k)
+    };
+    vec![cut(a, b.center()), cut(b, a.center())]
+}
+
+/// What a label at `r` would cover, as a cost.
+fn label_hits(r: egui::Rect, boxes: &[egui::Rect], titles: &[egui::Rect], taken: &[egui::Rect]) -> f32 {
+    let n = |v: &[egui::Rect], r: egui::Rect, c: f32| v.iter().filter(|b| boxes_meet(r, **b)).count() as f32 * c;
+    n(boxes, r, 1000.0) + n(taken, r.expand(1.0), 800.0) + n(titles, r, 200.0)
+}
+
+/// Puts the small labels at the ends of edges ("1", "many") beside their lines; returns the space
+/// they take.
+fn end_labels(l: &mut mermaid_rs_renderer::Layout, boxes: &[egui::Rect], titles: &[egui::Rect], segs: &[Seg]) -> Vec<egui::Rect> {
+    let k = label_scale(l);
+    let mut taken: Vec<egui::Rect> = vec![];
+    for i in 0..l.edges.len() {
+        let mut pts = l.edges[i].points.clone();
+        for end in [false, true] {
+            if end {
+                pts.reverse();
+            }
+            let e = &l.edges[i];
+            let Some((w, h)) = (if end { &e.end_label } else { &e.start_label }).as_ref().map(|t| (t.width * k + 4.0, t.height * k + 2.0)) else { continue };
+            let [p, q, ..] = pts[..] else { continue };
+            let up = (p.0 - q.0).abs() < (p.1 - q.1).abs();
+            let best = [(1.0f32, 0.0f32), (-1.0, 0.0), (1.0, 14.0), (-1.0, 14.0)]
+                .into_iter()
+                .map(|(s, far)| {
+                    let c = if up { (p.0 + s * (w / 2.0 + 9.0), p.1 + (q.1 - p.1).signum() * (h / 2.0 + 3.0 + far)) } else { (p.0 + (q.0 - p.0).signum() * (w / 2.0 + 6.0 + far), p.1 - s * (h / 2.0 + 8.0)) };
+                    let r = bx(c.0 - w / 2.0, c.1 - h / 2.0, w, h);
+                    (label_hits(r, boxes, titles, &taken) + segs.iter().filter(|g| seg_hits(g.a, g.b, r)).count() as f32 * 60.0 + far, c, r)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, c, r)) = best {
+                taken.push(r);
+                let e = &mut l.edges[i];
+                *(if end { &mut e.end_label_anchor } else { &mut e.start_label_anchor }) = Some(c);
+            }
+        }
+    }
+    taken
+}
+
+/// The best place for an edge's label: (cost, middle, box). In the middle of a run long enough for
+/// it, off boxes, other labels and other lines.
+fn label_spot(l: &mermaid_rs_renderer::Layout, i: usize, boxes: &[egui::Rect], titles: &[egui::Rect], taken: &[egui::Rect], segs: &[Seg]) -> Option<(f32, Pt, egui::Rect)> {
+    let k = label_scale(l);
+    let e = &l.edges[i];
+    let (w, h) = e.label.as_ref().filter(|t| t.width > 0.0).map(|t| (t.width * k + 9.0, t.height * k + 5.0))?;
+    let n = e.points.len();
+    let mut best: Option<(f32, Pt, egui::Rect)> = None;
+    for (j, s) in e.points.windows(2).enumerate() {
+        let (a, b) = (s[0], s[1]);
+        let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
+        let (len, need) = if dx > dy { (dx, w) } else { (dy, h) };
+        // A last run ends in an arrow head: its middle is half way to the head's back.
+        let tail = if j + 2 == n { (10.0 / len.max(1.0)).min(0.3) } else { 0.0 };
+        for f in [0.5f32, 0.35, 0.65, 0.2, 0.8] {
+            let f = f * (1.0 - tail);
+            let c = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+            let r = bx(c.0 - w / 2.0, c.1 - h / 2.0, w, h);
+            let over = segs.iter().filter(|g| g.edge != i && seg_hits(g.a, g.b, r)).count().min(4) as f32 * 60.0;
+            let near = boxes.iter().filter(|b| boxes_meet(r.expand(5.0), **b)).count() as f32 * 30.0;
+            // Off the arrow head.
+            let tip = e.points[n - 1];
+            let head = if j + 2 == n && r.expand(9.0).contains(egui::pos2(tip.0, tip.1)) { 25.0 } else { 0.0 };
+            let cost = label_hits(r, boxes, titles, taken) + near + head + over + (need + 16.0 - len).max(0.0) * 1.5 + (f - 0.5).abs() * 20.0 - len.min(200.0) * 0.05;
+            if best.as_ref().is_none_or(|b| cost < b.0) {
+                best = Some((cost, c, r));
+            }
+        }
+    }
+    best
+}
+
+/// Moves the diagram to an 8 px margin and sizes the page to it.
+fn fit_page(l: &mut mermaid_rs_renderer::Layout) {
+    let k = label_scale(l);
+    let mut r = egui::Rect::NOTHING;
+    for (_, b) in obstacles(l) {
+        r = r.union(b);
+    }
+    for s in &l.subgraphs {
+        r = r.union(bx(s.x, s.y, s.width, s.height));
+    }
+    for e in &l.edges {
+        e.points.iter().for_each(|p| r.extend_with(egui::pos2(p.0, p.1)));
+        for (t, a) in [(&e.label, e.label_anchor), (&e.start_label, e.start_label_anchor), (&e.end_label, e.end_label_anchor)] {
+            if let (Some(t), Some(a)) = (t, a) {
+                r = r.union(bx(a.0 - t.width * k / 2.0 - 5.0, a.1 - t.height * k / 2.0 - 3.0, t.width * k + 10.0, t.height * k + 6.0));
+            }
+        }
+    }
+    if !r.is_finite() || r.is_negative() {
+        return;
+    }
+    let (dx, dy) = (8.0 - r.min.x, 8.0 - r.min.y);
+    for n in l.nodes.values_mut() {
+        n.x += dx;
+        n.y += dy;
+    }
+    for s in &mut l.subgraphs {
+        s.x += dx;
+        s.y += dy;
+    }
+    for e in &mut l.edges {
+        e.points.iter_mut().for_each(|p| *p = (p.0 + dx, p.1 + dy));
+        for a in [&mut e.label_anchor, &mut e.start_label_anchor, &mut e.end_label_anchor].into_iter().flatten() {
+            *a = (a.0 + dx, a.1 + dy);
+        }
+    }
+    if let mermaid_rs_renderer::layout::DiagramData::Graph { state_notes } = &mut l.diagram {
+        for n in state_notes {
+            n.x += dx;
+            n.y += dy;
+        }
+    }
+    l.width = r.width() + 16.0;
+    l.height = r.height() + 16.0;
+}
+
+/// Moves and mends in the layout, by diagram type.
+fn tidy(l: &mut mermaid_rs_renderer::Layout, graph: &mermaid_rs_renderer::Graph, opts: &mermaid_rs_renderer::RenderOptions, own_c4_offsets: bool) {
+    use mermaid_rs_renderer::ir::{DiagramKind as K, Direction as Dir};
+    use mermaid_rs_renderer::layout::DiagramData as Data;
+    let flow = match graph.direction {
+        Dir::LeftRight => 0,
+        Dir::TopDown => 1,
+        Dir::RightLeft => 2,
+        Dir::BottomTop => 3,
+    };
+    match l.kind {
+        K::Er => er_heights(l, opts),
+        K::Kanban => kanban_cards(l),
+        K::Block => {
+            if let Some(b) = &graph.block {
+                block_cells(l, b);
+            }
+        }
+        _ => {}
+    }
+    if matches!(l.kind, K::Flowchart | K::Class | K::State | K::Er | K::Requirement | K::Block) && matches!(l.diagram, Data::Graph { .. }) {
+        clean_edges(l, flow);
+    }
+    match &mut l.diagram {
+        Data::Sankey(s) => {
+            let widths: std::collections::HashMap<String, f32> = l.nodes.iter().map(|(id, n)| (id.clone(), n.label.width)).collect();
+            sankey_space(s, &widths);
+            (l.width, l.height) = (s.width, s.height);
+        }
+        Data::C4(c) => {
+            c4_space(c, own_c4_offsets);
+            (l.width, l.height) = (c.viewbox_width, c.viewbox_height);
+        }
+        _ => {}
+    }
+}
+
+/// Entity boxes only as tall as their rows (the renderer leaves about two blank ones).
+fn er_heights(l: &mut mermaid_rs_renderer::Layout, opts: &mermaid_rs_renderer::RenderOptions) {
+    let size = opts.theme.font_size;
+    let line = size * opts.layout.label_line_height;
+    for n in l.nodes.values_mut() {
+        let rows = n.label.lines.iter().skip(1).filter(|s| !s.trim().is_empty() && s.trim() != "---").count();
+        if rows > 0 {
+            n.height = n.height.min((line + size * 0.6).max(line + 6.0) + rows as f32 * line + 2.0);
+        }
+    }
+}
+
+/// Kanban: cards start under the column's title (they cut its lower half) and fill the column.
+fn kanban_cards(l: &mut mermaid_rs_renderer::Layout) {
+    for s in &mut l.subgraphs {
+        let top = s.nodes.iter().filter_map(|id| l.nodes.get(id)).map(|n| n.y).fold(f32::INFINITY, f32::min);
+        if !top.is_finite() || s.label.trim().is_empty() {
+            continue;
+        }
+        let d = (s.y + s.label_block.height + 20.0 - top).max(0.0);
+        for id in &s.nodes {
+            if let Some(n) = l.nodes.get_mut(id) {
+                n.y += d;
+                (n.x, n.width) = (s.x + 8.0, (s.width - 16.0).max(n.width));
+            }
+        }
+        s.height += d;
+    }
+    l.height = l.subgraphs.iter().map(|s| s.y + s.height + 8.0).chain(l.nodes.values().map(|n| n.y + n.height + 8.0)).fold(l.height, f32::max);
+}
+
+/// Blocks fill their grid cells, like Mermaid's own: every column is as wide as its widest block
+/// and a `:2` block spans two.
+fn block_cells(l: &mut mermaid_rs_renderer::Layout, b: &mermaid_rs_renderer::ir::BlockDiagram) {
+    const GAP: f32 = 10.0;
+    let cols = b.columns.filter(|c| *c > 0).unwrap_or(b.nodes.len()).clamp(1, 200);
+    let mut cells: Vec<(usize, usize, usize, String)> = vec![];
+    let (mut row, mut col) = (0, 0);
+    for n in &b.nodes {
+        let span = n.span.clamp(1, cols);
+        if col + span > cols {
+            (row, col) = (row + 1, 0);
+        }
+        if !n.is_space && l.nodes.contains_key(&n.id) {
+            cells.push((row, col, span, n.id.clone()));
+        }
+        col += span;
+    }
+    // Blocks inside groups are placed by the renderer: leave such a grid alone.
+    if cells.is_empty() || !l.subgraphs.is_empty() || cells.len() < l.nodes.len() {
+        return;
+    }
+    let (mut w, mut h) = (vec![0.0f32; cols], vec![0.0f32; row + 1]);
+    for (r, c, span, id) in &cells {
+        let n = &l.nodes[id];
+        h[*r] = h[*r].max(n.height);
+        let each = (n.width - GAP * (*span as f32 - 1.0)) / *span as f32;
+        w[*c..c + span].iter_mut().for_each(|w| *w = w.max(each));
+    }
+    let start = |v: &[f32], i: usize| 8.0 + v[..i].iter().sum::<f32>() + GAP * i as f32;
+    for (r, c, span, id) in &cells {
+        if let Some(n) = l.nodes.get_mut(id) {
+            (n.x, n.y) = (start(&w, *c), start(&h, *r));
+            n.width = w[*c..c + span].iter().sum::<f32>() + GAP * (*span as f32 - 1.0);
+            n.height = h[*r];
+        }
+    }
+    l.width = start(&w, cols) - GAP + 8.0;
+    l.height = start(&h, h.len()) - GAP + 8.0;
+}
+
+/// Sankey: room between the boxes of a column and for a name beside each one.
+fn sankey_space(s: &mut mermaid_rs_renderer::layout::SankeyLayout, label_w: &std::collections::HashMap<String, f32>) {
+    let ranks = s.nodes.iter().map(|n| n.rank).max().map_or(0, |r| r + 1);
+    if ranks == 0 {
+        return;
+    }
+    let mut x = 8.0;
+    for r in 0..ranks {
+        let w = s.nodes.iter().filter(|n| n.rank == r).filter_map(|n| label_w.get(&n.id)).fold(40.0f32, |a, b| a.max(*b));
+        for n in s.nodes.iter_mut().filter(|n| n.rank == r) {
+            n.x = x;
+        }
+        x += s.node_width + if r + 1 < ranks { (w + 70.0).max(170.0) } else { w + 16.0 };
+    }
+    let index: std::collections::HashMap<String, usize> = s.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
+    let ends: Vec<(usize, usize)> = s.links.iter().map(|k| (index.get(&k.source).copied().unwrap_or(0), index.get(&k.target).copied().unwrap_or(0))).collect();
+    let mut bottom = 0.0f32;
+    for r in 0..ranks {
+        // Each box sits level with what flows into it, then is pushed clear of the one above.
+        let mut col: Vec<(f32, usize)> = (0..s.nodes.len())
+            .filter(|i| s.nodes[*i].rank == r)
+            .map(|i| {
+                let (mut sum, mut w) = (0.0, 0.0);
+                for (k, e) in s.links.iter().zip(&ends).filter(|(_, e)| e.1 == i && s.nodes[e.0].rank < r) {
+                    let out: f32 = s.links.iter().zip(&ends).take_while(|(x, _)| !std::ptr::eq(*x, k)).filter(|(_, x)| x.0 == e.0).map(|(x, _)| x.thickness).sum();
+                    sum += (s.nodes[e.0].y + out + k.thickness / 2.0) * k.thickness;
+                    w += k.thickness;
+                }
+                (if w > 0.0 { sum / w } else { s.nodes[i].y + s.nodes[i].height / 2.0 }, i)
+            })
+            .collect();
+        col.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut free = 8.0f32;
+        for (mid, i) in col {
+            let n = &mut s.nodes[i];
+            // A thin box still has two lines of text beside it.
+            let extra = ((36.0 - n.height) / 2.0).max(0.0);
+            n.y = (mid - n.height / 2.0).max(free + extra);
+            free = n.y + n.height + extra + 14.0;
+            bottom = bottom.max(n.y + n.height + extra);
+        }
+    }
+    // Links leave and arrive in the order of the boxes they join, so they do not cross at a box.
+    for out in [true, false] {
+        for i in 0..s.nodes.len() {
+            let mut ks: Vec<usize> = (0..s.links.len()).filter(|k| (if out { ends[*k].0 } else { ends[*k].1 }) == i).collect();
+            ks.sort_by(|a, b| {
+                let y = |k: &usize| s.nodes[if out { ends[*k].1 } else { ends[*k].0 }].y;
+                y(a).total_cmp(&y(b)).then(a.cmp(b))
+            });
+            let mut y = s.nodes[i].y;
+            for k in ks {
+                let half = s.links[k].thickness / 2.0;
+                let at = (s.nodes[i].x + if out { s.node_width } else { 0.0 }, y + half);
+                *(if out { &mut s.links[k].start } else { &mut s.links[k].end }) = at;
+                y += 2.0 * half;
+            }
+        }
+    }
+    s.width = x;
+    s.height = bottom + 8.0;
+}
+
+/// C4: gaps wide enough for the text of a relation, that text above its line, and no empty band
+/// around the shapes.
+fn c4_space(c: &mut mermaid_rs_renderer::layout::C4Layout, own_offsets: bool) {
+    let text = |r: &mermaid_rs_renderer::layout::C4RelLayout| r.label.width.max(r.techn.as_ref().map_or(0.0, |t| t.width));
+    for i in 0..c.rels.len() {
+        let r = &c.rels[i];
+        let (a, b) = (r.start.0.min(r.end.0), r.start.0.max(r.end.0));
+        let need = text(r) + 24.0;
+        if (r.end.1 - r.start.1).abs() > (b - a) || b - a >= need || b - a < 8.0 {
+            continue;
+        }
+        let (cut, d) = ((a + b) / 2.0, need - (b - a));
+        if c.shapes.iter().any(|s| s.x < cut && s.x + s.width > cut) {
+            continue;
+        }
+        let m = |v: f32| if v > cut { v + d } else { v };
+        for s in &mut c.shapes {
+            s.x = m(s.x);
+        }
+        for s in &mut c.boundaries {
+            let end = m(s.x + s.width);
+            s.x = m(s.x);
+            s.width = end - s.x;
+        }
+        for r in &mut c.rels {
+            r.start.0 = m(r.start.0);
+            r.end.0 = m(r.end.0);
+            r.waypoints.iter_mut().for_each(|p| p.0 = m(p.0));
+        }
+    }
+    let mut page = egui::Rect::NOTHING;
+    for r in &mut c.rels {
+        let lines = r.label.lines.len().max(1) as f32;
+        let techn = r.techn.as_ref().map_or(0.0, |t| 17.0 * t.lines.len() as f32);
+        if !own_offsets && r.waypoints.len() <= 2 {
+            if (r.end.1 - r.start.1).abs() <= (r.end.0 - r.start.0).abs() {
+                let slope = (r.end.1 - r.start.1).abs() / 2.0;
+                (r.offset_x, r.offset_y) = (0.0, -(lines * 6.0 + 8.0 + techn + slope));
+            } else {
+                // Beside an upright line.
+                (r.offset_x, r.offset_y) = (text(r) / 2.0 + 10.0, 0.0);
+            }
+        }
+        let mid = egui::pos2((r.start.0 + r.end.0) / 2.0 + r.offset_x, (r.start.1 + r.end.1) / 2.0 + r.offset_y);
+        let w = text(r) / 2.0 + 4.0;
+        page = page.union(egui::Rect::from_min_max(mid - egui::vec2(w, lines * 6.0 + 4.0), mid + egui::vec2(w, lines * 6.0 + 4.0 + techn)));
+        for p in r.waypoints.iter().chain([&r.start, &r.end]) {
+            page.extend_with(egui::pos2(p.0, p.1));
+        }
+    }
+    for s in &c.shapes {
+        page = page.union(bx(s.x, s.y, s.width, s.height));
+    }
+    for s in &c.boundaries {
+        page = page.union(bx(s.x, s.y, s.width, s.height));
+    }
+    if page.is_finite() && !page.is_negative() {
+        let page = page.expand(16.0);
+        (c.viewbox_x, c.viewbox_y, c.viewbox_width, c.viewbox_height) = (page.min.x, page.min.y, page.width(), page.height());
+    }
+}
+
+/// Crow's feet drawn at the boxes of an ER relation: the renderer draws them pointing the wrong
+/// way, their "many" half hidden under the box. Takes the marks off the layout, returns SVG.
+fn er_ends(l: &mut mermaid_rs_renderer::Layout, theme: &mermaid_rs_renderer::Theme) -> String {
+    use mermaid_rs_renderer::ir::EdgeDecoration as D;
+    let mut out = String::new();
+    if l.kind != mermaid_rs_renderer::ir::DiagramKind::Er {
+        return out;
+    }
+    for e in &mut l.edges {
+        let (start, end) = (e.start_decoration.take(), e.end_decoration.take());
+        let n = e.points.len();
+        if n < 2 {
+            continue;
+        }
+        for (deco, p, q) in [(start, e.points[0], e.points[1]), (end, e.points[n - 1], e.points[n - 2])] {
+            // x runs from the box outwards.
+            let bar = |x: i32| format!("M {x} -6 L {x} 6 ");
+            let (path, circle) = match deco {
+                Some(D::CrowsFootOne) => (bar(7) + &bar(12), None),
+                Some(D::CrowsFootZeroOne) => (bar(7), Some(15)),
+                Some(D::CrowsFootMany) => ("M 11 0 L 0 -6 M 11 0 L 0 6 ".to_string() + &bar(14), None),
+                Some(D::CrowsFootZeroMany) => ("M 11 0 L 0 -6 M 11 0 L 0 6 ".to_string(), Some(15)),
+                _ => continue,
+            };
+            let turn = (q.1 - p.1).atan2(q.0 - p.0).to_degrees();
+            let circle = circle.map_or(String::new(), |x| format!("<circle cx=\"{x}\" cy=\"0\" r=\"4\" fill=\"{}\"/>", theme.background));
+            out += &format!("<g class=\"er-end\" transform=\"translate({:.2} {:.2}) rotate({turn:.2})\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.2\" stroke-linecap=\"round\"><path d=\"{}\"/>{circle}</g>", p.0, p.1, theme.line_color, path.trim_end());
+        }
+    }
+    out
+}
+
+/// Widens the SVG's page by (left, top, right, bottom), paints it with `bg` and puts `inner` first.
+fn grow(svg: &str, by: [f32; 4], bg: &str, inner: &str) -> Option<String> {
+    let start = svg.find("<svg")?;
+    let end = start + svg[start..].find('>')?;
+    let tag = &svg[start..end];
+    let attr = |name: &str| -> Option<&str> {
+        let k = format!(" {name}=\"");
+        let i = tag.find(&k)? + k.len();
+        Some(&tag[i..i + tag[i..].find('"')?])
+    };
+    let num = |name: &str| attr(name).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
+    let [x, y, w, h] = view_box(svg)?;
+    let (nx, ny, nw, nh) = (x - by[0], y - by[1], w + by[0] + by[2], h + by[1] + by[3]);
+    let mut out = tag.to_string();
+    let set = |out: &mut String, name: &str, old: &str, new: String| *out = out.replace(&format!(" {name}=\"{old}\""), &format!(" {name}=\"{new}\""));
+    if let Some(v) = attr("viewBox") {
+        set(&mut out, "viewBox", v, format!("{nx} {ny} {nw} {nh}"));
+    } else {
+        out += &format!(" viewBox=\"{nx} {ny} {nw} {nh}\"");
+    }
+    if let (Some(v), Some(n)) = (attr("width"), num("width")) {
+        set(&mut out, "width", v, format!("{}", n + by[0] + by[2]));
+    }
+    if let (Some(v), Some(n)) = (attr("height"), num("height")) {
+        set(&mut out, "height", v, format!("{}", n + by[1] + by[3]));
+    }
+    if let Some(i) = out.find("max-width: ") {
+        let j = i + 11 + out[i + 11..].find("px").unwrap_or(0);
+        out.replace_range(i + 11..j, &format!("{nw:.3}"));
+    }
+    Some(format!("{}{out}><rect x=\"{nx}\" y=\"{ny}\" width=\"{nw}\" height=\"{nh}\" fill=\"{bg}\"/>{inner}{}", &svg[..start], &svg[end + 1..]))
+}
+
+/// The page of an SVG: (x, y, width, height).
+fn view_box(svg: &str) -> Option<[f32; 4]> {
+    let start = svg.find("<svg")?;
+    let tag = &svg[start..start + svg[start..].find('>')?];
+    let attr = |name: &str| -> Option<&str> {
+        let k = format!(" {name}=\"");
+        let i = tag.find(&k)? + k.len();
+        Some(&tag[i..i + tag[i..].find('"')?])
+    };
+    let vb: Vec<f32> = attr("viewBox").map(|v| v.split([' ', ',']).filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
+    let num = |name: &str| attr(name).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
+    match vb[..] {
+        [x, y, w, h] => Some([x, y, w, h]),
+        _ => Some([0.0, 0.0, num("width")?, num("height")?]),
+    }
+}
+
+/// The regex of one fixed pattern, compiled once.
+fn re_once(cell: &'static OnceLock<regex::Regex>, pat: &str) -> &'static regex::Regex {
+    cell.get_or_init(|| regex::Regex::new(pat).unwrap())
+}
+
+/// What the layout has no field for, fixed in the SVG text.
+fn mend_svg(kind: mermaid_rs_renderer::ir::DiagramKind, svg: String, l: &mermaid_rs_renderer::Layout, theme: &mermaid_rs_renderer::Theme, ends: &str) -> String {
+    use mermaid_rs_renderer::ir::DiagramKind as K;
+    let num = |c: &regex::Captures, i: usize| c[i].parse::<f32>().unwrap_or(0.0);
+    match kind {
+        K::Flowchart | K::State | K::Class | K::Er | K::Requirement | K::Block => {
+            // The plate behind a label on a line: solid, or the line shows through the text.
+            static PLATE: OnceLock<regex::Regex> = OnceLock::new();
+            let re = re_once(&PLATE, r#"(<rect data-edge-id="[^"]*" data-label-kind="center" [^>]*? fill-opacity=")(0\.\d+)""#);
+            let mut svg = re.replace_all(&svg, |c: &regex::Captures| if num(c, 2) > 0.0 { format!("{}1\"", &c[1]) } else { c[0].to_string() }).into_owned();
+            if kind == K::Requirement {
+                // Its box text is drawn half a line too high, on the box's edges.
+                svg = drop_start_text(&svg, 11.0);
+            }
+            if !ends.is_empty() {
+                if let Some(i) = svg.rfind("</svg>") {
+                    svg.insert_str(i, ends);
+                }
+            }
+            svg
+        }
+        // Legend text: level with its colored square.
+        K::Pie => drop_start_text(&svg, theme.pie_legend_text_size * 0.35),
+        K::Radar => {
+            // Axis names outside the circle, not across the end of their axis.
+            static AXIS: OnceLock<regex::Regex> = OnceLock::new();
+            let re = re_once(&AXIS, r#"<text x="(-?[\d.]+)" (y="-?[\d.]+") text-anchor="(end|start)" (dominant-baseline="middle"[^>]*>)([^<]*)"#);
+            let mut over = 0.0f32;
+            let out = re.replace_all(&svg, |c: &regex::Captures| {
+                let right = &c[3] == "end";
+                let x = num(c, 1) + if right { 6.0 } else { -6.0 };
+                over = over.max(x.abs() + c[5].chars().count() as f32 * 7.0 + 12.0);
+                format!("<text x=\"{x:.3}\" {} text-anchor=\"{}\" {}{}", &c[2], if right { "start" } else { "end" }, &c[4], &c[5])
+            });
+            let out = out.into_owned();
+            let d = view_box(&out).map_or(0.0, |v| (over - v[2] / 2.0).max(0.0));
+            if d > 0.0 { grow(&out, [d, 0.0, d, 0.0], &theme.background, "").unwrap_or(out) } else { out }
+        }
+        K::Architecture => {
+            // A line runs down through a service's name: a page-colored rim keeps it readable.
+            static NAME: OnceLock<regex::Regex> = OnceLock::new();
+            let re = re_once(&NAME, r#"(<text x="[^"]*" y="[^"]*" text-anchor="middle") "#);
+            re.replace_all(&svg, |c: &regex::Captures| format!("{} paint-order=\"stroke\" stroke=\"{}\" stroke-width=\"6\" stroke-linejoin=\"round\" ", &c[1], theme.background)).into_owned()
+        }
+        K::Sankey => sankey_labels(svg, l, theme),
+        _ => svg,
+    }
+}
+
+/// Moves the left-aligned text of an SVG down by `dy`.
+fn drop_start_text(svg: &str, dy: f32) -> String {
+    static START: OnceLock<regex::Regex> = OnceLock::new();
+    let re = re_once(&START, r#"(<text x="[^"]*" y=")(-?[\d.]+)(" text-anchor="start")"#);
+    re.replace_all(svg, |c: &regex::Captures| format!("{}{:.2}{}", &c[1], c[2].parse::<f32>().unwrap_or(0.0) + dy, &c[3])).into_owned()
+}
+
+/// Sankey names to the right of their boxes and over the links: the renderer stacks a column's
+/// names away from their boxes, under the links' tint.
+fn sankey_labels(svg: String, l: &mermaid_rs_renderer::Layout, theme: &mermaid_rs_renderer::Theme) -> String {
+    let mermaid_rs_renderer::layout::DiagramData::Sankey(s) = &l.diagram else { return svg };
+    let Some(a) = svg.find("<g class=\"node-labels\"") else { return svg };
+    let Some(b) = svg[a..].find("</g>").map(|b| a + b + 4) else { return svg };
+    let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut names = format!("<g class=\"node-labels\" font-family=\"Segoe UI, sans-serif\" font-size=\"14\" fill=\"{}\">", theme.primary_text_color);
+    for n in &s.nodes {
+        let value = format!("{:.2}", n.total);
+        let value = value.trim_end_matches('0').trim_end_matches('.');
+        let (x, y) = (n.x + s.node_width + 7.0, n.y + n.height / 2.0);
+        names += &format!("<text x=\"{x:.2}\" y=\"{:.2}\">{}</text><text x=\"{x:.2}\" y=\"{:.2}\" fill-opacity=\"0.75\">{value}</text>", y - 3.0, esc(&n.label), y + 14.0);
+    }
+    names += "</g>";
+    let mut out = format!("{}{}", &svg[..a], &svg[b..]);
+    if let Some(i) = out.rfind("</svg>") {
+        out.insert_str(i, &names);
+    }
+    // "multiply" turns the links black on a dark page.
+    out.replace("mix-blend-mode: multiply;", "")
 }
 
 /// A parser message the user can act on: the line it means, or what the first line should be.
@@ -699,45 +1798,25 @@ fn diagram_title(code: &str, kind: Option<&str>) -> Option<String> {
     Some(s.trim_start_matches(':').trim().trim_matches('"').to_string()).filter(|s| !s.is_empty())
 }
 
+/// The title of a pie: `pie showData title X` on the first line, or a `title X` line. The renderer ran
+/// it into the circle, so it gets the same band as the other titles.
+fn pie_title(code: &str) -> Option<String> {
+    let lines = diagram_lines(code);
+    let s = match header_line(&lines)?.split_once(" title ") {
+        Some((_, s)) => s,
+        None => lines.iter().find_map(|l| l.trim().strip_prefix("title").filter(|r| r.starts_with([' ', '\t'])))?,
+    };
+    Some(s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// Grows the SVG upwards (and sideways if needed) and writes the title in the new band.
 fn add_title(svg: &str, title: &str, ink: &str, bg: &str) -> Option<String> {
-    let start = svg.find("<svg")?;
-    let end = start + svg[start..].find('>')?;
-    let tag = &svg[start..end];
-    let attr = |name: &str| -> Option<&str> {
-        let k = format!(" {name}=\"");
-        let i = tag.find(&k)? + k.len();
-        Some(&tag[i..i + tag[i..].find('"')?])
-    };
-    let num = |name: &str| attr(name).and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
-    let vb: Vec<f32> = attr("viewBox").map(|v| v.split([' ', ',']).filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
-    let [x, y, w, h] = match vb[..] {
-        [x, y, w, h] => [x, y, w, h],
-        _ => [0.0, 0.0, num("width")?, num("height")?],
-    };
+    let [x, y, w, _] = view_box(svg)?;
     let (size, band) = (18.0, 40.0);
     let pad = ((title.chars().count() as f32 * size * 0.6 + 24.0 - w) / 2.0).max(0.0);
-    let (nx, ny, nw, nh) = (x - pad, y - band, w + 2.0 * pad, h + band);
-    let mut out = tag.to_string();
-    let set = |out: &mut String, name: &str, old: &str, new: String| *out = out.replace(&format!(" {name}=\"{old}\""), &format!(" {name}=\"{new}\""));
-    if let Some(v) = attr("viewBox") {
-        set(&mut out, "viewBox", v, format!("{nx} {ny} {nw} {nh}"));
-    } else {
-        out += &format!(" viewBox=\"{nx} {ny} {nw} {nh}\"");
-    }
-    if let (Some(v), Some(n)) = (attr("width"), num("width")) {
-        set(&mut out, "width", v, format!("{}", n + 2.0 * pad));
-    }
-    if let (Some(v), Some(n)) = (attr("height"), num("height")) {
-        set(&mut out, "height", v, format!("{}", n + band));
-    }
-    if let Some(i) = out.find("max-width: ") {
-        let j = i + 11 + out[i + 11..].find("px").unwrap_or(0);
-        out.replace_range(i + 11..j, &format!("{nw:.3}"));
-    }
     let esc = title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-    let head = format!("<rect x=\"{nx}\" y=\"{ny}\" width=\"{nw}\" height=\"{nh}\" fill=\"{bg}\"/><text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-family=\"Segoe UI, sans-serif\" font-size=\"{size}\" font-weight=\"600\" fill=\"{ink}\">{esc}</text>", x + w / 2.0, y - band / 2.0 + size * 0.35);
-    Some(format!("{}{out}>{head}{}", &svg[..start], &svg[end + 1..]))
+    let head = format!("<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-family=\"Segoe UI, sans-serif\" font-size=\"{size}\" font-weight=\"600\" fill=\"{ink}\">{esc}</text>", x + w / 2.0, y - band / 2.0 + size * 0.35);
+    grow(svg, [pad, band, pad, 0.0], bg, &head)
 }
 
 /// The renderer paints some types in fixed light colors meant for a white page, so on a dark one
@@ -748,7 +1827,7 @@ fn dark_fix(kind: &str, svg: String, ink: &str) -> String {
     match kind {
         "Quadrant" => swap(svg, &[("#ECECFF", "#2b3050"), ("#f1f1ff", "#272b45"), ("#f6f6ff", "#23263c"), ("#fbfbff", "#1f2233"), ("#c7c7f1", "#4d5384"), ("#131300", ink)]),
         "Timeline" => swap(svg, &[("#ECECFF", "#2b3050"), ("#FFE6CC", "#4a3722"), ("#D5E8D4", "#29422c"), ("#F8CECC", "#4d2a29"), ("#FFF2CC", "#4a4223"), ("#E1D5E7", "#3c2f45")]),
-        "Radar" => swap(svg, &[("#333333", ink)]),
+        "Radar" => swap(svg, &[("#333333", ink), ("#DEDEDE", "#5a5f6a")]),
         // Relations are #444444 and the arrow heads have no fill (black).
         "C4" => swap(svg, &[("#444444", ink), ("black", ink), ("#000000", ink)]).replace("z\"/></marker>", &format!("z\" fill=\"{ink}\"/></marker>")).replace("Z\"/></marker>", &format!("Z\" fill=\"{ink}\"/></marker>")),
         _ => svg,
@@ -967,6 +2046,26 @@ fn pixmap(svg: &str, scale: f32, bg: Option<[u8; 4]>) -> Result<(resvg::tiny_ski
     }
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
     Ok((pm, egui::vec2(size.width(), size.height())))
+}
+
+/// The text of a flowchart with its direction turned: across becomes down and back. None for other
+/// types, which have no direction on their first line.
+fn flip_direction(code: &str) -> Option<String> {
+    let at = header_index(&diagram_lines(code))?;
+    let start: usize = code.split_inclusive('\n').take(at).map(str::len).sum();
+    let line = code[start..].split('\n').next()?;
+    static HEAD: OnceLock<regex::Regex> = OnceLock::new();
+    let re = HEAD.get_or_init(|| regex::Regex::new(r"(?i)^\s*\u{feff}?\s*(?:flowchart(?:-elk)?|graph)(?:\s+(TB|TD|LR|RL|BT))?(?:\s|;|$)").unwrap());
+    let c = re.captures(line)?;
+    let (from, to, new) = match c.get(1) {
+        Some(m) => (m.start(), m.end(), match m.as_str().to_ascii_uppercase().as_str() { "LR" => "TD", "RL" => "BT", "BT" => "RL", _ => "LR" }),
+        // No direction means top down.
+        None => {
+            let end = c.get(0)?.as_str().trim_end_matches(|c: char| c.is_whitespace() || c == ';').len();
+            (end, end, " LR")
+        }
+    };
+    Some(format!("{}{new}{}", &code[..start + from], &code[start + to..]))
 }
 
 /// The diagram type of the text: (name, docs page).
@@ -2356,7 +3455,10 @@ impl Mermaid {
             self.present = false;
         }
 
+        // No gap under the toolbar: the page color showed there as a band.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p, &ctx);
+        ui.spacing_mut().item_spacing.y = gap;
         let line = ui.cursor().min.y;
         ui.painter().hline(ui.max_rect().x_range(), line, egui::Stroke::new(1.0, p.border));
 
@@ -2575,26 +3677,34 @@ impl Mermaid {
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Narrow (split view): no file chip, and the buttons wrap onto a second row.
-            let narrow = ui.available_width() < 1000.0;
+            // Narrow: the buttons wrap onto a second row (a full row needs this much).
+            let narrow = ui.available_width() < 1250.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            // The row starts as tall as its buttons, so what comes before them is centered on them.
+            let row_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 42.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(RichText::new("◇").size(18.0).color(p.accent));
-                ui.label(RichText::new("Mermaid").family(crate::theme::semibold()).size(16.0).color(p.fg));
+                ui.spacing_mut().interact_size.y = row_h;
                 let title = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled.mmd".into());
-                // Narrow: the name is cut short, but the unsaved dot stays in sight.
-                let shown = if narrow { kit::elide(ui, &title, 120.0, 12.5) } else { title };
-                let chip = egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(9, 2)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if self.dirty {
-                            ui.label(RichText::new("●").size(9.0).color(crate::kit::warn_text(p)));
-                        }
-                        ui.label(RichText::new(shown).size(12.5).color(p.fg2));
-                    });
-                });
+                // A long name is cut short (in full on hover); the unsaved dot stays in sight.
+                let shown = kit::elide(ui, &title, 140.0, 12.5);
+                // Icon, name and file chip painted in one piece, on one middle line with the buttons.
+                let (name_font, file_font) = (egui::FontId::new(16.0, crate::theme::semibold()), egui::FontId::proportional(12.5));
+                let (name_w, file_w) = ui.fonts_mut(|f| (f.layout_no_wrap("Mermaid".into(), name_font.clone(), p.fg).size().x, f.layout_no_wrap(shown.clone(), file_font.clone(), p.fg2).size().x));
+                let dot_w = if self.dirty { 12.0 } else { 0.0 };
+                let chip_w = file_w + dot_w + 20.0;
+                let (head, _) = ui.allocate_exact_size(egui::vec2(26.0 + name_w + 10.0 + chip_w, 42.0), egui::Sense::hover());
+                let mid = head.center().y;
+                crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(head.left() + 9.0, mid), egui::Vec2::splat(18.0)), "mermaid", 18.0, p.accent);
+                ui.painter().text(egui::pos2(head.left() + 26.0, mid), egui::Align2::LEFT_CENTER, "Mermaid", name_font, p.fg);
+                let chip_r = egui::Rect::from_min_size(egui::pos2(head.right() - chip_w, mid - 13.0), egui::vec2(chip_w, 26.0));
+                ui.painter().rect(chip_r, 13.0, p.bg2, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                if self.dirty {
+                    ui.painter().circle_filled(egui::pos2(chip_r.left() + 13.0, mid), 3.0, crate::kit::warn_text(p));
+                }
+                ui.painter().text(egui::pos2(chip_r.left() + 10.0 + dot_w, mid), egui::Align2::LEFT_CENTER, shown, file_font, p.fg2);
+                let chip = ui.interact(chip_r, ui.make_persistent_id("mm-file-chip"), egui::Sense::click());
                 if let Some(pth) = self.path.clone() {
-                    let chip = chip.response.interact(egui::Sense::click()).on_hover_text(format!("{}\n{}", pth.display(), t("Chuột phải: sao chép đường dẫn, mở thư mục chứa")));
+                    let chip = chip.on_hover_text(format!("{}\n{}", pth.display(), t("Chuột phải: sao chép đường dẫn, mở thư mục chứa")));
                     chip.context_menu(|ui| {
                         if ui.button(t("Sao chép đường dẫn")).clicked() {
                             ui.ctx().copy_text(pth.display().to_string());
@@ -2760,112 +3870,127 @@ impl Mermaid {
                         ui.label(RichText::new("●").size(10.0).color(crate::kit::warn_text(p))).on_hover_text(t("Có thay đổi chưa vẽ"));
                     }
                 }
-                let right_side = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                // Laid from the right edge, or after the others when the row wraps: the same order on screen.
+                let right_side = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui, u8)| {
                     if narrow {
                         kit::tb_sep(ui, p);
-                        add(ui);
+                        (0..5).rev().for_each(|n| add(ui, n));
                     } else {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| add(ui));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| (0..5).for_each(|n| add(ui, n)));
                     }
                 };
-                right_side(ui, &mut |ui: &mut egui::Ui| {
-                    let has = !self.svg.is_empty();
-                    let keys = kit::icon_btn(ui, p, "keyboard", "");
-                    keys.on_hover_ui(|ui| shortcuts_ui(ui, p));
-                    if kit::tb_btn(ui, p, "external", if self.present { t("Thoát") } else { t("Toàn màn") }, true).on_hover_text(t("Chỉ xem sơ đồ (Esc để thoát)")).clicked() {
-                        self.present = !self.present;
-                        self.fit = true;
-                        self.pan = egui::Vec2::ZERO;
+                right_side(ui, &mut |ui: &mut egui::Ui, n: u8| match n {
+                    0 => {
+                        kit::tb_btn(ui, p, "keyboard", t("Phím"), true).on_hover_ui(|ui| shortcuts_ui(ui, p));
                     }
-                    if let Some((_, page)) = kind_of(&self.code) {
-                        if kit::tb_btn(ui, p, "info", t("Tài liệu"), true).on_hover_text(format!("mermaid.js.org/syntax/{page}")).clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(format!("https://mermaid.js.org/syntax/{page}.html")));
+                    1 => {
+                        if kit::tb_btn(ui, p, "external", if self.present { t("Thoát") } else { t("Toàn màn") }, true).on_hover_text(t("Chỉ xem sơ đồ (Esc để thoát)")).clicked() {
+                            self.present = !self.present;
+                            self.fit = true;
+                            self.pan = egui::Vec2::ZERO;
                         }
                     }
-                    kit::tb_sep(ui, p);
-                    let share = kit::tb_btn(ui, p, "link", t("Chia sẻ"), true);
-                    egui::Popup::menu(&share).show(|ui| {
-                        ui.set_min_width(250.0);
-                        if ui.button(t("Sao chép link mermaid.live")).clicked() {
-                            ctx.copy_text(self.live_link());
-                            self.note(t("Đã copy link mermaid.live"));
-                            ui.close();
+                    2 => {
+                        if let Some((_, page)) = kind_of(&self.code) {
+                            if kit::tb_btn(ui, p, "info", t("Tài liệu"), true).on_hover_text(format!("mermaid.js.org/syntax/{page}")).clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(format!("https://mermaid.js.org/syntax/{page}.html")));
+                            }
                         }
-                        if ui.button(t("Mở trên mermaid.live")).on_hover_text(t("Mở trình duyệt với nội dung sơ đồ này")).clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(self.live_link()));
-                            ui.close();
+                    }
+                    3 => {
+                        if !narrow {
+                            kit::tb_sep(ui, p);
                         }
-                        ui.separator();
-                        if ui.button(t("Sao chép link ảnh PNG (mermaid.ink)")).clicked() {
-                            ctx.copy_text(self.ink_link("img"));
-                            self.note(t("Đã copy link ảnh"));
-                            ui.close();
-                        }
-                        if ui.button(t("Sao chép link ảnh SVG (mermaid.ink)")).clicked() {
-                            ctx.copy_text(self.ink_link("svg"));
-                            self.note(t("Đã copy link ảnh"));
-                            ui.close();
-                        }
-                        if ui.button(t("Sao chép Markdown")).on_hover_text("```mermaid … ```").clicked() {
-                            ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
-                            self.note(t("Đã copy Markdown"));
-                            ui.close();
-                        }
-                        if ui.button(t("Sao chép mã Mermaid")).clicked() {
-                            ctx.copy_text(self.code.clone());
-                            self.note(t("Đã copy mã"));
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new(t("Link chứa toàn bộ nội dung sơ đồ.")).size(11.5).color(p.fg3));
-                    });
-                    let ex = kit::tb_btn(ui, p, "export", t("Xuất"), has);
-                    let ex = if has { ex } else { ex.on_hover_text(t("Chưa có sơ đồ")) };
-                    egui::Popup::menu(&ex).show(|ui| {
-                        ui.set_min_width(250.0);
-                        let (scale, transparent) = (self.png_scale, self.transparent);
-                        egui::Grid::new("mm-export").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                            ui.label(RichText::new(t("Cỡ PNG")).color(p.fg2));
-                            kit::seg(ui, p, &mut self.png_scale, &[(1.0f32, "1×"), (2.0, "2×"), (3.0, "3×"), (4.0, "4×")]);
-                            ui.end_row();
-                            ui.label(RichText::new(t("Nền")).color(p.fg2));
-                            kit::seg(ui, p, &mut self.transparent, &[(false, t("Theo theme")), (true, t("Trong suốt"))]);
-                            ui.end_row();
+                        let share = kit::tb_btn(ui, p, "link", t("Chia sẻ"), true);
+                        egui::Popup::menu(&share).show(|ui| {
+                            ui.set_min_width(250.0);
+                            if ui.button(t("Sao chép link mermaid.live")).clicked() {
+                                ctx.copy_text(self.live_link());
+                                self.note(t("Đã copy link mermaid.live"));
+                                ui.close();
+                            }
+                            if ui.button(t("Mở trên mermaid.live")).on_hover_text(t("Mở trình duyệt với nội dung sơ đồ này")).clicked() {
+                                ctx.open_url(egui::OpenUrl::new_tab(self.live_link()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(t("Sao chép link ảnh PNG (mermaid.ink)")).clicked() {
+                                ctx.copy_text(self.ink_link("img"));
+                                self.note(t("Đã copy link ảnh"));
+                                ui.close();
+                            }
+                            if ui.button(t("Sao chép link ảnh SVG (mermaid.ink)")).clicked() {
+                                ctx.copy_text(self.ink_link("svg"));
+                                self.note(t("Đã copy link ảnh"));
+                                ui.close();
+                            }
+                            if ui.button(t("Sao chép Markdown")).on_hover_text("```mermaid … ```").clicked() {
+                                ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
+                                self.note(t("Đã copy Markdown"));
+                                ui.close();
+                            }
+                            if ui.button(t("Sao chép mã Mermaid")).clicked() {
+                                ctx.copy_text(self.code.clone());
+                                self.note(t("Đã copy mã"));
+                                ui.close();
+                            }
+                            ui.separator();
+                            ui.label(RichText::new(t("Link chứa toàn bộ nội dung sơ đồ.")).size(11.5).color(p.fg3));
                         });
-                        if (scale, transparent) != (self.png_scale, self.transparent) {
-                            self.persist();
+                        if narrow {
+                            kit::tb_sep(ui, p);
                         }
-                        // The size the file really gets: very large diagrams are drawn smaller.
-                        let s = capped_scale(self.natural, self.png_scale);
-                        let dims = format!("PNG {} × {} px", (self.natural.x * s).ceil(), (self.natural.y * s).ceil());
-                        if s < self.png_scale - 1e-3 {
-                            ui.label(RichText::new(format!("{dims} · {}", t("đã giới hạn 8000 px mỗi cạnh"))).size(11.5).color(kit::warn_text(p)));
-                        } else {
-                            ui.label(RichText::new(dims).size(11.5).color(p.fg3));
-                        }
-                        if self.error.is_some() {
-                            ui.label(RichText::new(t("Mã đang có lỗi: sẽ xuất bản vẽ được gần nhất")).size(11.5).color(err_red(p)));
-                        }
-                        ui.separator();
-                        if ui.button(t("Xuất PNG…")).clicked() {
-                            self.ask("png", format!("{}.png", self.base_name()));
-                            ui.close();
-                        }
-                        if ui.button(t("Xuất SVG…")).clicked() {
-                            self.ask("svg", format!("{}.svg", self.base_name()));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button(t("Sao chép ảnh PNG")).on_hover_text(t("Dán được vào Word, Slack, Paint…")).clicked() {
-                            self.copy_image(ctx);
-                            ui.close();
-                        }
-                        if ui.button(t("Sao chép mã SVG")).clicked() {
-                            ctx.copy_text(self.export_svg());
-                            self.note(t("Đã copy SVG vào clipboard"));
-                            ui.close();
-                        }
-                    });
+                    }
+                    _ => {
+                        let has = !self.svg.is_empty();
+                        let ex = kit::tb_btn(ui, p, "export", t("Xuất"), has);
+                        let ex = if has { ex } else { ex.on_hover_text(t("Chưa có sơ đồ")) };
+                        egui::Popup::menu(&ex).show(|ui| {
+                            ui.set_min_width(250.0);
+                            let (scale, transparent) = (self.png_scale, self.transparent);
+                            egui::Grid::new("mm-export").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                                ui.label(RichText::new(t("Cỡ PNG")).color(p.fg2));
+                                kit::seg(ui, p, &mut self.png_scale, &[(1.0f32, "1×"), (2.0, "2×"), (3.0, "3×"), (4.0, "4×")]);
+                                ui.end_row();
+                                ui.label(RichText::new(t("Nền")).color(p.fg2));
+                                kit::seg(ui, p, &mut self.transparent, &[(false, t("Theo theme")), (true, t("Trong suốt"))]);
+                                ui.end_row();
+                            });
+                            if (scale, transparent) != (self.png_scale, self.transparent) {
+                                self.persist();
+                            }
+                            // The size the file really gets: very large diagrams are drawn smaller.
+                            let s = capped_scale(self.natural, self.png_scale);
+                            let dims = format!("PNG {} × {} px", (self.natural.x * s).ceil(), (self.natural.y * s).ceil());
+                            if s < self.png_scale - 1e-3 {
+                                ui.label(RichText::new(format!("{dims} · {}", t("đã giới hạn 8000 px mỗi cạnh"))).size(11.5).color(kit::warn_text(p)));
+                            } else {
+                                ui.label(RichText::new(dims).size(11.5).color(p.fg3));
+                            }
+                            if self.error.is_some() {
+                                ui.label(RichText::new(t("Mã đang có lỗi: sẽ xuất bản vẽ được gần nhất")).size(11.5).color(err_red(p)));
+                            }
+                            ui.separator();
+                            if ui.button(t("Xuất PNG…")).clicked() {
+                                self.ask("png", format!("{}.png", self.base_name()));
+                                ui.close();
+                            }
+                            if ui.button(t("Xuất SVG…")).clicked() {
+                                self.ask("svg", format!("{}.svg", self.base_name()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(t("Sao chép ảnh PNG")).on_hover_text(t("Dán được vào Word, Slack, Paint…")).clicked() {
+                                self.copy_image(ctx);
+                                ui.close();
+                            }
+                            if ui.button(t("Sao chép mã SVG")).clicked() {
+                                ctx.copy_text(self.export_svg());
+                                self.note(t("Đã copy SVG vào clipboard"));
+                                ui.close();
+                            }
+                        });
+                    }
                 });
             });
         });
@@ -2875,11 +4000,14 @@ impl Mermaid {
         ui.painter().rect_filled(rect, 0.0, p.bg);
         let mut side = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         let ui = &mut side;
+        // The tab's content starts right under the tab strip.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         let n_hist = self.history.len();
         let hist_label = format!("{} ({n_hist})", t("Lịch sử"));
         egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 }).show(ui, |ui| {
             ui.set_width(rect.width() - 16.0);
             ui.push_id("mm-side", |ui| {
+                ui.spacing_mut().item_spacing.y = gap;
                 kit::tabs(ui, p, &mut self.side, &[(Side::Code, "Code"), (Side::Outline, t("Dàn ý")), (Side::Config, "Config"), (Side::History, &hist_label)]);
             });
         });
@@ -2890,6 +4018,7 @@ impl Mermaid {
         // A child keeps its parent's clip: without this a tall tab draws under the status line
         // (and, stacked, toward the diagram).
         m.set_clip_rect(main.intersect(m.clip_rect()));
+        m.spacing_mut().item_spacing.y = gap;
         match self.side {
             Side::Code => self.code_ui(&mut m, p, main),
             Side::Config => self.config_ui(&mut m, p),
@@ -3052,8 +4181,8 @@ impl Mermaid {
                     .id(id)
                     .font(egui::TextStyle::Monospace)
                     .code_editor()
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 })
+                    // In the frame: egui drops `.margin()` once a frame is given.
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 10 }))
                     .desired_width((ed_rect.width() - gutter_w - 14.0).max(100.0))
                     .min_size(egui::vec2(0.0, ed_rect.height()))
                     .lock_focus(true)
@@ -3657,6 +4786,17 @@ impl Mermaid {
                 self.fit = true;
                 self.pan = egui::Vec2::ZERO;
                 ui.close();
+            }
+            if let Some(code) = flip_direction(&self.code) {
+                if ui.button(t("Đổi hướng sơ đồ (ngang / dọc)")).on_hover_text(t("Sửa LR ↔ TD, RL ↔ BT ở dòng đầu")).clicked() {
+                    self.code = code;
+                    self.dirty = true;
+                    self.fit = true;
+                    self.pan = egui::Vec2::ZERO;
+                    self.force = true;
+                    self.persist();
+                    ui.close();
+                }
             }
         });
         // Keep the pixels sharp at the current zoom.
@@ -5043,6 +6183,123 @@ mod tests {
             let (svg, _) = to_svg(tpl.2, &look("auto", "")).unwrap();
             assert_eq!(texts(&transparent_svg(&svg)), texts(&svg), "{}", tpl.0);
         }
+    }
+
+    /// The layout as it is drawn.
+    fn laid_out(code: &str) -> mermaid_rs_renderer::Layout {
+        let opts = options(code, &look("auto", ""));
+        let graph = mermaid_rs_renderer::parse_mermaid(&prepare(code)).unwrap().graph;
+        let mut l = mermaid_rs_renderer::compute_layout(&graph, &opts.theme, &opts.layout);
+        tidy(&mut l, &graph, &opts, false);
+        l
+    }
+
+    /// Edges are level or upright, run through no box, and carry their labels on the line.
+    fn check_edges(l: &mermaid_rs_renderer::Layout, what: &str) {
+        let boxes = obstacles(l);
+        let mut labels: Vec<egui::Rect> = vec![];
+        for e in &l.edges {
+            for w in e.points.windows(2) {
+                assert!((w[0].0 - w[1].0).abs() < 0.1 || (w[0].1 - w[1].1).abs() < 0.1, "{what}: {} -> {} is slanted", e.from, e.to);
+                for (id, r) in &boxes {
+                    assert!(!seg_hits(w[0], w[1], r.shrink(1.0)), "{what}: {} -> {} runs through {id}", e.from, e.to);
+                }
+            }
+            let (Some(t), Some(a)) = (&e.label, e.label_anchor) else { continue };
+            assert!(e.points.windows(2).any(|w| a.0 >= w[0].0.min(w[1].0) - 0.1 && a.0 <= w[0].0.max(w[1].0) + 0.1 && a.1 >= w[0].1.min(w[1].1) - 0.1 && a.1 <= w[0].1.max(w[1].1) + 0.1), "{what}: the label of {} -> {} is off its line", e.from, e.to);
+            let r = bx(a.0 - t.width / 2.0, a.1 - t.height / 2.0, t.width, t.height);
+            assert!(!labels.iter().any(|o| boxes_meet(*o, r)), "{what}: two labels overlap");
+            labels.push(r);
+        }
+    }
+
+    #[test]
+    fn edges_meet_boxes_squarely_with_labels_on_the_line() {
+        for name in ["Flowchart", "Class", "State", "ER", "Subgraphs"] {
+            let (_, vi, en) = TEMPLATES.iter().find(|x| x.0 == name).unwrap();
+            for code in [vi, en] {
+                check_edges(&laid_out(code), name);
+            }
+        }
+        // Both answers leave the decision at its right corner.
+        let l = laid_out("flowchart LR\n A[In] --> C{Ok?}\n C -->|Yes| D[Go]\n C -->|No| E[Stop]\n");
+        check_edges(&l, "decision");
+        let c = &l.nodes["C"];
+        for e in l.edges.iter().filter(|e| e.from == "C") {
+            assert!((e.points[0].0 - (c.x + c.width)).abs() < 1.1 && (e.points[0].1 - (c.y + c.height / 2.0)).abs() < 1.1, "{:?}", e.points[0]);
+        }
+        // A back edge and its label stay clear of the way forward.
+        check_edges(&laid_out("flowchart TD\n A[Start] --> B{Ok?}\n B -->|No| C[Ask]\n C -->|retry| B\n B -->|Yes| D[End]\n"), "back");
+    }
+
+    #[test]
+    fn layout_pass_takes_odd_diagrams() {
+        for code in [
+            "flowchart LR\n A\n",
+            "flowchart LR\n A --> A\n",
+            "flowchart LR\n A --> B\n A --> B\n B --> A\n",
+            "flowchart TD\n subgraph G\n  A --> B\n end\n C --> G\n G --> D\n A --> G\n",
+            "flowchart BT\n A([x]) --o B((y))\n B --x C[/z/]\n",
+            "stateDiagram-v2\n [*] --> A\n state A {\n  [*] --> B\n  B --> [*]\n }\n A --> C: done\n note right of C : hi\n",
+            "erDiagram\n A ||--o{ B : \"\"\n",
+            "block-beta\n columns 2\n a b:9\n a --> b\n",
+            "sankey-beta\nA,B,0\n",
+            "sankey-beta\nA,B,10\nB,A,5\n",
+            "kanban\n  Todo\n",
+        ] {
+            // An error is fine, a panic or a page without a size is not.
+            if let Ok((svg, _)) = to_svg(code, &look("auto", "")) {
+                let v = view_box(&svg).unwrap();
+                assert!(v.iter().all(|n| n.is_finite()) && v[2] > 0.0 && v[3] > 0.0, "{code}: {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn er_marks_point_at_their_boxes() {
+        let (svg, _) = to_svg("erDiagram\n A ||--o{ B : \"ordered in\"\n", &look("auto", "")).unwrap();
+        assert_eq!(svg.matches("class=\"er-end\"").count(), 2);
+        assert!(texts(&svg).contains("ordered in") && !svg.contains("&quot;ordered"));
+    }
+
+    #[test]
+    fn sankey_boxes_and_names_have_room() {
+        let l = laid_out("sankey-beta\nA,B,400\nA,C,600\nB,D,250\nB,E,150\n");
+        let mermaid_rs_renderer::layout::DiagramData::Sankey(s) = &l.diagram else { panic!() };
+        for a in &s.nodes {
+            for b in s.nodes.iter().filter(|b| b.rank == a.rank && b.id > a.id) {
+                assert!(((a.y + a.height / 2.0) - (b.y + b.height / 2.0)).abs() >= 36.0 && !boxes_meet(bx(a.x, a.y, a.width, a.height), bx(b.x, b.y, b.width, b.height)), "{} {}", a.id, b.id);
+            }
+            assert!(a.y >= 0.0 && a.y + a.height <= s.height);
+        }
+    }
+
+    #[test]
+    fn blocks_fill_their_cells() {
+        let l = laid_out("block-beta\n columns 3\n a[\"Wide block\"] b c\n d:2 e\n");
+        let n = |id: &str| &l.nodes[id];
+        assert!((n("a").x - n("d").x).abs() < 0.1 && (n("b").x + n("b").width - n("d").x - n("d").width).abs() < 0.1);
+        assert!((n("c").x - n("e").x).abs() < 0.1 && (n("c").width - n("e").width).abs() < 0.1);
+    }
+
+    #[test]
+    fn pie_titles_sit_above_the_circle() {
+        assert_eq!(pie_title("pie showData title Bánh mì\n \"A\" : 1").as_deref(), Some("Bánh mì"));
+        assert_eq!(pie_title("pie\n  title Tuần này\n \"A\" : 1").as_deref(), Some("Tuần này"));
+        assert_eq!(pie_title("pie\n \"A title B\" : 1"), None);
+        let (svg, _) = to_svg("pie title Bánh\n \"A\" : 1\n \"B\" : 2\n", &look("auto", "")).unwrap();
+        assert_eq!(svg.matches("Bánh").count(), 1);
+    }
+
+    #[test]
+    fn direction_flips() {
+        let f = |s: &str| flip_direction(s);
+        assert_eq!(f("flowchart LR\n A-->B").as_deref(), Some("flowchart TD\n A-->B"));
+        assert_eq!(f("%% é\r\ngraph tb;\r\n A").as_deref(), Some("%% é\r\ngraph LR;\r\n A"));
+        assert_eq!(f("flowchart\n A").as_deref(), Some("flowchart LR\n A"));
+        assert_eq!(f("flowchart BT").as_deref(), Some("flowchart RL"));
+        assert_eq!(f("pie\n \"a\": 1"), None);
+        assert_eq!(f(""), None);
     }
 
     #[test]
