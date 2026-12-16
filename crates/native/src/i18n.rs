@@ -8364,6 +8364,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Cột đã ở đầu", "This column is already first"),
             ("Cột này không còn trong danh sách", "This column is no longer in the list"),
             ("Bấm để tới cột này trong danh sách", "Click to go to this column in the list"),
+            ("Phím", "Keys"),
+            ("Đổi hướng sơ đồ (ngang / dọc)", "Turn the diagram (across / down)"),
+            ("Sửa LR ↔ TD, RL ↔ BT ở dòng đầu", "Changes LR ↔ TD, RL ↔ BT on the first line"),
         ])
     })
 }
