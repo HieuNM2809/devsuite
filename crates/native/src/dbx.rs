@@ -2714,6 +2714,8 @@ pub fn plan_ui(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize) {
         // Wrapped: in a narrow pane the buttons go under the summary instead of past the edge.
         ui.horizontal_wrapped(|ui| {
             ui.set_min_height(30.0);
+            // Icons for the fold buttons when narrow: "Fold all" went alone on a second row.
+            let narrow = ui.available_width() < 600.0;
             let mut parts = vec![crate::i18n::tf(format!("{steps} bước"))];
             if scans > 0 {
                 parts.push(crate::i18n::tf(format!("{scans} lần quét toàn bảng")));
@@ -2728,10 +2730,10 @@ pub fn plan_ui(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize) {
                 crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép kế hoạch"));
             }
             if steps > 1 {
-                if crate::kit::btn(ui, p, "chevron-down", crate::i18n::t("Mở hết")).on_hover_text(crate::i18n::t("Mở mọi bước của kế hoạch")).clicked() {
+                if crate::kit::btn(ui, p, "chevron-down", if narrow { "" } else { crate::i18n::t("Mở hết") }).on_hover_text(crate::i18n::t("Mở mọi bước của kế hoạch")).clicked() {
                     plan_set_open(ui, n, id, true);
                 }
-                if crate::kit::btn(ui, p, "chevron-right", crate::i18n::t("Thu hết")).on_hover_text(crate::i18n::t("Chỉ để lại bước gốc")).clicked() {
+                if crate::kit::btn(ui, p, "chevron-right", if narrow { "" } else { crate::i18n::t("Thu hết") }).on_hover_text(crate::i18n::t("Chỉ để lại bước gốc")).clicked() {
                     plan_set_open(ui, n, id, false);
                 }
             }
