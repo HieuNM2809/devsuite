@@ -477,10 +477,17 @@ fn resolve_template(parts: Vec<TPart>, cols: &[Column], me: usize) -> Result<Vec
         .collect()
 }
 
+/// A template's value stops growing here (bytes): templates that repeat other templates multiply
+/// in length, and a short chain of them could fill the memory.
+const TEMPLATE_MAX: usize = 16 * 1024;
+
 /// Fills a template from the row's values (missing or null ones are empty).
 fn render_template(parts: &[TPart], vals: &[Val], row: u64) -> String {
     let mut out = String::new();
     for p in parts {
+        if out.len() >= TEMPLATE_MAX {
+            break;
+        }
         match p {
             TPart::Lit(s) => out.push_str(s),
             TPart::Row => out.push_str(&(row + 1).to_string()),
@@ -1623,10 +1630,11 @@ fn repair_saved(mut s: Saved) -> Saved {
 /// parsed: a copy `.bad-<ms>` is made and it is not written over in this run), and the problem
 /// to show.
 fn load_saved() -> (Saved, bool, Option<String>) {
-    if shot() {
+    // A screenshot run reads settings only from a data folder of its own, never the user's.
+    if shot() && std::env::var_os("DEVSUITE_NATIVE_DATA_DIR").is_none_or(|d| d.is_empty()) {
         return (Saved::default(), false, None);
     }
-    let k = crate::theme::load_or_keep::<Saved>(&data_path(), true);
+    let k = crate::theme::load_or_keep::<Saved>(&data_path(), !shot());
     (repair_saved(k.value), k.blocked, k.problem)
 }
 
@@ -1734,6 +1742,8 @@ pub struct State {
     undo: Option<(Vec<Column>, String)>,
     /// The settings file exists but could not be read or parsed: it is never written in this run.
     keep: bool,
+    /// The preview's cut texts and column widths, for the result and pixel scale they were measured at.
+    grid: Option<(Arc<Generated>, f32, Grid)>,
 }
 
 /// What the column-set file threads report. An empty error means the dialog was cancelled.
@@ -1748,6 +1758,8 @@ const CONFIRM_SECS: f64 = 4.0;
 impl Default for State {
     fn default() -> Self {
         let seed = if shot() { 20_261_212 } else { fresh_seed() };
+        // Test switch: "table" / "text" opens that view of the result (screenshots).
+        let test_view = std::env::var("DEVSUITE_NATIVE_FAKE_VIEW").ok().filter(|v| !v.is_empty());
         State {
             loaded: false,
             saved: Saved::default(),
@@ -1760,8 +1772,8 @@ impl Default for State {
             out_key: String::new(),
             seen_key: String::new(),
             seen_at: 0.0,
-            view: View::Table,
-            pane: Pane::Columns,
+            view: if test_view.as_deref() == Some("text") { View::Text } else { View::Table },
+            pane: if test_view.is_some() { Pane::Output } else { Pane::Columns },
             set_name: String::new(),
             save_rx: None,
             focus_col: None,
@@ -1770,6 +1782,7 @@ impl Default for State {
             confirm_clear: None,
             undo: None,
             keep: false,
+            grid: None,
         }
     }
 }
@@ -1789,6 +1802,27 @@ fn err_color(p: &Palette) -> egui::Color32 {
     crate::theme::readable(kit::RED, p.bg, p.fg, 4.5)
 }
 
+/// The width of `s` on one line.
+fn text_w(ui: &egui::Ui, s: &str, font: egui::FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font, egui::Color32::WHITE).size().x)
+}
+
+/// In a wrapping row: goes to the next row now when less than `w` is left, so things that belong
+/// together (a caption and its field) are not split over two rows.
+fn keep_together(ui: &mut egui::Ui, w: f32) {
+    if ui.cursor().left() > ui.max_rect().left() + 0.5 && ui.available_size_before_wrap().x < w {
+        ui.end_row();
+        ui.set_row_height(30.0);
+    }
+}
+
+/// A caption that stays on the same row as the `w` wide field after it (in a wrapping row).
+fn cap_for(ui: &mut egui::Ui, p: &Palette, s: &str, w: f32) {
+    let need = text_w(ui, s, egui::FontId::proportional(12.0)) + ui.spacing().item_spacing.x + w;
+    keep_together(ui, need);
+    cap(ui, p, s);
+}
+
 /// A small caption in front of a field.
 fn cap(ui: &mut egui::Ui, p: &Palette, s: &str) {
     ui.label(RichText::new(s).size(12.0).color(p.fg2));
@@ -1798,13 +1832,28 @@ fn field(ui: &mut egui::Ui, s: &mut String, w: f32, hint: &str) -> egui::Respons
     ui.add(egui::TextEdit::singleline(s).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).hint_text(hint))
 }
 
+/// What a combo box needs besides its text: the button's side padding, the arrow and its gap.
+const COMBO_EXTRA: f32 = 41.0;
+
+/// The text of a combo box `w` wide, cut with "…" when it is longer: egui widens the box for a
+/// long text instead, over whatever comes next. The second value is the full text when cut.
+fn combo_text<'a>(ui: &egui::Ui, s: &'a str, w: f32) -> (String, Option<&'a str>) {
+    let short = kit::elide(ui, s, w - COMBO_EXTRA, 13.0);
+    let full = (short != s).then_some(s);
+    (short, full)
+}
+
 fn combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut u8, items: &[&str], w: f32) -> bool {
     let before = *v;
-    egui::ComboBox::from_id_salt(id).width(w).selected_text(items.get(*v as usize).copied().unwrap_or("")).show_ui(ui, |ui| {
+    let (text, full) = combo_text(ui, items.get(*v as usize).copied().unwrap_or(""), w);
+    let r = egui::ComboBox::from_id_salt(id).width(w).selected_text(text).show_ui(ui, |ui| {
         for (i, s) in items.iter().enumerate() {
             ui.selectable_value(v, i as u8, *s);
         }
     });
+    if let Some(full) = full {
+        r.response.on_hover_text(full);
+    }
     *v != before
 }
 
@@ -1853,7 +1902,14 @@ impl State {
                     self.out = Some(Arc::new(g));
                     self.job = None;
                 }
-                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.job = None,
+                Ok(None) => self.job = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The run died: keep its key, or the automatic run would start it again forever.
+                    self.out_key = j.key.clone();
+                    self.out = None;
+                    self.job = None;
+                    kit::toast(ctx, kit::Kind::Error, t("Không tạo được dữ liệu"));
+                }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(80)),
             }
         }
@@ -2090,10 +2146,10 @@ impl State {
             self.confirm_clear = None;
         }
         ui.spacing_mut().interact_size.y = 30.0;
-        self.toolbar(ui, p);
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
-        let full = ui.available_rect_before_wrap();
+        let y = self.toolbar(ui, p);
+        ui.painter().hline(ui.max_rect().x_range(), y + 0.5, Stroke::new(1.0, p.border));
+        let mut full = ui.available_rect_before_wrap();
+        full.min.y = (y + 1.0).min(full.max.y);
         if full.width() >= 820.0 {
             let lw = (full.width() * 0.44).clamp(380.0, 560.0);
             let left = egui::Rect::from_min_size(full.min, egui::vec2(lw, full.height()));
@@ -2119,9 +2175,10 @@ impl State {
         self.persist(&ctx, now);
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// The toolbar; returns its bottom edge.
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) -> f32 {
         let ctx = ui.ctx().clone();
-        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+        let bar = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
@@ -2161,8 +2218,14 @@ impl State {
                             if on {
                                 ui.label(RichText::new(t("Bấm lần nữa để xoá")).size(11.5).color(err_color(p)));
                             }
-                            let txt = format!("{}  ·  {}", s.name, tf(format!("{} cột", s.columns.len())));
-                            if ui.add(egui::Button::new(txt).frame(false)).clicked() {
+                            // A very long name is cut, or it would widen the menu past the window.
+                            let short = kit::elide(ui, &s.name, 240.0, 13.0);
+                            let txt = format!("{}  ·  {}", short, tf(format!("{} cột", s.columns.len())));
+                            let mut r = ui.add(egui::Button::new(txt).frame(false));
+                            if short != s.name {
+                                r = r.on_hover_text(s.name.as_str());
+                            }
+                            if r.clicked() {
                                 load = Some(i);
                             }
                         });
@@ -2223,13 +2286,25 @@ impl State {
                     self.undo(&ctx);
                 }
                 kit::tb_sep(ui, p);
-                cap(ui, p, t("Vùng"));
+                let region_w = seg_w(ui, &[t("Việt Nam"), t("Mỹ")]);
+                cap_for(ui, p, t("Vùng"), region_w);
                 kit::seg(ui, p, &mut self.saved.current.locale, &[(Locale::Vi, t("Việt Nam")), (Locale::En, t("Mỹ"))]);
-                kit::tb_sep(ui, p);
-                cap(ui, p, t("Số dòng"));
+                let ok = compile_in(&self.saved.current.columns, self.saved.current.locale).is_ok();
+                let label = if self.out.is_some() && self.out_key == self.key() { t("Tạo lại") } else { t("Tạo dữ liệu") };
+                // Rows, seed and the run button stay on one row: all of them go to the next when
+                // they do not fit. Captions 12 px, the button's text 13 px in 11 px padding, then
+                // the fields (86, 96), the new-seed button (30), the keyboard icon (24) and six
+                // 8 px gaps.
+                let small = egui::FontId::proportional(12.0);
+                let run_w = text_w(ui, t("Số dòng"), small.clone()) + text_w(ui, t("Hạt"), small) + text_w(ui, label, egui::FontId::proportional(13.0)) + 24.0 + 86.0 + 96.0 + 30.0 + 24.0 + 6.0 * 8.0;
+                if ui.available_size_before_wrap().x >= 13.0 + 8.0 + run_w {
+                    kit::tb_sep(ui, p);
+                }
+                keep_together(ui, run_w);
+                cap_for(ui, p, t("Số dòng"), 86.0);
                 ui.add_sized([86.0, 30.0], egui::DragValue::new(&mut self.saved.current.rows).range(1..=MAX_ROWS).speed(10.0))
                     .on_hover_text(t("Từ 1 đến 100.000 dòng"));
-                cap(ui, p, t("Hạt"));
+                cap_for(ui, p, t("Hạt"), 96.0);
                 let r = field(ui, &mut self.seed_text, 96.0, t("số hoặc chữ"))
                     .on_hover_text(t("Cùng hạt và cùng các cột cho ra đúng dữ liệu ấy. Nhập số hoặc một từ bất kỳ."));
                 if r.changed() {
@@ -2240,9 +2315,10 @@ impl State {
                 if kit::btn(ui, p, "refresh", "").on_hover_text(t("Hạt ngẫu nhiên mới rồi tạo lại")).clicked() {
                     self.new_seed(&ctx);
                 }
-                let ok = compile_in(&self.saved.current.columns, self.saved.current.locale).is_ok();
-                let label = if self.out.is_some() && self.out_key == self.key() { t("Tạo lại") } else { t("Tạo dữ liệu") };
-                if ui.add_enabled(ok, kit::primary(label, p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Tạo với hạt hiện tại (Ctrl+Enter); cùng hạt cho ra cùng dữ liệu")).clicked() {
+                if ui.add_enabled(ok, kit::primary(label, p).min_size(egui::vec2(0.0, 30.0)))
+                    .on_hover_text(t("Tạo với hạt hiện tại (Ctrl+Enter); cùng hạt cho ra cùng dữ liệu"))
+                    .on_disabled_hover_text(t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu."))
+                    .clicked() {
                     self.start(&ctx);
                 }
                 kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
@@ -2255,26 +2331,29 @@ impl State {
                     }
                 });
             });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                let o = &mut self.saved.current.out;
-                kit::seg(ui, p, &mut o.format, &[(Format::Json, "JSON"), (Format::Ndjson, "NDJSON"), (Format::Csv, "CSV"), (Format::Sql, "SQL"), (Format::Markdown, "Markdown")]);
-                match o.format {
-                    Format::Sql => {
-                        cap(ui, p, t("Bảng"));
-                        field(ui, &mut o.table, 120.0, "data").on_hover_text(t("Tên bảng, có thể kèm schema (public.users); để trống là data"));
-                        kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::Sqlite, "SQLite")]);
-                        ui.checkbox(&mut o.create_table, t("Kèm CREATE TABLE"));
-                    }
-                    Format::Csv => {
-                        cap(ui, p, t("Phân cách"));
-                        kit::seg(ui, p, &mut o.delim, &[(Delim::Comma, ","), (Delim::Semicolon, ";"), (Delim::Tab, "Tab")]);
-                        ui.checkbox(&mut o.bom, t("BOM cho Excel")).on_hover_text(t("Thêm dấu BOM UTF-8 vào tệp đã lưu để Excel đọc đúng tiếng Việt"));
-                    }
-                    _ => {}
-                }
-            });
+        });
+        bar.response.rect.bottom()
+    }
+
+    /// The options of the chosen format (SQL, CSV), in a row of their own.
+    fn format_options(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let o = &mut self.saved.current.out;
+        if !matches!(o.format, Format::Sql | Format::Csv) {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if o.format == Format::Sql {
+                cap_for(ui, p, t("Bảng"), 120.0);
+                field(ui, &mut o.table, 120.0, "data").on_hover_text(t("Tên bảng, có thể kèm schema (public.users); để trống là data"));
+                kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::Sqlite, "SQLite")]);
+                ui.checkbox(&mut o.create_table, t("Kèm CREATE TABLE"));
+            } else {
+                let w = seg_w(ui, &[",", ";", "Tab"]);
+                cap_for(ui, p, t("Phân cách"), w);
+                kit::seg(ui, p, &mut o.delim, &[(Delim::Comma, ","), (Delim::Semicolon, ";"), (Delim::Tab, "Tab")]);
+                ui.checkbox(&mut o.bom, t("BOM cho Excel")).on_hover_text(t("Thêm dấu BOM UTF-8 vào tệp đã lưu để Excel đọc đúng tiếng Việt"));
+            }
         });
     }
 
@@ -2283,7 +2362,8 @@ impl State {
     fn columns_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if self.saved.current.columns.is_empty() {
             kit::empty_state(ui, p, "table", RichText::new(t("Chưa có cột nào")).size(15.0).color(p.fg), t("Thêm cột rồi chọn kiểu, hoặc bắt đầu từ một mẫu có sẵn."), |ui| {
-                ui.horizontal_wrapped(|ui| {
+                kit::centered_row(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if kit::btn(ui, p, "plus", t("Thêm cột")).clicked() {
                         self.saved.current.columns.push(Column::new("name", Kind::NameVi));
                         self.focus_col = Some(0);
@@ -2304,12 +2384,16 @@ impl State {
             egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let n = self.saved.current.columns.len();
+                // Every card gets the same width, taken before any is drawn: content too wide for
+                // one card would widen the list, and every card after it. Less 8 px padding and
+                // 1 px border on both sides.
+                let card_w = (ui.available_width() - 18.0).max(120.0);
                 let mut action: Option<(usize, i8)> = None; // -1 up, 1 down, 0 delete, 2 duplicate
                 for i in 0..n {
                     let errs: Vec<&str> = errors.iter().filter(|e| e.0 == i).map(|e| e.1.as_str()).collect();
                     let stroke = if errs.is_empty() { p.border } else { err_color(p) };
                     egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        ui.set_width(card_w);
                         if let Some(a) = self.column_card(ui, p, i, n, seed, &errs) {
                             action = Some((i, a));
                         }
@@ -2384,24 +2468,26 @@ impl State {
                 row_values(&spec, seed, 0).get(i).and_then(Val::text).unwrap_or_default()
             });
         let c = &mut self.saved.current.columns[i];
-        // The row's icon buttons (24 px, 2 px apart) and the type picker. A card too narrow for
-        // name, type and buttons on one line puts the type on a line of its own, instead of
+        // The row: number, name, type, then four icon buttons (24 px, 2 px apart), 6 px between.
+        // A card too narrow for all of it puts the type in front of the parameters, instead of
         // pushing the buttons past the card's right edge (the 380 px wide-layout pane did).
-        let tools = 2 + usize::from(n > 1 && i > 0) + usize::from(n > 1 && i + 1 < n);
-        let tools_w = tools as f32 * 26.0;
-        const KIND_W: f32 = 150.0;
-        let narrow = ui.available_width() - 20.0 - KIND_W - tools_w - 3.0 * 6.0 < 110.0;
+        const TOOLS_W: f32 = 4.0 * 24.0 + 3.0 * 2.0;
+        let num_w = if n >= 100 { 22.0 } else if n >= 10 { 15.0 } else { 8.0 };
+        let (name_w, kind_w, narrow) = card_widths(ui.available_width() - num_w - TOOLS_W - 2.0 * 6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(format!("{}", i + 1)).size(11.5).color(p.fg3)).on_hover_text(t("Thứ tự cột"));
-            let rest = ui.available_width() - tools_w - 12.0;
-            let name_w = if narrow { rest.max(60.0) } else { (rest - KIND_W - 6.0).max(70.0) };
+            // A fixed width, so the names of columns 9 and 10 start at the same x.
+            let (nr, resp) = ui.allocate_exact_size(egui::vec2(num_w, 30.0), egui::Sense::hover());
+            ui.painter().text(nr.left_center(), egui::Align2::LEFT_CENTER, i + 1, egui::FontId::proportional(11.5), p.fg3);
+            resp.on_hover_text(t("Thứ tự cột"));
             let r = field(ui, &mut c.name, name_w, t("tên_cột"));
             if focus {
                 r.request_focus();
+                // A column just added (or picked in the preview) may be out of view.
+                r.scroll_to_me(Some(egui::Align::Center));
             }
             if !narrow {
-                kind_combo(ui, p, c, i, loc, KIND_W);
+                kind_combo(ui, p, c, i, loc, kind_w);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -2411,27 +2497,27 @@ impl State {
                 if kit::icon_btn(ui, p, "copy", t("Nhân đôi cột")).clicked() {
                     action = Some(2);
                 }
-                if n > 1 {
-                    if i + 1 < n && kit::icon_btn(ui, p, "arrow-down", t("Chuyển xuống")).clicked() {
-                        action = Some(1);
-                    }
-                    if i > 0 && kit::icon_btn(ui, p, "arrow-up", t("Chuyển lên")).clicked() {
-                        action = Some(-1);
-                    }
+                // Both arrows keep their place on the first and last card, so the cards line up.
+                if move_btn(ui, p, "arrow-down", t("Chuyển xuống"), t("Cột đã ở cuối"), i + 1 < n) {
+                    action = Some(1);
+                }
+                if move_btn(ui, p, "arrow-up", t("Chuyển lên"), t("Cột đã ở đầu"), i > 0) {
+                    action = Some(-1);
                 }
             });
         });
-        if narrow {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let w = ui.available_width().min(240.0);
-                kind_combo(ui, p, c, i, loc, w);
-            });
-        }
-        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            if narrow {
+                kind_combo(ui, p, c, i, loc, kind_w);
+            }
             params_ui(ui, p, c, i, loc);
+            // A little apart from the type's own parameters, unless it starts a row.
+            let need = text_w(ui, t("Rỗng"), egui::FontId::proportional(12.0)) + 6.0 + 62.0;
+            keep_together(ui, need + 8.0);
+            if ui.cursor().left() > ui.max_rect().left() + 0.5 {
+                ui.add_space(8.0);
+            }
             cap(ui, p, t("Rỗng"));
             ui.add_sized([62.0, 30.0], egui::DragValue::new(&mut c.nulls).range(0..=100).suffix(" %")).on_hover_text(t("Tỉ lệ ô để trống (null)"));
         });
@@ -2442,11 +2528,17 @@ impl State {
                 let mut pr = Rng::new(lane_seed(seed, 0, u64::MAX));
                 let who = person(&mut pr);
                 let v = tpl_sample.unwrap_or_else(|| gen_value(&g, &mut rng, 0, &who, email_en).text().unwrap_or_default());
-                let w = ui.available_width() - 40.0;
-                let s = kit::elide(ui, &v, w, 12.0);
+                // A line of text, not a row of 30 px controls.
+                ui.spacing_mut().interact_size.y = 18.0;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
-                    ui.label(RichText::new(s).size(12.0).color(p.fg2)).on_hover_text(v);
+                    // Cut to what is left after the caption, whose width depends on the language.
+                    let s = kit::elide(ui, &v, ui.available_width() - 2.0, 12.0);
+                    let cut = s != v;
+                    let r = ui.add(egui::Label::new(RichText::new(s).size(12.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
+                    if cut {
+                        r.on_hover_text(v);
+                    }
                 });
             }
         } else {
@@ -2462,31 +2554,55 @@ impl State {
     fn output_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let stale = self.out.is_some() && self.out_key != self.key() && self.job.is_none();
-        egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 6 }).show(ui, |ui| {
+        let head = egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                kit::seg(ui, p, &mut self.view, &[(View::Table, t("Xem trước")), (View::Text, t("Văn bản"))]);
-                if let Some(o) = &self.out {
-                    let info = tf(format!("{} dòng · {} · {} ms · hạt {}", o.rows, human_size(o.text.len()), o.millis, o.seed));
-                    ui.label(RichText::new(info).size(12.0).color(p.fg2));
-                }
-                if stale {
-                    kit::badge(ui, p, t("Cột đã đổi")).on_hover_text(t("Bấm Tạo dữ liệu (Ctrl+Enter) để tạo lại"));
-                }
+            ui.spacing_mut().item_spacing.y = 6.0;
+            // The format on the left, copy and save on the right (icons alone in a narrow pane).
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let formats = [(Format::Json, "JSON"), (Format::Ndjson, "NDJSON"), (Format::Csv, "CSV"), (Format::Sql, "SQL"), (Format::Markdown, "Markdown")];
+                let body = egui::FontId::proportional(13.0);
+                let full_w = text_w(ui, t("Sao chép"), body.clone()) + text_w(ui, t("Lưu tệp…"), body) + 2.0 * 46.0 + 8.0;
+                let icons = ui.available_width() < seg_w(ui, &formats.map(|f| f.1)) + 16.0 + full_w;
+                let left = ui.available_width() - 16.0 - if icons { 68.0 } else { full_w };
+                ui.allocate_ui_with_layout(egui::vec2(left.max(60.0), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    kit::seg(ui, p, &mut self.saved.current.out.format, &formats);
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let has = self.out.is_some();
                     let saving = self.save_rx.is_some();
                     // A big run does not follow edits by itself: say the output is the old one.
                     let old = if stale { t("Kết quả này làm từ các cột trước khi đổi; bấm Tạo dữ liệu để cập nhật") } else { "" };
                     let tip = |s: &str| if old.is_empty() { s.to_string() } else { format!("{s}\n{old}") };
-                    if ui.add_enabled_ui(has && !saving, |ui| kit::btn(ui, p, "save", t("Lưu tệp…"))).inner.on_hover_text(tip(&format!("{} (Ctrl+S)", t("Lưu toàn bộ kết quả ra tệp")))).clicked() {
+                    let label = |s: &'static str| if icons { "" } else { s };
+                    let mut save = ui.add_enabled_ui(has && !saving, |ui| kit::btn(ui, p, "save", label(t("Lưu tệp…")))).inner.on_hover_text(tip(&format!("{} (Ctrl+S)", t("Lưu toàn bộ kết quả ra tệp"))));
+                    if !has {
+                        save = save.on_disabled_hover_text(t("Chưa có dữ liệu"));
+                    }
+                    if save.clicked() {
                         self.save_file(&ctx);
                     }
-                    if ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "copy", t("Sao chép"))).inner.on_hover_text(tip(&format!("{} (Ctrl+Shift+C)", t("Chép toàn bộ kết quả vào bộ nhớ tạm")))).clicked() {
+                    let copy = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "copy", label(t("Sao chép")))).inner;
+                    if copy.on_hover_text(tip(&format!("{} (Ctrl+Shift+C)", t("Chép toàn bộ kết quả vào bộ nhớ tạm")))).on_disabled_hover_text(t("Chưa có dữ liệu")).clicked() {
                         self.copy(&ctx);
                     }
                 });
+            });
+            self.format_options(ui, p);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                kit::seg(ui, p, &mut self.view, &[(View::Table, t("Xem trước")), (View::Text, t("Văn bản"))]);
+                if stale {
+                    kit::badge(ui, p, t("Cột đã đổi")).on_hover_text(t("Bấm Tạo dữ liệu (Ctrl+Enter) để tạo lại"));
+                }
+                if let Some(o) = &self.out {
+                    let info = tf(format!("{} dòng · {} · {} ms · hạt {}", o.rows, human_size(o.text.len()), o.millis, o.seed));
+                    let short = kit::elide(ui, &info, ui.available_width() - 2.0, 12.0);
+                    let r = ui.add(egui::Label::new(RichText::new(&short).size(12.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
+                    if short != info {
+                        r.on_hover_text(info);
+                    }
+                }
             });
             if let Some(j) = &self.job {
                 if j.total as u32 >= SHOW_PROGRESS {
@@ -2506,8 +2622,7 @@ impl State {
                 }
             }
         });
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        ui.painter().hline(ui.max_rect().x_range(), head.response.rect.bottom() + 0.5, Stroke::new(1.0, p.border));
         let Some(o) = self.out.clone() else {
             if self.job.is_some() {
                 kit::loading(ui, p, t("Đang tạo dữ liệu…"));
@@ -2518,7 +2633,23 @@ impl State {
             return;
         };
         match self.view {
-            View::Table => table_ui(ui, p, &o),
+            View::Table => {
+                let ppp = ctx.pixels_per_point();
+                if !self.grid.as_ref().is_some_and(|(g, s, _)| Arc::ptr_eq(g, &o) && *s == ppp) {
+                    self.grid = Some((o.clone(), ppp, Grid::new(ui, &o)));
+                }
+                let picked = self.grid.as_ref().and_then(|(_, _, g)| table_ui(ui, p, &o, g));
+                if let Some(h) = picked {
+                    // To the column's card (the result may be older than the columns).
+                    if let Some(i) = self.saved.current.columns.iter().position(|c| c.name.trim() == h) {
+                        self.focus_col = Some(i);
+                        self.pane = Pane::Columns;
+                        ctx.request_repaint();
+                    } else {
+                        kit::toast(&ctx, kit::Kind::Info, t("Cột này không còn trong danh sách"));
+                    }
+                }
+            }
             View::Text => {
                 egui::ScrollArea::both().id_salt("tb-fake-text").auto_shrink([false, false]).show(ui, |ui| {
                     egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
@@ -2527,7 +2658,12 @@ impl State {
                             ui.add_space(4.0);
                         }
                         let mut s = o.head.as_str();
-                        ui.add(egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY).desired_rows(4));
+                        // One record a line, scrolled sideways: wrapped, the records run together.
+                        let mut lay = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                            let job = egui::text::LayoutJob::simple(text.as_str().to_string(), egui::TextStyle::Monospace.resolve(ui.style()), p.fg, f32::INFINITY);
+                            ui.fonts_mut(|f| f.layout_job(job))
+                        };
+                        ui.add(egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY).desired_rows(4).layouter(&mut lay));
                     });
                 });
             }
@@ -2535,10 +2671,41 @@ impl State {
     }
 }
 
+/// The width of a small `kit::seg` with these labels (12.5 px semibold, 22 px padding a cell, 3 px
+/// around).
+fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    labels.iter().map(|s| text_w(ui, s, egui::FontId::new(12.5, crate::theme::semibold())) + 22.0).sum::<f32>() + 6.0
+}
+
+/// The name and type widths of a column card with `room` for the two (the 6 px between them
+/// included), and whether the type goes to the next row, the name taking all the room.
+fn card_widths(room: f32) -> (f32, f32, bool) {
+    // About half each, 190 px being enough for the longest type name.
+    let kind = (room * 0.56).clamp(150.0, 190.0);
+    let name = room - 6.0 - kind;
+    if name < 110.0 {
+        (room.max(60.0), 180.0, true)
+    } else {
+        (name, kind, false)
+    }
+}
+
+/// A move-up / move-down button; where the column cannot go it is greyed and says why.
+fn move_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, why: &str, can: bool) -> bool {
+    if can {
+        return kit::icon_btn(ui, p, icon, tip).clicked();
+    }
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(24.0), egui::Sense::hover());
+    crate::icons::paint(ui, rect, icon, 16.0, kit::disabled_fg(p).gamma_multiply(0.6));
+    resp.on_hover_text(why);
+    false
+}
+
 /// The type picker of a column, grouped; a new type puts the parameters back to its defaults.
 fn kind_combo(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Locale, w: f32) {
     let before = c.kind;
-    egui::ComboBox::from_id_salt(("tb-fake-kind", i)).width(w).height(440.0).selected_text(c.kind.label_in(loc)).show_ui(ui, |ui| {
+    let (text, full) = combo_text(ui, c.kind.label_in(loc), w);
+    let r = egui::ComboBox::from_id_salt(("tb-fake-kind", i)).width(w).height(440.0).selected_text(text).show_ui(ui, |ui| {
         for (gi, (group, kinds)) in Kind::GROUPS.iter().enumerate() {
             if gi > 0 {
                 ui.add_space(4.0);
@@ -2549,9 +2716,19 @@ fn kind_combo(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loc
             }
         }
     });
+    if let Some(full) = full {
+        r.response.on_hover_text(full);
+    }
     if c.kind != before {
         c.reset_params();
     }
+}
+
+/// The width of a list / pattern field: what is left of the row less the "empty" percentage after
+/// it (about 120 px), or the same of a fresh row when that is too little.
+fn list_w(ui: &egui::Ui) -> f32 {
+    let left = ui.available_size_before_wrap().x - 120.0;
+    if left >= 140.0 { left } else { (ui.available_width() - 120.0).max(140.0) }
 }
 
 /// The parameters of a column, by kind.
@@ -2581,57 +2758,57 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Đầy đủ"), t("Số nhà, đường"), t("Phường / xã"), t("Quận / huyện"), t("Tỉnh / thành phố")], 140.0);
         }
         Kind::Int => {
-            cap(ui, p, t("Từ"));
+            cap_for(ui, p, t("Từ"), 90.0);
             field(ui, &mut c.min, 90.0, "1");
-            cap(ui, p, t("đến"));
+            cap_for(ui, p, t("đến"), 90.0);
             field(ui, &mut c.max, 90.0, "1000");
         }
         Kind::Decimal => {
-            cap(ui, p, t("Từ"));
+            cap_for(ui, p, t("Từ"), 90.0);
             field(ui, &mut c.min, 90.0, "0");
-            cap(ui, p, t("đến"));
+            cap_for(ui, p, t("đến"), 90.0);
             field(ui, &mut c.max, 90.0, "1000");
-            cap(ui, p, t("Số lẻ"));
+            cap_for(ui, p, t("Số lẻ"), 44.0);
             ui.add_sized([44.0, 30.0], egui::DragValue::new(&mut c.decimals).range(0..=6));
         }
         Kind::Seq => {
-            cap(ui, p, t("Bắt đầu"));
+            cap_for(ui, p, t("Bắt đầu"), 80.0);
             field(ui, &mut c.min, 80.0, "1");
-            cap(ui, p, t("Bước"));
+            cap_for(ui, p, t("Bước"), 60.0);
             field(ui, &mut c.max, 60.0, "1");
         }
         Kind::Bool => {
-            cap(ui, p, t("Tỉ lệ đúng"));
+            cap_for(ui, p, t("Tỉ lệ đúng"), 62.0);
             ui.add_sized([62.0, 30.0], egui::DragValue::new(&mut c.option).range(0..=100).suffix(" %"));
         }
         Kind::Date => {
-            cap(ui, p, t("Từ"));
+            cap_for(ui, p, t("Từ"), 100.0);
             field(ui, &mut c.min, 100.0, "YYYY-MM-DD");
-            cap(ui, p, t("đến"));
+            cap_for(ui, p, t("đến"), 100.0);
             field(ui, &mut c.max, 100.0, "YYYY-MM-DD");
         }
         Kind::DateTime => {
-            cap(ui, p, t("Từ"));
+            cap_for(ui, p, t("Từ"), 130.0);
             field(ui, &mut c.min, 130.0, "YYYY-MM-DD HH:MM");
-            cap(ui, p, t("đến"));
+            cap_for(ui, p, t("đến"), 130.0);
             field(ui, &mut c.max, 130.0, "YYYY-MM-DD HH:MM");
             // Same values as the old ISO checkbox (0 / 1), so saved columns keep their style.
             combo(ui, ("tb-fake-o", i), &mut c.option, &["2024-05-01 13:45:00", "2024-05-01T13:45:00", t("Unix (giây)"), t("Unix (mili giây)")], 170.0);
         }
         Kind::Enum => {
-            let w = (ui.available_width() - 120.0).max(160.0);
+            let w = list_w(ui);
             field(ui, &mut c.list, w, t("giá trị 1, giá trị 2, …")).on_hover_text(t("Các giá trị cách nhau bởi dấu phẩy; lặp lại một giá trị để nó ra nhiều hơn"));
         }
         Kind::Pattern => {
-            let w = (ui.available_width() - 120.0).max(160.0);
+            let w = list_w(ui);
             field(ui, &mut c.list, w, "ORD-####-^^").on_hover_text(t("# chữ số, @ chữ thường, ^ chữ hoa, * chữ hoặc số; \\ giữ nguyên ký tự sau; ký tự khác giữ nguyên"));
         }
         Kind::Template => {
-            let w = (ui.available_width() - 120.0).max(160.0);
+            let w = list_w(ui);
             field(ui, &mut c.list, w, "{full_name} <{email}>").on_hover_text(t("{tên_cột} chèn giá trị cột ấy của cùng dòng, {#} là số thứ tự dòng, {{ và }} viết dấu ngoặc"));
         }
         Kind::Lorem | Kind::LoremVi => {
-            cap(ui, p, t("Số câu"));
+            cap_for(ui, p, t("Số câu"), 44.0);
             ui.add_sized([44.0, 30.0], egui::DragValue::new(&mut c.option).range(1..=5));
         }
         Kind::Ip => {
@@ -2639,7 +2816,7 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
         }
         Kind::Gender => {
             combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Nam / Nữ"), "male / female", "M / F"], 130.0);
-            cap(ui, p, t("Khớp với tên cùng dòng"));
+            hint(ui, p, t("Khớp với tên cùng dòng"));
         }
         Kind::Username => {
             ui.checkbox(&mut c.unique, t("Không trùng")).on_hover_text(t("Thêm số thứ tự dòng vào tên để mọi tên đều khác nhau"));
@@ -2654,9 +2831,16 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
                 Kind::Uuid => t("UUID phiên bản 4"),
                 _ => t("Chỉ dùng tên miền example.com / .org / .net"),
             };
-            ui.label(RichText::new(help).size(12.0).color(p.fg3));
+            hint(ui, p, help);
         }
     }
+}
+
+/// A note among a card's controls, moved to the next row whole rather than broken over two.
+fn hint(ui: &mut egui::Ui, p: &Palette, s: &str) {
+    let w = text_w(ui, s, egui::FontId::proportional(12.0));
+    keep_together(ui, w);
+    ui.label(RichText::new(s).size(12.0).color(p.fg3));
 }
 
 /// A preview row as one tab-separated line, to paste into a spreadsheet: null is an empty cell,
@@ -2691,54 +2875,139 @@ fn cell_menu(resp: egui::Response, value: Option<&str>, row: &[Option<String>], 
     });
 }
 
-/// The first rows in a grid: a row number, then the columns; empty cells read "null".
-/// Right-click a cell to copy it or its row.
-fn table_ui(ui: &mut egui::Ui, p: &Palette, o: &Generated) {
-    egui::ScrollArea::both().id_salt("tb-fake-table").auto_shrink([false, false]).show(ui, |ui| {
-        egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if o.rows > o.preview.len() {
-                    ui.label(RichText::new(tf(format!("{} dòng đầu trong {} dòng", o.preview.len(), o.rows))).size(12.0).color(p.fg3));
-                    ui.label(RichText::new("·").size(12.0).color(p.fg3));
+/// Row height of the preview, the empty space on each side of a cell, its text size and the
+/// widest a value gets before it is cut.
+const ROW_H: f32 = 28.0;
+const CELL_PAD: f32 = 8.0;
+const CELL_SIZE: f32 = 12.5;
+const CELL_MAX: f32 = 240.0;
+
+/// The preview, measured once per result: cut texts (None: the whole value fits) and column
+/// widths, the row numbers first.
+struct Grid {
+    heads: Vec<String>,
+    cells: Vec<Vec<Option<String>>>,
+    widths: Vec<f32>,
+}
+
+impl Grid {
+    fn new(ui: &egui::Ui, o: &Generated) -> Self {
+        let font = egui::FontId::proportional(CELL_SIZE);
+        let heads: Vec<String> = o.headers.iter().map(|h| kit::elide(ui, h, CELL_MAX, CELL_SIZE)).collect();
+        let mut widths = vec![text_w(ui, &o.preview.len().to_string(), font.clone()).max(16.0) + 2.0 * CELL_PAD];
+        widths.extend(heads.iter().map(|h| text_w(ui, h, font.clone()) + 2.0 * CELL_PAD));
+        let null_w = text_w(ui, "null", font.clone());
+        let mut cells = Vec::with_capacity(o.preview.len());
+        for row in &o.preview {
+            let mut line = Vec::with_capacity(row.len());
+            for (c, v) in row.iter().enumerate() {
+                let short = v.as_ref().map(|v| kit::elide(ui, v, CELL_MAX, CELL_SIZE));
+                let w = short.as_ref().map_or(null_w, |s| text_w(ui, s, font.clone()));
+                if let Some(cw) = widths.get_mut(c + 1) {
+                    *cw = cw.max(w + 2.0 * CELL_PAD);
                 }
-                ui.label(RichText::new(t("Chuột phải vào một ô để sao chép ô hoặc cả dòng")).size(12.0).color(p.fg3));
-            });
-            ui.add_space(4.0);
-            egui::Grid::new("tb-fake-grid").striped(true).spacing(egui::vec2(14.0, 6.0)).min_row_height(22.0).show(ui, |ui| {
-                ui.label(RichText::new("#").size(12.0).color(p.fg3));
-                for h in &o.headers {
-                    // Long names are cut like the cells, the full name on hover.
-                    let short = kit::elide(ui, h, 240.0, 12.5);
-                    let r = ui.add(egui::Label::new(RichText::new(&short).size(12.5).strong().color(p.fg)).wrap_mode(egui::TextWrapMode::Extend));
-                    if short != *h {
-                        r.on_hover_text(h.as_str());
-                    }
+                line.push(if short == *v { None } else { short });
+            }
+            cells.push(line);
+        }
+        Grid { heads, cells, widths }
+    }
+}
+
+/// The first rows in a table: a row number, then the columns, numbers to the right; null cells
+/// read "null". The header stays while the rows scroll. Right-click a cell to copy it or its row;
+/// a click on a header returns its name.
+fn table_ui(ui: &mut egui::Ui, p: &Palette, o: &Generated, g: &Grid) -> Option<String> {
+    let mut picked = None;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let menu = t("Chuột phải vào một ô để sao chép ô hoặc cả dòng");
+    let note = if o.rows > o.preview.len() { format!("{} · {}", tf(format!("{} dòng đầu trong {} dòng", o.preview.len(), o.rows)), menu) } else { menu.to_string() };
+    let (nr, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+    let short = kit::elide(ui, &note, nr.width() - 24.0, 12.0);
+    ui.painter().text(nr.left_center() + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, &short, egui::FontId::proportional(12.0), p.fg3);
+    if short != note {
+        resp.on_hover_text(note);
+    }
+    // The header is drawn after the rows, once this frame's sideways scroll is known.
+    let (head, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::hover());
+    let font = egui::FontId::proportional(CELL_SIZE);
+    // Cell text starts 12 px from the pane's edge, like everything above it.
+    let edge = 12.0 - CELL_PAD;
+    let total: f32 = g.widths.iter().sum::<f32>() + 2.0 * edge;
+    let id = ui.scope_id().with("tb-fake-cell");
+    let put = |painter: &egui::Painter, cell: egui::Rect, text: &str, right: bool, color: egui::Color32| {
+        if right {
+            painter.text(cell.right_center() - egui::vec2(CELL_PAD, 0.0), egui::Align2::RIGHT_CENTER, text, font.clone(), color);
+        } else {
+            painter.text(cell.left_center() + egui::vec2(CELL_PAD, 0.0), egui::Align2::LEFT_CENTER, text, font.clone(), color);
+        }
+    };
+    let numeric = |c: usize| o.numeric.get(c).copied().unwrap_or(false);
+    let out = egui::ScrollArea::both().id_salt("tb-fake-table").auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+        let size = egui::vec2(total.max(view.width()), o.preview.len() as f32 * ROW_H + 8.0);
+        let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter().clone();
+        for (r, row) in o.preview.iter().enumerate() {
+            let top = r as f32 * ROW_H;
+            if top > view.max.y || top + ROW_H < view.min.y {
+                continue;
+            }
+            let line = egui::Rect::from_min_size(area.min + egui::vec2(0.0, top), egui::vec2(area.width(), ROW_H));
+            if r % 2 == 1 {
+                painter.rect_filled(line, 0.0, p.bg2);
+            }
+            let mut x = line.left() + edge;
+            for (c, w) in g.widths.iter().enumerate() {
+                let cell = egui::Rect::from_min_size(egui::pos2(x, line.top()), egui::vec2(*w, ROW_H));
+                x += w;
+                if c == 0 {
+                    put(&painter, cell, &(r + 1).to_string(), true, p.fg3);
+                    continue;
                 }
-                ui.end_row();
-                for (r, row) in o.preview.iter().enumerate() {
-                    ui.label(RichText::new((r + 1).to_string()).size(12.0).color(p.fg3));
-                    for (ci, cell) in row.iter().enumerate() {
-                        match cell {
-                            None => {
-                                let resp = ui.add(egui::Label::new(RichText::new("null").size(12.5).italics().color(p.fg3)).sense(egui::Sense::click()));
-                                cell_menu(resp, None, row, &o.headers);
-                            }
-                            Some(s) => {
-                                let short = kit::elide(ui, s, 240.0, 12.5);
-                                let num = o.numeric.get(ci).copied().unwrap_or(false);
-                                let rt = RichText::new(&short).size(12.5).color(p.fg);
-                                let rt = if num { rt.monospace() } else { rt };
-                                let resp = ui.add(egui::Label::new(rt).wrap_mode(egui::TextWrapMode::Extend).sense(egui::Sense::click()));
-                                let resp = if short != *s { resp.on_hover_text(s.as_str()) } else { resp };
-                                cell_menu(resp, Some(s), row, &o.headers);
-                            }
-                        }
-                    }
-                    ui.end_row();
+                let Some(value) = row.get(c - 1) else { continue };
+                let resp = ui.interact(cell, id.with((r, c)), egui::Sense::click());
+                if resp.hovered() || resp.context_menu_opened() {
+                    painter.rect_filled(cell, 4.0, p.bg3);
                 }
-            });
-        });
+                let cut = g.cells.get(r).and_then(|x| x.get(c - 1)).and_then(|s| s.as_deref());
+                let (text, color) = match value {
+                    None => ("null", p.fg3),
+                    Some(v) => (cut.unwrap_or(v), p.fg),
+                };
+                put(&painter, cell, text, numeric(c - 1), color);
+                let resp = match (cut, value) {
+                    (Some(_), Some(v)) => resp.on_hover_text(v.as_str()),
+                    _ => resp,
+                };
+                cell_menu(resp, value.as_deref(), row, &o.headers);
+            }
+        }
     });
+    let painter = ui.painter_at(head);
+    painter.rect_filled(head, 0.0, p.panel);
+    let mut x = head.left() + edge - out.state.clamped_offset().x;
+    for (c, w) in g.widths.iter().enumerate() {
+        let cell = egui::Rect::from_min_size(egui::pos2(x, head.top()), egui::vec2(*w, ROW_H));
+        x += w;
+        if c == 0 {
+            put(&painter, cell, "#", true, p.fg3);
+            continue;
+        }
+        let (Some(full), Some(short)) = (o.headers.get(c - 1), g.heads.get(c - 1)) else { continue };
+        let seen = cell.intersect(head);
+        if seen.width() <= 0.0 {
+            continue;
+        }
+        let resp = ui.interact(seen, id.with(("head", c)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        put(&painter, cell, short, numeric(c - 1), if resp.hovered() { p.accent } else { p.fg2 });
+        let tip = t("Bấm để tới cột này trong danh sách");
+        let resp = if short != full { resp.on_hover_text(format!("{full}\n{tip}")) } else { resp.on_hover_text(tip) };
+        if resp.clicked() {
+            picked = Some(full.clone());
+        }
+    }
+    painter.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, p.border));
+    picked
 }
 
 // ======================================================================================
@@ -3390,6 +3659,33 @@ mod tests {
         // Long text in SQL.
         let o = OutOpts { format: Format::Sql, dialect: Dialect::Postgres, create_table: true, ..OutOpts::default() };
         assert!(run(&[tpl("{#}")], 1, 1, &o).text.contains("\"t\" TEXT NOT NULL"));
+    }
+
+    #[test]
+    fn nested_templates_do_not_explode() {
+        // Ten columns, each 100 times the one before: 100^9 characters without the limit.
+        let mut cols = vec![Column::new("c0", Kind::Template).with(|c| c.list = "{#}".into())];
+        for i in 1..10 {
+            cols.push(Column::new(&format!("c{i}"), Kind::Template).with(|c| c.list = format!("{{c{}}}", i - 1).repeat(100)));
+        }
+        let v = row_values(&spec_of(&cols), 1, 0);
+        assert_eq!(v[1], Val::Str("1".repeat(100)));
+        let Val::Str(last) = &v[9] else { panic!() };
+        // Each level adds at most one whole part past the limit.
+        assert!(last.len() >= TEMPLATE_MAX && last.len() <= 10 * TEMPLATE_MAX, "{}", last.len());
+    }
+
+    #[test]
+    fn card_rows_never_exceed_their_room() {
+        for room in [160.0f32, 230.0, 270.0, 310.0, 320.0, 420.0, 700.0] {
+            let (name, kind, narrow) = card_widths(room);
+            if narrow {
+                assert_eq!(name, room);
+            } else {
+                assert!((name + 6.0 + kind - room).abs() < 0.01 && name >= 110.0, "{room}: {name} {kind}");
+            }
+        }
+        assert!(card_widths(230.0).2 && !card_widths(320.0).2);
     }
 
     #[test]
