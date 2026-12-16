@@ -8302,6 +8302,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Còn {n} công cụ ở dưới: {names}", "{n} more tools below: {names}"),
             ("Còn {n} công cụ ở trên: {names}", "{n} more tools above: {names}"),
             ("Tạm ngưng", "Pause"),
+            ("Tìm chất lượng", "Find quality"),
+            ("Tìm chất lượng cao nhất mà file không vượt dung lượng này", "Find the highest quality whose file stays within this size"),
+            ("Đang tìm chất lượng…", "Finding the quality…"),
+            ("Không nén được xuống mức này — hãy thu nhỏ ảnh trước (tab Sửa)", "Cannot compress to this size — resize the image first (Edit tab)"),
+            ("Chất lượng {}: {}", "Quality {}: {}"),
+            ("Phím tắt\nCtrl+S  lưu PNG (cả khi đang gõ)\nNgoài ô nhập:\nCtrl+Shift+C  sao chép ảnh mã QR\nCtrl+O  quét mã QR từ file ảnh\nCtrl+V  dán ảnh để quét · kéo thả ảnh vào trang để quét", "Shortcuts\nCtrl+S  save PNG (also while typing)\nOutside text boxes:\nCtrl+Shift+C  copy the QR image\nCtrl+O  scan a QR code from an image file\nCtrl+V  paste an image to scan · drop an image on the page to scan"),
         ])
     })
 }
