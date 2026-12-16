@@ -8283,6 +8283,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("File có ký tự Windows-1252 không có: đã lưu dạng UTF-8", "The file has characters Windows-1252 lacks: saved as UTF-8"),
             ("Hiện toàn bộ", "Show all"),
             ("Xoá cả {} thông báo, kể cả những thông báo đang bị lọc bớt", "Clear all {} notifications, including the ones hidden by the filter"),
+            ("Chuyển cột sang trái", "Move column left"),
+            ("Chuyển cột sang phải", "Move column right"),
         ])
     })
 }
