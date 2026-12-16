@@ -8308,6 +8308,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không nén được xuống mức này — hãy thu nhỏ ảnh trước (tab Sửa)", "Cannot compress to this size — resize the image first (Edit tab)"),
             ("Chất lượng {}: {}", "Quality {}: {}"),
             ("Phím tắt\nCtrl+S  lưu PNG (cả khi đang gõ)\nNgoài ô nhập:\nCtrl+Shift+C  sao chép ảnh mã QR\nCtrl+O  quét mã QR từ file ảnh\nCtrl+V  dán ảnh để quét · kéo thả ảnh vào trang để quét", "Shortcuts\nCtrl+S  save PNG (also while typing)\nOutside text boxes:\nCtrl+Shift+C  copy the QR image\nCtrl+O  scan a QR code from an image file\nCtrl+V  paste an image to scan · drop an image on the page to scan"),
+            ("Tự đóng tab khi shell thoát", "Close the tab when its shell exits"),
+            ("Gõ exit hoặc Ctrl+D là tab đóng luôn. Shell thoát vì lỗi (mã khác 0) vẫn giữ tab để xem lại.", "Typing exit or Ctrl+D closes the tab right away. A shell that ends with an error (non-zero code) keeps its tab so you can look at it."),
+            ("Nhập máy (vd. user@10.0.0.5) trước", "Enter the host first (e.g. user@10.0.0.5)"),
         ])
     })
 }
