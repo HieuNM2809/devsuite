@@ -49,9 +49,12 @@ use std::sync::Arc;
 const SAVE_DELAY: f64 = 1.0;
 /// Below this width only one pane (editor or preview) is shown.
 const NARROW: f32 = 640.0;
-/// Below this width the contents panel is hidden (the preview's own contents button remains).
+/// Below this width the contents panel is hidden: the contents button opens a menu instead.
 const TOC_MIN: f32 = 860.0;
 const TOC_W: f32 = 220.0;
+/// Space above the first line in the editor and in the preview.
+const ED_TOP: f32 = 10.0;
+const PV_TOP: f32 = 18.0;
 /// Words per minute for the reading time.
 const WPM: usize = 200;
 
@@ -574,6 +577,33 @@ fn line_col(text: &str, at: usize) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     (line, col)
+}
+
+/// Pairs of scroll offsets (editor, preview) that show the same place: the top, every heading of
+/// `heads` (its y in each pane) that both panes can scroll to the top, and the end. Both sides
+/// always go up, so `sync_map` works in either direction.
+fn sync_points(heads: &[(f32, f32)], max: (f32, f32)) -> Vec<(f32, f32)> {
+    let mut out = vec![(0.0, 0.0)];
+    for &(a, b) in heads {
+        let last = out[out.len() - 1];
+        if a > last.0 + 1.0 && b > last.1 + 1.0 && a < max.0 - 1.0 && b < max.1 - 1.0 {
+            out.push((a, b));
+        }
+    }
+    out.push(max);
+    out
+}
+
+/// `y` carried from one pane to the other along `pts` (from, to), straight between points.
+fn sync_map(y: f32, pts: &[(f32, f32)]) -> f32 {
+    for w in pts.windows(2) {
+        let ((a0, b0), (a1, b1)) = (w[0], w[1]);
+        if y <= a1 {
+            let k = if a1 > a0 { ((y - a0) / (a1 - a0)).clamp(0.0, 1.0) } else { 0.0 };
+            return b0 + (b1 - b0) * k;
+        }
+    }
+    pts.last().map_or(0.0, |p| p.1)
 }
 
 fn sample() -> String {
@@ -1672,10 +1702,19 @@ impl Drop for State {
 impl Default for State {
     fn default() -> Self {
         let store = settings_path();
-        let l = if shot_mode() { Loaded { saved: Saved::default(), writable: false, note: None } } else { load_saved(&store) };
+        // A screenshot run reads a draft only from a data folder of its own, never the user's.
+        let own = std::env::var_os("DEVSUITE_NATIVE_DATA_DIR").is_some_and(|d| !d.is_empty());
+        let l = if shot_mode() && !own { Loaded { saved: Saved::default(), writable: false, note: None } } else { load_saved(&store) };
         let mut st = Self::from_saved(l.saved, store);
         st.store_ok = l.writable;
         st.note = l.note;
+        if shot_mode() {
+            // Test switch: the find and replace bar open with this query.
+            if let Ok(q) = std::env::var("DEVSUITE_NATIVE_MD_FIND") {
+                st.find.query = q;
+                (st.find.open, st.find.replace) = (true, true);
+            }
+        }
         st
     }
 }
@@ -2083,6 +2122,10 @@ impl State {
         }
         let mut st = egui::TextEdit::load_state(ctx, Self::editor_id()).unwrap_or_default();
         st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(sel.0), egui::text::CCursor::new(sel.1))));
+        if !reload {
+            // Ctrl+Z must not bring the previous document's text back under this file's name.
+            st.clear_undoer();
+        }
         st.store(ctx, Self::editor_id());
         let msg = if reload { tf(format!("Đã tải lại {} (tệp được sửa bên ngoài)", file_name(&path))) } else { tf(format!("Đã mở {}", file_name(&path))) };
         kit::toast(ctx, kit::Kind::Ok, msg);
@@ -2216,9 +2259,11 @@ impl State {
             ui.painter().hline(full.x_range(), tb_bottom, Stroke::new(1.0, p.border));
         }
 
-        let sb_h = 24.0;
+        // The status bar: its line, then 24 px.
+        let sb_h = 25.0;
         let body = egui::Rect::from_min_max(egui::pos2(full.left(), tb_bottom + 1.0), egui::pos2(full.right(), (full.bottom() - sb_h).max(tb_bottom + 1.0)));
-        let sb = egui::Rect::from_min_max(egui::pos2(full.left(), body.bottom()), full.max);
+        ui.painter().hline(full.x_range(), body.bottom() + 0.5, Stroke::new(1.0, p.border));
+        let sb = egui::Rect::from_min_max(egui::pos2(full.left(), body.bottom() + 1.0), full.max);
 
         // The contents panel on the right.
         let toc_on = self.show_toc && full.width() >= TOC_MIN && !self.heads.is_empty();
@@ -2237,7 +2282,7 @@ impl State {
         match view {
             View::Editor => {
                 let mut eu = ui.new_child(egui::UiBuilder::new().max_rect(main).id_salt("tb-md-ed-pane"));
-                self.editor_pane(&mut eu, p, &ctx, now);
+                self.editor_pane(&mut eu, p, &ctx, now, 0.0);
             }
             View::Preview => {
                 let mut pu = ui.new_child(egui::UiBuilder::new().max_rect(main).id_salt("tb-md-pv-pane"));
@@ -2265,18 +2310,26 @@ impl State {
                     self.split = 0.5;
                     self.dirty_at = Some(now);
                 }
-                ui.painter().vline(x, main.y_range(), Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
                 let mut eu = ui.new_child(egui::UiBuilder::new().max_rect(left).id_salt("tb-md-ed-pane"));
-                self.editor_pane(&mut eu, p, &ctx, now);
+                self.editor_pane(&mut eu, p, &ctx, now, 3.0);
                 let mut pu = ui.new_child(egui::UiBuilder::new().max_rect(right).id_salt("tb-md-pv-pane"));
                 self.preview_pane(&mut pu, p, &ctx, now);
+                // Last, over the edge of the bars, which reach it.
+                ui.painter().vline(x, main.y_range(), Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
                 self.sync_scroll(&ctx, now, forced_ed, forced_pv);
             }
         }
 
         if view == View::Preview && self.pv_max > 0.0 {
-            // No editor on screen: estimate the place in the source from the preview.
-            self.top_char = ((self.pv_off / self.pv_max).clamp(0.0, 1.0) * self.stats.chars as f32) as usize;
+            // No editor on screen: the place in the source is the last heading scrolled past,
+            // or an estimate when the headings were not found.
+            let tops = crate::preview::heading_tops(&self.text);
+            let at = tops.iter().rev().find(|(_, y)| PV_TOP + y <= self.pv_off + 24.0).and_then(|(s, _)| self.heads.iter().find(|h| h.slug == *s)).map(|h| h.at);
+            self.top_char = match at {
+                Some(at) => at,
+                None if tops.is_empty() => ((self.pv_off / self.pv_max).clamp(0.0, 1.0) * self.stats.chars as f32) as usize,
+                None => 0,
+            };
         }
         let mut su = ui.new_child(egui::UiBuilder::new().max_rect(sb).id_salt("tb-md-status"));
         self.status(&mut su, p);
@@ -2363,7 +2416,25 @@ impl State {
         }
     }
 
-    /// Follows one pane's scrolling in the other, by the share of the document scrolled past.
+    /// The scroll offsets of the two panes that go together: the headings, in the editor and in
+    /// the preview.
+    fn sync_points(&self) -> Vec<(f32, f32)> {
+        let Some(g) = &self.last_galley else { return vec![(0.0, 0.0), (self.ed_max, self.pv_max)] };
+        let tops = crate::preview::heading_tops(&self.text);
+        let mut heads = self.heads.iter();
+        let pairs: Vec<(f32, f32)> = tops
+            .iter()
+            .filter_map(|(slug, y)| {
+                // Both lists are in document order: each search goes on from the last hit.
+                let h = heads.clone().position(|h| h.slug == *slug).and_then(|i| heads.nth(i))?;
+                Some((g.pos_from_cursor(egui::text::CCursor::new(h.at)).top() + ED_TOP, PV_TOP + y))
+            })
+            .collect();
+        sync_points(&pairs, (self.ed_max, self.pv_max))
+    }
+
+    /// Follows one pane's scrolling in the other: heading by heading, and by the share of the
+    /// section scrolled past between two of them.
     fn sync_scroll(&mut self, ctx: &egui::Context, now: f64, forced_ed: bool, forced_pv: bool) {
         let (ed, pv) = (self.ed_off, self.pv_off);
         let last = ctx.data(|d| d.get_temp::<(f32, f32)>(egui::Id::NULL.with("tb-md-last-off"))).unwrap_or((ed, pv));
@@ -2373,15 +2444,15 @@ impl State {
         }
         let ed_moved = (ed - last.0).abs() > 0.5 && !forced_ed;
         let pv_moved = (pv - last.1).abs() > 0.5 && !forced_pv;
-        let frac = |off: f32, max: f32| if max <= 0.0 { 0.0 } else { (off / max).clamp(0.0, 1.0) };
         if ed_moved {
-            let y = frac(ed, self.ed_max) * self.pv_max;
+            let y = sync_map(ed, &self.sync_points());
             if (y - pv).abs() > 0.5 {
                 self.force_pv = Some(y);
                 ctx.request_repaint();
             }
         } else if pv_moved {
-            let y = frac(pv, self.pv_max) * self.ed_max;
+            let back: Vec<(f32, f32)> = self.sync_points().iter().map(|&(a, b)| (b, a)).collect();
+            let y = sync_map(pv, &back);
             if (y - ed).abs() > 0.5 {
                 self.force_ed = Some(y);
                 ctx.request_repaint();
@@ -2560,7 +2631,7 @@ impl State {
         st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(sel.0), egui::text::CCursor::new(sel.1))));
         st.store(ctx, id);
         if let Some(g) = &self.last_galley {
-            let y = g.pos_from_cursor(egui::text::CCursor::new(sel.0)).top() + 10.0;
+            let y = g.pos_from_cursor(egui::text::CCursor::new(sel.0)).top() + ED_TOP;
             if y < self.ed_off || y + 24.0 > self.ed_off + self.ed_view_h {
                 self.force_ed = Some((y - self.ed_view_h / 3.0).max(0.0));
             }
@@ -2603,7 +2674,7 @@ impl State {
         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã thay {n} chỗ")));
     }
 
-    fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
+    fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64, bleed: f32) {
         #[derive(PartialEq)]
         enum Act {
             Next,
@@ -2617,7 +2688,7 @@ impl State {
         self.find.refresh(&self.text, self.gen);
         let n = self.find.matches.len();
         let cur = self.find.matches.iter().position(|m| *m == self.sel);
-        egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+        let bar = egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             // The controls after the query take 240 px: the field gets the rest, and on a very
@@ -2697,7 +2768,7 @@ impl State {
                 });
             }
         });
-        ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+        bar_edge(ui, p, bar.response.rect, bleed);
         match act {
             Some(Act::Next) => self.find_step(ctx, true),
             Some(Act::Prev) => self.find_step(ctx, false),
@@ -2785,6 +2856,7 @@ impl State {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, narrow: bool, now: f64) {
+        let wide_toc = ui.available_width() >= TOC_MIN;
         kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -2838,7 +2910,7 @@ impl State {
                 }
                 kit::tb_sep(ui, p);
                 let mut v = self.view;
-                let items: Vec<(View, &str)> = if narrow { vec![(View::Editor, t("Soạn")), (View::Preview, t("Xem"))] } else { vec![(View::Editor, t("Soạn")), (View::Split, t("Chia đôi")), (View::Preview, t("Xem"))] };
+                let items: Vec<(View, &str)> = if narrow { vec![(View::Editor, t("Soạn")), (View::Preview, t("Xem trước"))] } else { vec![(View::Editor, t("Soạn")), (View::Split, t("Chia đôi")), (View::Preview, t("Xem trước"))] };
                 if narrow && v == View::Split {
                     v = View::Editor;
                 }
@@ -2846,13 +2918,26 @@ impl State {
                     self.view = v;
                     self.dirty_at = Some(now);
                 }
-                if kit::icon_btn_on(ui, p, "list", t("Mục lục"), self.show_toc).clicked() {
-                    self.show_toc = !self.show_toc;
-                    self.dirty_at = Some(now);
-                }
-                if kit::icon_btn_on(ui, p, "split", t("Cuộn đồng bộ hai khung"), self.sync).clicked() {
-                    self.sync = !self.sync;
-                    self.dirty_at = Some(now);
+                if wide_toc {
+                    let tip = if self.heads.is_empty() { t("Chưa có tiêu đề nào để làm mục lục") } else { t("Mục lục") };
+                    if kit::icon_btn_on(ui, p, "list", tip, self.show_toc).clicked() {
+                        self.show_toc = !self.show_toc;
+                        self.dirty_at = Some(now);
+                    }
+                } else {
+                    // No room for the panel: the same list as a menu.
+                    let b = kit::icon_btn(ui, p, "list", t("Mục lục"));
+                    egui::Popup::menu(&b).width(280.0).show(|ui| {
+                        ui.set_width(280.0);
+                        if self.heads.is_empty() {
+                            ui.label(RichText::new(t("Chưa có tiêu đề nào để làm mục lục")).color(p.fg3));
+                            return;
+                        }
+                        // Title row 50 px, 28 px a heading, scrolling when there are many.
+                        ui.set_max_height((50.0 + 28.0 * self.heads.len() as f32).min(380.0));
+                        let view = if v == View::Split { View::Editor } else { v };
+                        self.toc_ui(ui, p, ctx, view, now);
+                    });
                 }
                 let gb = kit::icon_btn_on(ui, p, "star", t("Mục tiêu số từ"), self.goal > 0);
                 egui::Popup::menu(&gb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
@@ -2887,6 +2972,12 @@ impl State {
                     self.select_range(ctx, at);
                     ctx.memory_mut(|m| m.request_focus(Self::editor_id()));
                 }
+                // Last of the group, so the others stay in place when it comes and goes: it only
+                // means something with both panes on screen.
+                if !narrow && self.view == View::Split && kit::icon_btn_on(ui, p, "split", t("Cuộn đồng bộ hai khung"), self.sync).clicked() {
+                    self.sync = !self.sync;
+                    self.dirty_at = Some(now);
+                }
                 // The right-hand group: with its labels when the row has room for them, as icons
                 // when only those fit, else on a row of its own (it would cover the buttons on the
                 // left otherwise).
@@ -2918,8 +3009,9 @@ impl State {
         });
     }
 
-    fn format_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
-        egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+    /// `bleed`: how far the bar goes on past the pane's right edge, to meet the split line.
+    fn format_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64, bleed: f32) {
+        let bar = egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -2945,7 +3037,18 @@ impl State {
                     }
                 });
                 let mut b = |ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, f: Fmt| {
-                    if kit::btn(ui, p, icon, label).on_hover_text(tip).clicked() {
+                    // B, I and S look like what they do: the letter is drawn over an empty button.
+                    let styled = matches!(label, "B" | "I" | "S");
+                    let r = kit::btn(ui, p, icon, if styled { "" } else { label });
+                    if styled {
+                        let color = if r.hovered() { p.fg } else { p.fg2 };
+                        let family = if label == "B" { crate::theme::bold() } else { egui::FontFamily::Proportional };
+                        let strike = if label == "S" { Stroke::new(1.0, color) } else { Stroke::NONE };
+                        let fmt = egui::TextFormat { font_id: egui::FontId::new(14.0, family), color, italics: label == "I", strikethrough: strike, ..Default::default() };
+                        let g = ui.fonts_mut(|f| f.layout_job(egui::text::LayoutJob::single_section(label.to_string(), fmt)));
+                        ui.painter().galley(r.rect.center() - g.size() / 2.0, g, color);
+                    }
+                    if r.on_hover_text(tip).clicked() {
                         pick = Some(f);
                     }
                 };
@@ -2967,16 +3070,15 @@ impl State {
                 }
             });
         });
-        let r = ui.min_rect();
-        ui.painter().hline(r.x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+        bar_edge(ui, p, bar.response.rect, bleed);
     }
 
-    fn editor_pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
+    fn editor_pane(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64, bleed: f32) {
         ui.spacing_mut().item_spacing.y = 0.0;
-        self.format_bar(ui, p, ctx, now);
+        self.format_bar(ui, p, ctx, now, bleed);
         if self.find.open {
             ui.add_space(1.0);
-            self.find_bar(ui, p, ctx, now);
+            self.find_bar(ui, p, ctx, now, bleed);
         }
         ui.add_space(1.0);
         let id = Self::editor_id();
@@ -3029,11 +3131,11 @@ impl State {
         let out = sa.show(ui, |ui| {
             egui::TextEdit::multiline(text)
                 .id(id)
-                .frame(egui::Frame::NONE)
+                // The margin is the frame's: with a frame given, egui ignores `.margin()`.
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 14, right: 10, top: ED_TOP as i8, bottom: 40 }))
                 .lock_focus(true)
                 .desired_width(f32::INFINITY)
                 .min_size(egui::vec2(avail.x, avail.y))
-                .margin(egui::Margin { left: 14, right: 10, top: 10, bottom: 40 })
                 .hint_text(RichText::new(t("Gõ Markdown ở đây… (# Tiêu đề, **đậm**, - [ ] việc cần làm)")).color(p.fg3))
                 .layouter(&mut layouter)
                 .show(ui)
@@ -3064,9 +3166,7 @@ impl State {
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.bg);
         if self.text.trim().is_empty() {
             kit::empty_state(ui, p, "markdown", RichText::new(t("Chưa có nội dung")).size(15.0).family(crate::theme::semibold()).color(p.fg), t("Gõ Markdown ở khung soạn thảo, mở một tệp .md hoặc chèn tài liệu mẫu."), |ui| {
-                ui.horizontal(|ui| {
-                    let w = 260.0;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                kit::centered_row(ui, |ui| {
                     if ui.add(kit::primary(t("Chèn tài liệu mẫu"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                         let e = Edited { text: sample(), sel: (0, 0) };
                         self.apply(ctx, e, now);
@@ -3088,7 +3188,7 @@ impl State {
         }
         let text = &self.text;
         let out = sa.show(ui, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 18, bottom: 40 }).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: PV_TOP as i8, bottom: 40 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 crate::preview::markdown_tasks(ui, text, &mut env);
             });
@@ -3183,7 +3283,7 @@ impl State {
         if view != View::Preview {
             if let Some(g) = &self.last_galley {
                 let y = g.pos_from_cursor(egui::text::CCursor::new(h.at)).top();
-                self.force_ed = Some((y + 10.0 - 8.0).max(0.0));
+                self.force_ed = Some((y + ED_TOP - 8.0).max(0.0));
             }
             let mut st = egui::TextEdit::load_state(ctx, Self::editor_id()).unwrap_or_default();
             st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(h.at))));
@@ -3240,6 +3340,8 @@ impl State {
         let keep = fit_items(&widths, &prio, 16.0, ui.available_width() - 20.0);
         let pick = |items: &[(String, u8)], from: usize| items.iter().enumerate().filter(|(i, _)| keep[from + i]).map(|(_, (s, _))| s.clone()).collect::<Vec<_>>();
         let (left, right) = (pick(&left, 0), pick(&right, n_left));
+        // An 18 px row and the bar's 3 px margins: the text sits in the middle of the 24 px.
+        ui.spacing_mut().interact_size.y = 18.0;
         kit::status_bar(ui, p, &left, &right);
         if let Some(pc) = pct {
             // Goal progress: a 2 px bar along the top of the status bar.
@@ -3334,6 +3436,15 @@ fn btn_width(ui: &egui::Ui, label: &str) -> f32 {
         return 30.0;
     }
     ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), Color32::WHITE).size().x) + 15.0 + 7.0 + 24.0
+}
+
+/// The end of a bar over the editor: its fill carried on `bleed` px to the right, and the line
+/// under it.
+fn bar_edge(ui: &egui::Ui, p: &Palette, r: egui::Rect, bleed: f32) {
+    if bleed > 0.0 {
+        ui.painter().rect_filled(egui::Rect::from_min_max(r.right_top(), egui::pos2(r.right() + bleed, r.bottom())), 0.0, p.bg2);
+    }
+    ui.painter().hline(r.left()..=r.right() + bleed, r.bottom(), Stroke::new(1.0, p.border));
 }
 
 /// A 24 px square toggle with a short text instead of an icon (like `kit::icon_btn_on`).
@@ -4070,6 +4181,22 @@ mod tests {
         assert_eq!(fit_items(&w, &pr, 10.0, 50.0), [true, false, false]);
         assert_eq!(fit_items(&w, &pr, 10.0, 10.0), [true, false, false], "255 always stays");
         assert_eq!(fit_items(&[10.0, 10.0, 10.0], &[1, 1, 255], 0.0, 25.0), [false, true, true]);
+    }
+
+    #[test]
+    fn scroll_sync_follows_the_headings() {
+        let pts = sync_points(&[(0.0, 5.0), (100.0, 300.0), (200.0, 400.0), (990.0, 1200.0)], (900.0, 1000.0));
+        // A heading at the very top, or past what a pane can scroll, is no point.
+        assert_eq!(pts, [(0.0, 0.0), (100.0, 300.0), (200.0, 400.0), (900.0, 1000.0)]);
+        assert_eq!(sync_map(50.0, &pts), 150.0);
+        assert_eq!(sync_map(150.0, &pts), 350.0);
+        assert_eq!(sync_map(900.0, &pts), 1000.0);
+        assert_eq!(sync_map(2000.0, &pts), 1000.0);
+        let back: Vec<(f32, f32)> = pts.iter().map(|&(a, b)| (b, a)).collect();
+        assert_eq!(sync_map(350.0, &back), 150.0);
+        // One pane does not scroll: nothing to follow.
+        assert_eq!(sync_map(0.0, &sync_points(&[], (0.0, 500.0))), 0.0);
+        assert_eq!(sync_map(40.0, &sync_points(&[(10.0, 10.0)], (80.0, 0.0))), 0.0);
     }
 
     #[test]

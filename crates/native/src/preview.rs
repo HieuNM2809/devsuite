@@ -1641,6 +1641,8 @@ struct Doc {
     outline: Rc<Outline>,
     heights: Vec<f32>,
     geom: [f32; 2],
+    /// Room left above the first block for the floating buttons (0 when they have their own).
+    pad: f32,
 }
 
 thread_local! {
@@ -1656,15 +1658,20 @@ thread_local! {
 }
 
 /// `markdown` with clickable task checkboxes: a click sets `env.click` to `Click::Task(n)`,
-/// the caller toggles marker `n` of `task_markers` in its source.
+/// the caller toggles marker `n` of `task_markers` in its source. No floating contents button:
+/// the caller has its own.
 pub fn markdown_tasks(ui: &mut egui::Ui, text: &str, env: &mut Env) {
     TASK_CLICKS.with(|c| c.set(true));
-    markdown(ui, text, env);
+    draw(ui, text, env, false);
     TASK_CLICKS.with(|c| c.set(false));
 }
 
 /// Draws Markdown `text` as a column of readable width, centred in the scroll area.
 pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
+    draw(ui, text, env, true);
+}
+
+fn draw(ui: &mut egui::Ui, text: &str, env: &mut Env, toc: bool) {
     let size = env.size;
     let key = key_of(text);
     // Centre in the scroll area's width, whatever margins the caller left.
@@ -1684,7 +1691,7 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
                 // heights the last document drawn at this size gave them, so the next frame
                 // still skips what is off screen instead of laying out the whole text again.
                 let heights = docs.last().filter(|d| d.geom == geom).map_or_else(Vec::new, |d| carry_heights(&d.blocks, &d.heights, &blocks));
-                Doc { key, blocks: Rc::new(blocks), outline, heights, geom }
+                Doc { key, blocks: Rc::new(blocks), outline, heights, geom, pad: 0.0 }
             }
         };
         let heights = if doc.geom == geom { std::mem::take(&mut doc.heights) } else { vec![] };
@@ -1696,6 +1703,12 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
         (blocks, outline, heights)
     });
     heights.resize(blocks.len(), 0.0);
+    // When the column reaches under the floating buttons, the text starts below them.
+    let doc_top = ui.cursor().top();
+    let bar_w = toolbar_width(ui, &outline, env, toc);
+    let under = bar_w > 0.0 && left + w > r - 18.0 - bar_w - 8.0;
+    let pad = if under { 34.0 } else { 0.0 };
+    ui.add_space(pad);
     let top = ui.cursor().top();
     let rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(w, ui.available_height().max(1.0)));
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -1707,10 +1720,18 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
         if let Some(d) = docs.iter_mut().find(|d| d.key == key) {
             d.heights = heights;
             d.geom = geom;
+            d.pad = pad;
         }
     });
-    // Floating over the top-right corner of the visible part: contents and web images.
-    toolbar_ui(ui, &outline, env, egui::Rect::from_x_y_ranges(l..=r, clip.y_range()));
+    // Floating over the top-right corner of the visible part: contents and web images. Where
+    // they would cover the text they scroll away with it, and come back while the pointer is at
+    // the top of the view (or their menu is open).
+    let mut view = egui::Rect::from_x_y_ranges(l..=r, clip.y_range());
+    let strip = egui::Rect::from_min_max(view.min, egui::pos2(view.right(), view.top() + 56.0));
+    if under && !ui.rect_contains_pointer(strip) && !egui::Popup::is_any_open(ui.ctx()) {
+        view.min.y = view.top().min(doc_top - 18.0);
+    }
+    toolbar_ui(ui, &outline, env, view, toc);
     let ctx = ui.ctx().clone();
     // A bare `#` link goes back to the top of the document, as in a browser.
     if pending_anchor(&ctx).is_some_and(|a| a.is_empty()) {
@@ -1722,6 +1743,29 @@ pub fn markdown(ui: &mut egui::Ui, text: &str, env: &mut Env) {
     if ctx.data(|d| d.get_temp::<(String, u64)>(anchor_id())).is_some_and(|(_, at)| at < pass) {
         ctx.data_mut(|d| d.remove::<(String, u64)>(anchor_id()));
     }
+}
+
+/// Where the headings of `text` sat when it was last drawn: (slug, distance from the top of the
+/// document), top level only, in order. Empty when it was not drawn.
+pub fn heading_tops(text: &str) -> Vec<(String, f32)> {
+    let key = key_of(text);
+    DOCS.with_borrow(|docs| docs.iter().rfind(|d| d.key == key).map_or_else(Vec::new, |d| tops(&d.blocks, &d.heights, d.geom[1], d.pad)))
+}
+
+fn tops(blocks: &[Block], heights: &[f32], size: f32, pad: f32) -> Vec<(String, f32)> {
+    let cx = Cx { fg: Color32::BLACK, size, depth: 0, center: false, tight: false };
+    let mut out = vec![];
+    let mut y = pad;
+    for (i, b) in blocks.iter().enumerate() {
+        if i > 0 {
+            y += gap(&blocks[i - 1], b, cx);
+        }
+        if let Block::Heading { slug, .. } = b {
+            out.push((slug.clone(), y));
+        }
+        y += heights.get(i).copied().unwrap_or(0.0);
+    }
+    out
 }
 
 /// Heights for the blocks of `new` known from an older parse: the blocks the two share at the
@@ -1797,18 +1841,32 @@ fn outline_into(blocks: &[Block], o: &mut Outline, toc: bool) {
     }
 }
 
+/// Width of the buttons `toolbar_ui` draws (0 when there are none).
+fn toolbar_width(ui: &egui::Ui, outline: &Outline, env: &Env, toc: bool) -> f32 {
+    let n = outline.web.iter().filter(|u| !env.images.allowed.contains(*u)).count();
+    let toc_w = if toc && outline.toc.len() >= 2 { 30.0 } else { 0.0 };
+    if n == 0 {
+        return toc_w;
+    }
+    // As `kit::btn` measures a button with an icon and a label.
+    let label = crate::i18n::tf(format!("Tải {n} ảnh")).to_string();
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), Color32::WHITE).size().x) + 46.0;
+    if toc_w > 0.0 { w + 6.0 + toc_w } else { w }
+}
+
 /// The floating buttons at the top right of the preview: "Tải N ảnh" (web images not loaded yet)
-/// and the table of contents.
-fn toolbar_ui(ui: &mut egui::Ui, outline: &Outline, env: &mut Env, view: egui::Rect) {
+/// and, with `toc`, the table of contents.
+fn toolbar_ui(ui: &mut egui::Ui, outline: &Outline, env: &mut Env, view: egui::Rect, toc: bool) {
     let p = env.p;
     let pending: Vec<&String> = outline.web.iter().filter(|u| !env.images.allowed.contains(*u)).collect();
-    if outline.toc.len() < 2 && pending.is_empty() {
+    let toc = toc && outline.toc.len() >= 2;
+    if !toc && pending.is_empty() {
         return;
     }
     let rect = egui::Rect::from_min_max(egui::pos2(view.left() + 8.0, view.top() + 10.0), egui::pos2(view.right() - 18.0, view.top() + 40.0));
     let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("md-toolbar").layout(egui::Layout::right_to_left(egui::Align::Center)));
     bar.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-    if outline.toc.len() >= 2 {
+    if toc {
         let b = crate::kit::btn(&mut bar, p, "list", "").on_hover_text(crate::i18n::t("Mục lục"));
         toc_popup(&b, &outline.toc, p);
     }
@@ -1892,7 +1950,8 @@ fn blocks_ui(ui: &mut egui::Ui, blocks: &[Block], env: &mut Env, cx: Cx, mut hei
 /// Space between two blocks, after GitHub's margins (1em, 1.5em before headings and rules).
 fn gap(prev: &Block, cur: &Block, cx: Cx) -> f32 {
     let k = if cx.tight {
-        0.15
+        // A nested list keeps the spacing its items have.
+        if matches!(cur, Block::List { .. }) { 0.25 } else { 0.15 }
     } else {
         match (prev, cur) {
             (_, Block::Footnotes(_)) => 2.0,
@@ -1958,11 +2017,25 @@ fn row_ui(ui: &mut egui::Ui, runs: &[Run], env: &mut Env, cx: Cx, lh: f32, stron
         if pad > 0.0 {
             ui.add_space(pad);
         }
-        for r in runs {
+        for (i, r) in runs.iter().enumerate() {
             run_ui(ui, r, env, cx, lh, strong);
+            let g = italic_gap(r, runs.get(i + 1), cx.size);
+            if g > 0.0 {
+                ui.add_space(g);
+            }
         }
     });
     ui.spacing_mut().interact_size.y = old;
+}
+
+/// Room after a slanted run whose last letter leans over the upright one that follows with no
+/// space between ("*nghiêng*,").
+fn italic_gap(r: &Run, next: Option<&Run>, size: f32) -> f32 {
+    let slanted = |r: &Run| r.italic && !r.math && r.image.is_none();
+    match next {
+        Some(n) if slanted(r) && !slanted(n) && n.image.is_none() && !r.text.ends_with(char::is_whitespace) && !n.text.starts_with(char::is_whitespace) => (size * 0.12).round(),
+        _ => 0.0,
+    }
 }
 
 /// Runs cut at line breaks (for aligned text, aligned line by line).
@@ -1994,10 +2067,12 @@ fn run_ui(ui: &mut egui::Ui, r: &Run, env: &mut Env, cx: Cx, lh: f32, strong: bo
     }
     let job = run_job(r, &r.text, env.p, cx, lh, strong);
     let Some(url) = &r.link else {
-        ui.add(egui::Label::new(job));
+        let resp = ui.add(egui::Label::new(job));
+        pill_end(ui, r, resp.rect, lh);
         return;
     };
     let mut resp = ui.add(egui::Link::new(job));
+    pill_end(ui, r, resp.rect, lh);
     if !url.starts_with('#') {
         resp = resp.on_hover_text(url.as_str());
     }
@@ -2007,6 +2082,14 @@ fn run_ui(ui: &mut egui::Ui, r: &Run, env: &mut Env, cx: Cx, lh: f32, strong: bo
     }
     if resp.clicked() {
         follow(ui, url, env);
+    }
+}
+
+/// A code or math pill that went on to another line ends at its last letter for the layout, not
+/// at its right margin: leave that room, so the pill does not run into the next word.
+fn pill_end(ui: &mut egui::Ui, r: &Run, rect: egui::Rect, lh: f32) {
+    if (r.code || r.math) && rect.height() > lh * 1.5 {
+        ui.add_space(if r.math { 3.0 } else { 4.0 });
     }
 }
 
@@ -2078,13 +2161,19 @@ fn run_job(r: &Run, text: &str, p: &Palette, cx: Cx, lh: f32, strong: bool) -> L
     if r.strike {
         f.strikethrough = egui::Stroke::new(1.0, color);
     }
-    LayoutJob::single_section(text.to_string(), f)
+    // The rows a pill wraps onto start with its left margin too, not outside the column.
+    let wrap_indent = if r.math || r.code { f32::from(f.background_margin.left) } else { 0.0 };
+    let mut job = LayoutJob::single_section(text.to_string(), f);
+    if let Some(s) = job.sections.first_mut() {
+        s.wrap_indent = wrap_indent;
+    }
+    job
 }
 
 /// Width of runs laid out without wrapping (widest line), images at their drawn size.
 fn runs_width(ui: &egui::Ui, runs: &[Run], env: &Env, cx: Cx, lh: f32, strong: bool) -> f32 {
     let (mut widest, mut line) = (0.0f32, 0.0f32);
-    for r in runs {
+    for (i, r) in runs.iter().enumerate() {
         if let Some(url) = &r.image {
             line += image_width(ui, r, url, env, cx);
             continue;
@@ -2099,6 +2188,7 @@ fn runs_width(ui: &egui::Ui, runs: &[Run], env: &Env, cx: Cx, lh: f32, strong: b
                 line += ui.fonts_mut(|f| f.layout_job(job)).size().x;
             }
         }
+        line += italic_gap(r, runs.get(i + 1), cx.size);
     }
     widest.max(line)
 }
@@ -2340,6 +2430,8 @@ fn quote_ui(ui: &mut egui::Ui, kind: Option<BlockQuoteKind>, blocks: &[Block], e
         frame = frame.fill(alert_fill(color, p.bg, p.dark)).corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 });
     }
     let r = frame.show(ui, |ui| {
+        // As wide as the column whatever the text: a short callout is not a small box.
+        ui.set_width(ui.available_width());
         if let Some((color, icon, title)) = alert {
             ui.spacing_mut().interact_size.y = (cx.size * 1.5).round();
             ui.horizontal(|ui| {
@@ -2418,7 +2510,7 @@ fn list_ui(ui: &mut egui::Ui, start: Option<u64>, loose: bool, items: &[Item], e
                 (Some(done), _) => {
                     checkbox(ui, r, done, size, p);
                     if TASK_CLICKS.with(|c| c.get()) {
-                        let b = egui::Rect::from_center_size(egui::pos2(r.right() - size * 0.75, r.center().y), egui::Vec2::splat(size.round() + 6.0));
+                        let b = egui::Rect::from_center_size(check_center(r, size), egui::Vec2::splat(size.round() + 6.0));
                         let resp = ui.interact(b, ui.scope_id().with(("md-task", it.no)), egui::Sense::click());
                         if resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2456,8 +2548,13 @@ fn bullet(ui: &egui::Ui, r: egui::Rect, depth: usize, size: f32, color: Color32)
     }
 }
 
+/// Centre of a task's box in its marker column `r`: half an em of room before the text.
+fn check_center(r: egui::Rect, size: f32) -> egui::Pos2 {
+    egui::pos2(r.right() - size, r.center().y)
+}
+
 fn checkbox(ui: &egui::Ui, r: egui::Rect, done: bool, size: f32, p: &Palette) {
-    let b = egui::Rect::from_center_size(egui::pos2(r.right() - size * 0.75, r.center().y), egui::Vec2::splat(size.round()));
+    let b = egui::Rect::from_center_size(check_center(r, size), egui::Vec2::splat(size.round()));
     if done {
         ui.painter().rect_filled(b, 3.0, p.accent);
         crate::icons::paint(ui, b, "check", (size * 0.85).round(), Color32::WHITE);
@@ -2877,8 +2974,19 @@ fn lang_of(l: &str) -> Lang {
     Lang::from_fence(l)
 }
 
+/// What stands for an image that is not shown, after its icon (`image_icon`).
 fn image_label(url: &str, alt: &str) -> String {
-    format!("🖼 {}", if alt.is_empty() { url } else { alt })
+    if alt.is_empty() { url } else { alt }.to_string()
+}
+
+/// The picture icon before `image_label`: the width it takes, its gap included.
+fn image_icon_w(size: f32) -> f32 {
+    size.round() + 4.0
+}
+
+fn image_icon(ui: &mut egui::Ui, size: f32, color: Color32) {
+    crate::icons::show(ui, "image", size.round(), color);
+    ui.add_space(4.0);
 }
 
 fn image_key(path: &Path) -> u64 {
@@ -2957,7 +3065,7 @@ fn image_width(ui: &egui::Ui, r: &Run, url: &str, env: &Env, cx: Cx) -> f32 {
         Source::Text { web } => {
             let job = run_job(&Run { link: Some(String::new()), ..Default::default() }, &image_label(url, &r.text), env.p, cx, (cx.size * 1.5).round(), false);
             let pill = if web.is_some() { 4.0 + pill_size(ui, cx.size).x } else { 0.0 };
-            return ui.fonts_mut(|f| f.layout_job(job)).size().x + pill;
+            return image_icon_w(cx.size) + ui.fonts_mut(|f| f.layout_job(job)).size().x + pill;
         }
     };
     r.width.or_else(|| key.and_then(|k| env.images.peek(k)).map(|s| s.x)).unwrap_or(cx.size)
@@ -2989,6 +3097,7 @@ fn image_ui(ui: &mut egui::Ui, url: &str, r: &Run, env: &mut Env, cx: Cx) {
             // Web images load only when asked: the alt text links to the target meanwhile.
             let target = r.link.as_deref().unwrap_or(url);
             let job = run_job(&Run { link: Some(target.to_string()), ..Default::default() }, &image_label(url, alt), p, cx, (cx.size * 1.5).round(), false);
+            image_icon(ui, cx.size, p.accent);
             let resp = ui.add(egui::Link::new(job)).on_hover_text(target);
             if resp.clicked() {
                 follow(ui, target, env);
@@ -3029,6 +3138,7 @@ fn image_ui(ui: &mut egui::Ui, url: &str, r: &Run, env: &mut Env, cx: Cx) {
         }
         Some(Err(e)) => {
             let web = is_remote(url) && !is_data(url);
+            image_icon(ui, cx.size, p.fg3);
             let text = RichText::new(format!("{} ({e})", image_label(url, alt))).size(cx.size).color(p.fg3);
             if web {
                 // A failed download can be tried again.
@@ -3416,6 +3526,26 @@ mod tests {
         let dark_bg = Color32::from_rgb(13, 17, 23);
         let dark = alert_fill(Color32::from_rgb(68, 147, 248), dark_bg, true);
         assert!(dark.b() > dark_bg.b() && dark.b() < 60, "{dark:?}");
+    }
+
+    #[test]
+    fn heading_tops_add_up_heights_and_gaps() {
+        let h = |s: &str| Block::Heading { level: 2, runs: vec![run(s)], slug: s.into() };
+        let blocks = [h("a"), para("x"), h("b")];
+        // Gaps at size 10: 10 before the paragraph, 15 before the heading.
+        assert_eq!(tops(&blocks, &[20.0, 30.0, 20.0], 10.0, 0.0), [("a".to_string(), 0.0), ("b".to_string(), 75.0)]);
+        assert_eq!(tops(&blocks, &[20.0, 30.0, 20.0], 10.0, 34.0)[1].1, 109.0);
+        assert!(heading_tops("never drawn").is_empty());
+    }
+
+    #[test]
+    fn italic_runs_leave_room_before_upright_letters() {
+        let it = Run { italic: true, ..run("nghiêng") };
+        assert_eq!(italic_gap(&it, Some(&run(",")), 14.5), 2.0);
+        assert_eq!(italic_gap(&it, Some(&run(" và")), 14.5), 0.0);
+        assert_eq!(italic_gap(&it, Some(&it), 14.5), 0.0);
+        assert_eq!(italic_gap(&it, None, 14.5), 0.0);
+        assert_eq!(italic_gap(&run("a"), Some(&run("b")), 14.5), 0.0);
     }
 
     #[test]
