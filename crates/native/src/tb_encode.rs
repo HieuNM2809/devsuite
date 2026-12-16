@@ -1420,6 +1420,36 @@ pub fn payload_set_claim(payload: &str, key: &str, value: i64) -> Result<String,
     serde_json::to_string_pretty(&p).map_err(|e| e.to_string())
 }
 
+/// The mode and direction that fit what was pasted better than the current ones: a JWT in any
+/// codec mode, or text that is already encoded while encoding. Only sure signs count, since
+/// encoding twice can be what is wanted; nothing is switched by itself.
+fn suggest(mode: Mode, dir: Dir, input: &str) -> Option<(Mode, Dir)> {
+    let s = input.trim();
+    if !mode.is_codec() || s.is_empty() || s.len() > 256 * 1024 {
+        return None;
+    }
+    if s.contains("eyJ") && jwt_decode(s).is_ok() {
+        return Some((Mode::Jwt, dir));
+    }
+    if dir == Dir::Decode {
+        return None;
+    }
+    let text = |b: &[u8]| !b.is_empty() && std::str::from_utf8(b).is_ok_and(|t| !t.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')));
+    // `n` hex digits after `pre` anywhere in the input.
+    let escape = |pre: &str, n: usize| s.match_indices(pre).any(|(i, _)| s.as_bytes().get(i + pre.len()..i + pre.len() + n).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)));
+    let encoded = match mode {
+        Mode::Base64 if s.starts_with("data:") => b64_decode(s).is_ok(),
+        // Decoding to clean text or to gzip is no accident; a plain word gives random bytes.
+        Mode::Base64 => s.len() >= 16 && !s.contains([' ', '\t']) && b64_decode(s).is_ok_and(|b| text(&b) || b.starts_with(&[0x1f, 0x8b, 8])),
+        Mode::Url => !s.contains(char::is_whitespace) && escape("%", 2),
+        Mode::Html => ["&lt;", "&gt;", "&amp;", "&quot;", "&#"].iter().any(|e| s.contains(e)),
+        Mode::Unicode => escape("\\u", 4) || s.contains("\\u{"),
+        Mode::Hex => s.len() >= 8 && hex_decode(s).is_ok_and(|b| text(&b)),
+        _ => false,
+    };
+    encoded.then_some((mode, Dir::Decode))
+}
+
 /// Splits and decodes a JWT (a leading "Bearer " is dropped). Only reads it: see `jwt_verify`
 /// for the signature.
 pub fn jwt_decode(token: &str) -> Result<JwtView, String> {
@@ -1812,6 +1842,8 @@ pub struct State {
     url: Option<UrlParts>,
     /// A note over the decoded result: what was decompressed, or why it could not be.
     note: Option<(String, bool)>,
+    /// A better mode / direction for what was pasted, offered over the result.
+    suggest: Option<(Mode, Dir)>,
     /// The JWT builder's header and payload JSON.
     jwt_header: String,
     jwt_payload: String,
@@ -1823,14 +1855,17 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         let o = load_opts();
+        // Made-up content for a screenshot run, whose pages would all be empty otherwise.
+        let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();
+        let demo = |k: &str| if shot { std::env::var(k).unwrap_or_default() } else { String::new() };
         State {
             saved_o: o.clone(),
             prev_o: o.clone(),
             o,
-            input: String::new(),
-            key: String::new(),
+            input: demo("DEVSUITE_NATIVE_ENC_INPUT"),
+            key: demo("DEVSUITE_NATIVE_ENC_KEY"),
             show_key: false,
-            expected: String::new(),
+            expected: demo("DEVSUITE_NATIVE_ENC_EXPECTED"),
             file: None,
             load_job: None,
             hash_job: None,
@@ -1843,11 +1878,12 @@ impl Default for State {
             hashes: None,
             hmac: None,
             mac_expected: String::new(),
-            jwt_secret: String::new(),
+            jwt_secret: demo("DEVSUITE_NATIVE_ENC_KEY"),
             show_jwt_secret: false,
             img: None,
             url: None,
             note: None,
+            suggest: None,
             jwt_header: "{\n  \"alg\": \"HS256\",\n  \"typ\": \"JWT\"\n}".into(),
             jwt_payload: "{\n  \"sub\": \"1234567890\",\n  \"name\": \"John Doe\",\n  \"iat\": 1516239022\n}".into(),
             in_info: String::new(),
@@ -1996,6 +2032,7 @@ impl State {
     /// panes (counting a 10 MB text every frame would make the page sluggish).
     fn refresh(&mut self) {
         self.refresh_result();
+        self.suggest = if self.file.is_none() { suggest(self.o.mode, self.o.dir, &self.input) } else { None };
         self.in_info = if self.input.is_empty() { String::new() } else { Self::count_info(&self.input) };
         self.out_info = match &self.out {
             Out::Text(s) => Self::count_info(s),
@@ -2235,7 +2272,7 @@ impl State {
             }
         }
 
-        kit::toolbar_frame(p).show(ui, |ui| {
+        let bar = kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add_space(3.0);
             egui::ScrollArea::horizontal().id_salt("tb-enc-modes").show(ui, |ui| {
@@ -2256,18 +2293,19 @@ impl State {
                         self.set_mode(m);
                     }
                     ui.add_space(6.0);
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt")).on_hover_ui(|ui| shortcuts_card(ui, p));
+                    kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| shortcuts_card(ui, p));
                 });
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                ui.set_row_height(28.0);
                 self.options_ui(ui, p);
             });
             ui.add_space(3.0);
         });
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        // On the toolbar's own edge: at the cursor, a strip of page background showed above the line.
+        ui.painter().hline(ui.max_rect().x_range(), bar.response.rect.bottom(), Stroke::new(1.0, p.border));
 
         if self.o != self.prev_o {
             self.prev_o = self.o.clone();
@@ -2306,49 +2344,64 @@ impl State {
         let enc = o.dir == Dir::Encode;
         match o.mode {
             Mode::Base64 if enc => {
+                group(ui, check_w(ui, "Data URL"));
                 ui.checkbox(&mut o.b64_data_url, "Data URL").on_hover_text(t("Kết quả là data:<kiểu MIME>;base64,… để dán vào src của <img>, CSS url(…) hoặc HTML"));
                 let plain = !o.b64_data_url;
+                let segs = [t("Chuẩn"), "URL-safe"];
+                group(ui, seg_w(ui, &segs));
                 let why = t("Data URL luôn dùng Base64 chuẩn, có dấu =, trên một dòng");
-                ui.add_enabled_ui(plain, |ui| kit::seg(ui, p, &mut o.b64_url, &[(false, t("Chuẩn")), (true, "URL-safe")])).response.on_disabled_hover_text(why);
+                ui.add_enabled_ui(plain, |ui| kit::seg(ui, p, &mut o.b64_url, &[(false, segs[0]), (true, segs[1])])).response.on_disabled_hover_text(why);
+                group(ui, check_w(ui, t("Có dấu = ở cuối")));
                 ui.add_enabled(plain, egui::Checkbox::new(&mut o.b64_pad, t("Có dấu = ở cuối"))).on_disabled_hover_text(why);
+                let wraps = [t("Không"), "64 · PEM", "76 · MIME"];
+                group(ui, label_w(ui, t("Xuống dòng:"), 13.0) + 8.0 + seg_w(ui, &wraps));
                 ui.add_enabled_ui(plain, |ui| {
                     ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
-                    kit::seg(ui, p, &mut o.b64_wrap, &[(0, t("Không")), (64, "64 · PEM"), (76, "76 · MIME")]);
+                    kit::seg(ui, p, &mut o.b64_wrap, &[(0, wraps[0]), (64, wraps[1]), (76, wraps[2])]);
                 })
                 .response
                 .on_disabled_hover_text(why);
             }
             Mode::Base64 => {
-                ui.label(RichText::new(t("Nhận cả hai bảng chữ, có hoặc không có dấu =")).size(12.0).color(p.fg3));
+                hint(ui, p, t("Nhận cả hai bảng chữ, có hoặc không có dấu ="));
             }
             Mode::Url if enc => {
+                group(ui, seg_w(ui, &[t("Thành phần"), t("Cả URL")]));
                 kit::seg(ui, p, &mut o.url_full, &[(false, t("Thành phần")), (true, t("Cả URL"))]);
-                ui.label(RichText::new(if o.url_full { t("như encodeURI: giữ : / ? # & =") } else { t("như encodeURIComponent") }).size(12.0).color(p.fg3));
+                hint(ui, p, if o.url_full { t("như encodeURI: giữ : / ? # & =") } else { t("như encodeURIComponent") });
             }
             Mode::Url => {
+                group(ui, check_w(ui, t("'+' là dấu cách (form)")));
                 ui.checkbox(&mut o.url_plus, t("'+' là dấu cách (form)"));
             }
             Mode::Html if enc => {
+                group(ui, check_w(ui, t("Mã hoá cả ký tự ngoài ASCII")));
                 ui.checkbox(&mut o.html_ascii, t("Mã hoá cả ký tự ngoài ASCII"));
             }
             Mode::Unicode if enc => {
+                group(ui, seg_w(ui, &["\\uXXXX", "\\u{…}"]));
                 kit::seg(ui, p, &mut o.uni_brace, &[(false, "\\uXXXX"), (true, "\\u{…}")]);
             }
             Mode::Hex if enc => {
+                group(ui, check_w(ui, t("Cách byte bằng dấu cách")));
                 ui.checkbox(&mut o.hex_sep, t("Cách byte bằng dấu cách"));
+                group(ui, check_w(ui, t("Chữ hoa")));
                 ui.checkbox(&mut o.hex_upper, t("Chữ hoa"));
             }
             Mode::BaseN => {
+                group(ui, seg_w(ui, &["Base32", "Base58", "Ascii85"]));
                 kit::seg(ui, p, &mut o.basen, &[(BaseKind::B32, "Base32"), (BaseKind::B58, "Base58"), (BaseKind::A85, "Ascii85")]);
                 match o.basen {
                     BaseKind::B32 if enc => {
+                        group(ui, check_w(ui, t("Có dấu = ở cuối")));
                         ui.checkbox(&mut o.b32_pad, t("Có dấu = ở cuối"));
                     }
                     BaseKind::A85 if enc => {
+                        group(ui, check_w(ui, t("Bọc trong <~ ~>")));
                         ui.checkbox(&mut o.a85_wrap, t("Bọc trong <~ ~>"));
                     }
                     BaseKind::B58 => {
-                        ui.label(RichText::new(t("Bảng chữ Bitcoin, không có 0 O I l")).size(12.0).color(p.fg3));
+                        hint(ui, p, t("Bảng chữ Bitcoin, không có 0 O I l"));
                     }
                     _ => {}
                 }
@@ -2356,12 +2409,14 @@ impl State {
             Mode::Jwt => {
                 kit::seg(ui, p, &mut o.jwt_build, &[(false, t("Đọc token")), (true, t("Tạo token"))]);
                 if o.jwt_build {
+                    group(ui, seg_w(ui, &["HS256", "HS384", "HS512"]));
                     kit::seg(ui, p, &mut o.jwt_alg, &[(HmacAlgo::Sha256, "HS256"), (HmacAlgo::Sha384, "HS384"), (HmacAlgo::Sha512, "HS512")]);
                 }
             }
             Mode::Hash => {
                 let before = o.hash_file;
                 kit::seg(ui, p, &mut o.hash_file, &[(false, t("Văn bản")), (true, t("Tệp"))]);
+                group(ui, check_w(ui, t("Chữ hoa")));
                 ui.checkbox(&mut o.hash_upper, t("Chữ hoa"));
                 if !o.hash_file {
                     eol_ui(ui, p, &mut o.eol);
@@ -2374,6 +2429,7 @@ impl State {
             }
             Mode::Hmac => {
                 kit::seg(ui, p, &mut o.hmac_algo, &[(HmacAlgo::Md5, "MD5"), (HmacAlgo::Sha1, "SHA-1"), (HmacAlgo::Sha256, "SHA-256"), (HmacAlgo::Sha384, "SHA-384"), (HmacAlgo::Sha512, "SHA-512")]);
+                group(ui, label_w(ui, t("Khoá:"), 13.0) + 8.0 + seg_w(ui, &[t("Văn bản"), "Hex"]));
                 ui.label(RichText::new(t("Khoá:")).color(p.fg2));
                 kit::seg(ui, p, &mut o.hmac_key_hex, &[(false, t("Văn bản")), (true, "Hex")]);
                 eol_ui(ui, p, &mut o.eol);
@@ -2382,9 +2438,10 @@ impl State {
         }
         let o = &mut self.o;
         if !enc && matches!(o.mode, Mode::Base64 | Mode::Hex | Mode::BaseN) {
+            group(ui, label_w(ui, t("Giải nén:"), 13.0) + 8.0 + seg_w(ui, &[t("Tắt"), "gzip / zlib", t("Deflate thô")]));
             ui.label(RichText::new(t("Giải nén:")).color(p.fg2));
             kit::seg(ui, p, &mut o.inflate, &[(Inflate::Off, t("Tắt")), (Inflate::Auto, "gzip / zlib"), (Inflate::Raw, t("Deflate thô"))]);
-            ui.label(RichText::new(t("Tự nhận gzip (H4sI…) và zlib (eJ…) sau khi giải mã")).size(12.0).color(p.fg3)).on_hover_text(t("Deflate thô không có phần đầu để nhận ra: chọn nó khi biết dữ liệu là deflate"));
+            hint(ui, p, t("Tự nhận gzip (H4sI…) và zlib (eJ…) sau khi giải mã")).on_hover_text(t("Deflate thô không có phần đầu để nhận ra: chọn nó khi biết dữ liệu là deflate"));
         }
     }
 
@@ -2392,6 +2449,10 @@ impl State {
     fn pane(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, height: f32, buttons: impl FnOnce(&mut egui::Ui), body: impl FnOnce(&mut egui::Ui, f32)) {
         egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The wide view spaces its two panes 10 px apart: that is not for the buttons in here.
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // Around the body: the border, the margins, the 30 px header and the gap under it.
+            let chrome = 2.0 + 16.0 + 30.0 + ui.spacing().item_spacing.y + 4.0;
             // Top-down whatever the caller's layout: the wide view puts the two panes in a row,
             // and a row layout here would put the body beside the header instead of under it.
             ui.vertical(|ui| {
@@ -2411,7 +2472,7 @@ impl State {
                     });
                 });
                 ui.add_space(4.0);
-                body(ui, (height - 62.0).max(60.0));
+                body(ui, (height - chrome).max(60.0));
             });
         });
     }
@@ -2456,7 +2517,7 @@ impl State {
                 ui.allocate_ui(egui::vec2(col, h), |ui| self.output_pane(ui, p, ctx, h));
             });
         } else {
-            let each = ((h - 10.0) / 2.0).max(180.0);
+            let each = ((h - 10.0 - ui.spacing().item_spacing.y) / 2.0).max(180.0);
             egui::ScrollArea::vertical().id_salt("tb-enc-narrow").show(ui, |ui| {
                 self.input_pane(ui, p, ctx, each);
                 ui.add_space(10.0);
@@ -2485,7 +2546,7 @@ impl State {
                 if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá đầu vào")).clicked() {
                     clear = true;
                 }
-                if file_mode && kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
+                if file_mode && kit::btn(ui, p, "folder", t("Mở tệp…")).on_hover_text("Ctrl+O").clicked() {
                     pick = true;
                 }
                 if !file_mode && text_file_btn(ui, p, text_busy) {
@@ -2594,6 +2655,7 @@ impl State {
         let text: Option<&str> = if let Out::Text(s) = &self.out { Some(s.as_str()) } else { None };
         let mut swap = false;
         let mut save = false;
+        let mut switch = false;
         Self::pane(
             ui,
             p,
@@ -2602,7 +2664,7 @@ impl State {
             h,
             |ui| {
                 if let Some(s) = text {
-                    if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
+                    if kit::btn(ui, p, "copy", t("Sao chép")).on_hover_text("Ctrl+Shift+C").clicked() {
                         ctx.copy_text(s.to_string());
                         kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép kết quả"));
                     }
@@ -2615,17 +2677,31 @@ impl State {
                 }
             },
             |ui, bh| {
-                let bh = match &note {
-                    Some((n, ok)) => {
-                        ui.horizontal_wrapped(|ui| {
-                            crate::icons::show(ui, if *ok { "check" } else { "info" }, 14.0, if *ok { kit::GREEN } else { AMBER });
-                            ui.label(RichText::new(n).size(12.0).color(p.fg2));
+                // What is left of the body under the lines above the result, however they wrap.
+                let bottom = ui.cursor().top() + bh;
+                let left = |ui: &egui::Ui| (bottom - ui.cursor().top()).max(60.0);
+                if let Some((m, _)) = self.suggest {
+                    let (text, label) = if m == Mode::Jwt { (t("Đầu vào giống một JWT."), t("Đọc token")) } else { (t("Đầu vào có vẻ đã được mã hoá."), t("Giải mã")) };
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
+                        crate::icons::show(ui, "info", 14.0, p.accent);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            switch = kit::btn(ui, p, "arrow-right", label).clicked();
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.fg2)).truncate());
+                            });
                         });
-                        ui.add_space(4.0);
-                        (bh - 24.0).max(60.0)
-                    }
-                    None => bh,
-                };
+                    });
+                    ui.add_space(4.0);
+                }
+                if let Some((n, ok)) = &note {
+                    ui.horizontal_top(|ui| {
+                        crate::icons::show(ui, if *ok { "check" } else { "info" }, 14.0, if *ok { kit::GREEN } else { AMBER });
+                        ui.add(egui::Label::new(RichText::new(n).size(12.0).color(p.fg2)).wrap());
+                    });
+                    ui.add_space(4.0);
+                }
+                let bh = left(ui);
                 match &self.out {
                 Out::Empty => {
                     ui.allocate_ui(egui::vec2(ui.available_width(), bh), |ui| {
@@ -2649,6 +2725,7 @@ impl State {
                     if shown.len() < s.len() {
                         ui.label(RichText::new(t("Kết quả dài: chỉ hiện một phần, nút Sao chép lấy toàn bộ.")).size(11.5).color(kit::warn_text(p)));
                     }
+                    let bh = left(ui);
                     egui::ScrollArea::vertical().id_salt("tb-enc-out").max_height(bh).show(ui, |ui| {
                         let mut ro = shown;
                         ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
@@ -2662,7 +2739,8 @@ impl State {
                         });
                         ui.label(RichText::new(msg).size(11.5).color(p.fg3));
                         ui.add_space(6.0);
-                        let avail = egui::vec2(ui.available_width(), (bh - 50.0).max(80.0));
+                        // 16 px: the margin above and below the picture in its box.
+                        let avail = egui::vec2(ui.available_width(), (left(ui) - 16.0).max(60.0));
                         let ts = tex.resolution_vec2();
                         let scale = (avail.x / ts.x).min(avail.y / ts.y).min(1.0);
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(avail.x, ts.y * scale + 16.0), egui::Sense::hover());
@@ -2679,7 +2757,7 @@ impl State {
                     }
                     ui.add_space(6.0);
                     let dump = self.decoded.as_deref().map(|b| hex_dump(b, 512)).unwrap_or_default();
-                    egui::ScrollArea::both().id_salt("tb-enc-dump").max_height((bh - 60.0).max(60.0)).show(ui, |ui| {
+                    egui::ScrollArea::both().id_salt("tb-enc-dump").max_height(left(ui)).show(ui, |ui| {
                         ui.label(RichText::new(dump).monospace().size(12.0).color(p.fg2));
                     });
                 }
@@ -2694,6 +2772,13 @@ impl State {
         );
         if swap {
             self.swap();
+        }
+        if switch {
+            if let Some((m, d)) = self.suggest.take() {
+                self.set_mode(m);
+                self.o.dir = d;
+                self.o.jwt_build = false;
+            }
         }
         if save {
             self.save_decoded(ctx);
@@ -2727,7 +2812,7 @@ impl State {
     /// The JWT secret field with its show / hide button.
     fn jwt_secret_field(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 40.0).max(80.0);
+            let w = (ui.available_width() - 30.0).max(80.0);
             let hint = if self.o.jwt_key_b64 { t("Khoá bí mật dạng Base64…") } else { t("Khoá bí mật dùng để ký token…") };
             ui.add(egui::TextEdit::singleline(&mut self.jwt_secret).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_jwt_secret).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint));
             if kit::icon_btn_on(ui, p, "eye", if self.show_jwt_secret { t("Ẩn khoá") } else { t("Hiện khoá") }, self.show_jwt_secret).clicked() {
@@ -2816,7 +2901,6 @@ impl State {
                         ui.horizontal(|ui| {
                             ui.set_min_height(30.0);
                             ui.label(RichText::new(tf(format!("Token đã ký ({alg})"))).family(crate::theme::semibold()).size(13.0));
-                            ui.label(RichText::new(Self::count_info(&tok)).size(11.5).color(p.fg3));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
                                     ctx.copy_text(tok.clone());
@@ -2825,6 +2909,10 @@ impl State {
                                 if kit::btn(ui, p, "arrow-right", t("Mở trong trình đọc")).on_hover_text(t("Chuyển sang Đọc token với token này")).clicked() {
                                     open = true;
                                 }
+                                // Last, in the room the buttons leave: it may be cut, they may not.
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(Self::count_info(&tok)).size(11.5).color(p.fg3)).truncate());
+                                });
                             });
                         });
                         egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
@@ -2850,6 +2938,8 @@ impl State {
                         self.dirty = true;
                     }
                 }
+                // Nothing typed yet is the starting state, not a mistake.
+                Err(e) if self.jwt_secret.is_empty() && e == t("Nhập khoá bí mật để ký token") => notice(ui, p, "info", &e, p.fg2),
                 Err(e) => notice(ui, p, "alert", &e, kit::RED),
             }
         });
@@ -3047,6 +3137,7 @@ impl State {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
                 ui.label(RichText::new(t("So với hash mong đợi")).color(p.fg2));
                 ui.add(egui::TextEdit::singleline(&mut self.expected).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán hash, ví dụ từ trang tải về…")));
             });
@@ -3066,6 +3157,11 @@ impl State {
                     }
                     ui.horizontal(|ui| {
                         ui.set_min_height(30.0);
+                        ui.label(RichText::new(t("Kết quả")).family(crate::theme::semibold()).size(13.0));
+                        if !self.o.hash_file && self.input.is_empty() {
+                            // Hashes are shown before anything is typed: say of what.
+                            ui.label(RichText::new(t("(văn bản rỗng)")).size(12.0).color(p.fg3));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if kit::btn(ui, p, "copy", t("Sao chép tất cả")).on_hover_text(t("Mỗi thuật toán một dòng, kèm tên tệp nếu có. Ctrl+Shift+C chỉ chép SHA-256, hoặc hash đang khớp.")).clicked() {
                                 let name = if self.o.hash_file { self.file.as_ref().map(|f| f.name.as_str()) } else { None };
@@ -3075,13 +3171,14 @@ impl State {
                         });
                     });
                     ui.add_space(4.0);
+                    let col = result_col(ui, ALGOS.iter().copied().chain(["SRI (sha384)"]));
                     for (i, h) in hs.iter().enumerate() {
                         let v = if self.o.hash_upper { h.to_uppercase() } else { h.clone() };
-                        result_row(ui, p, ALGOS[i], &v, cmp == Cmp::Match(i), ctx);
+                        result_row(ui, p, ALGOS[i], col, &v, cmp == Cmp::Match(i), ctx);
                     }
                     // The value for a <script integrity="…"> attribute.
                     if let Some(v) = sri(3, &hs[3]) {
-                        result_row(ui, p, "SRI (sha384)", &v, false, ctx);
+                        result_row(ui, p, "SRI (sha384)", col, &v, false, ctx);
                     }
                 }
                 Some(Err(e)) => notice(ui, p, "alert", e, kit::RED),
@@ -3097,9 +3194,10 @@ impl State {
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("tb-enc-hmac").show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
                 ui.label(RichText::new(t("Khoá bí mật")).color(p.fg2));
                 let hint = if self.o.hmac_key_hex { t("Khoá dạng hex, ví dụ 0b0b0b…") } else { t("Khoá dạng văn bản") };
-                let w = (ui.available_width() - 40.0).max(80.0);
+                let w = (ui.available_width() - 30.0).max(80.0);
                 if ui.add(egui::TextEdit::singleline(&mut self.key).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_key).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint)).changed() {
                     self.dirty = true;
                 }
@@ -3146,11 +3244,13 @@ impl State {
                     let mac = mac.clone();
                     let name = self.o.hmac_algo.name();
                     let ok = mac_matches(&self.mac_expected, &mac);
-                    result_row(ui, p, &format!("HMAC-{name} (hex)"), &hex_encode(&mac, false, false), ok == Some(true), &ctx);
-                    result_row(ui, p, &format!("HMAC-{name} (Base64)"), &b64_encode(&mac, false, true), false, &ctx);
-                    result_row(ui, p, &format!("HMAC-{name} (Base64URL)"), &b64_encode(&mac, true, false), false, &ctx);
+                    let col = result_col(ui, [format!("HMAC-{name} (Base64URL)").as_str()].into_iter());
+                    result_row(ui, p, &format!("HMAC-{name} (hex)"), col, &hex_encode(&mac, false, false), ok == Some(true), &ctx);
+                    result_row(ui, p, &format!("HMAC-{name} (Base64)"), col, &b64_encode(&mac, false, true), false, &ctx);
+                    result_row(ui, p, &format!("HMAC-{name} (Base64URL)"), col, &b64_encode(&mac, true, false), false, &ctx);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
                         ui.label(RichText::new(t("So với MAC mong đợi")).color(p.fg2));
                         ui.add(egui::TextEdit::singleline(&mut self.mac_expected).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán MAC dạng hex hoặc Base64…")));
                     });
@@ -3167,6 +3267,45 @@ impl State {
     }
 }
 
+/// Starts the next group of controls in the wrapping options row: a wider gap after the group
+/// before it, or a new line when its `need` px do not fit. Without it a label stayed at the end of
+/// one line with its control on the next, and a control in a nested ui shrank to "K… 6… 7…".
+fn group(ui: &mut egui::Ui, need: f32) {
+    if ui.cursor().left() <= ui.max_rect().left() + 1.0 {
+        return;
+    }
+    if ui.available_size_before_wrap().x < need + GROUP_GAP + 1.0 {
+        ui.end_row();
+        ui.set_row_height(28.0);
+    } else {
+        ui.add_space(GROUP_GAP);
+    }
+}
+
+/// The extra gap between two groups of the options row, over its item spacing.
+const GROUP_GAP: f32 = 6.0;
+
+fn label_w(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    text_width(ui, text, &egui::FontId::proportional(size))
+}
+
+/// The natural width of a `kit::seg` with these labels: 22 px of padding a cell, a 3 px inset.
+fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    let font = egui::FontId::new(12.5, crate::theme::semibold());
+    labels.iter().map(|l| text_width(ui, l, &font) + 22.0).sum::<f32>() + 6.0
+}
+
+fn check_w(ui: &egui::Ui, text: &str) -> f32 {
+    let s = ui.spacing();
+    s.icon_width + s.icon_spacing + label_w(ui, text, 13.0)
+}
+
+/// A grey remark in the options row, moved to the next line whole when the rest of this one is short.
+fn hint(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    group(ui, label_w(ui, text, 12.0));
+    ui.label(RichText::new(text).size(12.0).color(p.fg3))
+}
+
 /// The "open a text file into the input" button of a pane header; true when clicked.
 fn text_file_btn(ui: &mut egui::Ui, p: &Palette, busy: bool) -> bool {
     ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", ""))
@@ -3178,6 +3317,7 @@ fn text_file_btn(ui: &mut egui::Ui, p: &Palette, busy: bool) -> bool {
 
 /// The line-break choice of the text hashed or signed.
 fn eol_ui(ui: &mut egui::Ui, p: &Palette, eol: &mut Eol) {
+    group(ui, label_w(ui, t("Xuống dòng:"), 13.0) + 8.0 + seg_w(ui, &[t("Giữ nguyên"), "LF", "CRLF"]) + 8.0 + 14.0);
     ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
     kit::seg(ui, p, eol, &[(Eol::Keep, t("Giữ nguyên")), (Eol::Lf, "LF"), (Eol::Crlf, "CRLF")]);
     crate::icons::show(ui, "info", 14.0, p.fg3).on_hover_text(t("Tệp trên Windows thường xuống dòng bằng CRLF, trên Linux / macOS bằng LF: chọn đúng để hash của văn bản khớp với hash của tệp"));
@@ -3278,19 +3418,30 @@ fn text_width(ui: &egui::Ui, text: &str, font: &egui::FontId) -> f32 {
 /// hover), the value wrapped in the space left, and a copy button kept at the right edge.
 /// Returns whether copy was clicked, and the row's rect.
 fn kv_row(ui: &mut egui::Ui, p: &Palette, key_w: f32, key: RichText, value: &str) -> (bool, egui::Rect) {
+    kv_row_with(ui, p, key_w, value, |ui| {
+        ui.add(egui::Label::new(key).truncate());
+    })
+}
+
+/// `kv_row` with anything in the key column.
+fn kv_row_with(ui: &mut egui::Ui, p: &Palette, key_w: f32, value: &str, key: impl FnOnce(&mut egui::Ui)) -> (bool, egui::Rect) {
     let mut copy = false;
     let r = ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.allocate_ui_with_layout(egui::vec2(key_w, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_size(egui::vec2(key_w, 28.0));
-            ui.add(egui::Label::new(key).truncate());
+            key(ui);
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             ui.add_space(2.0);
-            copy = kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked();
+            // The 24 px button centred in the same 28 px line as the key.
+            ui.allocate_ui_with_layout(egui::vec2(24.0, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                copy = kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked();
+            });
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                // Level with the key, which is centred in a 28 px line.
-                ui.add_space(5.0);
+                // The first line level with the key, which is centred in a 28 px line.
+                let line = ui.fonts_mut(|f| f.row_height(&egui::FontId::monospace(12.5)));
+                ui.add_space(((28.0 - line) / 2.0).max(0.0));
                 ui.add(egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true));
             });
         });
@@ -3300,7 +3451,9 @@ fn kv_row(ui: &mut egui::Ui, p: &Palette, key_w: f32, key: RichText, value: &str
 
 /// A tinted box with an icon and wrapped text.
 fn notice(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, color: Color32) {
-    egui::Frame::new().fill(color.gamma_multiply(if p.dark { 0.16 } else { 0.10 })).stroke(Stroke::new(1.0, color.gamma_multiply(0.45))).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+    // A plain remark (fg2) is a quiet grey box: tinted like a warning it read as a disabled button.
+    let (fill, line) = if color == p.fg2 { (p.bg2, p.border) } else { (color.gamma_multiply(if p.dark { 0.16 } else { 0.10 }), color.gamma_multiply(0.45)) };
+    egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, line)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_top(|ui| {
             crate::icons::show(ui, icon, 16.0, color);
@@ -3318,35 +3471,46 @@ fn pill(ui: &mut egui::Ui, p: &Palette, text: &str, color: Color32) {
     });
 }
 
-/// A labelled value (a hash, a MAC) with a copy button; `ok` marks the row that matched.
-fn result_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, ok: bool, ctx: &egui::Context) {
+/// The label column of a list of `result_row`s: its longest label and the tick of a matching row.
+fn result_col<'a>(ui: &egui::Ui, labels: impl Iterator<Item = &'a str>) -> f32 {
+    let font = egui::FontId::new(12.5, crate::theme::semibold());
+    labels.map(|l| text_width(ui, l, &font)).fold(0.0, f32::max) + 33.0
+}
+
+/// A labelled value (a hash, a MAC) with a copy button; `ok` marks the row that matched. The label
+/// column is `col` wide, so the values of a list start on one line down the page.
+#[allow(clippy::too_many_arguments)]
+fn result_row(ui: &mut egui::Ui, p: &Palette, label: &str, col: f32, value: &str, ok: bool, ctx: &egui::Context) {
     let stroke = if ok { kit::GREEN } else { p.border };
+    let name = |ui: &mut egui::Ui| {
+        ui.label(RichText::new(label).family(crate::theme::semibold()).size(12.5).color(p.fg2));
+        if ok {
+            crate::icons::show(ui, "check", 15.0, kit::GREEN);
+        }
+    };
     egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         // Narrow: the value goes under its label, or a long label ("HMAC-SHA-512 (Base64URL)")
         // would leave the hash a column a few characters wide.
-        let stacked = ui.available_width() < 460.0;
-        let value_label = || egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true).halign(egui::Align::LEFT);
+        let stacked = ui.available_width() - col < 320.0;
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(30.0);
-                if ok {
-                    crate::icons::show(ui, "check", 15.0, kit::GREEN);
-                }
-                ui.label(RichText::new(label).family(crate::theme::semibold()).size(12.5).color(p.fg2));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
-                        ctx.copy_text(value.to_string());
-                        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
-                    }
-                    if !stacked {
-                        ui.add(value_label());
-                    }
-                });
-            });
+            let mut copy = false;
             if stacked {
-                ui.add(value_label());
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    name(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        copy = kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked();
+                    });
+                });
+                ui.add(egui::Label::new(RichText::new(value).monospace().size(12.5)).wrap().selectable(true));
                 ui.add_space(4.0);
+            } else {
+                copy = kv_row_with(ui, p, col, value, name).0;
+            }
+            if copy {
+                ctx.copy_text(value.to_string());
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
             }
         });
     });
@@ -3958,6 +4122,30 @@ mod tests {
         assert_eq!(text_from_file(&be).unwrap(), "ab");
         assert!(text_from_file(&[b'a', 0xc3]).unwrap_err().contains('2'));
         assert_eq!(text_from_file(b"").unwrap(), "");
+    }
+
+    #[test]
+    fn suggests_the_mode_that_fits_the_input() {
+        let enc = |m, s| suggest(m, Dir::Encode, s);
+        let dec = |m| Some((m, Dir::Decode));
+        assert_eq!(enc(Mode::Base64, " SGVsbG8gd29ybGQh\n"), dec(Mode::Base64));
+        assert_eq!(enc(Mode::Base64, "data:text/plain;base64,SGk="), dec(Mode::Base64));
+        assert_eq!(enc(Mode::Base64, "Hello world, plain"), None);
+        assert_eq!(enc(Mode::Base64, "internationalize"), None);
+        assert_eq!(suggest(Mode::Base64, Dir::Decode, "SGVsbG8gd29ybGQh"), None);
+        assert_eq!(enc(Mode::Url, "a%20b"), dec(Mode::Url));
+        assert_eq!(enc(Mode::Url, "100%"), None);
+        assert_eq!(enc(Mode::Url, "50%é"), None);
+        assert_eq!(enc(Mode::Html, "&lt;b&gt;"), dec(Mode::Html));
+        assert_eq!(enc(Mode::Html, "a & b"), None);
+        assert_eq!(enc(Mode::Unicode, "caf\\u00e9"), dec(Mode::Unicode));
+        assert_eq!(enc(Mode::Unicode, "C:\\users"), None);
+        assert_eq!(enc(Mode::Hex, "48 65 6c 6c 6f"), dec(Mode::Hex));
+        assert_eq!(enc(Mode::Hex, "deadbeef"), None);
+        let tok = jwt_sign("{}", "{\"sub\":\"1\"}", HmacAlgo::Sha256, b"k").unwrap();
+        assert_eq!(suggest(Mode::Base64, Dir::Decode, &format!("Bearer {tok}")), Some((Mode::Jwt, Dir::Decode)));
+        assert_eq!(suggest(Mode::Hash, Dir::Encode, &tok), None);
+        assert_eq!(enc(Mode::Base64, ""), None);
     }
 
     #[test]
