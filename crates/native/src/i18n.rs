@@ -8314,6 +8314,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chưa có thay đổi nào", "No changes yet"),
             ("Một đối tượng JSON gồm tên và giá trị, vd. cho \"env\" trong launch.json; giá trị bí mật đang ẩn không được chép.", "One JSON object of names and values, e.g. for \"env\" in launch.json; hidden secret values are not copied."),
             ("Đã sao chép {} biến dạng JSON", "Copied {} variables as JSON"),
+            ("Giờ ít lệch nhất so với giờ làm việc:", "Hours closest to the working day:"),
+            ("lệch {} giờ", "{} h off"),
         ])
     })
 }
