@@ -2951,7 +2951,7 @@ impl State {
             ui.spacing_mut().item_spacing.x = 8.0;
             let w = (ui.available_width() - 40.0).max(120.0);
             let r = ui.add(
-                egui::TextEdit::singleline(&mut self.lookup)
+                egui::TextEdit::singleline(&mut self.lookup).align(egui::Align2::LEFT_CENTER)
                     .id_salt("tb-uni-lookup-edit")
                     .font(egui::TextStyle::Monospace)
                     .desired_width(w)
@@ -3381,7 +3381,7 @@ impl State {
         }
         card(ui, p, t("So sánh với một chuỗi khác"), |ui| {
             ui.label(RichText::new(t("Văn bản ở trên được so với chuỗi này: giống hệt, trông giống nhưng khác mã, hay khác hẳn.")).size(12.0).color(p.fg3));
-            ui.add(egui::TextEdit::singleline(&mut self.cmp_b).id_salt("tb-uni-cmp").font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán chuỗi cần so, ví dụ paypal.com")));
+            ui.add(egui::TextEdit::singleline(&mut self.cmp_b).align(egui::Align2::LEFT_CENTER).id_salt("tb-uni-cmp").font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán chuỗi cần so, ví dụ paypal.com")));
             if self.cmp_b.is_empty() {
                 return;
             }

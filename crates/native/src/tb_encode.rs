@@ -2729,7 +2729,7 @@ impl State {
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 40.0).max(80.0);
             let hint = if self.o.jwt_key_b64 { t("Khoá bí mật dạng Base64…") } else { t("Khoá bí mật dùng để ký token…") };
-            ui.add(egui::TextEdit::singleline(&mut self.jwt_secret).font(egui::TextStyle::Monospace).password(!self.show_jwt_secret).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint));
+            ui.add(egui::TextEdit::singleline(&mut self.jwt_secret).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_jwt_secret).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint));
             if kit::icon_btn_on(ui, p, "eye", if self.show_jwt_secret { t("Ẩn khoá") } else { t("Hiện khoá") }, self.show_jwt_secret).clicked() {
                 self.show_jwt_secret = !self.show_jwt_secret;
             }
@@ -3048,7 +3048,7 @@ impl State {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t("So với hash mong đợi")).color(p.fg2));
-                ui.add(egui::TextEdit::singleline(&mut self.expected).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán hash, ví dụ từ trang tải về…")));
+                ui.add(egui::TextEdit::singleline(&mut self.expected).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán hash, ví dụ từ trang tải về…")));
             });
             ui.add_space(8.0);
             match &self.hashes {
@@ -3100,7 +3100,7 @@ impl State {
                 ui.label(RichText::new(t("Khoá bí mật")).color(p.fg2));
                 let hint = if self.o.hmac_key_hex { t("Khoá dạng hex, ví dụ 0b0b0b…") } else { t("Khoá dạng văn bản") };
                 let w = (ui.available_width() - 40.0).max(80.0);
-                if ui.add(egui::TextEdit::singleline(&mut self.key).font(egui::TextStyle::Monospace).password(!self.show_key).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut self.key).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_key).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint)).changed() {
                     self.dirty = true;
                 }
                 if kit::icon_btn_on(ui, p, "eye", if self.show_key { t("Ẩn khoá") } else { t("Hiện khoá") }, self.show_key).clicked() {
@@ -3152,7 +3152,7 @@ impl State {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t("So với MAC mong đợi")).color(p.fg2));
-                        ui.add(egui::TextEdit::singleline(&mut self.mac_expected).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán MAC dạng hex hoặc Base64…")));
+                        ui.add(egui::TextEdit::singleline(&mut self.mac_expected).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán MAC dạng hex hoặc Base64…")));
                     });
                     match ok {
                         Some(true) => notice(ui, p, "ok", t("Khớp với MAC đã tính"), kit::GREEN),

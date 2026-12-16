@@ -2380,7 +2380,7 @@ impl State {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         changed |= ui.checkbox(&mut r.on, "").on_hover_text(t("Bật / tắt quy tắc")).changed();
                         changed |= ui.color_edit_button_srgb(&mut r.color).changed();
-                        let mut te = egui::TextEdit::singleline(&mut r.pattern).hint_text(t("regex, vd: user_id=\\d+")).font(FontId::monospace(12.5)).desired_width((ui.available_width() - 100.0).max(120.0)).min_size(egui::vec2(0.0, 30.0));
+                        let mut te = egui::TextEdit::singleline(&mut r.pattern).align(egui::Align2::LEFT_CENTER).hint_text(t("regex, vd: user_id=\\d+")).font(FontId::monospace(12.5)).desired_width((ui.available_width() - 100.0).max(120.0)).min_size(egui::vec2(0.0, 30.0));
                         if err.is_some() {
                             te = te.text_color(kit::RED);
                         }

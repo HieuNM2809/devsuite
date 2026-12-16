@@ -4178,7 +4178,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 if is_json {
                     ui.add_space(8.0);
                     crate::icons::show(ui, "filter", 13.0, p.fg3);
-                    let fr = ui.add(egui::TextEdit::singleline(&mut t.jpath).font(egui::TextStyle::Monospace).hint_text("$.data[*].id").desired_width(190.0)).on_hover_text(tr("Lọc JSON (dạng Pretty và Cây): $.items[0].name, $.items[*].id, $..id, $['a key']\nLát cắt: $.items[0:10] (10 phần tử đầu), $.items[-3:] (3 phần tử cuối)\nNhiều trường: $.items[*]['id','name']"));
+                    let fr = ui.add(egui::TextEdit::singleline(&mut t.jpath).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).hint_text("$.data[*].id").desired_width(190.0)).on_hover_text(tr("Lọc JSON (dạng Pretty và Cây): $.items[0].name, $.items[*].id, $..id, $['a key']\nLát cắt: $.items[0:10] (10 phần tử đầu), $.items[-3:] (3 phần tử cuối)\nNhiều trường: $.items[*]['id','name']"));
                     if fr.changed() {
                         ui.ctx().request_repaint();
                     }
@@ -5145,7 +5145,7 @@ fn auth_field(ui: &mut egui::Ui, p: &Palette, a: &mut Value, path: [&str; 2], la
     ui.horizontal(|ui| {
         ui.add_sized([120.0, 22.0], egui::Label::new(RichText::new(label).color(p.fg2)));
         let mut s = a[path[0]][path[1]].as_str().unwrap_or("").to_string();
-        if ui.add(egui::TextEdit::singleline(&mut s).password(secret).font(egui::TextStyle::Monospace).desired_width(380.0)).changed() {
+        if ui.add(egui::TextEdit::singleline(&mut s).align(egui::Align2::LEFT_CENTER).password(secret).font(egui::TextStyle::Monospace).desired_width(380.0)).changed() {
             if !a[path[0]].is_object() {
                 a[path[0]] = json!({});
             }
@@ -5258,7 +5258,7 @@ fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
             });
             let mut path = r["path"].as_str().unwrap_or("").to_string();
             let needs_path = src == "header" || src == "json";
-            if ui.add_enabled_ui(needs_path, |ui| ui.add_sized([200.0, 24.0], egui::TextEdit::singleline(&mut path).font(egui::TextStyle::Monospace).hint_text(if src == "json" { "data.items[0].id" } else if src == "header" { "content-type" } else { "" }))).inner.changed() {
+            if ui.add_enabled_ui(needs_path, |ui| ui.add_sized([200.0, 24.0], egui::TextEdit::singleline(&mut path).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).hint_text(if src == "json" { "data.items[0].id" } else if src == "header" { "content-type" } else { "" }))).inner.changed() {
                 r["path"] = json!(path);
             }
             let op = r["op"].as_str().unwrap_or("equals").to_string();
@@ -5270,7 +5270,7 @@ fn tests_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
                 }
             });
             let mut v = r["value"].as_str().unwrap_or("").to_string();
-            if ui.add_enabled_ui(op != "exists" && op != "not exists", |ui| ui.add_sized([180.0, 24.0], egui::TextEdit::singleline(&mut v).font(egui::TextStyle::Monospace))).inner.changed() {
+            if ui.add_enabled_ui(op != "exists" && op != "not exists", |ui| ui.add_sized([180.0, 24.0], egui::TextEdit::singleline(&mut v).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace))).inner.changed() {
                 r["value"] = json!(v);
             }
             if kit::icon_btn(ui, p, "trash", tr("Bỏ")).clicked() {
@@ -5310,7 +5310,7 @@ fn captures_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
                 }
             });
             let mut var = r["var"].as_str().unwrap_or("").to_string();
-            if ui.add(egui::TextEdit::singleline(&mut var).font(egui::TextStyle::Monospace).hint_text("token").desired_width(160.0)).changed() {
+            if ui.add(egui::TextEdit::singleline(&mut var).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).hint_text("token").desired_width(160.0)).changed() {
                 r["var"] = json!(var);
             }
             let src = r["source"].as_str().unwrap_or("json").to_string();
@@ -5322,7 +5322,7 @@ fn captures_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
                 }
             });
             let mut path = r["path"].as_str().unwrap_or("").to_string();
-            if ui.add_enabled(src == "json" || src == "header", egui::TextEdit::singleline(&mut path).font(egui::TextStyle::Monospace).hint_text("data.access_token").desired_width(240.0)).changed() {
+            if ui.add_enabled(src == "json" || src == "header", egui::TextEdit::singleline(&mut path).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).hint_text("data.access_token").desired_width(240.0)).changed() {
                 r["path"] = json!(path);
             }
             if kit::icon_btn(ui, p, "trash", tr("Bỏ")).clicked() {

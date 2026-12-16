@@ -2654,7 +2654,7 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let w = (ui.available_width() - 520.0).clamp(180.0, 360.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut ed.add).hint_text(t("Thêm thư mục, vd: C:\\tools\\bin")).font(egui::FontId::monospace(12.5)).desired_width(w).min_size(Vec2::new(0.0, 30.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut ed.add).align(egui::Align2::LEFT_CENTER).hint_text(t("Thêm thư mục, vd: C:\\tools\\bin")).font(egui::FontId::monospace(12.5)).desired_width(w).min_size(Vec2::new(0.0, 30.0)));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if kit::btn(ui, p, "folder", "").on_hover_text(t("Chọn thư mục…")).clicked() {
                 if let Some(d) = rfd::FileDialog::new().set_title(t("Thêm thư mục vào PATH")).pick_folder() {

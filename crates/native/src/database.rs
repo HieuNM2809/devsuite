@@ -2782,7 +2782,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     if nav.raw || !sql {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("WHERE").monospace().color(p.accent));
-                            let r = ui.add(egui::TextEdit::singleline(filter).id(where_id).hint_text("id > 10 AND status = 'active'").font(egui::TextStyle::Monospace).desired_width((ui.available_width() - 10.0).max(80.0)));
+                            let r = ui.add(egui::TextEdit::singleline(filter).align(egui::Align2::LEFT_CENTER).id(where_id).hint_text("id > 10 AND status = 'active'").font(egui::TextStyle::Monospace).desired_width((ui.available_width() - 10.0).max(80.0)));
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 apply = true;
                             }
@@ -4770,7 +4770,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         if let Some((e, _)) = edit.as_mut() {
                             if let Some((er, ec, text, has_focus)) = e.editing.as_mut() {
                                 if *er == i && *ec == ci {
-                                    let r = ui.add(egui::TextEdit::singleline(text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                                    let r = ui.add(egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                                     if !*has_focus {
                                         r.request_focus();
                                         *has_focus = true;

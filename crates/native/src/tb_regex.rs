@@ -2316,7 +2316,7 @@ impl State {
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.tpl)
+                    egui::TextEdit::singleline(&mut self.tpl).align(egui::Align2::LEFT_CENTER)
                         .id(wid("tbre-tpl"))
                         .font(egui::FontId::monospace(14.0))
                         .frame(egui::Frame::NONE)
@@ -3307,7 +3307,7 @@ impl State {
                     let w = (ui.available_width() - 150.0).max(60.0);
                     egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, if ok { crate::theme::border2(p) } else { kit::RED.gamma_multiply(0.6) })).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
                         ui.set_height(28.0);
-                        let r = ui.add(egui::TextEdit::singleline(&mut c.input).id(wid("tbre-case").with(k)).font(mono()).frame(egui::Frame::NONE).hint_text(t("chuỗi thử")).desired_width(w));
+                        let r = ui.add(egui::TextEdit::singleline(&mut c.input).align(egui::Align2::LEFT_CENTER).id(wid("tbre-case").with(k)).font(mono()).frame(egui::Frame::NONE).hint_text(t("chuỗi thử")).desired_width(w));
                         if r.changed() {
                             changed = true;
                         }

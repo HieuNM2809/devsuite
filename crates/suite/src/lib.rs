@@ -91,6 +91,10 @@ pub fn random_token() -> String {
 }
 
 pub fn default_data_dir() -> PathBuf {
+    // Test switch: a screenshot or test run keeps its settings away from the user's own.
+    if let Some(d) = std::env::var_os("DEVSUITE_NATIVE_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("DevSuite")
 }
 

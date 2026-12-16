@@ -5452,7 +5452,7 @@ impl State {
             ui.horizontal(|ui| {
                 ui.set_height(30.0);
                 icons::show(ui, "search", 15.0, p.fg3);
-                ui.add(egui::TextEdit::singleline(&mut self.q_text).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("$.books[*].title").desired_width(ui.available_width() - 4.0));
+                ui.add(egui::TextEdit::singleline(&mut self.q_text).align(egui::Align2::LEFT_CENTER).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("$.books[*].title").desired_width(ui.available_width() - 4.0));
             });
         });
         ui.add_space(6.0);
@@ -5737,7 +5737,7 @@ impl State {
                 ui.label(RichText::new(t("Tên kiểu gốc")).size(12.0).color(p.fg2));
                 egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
                     ui.set_height(28.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.s.root).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("Root").desired_width(120.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.s.root).align(egui::Align2::LEFT_CENTER).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("Root").desired_width(120.0));
                 });
             }
         });
@@ -6045,7 +6045,7 @@ impl State {
             ui.horizontal(|ui| {
                 egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
                     ui.set_height(28.0);
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.sort_key).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text(t("khoá, vd. price hoặc author.name")).desired_width(190.0));
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.sort_key).align(egui::Align2::LEFT_CENTER).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text(t("khoá, vd. price hoặc author.name")).desired_width(190.0));
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         act = Some(Act::SortArrays);
                     }

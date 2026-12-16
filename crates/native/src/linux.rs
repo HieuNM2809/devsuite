@@ -2004,7 +2004,7 @@ impl Linux {
                 LogKind::Journal => crate::i18n::t("Unit, ví dụ nginx (trống: toàn bộ journal)"),
                 LogKind::Docker => crate::i18n::t("Tên container"),
             };
-            let r = ui.add(egui::TextEdit::singleline(&mut self.log_targets[k]).hint_text(hint).font(egui::TextStyle::Monospace).desired_width(ui.available_width().clamp(160.0, 320.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.log_targets[k]).align(egui::Align2::LEFT_CENTER).hint_text(hint).font(egui::TextStyle::Monospace).desired_width(ui.available_width().clamp(160.0, 320.0)));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go = true;
             }

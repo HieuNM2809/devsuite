@@ -2347,7 +2347,9 @@ fn main() -> eframe::Result {
             std::process::exit(3);
         });
     }
-    let mut viewport = egui::ViewportBuilder::default().with_title("DevSuite").with_inner_size([1400.0, 900.0]).with_min_inner_size([900.0, 560.0])
+    // Test switch DEVSUITE_NATIVE_SHOT_SIZE=<width>x<height>: the window size of a screenshot run.
+    let size = std::env::var("DEVSUITE_NATIVE_SHOT_SIZE").ok().filter(|_| shot).and_then(|v| v.split_once('x').and_then(|(w, h)| Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?]))).unwrap_or([1400.0, 900.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title("DevSuite").with_inner_size(size).with_min_inner_size([900.0, 560.0])
         .with_position(if shot { egui::pos2(-4000.0, 100.0) } else { egui::pos2(80.0, 40.0) });
     if shot {
         viewport = viewport.with_mouse_passthrough(true).with_active(false).with_taskbar(false);

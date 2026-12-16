@@ -1238,7 +1238,7 @@ fn copy(ctx: &egui::Context, text: String) {
 /// A one-line text field, 30 px tall, outlined in red when `bad` and in the accent when `on`.
 fn field(ui: &mut egui::Ui, p: &Palette, id: impl std::hash::Hash + std::fmt::Debug, text: &mut String, w: f32, hint: &str, bad: bool, on: bool) -> egui::Response {
     let r = ui.add(
-        egui::TextEdit::singleline(text)
+        egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
             .id_salt(id)
             .font(egui::TextStyle::Monospace)
             .hint_text(hint)

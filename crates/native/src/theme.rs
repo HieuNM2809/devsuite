@@ -243,7 +243,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     let dir = std::path::Path::new(r"C:\Windows\Fonts");
     let mut add = |name: &str, file: &str, family: FontFamily, front: bool| {
         if let Ok(bytes) = std::fs::read(dir.join(file)) {
-            fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_owned(bytes)));
+            let mut data = FontData::from_owned(bytes);
+            if name == "consola" {
+                // Consolas sits high in its row and Segoe UI low: bring them to the same level.
+                data.tweak.y_offset_factor = 0.15;
+            }
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(data));
             let list = fonts.families.entry(family).or_default();
             if front {
                 list.insert(0, name.into());

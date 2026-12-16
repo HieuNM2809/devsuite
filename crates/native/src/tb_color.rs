@@ -1626,7 +1626,7 @@ fn swatch(ui: &mut egui::Ui, p: &Palette, c: Rgba, size: f32) -> egui::Response 
 /// A one-line colour text field, 30 px tall, outlined in red when its text is not a colour.
 fn field(ui: &mut egui::Ui, text: &mut String, w: f32, hint: &str, bad: bool) -> egui::Response {
     let r = ui.add(
-        egui::TextEdit::singleline(text)
+        egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
             .font(egui::TextStyle::Monospace)
             .hint_text(hint)
             .desired_width(w)
