@@ -3646,6 +3646,11 @@ const OUT_LARGE: usize = 200 * 1024;
 const TREE_CAP: usize = 200_000;
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MONO: f32 = 13.0;
+/// The height of the editor's status bar.
+const STATUS_H: f32 = 30.0;
+/// The space around the text of the paste boxes. Set on the frame: egui ignores `TextEdit::margin`
+/// when a frame is given, and the text touched the border.
+const BOX_PAD: egui::Margin = egui::Margin::symmetric(8, 6);
 
 const SAMPLE: &str = r#"{
   "store": "DevSuite Books",
@@ -4019,8 +4024,16 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         let s = load_saved();
+        // Screenshot runs only: DEVSUITE_NATIVE_JSON = "sample" (the example document), "full" (also
+        // a query, a document B and a schema) or "bad" (a document with an error).
+        let demo = std::env::var_os("DEVSUITE_NATIVE_SHOT").and_then(|_| std::env::var("DEVSUITE_NATIVE_JSON").ok()).unwrap_or_default();
+        let full = demo == "full";
         State {
-            input: String::new(),
+            input: match demo.as_str() {
+                "sample" | "full" => SAMPLE.into(),
+                "bad" => SAMPLE.replacen("4.7,", "4.7", 1),
+                _ => String::new(),
+            },
             gen: 0,
             edited: None,
             parse: Bg::default(),
@@ -4038,20 +4051,20 @@ impl Default for State {
             big_goto: None,
             hl: None,
             tree: Tree::default(),
-            q_text: String::new(),
+            q_text: if full { "$.books[?(@.price < 40)]".into() } else { String::new() },
             q_res: Bg::default(),
             csv_out: Bg::default(),
             csv_in: String::new(),
             code_out: Bg::default(),
             open_file: Bg::default(),
-            diff_b: String::new(),
+            diff_b: if full { SAMPLE.replace("39.5", "41").replace(", \"note\": null", "") } else { String::new() },
             diff_gen: 0,
             diff_edited: None,
             diff_res: Bg::default(),
             diff_show: DiffShow::All,
             sort_key: String::new(),
             sort_desc: false,
-            schema_text: String::new(),
+            schema_text: if full { r#"{"required": ["owner"], "properties": {"rating": {"type": "string"}}}"#.into() } else { String::new() },
             schema_gen: 0,
             schema_edited: None,
             schema_res: Bg::default(),
@@ -4222,7 +4235,7 @@ fn out_view(ui: &mut egui::Ui, p: &Palette, id: &str, text: &str, starts: Option
         let size = ui.available_size();
         egui::ScrollArea::both().id_salt(id).auto_shrink(false).max_height(size.y).show(ui, |ui| {
             let mut s: &str = text;
-            ui.add(egui::TextEdit::multiline(&mut s).font(egui::FontId::monospace(MONO)).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(Vec2::new(size.x - 8.0, size.y - 8.0)));
+            ui.add(egui::TextEdit::multiline(&mut s).font(egui::FontId::monospace(MONO)).code_editor().frame(egui::Frame::NONE.inner_margin(BOX_PAD)).desired_width(f32::INFINITY).min_size(Vec2::new(size.x - 8.0, size.y - 8.0)));
         });
     });
 }
@@ -4239,6 +4252,13 @@ impl State {
             self.undo = Some(old);
         }
         self.redo = None;
+        self.force_edit = false;
+        self.cursor = None;
+        self.bump(true);
+    }
+
+    /// Bookkeeping after the whole input was replaced by the toolbar.
+    fn replaced(&mut self) {
         self.force_edit = false;
         self.cursor = None;
         self.bump(true);
@@ -4449,6 +4469,11 @@ impl State {
         let mut d = rfd::FileDialog::new().set_title(t("Mở tệp"));
         d = if to_csv { d.add_filter("CSV", &["csv", "tsv", "txt"]) } else { d.add_filter("JSON", &["json", "geojson", "txt", "log"]) };
         let Some(path) = d.add_filter(t("Mọi tệp"), &["*"]).pick_file() else { return };
+        self.load(ctx, path, dest);
+    }
+
+    /// Reads a file on a worker thread.
+    fn load(&mut self, ctx: &egui::Context, path: std::path::PathBuf, dest: Dest) {
         self.seq += 1;
         self.open_file.start(ctx, self.seq, move || {
             let res = (|| {
@@ -4555,7 +4580,11 @@ impl State {
             self.s.view = View::Tree;
             self.find_focus = true;
         }
+        self.drops(&ctx);
+        // No gap under the toolbar: it showed as a strip of another colour above the panes' line.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p);
+        ui.spacing_mut().item_spacing.y = gap;
 
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
@@ -4581,6 +4610,16 @@ impl State {
                 egui::Rect::from_x_y_ranges(full.x_range(), y - 3.0..=y + 3.0),
             )
         };
+        // The editor's status bar reaches the line between the panes.
+        let strip = if wide {
+            egui::Rect::from_min_max(egui::pos2(a.max.x, a.max.y - STATUS_H), egui::pos2(split_rect.center().x, a.max.y))
+        } else {
+            egui::Rect::from_min_max(egui::pos2(a.min.x, a.max.y), egui::pos2(a.max.x, split_rect.center().y))
+        };
+        ui.painter().rect_filled(strip, 0.0, p.panel);
+        if wide {
+            ui.painter().hline(strip.x_range(), strip.top(), Stroke::new(1.0, p.border));
+        }
         let mut left = ui.new_child(egui::UiBuilder::new().max_rect(a).id_salt("tbj-left").layout(egui::Layout::top_down(egui::Align::Min)));
         left.set_clip_rect(a);
         self.editor_ui(&mut left, p);
@@ -4609,7 +4648,24 @@ impl State {
             }
             ui.painter().hline(full.x_range(), split_rect.center().y, Stroke::new(if hot { 2.0 } else { 1.0 }, if hot { p.accent } else { p.border }));
         }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let r = full.shrink(8.0);
+            ui.painter().rect_filled(r, 10.0, p.bg.gamma_multiply(0.92));
+            ui.painter().rect_stroke(r, 10.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả tệp JSON (hoặc CSV) để mở"), egui::FontId::proportional(15.0), p.fg);
+        }
         self.persist(ui);
+    }
+
+    /// Opens a file dropped on the page.
+    fn drops(&mut self, ctx: &egui::Context) {
+        let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) else { return };
+        let dest = drop_dest(&path);
+        if dest == Dest::Csv {
+            self.s.view = View::Csv;
+            self.s.csv_dir = CsvDir::FromCsv;
+        }
+        self.load(ctx, path, dest);
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -4622,87 +4678,99 @@ impl State {
         let valid = self.cur().is_some_and(|c| c.doc.is_ok());
         // Why the text buttons are greyed out, on hover.
         let why = if busy { t("Đang xử lý…") } else { t("Chưa có nội dung") };
+        let empty = t("Chưa có nội dung");
+        // An icon-only button says its name in the tooltip.
+        let tip = |name: &str, what: &str| format!("{name} — {what}");
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                ui.add_enabled_ui(has && !busy, |ui| {
-                    if kit::btn(ui, p, "brackets", t("Định dạng")).on_hover_text(t("Định dạng lại với thụt lề đã chọn (Shift+Alt+F)")).on_disabled_hover_text(why).clicked() {
-                        act = Some(Act::Format);
+            // Rows are packed here rather than by a wrapping layout: a group of buttons inside one
+            // (`add_enabled_ui`) wraps under its own first button, a column at the right edge.
+            let room = ui.available_width() - 1.0;
+            let (tools, short) = bar_fit(room, |tools, short| bar_width(&tools.iter().map(|x| tool_width(ui, *x, short)).collect::<Vec<_>>()));
+            let sizes: Vec<(f32, bool)> = tools.iter().map(|x| (tool_width(ui, *x, short), *x == Tool::Sep)).collect();
+            ui.spacing_mut().item_spacing = Vec2::splat(BAR_GAP);
+            ui.spacing_mut().interact_size.y = 30.0;
+            for row in pack_rows(&sizes, BAR_GAP, room) {
+                ui.horizontal(|ui| {
+                    for x in row.into_iter().map(|i| tools[i]) {
+                        let (icon, name) = x.look();
+                        let label = if short && x.file_group() { "" } else { name };
+                        let button = |ui: &mut egui::Ui, on: bool, what: String, why: &str| ui.add_enabled_ui(on, |ui| kit::btn(ui, p, icon, label)).inner.on_hover_text(what).on_disabled_hover_text(why).clicked();
+                        match x {
+                            Tool::Sep => kit::tb_sep(ui, p),
+                            Tool::Indent => {
+                                if kit::seg(ui, p, &mut self.s.indent, &INDENTS) && valid && !busy {
+                                    act = Some(Act::Format);
+                                }
+                            }
+                            Tool::Transform => {
+                                if let Some(a) = ui.add_enabled_ui(has && !busy, |ui| self.transform_menu(ui, p, why)).inner {
+                                    act = Some(a);
+                                }
+                            }
+                            Tool::Act(a) => {
+                                let what = match a {
+                                    Act::Format => t("Định dạng lại với thụt lề đã chọn (Shift+Alt+F)"),
+                                    Act::Minify => t("Bỏ mọi khoảng trắng (Shift+Alt+M)"),
+                                    Act::Sort => t("Sắp xếp khoá của mọi đối tượng theo thứ tự chữ cái"),
+                                    Act::Repair => t("Sửa \"gần JSON\": chú thích, nháy đơn, khoá không nháy, dấu phẩy thừa/thiếu, True/None, ngoặc chưa đóng (có thể hoàn tác)"),
+                                    Act::Escape => escape_tip(),
+                                    _ => unescape_tip(),
+                                };
+                                if button(ui, has && !busy, what.to_string(), why) {
+                                    act = Some(a);
+                                }
+                            }
+                            Tool::Open => {
+                                open |= button(ui, true, t("Mở tệp JSON (Ctrl+O)").to_string(), "");
+                            }
+                            Tool::Save => {
+                                save |= button(ui, has, t("Lưu nội dung ô soạn thảo ra tệp (Ctrl+S)").to_string(), empty);
+                            }
+                            Tool::Copy => {
+                                if button(ui, has, t("Sao chép toàn bộ nội dung ô soạn thảo").to_string(), empty) {
+                                    copy(&ctx, self.input.clone(), t("Đã sao chép JSON"));
+                                }
+                            }
+                            Tool::Delete => {
+                                if button(ui, has, t("Xoá nội dung ô soạn thảo (có thể hoàn tác)").to_string(), empty) {
+                                    self.undo = Some(std::mem::take(&mut self.input));
+                                    self.redo = None;
+                                    self.replaced();
+                                }
+                            }
+                            // One step back and forth: undo keeps what it replaced, so it can be
+                            // redone. Always on the bar, so it does not shift when one appears.
+                            Tool::Undo => {
+                                let why = if busy { why } else { t("Không có gì để hoàn tác") };
+                                if button(ui, self.undo.is_some() && !busy, tip(name, t("Trả lại nội dung trước thao tác vừa rồi")), why) {
+                                    if let Some(u) = self.undo.take() {
+                                        let cur = std::mem::replace(&mut self.input, u);
+                                        self.redo = (!cur.trim().is_empty()).then_some(cur);
+                                        self.replaced();
+                                    }
+                                }
+                            }
+                            Tool::Redo => {
+                                let why = if busy { why } else { t("Không có gì để làm lại") };
+                                if button(ui, self.redo.is_some() && !busy, tip(name, t("Đưa lại nội dung vừa hoàn tác")), why) {
+                                    if let Some(r) = self.redo.take() {
+                                        self.undo = Some(std::mem::replace(&mut self.input, r));
+                                        self.replaced();
+                                    }
+                                }
+                            }
+                            // The spinner takes the place of the help icon, so nothing moves.
+                            Tool::Help if busy || self.open_file.busy() || self.save_job.busy() || self.copy_out.busy() => {
+                                ui.add_sized([24.0, 24.0], egui::Spinner::new().size(16.0).color(p.accent));
+                            }
+                            Tool::Help => {
+                                kit::icon_btn(ui, p, "info", t("Phím tắt: Shift+Alt+F định dạng · Shift+Alt+M rút gọn · Ctrl+O mở tệp · Ctrl+S lưu · Ctrl+F tìm trong cây · Enter / Shift+Enter kết quả tiếp / trước · trong cây: mũi tên di chuyển, ← → đóng mở, Ctrl+C sao chép giá trị"));
+                            }
+                        }
                     }
                 });
-                if kit::seg(ui, p, &mut self.s.indent, &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]) && valid && !busy {
-                    act = Some(Act::Format);
-                }
-                ui.add_enabled_ui(has && !busy, |ui| {
-                    if kit::btn(ui, p, "collapse", t("Rút gọn")).on_hover_text(t("Bỏ mọi khoảng trắng (Shift+Alt+M)")).on_disabled_hover_text(why).clicked() {
-                        act = Some(Act::Minify);
-                    }
-                    if kit::btn(ui, p, "filter", t("Sắp xếp khoá")).on_hover_text(t("Sắp xếp khoá của mọi đối tượng theo thứ tự chữ cái")).on_disabled_hover_text(why).clicked() {
-                        act = Some(Act::Sort);
-                    }
-                    if kit::btn(ui, p, "zap", t("Sửa JSON"))
-                        .on_hover_text(t("Sửa \"gần JSON\": chú thích, nháy đơn, khoá không nháy, dấu phẩy thừa/thiếu, True/None, ngoặc chưa đóng (có thể hoàn tác)"))
-                        .on_disabled_hover_text(why)
-                        .clicked()
-                    {
-                        act = Some(Act::Repair);
-                    }
-                    if let Some(a) = self.transform_menu(ui, p) {
-                        act = Some(a);
-                    }
-                    kit::tb_sep(ui, p);
-                    if kit::btn(ui, p, "", "Escape").on_hover_text(t("Biến toàn bộ nội dung thành một chuỗi JSON (\"…\" với \\n, \\\")")).on_disabled_hover_text(why).clicked() {
-                        act = Some(Act::Escape);
-                    }
-                    if kit::btn(ui, p, "", "Unescape").on_hover_text(t("Lấy nội dung của một chuỗi JSON (bỏ dấu nháy và ký tự thoát)")).on_disabled_hover_text(why).clicked() {
-                        act = Some(Act::Unescape);
-                    }
-                });
-                kit::tb_sep(ui, p);
-                if kit::btn(ui, p, "folder", t("Mở tệp…")).on_hover_text(t("Mở tệp JSON (Ctrl+O)")).clicked() {
-                    open = true;
-                }
-                let empty = t("Chưa có nội dung");
-                ui.add_enabled_ui(has, |ui| {
-                    if kit::btn(ui, p, "save", t("Lưu…")).on_hover_text(t("Lưu nội dung ô soạn thảo ra tệp (Ctrl+S)")).on_disabled_hover_text(empty).clicked() {
-                        save = true;
-                    }
-                    if kit::btn(ui, p, "copy", t("Sao chép")).on_hover_text(t("Sao chép toàn bộ nội dung ô soạn thảo")).on_disabled_hover_text(empty).clicked() {
-                        copy(&ctx, self.input.clone(), t("Đã sao chép JSON"));
-                    }
-                    if kit::btn(ui, p, "trash", t("Xoá")).on_hover_text(t("Xoá nội dung ô soạn thảo (có thể hoàn tác)")).on_disabled_hover_text(empty).clicked() {
-                        let old = std::mem::take(&mut self.input);
-                        self.undo = Some(old);
-                        self.redo = None;
-                        self.force_edit = false;
-                        self.cursor = None;
-                        self.bump(true);
-                    }
-                });
-                // One step back and forth: undo keeps what it replaced, so it can be redone.
-                if self.undo.is_some() && !busy && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Trả lại nội dung trước thao tác vừa rồi")).clicked() {
-                    if let Some(u) = self.undo.take() {
-                        let cur = std::mem::replace(&mut self.input, u);
-                        self.redo = (!cur.trim().is_empty()).then_some(cur);
-                        self.force_edit = false;
-                        self.cursor = None;
-                        self.bump(true);
-                    }
-                }
-                if self.redo.is_some() && !busy && kit::btn(ui, p, "arrow-right", t("Làm lại")).on_hover_text(t("Đưa lại nội dung vừa hoàn tác")).clicked() {
-                    if let Some(r) = self.redo.take() {
-                        self.undo = Some(std::mem::replace(&mut self.input, r));
-                        self.force_edit = false;
-                        self.cursor = None;
-                        self.bump(true);
-                    }
-                }
-                if busy || self.open_file.busy() || self.save_job.busy() || self.copy_out.busy() {
-                    ui.add(egui::Spinner::new().size(16.0).color(p.accent));
-                }
-                kit::icon_btn(ui, p, "info", t("Phím tắt: Shift+Alt+F định dạng · Shift+Alt+M rút gọn · Ctrl+O mở tệp · Ctrl+S lưu · Ctrl+F tìm trong cây · Enter / Shift+Enter kết quả tiếp / trước · trong cây: mũi tên di chuyển, ← → đóng mở, Ctrl+C sao chép giá trị"));
-            });
+            }
         });
         if let Some(a) = act {
             self.run(&ctx, a);
@@ -4717,7 +4785,7 @@ impl State {
 
     fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let rect = ui.max_rect();
-        let bar_h = 30.0;
+        let bar_h = STATUS_H;
         let ed = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - bar_h));
         let bar = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - bar_h), rect.max);
         let err = self.cur_error();
@@ -4795,8 +4863,7 @@ impl State {
                     .id(id)
                     .font(font.clone())
                     .code_editor()
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin { left: 10, right: 12, top: 8, bottom: 8 })
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 12, top: 8, bottom: 8 }))
                     .hint_text(t("Dán hoặc gõ JSON vào đây…"))
                     .desired_width((ed_rect.width() - gutter_w - 14.0).max(100.0))
                     .min_size(Vec2::new(0.0, ed_rect.height()))
@@ -5016,33 +5083,19 @@ impl State {
             (t("Chưa có JSON"), t("Dán JSON vào ô soạn thảo, mở một tệp hoặc thử dữ liệu mẫu."))
         };
         let (mut fix, mut to_array) = (false, false);
-        kit::empty_state(ui, p, "brackets", RichText::new(title).size(15.0).color(p.fg), help, |ui| {
-            if invalid {
-                ui.horizontal(|ui| {
-                    let w = 150.0;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    // Values one after another (JSON Lines): repairing cannot help, gathering
-                    // them into an array can.
-                    if lines {
-                        if ui.add_sized([w, 30.0], kit::primary(t("Gộp thành mảng"), p)).on_hover_text(t("Nhiều giá trị nối nhau (JSON Lines / NDJSON): gộp thành một mảng JSON (có thể hoàn tác)")).clicked() {
-                            to_array = true;
-                        }
-                    } else if ui.add_sized([w, 30.0], kit::primary(t("Thử sửa tự động"), p)).on_hover_text(t("Sửa chú thích, nháy đơn, dấu phẩy, ngoặc… (có thể hoàn tác)")).clicked() {
-                        fix = true;
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    let w = 260.0;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    if ui.add_sized([120.0, 30.0], kit::primary(t("Dùng ví dụ"), p)).clicked() {
-                        sample = true;
-                    }
-                    if kit::btn(ui, p, "folder", t("Mở tệp…")).clicked() {
-                        open = true;
-                    }
-                });
-            }
+        empty_state(ui, p, "braces", title, help, |ui| {
+            kit::centered_row(ui, |ui| {
+                // Values one after another (JSON Lines): repairing cannot help, gathering them
+                // into an array can.
+                if invalid && lines {
+                    to_array = kit::primary_btn(ui, p, "brackets", t("Gộp thành mảng")).on_hover_text(t("Nhiều giá trị nối nhau (JSON Lines / NDJSON): gộp thành một mảng JSON (có thể hoàn tác)")).clicked();
+                } else if invalid {
+                    fix = kit::primary_btn(ui, p, "zap", t("Thử sửa tự động")).on_hover_text(t("Sửa chú thích, nháy đơn, dấu phẩy, ngoặc… (có thể hoàn tác)")).clicked();
+                } else {
+                    sample = kit::primary_btn(ui, p, "", t("Dùng ví dụ")).clicked();
+                    open = kit::btn(ui, p, "folder", t("Mở tệp…")).on_hover_text(t("Mở tệp JSON (Ctrl+O)")).clicked();
+                }
+            });
         });
         if fix {
             self.run(&ctx, Act::Repair);
@@ -5092,27 +5145,38 @@ impl State {
             if kit::btn(ui, p, "collapse", t("Thu gọn")).clicked() {
                 self.tree.set_all(false);
             }
-            if let Some(sel) = self.tree.sel.clone() {
-                if resolve(doc, &sel).is_some() {
-                    let path = path_of(doc, &sel);
-                    let pb = kit::btn(ui, p, "link", t("Đường dẫn")).on_hover_text(t("Sao chép đường dẫn: JSONPath, JavaScript hoặc Python"));
-                    egui::Popup::menu(&pb).show(|ui| {
-                        for (style, label) in [(PathStyle::JsonPath, "JSONPath"), (PathStyle::Js, "JavaScript"), (PathStyle::Python, "Python")] {
-                            let s = path_styled(doc, &sel, style, "data");
-                            if ui.button(format!("{label}   {}", kit::elide(ui, &s, 260.0, 12.5))).on_hover_text(s.clone()).clicked() {
-                                copy(&ctx, s, t("Đã sao chép đường dẫn"));
-                            }
-                        }
-                    });
-                    if kit::btn(ui, p, "copy", t("Giá trị")).clicked() {
-                        copy_req = Some((sel.clone(), Some(ind)));
+            // Always there (greyed out with nothing selected) and the path cut to the room left on
+            // the row: a row that grew on a click moved the tree under the second click.
+            let sel = self.tree.sel.clone().filter(|s| resolve(doc, s).is_some());
+            let on = sel.is_some();
+            let sel = sel.unwrap_or_default();
+            let why = t("Chọn một dòng trong cây trước");
+            let small = ui.available_width() < 640.0;
+            let label = |s: &'static str| if small { "" } else { s };
+            room_for(ui, if small { 30.0 } else { 110.0 });
+            let pb = ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "link", label(t("Đường dẫn")))).inner.on_hover_text(t("Sao chép đường dẫn: JSONPath, JavaScript hoặc Python")).on_disabled_hover_text(why);
+            egui::Popup::menu(&pb).show(|ui| {
+                for (style, label) in [(PathStyle::JsonPath, "JSONPath"), (PathStyle::Js, "JavaScript"), (PathStyle::Python, "Python")] {
+                    let s = path_styled(doc, &sel, style, "data");
+                    if ui.button(format!("{label}   {}", kit::elide(ui, &s, 260.0, 12.5))).on_hover_text(s.clone()).clicked() {
+                        copy(&ctx, s, t("Đã sao chép đường dẫn"));
                     }
-                    if kit::icon_btn(ui, p, "edit", t("Hiện trong ô soạn thảo")).clicked() {
-                        show_req = Some(sel.clone());
-                    }
-                    let room = ui.available_width().max(60.0);
-                    ui.label(RichText::new(kit::elide(ui, &path, room, 12.5)).monospace().color(p.fg2)).on_hover_text(path);
                 }
+            });
+            room_for(ui, if small { 30.0 } else { 90.0 });
+            if ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "copy", label(t("Giá trị")))).inner.on_hover_text(t("Sao chép giá trị")).on_disabled_hover_text(why).clicked() {
+                copy_req = Some((sel.clone(), Some(ind)));
+            }
+            room_for(ui, 30.0);
+            if ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "edit", "")).inner.on_hover_text(t("Hiện trong ô soạn thảo")).on_disabled_hover_text(why).clicked() {
+                show_req = Some(sel.clone());
+            }
+            let room = ui.available_size_before_wrap().x - 2.0;
+            if on && room >= 48.0 {
+                let path = path_of(doc, &sel);
+                let font = egui::FontId::monospace(12.0);
+                let shown = kit::elide_middle_with(&path, room, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x));
+                ui.add(egui::Label::new(RichText::new(shown).font(font.clone()).color(p.fg2)).extend()).on_hover_text(path);
             }
         });
         ui.add_space(6.0);
@@ -5195,7 +5259,10 @@ impl State {
             }
         }
         let out = sa.show_rows(ui, row_h, rows.len(), |ui, range| {
-            let w = ui.available_width().max(260.0);
+            // A deeply nested row keeps room for its text: it was pushed past the right edge, where
+            // no scrolling could reach it.
+            let deepest = range.clone().map(|i| rows[i].len()).max().unwrap_or(0);
+            let w = ui.available_width().max(260.0 + deepest as f32 * 14.0);
             for i in range {
                 let steps = &rows[i];
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
@@ -5224,6 +5291,8 @@ impl State {
                     icons::paint(ui, chev, if open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
                 }
                 let mut x = x0 + 18.0;
+                // The value, when it is cut at the right edge: shown on hover.
+                let mut cut = None;
                 let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                 // The key (object entry), index (array item) or "$" (root).
                 let (label, lcol) = if depth == 0 {
@@ -5258,7 +5327,12 @@ impl State {
                             Value::Num(_) => nc,
                             _ => lc,
                         };
-                        painter.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, preview(v, 300), font.clone(), col);
+                        let text = preview(v, 300);
+                        let shown = kit::elide_with(&text, (rect.right() - x - 4.0).max(0.0), |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), col).size().x));
+                        if shown != text {
+                            cut = Some(v);
+                        }
+                        painter.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, shown, font.clone(), col);
                     }
                 }
                 // Row actions on hover.
@@ -5284,6 +5358,13 @@ impl State {
                 if resp.double_clicked() && len.is_some_and(|n| n > 0) && !on_chev {
                     pending_toggle = Some(steps.to_vec());
                 }
+                let resp = match cut {
+                    Some(v) => resp.on_hover_ui(|ui| {
+                        ui.set_max_width(480.0);
+                        ui.label(RichText::new(preview(v, 1500)).font(font.clone()));
+                    }),
+                    None => resp,
+                };
                 resp.context_menu(|ui| {
                     if ui.button(t("Sao chép đường dẫn")).clicked() {
                         copy(&ctx, path_of(doc, steps), t("Đã sao chép đường dẫn"));
@@ -5461,7 +5542,8 @@ impl State {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
             for ex in ["$.*", "..id", "$.books[0]", "$.books[-1:]", "$.books[::-1].id", "$.books[*].author.name", "$.books[?(@.price > 40)]", "$.books[?(@.price < 40 && @.title =~ /rust/i)]", "$.books[?(!@.note)]", "$..tags[*]"] {
-                if ui.add(egui::Label::new(RichText::new(ex).monospace().size(12.0).color(p.accent)).sense(Sense::click())).clicked() {
+                // Extend: an example moves to the next row whole instead of breaking at a space.
+                if ui.add(egui::Label::new(RichText::new(ex).monospace().size(12.0).color(p.accent)).extend().selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     pick = Some(ex);
                 }
             }
@@ -5572,7 +5654,7 @@ impl State {
                         copy_req = Some((steps.to_vec(), Some(ind)));
                     }
                 }
-                let resp = resp.on_hover_text(t("Bấm để xem trong cây"));
+                let resp = resp.on_hover_text(format!("{path}\n{}", t("Bấm để xem trong cây")));
                 if resp.clicked() && !hovered_icon(ui, rect) {
                     reveal = Some(steps.clone());
                 }
@@ -5610,7 +5692,7 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             kit::seg(ui, p, &mut self.s.csv_dir, &[(CsvDir::ToCsv, "JSON → CSV"), (CsvDir::FromCsv, "CSV → JSON")]);
-            ui.label(RichText::new(t("Dấu phân cách")).size(12.0).color(p.fg2));
+            ui.add(egui::Label::new(RichText::new(t("Dấu phân cách")).size(12.0).color(p.fg2)).extend());
             if self.s.csv_dir == CsvDir::ToCsv {
                 kit::seg(ui, p, &mut self.s.out_delim, &[(Delim::Comma, ","), (Delim::Semi, ";"), (Delim::Tab, "Tab")]);
             } else {
@@ -5626,7 +5708,7 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_enabled_ui(!self.csv_in.trim().is_empty() && !self.action.busy(), |ui| {
-                    if ui.add_sized([150.0, 30.0], kit::primary(t("Chuyển sang JSON"), p)).on_hover_text(t("Kết quả thay cho nội dung ô soạn thảo (có thể hoàn tác)")).clicked() {
+                    if ui.add_sized([150.0, 30.0], kit::primary(t("Chuyển sang JSON"), p)).on_hover_text(t("Kết quả thay cho nội dung ô soạn thảo (có thể hoàn tác)")).on_disabled_hover_text(if self.action.busy() { t("Đang xử lý…") } else { t("Chưa có nội dung") }).clicked() {
                         convert = true;
                     }
                 });
@@ -5640,7 +5722,7 @@ impl State {
             ui.add_space(6.0);
             // A big opened file is not put in a text box: laying it out would stall the page.
             if self.csv_in.len() > LARGE {
-                kit::empty_state(ui, p, "table", RichText::new(tf(format!("CSV lớn ({})", human_bytes(self.csv_in.len())))).size(15.0).color(p.fg), t("Đã nạp tệp, không hiện để giữ mượt. Bấm “Chuyển sang JSON”."), |_| {});
+                empty_state(ui, p, "table", &tf(format!("CSV lớn ({})", human_bytes(self.csv_in.len()))), t("Đã nạp tệp, không hiện để giữ mượt. Bấm “Chuyển sang JSON”."), |_| {});
             } else {
                 egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(2).show(ui, |ui| {
                     let size = ui.available_size();
@@ -5649,7 +5731,7 @@ impl State {
                             egui::TextEdit::multiline(&mut self.csv_in)
                                 .font(egui::FontId::monospace(MONO))
                                 .code_editor()
-                                .frame(egui::Frame::NONE)
+                                .frame(egui::Frame::NONE.inner_margin(BOX_PAD))
                                 .hint_text(t("Dán CSV vào đây (dòng đầu là tiêu đề cột)…"))
                                 .desired_width(f32::INFINITY)
                                 .min_size(Vec2::new(size.x - 8.0, size.y - 8.0)),
@@ -5688,7 +5770,7 @@ impl State {
         };
         match res {
             Err(e) => {
-                kit::empty_state(ui, p, "table", RichText::new(t("Không chuyển được sang CSV")).size(15.0).color(p.fg), &e, |_| {});
+                empty_state(ui, p, "table", t("Không chuyển được sang CSV"), &e, |_| {});
             }
             Ok((csv, rows, cols, starts)) => {
                 let mut save = false;
@@ -5734,7 +5816,11 @@ impl State {
             }
             // YAML is the document itself: it has no type names.
             if self.s.lang != Lang::Yaml {
-                ui.label(RichText::new(t("Tên kiểu gốc")).size(12.0).color(p.fg2));
+                let label = t("Tên kiểu gốc");
+                let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(12.0), p.fg2).size().x);
+                // The label and its 138 px box move to the next row together.
+                room_for(ui, lw + 8.0 + 138.0);
+                ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.fg2)).extend());
                 egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
                     ui.set_height(28.0);
                     ui.add(egui::TextEdit::singleline(&mut self.s.root).align(egui::Align2::LEFT_CENTER).font(egui::FontId::monospace(MONO)).frame(egui::Frame::NONE).hint_text("Root").desired_width(120.0));
@@ -5810,7 +5896,7 @@ impl State {
             });
         });
         ui.add_space(4.0);
-        let box_h = (ui.available_height() * 0.30).clamp(80.0, 240.0);
+        let box_h = (ui.available_height() * 0.30).clamp(52.0, 240.0);
         if self.diff_b.len() > LARGE {
             egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -5828,7 +5914,7 @@ impl State {
                         egui::TextEdit::multiline(&mut self.diff_b)
                             .font(egui::FontId::monospace(MONO))
                             .code_editor()
-                            .frame(egui::Frame::NONE)
+                            .frame(egui::Frame::NONE.inner_margin(BOX_PAD))
                             .hint_text(t("Dán JSON thứ hai vào đây để so sánh…"))
                             .desired_width(f32::INFINITY)
                             .min_size(Vec2::new(w - 8.0, box_h - 4.0)),
@@ -5859,7 +5945,7 @@ impl State {
         }
         ui.add_space(8.0);
         if self.diff_b.trim().is_empty() {
-            kit::empty_state(ui, p, "diff", RichText::new(t("So sánh hai JSON")).size(15.0).color(p.fg), t("Dán hoặc mở tài liệu B: khác biệt được liệt kê theo đường dẫn, không phụ thuộc thứ tự khoá."), |_| {});
+            empty_state(ui, p, "diff", t("So sánh hai JSON"), t("Dán hoặc mở tài liệu B: khác biệt được liệt kê theo đường dẫn, không phụ thuộc thứ tự khoá."), |_| {});
             return;
         }
         let key = (g.gen, self.diff_gen, self.diff_unordered);
@@ -6007,8 +6093,8 @@ impl State {
     // ---------- transform menu ----------
 
     /// The "Transform" button: flatten / unflatten keys and sort arrays (by a key or by value).
-    fn transform_menu(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<Act> {
-        let b = kit::btn(ui, p, "sliders", t("Biến đổi")).on_hover_text(t("Làm phẳng khoá a.b.c, dựng lại cấu trúc lồng, JSON Lines, sắp xếp mảng"));
+    fn transform_menu(&mut self, ui: &mut egui::Ui, p: &Palette, why: &str) -> Option<Act> {
+        let b = kit::btn(ui, p, "sliders", t("Biến đổi")).on_hover_text(t("Làm phẳng khoá a.b.c, dựng lại cấu trúc lồng, JSON Lines, sắp xếp mảng")).on_disabled_hover_text(why);
         let mut act = None;
         egui::Popup::from_toggle_button_response(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(340.0);
@@ -6040,6 +6126,15 @@ impl State {
             {
                 act = Some(Act::ExpandStrings);
             }
+            // Here too: the toolbar drops these two when it is short of room.
+            ui.horizontal(|ui| {
+                if kit::btn(ui, p, "", "Escape").on_hover_text(escape_tip()).clicked() {
+                    act = Some(Act::Escape);
+                }
+                if kit::btn(ui, p, "", "Unescape").on_hover_text(unescape_tip()).clicked() {
+                    act = Some(Act::Unescape);
+                }
+            });
             ui.separator();
             ui.label(RichText::new(t("Sắp xếp mảng")).family(crate::theme::semibold()));
             ui.horizontal(|ui| {
@@ -6087,7 +6182,7 @@ impl State {
             });
         });
         ui.add_space(4.0);
-        let box_h = (ui.available_height() * 0.34).clamp(90.0, 260.0);
+        let box_h = (ui.available_height() * 0.34).clamp(52.0, 260.0);
         if self.schema_text.len() > LARGE {
             egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -6122,7 +6217,7 @@ impl State {
                         egui::TextEdit::multiline(&mut self.schema_text)
                             .font(egui::FontId::monospace(MONO))
                             .code_editor()
-                            .frame(egui::Frame::NONE)
+                            .frame(egui::Frame::NONE.inner_margin(BOX_PAD))
                             .hint_text(t("Dán JSON Schema vào đây, ví dụ {\"type\": \"object\", \"required\": [\"id\"]}…"))
                             .desired_width(f32::INFINITY)
                             .min_size(Vec2::new(w - 8.0, box_h - 4.0))
@@ -6180,11 +6275,11 @@ impl State {
         }
         ui.add_space(8.0);
         if self.schema_text.trim().is_empty() {
-            kit::empty_state(
+            empty_state(
                 ui,
                 p,
                 "check",
-                RichText::new(t("Kiểm tra theo JSON Schema")).size(15.0).color(p.fg),
+                t("Kiểm tra theo JSON Schema"),
                 t("Dán hoặc mở một schema, hoặc bấm \"Sinh từ tài liệu\". Hỗ trợ: type, required, properties, items, enum, const, min/max, pattern, anyOf/oneOf/allOf, $ref nội bộ."),
                 |_| {},
             );
@@ -6313,19 +6408,23 @@ impl State {
             (format!("{:.1} ms", g.ms), t("Thời gian phân tích")),
         ];
         egui::ScrollArea::vertical().id_salt("tbj-stats").auto_shrink(false).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-                let w = ((ui.available_width() - 30.0) / 4.0).clamp(120.0, 180.0);
-                for (v, label) in &cards {
-                    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-                        ui.set_width(w - 24.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(v).family(crate::theme::semibold()).size(18.0).color(p.fg));
-                            ui.label(RichText::new(*label).size(12.0).color(p.fg2));
-                        });
-                    });
-                }
-            });
+            // Rows of their own: cards (frames) do not wrap in a wrapping row, they ran off the edge.
+            let room = ui.available_width();
+            let cols = ((room + 10.0) / 140.0).floor().clamp(1.0, 5.0);
+            let w = ((room - 10.0 * (cols - 1.0)) / cols).clamp(60.0, 200.0).floor();
+            ui.spacing_mut().item_spacing = Vec2::splat(10.0);
+            for row in cards.chunks(cols as usize) {
+                ui.horizontal(|ui| {
+                    for (v, label) in row {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 62.0), Sense::hover());
+                        ui.painter().rect(r, 8.0, p.bg2, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                        let big = egui::FontId::new(18.0, crate::theme::semibold());
+                        let shown = kit::elide_with(v, w - 24.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), big.clone(), p.fg).size().x));
+                        ui.painter().text(egui::pos2(r.left() + 12.0, r.top() + 22.0), egui::Align2::LEFT_CENTER, shown, big, p.fg);
+                        ui.painter().text(egui::pos2(r.left() + 12.0, r.top() + 44.0), egui::Align2::LEFT_CENTER, kit::elide(ui, label, w - 24.0, 12.0), egui::FontId::proportional(12.0), p.fg2);
+                    }
+                });
+            }
             if size > 0 && g.min_len > 0 && g.min_len < size {
                 ui.add_space(12.0);
                 let pct = 100.0 - g.min_len as f64 * 100.0 / size as f64;
@@ -6333,6 +6432,167 @@ impl State {
             }
         });
     }
+}
+
+const BAR_GAP: f32 = 6.0;
+const INDENTS: [(Indent, &str); 3] = [(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")];
+
+/// What the toolbar shows.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Act(Act),
+    Indent,
+    Transform,
+    Sep,
+    Open,
+    Save,
+    Copy,
+    Delete,
+    Undo,
+    Redo,
+    Help,
+}
+
+impl Tool {
+    /// The button's icon and label.
+    fn look(self) -> (&'static str, &'static str) {
+        match self {
+            Tool::Act(Act::Format) => ("brackets", t("Định dạng")),
+            Tool::Act(Act::Minify) => ("collapse", t("Rút gọn")),
+            Tool::Act(Act::Sort) => ("filter", t("Sắp xếp khoá")),
+            Tool::Act(Act::Repair) => ("zap", t("Sửa JSON")),
+            Tool::Act(Act::Escape) => ("", "Escape"),
+            Tool::Act(_) => ("", "Unescape"),
+            Tool::Transform => ("sliders", t("Biến đổi")),
+            Tool::Open => ("folder", t("Mở tệp…")),
+            Tool::Save => ("save", t("Lưu…")),
+            Tool::Copy => ("copy", t("Sao chép")),
+            Tool::Delete => ("trash", t("Xoá")),
+            Tool::Undo => ("history", t("Hoàn tác")),
+            Tool::Redo => ("arrow-right", t("Làm lại")),
+            Tool::Indent | Tool::Sep | Tool::Help => ("", ""),
+        }
+    }
+
+    /// The buttons whose icon says enough: they lose their label when the bar is short of room.
+    fn file_group(self) -> bool {
+        matches!(self, Tool::Open | Tool::Save | Tool::Copy | Tool::Delete | Tool::Undo | Tool::Redo)
+    }
+}
+
+fn escape_tip() -> &'static str {
+    t("Biến toàn bộ nội dung thành một chuỗi JSON (\"…\" với \\n, \\\")")
+}
+
+fn unescape_tip() -> &'static str {
+    t("Lấy nội dung của một chuỗi JSON (bỏ dấu nháy và ký tự thoát)")
+}
+
+/// The width `kit` draws a toolbar item with (`kit::btn`, a 28 px `kit::seg`, `tb_sep`, `icon_btn`).
+fn tool_width(ui: &egui::Ui, x: Tool, short: bool) -> f32 {
+    let w = |s: &str, font: egui::FontId| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font, Color32::WHITE).size().x);
+    match x {
+        Tool::Sep => 13.0,
+        Tool::Help => 24.0,
+        Tool::Indent => INDENTS.iter().map(|i| w(i.1, egui::FontId::new(12.5, crate::theme::semibold())) + 22.0).sum::<f32>() + 6.0,
+        _ if short && x.file_group() => 30.0,
+        _ => {
+            let (icon, label) = x.look();
+            w(label, egui::FontId::proportional(13.0)) + 24.0 + if icon.is_empty() { 0.0 } else { 22.0 }
+        }
+    }
+}
+
+/// The width of items side by side.
+fn bar_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + BAR_GAP * widths.len().saturating_sub(1) as f32
+}
+
+/// What the toolbar shows in `room`, and whether the file buttons are icons only: everything with
+/// labels if that fits on one row, else the file buttons without labels, else also without
+/// Escape / Unescape (the Transform menu has them too). The last form may need several rows.
+fn bar_fit(room: f32, width: impl Fn(&[Tool], bool) -> f32) -> (Vec<Tool>, bool) {
+    let a = Tool::Act;
+    let mut tools = vec![a(Act::Format), Tool::Indent, a(Act::Minify), a(Act::Sort), a(Act::Repair), Tool::Transform, Tool::Sep];
+    let file = [Tool::Open, Tool::Save, Tool::Copy, Tool::Delete, Tool::Undo, Tool::Redo, Tool::Help];
+    let mut full = tools.clone();
+    full.extend([a(Act::Escape), a(Act::Unescape), Tool::Sep]);
+    full.extend(file);
+    for short in [false, true] {
+        if width(&full, short) <= room {
+            return (full, short);
+        }
+    }
+    tools.extend(file);
+    (tools, true)
+}
+
+/// Packs items of (width, is a separator) into rows no wider than `room`, in order. A separator
+/// never starts or ends a row. An item wider than the room gets a row of its own.
+fn pack_rows(items: &[(f32, bool)], gap: f32, room: f32) -> Vec<Vec<usize>> {
+    let mut rows: Vec<Vec<usize>> = vec![];
+    let mut row: Vec<usize> = vec![];
+    let mut used = 0.0;
+    let mut close = |row: &mut Vec<usize>| {
+        while row.last().is_some_and(|&i| items[i].1) {
+            row.pop();
+        }
+        if !row.is_empty() {
+            rows.push(std::mem::take(row));
+        }
+    };
+    for (i, (w, sep)) in items.iter().enumerate() {
+        if !row.is_empty() && used + gap + w > room {
+            close(&mut row);
+        }
+        if row.is_empty() {
+            if *sep {
+                continue;
+            }
+            used = *w;
+        } else {
+            used += gap + w;
+        }
+        row.push(i);
+    }
+    close(&mut row);
+    rows
+}
+
+/// Starts a new row of a `horizontal_wrapped` ui when the next `w` pixels do not fit: frames and
+/// groups do not wrap by themselves (only single widgets do) and ran past the right edge.
+fn room_for(ui: &mut egui::Ui, w: f32) {
+    if ui.available_size_before_wrap().x + 0.5 < w && ui.cursor().left() > ui.max_rect().left() + 0.5 {
+        ui.end_row();
+        // A new row has no height until something is in it: a frame would not be centred in it.
+        ui.set_row_height(30.0);
+    }
+}
+
+/// Where a dropped file goes: a table to the CSV box, anything else to the editor.
+fn drop_dest(path: &std::path::Path) -> Dest {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    if matches!(ext.as_deref(), Some("csv" | "tsv")) { Dest::Csv } else { Dest::Editor }
+}
+
+/// `kit::empty_state`, or without its picture (and scrolling) where the pane is low: at the
+/// minimum window size the actions were below the bottom edge.
+fn empty_state(ui: &mut egui::Ui, p: &Palette, icon: &str, title: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let title = RichText::new(title).size(15.0).color(p.fg);
+    let h = ui.available_height();
+    if h >= 280.0 {
+        kit::empty_state(ui, p, icon, title, help, add);
+        return;
+    }
+    egui::ScrollArea::vertical().id_salt("tbj-empty").auto_shrink(false).show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(((h - 96.0) / 2.0).max(4.0));
+            ui.label(title);
+            ui.label(RichText::new(help).color(p.fg2));
+            ui.add_space(8.0);
+            add(ui);
+        });
+    });
 }
 
 /// Puts the widgets `add` makes at the right end of the current row of a `horizontal_wrapped` ui,
@@ -6364,6 +6624,38 @@ mod tests {
 
     fn p(s: &str) -> Value {
         parse(s).unwrap_or_else(|e| panic!("{s}: {e:?}"))
+    }
+
+    #[test]
+    fn toolbar_rows_and_forms() {
+        let b = |w: f32| (w, false);
+        let sep = (13.0, true);
+        // 100 + 6 + 100 = 206 fits exactly; a separator that would end or start a row is dropped.
+        assert_eq!(pack_rows(&[b(100.0), b(100.0), sep, b(50.0), b(50.0)], 6.0, 206.0), vec![vec![0, 1], vec![3, 4]]);
+        assert_eq!(pack_rows(&[b(100.0), sep, b(100.0)], 6.0, 130.0), vec![vec![0], vec![2]]);
+        assert_eq!(pack_rows(&[b(100.0), sep, b(50.0)], 6.0, 175.0), vec![vec![0, 1, 2]]);
+        // An item wider than the room gets its own row; nothing is lost.
+        assert_eq!(pack_rows(&[b(30.0), b(300.0), b(30.0)], 6.0, 100.0), vec![vec![0], vec![1], vec![2]]);
+        assert!(pack_rows(&[sep], 6.0, 100.0).is_empty());
+
+        // 10 px an item, 50 for a file button with its label: of the 17 items 6 are file buttons,
+        // 11 * 10 + 6 * 50 = 410, and 170 without labels.
+        let width = |x: &[Tool], short: bool| x.iter().map(|x| if x.file_group() && !short { 50.0 } else { 10.0 }).sum::<f32>();
+        let has_escape = |x: &[Tool]| x.contains(&Tool::Act(Act::Escape));
+        let (x, short) = bar_fit(410.0, width);
+        assert!(x.len() == 17 && !short && has_escape(&x));
+        let (x, short) = bar_fit(409.0, width);
+        assert!(x.len() == 17 && short && has_escape(&x));
+        let (x, short) = bar_fit(169.0, width);
+        assert!(x.len() == 14 && short && !has_escape(&x));
+    }
+
+    #[test]
+    fn dropped_files_go_to_the_right_box() {
+        assert!(drop_dest(std::path::Path::new("a/Bảng.CSV")) == Dest::Csv);
+        assert!(drop_dest(std::path::Path::new("a.tsv")) == Dest::Csv);
+        assert!(drop_dest(std::path::Path::new("a.json")) == Dest::Editor);
+        assert!(drop_dest(std::path::Path::new("noext")) == Dest::Editor);
     }
 
     #[test]
