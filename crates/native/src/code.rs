@@ -4310,7 +4310,7 @@ impl Code {
             let label = if self.committing { crate::i18n::t("Đang commit…") } else { crate::i18n::t("✓ Commit tất cả") };
             let tip = crate::i18n::t("Lưu các tab đang sửa, git add -A rồi commit (Ctrl+Enter trong ô message)");
             let can = !self.scm_items.is_empty() && !self.committing;
-            if ui.add_enabled_ui(can, |ui| crate::kit::primary_btn(ui, p, "", label)).inner.on_hover_text(tip).clicked() {
+            if ui.add_enabled(can, |ui: &mut egui::Ui| crate::kit::primary_btn(ui, p, "", label)).on_hover_text(tip).clicked() {
                 commit = true;
             }
         });
@@ -5740,8 +5740,8 @@ impl Code {
         let replace_btns = |ui: &mut egui::Ui, none: bool| -> (bool, bool) {
             ui.spacing_mut().item_spacing.x = 6.0;
             let why = crate::i18n::t("Không có kết quả để thay");
-            let one = ui.add_enabled_ui(!none, |ui| crate::kit::btn(ui, p, "", crate::i18n::t("Thay thế"))).inner.on_hover_text(crate::i18n::t("Thay kết quả đang chọn (Enter)")).on_disabled_hover_text(why).clicked();
-            let all = ui.add_enabled_ui(!none, |ui| crate::kit::btn(ui, p, "", crate::i18n::t("Thay tất cả"))).inner.on_hover_text(crate::i18n::t("Thay mọi kết quả (Ctrl+Alt+Enter)")).on_disabled_hover_text(why).clicked();
+            let one = ui.add_enabled(!none, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "", crate::i18n::t("Thay thế"))).on_hover_text(crate::i18n::t("Thay kết quả đang chọn (Enter)")).on_disabled_hover_text(why).clicked();
+            let all = ui.add_enabled(!none, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "", crate::i18n::t("Thay tất cả"))).on_hover_text(crate::i18n::t("Thay mọi kết quả (Ctrl+Alt+Enter)")).on_disabled_hover_text(why).clicked();
             (one, all)
         };
         egui::Area::new(egui::Id::NULL.with(("code-find", g))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {

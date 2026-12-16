@@ -1586,10 +1586,10 @@ impl App {
                     // Arrows first (a right-aligned group would widen the popup): order without a
                     // mouse drag on the sidebar, and for hidden tools too.
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if ui.add_enabled_ui(i > 0, |ui| kit::icon_btn(ui, &p, "arrow-up", crate::i18n::t("Lên trên"))).inner.clicked() {
+                    if ui.add_enabled(i > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, &p, "arrow-up", crate::i18n::t("Lên trên"))).clicked() {
                         moved = Some((i, i - 1));
                     }
-                    if ui.add_enabled_ui(i + 1 < order.len(), |ui| kit::icon_btn(ui, &p, "arrow-down", crate::i18n::t("Xuống dưới"))).inner.clicked() {
+                    if ui.add_enabled(i + 1 < order.len(), |ui: &mut egui::Ui| kit::icon_btn(ui, &p, "arrow-down", crate::i18n::t("Xuống dưới"))).clicked() {
                         moved = Some((i, i + 1));
                     }
                     ui.add_space(4.0);

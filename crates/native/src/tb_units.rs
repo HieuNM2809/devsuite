@@ -1774,7 +1774,7 @@ impl State {
                         }
                     }
                     let tip = t("Sao chép số (Shift: kèm đơn vị)");
-                    let c = ui.add_enabled_ui(value.is_some(), |ui| kit::icon_btn(ui, p, "copy", tip)).inner;
+                    let c = ui.add_enabled(value.is_some(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", tip));
                     if c.clicked() {
                         if let Some(v) = value {
                             let mut s = self.raw(v);

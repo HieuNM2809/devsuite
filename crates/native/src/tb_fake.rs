@@ -2260,11 +2260,11 @@ impl State {
                     ui.separator();
                     ui.horizontal(|ui| {
                         let busy = self.tpl_rx.is_some();
-                        if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "import", t("Nhập từ tệp…"))).inner.on_hover_text(t("Nhập bộ cột từ tệp JSON (bộ trùng tên được thay)")).clicked() {
+                        if ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "import", t("Nhập từ tệp…"))).on_hover_text(t("Nhập bộ cột từ tệp JSON (bộ trùng tên được thay)")).clicked() {
                             self.import_templates(ui.ctx());
                         }
                         let can = !busy && (!self.saved.sets.is_empty() || !self.saved.current.columns.is_empty());
-                        if ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "export", t("Xuất ra tệp…"))).inner.on_hover_text(t("Lưu các bộ cột (hoặc các cột hiện tại) ra tệp JSON để dùng ở máy khác")).clicked() {
+                        if ui.add_enabled(can, |ui: &mut egui::Ui| kit::btn(ui, p, "export", t("Xuất ra tệp…"))).on_hover_text(t("Lưu các bộ cột (hoặc các cột hiện tại) ra tệp JSON để dùng ở máy khác")).clicked() {
                             self.export_templates(ui.ctx());
                         }
                     });
@@ -2575,14 +2575,14 @@ impl State {
                     let old = if stale { t("Kết quả này làm từ các cột trước khi đổi; bấm Tạo dữ liệu để cập nhật") } else { "" };
                     let tip = |s: &str| if old.is_empty() { s.to_string() } else { format!("{s}\n{old}") };
                     let label = |s: &'static str| if icons { "" } else { s };
-                    let mut save = ui.add_enabled_ui(has && !saving, |ui| kit::btn(ui, p, "save", label(t("Lưu tệp…")))).inner.on_hover_text(tip(&format!("{} (Ctrl+S)", t("Lưu toàn bộ kết quả ra tệp"))));
+                    let mut save = ui.add_enabled(has && !saving, |ui: &mut egui::Ui| kit::btn(ui, p, "save", label(t("Lưu tệp…")))).on_hover_text(tip(&format!("{} (Ctrl+S)", t("Lưu toàn bộ kết quả ra tệp"))));
                     if !has {
                         save = save.on_disabled_hover_text(t("Chưa có dữ liệu"));
                     }
                     if save.clicked() {
                         self.save_file(&ctx);
                     }
-                    let copy = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "copy", label(t("Sao chép")))).inner;
+                    let copy = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "copy", label(t("Sao chép"))));
                     if copy.on_hover_text(tip(&format!("{} (Ctrl+Shift+C)", t("Chép toàn bộ kết quả vào bộ nhớ tạm")))).on_disabled_hover_text(t("Chưa có dữ liệu")).clicked() {
                         self.copy(&ctx);
                     }

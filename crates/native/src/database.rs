@@ -2445,10 +2445,10 @@ impl Database {
             let ok = !busy && problem.is_none();
             let why_not = problem.map(crate::i18n::t).unwrap_or_else(|| crate::i18n::t("Đang chờ server trả lời"));
             ui.horizontal(|ui| {
-                if ui.add_enabled_ui(ok, |ui| kit::primary_btn(ui, p, "save", crate::i18n::t("Lưu"))).inner.on_disabled_hover_text(why_not).clicked() && ok {
+                if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "save", crate::i18n::t("Lưu"))).on_disabled_hover_text(why_not).clicked() && ok {
                     save = true;
                 }
-                if ui.add_enabled_ui(ok, |ui| kit::btn(ui, p, "check", crate::i18n::t("Kiểm tra"))).inner.on_disabled_hover_text(why_not).clicked() && ok {
+                if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::btn(ui, p, "check", crate::i18n::t("Kiểm tra"))).on_disabled_hover_text(why_not).clicked() && ok {
                     test = true;
                 }
                 if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -3163,14 +3163,14 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                     let can_save = pending > 0 && !busy;
                     let none = crate::i18n::t("Không có thay đổi nào chưa lưu");
-                    if ui.add_enabled_ui(can_save, |ui| kit::icon_btn(ui, p, "check", crate::i18n::t("Lưu thay đổi (Ctrl+S)"))).inner.on_disabled_hover_text(none).clicked() && can_save {
+                    if ui.add_enabled(can_save, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "check", crate::i18n::t("Lưu thay đổi (Ctrl+S)"))).on_disabled_hover_text(none).clicked() && can_save {
                         if let Some(d) = data.as_ref() {
                             let b = json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) });
                             post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                         }
                     }
                     // Not while a save is on its way: its answer clears the edits and reloads.
-                    if ui.add_enabled_ui(can_save, |ui| kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi"))).inner.on_disabled_hover_text(none).clicked() && can_save {
+                    if ui.add_enabled(can_save, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi"))).on_disabled_hover_text(none).clicked() && can_save {
                         edit.clear();
                     }
                     if kit::icon_btn(ui, p, "refresh", crate::i18n::t("Làm mới (F5)")).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
@@ -3214,13 +3214,13 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         ui.add_space(6.0);
                         let last = pages.map(|x| x - 1);
                         let can_next = pages.is_none_or(|x| *page + 1 < x);
-                        if ui.add_enabled_ui(can_next && last.is_some(), |ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).inner.clicked() && can_next {
+                        if ui.add_enabled(can_next && last.is_some(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).clicked() && can_next {
                             if let Some(l) = last {
                                 *page = l;
                                 reload = true;
                             }
                         }
-                        if ui.add_enabled_ui(can_next, |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).inner.clicked() && can_next {
+                        if ui.add_enabled(can_next, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).clicked() && can_next {
                             *page += 1;
                             reload = true;
                         }
@@ -3235,11 +3235,11 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                             *page = pg.saturating_sub(1);
                             reload = true;
                         }
-                        if ui.add_enabled_ui(*page > 0, |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).inner.clicked() && *page > 0 {
+                        if ui.add_enabled(*page > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).clicked() && *page > 0 {
                             *page -= 1;
                             reload = true;
                         }
-                        if ui.add_enabled_ui(*page > 0, |ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).inner.clicked() && *page > 0 {
+                        if ui.add_enabled(*page > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).clicked() && *page > 0 {
                             *page = 0;
                             reload = true;
                         }
@@ -4707,15 +4707,15 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             s.form = false;
                         }
                         if s.on && total > 0 {
-                            if ui.add_enabled_ui(r < rows.len(), |ui| kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép dòng dạng JSON (tên cột → giá trị)"))).inner.clicked() && r < rows.len() {
+                            if ui.add_enabled(r < rows.len(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép dòng dạng JSON (tên cột → giá trị)"))).clicked() && r < rows.len() {
                                 ui.ctx().copy_text(row_json(&cols, rows, edit.as_ref().map(|e| &*e.0), r));
                                 kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã sao chép dòng"));
                             }
-                            if ui.add_enabled_ui(r < last.0, |ui| kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Dòng sau"))).inner.clicked() && r < last.0 {
+                            if ui.add_enabled(r < last.0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Dòng sau"))).clicked() && r < last.0 {
                                 s.set((r + 1, s.cur.1), false);
                                 s.reveal = true;
                             }
-                            if ui.add_enabled_ui(r > 0, |ui| kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Dòng trước"))).inner.clicked() && r > 0 {
+                            if ui.add_enabled(r > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Dòng trước"))).clicked() && r > 0 {
                                 s.set((r - 1, s.cur.1), false);
                                 s.reveal = true;
                             }
@@ -5837,7 +5837,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let can = !v.src.1.trim().is_empty() && !v.dst.1.trim().is_empty() && v.src_req.is_none() && v.dst_req.is_none();
-        if ui.add_enabled_ui(can, |ui| kit::primary_btn(ui, p, "", crate::i18n::t("So sánh"))).inner.clicked() && can {
+        if ui.add_enabled(can, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", crate::i18n::t("So sánh"))).clicked() && can {
             v.error = None;
             v.diffs.clear();
             v.sql.clear();

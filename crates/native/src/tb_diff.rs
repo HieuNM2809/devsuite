@@ -1992,7 +1992,7 @@ impl State {
             let compact = full.width() < 440.0;
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0).color(p.fg));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let r = ui.add_enabled_ui(!side.text.is_empty(), |ui| kit::icon_btn(ui, p, "x", t("Xoá (có thể hoàn tác)"))).inner;
+                let r = ui.add_enabled(!side.text.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "x", t("Xoá (có thể hoàn tác)")));
                 clear = r.on_disabled_hover_text(t("Ô này đang trống")).clicked();
                 if can_undo {
                     undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm lần nữa để làm lại)")).clicked();

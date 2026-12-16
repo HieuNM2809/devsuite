@@ -816,10 +816,10 @@ impl OneDrive {
                     self.go(pth);
                 }
                 let (can_back, can_fwd) = (!self.back.is_empty(), !self.fwd.is_empty());
-                if ui.add_enabled_ui(can_back, |ui| crate::kit::btn(ui, p, "chevron-left", "").on_hover_text(crate::i18n::t("Quay lại (Alt+←)"))).inner.clicked() {
+                if ui.add_enabled(can_back, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "chevron-left", "").on_hover_text(crate::i18n::t("Quay lại (Alt+←)"))).clicked() {
                     self.history(false);
                 }
-                if ui.add_enabled_ui(can_fwd, |ui| crate::kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("Tiến tới (Alt+→)"))).inner.clicked() {
+                if ui.add_enabled(can_fwd, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("Tiến tới (Alt+→)"))).clicked() {
                     self.history(true);
                 }
                 if crate::kit::btn(ui, p, "push", "").on_hover_text(crate::i18n::t("Lên thư mục cha (Backspace)")).clicked() {
@@ -3659,7 +3659,7 @@ impl OneDrive {
                         choice = Some(Some(true));
                     }
                     let skip = crate::i18n::tf(format!("Bỏ qua mục trùng ({} mục còn lại)", fresh));
-                    if ui.add_enabled_ui(fresh > 0, |ui| crate::kit::btn(ui, p, "", &skip)).inner.clicked() {
+                    if ui.add_enabled(fresh > 0, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "", &skip)).clicked() {
                         choice = Some(Some(false));
                     }
                     if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {

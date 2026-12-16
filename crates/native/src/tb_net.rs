@@ -2069,7 +2069,7 @@ pub(crate) fn trailing<R>(ui: &mut egui::Ui, need: f32, add: impl FnOnce(&mut eg
 /// `kit::btn` that may be disabled, safe in a wrapping row (see [`slot`]).
 pub(crate) fn btn_on(ui: &mut egui::Ui, p: &Palette, on: bool, icon: &str, label: &str) -> egui::Response {
     let w = btn_w(ui, label);
-    slot(ui, w, egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add_enabled_ui(on, |ui| kit::btn(ui, p, icon, label)).inner)
+    slot(ui, w, egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label)))
 }
 
 /// A small tinted label; painted, so it wraps as a whole like a button.
@@ -2398,7 +2398,7 @@ impl State {
                 let need = 3.0 * 24.0 + 3.0 * ui.spacing().item_spacing.x;
                 trailing(ui, need, |ui| {
                     for (n, icon, tip) in [(next, "arrow-down", t("Mạng kế tiếp cùng cỡ (Alt+↓)")), (prev, "arrow-up", t("Mạng liền trước cùng cỡ (Alt+↑)"))] {
-                        let r = ui.add_enabled_ui(n.is_some(), |ui| kit::icon_btn(ui, p, icon, tip)).inner;
+                        let r = ui.add_enabled(n.is_some(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, icon, tip));
                         let r = match n {
                             Some(n) => r.on_hover_text(n.cidr()),
                             None => r.on_disabled_hover_text(t("Đã tới đầu hoặc cuối dải địa chỉ")),
@@ -3301,7 +3301,7 @@ impl State {
         bar_row(ui, false, |ui| {
             title(ui, t("Card mạng của máy này"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled_ui(self.local_rx.is_none(), |ui| kit::btn(ui, p, "refresh", t("Làm mới"))).inner.clicked() && self.local_rx.is_none() {
+                if ui.add_enabled(self.local_rx.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", t("Làm mới"))).clicked() && self.local_rx.is_none() {
                     self.load_local(ctx);
                 }
             });

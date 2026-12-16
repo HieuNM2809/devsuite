@@ -2184,7 +2184,7 @@ fn row_btn(ui: &mut egui::Ui, p: &Palette, on: bool, icon: &str, label: &str, wi
     if ui.available_size_before_wrap().x < width {
         ui.end_row();
     }
-    ui.add_enabled_ui(on, |ui| kit::btn(ui, p, icon, label)).inner
+    ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label))
 }
 
 /// Below this width the toolbar shows icons without labels and the boxes get narrower.
@@ -2838,7 +2838,7 @@ impl State {
                         push_query(&mut self.queries, &self.spec.query, self.spec.regex);
                         self.save();
                     }
-                    let hb = ui.add_enabled_ui(!self.queries.is_empty(), |ui| kit::icon_btn(ui, p, "history", t("Bộ lọc đã dùng"))).inner.on_disabled_hover_text(t("Chưa có bộ lọc nào: nhập văn bản rồi bấm Enter"));
+                    let hb = ui.add_enabled(!self.queries.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "history", t("Bộ lọc đã dùng"))).on_disabled_hover_text(t("Chưa có bộ lọc nào: nhập văn bản rồi bấm Enter"));
                     let mut pick_q: Option<SavedQuery> = None;
                     let mut forget_q = false;
                     egui::Popup::menu(&hb).show(|ui| {

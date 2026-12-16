@@ -1327,7 +1327,7 @@ impl ThemeEditor {
                 Some(b) => tf(format!("Đặt lại năm màu theo giao diện gốc {}", b.label)),
                 None => t("Không rõ giao diện gốc").to_string(),
             };
-            let resp = ui.add_enabled_ui(base.is_some(), |ui| kit::btn(ui, p, "", t("Về gốc"))).inner.on_hover_text(tip);
+            let resp = ui.add_enabled(base.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "", t("Về gốc"))).on_hover_text(tip);
             if resp.clicked() {
                 self.reset_to_base();
             }
@@ -1431,7 +1431,7 @@ impl ThemeEditor {
                     Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
                 }
             }
-            let fix = ui.add_enabled_ui(has_issues, |ui| kit::btn(ui, p, "", t("Tự sửa tương phản"))).inner;
+            let fix = ui.add_enabled(has_issues, |ui: &mut egui::Ui| kit::btn(ui, p, "", t("Tự sửa tương phản")));
             if fix.on_hover_text(t("Chỉnh nhẹ chữ, nền và màu nhấn cho đến khi đủ tương phản")).clicked() {
                 self.theme = auto_fix(&self.theme);
                 self.sync_hex();
@@ -1441,7 +1441,7 @@ impl ThemeEditor {
                 let ctx = ui.ctx().clone();
                 self.import(&ctx);
             }
-            let export = ui.add_enabled_ui(self.theme.valid(), |ui| kit::btn(ui, p, "", t("Xuất…"))).inner;
+            let export = ui.add_enabled(self.theme.valid(), |ui: &mut egui::Ui| kit::btn(ui, p, "", t("Xuất…")));
             if export.on_hover_text(t("Lưu giao diện này ra file JSON")).clicked() {
                 let file = format!("{}.devsuite-theme.json", safe_file_name(&self.theme.name));
                 if let Some(path) = rfd::FileDialog::new().set_title(t("Xuất giao diện")).set_file_name(file).add_filter("JSON", &["json"]).save_file() {

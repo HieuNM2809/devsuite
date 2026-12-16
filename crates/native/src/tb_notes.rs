@@ -1975,7 +1975,7 @@ impl State {
                         self.new_note(&ctx);
                     }
                     let has_notes = self.data.notes.iter().any(|n| !(n.title.trim().is_empty() && n.body.trim().is_empty()));
-                    let r = ui.add_enabled_ui(has_notes, |ui| kit::icon_btn(ui, p, "export", t("Xuất mọi ghi chú ra thư mục (mỗi ghi chú một tệp .md)…"))).inner;
+                    let r = ui.add_enabled(has_notes, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "export", t("Xuất mọi ghi chú ra thư mục (mỗi ghi chú một tệp .md)…")));
                     if !has_notes {
                         r.on_disabled_hover_text(t("Chưa có ghi chú để xuất"));
                     } else if r.clicked() {

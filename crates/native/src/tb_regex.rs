@@ -2241,7 +2241,7 @@ impl State {
                 }
                 None => {}
             }
-            let copy = ui.add_enabled_ui(!self.pattern.is_empty(), |ui| kit::btn(ui, p, "copy", "")).inner;
+            let copy = ui.add_enabled(!self.pattern.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "copy", ""));
             let copy = copy.on_hover_text(t("Sao chép mẫu")).on_disabled_hover_text(t("Nhập mẫu trước"));
             egui::Popup::menu(&copy).show(|ui| {
                 let inline = if self.flags.letters().is_empty() { String::new() } else { format!("(?{})", self.flags.letters()) };
@@ -2394,7 +2394,7 @@ impl State {
     /// a click puts one back with its flags.
     fn recent_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let has = !self.saved.recent.is_empty();
-        let b = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "history", "")).inner;
+        let b = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "history", ""));
         let b = b.on_hover_text(t("Mẫu dùng gần đây")).on_disabled_hover_text(t("Chưa có mẫu gần đây: mẫu hợp lệ được ghi lại khi bạn rời ô nhập mẫu"));
         let mut load = None;
         let mut del = None;
@@ -2886,7 +2886,7 @@ impl State {
             }
             if rep.is_some() && current {
                 // A cut output would lose the end of the text: not offered as the new text.
-                let r = ui.add_enabled_ui(!cut, |ui| kit::icon_btn(ui, p, "check", t("Dùng kết quả làm văn bản thử (có thể hoàn tác)"))).inner;
+                let r = ui.add_enabled(!cut, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "check", t("Dùng kết quả làm văn bản thử (có thể hoàn tác)")));
                 if r.on_disabled_hover_text(t("Kết quả quá lớn nên đã bị cắt: không thể dùng làm văn bản thử")).clicked() {
                     apply = true;
                 }

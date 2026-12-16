@@ -2356,7 +2356,7 @@ impl State {
         heading(ui, p, t("Mã QR trong ảnh"));
         let idle = self.busy.is_none();
         ui.horizontal_wrapped(|ui| {
-            let r = ui.add_enabled_ui(idle, |ui| kit::btn(ui, p, "qr", t("Tìm mã QR"))).inner;
+            let r = ui.add_enabled(idle, |ui: &mut egui::Ui| kit::btn(ui, p, "qr", t("Tìm mã QR")));
             let r = if idle { r.on_hover_text(t("Đọc mã QR trong ảnh (ngay trên máy này)")) } else { r.on_disabled_hover_text(t("Đang bận — đợi việc hiện tại xong")) };
             if r.clicked() {
                 self.find_qr(&ctx);

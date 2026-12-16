@@ -1186,14 +1186,14 @@ fn wrap_for(ui: &mut egui::Ui, w: f32) {
 fn btn_if(ui: &mut egui::Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
     let tw = text_w(ui, label);
     wrap_for(ui, tw + 24.0);
-    ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "", label)).inner
+    ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, "", label))
 }
 
 /// `kit::primary_btn` that is greyed out and inert unless `on`.
 fn primary_if(ui: &mut egui::Ui, p: &Palette, on: bool, label: &str) -> egui::Response {
     let tw = text_w(ui, label);
     wrap_for(ui, tw + 30.0);
-    ui.add_enabled_ui(on, |ui| kit::primary_btn(ui, p, "", label)).inner
+    ui.add_enabled(on, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", label))
 }
 
 /// The width of a 13 px label.
@@ -3581,7 +3581,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 repo.filter.clear();
             }
             let no_head = repo.blocker(HeadOp::NewRef);
-            let hb = ui.add_enabled_ui(no_head.is_none(), |ui| kit::icon_btn(ui, p, "home", crate::i18n::t("Đến commit HEAD (Ctrl+Shift+H). Xoá bộ lọc nếu đang lọc."))).inner;
+            let hb = ui.add_enabled(no_head.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "home", crate::i18n::t("Đến commit HEAD (Ctrl+Shift+H). Xoá bộ lọc nếu đang lọc.")));
             if let Some(w) = no_head {
                 hb.on_disabled_hover_text(w);
             } else if hb.clicked() {
@@ -5468,10 +5468,10 @@ fn plan_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
                     ui.set_width(ui.available_width());
                     row30(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if ui.add_enabled_ui(i > 0, |ui| kit::btn(ui, p, "arrow-up", "")).inner.on_hover_text(crate::i18n::t("Lên trên (cũ hơn)")).clicked() {
+                        if ui.add_enabled(i > 0, |ui: &mut egui::Ui| kit::btn(ui, p, "arrow-up", "")).on_hover_text(crate::i18n::t("Lên trên (cũ hơn)")).clicked() {
                             mv = Some((i, i - 1));
                         }
-                        if ui.add_enabled_ui(i + 1 < n, |ui| kit::btn(ui, p, "arrow-down", "")).inner.on_hover_text(crate::i18n::t("Xuống dưới (mới hơn)")).clicked() {
+                        if ui.add_enabled(i + 1 < n, |ui: &mut egui::Ui| kit::btn(ui, p, "arrow-down", "")).on_hover_text(crate::i18n::t("Xuống dưới (mới hơn)")).clicked() {
                             mv = Some((i, i + 1));
                         }
                         ui.add_space(4.0);
@@ -6678,13 +6678,13 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
                     }
                     let next = idx.and_then(|i| files.get(i + 1));
-                    if ui.add_enabled_ui(next.is_some(), |ui| kit::btn(ui, p, "chevron-right", "")).inner.on_hover_text(crate::i18n::t("File sau")).clicked() {
+                    if ui.add_enabled(next.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-right", "")).on_hover_text(crate::i18n::t("File sau")).clicked() {
                         if let Some(f) = next {
                             open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
                         }
                     }
                     let prev = idx.and_then(|i| i.checked_sub(1)).and_then(|i| files.get(i));
-                    if ui.add_enabled_ui(prev.is_some(), |ui| kit::btn(ui, p, "chevron-left", "")).inner.on_hover_text(crate::i18n::t("File trước")).clicked() {
+                    if ui.add_enabled(prev.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-left", "")).on_hover_text(crate::i18n::t("File trước")).clicked() {
                         if let Some(f) = prev {
                             open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
                         }
@@ -6960,13 +6960,13 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                     actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
                 }
                 let next = idx.and_then(|i| files.get(i + 1));
-                if ui.add_enabled_ui(next.is_some(), |ui| kit::btn(ui, p, "chevron-right", "")).inner.on_hover_text(crate::i18n::t("File sau (↓)")).clicked() {
+                if ui.add_enabled(next.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-right", "")).on_hover_text(crate::i18n::t("File sau (↓)")).clicked() {
                     if let Some(f) = next {
                         open_file = Some((f.path.clone(), f.orig.clone()));
                     }
                 }
                 let prev = idx.and_then(|i| i.checked_sub(1)).and_then(|i| files.get(i));
-                if ui.add_enabled_ui(prev.is_some(), |ui| kit::btn(ui, p, "chevron-left", "")).inner.on_hover_text(crate::i18n::t("File trước (↑)")).clicked() {
+                if ui.add_enabled(prev.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-left", "")).on_hover_text(crate::i18n::t("File trước (↑)")).clicked() {
                     if let Some(f) = prev {
                         open_file = Some((f.path.clone(), f.orig.clone()));
                     }

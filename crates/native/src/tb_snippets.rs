@@ -1346,11 +1346,11 @@ impl State {
                 if kit::btn(ui, p, "plus", lbl("Mới")).on_hover_text(t("Đoạn mã mới (Ctrl+N)")).clicked() {
                     self.new_snippet(now);
                 }
-                let r = ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "import", lbl("Nhập"))).inner.on_hover_text(t("Nhập từ tệp JSON"));
+                let r = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "import", lbl("Nhập"))).on_hover_text(t("Nhập từ tệp JSON"));
                 if r.clicked() && !busy {
                     self.start_import(ui.ctx());
                 }
-                let r = ui.add_enabled_ui(!busy && !self.snippets.is_empty(), |ui| kit::btn(ui, p, "export", lbl("Xuất"))).inner.on_hover_text(t("Xuất toàn bộ ra tệp JSON"));
+                let r = ui.add_enabled(!busy && !self.snippets.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "export", lbl("Xuất"))).on_hover_text(t("Xuất toàn bộ ra tệp JSON"));
                 if r.clicked() && !busy && !self.snippets.is_empty() {
                     self.start_export(ui.ctx());
                 }

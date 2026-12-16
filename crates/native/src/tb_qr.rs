@@ -3664,7 +3664,7 @@ impl State {
         hint(ui, p, t("Mỗi dòng là một mã QR riêng; dòng trống được bỏ qua."));
         hint(ui, p, t("Dán hai cột từ Excel (tên file ⇥ nội dung) để tự đặt tên cho từng file."));
         ui.horizontal(|ui| {
-            let r = ui.add_enabled_ui(self.batch.is_none(), |ui| kit::btn(ui, p, "folder", t("Nhập từ file…"))).inner;
+            let r = ui.add_enabled(self.batch.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, "folder", t("Nhập từ file…")));
             if r.on_hover_text(t("Thêm các dòng của một file .txt, .csv hoặc .tsv vào cuối danh sách")).on_disabled_hover_text(t("Đang lưu mã — đợi xong hoặc bấm Dừng")).clicked() {
                 self.import_batch_file(ui.ctx());
             }

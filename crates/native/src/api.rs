@@ -2147,7 +2147,7 @@ impl Api {
                 if kit::icon_btn(ui, p, "x", tr("Ẩn console")).clicked() {
                     self.console = false;
                 }
-                if ui.add_enabled_ui(!self.log.is_empty(), |ui| kit::icon_btn(ui, p, "trash", tr("Xoá hết"))).inner.clicked() {
+                if ui.add_enabled(!self.log.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "trash", tr("Xoá hết"))).clicked() {
                     self.log.clear();
                 }
                 let (icon, tip) = if self.console_mask { ("eye-off", tr("Đang ẩn giá trị bí mật (Authorization, cookie, khoá trong URL) · bấm để hiện")) } else { ("eye", tr("Đang hiện giá trị bí mật · bấm để ẩn")) };
@@ -2307,7 +2307,7 @@ impl Api {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let busy = run.busy();
-                        if ui.add_enabled_ui(!busy && !run.rows.is_empty(), |ui| kit::btn(ui, p, "copy", t("Sao chép báo cáo"))).inner.on_hover_text(t("Bảng Markdown: từng request, trạng thái, thời gian và test")).clicked() {
+                        if ui.add_enabled(!busy && !run.rows.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "copy", t("Sao chép báo cáo"))).on_hover_text(t("Bảng Markdown: từng request, trạng thái, thời gian và test")).clicked() {
                             ui.ctx().copy_text(run_report(&run.title, &run.rows, run.elapsed));
                             kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép báo cáo chạy"));
                         }
@@ -2477,7 +2477,7 @@ impl Api {
                 ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY).hint_text("curl https://api.example.com/users -H 'Authorization: Bearer …'"));
                 ui.add_space(8.0);
                 modal_buttons(ui, |ui| {
-                    if ui.add_enabled_ui(!text.trim().is_empty(), |ui| kit::primary_btn(ui, p, "import", tr("Nhập"))).inner.clicked() {
+                    if ui.add_enabled(!text.trim().is_empty(), |ui: &mut egui::Ui| kit::primary_btn(ui, p, "import", tr("Nhập"))).clicked() {
                         import.push((std::mem::take(text), String::new()));
                     }
                     if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
@@ -2615,7 +2615,7 @@ impl Api {
                 modal_buttons(ui, |ui| {
                     // Enter saves, as in Rename and New folder (not while the name is empty).
                     let ok = !name.trim().is_empty();
-                    if ui.add_enabled_ui(ok, |ui| kit::primary_btn(ui, p, "save", tr("Lưu"))).inner.clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "save", tr("Lưu"))).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                         save_into = Some((target.clone(), name.trim().to_string(), *close_after));
                         close = true;
                     }
@@ -4247,7 +4247,7 @@ fn curl_modal(ui: &mut egui::Ui, p: &Palette, t: &mut Tab) {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let ready = t.curl_paste.as_deref().is_some_and(|s| !s.trim().is_empty());
-                    import = ui.add_enabled_ui(ready, |ui| kit::primary_btn(ui, p, "import", tr("Nhập"))).inner.clicked();
+                    import = ui.add_enabled(ready, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "import", tr("Nhập"))).clicked();
                     close = kit::btn(ui, p, "", tr("Huỷ")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 });
             });
@@ -5434,7 +5434,7 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let busy = token.is_some();
-                        if ui.add_enabled_ui(!busy, |ui| kit::primary_btn(ui, p, "", if busy { tr("Đang lấy token…") } else { tr("Lấy access token mới") })).inner.clicked() {
+                        if ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", if busy { tr("Đang lấy token…") } else { tr("Lấy access token mới") })).clicked() {
                             let o = &a["oauth2"];
                             let r = |k: &str| resolve(o[k].as_str().unwrap_or(""), vars);
                             let mut form = vec![("grant_type".to_string(), if o["grant"] == "password" { "password".to_string() } else { "client_credentials".to_string() })];

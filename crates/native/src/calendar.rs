@@ -1592,7 +1592,7 @@ impl Calendar {
                 ui.horizontal(|ui| {
                     // The grid shows only `YEARS` (lunar 11-12/2100 fall in 2101).
                     let shown = YEARS.contains(&s.year());
-                    let r = ui.add_enabled_ui(shown, |ui| crate::kit::flat_btn(ui, p, "calendar", crate::i18n::t("Xem trong lịch"))).inner;
+                    let r = ui.add_enabled(shown, |ui: &mut egui::Ui| crate::kit::flat_btn(ui, p, "calendar", crate::i18n::t("Xem trong lịch")));
                     if r.on_disabled_hover_text(crate::i18n::t("Lịch chỉ hiện các năm 1900–2100")).clicked() {
                         self.month = (s.year(), s.month());
                         self.sel = Some(s);
@@ -1678,7 +1678,7 @@ impl Calendar {
                 None
             };
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let b = ui.add_enabled_ui(why.is_none(), |ui| crate::kit::btn(ui, p, "bell", label)).inner;
+            let b = ui.add_enabled(why.is_none(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "bell", label));
             let b = match why {
                 Some(w) => b.on_disabled_hover_text(w),
                 None => b.on_hover_text(crate::i18n::t("Nhắc ngày này hằng năm trong lịch âm")),

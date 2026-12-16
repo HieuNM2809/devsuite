@@ -1535,7 +1535,7 @@ impl Linux {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 refresh = crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked();
                 // The rows shown, in their order, to paste in a spreadsheet or a ticket.
-                let r = ui.add_enabled_ui(!rows.is_empty(), |ui| crate::kit::btn(ui, p, "copy", "")).inner;
+                let r = ui.add_enabled(!rows.is_empty(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "copy", ""));
                 if r.on_hover_text(crate::i18n::t("Sao chép bảng đang hiện (TSV, dán vào Excel)")).clicked() {
                     copy_tsv = true;
                 }
@@ -1789,7 +1789,7 @@ impl Linux {
                                         }
                                     } else {
                                         let tip = why.map_or_else(|| verb_tip(a).to_string(), |w| format!("{}\n{w}", verb_tip(a)));
-                                        ui.add_enabled_ui(why.is_none(), |ui| crate::kit::icon_btn(ui, p, verb_icon(a), &tip)).inner
+                                        ui.add_enabled(why.is_none(), |ui: &mut egui::Ui| crate::kit::icon_btn(ui, p, verb_icon(a), &tip))
                                     };
                                     if r.clicked() {
                                         act = Some((name.clone(), a));
@@ -2069,7 +2069,7 @@ impl Linux {
                     }
                 }
                 let busy = self.cmd_req.is_some();
-                let r = ui.add_enabled_ui(!busy && again.is_some(), |ui| crate::kit::btn(ui, p, "refresh", "")).inner;
+                let r = ui.add_enabled(!busy && again.is_some(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "refresh", ""));
                 let r = if busy {
                     r.on_disabled_hover_text(crate::i18n::t("Đang chạy…"))
                 } else if again.is_none() {
@@ -2082,8 +2082,8 @@ impl Linux {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let empty = text.is_empty();
-                    save |= ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "download", "")).inner.on_hover_text(crate::i18n::t("Lưu kết quả ra file… (Ctrl+S)")).clicked();
-                    copy = ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "copy", "")).inner.on_hover_text(crate::i18n::t("Sao chép kết quả")).clicked();
+                    save |= ui.add_enabled(!empty, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "download", "")).on_hover_text(crate::i18n::t("Lưu kết quả ra file… (Ctrl+S)")).clicked();
+                    copy = ui.add_enabled(!empty, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "copy", "")).on_hover_text(crate::i18n::t("Sao chép kết quả")).clicked();
                     toggle_wrap = wrap_btn(ui, p, wrap_lines);
                     // Only worth it once there is something to search.
                     if self.cmd_lines > 1 || !self.out_filter.is_empty() {
@@ -2248,11 +2248,11 @@ impl Linux {
             crate::kit::seg(ui, p, &mut self.log_level, &[(0, crate::i18n::t("Tất cả")), (1, crate::i18n::t("Cảnh báo")), (2, crate::i18n::t("Lỗi"))]);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let has = !self.log_text.is_empty();
-                save |= ui.add_enabled_ui(has, |ui| crate::kit::btn(ui, p, "download", "")).inner.on_hover_text(crate::i18n::t("Lưu ra file… (Ctrl+S)")).clicked();
-                copy = ui.add_enabled_ui(has, |ui| crate::kit::btn(ui, p, "copy", "")).inner.on_hover_text(crate::i18n::t("Sao chép các dòng đang hiện")).clicked();
+                save |= ui.add_enabled(has, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "download", "")).on_hover_text(crate::i18n::t("Lưu ra file… (Ctrl+S)")).clicked();
+                copy = ui.add_enabled(has, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "copy", "")).on_hover_text(crate::i18n::t("Sao chép các dòng đang hiện")).clicked();
                 toggle_wrap = wrap_btn(ui, p, wrap_lines);
                 let (icon, tip) = if self.log_paused { ("play", crate::i18n::t("Tiếp tục cập nhật (F8)")) } else { ("pause", crate::i18n::t("Tạm dừng: giữ nguyên nội dung đang xem (F8)")) };
-                pause |= ui.add_enabled_ui(has || self.log_paused, |ui| crate::kit::btn(ui, p, icon, "")).inner.on_hover_text(tip).clicked();
+                pause |= ui.add_enabled(has || self.log_paused, |ui: &mut egui::Ui| crate::kit::btn(ui, p, icon, "")).on_hover_text(tip).clicked();
                 if self.log_paused {
                     let text = if self.log_pending.is_some() { crate::i18n::t("Đã tạm dừng · có dữ liệu mới") } else { crate::i18n::t("Đã tạm dừng") };
                     // Elided in a narrow pane rather than drawn over the filter on its left.

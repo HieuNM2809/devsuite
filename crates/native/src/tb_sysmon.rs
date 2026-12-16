@@ -2103,7 +2103,7 @@ impl State {
             let need = btn_w(ui, t("Dừng tiến trình")) + 24.0 + ui.spacing().item_spacing.x;
             trailing(ui, need, |ui| {
                 let has = self.sel.is_some_and(|pid| rows.iter().any(|x| x.pid == pid));
-                let r = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "x", t("Dừng tiến trình"))).inner;
+                let r = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "x", t("Dừng tiến trình")));
                 let r = if has { r.on_hover_text(t("Dừng tiến trình đang chọn (Delete)")) } else { r.on_disabled_hover_text(t("Chọn một tiến trình trong danh sách trước")) };
                 if r.clicked() {
                     end = self.sel;

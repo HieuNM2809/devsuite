@@ -3832,11 +3832,11 @@ impl State {
                     None => t("Lưu bảng thành file CSV / TSV  (Ctrl+S)").to_string(),
                 };
                 let busy = self.save_job.is_some();
-                let save = ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "save", if busy { t("Đang lưu…") } else { t("Lưu") })).inner;
+                let save = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "save", if busy { t("Đang lưu…") } else { t("Lưu") }));
                 if save.on_hover_text(tip).clicked() {
                     self.save_table(ctx, false);
                 }
-                let save_as = ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "save", t("Lưu thành…"))).inner;
+                let save_as = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu thành…")));
                 if save_as.on_hover_text(t("Lưu bảng ra file khác  (Ctrl+Shift+S)")).clicked() {
                     self.save_table(ctx, true);
                 }
@@ -3949,23 +3949,23 @@ impl State {
                 self.clean(ctx, what);
             }
             let has_sel = self.sel.is_some();
-            let del_row = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", l_row)).inner;
+            let del_row = ui.add_enabled(has_sel, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", l_row));
             if del_row.on_hover_text(t("Xoá dòng đang chọn (mọi dòng của vùng chọn)")).on_disabled_hover_text(t("Chọn một ô trước")).clicked() {
                 self.delete_row(ctx);
             }
             let one_col = self.table.cols() <= 1;
-            let del_col = ui.add_enabled_ui(has_sel && !one_col, |ui| kit::btn(ui, p, "trash", l_col)).inner;
+            let del_col = ui.add_enabled(has_sel && !one_col, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", l_col));
             let why = if one_col { t("Bảng cần ít nhất một cột; bấm Đóng để bỏ cả bảng") } else { t("Chọn một ô trước") };
             if del_col.on_hover_text(t("Xoá cột đang chọn")).on_disabled_hover_text(why).clicked() {
                 if let Some((_, c)) = self.sel {
                     self.delete_col(ctx, c);
                 }
             }
-            let undo = ui.add_enabled_ui(!self.undo.is_empty(), |ui| kit::btn(ui, p, "history", l_undo)).inner;
+            let undo = ui.add_enabled(!self.undo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "history", l_undo));
             if undo.on_hover_text(t("Hoàn tác thay đổi gần nhất  (Ctrl+Z)")).on_disabled_hover_text(t("Không còn gì để hoàn tác")).clicked() {
                 self.undo_last(ctx);
             }
-            let redo = ui.add_enabled_ui(!self.redo.is_empty(), |ui| kit::btn(ui, p, "refresh", l_redo)).inner;
+            let redo = ui.add_enabled(!self.redo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", l_redo));
             if redo.on_hover_text(t("Làm lại thay đổi vừa hoàn tác  (Ctrl+Y)")).on_disabled_hover_text(t("Không còn gì để làm lại")).clicked() {
                 self.redo_last(ctx);
             }
@@ -3992,7 +3992,7 @@ impl State {
             let cond = parse_cond(&query).is_some();
             let can = !query.is_empty() && ready && !self.view.is_empty() && !cond;
             let tip = if cond { t("Bộ lọc đang là điều kiện (=, >, <, !…), không phải chữ cần tìm") } else { t("Thay chữ đang lọc (không phân biệt hoa thường) trong các dòng đang hiện; Ctrl+Z để hoàn tác") };
-            let b = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "swap", t("Thay tất cả"))).inner;
+            let b = ui.add_enabled(can, |ui: &mut egui::Ui| kit::btn(ui, p, "swap", t("Thay tất cả")));
             if b.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                 let n = self.replace_all();
                 if n == 0 {
@@ -4701,7 +4701,7 @@ impl State {
             if copy.clicked() {
                 self.copy_output(ctx);
             }
-            let save = ui.add_enabled_ui(ready, |ui| kit::btn(ui, p, "save", t("Lưu file…"))).inner;
+            let save = ui.add_enabled(ready, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu file…")));
             if save.on_hover_text(t("Lưu kết quả ra file  (Ctrl+S)")).clicked() {
                 self.save_output(ctx);
             }

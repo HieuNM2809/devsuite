@@ -4695,7 +4695,7 @@ impl State {
                     for x in row.into_iter().map(|i| tools[i]) {
                         let (icon, name) = x.look();
                         let label = if short && x.file_group() { "" } else { name };
-                        let button = |ui: &mut egui::Ui, on: bool, what: String, why: &str| ui.add_enabled_ui(on, |ui| kit::btn(ui, p, icon, label)).inner.on_hover_text(what).on_disabled_hover_text(why).clicked();
+                        let button = |ui: &mut egui::Ui, on: bool, what: String, why: &str| ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label)).on_hover_text(what).on_disabled_hover_text(why).clicked();
                         match x {
                             Tool::Sep => kit::tb_sep(ui, p),
                             Tool::Indent => {
@@ -5154,7 +5154,7 @@ impl State {
             let small = ui.available_width() < 640.0;
             let label = |s: &'static str| if small { "" } else { s };
             room_for(ui, if small { 30.0 } else { 110.0 });
-            let pb = ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "link", label(t("Đường dẫn")))).inner.on_hover_text(t("Sao chép đường dẫn: JSONPath, JavaScript hoặc Python")).on_disabled_hover_text(why);
+            let pb = ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, "link", label(t("Đường dẫn")))).on_hover_text(t("Sao chép đường dẫn: JSONPath, JavaScript hoặc Python")).on_disabled_hover_text(why);
             egui::Popup::menu(&pb).show(|ui| {
                 for (style, label) in [(PathStyle::JsonPath, "JSONPath"), (PathStyle::Js, "JavaScript"), (PathStyle::Python, "Python")] {
                     let s = path_styled(doc, &sel, style, "data");
@@ -5164,11 +5164,11 @@ impl State {
                 }
             });
             room_for(ui, if small { 30.0 } else { 90.0 });
-            if ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "copy", label(t("Giá trị")))).inner.on_hover_text(t("Sao chép giá trị")).on_disabled_hover_text(why).clicked() {
+            if ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, "copy", label(t("Giá trị")))).on_hover_text(t("Sao chép giá trị")).on_disabled_hover_text(why).clicked() {
                 copy_req = Some((sel.clone(), Some(ind)));
             }
             room_for(ui, 30.0);
-            if ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "edit", "")).inner.on_hover_text(t("Hiện trong ô soạn thảo")).on_disabled_hover_text(why).clicked() {
+            if ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, "edit", "")).on_hover_text(t("Hiện trong ô soạn thảo")).on_disabled_hover_text(why).clicked() {
                 show_req = Some(sel.clone());
             }
             let room = ui.available_size_before_wrap().x - 2.0;

@@ -1225,11 +1225,11 @@ impl State {
                 if ui.add(kit::primary(label, p).min_size(Vec2::new(110.0, 30.0))).on_hover_text(t("Phím Space")).clicked() {
                     self.sw.toggle(Instant::now());
                 }
-                if ui.add_enabled_ui(self.sw.running(), |ui| kit::btn(ui, p, "pin", t("Ghi vòng"))).inner.on_hover_text(t("Phím L")).clicked() {
+                if ui.add_enabled(self.sw.running(), |ui: &mut egui::Ui| kit::btn(ui, p, "pin", t("Ghi vòng"))).on_hover_text(t("Phím L")).clicked() {
                     self.lap(Instant::now());
                 }
                 let label = if self.confirm_reset.is_some() { t("Bấm lần nữa để xoá") } else { t("Đặt lại") };
-                if ui.add_enabled_ui(!self.sw.running() && !el.is_zero(), |ui| kit::btn(ui, p, "refresh", label)).inner.on_hover_text(t("Phím R (khi đã tạm dừng)")).on_disabled_hover_text(t("Phím R (khi đã tạm dừng)")).clicked() {
+                if ui.add_enabled(!self.sw.running() && !el.is_zero(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", label)).on_hover_text(t("Phím R (khi đã tạm dừng)")).on_disabled_hover_text(t("Phím R (khi đã tạm dừng)")).clicked() {
                     self.reset_sw(&ctx);
                 }
             });
@@ -1388,7 +1388,7 @@ impl State {
                     }
                 }
                 ui.add_space(6.0);
-                if ui.add_enabled_ui(parsed.is_some(), |ui| kit::btn(ui, p, "save", t("Lưu làm mẫu"))).inner.on_hover_text(t("Lưu nhãn và thời lượng đang gõ thành một mẫu")).clicked() {
+                if ui.add_enabled(parsed.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu làm mẫu"))).on_hover_text(t("Lưu nhãn và thời lượng đang gõ thành một mẫu")).clicked() {
                     let (label, len) = (self.new_label.clone(), self.new_len.clone());
                     if add_preset(&mut self.s.presets, &label, &len) {
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã lưu mẫu"));
@@ -1646,7 +1646,7 @@ impl State {
                 if kit::btn(ui, p, "arrow-right", t("Bỏ qua")).on_hover_text(t("Sang phần tiếp theo, không tính phiên này (phím S)")).clicked() {
                     self.skip_phase();
                 }
-                if ui.add_enabled_ui(!el.is_zero() || self.pomo.set_done > 0 || self.pomo.phase != Phase::Work, |ui| kit::btn(ui, p, "refresh", t("Đặt lại"))).inner.on_hover_text(t("Về phiên tập trung đầu tiên")).clicked() {
+                if ui.add_enabled(!el.is_zero() || self.pomo.set_done > 0 || self.pomo.phase != Phase::Work, |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", t("Đặt lại"))).on_hover_text(t("Về phiên tập trung đầu tiên")).clicked() {
                     self.pomo = Pomo::default();
                 }
             });

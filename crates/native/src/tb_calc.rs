@@ -3239,7 +3239,7 @@ impl State {
                 if ui.add_enabled_ui(ok, |ui| ui.add_sized([60.0, CONTROL_H], kit::primary("=", p))).inner.on_hover_text(t("Tính và lưu vào lịch sử (Enter)")).on_disabled_hover_text(why).clicked() {
                     commit = true;
                 }
-                let cr = ui.add_enabled_ui(ok, |ui| kit::btn(ui, p, "copy", "")).inner.on_hover_text(t("Sao chép kết quả")).on_disabled_hover_text(t("Chưa có kết quả để sao chép"));
+                let cr = ui.add_enabled(ok, |ui: &mut egui::Ui| kit::btn(ui, p, "copy", "")).on_hover_text(t("Sao chép kết quả")).on_disabled_hover_text(t("Chưa có kết quả để sao chép"));
                 if cr.clicked() {
                     if let Some(Ok(v)) = &self.result {
                         // Full precision: "1.536 KB", not the "1.54 KB" shown.
@@ -3249,7 +3249,7 @@ impl State {
                         }
                     }
                 }
-                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "close", "")).inner.on_hover_text(t("Xoá (Esc)")).on_disabled_hover_text(t("Ô nhập đang trống")).clicked() {
+                if ui.add_enabled(!self.input.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "close", "")).on_hover_text(t("Xoá (Esc)")).on_disabled_hover_text(t("Ô nhập đang trống")).clicked() {
                     clear = true;
                 }
             });

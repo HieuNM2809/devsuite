@@ -2318,7 +2318,7 @@ impl VietkeyTab {
                 let r = field(ui, &mut self.new_app, 150.0, "app.exe");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let name = app_name(&self.new_app);
-                let add = ui.add_enabled_ui(name.is_some(), |ui| crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ tên tệp .exe của ứng dụng trước."))).inner;
+                let add = ui.add_enabled(name.is_some(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ tên tệp .exe của ứng dụng trước.")));
                 if let Some(a) = name.filter(|_| add.clicked() || enter) {
                     if !c.excluded.contains(&a) {
                         c.excluded.push(a);
@@ -2652,7 +2652,7 @@ impl VietkeyTab {
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let empty = self.new_key.trim().is_empty();
-                let pressed = ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "plus", add).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ từ tắt trước."))).inner.clicked();
+                let pressed = ui.add_enabled(!empty, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "plus", add).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ từ tắt trước."))).clicked();
                 if (pressed || enter) && !empty {
                     let k = self.new_key.trim().to_string();
                     let v = self.new_val.clone();
