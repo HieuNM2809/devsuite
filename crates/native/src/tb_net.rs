@@ -2026,18 +2026,58 @@ fn field(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::
     )
 }
 
-/// The width `kit::btn` gives a button with an icon and `label`.
-fn btn_w(ui: &egui::Ui, label: &str) -> f32 {
+/// The width `kit::btn` gives a button with an icon and `label` (may be empty).
+pub(crate) fn btn_w(ui: &egui::Ui, label: &str) -> f32 {
+    if label.is_empty() {
+        return 30.0;
+    }
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), Color32::WHITE).size().x);
     tw + 15.0 + 7.0 + 24.0
 }
 
-/// In a `horizontal_wrapped` header: starts a new row when the right-aligned buttons that follow
-/// (`need` px) would not fit, so they do not slide over the title and badges.
-fn wrap_if_narrow(ui: &mut egui::Ui, need: f32) {
-    if ui.available_width() < need {
-        ui.end_row();
-    }
+/// A row for 30 px controls (wrapping or not). A plain `horizontal` row is 26 px tall, so the
+/// labels before the first button sat 2 px above the labels on the buttons.
+pub(crate) fn bar_row<R>(ui: &mut egui::Ui, wrap: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 30.0);
+    let inner = |ui: &mut egui::Ui| {
+        ui.spacing_mut().interact_size.y = h;
+        add(ui)
+    };
+    let r = if wrap { ui.horizontal_wrapped(inner).inner } else { ui.horizontal(inner).inner };
+    ui.spacing_mut().interact_size.y = h;
+    r
+}
+
+/// A 30 px place `w` wide for `add`, taken in one piece: in a wrapping row it moves to the next
+/// line as a whole when it does not fit. A child Ui made directly in such a row (`with_layout`,
+/// `add_enabled_ui`, a Frame) never moves: it is squeezed into what is left or runs off the edge.
+pub(crate) fn slot<R>(ui: &mut egui::Ui, w: f32, layout: egui::Layout, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
+    add(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout)))
+}
+
+/// Right-aligned widgets (added right to left) at the end of a row, `need` px wide: on the same
+/// line when that much is left, else at the right end of a line of their own.
+/// Not `available_width`: in a wrapping row that is the whole line, not what is left of it.
+pub(crate) fn trailing<R>(ui: &mut egui::Ui, need: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let left = ui.available_size_before_wrap().x;
+    let w = if left < need && ui.layout().main_wrap() { ui.max_rect().width() } else { left };
+    // A hair less, so rounding never makes it too wide for the line.
+    slot(ui, (w - 0.1).max(0.0), egui::Layout::right_to_left(egui::Align::Center), add)
+}
+
+/// `kit::btn` that may be disabled, safe in a wrapping row (see [`slot`]).
+pub(crate) fn btn_on(ui: &mut egui::Ui, p: &Palette, on: bool, icon: &str, label: &str) -> egui::Response {
+    let w = btn_w(ui, label);
+    slot(ui, w, egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add_enabled_ui(on, |ui| kit::btn(ui, p, icon, label)).inner)
+}
+
+/// A small tinted label; painted, so it wraps as a whole like a button.
+fn pill(ui: &mut egui::Ui, text: &str, col: Color32) {
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), col);
+    let (r, _) = ui.allocate_exact_size(g.size() + egui::vec2(14.0, 2.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 9.0, col.gamma_multiply(0.15));
+    ui.painter().galley(r.center() - g.size() / 2.0, g, col);
 }
 
 fn enter(ui: &egui::Ui, r: &egui::Response) -> bool {
@@ -2129,6 +2169,12 @@ fn net_summary(net: &Net) -> String {
         out.push_str(&format!("\n{label}: {value}"));
     }
     out
+}
+
+/// A table in a card, scrolled sideways when it is wider: two IPv6 addresses in a row stretched the
+/// card past the right edge of the page.
+fn table_scroll(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::horizontal().id_salt(("tb-net-table", id)).show(ui, add);
 }
 
 /// "Gần đây:" and a chip per recent value; returns the one clicked.
@@ -2340,7 +2386,7 @@ impl State {
 
         // Details.
         card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 title(ui, &net.cidr());
                 kit::badge(ui, p, if net.v6() { "IPv6" } else { "IPv4" });
                 let class = classify_net(&net);
@@ -2348,11 +2394,9 @@ impl State {
                     Some(c) => (c.label().to_string(), if c.is_public() { amber(p) } else { green(p) }),
                     None => (t("Nhiều loại địa chỉ").to_string(), p.fg2),
                 };
-                egui::Frame::new().fill(col.gamma_multiply(0.15)).corner_radius(9).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
-                    ui.label(RichText::new(label).size(11.5).color(col));
-                });
-                wrap_if_narrow(ui, 3.0 * 24.0 + 3.0 * ui.spacing().item_spacing.x);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                pill(ui, &label, col);
+                let need = 3.0 * 24.0 + 3.0 * ui.spacing().item_spacing.x;
+                trailing(ui, need, |ui| {
                     for (n, icon, tip) in [(next, "arrow-down", t("Mạng kế tiếp cùng cỡ (Alt+↓)")), (prev, "arrow-up", t("Mạng liền trước cùng cỡ (Alt+↑)"))] {
                         let r = ui.add_enabled_ui(n.is_some(), |ui| kit::icon_btn(ui, p, icon, tip)).inner;
                         let r = match n {
@@ -2466,29 +2510,31 @@ impl State {
             }
             let shown = count.map(|c| c.min(MAX_SPLIT_ROWS as u128)).unwrap_or(MAX_SPLIT_ROWS as u128) as usize;
             let rows: Vec<Net> = (0..shown as u128).map(|i| net.subnet(np, i)).collect();
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 ui.label(RichText::new(info).size(12.5).color(p.fg2));
-                wrap_if_narrow(ui, btn_w(ui, t("Sao chép danh sách")) + 4.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let need = btn_w(ui, t("Sao chép danh sách")) + 4.0;
+                trailing(ui, need, |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, rows.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
                     }
                 });
             });
-            egui::Grid::new("tb-net-split").striped(true).num_columns(3).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
-                for h in ["#", t("Mạng"), t("Dải host")] {
-                    ui.label(RichText::new(h).size(12.0).color(p.fg3));
-                }
-                ui.end_row();
-                for (i, n) in rows.iter().enumerate() {
-                    ui.label(RichText::new((i + 1).to_string()).size(12.0).color(p.fg3));
-                    let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
-                    if c.clicked() {
-                        copy(ctx, n.cidr());
+            table_scroll(ui, "split", |ui| {
+                egui::Grid::new("tb-net-split").striped(true).num_columns(3).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                    for h in ["#", t("Mạng"), t("Dải host")] {
+                        ui.label(RichText::new(h).size(12.0).color(p.fg3));
                     }
-                    ui.label(RichText::new(format!("{} – {}", n.first_host(), n.last_host())).monospace().color(p.fg2));
                     ui.end_row();
-                }
+                    for (i, n) in rows.iter().enumerate() {
+                        ui.label(RichText::new((i + 1).to_string()).size(12.0).color(p.fg3));
+                        let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
+                        if c.clicked() {
+                            copy(ctx, n.cidr());
+                        }
+                        ui.label(RichText::new(format!("{} – {}", n.first_host(), n.last_host())).monospace().color(p.fg2));
+                        ui.end_row();
+                    }
+                });
             });
             if let Some(c) = count {
                 if c > shown as u128 {
@@ -2520,35 +2566,37 @@ impl State {
             let used: u128 = plan.iter().map(|x| x.2.total().unwrap_or(0)).fold(0u128, |a, b| a.saturating_add(b));
             let free = net.total().map(|all| all.saturating_sub(used));
             let rows_text = || plan.iter().map(|(i, n, s)| format!("{}\t{n}\t{}\t{} – {}", i + 1, s.cidr(), s.first_host(), s.last_host())).collect::<Vec<_>>().join("\n");
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 let info = match free {
                     Some(f) => tf(format!("{} mạng con, còn trống {} địa chỉ", plan.len(), group_digits(f))),
                     None => tf(format!("{} mạng con", plan.len())),
                 };
                 ui.label(RichText::new(info).size(12.5).color(p.fg2));
-                wrap_if_narrow(ui, btn_w(ui, t("Sao chép bảng")) + 4.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let need = btn_w(ui, t("Sao chép bảng")) + 4.0;
+                trailing(ui, need, |ui| {
                     if kit::btn(ui, p, "table", t("Sao chép bảng")).on_hover_text(t("Sao chép dạng bảng (TSV), dán được vào Excel")).clicked() {
                         copy(ctx, rows_text());
                     }
                 });
             });
-            egui::Grid::new("tb-net-vlsm").striped(true).num_columns(4).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
-                for h in ["#", t("Cần"), t("Mạng"), t("Dải host")] {
-                    ui.label(RichText::new(h).size(12.0).color(p.fg3));
-                }
-                ui.end_row();
-                for (i, n, s) in &plan {
-                    ui.label(RichText::new((i + 1).to_string()).size(12.0).color(p.fg3));
-                    let room = fmt_count(s.hosts(), s.host_bits());
-                    ui.label(RichText::new(group_digits(*n)).size(12.0).color(p.fg2)).on_hover_text(tf(format!("Dùng được {room} host")));
-                    let c = ui.add(egui::Label::new(RichText::new(s.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
-                    if c.clicked() {
-                        copy(ctx, s.cidr());
+            table_scroll(ui, "vlsm", |ui| {
+                egui::Grid::new("tb-net-vlsm").striped(true).num_columns(4).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                    for h in ["#", t("Cần"), t("Mạng"), t("Dải host")] {
+                        ui.label(RichText::new(h).size(12.0).color(p.fg3));
                     }
-                    ui.label(RichText::new(format!("{} – {}", s.first_host(), s.last_host())).monospace().color(p.fg2));
                     ui.end_row();
-                }
+                    for (i, n, s) in &plan {
+                        ui.label(RichText::new((i + 1).to_string()).size(12.0).color(p.fg3));
+                        let room = fmt_count(s.hosts(), s.host_bits());
+                        ui.label(RichText::new(group_digits(*n)).size(12.0).color(p.fg2)).on_hover_text(tf(format!("Dùng được {room} host")));
+                        let c = ui.add(egui::Label::new(RichText::new(s.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
+                        if c.clicked() {
+                            copy(ctx, s.cidr());
+                        }
+                        ui.label(RichText::new(format!("{} – {}", s.first_host(), s.last_host())).monospace().color(p.fg2));
+                        ui.end_row();
+                    }
+                });
             });
             if !net.v6() {
                 hint(ui, p, t("Mỗi mạng IPv4 cộng thêm địa chỉ mạng và broadcast rồi làm tròn lên lũy thừa của 2; mạng lớn được cấp trước để không lệch ranh giới."));
@@ -2571,11 +2619,11 @@ impl State {
         let total = address_total(&blocks, v6);
         let mut pick: Option<String> = None;
         card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 title(ui, t("Khoảng địa chỉ"));
                 kit::badge(ui, p, if v6 { "IPv6" } else { "IPv4" });
-                wrap_if_narrow(ui, btn_w(ui, t("Sao chép danh sách")) + 4.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let need = btn_w(ui, t("Sao chép danh sách")) + 4.0;
+                trailing(ui, need, |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, blocks.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
                     }
@@ -2589,15 +2637,17 @@ impl State {
             };
             kv(ui, p, t("Số địa chỉ"), &count, None);
             hint(ui, p, &tf(format!("Cần {} khối CIDR để phủ đúng khoảng này. Bấm một khối để xem chi tiết.", blocks.len())));
-            egui::Grid::new("tb-net-range").striped(true).num_columns(2).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
-                for n in &blocks {
-                    let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để xem chi tiết"));
-                    if c.clicked() {
-                        pick = Some(n.cidr());
+            table_scroll(ui, "range", |ui| {
+                egui::Grid::new("tb-net-range").striped(true).num_columns(2).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                    for n in &blocks {
+                        let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để xem chi tiết"));
+                        if c.clicked() {
+                            pick = Some(n.cidr());
+                        }
+                        ui.label(RichText::new(fmt_count(n.total(), n.host_bits())).size(12.0).color(p.fg2));
+                        ui.end_row();
                     }
-                    ui.label(RichText::new(fmt_count(n.total(), n.host_bits())).size(12.0).color(p.fg2));
-                    ui.end_row();
-                }
+                });
             });
         });
         if let Some(c) = pick {
@@ -2678,7 +2728,7 @@ impl State {
         };
         let mut open_cidr: Option<String> = None;
         card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 title(ui, &r.host);
                 ui.label(RichText::new(format!("{:.1} ms", r.ms)).size(11.5).color(p.fg3));
                 if !r.addrs.is_empty() {
@@ -2687,8 +2737,8 @@ impl State {
                     kit::badge(ui, p, &format!("AAAA {}", r.addrs.len() - v4));
                 }
                 if !r.addrs.is_empty() {
-                    wrap_if_narrow(ui, btn_w(ui, t("Sao chép tất cả")) + 4.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let need = btn_w(ui, t("Sao chép tất cả")) + 4.0;
+                    trailing(ui, need, |ui| {
                         if kit::btn(ui, p, "copy", t("Sao chép tất cả")).clicked() {
                             copy(ctx, r.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join("\n"));
                         }
@@ -2758,12 +2808,14 @@ impl State {
             }
         }
         card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            // The two columns share the width: a column in a wrapping row never moves to the next
+            // line, so in a narrow pane the second one ran off the right edge.
+            let col_w = ((ui.available_width() - 8.0) / 2.0).clamp(80.0, 320.0);
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(t("Máy chủ")).size(12.0).color(p.fg2));
-                    let w = (ui.available_width()).clamp(160.0, 280.0);
-                    let r = field(ui, &mut self.s.port_host, "example.com  ·  10.0.0.5", w);
+                    let r = field(ui, &mut self.s.port_host, "example.com  ·  10.0.0.5", col_w);
                     if self.focus_once {
                         r.request_focus();
                     }
@@ -2773,14 +2825,13 @@ impl State {
                 });
                 ui.vertical(|ui| {
                     ui.label(RichText::new(t("Cổng")).size(12.0).color(p.fg2));
-                    let w = (ui.available_width()).clamp(160.0, 320.0);
-                    let r = field(ui, &mut self.s.ports, "80, 443, 8000-8010", w);
+                    let r = field(ui, &mut self.s.ports, "80, 443, 8000-8010", col_w);
                     if enter(ui, &r) && !running {
                         self.start_port_check(ctx);
                     }
                 });
             });
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 ui.label(RichText::new(t("Chờ tối đa")).size(12.0).color(p.fg2));
                 kit::seg(ui, p, &mut self.s.timeout_ms, &[(300, "0,3 s"), (1000, "1 s"), (3000, "3 s")]);
@@ -2858,10 +2909,10 @@ impl State {
                 let what = if cancelled { t("Đã dừng") } else { t("Xong") };
                 ui.label(RichText::new(tf(format!("{what}: {done} / {} cổng trong {:.1} s", rows.len(), elapsed.as_secs_f32()))).size(12.0).color(p.fg3));
             }
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 ui.checkbox(&mut self.s.open_only, t("Chỉ hiện cổng mở"));
-                wrap_if_narrow(ui, btn_w(ui, t("Sao chép bảng")) + btn_w(ui, t("Sao chép cổng mở")) + 12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let need = btn_w(ui, t("Sao chép bảng")) + btn_w(ui, t("Sao chép cổng mở")) + 12.0;
+                trailing(ui, need, |ui| {
                     if done > 0 && kit::btn(ui, p, "table", t("Sao chép bảng")).on_hover_text(t("Sao chép toàn bộ kết quả dạng bảng (TSV), dán được vào Excel")).clicked() {
                         copy(ctx, ports_tsv(&host, ip, &rows, cancelled));
                     }
@@ -2907,10 +2958,10 @@ impl State {
 
     fn merge_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 title(ui, t("Danh sách mạng"));
-                wrap_if_narrow(ui, 30.0 + btn_w(ui, t("Ví dụ")) + btn_w(ui, t("Hoàn tác")) + 16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let need = 30.0 + btn_w(ui, t("Ví dụ")) + btn_w(ui, t("Hoàn tác")) + 16.0;
+                trailing(ui, need, |ui| {
                     if !self.s.merge.is_empty() && kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá danh sách")).clicked() {
                         self.merge_undo = Some(std::mem::take(&mut self.s.merge));
                     }
@@ -2992,14 +3043,14 @@ impl State {
             return;
         }
         card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 title(ui, t("Sau khi gộp"));
                 ui.label(RichText::new(tf(format!("{} khối → {} khối", nets.len(), merged.len()))).size(12.0).color(p.fg3));
                 if excluded > 0 {
                     ui.label(RichText::new(tf(format!("(đã trừ {excluded} khối)"))).size(12.0).color(amber(p)));
                 }
-                wrap_if_narrow(ui, btn_w(ui, t("Sao chép danh sách")) + btn_w(ui, t("Thay danh sách")) + 12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let need = btn_w(ui, t("Sao chép danh sách")) + btn_w(ui, t("Thay danh sách")) + 12.0;
+                trailing(ui, need, |ui| {
                     if kit::btn(ui, p, "copy", t("Sao chép danh sách")).clicked() {
                         copy(ctx, merged.iter().map(|n| n.cidr()).collect::<Vec<_>>().join("\n"));
                     }
@@ -3010,20 +3061,22 @@ impl State {
                     }
                 });
             });
-            egui::Grid::new("tb-net-merge").striped(true).num_columns(3).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
-                for h in [t("Mạng"), t("Số địa chỉ"), t("Dải")] {
-                    ui.label(RichText::new(h).size(12.0).color(p.fg3));
-                }
-                ui.end_row();
-                for n in merged.iter().take(MAX_SPLIT_ROWS) {
-                    let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
-                    if c.clicked() {
-                        copy(ctx, n.cidr());
+            table_scroll(ui, "merge", |ui| {
+                egui::Grid::new("tb-net-merge").striped(true).num_columns(3).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                    for h in [t("Mạng"), t("Số địa chỉ"), t("Dải")] {
+                        ui.label(RichText::new(h).size(12.0).color(p.fg3));
                     }
-                    ui.label(RichText::new(fmt_count(n.total(), n.host_bits())).size(12.0).color(p.fg2));
-                    ui.label(RichText::new(format!("{} – {}", n.network(), n.last())).monospace().color(p.fg2));
                     ui.end_row();
-                }
+                    for n in merged.iter().take(MAX_SPLIT_ROWS) {
+                        let c = ui.add(egui::Label::new(RichText::new(n.cidr()).monospace()).sense(egui::Sense::click())).on_hover_text(t("Bấm để sao chép"));
+                        if c.clicked() {
+                            copy(ctx, n.cidr());
+                        }
+                        ui.label(RichText::new(fmt_count(n.total(), n.host_bits())).size(12.0).color(p.fg2));
+                        ui.label(RichText::new(format!("{} – {}", n.network(), n.last())).monospace().color(p.fg2));
+                        ui.end_row();
+                    }
+                });
             });
             if merged.len() > MAX_SPLIT_ROWS {
                 hint(ui, p, &tf(format!("Hiện {MAX_SPLIT_ROWS} khối đầu, còn {} khối nữa.", merged.len() - MAX_SPLIT_ROWS)));
@@ -3104,7 +3157,7 @@ impl State {
         let mut go_port = false;
         let has_host = !u.host.is_empty();
         card(ui, p, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 title(ui, t("Các phần"));
                 let mut need = 4.0;
                 if has_host {
@@ -3113,8 +3166,7 @@ impl State {
                 if clean.is_some() {
                     need += btn_w(ui, t("Link sạch")) + 8.0;
                 }
-                wrap_if_narrow(ui, need);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                trailing(ui, need, |ui| {
                     if has_host {
                         go_port = kit::btn(ui, p, "zap", t("Kiểm tra cổng…")).on_hover_text(t("Điền sẵn sang thẻ Kiểm tra cổng; chỉ chạy khi bạn bấm Kiểm tra")).clicked();
                         go_dns = kit::btn(ui, p, "search", t("Tra DNS")).on_hover_text(t("Phân giải tên máy này qua DNS (gửi truy vấn ra mạng)")).clicked();
@@ -3180,7 +3232,7 @@ impl State {
     // ----- HTTP status codes -----
 
     fn http_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
-        ui.horizontal(|ui| {
+        bar_row(ui, false, |ui| {
             crate::icons::show(ui, "search", 15.0, p.fg3);
             let w = (ui.available_width() - 40.0).max(120.0);
             let r = field(ui, &mut self.s.http_q, t("404, 5xx, timeout, redirect, quyền…"), w);
@@ -3246,7 +3298,7 @@ impl State {
         if self.local.is_none() && self.local_rx.is_none() {
             self.load_local(ctx);
         }
-        ui.horizontal(|ui| {
+        bar_row(ui, false, |ui| {
             title(ui, t("Card mạng của máy này"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add_enabled_ui(self.local_rx.is_none(), |ui| kit::btn(ui, p, "refresh", t("Làm mới"))).inner.clicked() && self.local_rx.is_none() {
@@ -3309,8 +3361,8 @@ impl State {
                                 if let Ok(ipa) = ip.parse::<IpAddr>() {
                                     ui.label(RichText::new(classify(ipa).label()).size(11.5).color(p.fg3));
                                 }
-                                wrap_if_narrow(ui, 2.0 * 24.0 + 2.0 * ui.spacing().item_spacing.x);
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let need = 2.0 * 24.0 + 2.0 * ui.spacing().item_spacing.x;
+                                trailing(ui, need, |ui| {
                                     if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                                         copy(ctx, ip.clone());
                                     }
