@@ -8288,6 +8288,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("{}/{} mục đã xong", "{}/{} items done"),
             ("Chỉ hiện các thẻ dùng nhiều nhất", "Show only the most used tags"),
             ("Hiện tất cả thẻ", "Show all tags"),
+            ("Một bộ gõ tiếng Việt khác đang chạy", "Another Vietnamese input method is running"),
+            ("Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần: hãy thoát bộ gõ kia (chuột phải biểu tượng của nó ở khay → Thoát).", "Two at once would add every mark twice: quit the other one (right-click its tray icon → Exit)."),
+            ("Gõ Việt sẽ tự chạy ngay sau đó.", "Gõ Việt will then start on its own."),
+            ("Gõ tên tệp .exe của ứng dụng trước.", "Type the app's .exe name first."),
+            ("Gõ phím thô theo kiểu gõ đang chọn (Telex hoặc VNI): kết quả hiện ngay, gồm cả gõ tắt — không cần bộ gõ chạy.", "Type raw keys in the chosen input method (Telex or VNI): the result shows at once, abbreviations included — the input method need not be running."),
+            ("Sửa trong ô nhiều dòng (chữ ký, địa chỉ…). Mỗi chỗ xuống dòng được gõ bằng phím Enter: ứng dụng chat có thể gửi tin ngay.", "Edit in a box of several lines (signature, address…). Each line break is typed with the Enter key: a chat app may send the message at once."),
         ])
     })
 }
