@@ -654,7 +654,9 @@ enum Row<'a> {
 
 impl PaletteUi {
     pub fn new(open: bool) -> Self {
-        Self { open, ..Default::default() }
+        // Test switch DEVSUITE_NATIVE_PALETTE=<query>: opens on that query ("1": empty).
+        let q = std::env::var("DEVSUITE_NATIVE_PALETTE").ok().filter(|q| open && q != "1").unwrap_or_default();
+        Self { open, q, ..Default::default() }
     }
 
     fn remember(&mut self, id: &str) {
@@ -867,8 +869,15 @@ impl PaletteUi {
                     .shadow(egui::epaint::Shadow { offset: [0, 16], blur: 48, spread: 0, color: egui::Color32::from_black_alpha(if p.dark { 130 } else { 50 }) })
                     .show(ui, |ui| {
                         ui.set_width(w);
-                        egui::Frame::new().fill(p.bg).corner_radius(egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                        // The parts touch: the default gap left a strip under the search field and
+                        // spread the rows past ROW_H, which the page keys count with.
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        egui::Frame::new().fill(p.bg).corner_radius(egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(14, 7)).show(ui, |ui| {
+                            // The row starts as tall as the field, so the icon is centred on it.
+                            ui.spacing_mut().interact_size.y = 30.0;
                             ui.horizontal(|ui| {
+                                // The query starts where the titles below do (14 + 16 + 10 = 6 + 34).
+                                ui.spacing_mut().item_spacing.x = 10.0;
                                 // ">" (commands only) shows as a command icon.
                                 icons::show(ui, if scope(&self.q).0 { "command" } else { "search" }, 16.0, p.fg3);
                                 let r = ui.add(
@@ -877,7 +886,9 @@ impl PaletteUi {
                                         .frame(egui::Frame::NONE)
                                         // Tab, arrows and Esc act on the list, not on the keyboard focus.
                                         .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
-                                        .hint_text(crate::i18n::t("Tìm công cụ, kết nối, request, thư mục, lệnh…"))
+                                        .hint_text(RichText::new(crate::i18n::t("Tìm công cụ, kết nối, request, thư mục, lệnh…")).size(15.0))
+                                        .min_size(egui::vec2(0.0, 30.0))
+                                        .align(egui::Align2::LEFT_CENTER)
                                         .font(egui::FontId::proportional(15.0))
                                         .desired_width(f32::INFINITY),
                                 );
@@ -892,7 +903,8 @@ impl PaletteUi {
                                 }
                             });
                         });
-                        ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+                        ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top() + 0.5, Stroke::new(1.0, p.border));
+                        ui.add_space(1.0);
                         egui::ScrollArea::vertical().id_salt("devsuite-palette-list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                             ui.add_space(4.0);
                             if n == 0 {
@@ -955,7 +967,8 @@ impl PaletteUi {
                             ui.add_space(4.0);
                         });
                         // Footer: keys and count.
-                        ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+                        ui.painter().hline(ui.min_rect().x_range(), ui.cursor().top() + 0.5, Stroke::new(1.0, p.border));
+                        ui.add_space(1.0);
                         egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
                             // The count first, from the right; the key hints take what is left and
                             // are cut (not pushed past the edge) when the window is narrow.

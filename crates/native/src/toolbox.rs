@@ -16,6 +16,44 @@ const LIST_W: f32 = 236.0;
 const LIST_ICONS_W: f32 = 52.0;
 const FOLD_BELOW: f32 = 760.0;
 
+/// The toolbox's colour for icons and marks: a lighter teal on dark themes, where `ACCENT` on its
+/// own tint is too dim to read.
+fn accent(p: &Palette) -> Color32 {
+    if p.dark { Color32::from_rgb(45, 212, 191) } else { ACCENT }
+}
+
+/// The list button of the header: the new (folded, peek) from whether the list shows as icons and
+/// whether the window is too narrow for both the list and a page. In a narrow window the list
+/// opens for now only (`peek`): the saved choice would change nothing on screen.
+fn toggle_list(folded: bool, icons: bool, narrow: bool) -> (bool, bool) {
+    match (icons, narrow) {
+        (true, true) => (folded, true),
+        (true, false) => (false, false),
+        (false, true) => (folded, false),
+        (false, false) => (true, false),
+    }
+}
+
+/// The icon at the right end of a search box `rect`: a magnifier, or an × that clears the text.
+/// Gives whether it was cleared.
+fn search_icon(ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, id: egui::Id, filter: &mut String) -> bool {
+    let r = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, rect.center().y), Vec2::splat(22.0));
+    if filter.is_empty() {
+        crate::icons::paint(ui, r, "search", 15.0, p.fg3);
+        return false;
+    }
+    let x = ui.interact(r, id.with("clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t("Xoá tìm kiếm"));
+    if x.hovered() {
+        ui.painter().rect_filled(r, 5.0, p.bg3);
+    }
+    crate::icons::paint(ui, r, "x", 14.0, if x.hovered() { p.fg } else { p.fg2 });
+    kit::focus_ring(ui, p, &x, r, 5.0);
+    if x.clicked() {
+        filter.clear();
+    }
+    x.clicked()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Group {
     Dev,
@@ -267,6 +305,7 @@ fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool) -> e
     ui.painter().text(egui::pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
     let nc = if on { p.accent } else if count == 0 { kit::mix(p.fg3, p.bg, 0.4) } else { p.fg3 };
     ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, n, small, nc);
+    kit::focus_ring(ui, p, &resp, rect, 13.0);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -424,6 +463,8 @@ pub struct Toolbox {
     group: Option<Group>,
     /// The list is folded to icons this frame, so the overview shows its own search box.
     list_icons: bool,
+    /// Scroll the open page's row into view: it was opened from elsewhere than the list.
+    reveal: bool,
 }
 
 impl Toolbox {
@@ -452,6 +493,7 @@ impl Toolbox {
         for (pg, show) in back {
             self.pop_in(pg);
             if show {
+                self.reveal = true;
                 self.select(pg);
             }
         }
@@ -512,6 +554,7 @@ impl Toolbox {
             popped: pages_from_ids(&saved.popped, Page::ALL.len()),
             group: saved.group.as_deref().and_then(Group::from_id),
             list_icons: false,
+            reveal: page.is_some(),
         }
     }
 
@@ -588,20 +631,23 @@ impl Toolbox {
                 i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F),
             )
         });
-        if prev {
-            self.select(self.step(-1));
-        } else if next {
-            self.select(self.step(1));
+        if prev || next {
+            self.select(self.step(if next { 1 } else { -1 }));
+            self.reveal = true;
         }
         if find {
             self.focus_filter = true;
             // The overview has its own box when the list is folded: no need to unfold it.
-            self.peek = self.page.is_some() || !self.list_icons;
+            if self.page.is_some() && self.list_icons {
+                self.peek = true;
+            }
         }
 
         let page = self.page;
         let (mut fold_click, mut home_click, mut pop_click) = (false, false, false);
         let popped_now = page.is_some_and(|pg| self.popped.contains(&pg));
+        // No gap under the header: a strip of the window's colour showed between its line and the page.
+        let gap_y = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         kit::app_header(ui, p, "zap", t("Tiện ích"), ACCENT, |ui| {
             ui.label(RichText::new("›").size(15.0).color(p.fg3));
             match page {
@@ -621,7 +667,7 @@ impl Toolbox {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let tip = if self.folded { t("Hiện danh sách tiện ích") } else { t("Thu gọn danh sách tiện ích") };
+                let tip = if self.list_icons { t("Hiện danh sách tiện ích") } else { t("Thu gọn danh sách tiện ích") };
                 if kit::btn(ui, p, "menu", "").on_hover_text(tip).clicked() {
                     fold_click = true;
                 }
@@ -633,10 +679,15 @@ impl Toolbox {
                 }
             });
         });
+        ui.spacing_mut().item_spacing.y = gap_y;
+        let narrow = ui.available_width() < FOLD_BELOW;
         if fold_click {
-            self.folded = !self.folded;
-            self.peek = false;
-            self.save();
+            let before = self.folded;
+            (self.folded, self.peek) = toggle_list(self.folded, self.list_icons, narrow);
+            self.reveal = true;
+            if before != self.folded {
+                self.save();
+            }
         }
         if home_click {
             self.go_home();
@@ -645,13 +696,14 @@ impl Toolbox {
             self.pop_out(pg);
         }
 
-        let icons_only = (self.folded || ui.available_width() < FOLD_BELOW) && !self.peek;
+        let icons_only = (self.folded || narrow) && !self.peek;
         self.list_icons = icons_only;
         let w = if icons_only { LIST_ICONS_W } else { LIST_W };
         egui::Panel::left("toolbox-list")
             .resizable(false)
             .exact_size(w)
-            .frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 8, right: 8, top: 10, bottom: 8 }))
+            // Only the panel's own separator line: a frame stroke doubled it, and the header's line.
+            .frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 8, top: 10, bottom: 8 }))
             .show(ui, |ui| self.list_ui(ui, p, icons_only));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| match self.page {
             Some(page) if self.popped.contains(&page) => self.popped_ui(ui, p, page),
@@ -678,7 +730,7 @@ impl Toolbox {
                     ui.vertical_centered(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                         ui.painter().rect_filled(r, 10.0, kit::mix(p.bg2, ACCENT, if p.dark { 0.24 } else { 0.14 }));
-                        crate::icons::paint(ui, r, pg.icon(), 22.0, ACCENT);
+                        crate::icons::paint(ui, r, pg.icon(), 22.0, accent(p));
                         ui.add_space(10.0);
                         let page = pg.name();
                         ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("{page} đang mở trong cửa sổ riêng"))).size(13.5).strong().color(p.fg)).wrap());
@@ -766,8 +818,12 @@ impl Toolbox {
         };
         let resp = ui.add_sized(
             [ui.available_width(), 30.0],
-            egui::TextEdit::singleline(&mut self.filter).id(search_id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin::symmetric(8, 7)),
+            egui::TextEdit::singleline(&mut self.filter).id(search_id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin { left: 8, right: 28, top: 7, bottom: 7 }),
         );
+        if search_icon(ui, p, resp.rect, search_id, &mut self.filter) {
+            self.cursor = 0;
+            self.focus_filter = true;
+        }
         if self.focus_filter {
             resp.request_focus();
             self.focus_filter = false;
@@ -802,7 +858,7 @@ impl Toolbox {
         ui.add_space(6.0);
 
         let searching = !self.filter.trim().is_empty();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("toolbox-list-rows").auto_shrink([false, false]).show(ui, |ui| {
             if shown.is_empty() {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
@@ -847,7 +903,8 @@ impl Toolbox {
                 ui.label(RichText::new(crate::i18n::tf(format!("TÌM THẤY {n}"))).size(10.5).strong().color(p.fg3));
                 ui.add_space(2.0);
                 for pg in shown.iter().copied() {
-                    self.list_row(ui, p, pg, hi == Some(pg));
+                    let resp = self.list_row(ui, p, pg, hi == Some(pg));
+                    self.reveal_row(&resp, pg);
                 }
             }
             for g in Group::ALL.into_iter().filter(|_| !searching) {
@@ -859,7 +916,8 @@ impl Toolbox {
                 ui.label(RichText::new(g.name()).size(10.5).strong().color(p.fg3));
                 ui.add_space(2.0);
                 for pg in pages {
-                    self.list_row(ui, p, pg, hi == Some(pg));
+                    let resp = self.list_row(ui, p, pg, hi == Some(pg));
+                    self.reveal_row(&resp, pg);
                 }
             }
             ui.add_space(10.0);
@@ -869,7 +927,7 @@ impl Toolbox {
     }
 
     /// A full row with its pin star; opens the page or toggles the pin.
-    fn list_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool) {
+    fn list_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool) -> egui::Response {
         let (resp, star) = self.row(ui, p, pg, hi);
         if hi && self.scroll_cursor {
             resp.scroll_to_me(None);
@@ -881,54 +939,65 @@ impl Toolbox {
             self.select(pg);
         }
         self.pin_menu(&resp, pg);
+        resp
+    }
+
+    /// Scrolls the open page's row into view when the page was opened from elsewhere (not for the
+    /// copies in the pinned section: the row in its group tells where it is).
+    fn reveal_row(&mut self, resp: &egui::Response, pg: Page) {
+        if self.reveal && self.page == Some(pg) {
+            resp.scroll_to_me(None);
+            self.reveal = false;
+        }
     }
 
     /// The folded list: a search button, pinned pages, then every page by group, as icons.
     fn icons_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("toolbox-list-icons").auto_shrink([false, false]).show(ui, |ui| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
             let (h, _) = kit::anim(ui, &resp);
             ui.painter().rect_filled(rect, 7.0, kit::mix(p.panel, p.bg3, h));
             crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(17.0)), "search", 17.0, kit::mix(p.fg2, p.fg, h));
+            kit::focus_ring(ui, p, &resp, rect, 7.0);
             if resp.on_hover_text(t("Tìm tiện ích (Ctrl+Shift+F)")).clicked() {
                 // The overview has its own search box; a page needs the full list.
                 self.peek = self.page.is_some();
                 self.focus_filter = true;
             }
-            self.icons_sep(ui, p);
             if !self.pinned.is_empty() {
+                self.icons_sep(ui, p);
                 for pg in self.pinned.clone() {
                     self.icon_row(ui, p, pg);
                 }
-                self.icons_sep(ui, p);
             }
             for g in Group::ALL {
                 let pages: Vec<Page> = Page::ALL.iter().copied().filter(|pg| pg.group() == g).collect();
                 if pages.is_empty() {
                     continue;
                 }
-                for pg in pages {
-                    self.icon_row(ui, p, pg);
-                }
                 self.icons_sep(ui, p);
+                for pg in pages {
+                    let resp = self.icon_row(ui, p, pg);
+                    self.reveal_row(&resp, pg);
+                }
             }
         });
     }
 
     fn icons_sep(&self, ui: &mut egui::Ui, p: &Palette) {
-        ui.add_space(2.0);
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range().shrink(6.0), y, Stroke::new(1.0, p.border));
         ui.add_space(5.0);
     }
 
-    fn icon_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page) {
+    fn icon_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
         let on = Some(pg) == self.page;
         let (h, _) = kit::anim(ui, &resp);
         let fill = if on { kit::mix(p.bg2, ACCENT, 0.16) } else { kit::mix(p.panel, p.bg3, h) };
         ui.painter().rect_filled(rect, 7.0, fill);
-        crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)), pg.icon(), 18.0, if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) });
+        crate::icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(18.0)), pg.icon(), 18.0, if on { accent(p) } else { kit::mix(p.fg2, p.fg, h) });
+        kit::focus_ring(ui, p, &resp, rect, 7.0);
         let pinned = self.pinned.contains(&pg);
         let mut tip = if pinned { format!("{}  ★\n{}", pg.name(), pg.desc()) } else { format!("{}\n{}", pg.name(), pg.desc()) };
         if self.popped.contains(&pg) {
@@ -939,6 +1008,7 @@ impl Toolbox {
             self.select(pg);
         }
         self.pin_menu(&resp, pg);
+        resp
     }
 
     /// A page row: icon, name and one line of description; the open page has an accent bar, the
@@ -960,9 +1030,10 @@ impl Toolbox {
             ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.0, kit::mix(p.border, ACCENT, 0.7)), egui::StrokeKind::Inside);
         }
         if on {
-            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 9.0), Vec2::new(3.0, rect.height() - 18.0)), 2.0, ACCENT);
+            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 9.0), Vec2::new(3.0, rect.height() - 18.0)), 2.0, accent(p));
         }
-        let icon_c = if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) };
+        kit::focus_ring(ui, p, &resp, rect, 7.0);
+        let icon_c = if on { accent(p) } else { kit::mix(p.fg2, p.fg, h) };
         crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(18.0)), pg.icon(), 18.0, icon_c);
         let pinned = self.pinned.contains(&pg);
         let x = rect.left() + 38.0;
@@ -994,11 +1065,12 @@ impl Toolbox {
         let (h, _) = kit::anim(ui, &resp);
         let fill = if on { kit::mix(p.bg2, ACCENT, if p.dark { 0.22 } else { 0.12 }) } else { kit::mix(p.panel, p.bg3, h) };
         ui.painter().rect_filled(rect, 7.0, fill);
-        let icon_c = if on { ACCENT } else { kit::mix(p.fg2, p.fg, h) };
+        let icon_c = if on { accent(p) } else { kit::mix(p.fg2, p.fg, h) };
         crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(16.0)), pg.icon(), 16.0, icon_c);
         let x = rect.left() + 38.0;
         let name = kit::elide(ui, pg.name(), rect.right() - x - 6.0, 12.5);
         ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.5), p.fg2);
+        kit::focus_ring(ui, p, &resp, rect, 7.0);
         resp.on_hover_text(pg.desc())
     }
 
@@ -1025,7 +1097,10 @@ impl Toolbox {
         let resp = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.filter).id(id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin { left: 8, right: 28, top: 7, bottom: 7 }));
         let resp = resp.on_hover_text(t("Tìm tiện ích (Ctrl+Shift+F)"));
         // The right margin keeps typed text clear of the icon.
-        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(resp.rect.right() - 15.0, resp.rect.center().y), Vec2::splat(15.0)), "search", 15.0, p.fg3);
+        if search_icon(ui, p, resp.rect, id, &mut self.filter) {
+            self.cursor = 0;
+            self.focus_filter = true;
+        }
         if self.focus_filter {
             resp.request_focus();
             self.focus_filter = false;
@@ -1142,6 +1217,7 @@ impl Toolbox {
             });
         });
         if let Some(pg) = open {
+            self.reveal = true;
             self.select(pg);
         }
     }
@@ -1155,13 +1231,15 @@ impl Toolbox {
         let avail = ui.available_width();
         let cols = card_cols(avail, MIN_W, GAP);
         let card_w = (avail - GAP * (cols as f32 - 1.0)) / cols as f32;
+        // The layout adds its own spacing under each row: left out, so rows are as far apart as columns.
+        let below = (GAP - ui.spacing().item_spacing.y).max(0.0);
         for chunk in pages.chunks(cols) {
             let (row, _) = ui.allocate_exact_size(Vec2::new(avail, CARD_H), Sense::hover());
             for (k, pg) in chunk.iter().copied().enumerate() {
                 let r = egui::Rect::from_min_size(row.min + Vec2::new(k as f32 * (card_w + GAP), 0.0), Vec2::new(card_w, CARD_H));
                 let resp = self.card(ui, p, pg, r, salt);
                 if hi == Some(pg) {
-                    ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(r, 10.0, Stroke::new(1.5, accent(p)), egui::StrokeKind::Inside);
                     if std::mem::take(&mut self.scroll_cursor) {
                         resp.scroll_to_me(None);
                     }
@@ -1171,34 +1249,40 @@ impl Toolbox {
                 }
                 self.pin_menu(&resp, pg);
             }
-            ui.add_space(GAP);
+            ui.add_space(below);
         }
     }
 
     fn card(&self, ui: &mut egui::Ui, p: &Palette, pg: Page, r: egui::Rect, salt: &str) -> egui::Response {
+        const NAME_H: f32 = 20.0;
         let resp = ui.interact(r, ui.scope_id().with(("toolbox-card", salt, pg.id())), Sense::click());
         let (h, d) = kit::anim(ui, &resp);
         let r = r.translate(Vec2::new(0.0, d));
         ui.painter().rect(r, 10.0, kit::mix(p.bg2, p.bg3, h), Stroke::new(1.0, kit::mix(p.border, ACCENT, h * 0.7)), egui::StrokeKind::Inside);
         let ic = egui::Rect::from_center_size(egui::pos2(r.left() + 32.0, r.center().y), Vec2::splat(36.0));
         ui.painter().rect_filled(ic, 9.0, kit::mix(p.bg2, ACCENT, if p.dark { 0.24 } else { 0.14 }));
-        crate::icons::paint(ui, ic, pg.icon(), 18.0, ACCENT);
+        crate::icons::paint(ui, ic, pg.icon(), 18.0, accent(p));
         let x = r.left() + 62.0;
-        let tw = (r.right() - x - 26.0).max(10.0);
+        let pinned = self.pinned.contains(&pg);
+        let popped = self.popped.contains(&pg);
+        // The name ends before the marks in the corner (two when pinned and popped out).
+        let tw = (r.right() - x - if pinned && popped { 44.0 } else { 26.0 }).max(10.0);
         let name = kit::elide(ui, pg.name(), tw, 13.5);
-        ui.painter().text(egui::pos2(x, r.top() + 20.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.5, crate::theme::bold()), p.fg);
         let mut job = egui::text::LayoutJob::simple(pg.desc().to_string(), egui::FontId::proportional(11.5), p.fg3, (r.right() - x - 12.0).max(10.0));
         job.wrap.max_rows = 2;
         // A cut description ends in "…" instead of stopping mid-word.
         job.wrap.overflow_character = Some('…');
         let galley = ui.painter().layout_job(job);
-        ui.painter().galley(egui::pos2(x, r.top() + 31.0), galley, p.fg3);
-        let pinned = self.pinned.contains(&pg);
+        // The name and the one or two lines under it are centred together, level with the icon.
+        let y = r.center().y - (NAME_H + galley.size().y) / 2.0;
+        ui.painter().text(egui::pos2(x, y + NAME_H / 2.0 - 1.0), egui::Align2::LEFT_CENTER, name, egui::FontId::new(13.5, crate::theme::bold()), p.fg);
+        ui.painter().galley(egui::pos2(x, y + NAME_H), galley, p.fg3);
+        kit::focus_ring(ui, p, &resp, r, 10.0);
         if pinned {
             crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(r.right() - 14.0, r.top() + 16.0), Vec2::splat(14.0)), "star", 13.0, star_color(p));
         }
         let mut tip = format!("{}\n{}", pg.name(), pg.desc());
-        if self.popped.contains(&pg) {
+        if popped {
             // Opening it shows where its window is; the mark says so before the click.
             let cx = r.right() - if pinned { 32.0 } else { 14.0 };
             crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(cx, r.top() + 16.0), Vec2::splat(14.0)), "external", 12.0, p.fg3);
@@ -1351,6 +1435,22 @@ mod tests {
         // Stepping with no match falls back to every page.
         tb.page = None;
         assert_eq!(tb.step(1), search("", &[])[0]);
+    }
+
+    #[test]
+    fn list_button_always_changes_what_shows() {
+        for folded in [false, true] {
+            for narrow in [false, true] {
+                for peek in [false, true] {
+                    let icons = |f: bool, pk: bool| (f || narrow) && !pk;
+                    let was = icons(folded, peek);
+                    let (f, pk) = toggle_list(folded, was, narrow);
+                    assert_eq!(icons(f, pk), !was, "folded={folded} narrow={narrow} peek={peek}");
+                    // A narrow window never changes the saved choice.
+                    assert!(!narrow || f == folded);
+                }
+            }
+        }
     }
 
     #[test]
