@@ -34,6 +34,8 @@ const PREVIEW_BYTES: usize = 120_000;
 const MAX_CELL_DRAW: usize = 200;
 const ROW_H: f32 = 26.0;
 const HEAD_H: f32 = 30.0;
+/// The height of the controls in the bars.
+const CTRL_H: f32 = 30.0;
 const MAX_UNDO: usize = 200;
 const MAX_RECENT: usize = 8;
 /// Rows per INSERT statement when batching.
@@ -1645,6 +1647,55 @@ fn short(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
 }
 
+/// `short` on one line (↵ for a line break): for names and values shown in a row of widgets, which
+/// a header with a line break would make two lines tall.
+fn short_line(s: &str, n: usize) -> String {
+    short(&cell_text(s), n)
+}
+
+/// The width of `s` in the 13 px UI font, and of a `kit::btn` with an icon and that label.
+fn text_w(ui: &egui::Ui, s: &str) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), FontId::proportional(13.0), Color32::WHITE).size().x)
+}
+fn btn_w(ui: &egui::Ui, label: &str) -> f32 {
+    if label.is_empty() { CTRL_H } else { text_w(ui, label) + 46.0 }
+}
+
+/// The width of a row of widgets this wide, `gap` apart.
+fn row_w(widths: &[f32], gap: f32) -> f32 {
+    widths.iter().sum::<f32>() + gap * widths.len().saturating_sub(1) as f32
+}
+
+/// Ends the line of a wrapping bar; the next one is `CTRL_H` tall, so a label or a check box that
+/// comes first in it is centred with the taller controls after it.
+fn new_line(ui: &mut egui::Ui) {
+    ui.end_row();
+    ui.set_row_height(CTRL_H);
+}
+
+/// Before a group `need` px wide in a wrapping bar: a separator, or a new line when the group does
+/// not fit after it (a group split anywhere left separators dangling at the line ends).
+fn sep_or_line(ui: &mut egui::Ui, p: &Palette, need: f32) {
+    if ui.available_size_before_wrap().x >= 13.0 + ui.spacing().item_spacing.x + need {
+        kit::tb_sep(ui, p);
+    } else {
+        new_line(ui);
+    }
+}
+
+/// Where column `c` ends up when column `from` moves to `to`.
+pub fn moved_col(c: usize, from: usize, to: usize) -> usize {
+    if c == from {
+        to
+    } else if from < c && c <= to {
+        c - 1
+    } else if to <= c && c < from {
+        c + 1
+    } else {
+        c
+    }
+}
+
 /// Column widths guessed from the header and the first 300 rows.
 fn auto_widths(t: &Table) -> Vec<f32> {
     (0..t.cols())
@@ -1808,6 +1859,8 @@ enum Op {
     DelRows(Vec<(usize, Option<usize>, Vec<String>)>),
     InsCol { at: usize },
     DelCol { at: usize, header: String, data: Vec<String>, width: f32 },
+    /// A column moved from one place to another.
+    MoveCol { from: usize, to: usize },
     /// Several ops done in this order as one step.
     Batch(Vec<Op>),
 }
@@ -1878,6 +1931,8 @@ enum Act {
     DelRow,
     InsCol(usize),
     DelCol(usize),
+    /// Column and where it goes.
+    MoveCol(usize, usize),
     ClearCell,
     CopySel,
     Paste,
@@ -2196,16 +2251,18 @@ impl State {
         let in_enc = self.in_enc;
         self.load_job = Some(spawn(ctx, "csv-load", move || {
             let t0 = Instant::now();
-            let err = |e: String| (Some(path.clone()), e);
-            let meta = std::fs::metadata(&path).map_err(|e| err(e.to_string()))?;
+            // Only a file that is gone leaves the recent list: one locked by another program, or on
+            // a drive that is offline for now, is still there later.
+            let err = |e: std::io::Error| ((e.kind() == std::io::ErrorKind::NotFound).then(|| path.clone()), e.to_string());
+            let meta = std::fs::metadata(&path).map_err(err)?;
             if !meta.is_file() {
-                return Err(err(t("Đây không phải là file").to_string()));
+                return Err((Some(path.clone()), t("Đây không phải là file").to_string()));
             }
             if meta.len() > MAX_FILE {
                 // Too big is not missing: no path, so the file stays in the recent list.
                 return Err((None, tf(format!("File quá lớn ({}); giới hạn là {}.", fmt_size(meta.len()), fmt_size(MAX_FILE)))));
             }
-            let bytes = std::fs::read(&path).map_err(|e| err(e.to_string()))?;
+            let bytes = std::fs::read(&path).map_err(err)?;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // A UTF-16 or legacy code page file is written back as UTF-8, with a BOM so Excel still
             // reads it right (UTF-8 without one would garble every accented letter in Excel).
@@ -2236,6 +2293,11 @@ impl State {
 
     /// Runs `p`, after asking first when it would drop unsaved edits.
     fn guard(&mut self, ctx: &egui::Context, p: Pending) {
+        // A cell still being typed in is an edit too: counted before asking, or opening or closing
+        // a table would drop it without a word.
+        if self.edit.is_some() {
+            self.commit_edit();
+        }
         let ask = match &p {
             Pending::DelCol(..) => true,
             _ => self.dirty,
@@ -2382,7 +2444,10 @@ impl State {
         self.name = name;
         self.path = Some(d.path);
         self.delim = d.delim;
-        self.src = if d.text.len() <= SRC_MAX { d.text.to_string() } else { String::new() };
+        // Text typed in the source box and not loaded yet is kept; otherwise the box follows the file.
+        if self.src.is_empty() || self.raw.as_ref().is_some_and(|r| strip_bom(r) == self.src) {
+            self.src = if d.text.len() <= SRC_MAX { d.text.to_string() } else { String::new() };
+        }
         self.raw = Some(d.text);
         self.enc = if self.src_bom { "UTF-8 BOM" } else { "UTF-8" };
         self.clean_len = d.undo_len;
@@ -2710,6 +2775,46 @@ impl State {
         (header, data, width)
     }
 
+    /// Moves a column; the cursor, the sort and the filtered column go with their columns.
+    fn move_col_raw(&mut self, from: usize, to: usize) {
+        let last = from.max(to);
+        let t = self.tbl();
+        let h = t.headers.remove(from);
+        t.headers.insert(to, h);
+        for row in t.rows.iter_mut() {
+            if row.len() <= last {
+                row.resize(last + 1, String::new());
+            }
+            let v = row.remove(from);
+            row.insert(to, v);
+        }
+        if last < self.widths.len() {
+            let w = self.widths.remove(from);
+            self.widths.insert(to, w);
+        }
+        if last < self.stats.len() {
+            let s = self.stats.remove(from);
+            self.stats.insert(to, s);
+        }
+        for spec in std::iter::once(&mut self.spec).chain(self.applied.as_mut()) {
+            spec.sort = spec.sort.map(|(c, d)| (moved_col(c, from, to), d));
+            spec.col = spec.col.map(|c| moved_col(c, from, to));
+        }
+        self.sel = self.sel.map(|(r, c)| (r, moved_col(c, from, to)));
+        self.anchor = None;
+        self.rev += 1;
+    }
+
+    fn move_col(&mut self, from: usize, to: usize) {
+        let cols = self.table.cols();
+        if from >= cols || to >= cols || from == to {
+            return;
+        }
+        self.commit_edit();
+        self.move_col_raw(from, to);
+        self.push(Op::MoveCol { from, to });
+    }
+
     fn begin_edit(&mut self, initial: Option<String>) {
         let Some((r, c)) = self.sel else { return };
         if c >= self.table.cols() || r >= self.table.rows.len() {
@@ -2803,6 +2908,10 @@ impl State {
                 let r = self.sel.map_or(0, |s| s.0);
                 self.select(r, at);
                 Op::InsCol { at }
+            }
+            Op::MoveCol { from, to } => {
+                self.move_col_raw(to, from);
+                Op::MoveCol { from: to, to: from }
             }
             Op::Batch(v) => {
                 // Done first to last, so taken back last to first; the inverse redoes them in order.
@@ -3242,7 +3351,7 @@ impl State {
         }
         let font = FontId::proportional(13.0);
         let hfont = FontId::new(13.0, crate::theme::semibold());
-        let head = self.table.headers[c].clone();
+        let head = cell_text(&self.table.headers[c]).into_owned();
         let cells: Vec<String> = self.view.iter().take(500).map(|&r| cell_text(self.table.cell(r as usize, c)).into_owned()).collect();
         let w = ui.fonts_mut(|f| {
             let mut m = f.layout_no_wrap(head, hfont, Color32::WHITE).size().x + 34.0;
@@ -3302,6 +3411,7 @@ impl State {
                 Act::DelRow => self.delete_row(&ctx),
                 Act::InsCol(at) => self.insert_col(at),
                 Act::DelCol(c) => self.delete_col(&ctx, c),
+                Act::MoveCol(c, to) => self.move_col(c, to),
                 Act::ClearCell => self.clear_sel(),
                 Act::CopySel => self.copy_sel(&ctx),
                 Act::FillDown => self.fill_down_toast(&ctx),
@@ -3571,10 +3681,61 @@ impl State {
 
     // ----- drawing -----
 
+    /// Screenshot runs only: `DEVSUITE_TABLE_SHOT` fills the page with made-up rows and opens one
+    /// state: grid, block, filter, nomatch, replace, edit, source, stats, csv, json, md, sql, html.
+    fn shot_setup(&mut self) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
+                return;
+            }
+            let Ok(what) = std::env::var("DEVSUITE_TABLE_SHOT") else { return };
+            let mut s = String::from("id,name,city,joined,score,\"note\nfrom import\",active\n");
+            for i in 1..=80 {
+                let city = ["Hà Nội", "Đà Nẵng", "\"Cần Thơ, VN\"", "Huế"][i % 4];
+                let note = ["", "gọi lại tuần sau", "đã gửi hợp đồng qua email, chờ khách ký và gửi lại bản gốc trước cuối tháng"][i % 3];
+                let _ = writeln!(s, "{i},Khách hàng {i},{city},2024-{:02}-{:02},{}.5,{note},{}", i % 12 + 1, i % 28 + 1, i * 7 % 100, i % 2 == 0);
+            }
+            let raw = Arc::new(s);
+            let table = Table::from_records(parse_records(&raw, b','), true);
+            self.set_table(table, "khach-hang.csv".into(), None, Some(raw), b',', 3);
+            self.enc = "UTF-8";
+            self.select(3, 1);
+            self.opts.fmt = match what.as_str() {
+                "json" => Fmt::Json,
+                "md" => Fmt::Markdown,
+                "sql" => Fmt::Sql,
+                "html" => Fmt::Html,
+                _ => Fmt::Csv,
+            };
+            match what.as_str() {
+                "block" => {
+                    self.anchor = Some((9, 4));
+                    self.set_cell_raw(0, 1, "Đã sửa".into());
+                    self.dirty = true;
+                }
+                "filter" => {
+                    self.spec = Spec { query: ">50".into(), col: Some(4), sort: Some((4, true)) };
+                }
+                "nomatch" => self.spec.query = "không có".into(),
+                "replace" => {
+                    self.spec.query = "khách".into();
+                    self.show_replace = true;
+                }
+                "edit" => self.begin_edit(None),
+                "source" => self.tab = Tab::Source,
+                "stats" => self.tab = Tab::Stats,
+                "csv" | "json" | "md" | "sql" | "html" => self.tab = Tab::Export,
+                _ => {}
+            }
+        });
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         show_load_problems(&ctx);
+        self.shot_setup();
         self.pump(&ctx);
         self.inputs(&ctx, now);
         self.jobs(&ctx, now);
@@ -3587,13 +3748,18 @@ impl State {
             egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.0;
+                // Bars: every control (combo boxes, check boxes) as tall as the buttons, so the first
+                // one of a line does not sit higher than the rest.
+                let h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, CTRL_H);
                 self.top_bar(ui, p, &ctx);
                 self.sub_bar(ui, p, &ctx, now);
+                ui.spacing_mut().interact_size.y = h;
                 let body = ui.available_rect_before_wrap();
                 self.body(ui, p, &ctx);
                 if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
                     let r = body.shrink(4.0);
-                    ui.painter().rect(r, 10.0, kit::accent_bg(p), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+                    // Nearly opaque: the table under it made the text unreadable.
+                    ui.painter().rect(r, 10.0, kit::mix(p.bg, p.accent, 0.1).gamma_multiply(0.95), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
                     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả file CSV / TSV vào đây để mở"), FontId::proportional(15.0), p.fg);
                 }
             });
@@ -3614,7 +3780,20 @@ impl State {
             if self.tab != before {
                 self.commit_edit();
             }
-            ui.add_space(6.0);
+            // The file buttons stay on one line: under the tabs when they do not fit beside them.
+            let mut need = vec![btn_w(ui, t("Mở file")), btn_w(ui, t("Dán")), 24.0];
+            if !self.recent.is_empty() {
+                need.push(CTRL_H);
+            }
+            if self.has_data() {
+                let save = if self.save_job.is_some() { t("Đang lưu…") } else { t("Lưu") };
+                need.extend([btn_w(ui, save), btn_w(ui, t("Lưu thành…")), btn_w(ui, t("Đóng"))]);
+            }
+            if ui.available_size_before_wrap().x >= 6.0 + row_w(&need, 6.0) {
+                ui.add_space(6.0);
+            } else {
+                new_line(ui);
+            }
             if kit::btn(ui, p, "folder", t("Mở file")).on_hover_text(t("Mở file CSV / TSV  (Ctrl+O)")).clicked() {
                 self.pick(ctx);
             }
@@ -3679,44 +3858,58 @@ impl State {
     }
 
     fn grid_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
+        const FCOL_W: f32 = 130.0;
+        let mut filter_w = 260.0;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let w = (ui.available_width() * 0.4).clamp(140.0, 260.0);
+            // The box takes what the rest of its line leaves (icon, column, separator, check box).
+            let header_w = text_w(ui, t("Dòng đầu là tiêu đề")) + 32.0;
+            let w = (ui.available_width() - row_w(&[24.0, FCOL_W + 16.0, 13.0, header_w], 6.0) - 6.0).clamp(140.0, 260.0);
+            filter_w = w;
+            let cond = parse_cond(&self.spec.query).is_some();
+            let cond_w = if cond { text_w(ui, t("Điều kiện")) + 12.0 } else { 0.0 };
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.spec.query)
                     .id(filter_id())
                     .hint_text(t("Lọc dòng…  (Ctrl+F)"))
                     .desired_width(w)
-                    .min_size(egui::vec2(0.0, 30.0))
+                    .margin(egui::Margin { left: 8, right: (32.0 + cond_w).min(100.0) as i8, top: 4, bottom: 4 })
+                    .min_size(egui::vec2(0.0, CTRL_H))
                     .align(egui::Align2::LEFT_CENTER),
             );
             let r = r.on_hover_text(t(FILTER_HELP));
             if r.changed() {
                 self.spec_at = now;
             }
-            if parse_cond(&self.spec.query).is_some() {
-                kit::badge(ui, p, t("Điều kiện")).on_hover_text(t(FILTER_HELP));
-            }
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) && !self.spec.query.is_empty() {
                 self.spec.query.clear();
                 self.spec_at = -1.0;
             }
-            if !self.spec.query.is_empty() && kit::icon_btn(ui, p, "x", t("Bỏ lọc")).clicked() {
-                self.spec.query.clear();
-                self.spec_at = -1.0;
+            // Inside the box, so the controls after it do not jump while typing.
+            if !self.spec.query.is_empty() {
+                let inner = r.rect.shrink2(egui::vec2(4.0, 0.0));
+                let mut over = ui.new_child(egui::UiBuilder::new().id_salt("tbt-fclear").max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                over.spacing_mut().item_spacing.x = 4.0;
+                if kit::icon_btn(&mut over, p, "x", t("Bỏ lọc")).clicked() {
+                    self.spec.query.clear();
+                    self.spec_at = -1.0;
+                }
+                if cond {
+                    kit::badge(&mut over, p, t("Điều kiện")).on_hover_text(t(FILTER_HELP));
+                }
             }
             if kit::icon_btn_on(ui, p, "swap", t("Tìm và thay thế  (Ctrl+H)"), self.show_replace).clicked() {
                 self.show_replace = !self.show_replace;
             }
             let mut col = self.spec.col;
             let label = match col {
-                Some(c) => self.table.headers.get(c).map_or_else(|| t("Mọi cột").to_string(), |h| short(h, 18)),
+                Some(c) => self.table.headers.get(c).map_or_else(|| t("Mọi cột").to_string(), |h| short_line(h, 14)),
                 None => t("Mọi cột").to_string(),
             };
-            egui::ComboBox::from_id_salt("tbt-fcol").width(130.0).height(360.0).selected_text(label).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("tbt-fcol").width(FCOL_W).height(360.0).selected_text(label).show_ui(ui, |ui| {
                 ui.selectable_value(&mut col, None, t("Mọi cột"));
                 for (c, h) in self.table.headers.iter().enumerate() {
-                    ui.selectable_value(&mut col, Some(c), short(h, 40));
+                    ui.selectable_value(&mut col, Some(c), short_line(h, 40));
                 }
             });
             if col != self.spec.col {
@@ -3728,7 +3921,13 @@ impl State {
             if ui.checkbox(&mut hdr, t("Dòng đầu là tiêu đề")).on_hover_text(t("Dùng dòng đầu tiên làm tên cột")).changed() {
                 self.toggle_header();
             }
-            kit::tb_sep(ui, p);
+            // The edit buttons form one group: after the filter when there is room, else on a line of
+            // their own; on a narrow one with short labels (the tooltips say the rest).
+            let full = [t("Dòng"), t("Cột"), t("Dọn dữ liệu"), t("Xoá dòng"), t("Xoá cột"), t("Hoàn tác"), t("Làm lại")];
+            let full_w = row_w(&full.map(|l| btn_w(ui, l)), 6.0);
+            let tight = full_w > ui.available_width();
+            sep_or_line(ui, p, full_w);
+            let [_, _, _, l_row, l_col, l_undo, l_redo] = if tight { [full[0], full[1], full[2], full[0], full[1], "", ""] } else { full };
             if kit::btn(ui, p, "plus", t("Dòng")).on_hover_text(t("Thêm dòng dưới ô đang chọn")).clicked() {
                 self.insert_row(true);
             }
@@ -3750,42 +3949,42 @@ impl State {
                 self.clean(ctx, what);
             }
             let has_sel = self.sel.is_some();
-            let del_row = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", t("Xoá dòng"))).inner;
+            let del_row = ui.add_enabled_ui(has_sel, |ui| kit::btn(ui, p, "trash", l_row)).inner;
             if del_row.on_hover_text(t("Xoá dòng đang chọn (mọi dòng của vùng chọn)")).on_disabled_hover_text(t("Chọn một ô trước")).clicked() {
                 self.delete_row(ctx);
             }
             let one_col = self.table.cols() <= 1;
-            let del_col = ui.add_enabled_ui(has_sel && !one_col, |ui| kit::btn(ui, p, "trash", t("Xoá cột"))).inner;
+            let del_col = ui.add_enabled_ui(has_sel && !one_col, |ui| kit::btn(ui, p, "trash", l_col)).inner;
             let why = if one_col { t("Bảng cần ít nhất một cột; bấm Đóng để bỏ cả bảng") } else { t("Chọn một ô trước") };
             if del_col.on_hover_text(t("Xoá cột đang chọn")).on_disabled_hover_text(why).clicked() {
                 if let Some((_, c)) = self.sel {
                     self.delete_col(ctx, c);
                 }
             }
-            let undo = ui.add_enabled_ui(!self.undo.is_empty(), |ui| kit::btn(ui, p, "history", t("Hoàn tác"))).inner;
-            if undo.on_hover_text(t("Hoàn tác thay đổi gần nhất  (Ctrl+Z)")).clicked() {
+            let undo = ui.add_enabled_ui(!self.undo.is_empty(), |ui| kit::btn(ui, p, "history", l_undo)).inner;
+            if undo.on_hover_text(t("Hoàn tác thay đổi gần nhất  (Ctrl+Z)")).on_disabled_hover_text(t("Không còn gì để hoàn tác")).clicked() {
                 self.undo_last(ctx);
             }
-            let redo = ui.add_enabled_ui(!self.redo.is_empty(), |ui| kit::btn(ui, p, "refresh", t("Làm lại"))).inner;
-            if redo.on_hover_text(t("Làm lại thay đổi vừa hoàn tác  (Ctrl+Y)")).clicked() {
+            let redo = ui.add_enabled_ui(!self.redo.is_empty(), |ui| kit::btn(ui, p, "refresh", l_redo)).inner;
+            if redo.on_hover_text(t("Làm lại thay đổi vừa hoàn tác  (Ctrl+Y)")).on_disabled_hover_text(t("Không còn gì để làm lại")).clicked() {
                 self.redo_last(ctx);
             }
         });
         if self.show_replace {
-            self.replace_bar(ui, p, ctx);
+            self.replace_bar(ui, p, ctx, filter_w);
         }
     }
 
     /// Find (the filter text) and replace in the shown rows.
-    fn replace_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+    fn replace_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, w: f32) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let w = (ui.available_width() * 0.4).clamp(140.0, 260.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.replace_with)
                     .hint_text(t("Thay bằng…"))
                     .desired_width(w)
-                    .min_size(egui::vec2(0.0, 30.0))
+                    .margin(egui::Margin::symmetric(8, 4))
+                    .min_size(egui::vec2(0.0, CTRL_H))
                     .align(egui::Align2::LEFT_CENTER),
             );
             let query = self.spec.query.trim().to_string();
@@ -3803,7 +4002,7 @@ impl State {
                 }
             }
             let scope = match self.spec.col.and_then(|c| self.table.headers.get(c)) {
-                Some(h) => tf(format!("Tìm “{}” trong cột {}", short(&query, 24), short(h, 18))),
+                Some(h) => tf(format!("Tìm “{}” trong cột {}", short(&query, 24), short_line(h, 18))),
                 None => tf(format!("Tìm “{}” trong mọi cột", short(&query, 24))),
             };
             let hint = if query.is_empty() { t("Gõ chữ cần tìm vào ô lọc phía trên").to_string() } else { scope };
@@ -3816,7 +4015,8 @@ impl State {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new(t("Phân cách")).color(p.fg2));
             kit::seg(ui, p, &mut self.in_delim, &[(InDelim::Auto, t("Tự động")), (InDelim::Comma, ","), (InDelim::Semi, ";"), (InDelim::Tab, "Tab"), (InDelim::Pipe, "|")]);
-            kit::tb_sep(ui, p);
+            let enc_w = text_w(ui, t("Bảng mã")) + 6.0 + 146.0;
+            sep_or_line(ui, p, enc_w);
             ui.label(RichText::new(t("Bảng mã")).color(p.fg2)).on_hover_text(t("Cách đọc byte của file khi mở. Tự động: UTF-8, nếu không phải thì đoán Windows-1258 (tiếng Việt) hoặc Windows-1252. File có BOM luôn đọc theo BOM."));
             let before = self.in_enc;
             egui::ComboBox::from_id_salt("tbt-enc").width(130.0).selected_text(self.in_enc.label()).show_ui(ui, |ui| {
@@ -3834,7 +4034,8 @@ impl State {
             if ui.checkbox(&mut hdr, t("Dòng đầu là tiêu đề")).changed() {
                 self.toggle_header();
             }
-            kit::tb_sep(ui, p);
+            let btns = btn_w(ui, t("Nạp vào bảng")) + 6.0 + btn_w(ui, if self.src.is_empty() { t("Dùng ví dụ") } else { t("Xoá văn bản") });
+            sep_or_line(ui, p, btns);
             if ui.add(kit::primary(t("Nạp vào bảng"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Phân tích văn bản và đưa vào bảng  (Ctrl+Enter)")).clicked() {
                 self.load_src(ctx);
             }
@@ -3851,7 +4052,8 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             kit::seg(ui, p, &mut self.opts.fmt, &[(Fmt::Csv, "CSV / TSV"), (Fmt::Json, "JSON"), (Fmt::Markdown, "Markdown"), (Fmt::Sql, "SQL INSERT"), (Fmt::Html, "HTML")]);
-            kit::tb_sep(ui, p);
+            let only_w = text_w(ui, t("Chỉ các dòng đang hiện")) + 32.0;
+            sep_or_line(ui, p, only_w);
             ui.checkbox(&mut self.opts.only_view, t("Chỉ các dòng đang hiện"))
                 .on_hover_text(t("Bật: theo bộ lọc và thứ tự sắp xếp hiện tại. Tắt: mọi dòng theo thứ tự gốc."));
         });
@@ -3918,9 +4120,10 @@ impl State {
         let mut todo: Option<Pending> = None;
         let mut pick = false;
         let mut paste = false;
+        // Scrolls: with recent files the list ran under the status bar in a low window.
+        egui::ScrollArea::vertical().id_salt("tbt-empty").auto_shrink(false).show(ui, |ui| {
         kit::empty_state(ui, p, "table", title, t("Dán CSV / TSV (Ctrl+V), kéo thả file vào đây hoặc mở file. Dấu phân cách được tự nhận ra."), |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 430.0) / 2.0).max(0.0));
+            kit::centered_row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 pick = kit::btn(ui, p, "folder", t("Mở file")).clicked();
                 paste = kit::btn(ui, p, "copy", t("Dán")).clicked();
@@ -3935,11 +4138,13 @@ impl State {
                 ui.add_space(14.0);
                 ui.label(RichText::new(t("Mở gần đây")).size(12.0).color(p.fg3));
                 for path in self.recent.iter().take(5) {
-                    if kit::flat_btn(ui, p, "file", &file_name(path)).on_hover_text(path).clicked() {
+                    let name = kit::elide_middle(ui, &file_name(path), (ui.available_width() - 40.0).min(520.0), 13.0);
+                    if kit::flat_btn(ui, p, "file", &name).on_hover_text(path).clicked() {
                         todo = Some(Pending::Open(PathBuf::from(path)));
                     }
                 }
             }
+        });
         });
         if pick {
             self.pick(ctx);
@@ -4024,10 +4229,7 @@ impl State {
         let eid = edit_id();
         let mut end_hidden_edit = false;
 
-        if n == 0 {
-            ui.add_space(4.0);
-        }
-        egui::ScrollArea::both().id_salt("tbt-grid-sa").auto_shrink(false).show_viewport(ui, |ui, vp| {
+        let out = egui::ScrollArea::both().id_salt("tbt-grid-sa").auto_shrink(false).show_viewport(ui, |ui, vp| {
             let origin = ui.max_rect().min;
             ui.set_min_size(total);
             let scr = vp.translate(origin.to_vec2());
@@ -4256,8 +4458,12 @@ impl State {
                 if sorted.is_some() {
                     room.max.x -= 16.0;
                 }
-                let tr = painter.with_clip_rect(room.intersect(clip)).text(egui::pos2(room.left(), hr.center().y), egui::Align2::LEFT_CENTER, &self.table.headers[c], hfont.clone(), p.fg);
-                if tr.width() > room.width() + 0.5 && hover.is_some_and(|h| hr.contains(h) && h.x >= scr.left() + gut) {
+                // On one line like the cells, and over its numbers when the column is right-aligned.
+                let head = cell_text(&self.table.headers[c]);
+                let altered = matches!(head, Cow::Owned(_));
+                let (hx, al) = if rights[c] { (room.right(), egui::Align2::RIGHT_CENTER) } else { (room.left(), egui::Align2::LEFT_CENTER) };
+                let tr = painter.with_clip_rect(room.intersect(clip)).text(egui::pos2(hx, hr.center().y), al, head, hfont.clone(), p.fg);
+                if (altered || tr.width() > room.width() + 0.5) && hover.is_some_and(|h| hr.contains(h) && h.x >= scr.left() + gut) {
                     tip = Some(short(&self.table.headers[c], 2000));
                 }
                 if let Some((_, desc)) = sorted {
@@ -4331,9 +4537,14 @@ impl State {
             None
         };
         if let Some(empty_msg) = empty_msg.filter(|_| n == 0) {
-            let r = ui.min_rect();
-            ui.painter().text(egui::pos2(r.center().x, r.top() + HEAD_H + 40.0), egui::Align2::CENTER_CENTER, empty_msg, FontId::proportional(13.5), p.fg2);
+            // Under the header, in the middle of what is in view (not of the whole page, whose top is
+            // the toolbar).
+            let r = out.inner_rect;
+            let w = (r.width() - 40.0).max(80.0);
+            let g = ui.fonts_mut(|f| f.layout(empty_msg.to_string(), FontId::proportional(13.5), p.fg2, w));
+            ui.painter().galley(egui::pos2(r.center().x - g.size().x / 2.0, r.top() + HEAD_H + 32.0), g, p.fg2);
         }
+        ui.painter().rect_stroke(out.inner_rect, 0.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         if end_hidden_edit && acts.is_empty() {
             self.commit_edit();
         }
@@ -4389,6 +4600,12 @@ impl State {
                 item(ui, t("Sao chép cả cột"), Act::CopyCol(c));
                 item(ui, t("Sao chép thành danh sách SQL IN (…)"), Act::CopyIn(c));
                 ui.separator();
+                if c > 0 {
+                    item(ui, t("Chuyển cột sang trái"), Act::MoveCol(c, c - 1));
+                }
+                if c + 1 < self.table.cols() {
+                    item(ui, t("Chuyển cột sang phải"), Act::MoveCol(c, c + 1));
+                }
                 item(ui, t("Chèn cột bên trái"), Act::InsCol(c));
                 item(ui, t("Chèn cột bên phải"), Act::InsCol(c + 1));
                 item(ui, t("Xoá cột"), Act::DelCol(c));
@@ -4422,7 +4639,7 @@ impl State {
                 ui.end_row();
                 for (c, s) in self.stats.iter().enumerate() {
                     let name = self.table.headers.get(c).map_or("", |h| h.as_str());
-                    if ui.link(short(name, 32)).on_hover_text(t("Tới cột này trong bảng")).clicked() {
+                    if ui.link(short_line(name, 32)).on_hover_text(t("Tới cột này trong bảng")).clicked() {
                         goto = Some(c);
                     }
                     kit::badge(ui, p, kind_label(s.kind));
@@ -4433,7 +4650,7 @@ impl State {
                         if v.is_empty() {
                             ui.label(RichText::new("—").color(p.fg3));
                         } else {
-                            ui.label(RichText::new(short(v, 28)).monospace()).on_hover_text(v.as_str());
+                            ui.label(RichText::new(short_line(v, 28)).monospace()).on_hover_text(v.as_str());
                         }
                     }
                     for v in [s.mean, s.sum] {
@@ -4446,9 +4663,9 @@ impl State {
                         Some((v, n)) => {
                             let mut tip = t("Các giá trị hay gặp (nhấp để lọc theo giá trị đầu):").to_string();
                             for (tv, tn) in &s.top {
-                                let _ = write!(tip, "\n{}  ×{}", short(tv, 60), fmt_count(*tn));
+                                let _ = write!(tip, "\n{}  ×{}", short_line(tv, 60), fmt_count(*tn));
                             }
-                            if ui.link(RichText::new(format!("{}  ×{}", short(v, 24), fmt_count(*n))).monospace()).on_hover_text(tip).clicked() {
+                            if ui.link(RichText::new(format!("{}  ×{}", short_line(v, 24), fmt_count(*n))).monospace()).on_hover_text(tip).clicked() {
                                 filter = Some((c, v.clone()));
                             }
                         }
@@ -4552,15 +4769,25 @@ impl State {
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut left = Vec::new();
         let mut right = Vec::new();
+        // The bar is 24 px: rows of the default control height (26 px, plus its margins) pushed the
+        // text to its bottom edge.
+        ui.spacing_mut().interact_size.y = 18.0;
         if self.has_data() {
             let rows = self.table.rows.len();
             left.push(tf(format!("{} dòng × {} cột", fmt_count(rows), self.table.cols())));
+            // First, so a narrow window does not cut them off.
+            if self.save_job.is_some() {
+                left.push(t("Đang lưu…").to_string());
+            }
+            if self.dirty {
+                left.push(t("● Đã sửa, chưa lưu").to_string());
+            }
             if self.view.len() != rows {
                 left.push(tf(format!("{} dòng khớp bộ lọc", fmt_count(self.view.len()))));
             }
             if let Some((r, c)) = self.sel {
                 if let Some(h) = self.table.headers.get(c) {
-                    left.push(tf(format!("Ô: dòng {}, cột {}", r + 1, short(h, 24))));
+                    left.push(tf(format!("Ô: dòng {}, cột {}", r + 1, short_line(h, 24))));
                 }
             }
             if let Some((v0, v1, c0, c1)) = self.sel_range().filter(|(v0, v1, c0, c1)| v0 != v1 || c0 != c1) {
@@ -4573,14 +4800,8 @@ impl State {
                     left.push(tf(format!("Có giá trị: {}", fmt_count(s.filled))));
                 }
             }
-            if self.save_job.is_some() {
-                left.push(t("Đang lưu…").to_string());
-            }
             if self.view_job.is_some() {
                 left.push(t("Đang lọc…").to_string());
-            }
-            if self.dirty {
-                left.push(t("● Đã sửa, chưa lưu").to_string());
             }
             // The bar is one line: on a narrow window the least useful facts are left out.
             let w = ui.available_width();
@@ -5404,5 +5625,66 @@ mod tests {
         assert_eq!(s.top.len(), TOP_VALUES);
         assert_eq!(s.top[0], ("0".to_string(), 12));
         assert_eq!(s.top.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["0", "1", "2", "3", "4"]);
+    }
+
+    #[test]
+    fn moves_a_column_with_its_sort_filter_and_cursor() {
+        let ctx = egui::Context::default();
+        assert_eq!((0..4).map(|c| moved_col(c, 0, 2)).collect::<Vec<_>>(), vec![2, 0, 1, 3]);
+        assert_eq!((0..4).map(|c| moved_col(c, 3, 1)).collect::<Vec<_>>(), vec![0, 2, 3, 1]);
+        let mut s = state_with("a,b,c\n1,2,3\n4,5,6\n");
+        s.spec = Spec { sort: Some((0, false)), col: Some(1), ..Default::default() };
+        s.applied = Some(s.spec.clone());
+        s.select(1, 0);
+        s.widths = vec![50.0, 60.0, 70.0];
+        s.move_col(0, 1);
+        assert_eq!(s.table.headers, vec!["b", "a", "c"]);
+        assert_eq!(s.table.rows, vec![vec!["2", "1", "3"], vec!["5", "4", "6"]]);
+        assert_eq!((s.spec.sort, s.spec.col, s.sel), (Some((1, false)), Some(0), Some((1, 1))));
+        assert!(s.applied.as_ref() == Some(&s.spec), "the view stays valid");
+        assert_eq!(s.widths, vec![60.0, 50.0, 70.0]);
+        s.move_col(2, 3);
+        assert_eq!(s.undo.len(), 1, "past the last column: nothing to do");
+        s.undo_last(&ctx);
+        assert_eq!(s.table.headers, vec!["a", "b", "c"]);
+        assert_eq!(s.table.rows[1], vec!["4", "5", "6"]);
+        assert!(!s.dirty);
+        s.redo_last(&ctx);
+        assert_eq!(s.table.headers, vec!["b", "a", "c"]);
+        assert!(s.dirty);
+    }
+
+    #[test]
+    fn asks_before_dropping_a_cell_still_being_edited() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a\n1\n");
+        s.select(0, 0);
+        s.begin_edit(Some("typed".into()));
+        s.guard(&ctx, Pending::Clear);
+        assert!(s.pending.is_some());
+        assert_eq!(s.table.rows[0][0], "typed");
+    }
+
+    #[test]
+    fn saving_keeps_source_text_not_loaded_yet() {
+        let ctx = egui::Context::default();
+        let done = |s: &State| SaveDone { path: PathBuf::from("x.csv"), text: Arc::new("a\n2\n".to_string()), delim: b',', rev: s.rev, undo_len: s.undo.len() };
+        let mut s = State::with_saved(Saved::default());
+        s.set_table(tbl("a\n1\n"), "t".into(), None, Some(Arc::new("a\n1\n".to_string())), b',', 0);
+        let (g, d) = (s.gen, done(&s));
+        s.saved_table(&ctx, g, d);
+        assert_eq!(s.src, "a\n2\n");
+        s.src = "new,text".into();
+        let d = done(&s);
+        s.saved_table(&ctx, g, d);
+        assert_eq!(s.src, "new,text");
+    }
+
+    #[test]
+    fn labels_stay_on_one_line() {
+        assert_eq!(short_line("a\r\nb", 10), "a↵b");
+        assert_eq!(short_line("abcdef", 3), "abc…");
+        assert_eq!(row_w(&[10.0, 20.0, 30.0], 6.0), 72.0);
+        assert_eq!(row_w(&[], 6.0), 0.0);
     }
 }
