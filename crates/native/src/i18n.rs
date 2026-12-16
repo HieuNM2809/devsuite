@@ -8329,6 +8329,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Về các ngày trong tháng", "Back to the days of the month"),
             ("Tháng {m}", "Month {m}"),
             ("ÂL {lm}", "Lunar {lm}"),
+            ("Chỉ sao chép {} mục đầu trong {} mục", "Copied only the first {} of {} items"),
         ])
     })
 }
