@@ -956,7 +956,7 @@ impl Linux {
             }
             let search_id = egui::Id::NULL.with("linux-host-search");
             if self.hosts.len() > 1 || !self.search.is_empty() {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.search).id(search_id).hint_text(crate::i18n::t("Tìm… (Ctrl+F)")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.search).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(crate::i18n::t("Tìm… (Ctrl+F)")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
                 esc_clears(ui, &r, &mut self.search);
                 ui.add_space(4.0);
             }
@@ -1333,7 +1333,7 @@ impl Linux {
             ui.label(RichText::new(if e.index.is_some() { crate::i18n::t("Sửa lệnh đã lưu") } else { crate::i18n::t("Lưu lệnh") }).family(crate::theme::semibold()).size(15.0).color(p.fg));
             ui.add_space(8.0);
             ui.label(RichText::new(crate::i18n::t("Tên")).size(12.0).color(p.fg2));
-            let r = ui.add(egui::TextEdit::singleline(&mut e.name).hint_text(crate::i18n::t("Ví dụ: Dung lượng thư mục log")).desired_width(f32::INFINITY));
+            let r = ui.add(egui::TextEdit::singleline(&mut e.name).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Ví dụ: Dung lượng thư mục log")).desired_width(f32::INFINITY));
             if e.name.is_empty() && !r.has_focus() && !r.lost_focus() && ui.memory(|m| m.focused().is_none()) {
                 r.request_focus();
             }
@@ -1513,7 +1513,7 @@ impl Linux {
         let mut copy_tsv = false;
         row(ui, false, |ui| {
             let w = (ui.available_width() * 0.45).clamp(140.0, 280.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(egui::Id::NULL.with("linux-pfilter")).hint_text(crate::i18n::t("Lọc theo lệnh, người dùng, PID…")).desired_width(w));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).align(egui::Align2::LEFT_CENTER).id(egui::Id::NULL.with("linux-pfilter")).hint_text(crate::i18n::t("Lọc theo lệnh, người dùng, PID…")).desired_width(w));
             esc_clears(ui, &r, &mut self.pfilter);
             let (shown, total) = (rows.len(), self.procs.len());
             let count = ui.label(RichText::new(crate::i18n::tf(format!("{shown} / {total} tiến trình"))).size(12.0).color(p.fg3));
@@ -1577,7 +1577,7 @@ impl Linux {
         card(ui, p, |ui| {
             // The table's own default stops at 800 px: on a tall window it fills the pane instead.
             let avail = ui.available_height();
-            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true).min_scrolled_height(60.0).max_scroll_height((avail - 46.0).max(60.0));
+            let mut tb = TableBuilder::new(ui).id_salt("linux-procs").striped(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).min_scrolled_height(60.0).max_scroll_height((avail - 46.0).max(60.0));
             for c in &cols {
                 tb = tb.column(match c {
                     PCol::Pid => Column::exact(64.0),
@@ -1695,7 +1695,7 @@ impl Linux {
         let all: &[Value] = o["services"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         row(ui, true, |ui| {
             let w = (ui.available_width() * 0.34).clamp(140.0, 260.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.filter).id(egui::Id::NULL.with("linux-sfilter")).hint_text(crate::i18n::t("Lọc dịch vụ…")).desired_width(w));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.filter).align(egui::Align2::LEFT_CENTER).id(egui::Id::NULL.with("linux-sfilter")).hint_text(crate::i18n::t("Lọc dịch vụ…")).desired_width(w));
             esc_clears(ui, &r, &mut self.filter);
             // How many units each state has, so a failed one is seen without picking the filter.
             let n = |st: SvcState| all.iter().filter(|s| svc_matches(s, "", st)).count();
@@ -1722,7 +1722,7 @@ impl Linux {
         let (good_c, bad_c, warn_c) = (good(p), bad(p), warn(p));
         card(ui, p, |ui| {
             let avail = ui.available_height();
-            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true).min_scrolled_height(60.0).max_scroll_height((avail - 46.0).max(60.0));
+            let mut tb = TableBuilder::new(ui).id_salt("linux-services").striped(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).min_scrolled_height(60.0).max_scroll_height((avail - 46.0).max(60.0));
             tb = if wide { tb.column(Column::exact(230.0).clip(true)) } else { tb.column(Column::remainder().at_least(120.0).clip(true)) };
             tb = tb.column(Column::exact(80.0)).column(Column::exact(80.0));
             if wide {
@@ -1905,7 +1905,7 @@ impl Linux {
                 let w = modal_width(ctx, 460.0);
                 ui.set_width(w);
                 // One filter for both lists: by name or command.
-                ui.add(egui::TextEdit::singleline(&mut snip_q).hint_text(crate::i18n::t("Lọc lệnh đã lưu và lịch sử…")).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(&mut snip_q).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Lọc lệnh đã lưu và lịch sử…")).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
                 let q = snip_q.trim().to_lowercase();
                 egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
@@ -2243,7 +2243,7 @@ impl Linux {
         let mut toggle_wrap = false;
         let wrap_lines = !self.no_wrap;
         row(ui, false, |ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut self.log_filter).id(egui::Id::NULL.with("linux-lfilter")).hint_text(crate::i18n::t("Lọc…")).desired_width((ui.available_width() * 0.3).clamp(120.0, 240.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.log_filter).align(egui::Align2::LEFT_CENTER).id(egui::Id::NULL.with("linux-lfilter")).hint_text(crate::i18n::t("Lọc…")).desired_width((ui.available_width() * 0.3).clamp(120.0, 240.0)));
             esc_clears(ui, &r, &mut self.log_filter);
             crate::kit::seg(ui, p, &mut self.log_level, &[(0, crate::i18n::t("Tất cả")), (1, crate::i18n::t("Cảnh báo")), (2, crate::i18n::t("Lỗi"))]);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2350,10 +2350,10 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
         ui.spacing_mut().interact_size.y = 30.0;
         egui::Grid::new("linux-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
             ui.label(crate::i18n::t("Tên hiển thị"));
-            ui.add(egui::TextEdit::singleline(&mut f.name).hint_text(crate::i18n::t("tuỳ chọn")).desired_width(w));
+            ui.add(egui::TextEdit::singleline(&mut f.name).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("tuỳ chọn")).desired_width(w));
             ui.end_row();
             ui.label(crate::i18n::t("Máy chủ"));
-            let r = ui.add(egui::TextEdit::singleline(&mut f.host).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w));
+            let r = ui.add(egui::TextEdit::singleline(&mut f.host).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w));
             // A pasted "user@host:port" or whole ssh command fills user, port and key too (on
             // paste or when leaving the field, never while typing).
             let pasted = r.changed() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
@@ -2364,14 +2364,14 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             ui.end_row();
             ui.label(crate::i18n::t("Cổng"));
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut f.port).hint_text("22").desired_width(80.0f32.min(w)));
+                ui.add(egui::TextEdit::singleline(&mut f.port).align(egui::Align2::LEFT_CENTER).hint_text("22").desired_width(80.0f32.min(w)));
                 if parse_port(&f.port).is_none() {
                     ui.label(RichText::new(crate::i18n::t("Cổng phải là số từ 1 đến 65535")).size(12.0).color(bad(p)));
                 }
             });
             ui.end_row();
             ui.label(crate::i18n::t("Người dùng"));
-            ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(w));
+            ui.add(egui::TextEdit::singleline(&mut f.user).align(egui::Align2::LEFT_CENTER).desired_width(w));
             ui.end_row();
             ui.label(crate::i18n::t("Đăng nhập bằng"));
             ui.horizontal(|ui| {
@@ -2382,7 +2382,7 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             if f.key {
                 ui.label(crate::i18n::t("Tệp khoá"));
                 ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut f.key_path).hint_text("C:\\Users\\me\\.ssh\\id_ed25519").desired_width(w - 36.0));
+                    ui.add(egui::TextEdit::singleline(&mut f.key_path).align(egui::Align2::LEFT_CENTER).hint_text("C:\\Users\\me\\.ssh\\id_ed25519").desired_width(w - 36.0));
                     if crate::kit::btn(ui, p, "folder", "").on_hover_text(crate::i18n::t("Chọn file khoá…")).clicked() {
                         let mut d = rfd::FileDialog::new().set_title(crate::i18n::t("Chọn file khoá…"));
                         // ssh keeps its keys there.
@@ -2397,10 +2397,10 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
                 ui.end_row();
             }
             ui.label(if f.key { "Passphrase" } else { crate::i18n::t("Mật khẩu") });
-            ui.add(egui::TextEdit::singleline(&mut f.secret).password(true).hint_text(if f.has_secret { crate::i18n::t("đã lưu (để trống để giữ nguyên)") } else { "" }).desired_width(w));
+            ui.add(egui::TextEdit::singleline(&mut f.secret).align(egui::Align2::LEFT_CENTER).password(true).hint_text(if f.has_secret { crate::i18n::t("đã lưu (để trống để giữ nguyên)") } else { "" }).desired_width(w));
             ui.end_row();
             ui.label(crate::i18n::t("Nhóm"));
-            ui.add(egui::TextEdit::singleline(&mut f.group).hint_text(crate::i18n::t("Production / Staging (tuỳ chọn)")).desired_width(w));
+            ui.add(egui::TextEdit::singleline(&mut f.group).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Production / Staging (tuỳ chọn)")).desired_width(w));
             ui.end_row();
         });
         ui.add_space(4.0);
@@ -2884,7 +2884,7 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]], tit
                     // Mount and bar give up room to the numbers in a narrow window.
                     let w = ui.available_width();
                     let mount = d["mount"].as_str().unwrap_or("");
-                    ui.add_sized([(w * 0.25).clamp(70.0, 180.0), 20.0], egui::Label::new(RichText::new(mount).family(crate::theme::semibold())).truncate()).on_hover_text(format!("{mount}\n{}", d["fs"].as_str().unwrap_or("")));
+                    ui.add_sized([(w * 0.25).clamp(70.0, 180.0), 20.0], egui::Label::new(RichText::new(mount).family(crate::theme::semibold())).halign(egui::Align::LEFT).truncate()).on_hover_text(format!("{mount}\n{}", d["fs"].as_str().unwrap_or("")));
                     let color = if pct > 90.0 { bad(p) } else if pct > 75.0 { warn(p) } else { p.accent };
                     ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_width((w * 0.35).clamp(60.0, 420.0)).desired_height(8.0));
                     ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!(
@@ -2943,7 +2943,7 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
                 ui.label(RichText::new(crate::i18n::tf(format!("{running} đang chạy / {}", docker.len()))).size(12.0).color(p.fg3));
                 ui.add_space(8.0);
                 crate::kit::seg(ui, p, filter, &[(DockFilter::All, crate::i18n::t("Tất cả")), (DockFilter::Running, crate::i18n::t("Đang chạy")), (DockFilter::Stopped, crate::i18n::t("Đã dừng"))]);
-                let r = ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("linux-dfilter")).hint_text(crate::i18n::t("Lọc theo tên, image, ID…")).desired_width(200.0));
+                let r = ui.add(egui::TextEdit::singleline(q).align(egui::Align2::LEFT_CENTER).id(egui::Id::NULL.with("linux-dfilter")).hint_text(crate::i18n::t("Lọc theo tên, image, ID…")).desired_width(200.0));
                 esc_clears(ui, &r, q);
             });
             ui.add_space(4.0);

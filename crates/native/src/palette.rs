@@ -881,7 +881,7 @@ impl PaletteUi {
                                 // ">" (commands only) shows as a command icon.
                                 icons::show(ui, if scope(&self.q).0 { "command" } else { "search" }, 16.0, p.fg3);
                                 let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.q)
+                                    egui::TextEdit::singleline(&mut self.q).align(egui::Align2::LEFT_CENTER)
                                         .id(egui::Id::NULL.with("devsuite-palette-query"))
                                         .frame(egui::Frame::NONE)
                                         // Tab, arrows and Esc act on the list, not on the keyboard focus.

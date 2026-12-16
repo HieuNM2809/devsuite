@@ -2588,7 +2588,7 @@ impl State {
                 // The "Thêm" button's own width (as kit::btn sizes it), so it is never clipped.
                 let bw = ui.fonts_mut(|f| f.layout_no_wrap(t("Thêm").to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
                 let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_task)
+                    egui::TextEdit::singleline(&mut self.new_task).align(egui::Align2::LEFT_CENTER)
                         .id(egui::Id::NULL.with("tb-notes-newtask"))
                         .hint_text(t("Thêm việc… (Enter) — @mai, @25/12, @+3 đặt hạn; ! ưu tiên cao"))
                         .desired_width((ui.available_width() - bw - ui.spacing().item_spacing.x - 1.0).max(80.0))

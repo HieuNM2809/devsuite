@@ -3308,12 +3308,14 @@ impl Git {
     fn open_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         // Scrolls: fifteen recent repositories are taller than a small window.
         egui::ScrollArea::vertical().id_salt("git-open").auto_shrink(false).show(ui, |ui| egui::Frame::new().inner_margin(24).show(ui, |ui| {
-            ui.set_max_width(640.0);
+            // No wider than the pane: in split view the boxes and buttons ran off the right edge.
+            ui.set_max_width(ui.available_width().min(640.0));
+            let room = (ui.available_width() - 24.0).max(80.0);
             ui.label(RichText::new(crate::i18n::t("Mở repository")).family(crate::theme::semibold()).size(18.0));
             ui.add_space(8.0);
             let mut go = None;
             row30_wrapped(ui, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.open_path).hint_text("D:\\path\\to\\repo").desired_width(420.0).min_size(egui::vec2(0.0, 30.0)));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.open_path).align(egui::Align2::LEFT_CENTER).hint_text("D:\\path\\to\\repo").desired_width(room.min(420.0)).min_size(egui::vec2(0.0, 30.0)));
                 if kit::btn(ui, p, "folder", crate::i18n::t("Chọn…")).on_hover_text(crate::i18n::t("Chọn thư mục repository")).clicked() {
                     if let Some(d) = pick_dir(&self.open_path) {
                         self.open_path = d.clone();
@@ -3341,10 +3343,10 @@ impl Git {
             ui.add_space(16.0);
             ui.label(RichText::new("Clone").family(crate::theme::semibold()).size(15.0));
             ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut self.clone_url).hint_text("https://github.com/owner/repo.git").desired_width(510.0).min_size(egui::vec2(0.0, 30.0)));
+            ui.add(egui::TextEdit::singleline(&mut self.clone_url).align(egui::Align2::LEFT_CENTER).hint_text("https://github.com/owner/repo.git").desired_width(room.min(510.0)).min_size(egui::vec2(0.0, 30.0)));
             row30_wrapped(ui, |ui| {
                 ui.label(RichText::new(crate::i18n::t("vào thư mục")).color(p.fg2));
-                ui.add(egui::TextEdit::singleline(&mut self.clone_dir).desired_width(340.0).min_size(egui::vec2(0.0, 30.0)));
+                ui.add(egui::TextEdit::singleline(&mut self.clone_dir).align(egui::Align2::LEFT_CENTER).desired_width(room.min(340.0)).min_size(egui::vec2(0.0, 30.0)));
                 if kit::btn(ui, p, "folder", "").on_hover_text(crate::i18n::t("Chọn thư mục chứa bản clone")).clicked() {
                     if let Some(d) = pick_dir(&self.clone_dir) {
                         self.clone_dir = d;
@@ -3565,7 +3567,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
         row30(ui, |ui| {
             icons::show(ui, "search", 14.0, p.fg3);
             let hint = if repo.deep { crate::i18n::t("Tìm trong tiêu đề, nội dung message, tác giả, SHA…") } else { crate::i18n::t("Lọc theo tiêu đề, tác giả, SHA…") };
-            let fr = ui.add(egui::TextEdit::singleline(&mut repo.filter).hint_text(hint).desired_width((ui.available_width() * 0.4).clamp(160.0, 320.0)).min_size(egui::vec2(0.0, 30.0)));
+            let fr = ui.add(egui::TextEdit::singleline(&mut repo.filter).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width((ui.available_width() * 0.4).clamp(160.0, 320.0)).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut repo.focus_filter) {
                 fr.request_focus();
             }
@@ -5123,7 +5125,7 @@ fn composer_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ct
     row30(ui, |ui| {
         let n = repo.message.chars().count();
         let w = (ui.available_width() - 52.0).max(80.0);
-        let r = ui.add(egui::TextEdit::singleline(&mut repo.message).hint_text(if prefs.conventional { "feat(scope): …" } else { crate::i18n::t("Tóm tắt commit") }).id(egui::Id::NULL.with(("git-commit-summary", &repo.path))).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+        let r = ui.add(egui::TextEdit::singleline(&mut repo.message).align(egui::Align2::LEFT_CENTER).hint_text(if prefs.conventional { "feat(scope): …" } else { crate::i18n::t("Tóm tắt commit") }).id(egui::Id::NULL.with(("git-commit-summary", &repo.path))).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
         typing |= r.has_focus();
         if r.changed() {
             // Typing a prefix by hand updates the helper's fields.
@@ -5405,7 +5407,7 @@ fn conventional_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo) {
         if !known && !repo.cc.ty.is_empty() {
             ui.label(RichText::new("?").color(kit::warn_text(p))).on_hover_text(crate::i18n::t("Type lạ: thường dùng feat, fix, docs, refactor, perf, test, build, ci, chore, revert"));
         }
-        let r = ui.add(egui::TextEdit::singleline(&mut repo.cc.scope).hint_text("scope").desired_width(90.0).min_size(egui::vec2(0.0, 30.0))).on_hover_text(crate::i18n::t("Phạm vi (tuỳ chọn), ví dụ api, ui, git"));
+        let r = ui.add(egui::TextEdit::singleline(&mut repo.cc.scope).align(egui::Align2::LEFT_CENTER).hint_text("scope").desired_width(90.0).min_size(egui::vec2(0.0, 30.0))).on_hover_text(crate::i18n::t("Phạm vi (tuỳ chọn), ví dụ api, ui, git"));
         if r.changed() {
             repo.cc.scope.retain(|c| !c.is_whitespace() && c != '(' && c != ')' && c != ':');
             changed = true;
@@ -5637,7 +5639,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
         let focus = !pr.focused;
         pr.focused = true;
         let field = |ui: &mut egui::Ui, v: &mut String, hint: &str, first: bool| {
-            let r = ui.add(egui::TextEdit::singleline(v).hint_text(hint).desired_width(f32::INFINITY));
+            let r = ui.add(egui::TextEdit::singleline(v).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width(f32::INFINITY));
             if first && focus {
                 r.request_focus();
             }
@@ -6747,7 +6749,7 @@ fn rev_picker(ui: &mut egui::Ui, id: &str, value: &mut String, edit: &mut String
     let before = value.clone();
     let shown = if value.is_empty() { wt.unwrap_or("").to_string() } else if is_oid(value) { short(value).to_string() } else { value.clone() };
     egui::ComboBox::from_id_salt(id).width(200.0).height(360.0).truncate().selected_text(shown).show_ui(ui, |ui| {
-        let r = ui.add(egui::TextEdit::singleline(edit).hint_text(crate::i18n::t("SHA, branch, tag, HEAD~2…")).desired_width(220.0));
+        let r = ui.add(egui::TextEdit::singleline(edit).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("SHA, branch, tag, HEAD~2…")).desired_width(220.0));
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && rev_ok(edit) {
             *value = edit.trim().to_string();
             ui.close();

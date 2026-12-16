@@ -148,7 +148,7 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.label(RichText::new(t("Phím tắt")).size(18.0).family(theme::semibold()));
             ui.add_space(12.0);
-            let r = ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("shortcuts-q")).hint_text(t("Lọc…")).desired_width((ui.available_width() - 40.0).clamp(80.0, 260.0)).min_size(egui::vec2(0.0, 30.0)));
+            let r = ui.add(egui::TextEdit::singleline(q).align(egui::Align2::LEFT_CENTER).id(egui::Id::NULL.with("shortcuts-q")).hint_text(t("Lọc…")).desired_width((ui.available_width() - 40.0).clamp(80.0, 260.0)).min_size(egui::vec2(0.0, 30.0)));
             // Typing filters straight away.
             if !r.has_focus() && !r.lost_focus() {
                 r.request_focus();
@@ -450,7 +450,7 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                     // (Not "all": the header has the total. Not in a narrow panel: no room.)
                     let labels: Vec<String> = ["Tất cả", "Lỗi", "Thành công", "Thông tin"].into_iter().zip(counts).enumerate().map(|(i, (l, n))| if i == 0 || w < 340.0 { t(l).to_string() } else { seg_label(t(l), n) }).collect();
                     let filter = |ui: &mut egui::Ui, q: &mut String| {
-                        ui.add(egui::TextEdit::singleline(q).id(egui::Id::NULL.with("notes-q")).hint_text(t("Lọc…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
+                        ui.add(egui::TextEdit::singleline(q).align(egui::Align2::LEFT_CENTER).id(egui::Id::NULL.with("notes-q")).hint_text(t("Lọc…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
                     };
                     let placed = ui
                         .horizontal(|ui| {

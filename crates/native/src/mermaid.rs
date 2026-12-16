@@ -3239,7 +3239,7 @@ impl Mermaid {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let w = ui.available_width() - 70.0;
-                ui.add(egui::TextEdit::singleline(&mut self.outline_q).hint_text(t("Lọc nút, participant…")).desired_width(w.max(80.0)).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(8, 7)));
+                ui.add(egui::TextEdit::singleline(&mut self.outline_q).align(egui::Align2::LEFT_CENTER).hint_text(t("Lọc nút, participant…")).desired_width(w.max(80.0)).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(8, 7)));
                 let shown = outline_filter(&items, &self.outline_q).len();
                 ui.add_sized([62.0, 30.0], egui::Label::new(RichText::new(if self.outline_q.trim().is_empty() { format!("{}", items.len()) } else { format!("{shown} / {}", items.len()) }).size(11.5).color(p.fg3)));
             });
@@ -3724,7 +3724,7 @@ impl Mermaid {
                 egui::Popup::menu(&tpl).show(|ui| {
                     ui.set_min_width(330.0);
                     // A filter on top: Enter takes the first match.
-                    let fr = ui.add(egui::TextEdit::singleline(&mut self.tpl_q).hint_text(t("Lọc mẫu…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 26.0)).margin(egui::Margin::symmetric(8, 5)));
+                    let fr = ui.add(egui::TextEdit::singleline(&mut self.tpl_q).align(egui::Align2::LEFT_CENTER).hint_text(t("Lọc mẫu…")).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 26.0)).margin(egui::Margin::symmetric(8, 5)));
                     if !fr.has_focus() && !fr.lost_focus() && self.tpl_q.is_empty() {
                         fr.request_focus();
                     }
@@ -4350,7 +4350,7 @@ impl Mermaid {
         f.cur = f.cur.min(ranges.len().saturating_sub(1));
         let (mut close, mut step, mut one, mut all) = (false, 0i32, false, false);
         fn field<'a>(s: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
-            egui::TextEdit::singleline(s).hint_text(hint.to_string()).min_size(egui::vec2(0.0, 26.0)).margin(egui::Margin::symmetric(8, 5))
+            egui::TextEdit::singleline(s).align(egui::Align2::LEFT_CENTER).hint_text(hint.to_string()).min_size(egui::vec2(0.0, 26.0)).margin(egui::Margin::symmetric(8, 5))
         }
         egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -4471,7 +4471,7 @@ impl Mermaid {
                 let w = (ui.available_width() - 36.0).max(60.0);
                 let hint = crate::i18n::tf(format!("Dòng hoặc dòng:cột (1–{lines})"));
                 let bad = !q.trim().is_empty() && parse_goto(&q, lines).is_none();
-                let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(hint).desired_width(w).min_size(egui::vec2(0.0, 26.0)).margin(egui::Margin::symmetric(8, 5)).text_color_opt(bad.then(|| err_red(p))));
+                let r = ui.add(egui::TextEdit::singleline(&mut q).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width(w).min_size(egui::vec2(0.0, 26.0)).margin(egui::Margin::symmetric(8, 5)).text_color_opt(bad.then(|| err_red(p))));
                 if focus {
                     r.request_focus();
                 }

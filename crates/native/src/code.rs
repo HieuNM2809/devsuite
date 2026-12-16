@@ -3816,7 +3816,7 @@ impl Code {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let w = ui.available_width();
-                ui.add_sized(egui::vec2(w, 30.0), egui::TextEdit::singleline(&mut self.outline_q).hint_text(crate::i18n::t("Lọc symbol…")));
+                ui.add_sized(egui::vec2(w, 30.0), egui::TextEdit::singleline(&mut self.outline_q).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Lọc symbol…")));
             });
         });
         if syms.is_empty() {
@@ -4111,7 +4111,7 @@ impl Code {
                 // Exactly what the three toggles leave: when the row was wider than the panel, the
                 // panel grew every frame up to its maximum and covered the editor.
                 let w = (ui.available_width() - 3.0 * (OPT_W + 2.0)).max(60.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut self.sq).hint_text(crate::i18n::t("Tìm kiếm (Enter)")).desired_width(w));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.sq).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tìm kiếm (Enter)")).desired_width(w));
                 if std::mem::take(&mut self.s_focus) {
                     r.request_focus();
                 }
@@ -4131,7 +4131,7 @@ impl Code {
                 let all = crate::i18n::t("Thay tất cả");
                 let all_w = ui.fonts_mut(|f| f.layout_no_wrap(all.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 2.0 * ui.spacing().button_padding.x + 2.0;
                 let w = (ui.available_width() - all_w.ceil() - 4.0).max(60.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut self.srep).hint_text(crate::i18n::t("Thay thế")).desired_width(w));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.srep).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Thay thế")).desired_width(w));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.ctrl) {
                     replace = true;
                 }
@@ -5752,7 +5752,7 @@ impl Code {
                     if crate::kit::icon_btn(ui, p, if f.replace { "chevron-down" } else { "chevron-right" }, crate::i18n::t("Bật/tắt thay thế")).clicked() {
                         f.replace = !f.replace;
                     }
-                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text(crate::i18n::t("Tìm")).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter / Shift+Enter: kết quả sau / trước\nAlt+Enter: đặt con trỏ ở mọi kết quả\nAlt+L: tìm trong vùng chọn\nEsc: đóng"));
+                    let r = ui.add(egui::TextEdit::singleline(&mut f.q).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tìm")).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter / Shift+Enter: kết quả sau / trước\nAlt+Enter: đặt con trỏ ở mọi kết quả\nAlt+L: tìm trong vùng chọn\nEsc: đóng"));
                     if std::mem::take(&mut f.focus) {
                         r.request_focus();
                         if let Some(mut st) = egui::TextEdit::load_state(ctx, r.id) {
@@ -5828,7 +5828,7 @@ impl Code {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.add_space(30.0);
                         let hint = if f.regex { crate::i18n::t("Thay thế ($1, \\n…)") } else { crate::i18n::t("Thay thế") };
-                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text(hint).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter: thay thế\nCtrl+Alt+Enter: thay tất cả\nVới .*: $1 là nhóm 1, $& là cả chỗ khớp, \\n xuống dòng, \\t tab"));
+                        let r = ui.add(egui::TextEdit::singleline(&mut f.rep).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter: thay thế\nCtrl+Alt+Enter: thay tất cả\nVới .*: $1 là nhóm 1, $& là cả chỗ khớp, \\n xuống dòng, \\t tab"));
                         if r.has_focus() && ui.input_mut(|i| take_key(i, Modifiers::COMMAND | Modifiers::ALT, Key::Enter)) {
                             replace_all = true;
                         }
@@ -6143,7 +6143,7 @@ impl Code {
         let area = egui::Area::new(egui::Id::NULL.with("code-quick")).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, r.top() + 46.0)).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(8).shadow(ui.visuals().window_shadow).show(ui, |ui| {
                 ui.set_width(w);
-                let te = ui.add(egui::TextEdit::singleline(&mut q.q).hint_text(placeholder).desired_width(f32::INFINITY).font(egui::FontId::proportional(14.0)));
+                let te = ui.add(egui::TextEdit::singleline(&mut q.q).align(egui::Align2::LEFT_CENTER).hint_text(placeholder).desired_width(f32::INFINITY).font(egui::FontId::proportional(14.0)));
                 if std::mem::take(&mut q.focus) {
                     te.request_focus();
                     if let Some(mut st) = egui::TextEdit::load_state(ctx, te.id) {
@@ -6289,7 +6289,7 @@ impl Code {
                     ui.label(RichText::new(if *is_dir { crate::i18n::t("Thư mục mới") } else { crate::i18n::t("File mới") }).size(16.0).family(crate::theme::semibold()));
                     ui.label(RichText::new(dir.display().to_string()).size(11.5).color(p.fg3));
                     ui.add_space(8.0);
-                    let r = ui.add(egui::TextEdit::singleline(name).hint_text(crate::i18n::t("Tên (có thể gồm thư mục con, vd: src/app.js)")).desired_width(f32::INFINITY));
+                    let r = ui.add(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tên (có thể gồm thư mục con, vd: src/app.js)")).desired_width(f32::INFINITY));
                     r.request_focus();
                     // Nothing typed yet is not an error to show.
                     let problem = if name.trim().is_empty() { None } else { create_problem(dir, name) };
@@ -6304,7 +6304,7 @@ impl Code {
                     ui.label(RichText::new(crate::i18n::t("Đổi tên")).size(16.0).family(crate::theme::semibold()));
                     ui.label(RichText::new(path.display().to_string()).size(11.5).color(p.fg3));
                     ui.add_space(8.0);
-                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    let r = ui.add(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY));
                     r.request_focus();
                     // Unchanged is not a problem to show; it just does nothing.
                     let problem = if name.trim() == file_name(path) { None } else { rename_problem(path, name) };

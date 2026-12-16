@@ -1643,7 +1643,7 @@ impl State {
                         }
                     }
                     ui.separator();
-                    let r = ui.add(egui::TextEdit::singleline(folder_input).hint_text(t("Thư mục mới… (Enter)")).desired_width(180.0));
+                    let r = ui.add(egui::TextEdit::singleline(folder_input).align(egui::Align2::LEFT_CENTER).hint_text(t("Thư mục mới… (Enter)")).desired_width(180.0));
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let fd = clean_folder(folder_input);
                         if !fd.is_empty() && fd != s.folder {
@@ -1978,7 +1978,9 @@ fn chips_label(ui: &mut egui::Ui, p: &Palette, text: &str, next_w: f32) {
     if x > row.left() && x + w + 5.0 + next_w > row.right() {
         ui.end_row();
     }
-    ui.label(RichText::new(text).size(11.5).color(p.fg3));
+    // As tall as a chip: at the start of a row a plain label sat above the chips' middle.
+    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 24.0), Sense::hover());
+    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(11.5), p.fg3);
 }
 
 /// The width of a `chip`.

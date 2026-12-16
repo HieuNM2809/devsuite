@@ -2356,8 +2356,11 @@ impl State {
                 let wraps = [t("Không"), "64 · PEM", "76 · MIME"];
                 group(ui, label_w(ui, t("Xuống dòng:"), 13.0) + 8.0 + seg_w(ui, &wraps));
                 ui.add_enabled_ui(plain, |ui| {
-                    ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
-                    kit::seg(ui, p, &mut o.b64_wrap, &[(0, wraps[0]), (64, wraps[1]), (76, wraps[2])]);
+                    ui.spacing_mut().interact_size.y = 30.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
+                        kit::seg(ui, p, &mut o.b64_wrap, &[(0, wraps[0]), (64, wraps[1]), (76, wraps[2])]);
+                    });
                 })
                 .response
                 .on_disabled_hover_text(why);

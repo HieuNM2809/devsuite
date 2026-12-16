@@ -2601,7 +2601,7 @@ impl Api {
                 ui.label(RichText::new(tr("Lưu request")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(8.0);
                 ui.label(RichText::new(tr("Tên")).color(p.fg2));
-                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY));
                 ui.add_space(6.0);
                 ui.label(RichText::new(tr("Lưu vào")).color(p.fg2));
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
@@ -2628,7 +2628,7 @@ impl Api {
                 ui.set_width(380.0);
                 ui.label(RichText::new(tr("Đổi tên")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
-                let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY));
                 r.request_focus();
                 ui.add_space(8.0);
                 modal_buttons(ui, |ui| {
@@ -2645,7 +2645,7 @@ impl Api {
                 ui.set_width(380.0);
                 ui.label(RichText::new(tr("Thư mục mới")).family(crate::theme::semibold()).size(16.0));
                 ui.add_space(6.0);
-                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY)).request_focus();
+                ui.add(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY)).request_focus();
                 ui.add_space(8.0);
                 modal_buttons(ui, |ui| {
                     if kit::primary_btn(ui, p, "", tr("Tạo")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -2825,7 +2825,7 @@ fn jar_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate:
     let mut add = false;
     let mut left = |ui: &mut egui::Ui| {
         crate::icons::show(ui, "filter", 13.0, p.fg3);
-        ui.add(egui::TextEdit::singleline(&mut t.jar_find).hint_text(tr("Lọc tên, domain hoặc giá trị")).desired_width(200.0));
+        ui.add(egui::TextEdit::singleline(&mut t.jar_find).align(egui::Align2::LEFT_CENTER).hint_text(tr("Lọc tên, domain hoặc giá trị")).desired_width(200.0));
         ui.checkbox(&mut t.jar_all_hosts, tr("Mọi host"));
     };
     // The buttons go under the filter when both do not fit in a row.
@@ -4449,7 +4449,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 }
                 ui.add_space(10.0);
                 crate::icons::show(ui, "search", 13.0, p.fg3);
-                let fr = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text(tr("Tìm trong phản hồi")).desired_width(find_w)).on_hover_text(tr("Enter / F3: kết quả kế · Shift+Enter / Shift+F3: kết quả trước"));
+                let fr = ui.add(egui::TextEdit::singleline(&mut t.find).align(egui::Align2::LEFT_CENTER).hint_text(tr("Tìm trong phản hồi")).desired_width(find_w)).on_hover_text(tr("Enter / F3: kết quả kế · Shift+Enter / Shift+F3: kết quả trước"));
                 if fr.changed() {
                     ui.ctx().request_repaint();
                 }
@@ -4617,7 +4617,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
             let rows = filter_headers(r, &t.res_hfilter);
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "filter", 13.0, p.fg3);
-                ui.add(egui::TextEdit::singleline(&mut t.res_hfilter).hint_text(tr("Lọc header")).desired_width(220.0));
+                ui.add(egui::TextEdit::singleline(&mut t.res_hfilter).align(egui::Align2::LEFT_CENTER).hint_text(tr("Lọc header")).desired_width(220.0));
                 if !t.res_hfilter.is_empty() && kit::icon_btn(ui, p, "x", tr("Xoá bộ lọc")).clicked() {
                     t.res_hfilter.clear();
                 }
@@ -7453,7 +7453,7 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Subprotocols").color(p.fg2));
                 let mut pr = t.req["protocols"].as_str().unwrap_or("").to_string();
-                if ui.add(egui::TextEdit::singleline(&mut pr).hint_text(tr("vd. graphql-ws, mqtt")).desired_width(320.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut pr).align(egui::Align2::LEFT_CENTER).hint_text(tr("vd. graphql-ws, mqtt")).desired_width(320.0)).changed() {
                     t.req["protocols"] = json!(pr);
                 }
             });
@@ -7523,7 +7523,7 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
     // Message log.
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr("Tin nhắn")).family(crate::theme::semibold()));
-        ui.add(egui::TextEdit::singleline(&mut t.live_filter).hint_text(tr("Lọc")).desired_width(200.0));
+        ui.add(egui::TextEdit::singleline(&mut t.live_filter).align(egui::Align2::LEFT_CENTER).hint_text(tr("Lọc")).desired_width(200.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(l) = t.live.as_mut() {
                 if kit::icon_btn(ui, p, "trash", tr("Xoá tin nhắn")).clicked() {

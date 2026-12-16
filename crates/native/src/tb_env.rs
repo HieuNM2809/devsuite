@@ -1611,7 +1611,7 @@ fn search_box(ui: &mut egui::Ui, p: &Palette, text: &mut String, hint: &str, wid
         ui.add_space(8.0);
         crate::icons::show(ui, "search", 14.0, p.fg3);
         let clear_w = if text.is_empty() { 8.0 } else { 34.0 };
-        let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE).desired_width((ui.available_width() - clear_w).max(40.0)));
+        let r = ui.add(egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).hint_text(hint).frame(egui::Frame::NONE).desired_width((ui.available_width() - clear_w).max(40.0)));
         if focus {
             r.request_focus();
         }

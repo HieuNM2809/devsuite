@@ -2698,7 +2698,7 @@ impl State {
             let escape = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
             ui.horizontal_wrapped(|ui| {
                 let qid = egui::Id::NULL.with("tb-md-find-q");
-                let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.query).id(qid).hint_text(t("Tìm…")));
+                let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.query).align(egui::Align2::LEFT_CENTER).id(qid).hint_text(t("Tìm…")));
                 if self.find.focus {
                     self.find.focus = false;
                     r.request_focus();
@@ -2749,7 +2749,7 @@ impl State {
             });
             if self.find.replace {
                 ui.horizontal_wrapped(|ui| {
-                    let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.repl).id(egui::Id::NULL.with("tb-md-find-r")).hint_text(t("Thay bằng…")));
+                    let r = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.find.repl).align(egui::Align2::LEFT_CENTER).id(egui::Id::NULL.with("tb-md-find-r")).hint_text(t("Thay bằng…")));
                     if enter(ui, &r) {
                         act = Some(Act::One);
                         r.request_focus();

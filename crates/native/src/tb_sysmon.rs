@@ -2080,7 +2080,7 @@ impl State {
         bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             let w = (ui.available_width() - 330.0).clamp(140.0, 340.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(search_id).hint_text(t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
             }
@@ -2312,7 +2312,7 @@ impl State {
         let search_id = egui::Id::NULL.with("sysmon-port-search");
         bar_row(ui, true, |ui| {
             let w = (ui.available_width() - 420.0).clamp(160.0, 300.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.qport).id(search_id).hint_text(t("Cổng, tiến trình hoặc pid:1234… vd: 3000 (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.qport).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Cổng, tiến trình hoặc pid:1234… vd: 3000 (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
             }
@@ -2602,7 +2602,7 @@ impl State {
             .unwrap_or_default();
         bar_row(ui, true, |ui| {
             let w = (ui.available_width() - 460.0).clamp(160.0, 300.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.qstart).id(search_id).hint_text(t("Tên, lệnh hoặc nơi đăng ký… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.qstart).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Tên, lệnh hoặc nơi đăng ký… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
             }

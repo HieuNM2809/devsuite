@@ -727,13 +727,14 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
             for (i, t) in list.iter().enumerate() {
                 let fade = toast_opacity(now - t.born, toast_life(t.kind));
                 let color = kind_color(p, t.kind);
+                // The whole toast fades: with only its frame fading, the text stood on the page behind.
+                ui.set_opacity(fade);
                 let r = egui::Frame::new()
                     .fill(p.bg3)
                     .stroke(Stroke::new(1.0, p.border))
                     .corner_radius(6)
                     .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.dark { 90 } else { 30 }) })
                     .inner_margin(egui::Margin { left: 14, right: 12, top: 9, bottom: 9 })
-                    .multiply_with_opacity(fade)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             icons::show(ui, kind_icon(t.kind), 16.0, color);

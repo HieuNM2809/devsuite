@@ -4010,7 +4010,7 @@ impl EsView {
         let filters = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             crate::icons::show(ui, "search", 14.0, p.fg3);
-            ui.add(field(egui::TextEdit::singleline(&mut this.idx_filter)).hint_text(crate::i18n::t("Lọc index hoặc alias…")).desired_width((full - 385.0).clamp(130.0, 240.0)));
+            ui.add(field(egui::TextEdit::singleline(&mut this.idx_filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc index hoặc alias…")).desired_width((full - 385.0).clamp(130.0, 240.0)));
             kit::seg(ui, p, &mut this.idx_health, &[(HealthF::All, crate::i18n::t("Tất cả")), (HealthF::Green, "green"), (HealthF::Yellow, "yellow"), (HealthF::Red, "red")]);
             ui.checkbox(&mut this.show_hidden, crate::i18n::t("Hiện index ẩn (.)"));
         };
@@ -4525,7 +4525,7 @@ impl EsView {
         let index_box = |this: &mut Self, ui: &mut egui::Ui, w: f32| -> bool {
             let mut go_now = false;
             // An index, an alias, a data stream or a pattern (logs-*, a,b).
-            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_index)).hint_text(crate::i18n::t("Mọi index · hoặc mẫu logs-*")).font(egui::TextStyle::Monospace).desired_width(w));
+            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_index).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Mọi index · hoặc mẫu logs-*")).font(egui::TextStyle::Monospace).desired_width(w));
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go_now = true;
             }
@@ -4558,7 +4558,7 @@ impl EsView {
             go_now
         };
         let query_box = |this: &mut Self, ui: &mut egui::Ui, w: f32| -> bool {
-            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_query)).hint_text(crate::i18n::t("Lucene: status:active AND price:>100   hoặc JSON: {\"match\": {\"name\": \"x\"}}")).font(egui::TextStyle::Monospace).desired_width(w));
+            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_query).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lucene: status:active AND price:>100   hoặc JSON: {\"match\": {\"name\": \"x\"}}")).font(egui::TextStyle::Monospace).desired_width(w));
             r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
         };
         // The builder, the saved searches, the page size.
@@ -4568,7 +4568,7 @@ impl EsView {
             }
             let go_now = this.saved_menu(ui, p);
             ui.label(RichText::new(crate::i18n::t("cỡ")).color(p.fg3)).on_hover_text(crate::i18n::t("Số document mỗi trang"));
-            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_size)).desired_width(52.0));
+            let r = ui.add(field(egui::TextEdit::singleline(&mut this.s_size).align(egui::Align2::LEFT_CENTER)).desired_width(52.0));
             go_now || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         };
         let find = |ui: &mut egui::Ui| ui.add(kit::primary(crate::i18n::t("Tìm"), p)).clicked();
@@ -4854,7 +4854,7 @@ impl EsView {
             ui.label(RichText::new(t("TÌM KIẾM ĐÃ LƯU")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_save_name)).hint_text(t("Tên cho tìm kiếm này…")).desired_width(210.0));
+                let r = ui.add(field(egui::TextEdit::singleline(&mut self.s_save_name).align(egui::Align2::LEFT_CENTER)).hint_text(t("Tên cho tìm kiếm này…")).desired_width(210.0));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let name = self.s_save_name.trim().to_string();
                 let exists = self.s_saved.iter().any(|s| s.name.to_lowercase() == name.to_lowercase());
@@ -4977,7 +4977,7 @@ impl EsView {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     tall_combos(ui);
-                    ui.add(field(egui::TextEdit::singleline(&mut row.field)).id_salt(("es-qb-f", k)).hint_text(t("trường")).font(egui::TextStyle::Monospace).desired_width(fw));
+                    ui.add(field(egui::TextEdit::singleline(&mut row.field).align(egui::Align2::LEFT_CENTER)).id_salt(("es-qb-f", k)).hint_text(t("trường")).font(egui::TextStyle::Monospace).desired_width(fw));
                     let b = kit::icon_btn(ui, p, "chevron-down", t("Chọn trường"));
                     egui::Popup::menu(&b).show(|ui| {
                         ui.set_min_width(260.0);
@@ -5006,9 +5006,9 @@ impl EsView {
                     match row.op.arity() {
                         0 => {}
                         2 => {
-                            ui.add(field(egui::TextEdit::singleline(&mut row.value)).id_salt(("es-qb-v", k)).hint_text(if date { "now-7d" } else { t("từ") }).font(egui::TextStyle::Monospace).desired_width(vw2));
+                            ui.add(field(egui::TextEdit::singleline(&mut row.value).align(egui::Align2::LEFT_CENTER)).id_salt(("es-qb-v", k)).hint_text(if date { "now-7d" } else { t("từ") }).font(egui::TextStyle::Monospace).desired_width(vw2));
                             ui.label(RichText::new("–").color(p.fg3));
-                            ui.add(field(egui::TextEdit::singleline(&mut row.value2)).id_salt(("es-qb-v2", k)).hint_text(if date { "now" } else { t("đến") }).font(egui::TextStyle::Monospace).desired_width(vw2));
+                            ui.add(field(egui::TextEdit::singleline(&mut row.value2).align(egui::Align2::LEFT_CENTER)).id_salt(("es-qb-v2", k)).hint_text(if date { "now" } else { t("đến") }).font(egui::TextStyle::Monospace).desired_width(vw2));
                         }
                         _ => {
                             let hint = match row.op {
@@ -5017,7 +5017,7 @@ impl EsView {
                                 _ if date => "2024-01-31 / now-1d",
                                 _ => t("giá trị"),
                             };
-                            let r = ui.add(field(egui::TextEdit::singleline(&mut row.value)).id_salt(("es-qb-v", k)).hint_text(hint).font(egui::TextStyle::Monospace).desired_width(vw));
+                            let r = ui.add(field(egui::TextEdit::singleline(&mut row.value).align(egui::Align2::LEFT_CENTER)).id_salt(("es-qb-v", k)).hint_text(hint).font(egui::TextStyle::Monospace).desired_width(vw));
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 apply = true;
                             }
@@ -5107,7 +5107,7 @@ impl EsView {
         let choices = self.column_choices();
         egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(280.0);
-            ui.add(field(egui::TextEdit::singleline(&mut self.s_field_filter)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY));
+            ui.add(field(egui::TextEdit::singleline(&mut self.s_field_filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY));
             ui.horizontal(|ui| {
                 if ui.small_button(crate::i18n::t("Bỏ chọn (cả document)")).clicked() {
                     self.s_cols.clear();
@@ -5206,7 +5206,7 @@ impl EsView {
                 });
             }
         });
-        ui.add(field(egui::TextEdit::singleline(&mut self.s_field_filter)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY));
+        ui.add(field(egui::TextEdit::singleline(&mut self.s_field_filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY));
         ui.add_space(4.0);
         let f = self.s_field_filter.to_lowercase();
         let mut toggle: Option<String> = None;
@@ -5531,7 +5531,7 @@ impl EsView {
                     ui.label(RichText::new(crate::i18n::t("Chưa chạy request nào.")).color(p.fg3));
                     return;
                 }
-                ui.add(field(egui::TextEdit::singleline(&mut this.r_hist_filter)).hint_text(crate::i18n::t("Lọc lịch sử…")).desired_width(f32::INFINITY));
+                ui.add(field(egui::TextEdit::singleline(&mut this.r_hist_filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc lịch sử…")).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
                 let f = this.r_hist_filter.trim().to_lowercase();
                 let now = chrono::Utc::now().timestamp();
@@ -6382,7 +6382,7 @@ impl EsView {
                                 ui.label(RichText::new(crate::i18n::tf(format!("{only_a} chỉ ở {a} · {only_b} chỉ ở {b} · {changed} khác kiểu"))).size(12.0).color(p.fg2));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.checkbox(only_diff, crate::i18n::t("Chỉ khác biệt"));
-                                    ui.add(field(egui::TextEdit::singleline(filter)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(170.0));
+                                    ui.add(field(egui::TextEdit::singleline(filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(170.0));
                                 });
                             });
                             ui.add_space(4.0);
@@ -6442,16 +6442,16 @@ impl EsView {
                     ui.add_space(8.0);
                     egui::Grid::new("es-create").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                         ui.label(crate::i18n::t("Tên"));
-                        let r = ui.add(field(egui::TextEdit::singleline(name)).hint_text(crate::i18n::t("chữ thường, không dấu cách")).desired_width(300.0));
+                        let r = ui.add(field(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("chữ thường, không dấu cách")).desired_width(300.0));
                         if name.is_empty() && ui.memory(|m| m.focused()).is_none() {
                             r.request_focus();
                         }
                         ui.end_row();
                         ui.label(crate::i18n::t("Số shard"));
-                        ui.add(field(egui::TextEdit::singleline(shards)).desired_width(60.0));
+                        ui.add(field(egui::TextEdit::singleline(shards).align(egui::Align2::LEFT_CENTER)).desired_width(60.0));
                         ui.end_row();
                         ui.label(crate::i18n::t("Số replica"));
-                        ui.add(field(egui::TextEdit::singleline(replicas)).desired_width(60.0));
+                        ui.add(field(egui::TextEdit::singleline(replicas).align(egui::Align2::LEFT_CENTER)).desired_width(60.0));
                         ui.end_row();
                     });
                     ui.label(RichText::new(crate::i18n::t("Mappings (JSON, không bắt buộc)")).size(12.0).color(p.fg3));
@@ -6489,7 +6489,7 @@ impl EsView {
                     if !need.is_empty() {
                         ui.add_space(8.0);
                         ui.label(RichText::new(crate::i18n::tf(format!("Gõ \"{need}\" để xác nhận:"))).size(12.5).color(p.fg2));
-                        let r = ui.add(field(egui::TextEdit::singleline(typed)).font(egui::TextStyle::Monospace).hint_text(need.as_str()).desired_width(f32::INFINITY));
+                        let r = ui.add(field(egui::TextEdit::singleline(typed).align(egui::Align2::LEFT_CENTER)).font(egui::TextStyle::Monospace).hint_text(need.as_str()).desired_width(f32::INFINITY));
                         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             enter = true;
                         }
@@ -6524,7 +6524,7 @@ impl EsView {
                                 ui.selectable_value(method, m.to_string(), m);
                             }
                         });
-                        ui.add(field(egui::TextEdit::singleline(path)).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                        ui.add(field(egui::TextEdit::singleline(path).align(egui::Align2::LEFT_CENTER)).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                     });
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(body).font(egui::TextStyle::Monospace).desired_rows(16).desired_width(f32::INFINITY).code_editor());
@@ -6562,7 +6562,7 @@ impl EsView {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(show_json, "JSON");
                             if !*show_json {
-                                ui.add(field(egui::TextEdit::singleline(filter)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(180.0));
+                                ui.add(field(egui::TextEdit::singleline(filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(180.0));
                             }
                         });
                     });
@@ -6650,7 +6650,7 @@ impl EsView {
                                 if !defaults.is_empty() {
                                     ui.checkbox(show_defaults, crate::i18n::t("Kèm mặc định"));
                                 }
-                                ui.add(field(egui::TextEdit::singleline(filter)).hint_text(crate::i18n::t("Lọc khoá hoặc giá trị…")).desired_width(200.0));
+                                ui.add(field(egui::TextEdit::singleline(filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc khoá hoặc giá trị…")).desired_width(200.0));
                             }
                         });
                     });
@@ -6803,7 +6803,7 @@ impl EsView {
                     ui.set_width(fit_width(420.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::tf(format!("Thêm alias cho {index}"))).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
-                    let r = ui.add(field(egui::TextEdit::singleline(alias)).hint_text(crate::i18n::t("tên alias")).desired_width(f32::INFINITY));
+                    let r = ui.add(field(egui::TextEdit::singleline(alias).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("tên alias")).desired_width(f32::INFINITY));
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     // Ready to type when the dialog opens.
                     if alias.is_empty() && ui.memory(|m| m.focused()).is_none() {

@@ -5455,7 +5455,7 @@ impl State {
                 let id = ui.make_persistent_id("tbj-find");
                 // Room for "12 / 10 000+" and the three buttons: they were clipped in a narrow pane.
                 let w = (ui.available_width() - 210.0).max(80.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut self.find).id(id).frame(egui::Frame::NONE).hint_text(t("Tìm khoá hoặc giá trị… (Ctrl+F)")).desired_width(w));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.find).align(egui::Align2::LEFT_CENTER).id(id).frame(egui::Frame::NONE).hint_text(t("Tìm khoá hoặc giá trị… (Ctrl+F)")).desired_width(w));
                 if std::mem::take(&mut self.find_focus) {
                     r.request_focus();
                 }

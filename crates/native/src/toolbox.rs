@@ -580,6 +580,25 @@ impl Toolbox {
         }
     }
 
+    /// The pages for the command palette: id, icon, name, description and search words (the other
+    /// language's name and description, and the id).
+    pub fn palette_pages() -> Vec<(&'static str, &'static str, &'static str, &'static str, String)> {
+        list_order()
+            .map(|pg| {
+                let (kn, kd) = pg.keys();
+                (pg.id(), pg.icon(), pg.name(), pg.desc(), format!("{} {kn} {kd}", pg.id()))
+            })
+            .collect()
+    }
+
+    /// Opens a page picked in the command palette.
+    pub fn palette_open(&mut self, id: &str) {
+        if let Some(pg) = Page::from_id(id) {
+            self.filter.clear();
+            self.select(pg);
+        }
+    }
+
     fn select(&mut self, page: Page) {
         self.peek = false;
         let before = (self.page, self.recent.clone());
@@ -818,7 +837,7 @@ impl Toolbox {
         };
         let resp = ui.add_sized(
             [ui.available_width(), 30.0],
-            egui::TextEdit::singleline(&mut self.filter).id(search_id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin { left: 8, right: 28, top: 7, bottom: 7 }),
+            egui::TextEdit::singleline(&mut self.filter).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin { left: 8, right: 28, top: 7, bottom: 7 }),
         );
         if search_icon(ui, p, resp.rect, search_id, &mut self.filter) {
             self.cursor = 0;
@@ -1094,7 +1113,7 @@ impl Toolbox {
             (false, false)
         };
         let w = ui.available_width().min(460.0);
-        let resp = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.filter).id(id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin { left: 8, right: 28, top: 7, bottom: 7 }));
+        let resp = ui.add_sized([w, 30.0], egui::TextEdit::singleline(&mut self.filter).align(egui::Align2::LEFT_CENTER).id(id).hint_text(t("Tìm tiện ích…")).margin(egui::Margin { left: 8, right: 28, top: 7, bottom: 7 }));
         let resp = resp.on_hover_text(t("Tìm tiện ích (Ctrl+Shift+F)"));
         // The right margin keeps typed text clear of the icon.
         if search_icon(ui, p, resp.rect, id, &mut self.filter) {
@@ -1561,6 +1580,17 @@ mod tests {
         assert!(pop_in(&mut v, Page::Json));
         assert!(!pop_in(&mut v, Page::Json));
         assert_eq!(v, vec![Page::Qr]);
+    }
+
+    #[test]
+    fn palette_lists_every_page_once_and_each_id_opens() {
+        let all = Toolbox::palette_pages();
+        assert_eq!(all.len(), Page::ALL.len());
+        for pg in Page::ALL {
+            let hit: Vec<_> = all.iter().filter(|x| Page::from_id(x.0) == Some(*pg)).collect();
+            assert_eq!(hit.len(), 1, "{}", pg.id());
+            assert!(hit[0].4.contains(pg.keys().0));
+        }
     }
 
     #[test]

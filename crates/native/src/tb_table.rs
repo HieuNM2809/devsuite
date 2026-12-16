@@ -4426,7 +4426,7 @@ impl State {
                 let evp = self.vpos_of(er);
                 if let Some(evi) = evp.filter(|v| (r0..r1).contains(v)).filter(|_| ec < cols) {
                     let cell = cell_rect(evi, ec);
-                    let te = egui::TextEdit::singleline(&mut self.edit_buf)
+                    let te = egui::TextEdit::singleline(&mut self.edit_buf).align(egui::Align2::LEFT_CENTER)
                         .id(eid)
                         .font(font.clone())
                         .margin(egui::Margin::symmetric(6, 4))
@@ -4474,7 +4474,7 @@ impl State {
             if let Some(Edit::Header(ec)) = self.edit {
                 if (c0..c1).contains(&ec) {
                     let hr = egui::Rect::from_min_size(egui::pos2(origin.x + xs[ec], hy), Vec2::new(xs[ec + 1] - xs[ec], HEAD_H)).shrink(2.0);
-                    let te = egui::TextEdit::singleline(&mut self.edit_buf).id(eid).font(hfont.clone()).margin(egui::Margin::symmetric(6, 4)).background_color(p.bg).desired_width(hr.width());
+                    let te = egui::TextEdit::singleline(&mut self.edit_buf).align(egui::Align2::LEFT_CENTER).id(eid).font(hfont.clone()).margin(egui::Margin::symmetric(6, 4)).background_color(p.bg).desired_width(hr.width());
                     let r = ui.put(hr, te);
                     if std::mem::take(&mut self.edit_focus) {
                         r.request_focus();

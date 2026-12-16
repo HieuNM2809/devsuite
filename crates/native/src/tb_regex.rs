@@ -2466,7 +2466,7 @@ impl State {
                     job.wrap.max_width = wrap;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let te = if self.flags.x { egui::TextEdit::multiline(&mut self.pattern).desired_rows(1) } else { egui::TextEdit::singleline(&mut self.pattern) };
+                let te = if self.flags.x { egui::TextEdit::multiline(&mut self.pattern).desired_rows(1) } else { egui::TextEdit::singleline(&mut self.pattern).align(egui::Align2::LEFT_CENTER) };
                 let te = te
                     .align(egui::Align2::LEFT_CENTER)
                     .id(wid("tbre-pat"))

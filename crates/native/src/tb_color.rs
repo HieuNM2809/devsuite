@@ -1933,7 +1933,7 @@ impl State {
                 // bar stays one row.
                 let narrow = ui.available_width() < 745.0;
                 swatch(ui, p, cur, 30.0).on_hover_text(fmt_hex(cur));
-                let w = if narrow { (ui.available_width() - 372.0).clamp(140.0, 260.0) } else { 260.0 };
+                let w = if narrow { (ui.available_width() - 404.0).clamp(120.0, 260.0) } else { 260.0 };
                 let r = field(ui, &mut self.input, w, t("#hex, rgb(), hsl(), oklch(), tên màu…"), self.input_bad);
                 if r.changed() {
                     if self.input.trim().is_empty() {

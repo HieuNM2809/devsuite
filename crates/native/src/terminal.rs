@@ -3035,7 +3035,7 @@ impl Terminal {
                         // Renaming: a field where the title was. Enter or a click elsewhere keeps
                         // it, Esc gives up, an empty name goes back to the shell's title.
                         let er = egui::Rect::from_min_max(egui::pos2(rect.left() + 27.0, rect.top() + 4.0), egui::pos2(rect.right() - 28.0, rect.bottom() - 4.0));
-                        let r = ui.put(er, egui::TextEdit::singleline(text).font(egui::FontId::proportional(13.0)).margin(egui::vec2(4.0, 2.0)).desired_width(er.width()));
+                        let r = ui.put(er, egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).font(egui::FontId::proportional(13.0)).margin(egui::vec2(4.0, 2.0)).desired_width(er.width()));
                         if std::mem::take(focus) {
                             r.request_focus();
                             if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), r.id) {

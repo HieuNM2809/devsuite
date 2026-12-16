@@ -2030,10 +2030,14 @@ impl App {
             .map(|(i, tl)| {
                 let key = if i < vis.len().min(10) { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() };
                 // Found by either name, whatever the language.
-                let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", Tool::Toolbox => "Tiện ích tools utilities json regex qr", _ => "" };
+                let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", Tool::Toolbox => "Tiện ích tools utilities", _ => "" };
                 Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.display())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other}", tl.label())).current(on_screen.contains(&Some(*tl)))
             })
             .collect();
+        // Every page of the toolbox by name: "json" goes straight to the JSON page.
+        for (id, icon, name, desc, kw) in toolbox::Toolbox::palette_pages() {
+            items.push(Item::new(icon, name, desc, "", format!("util:{id}")).group("Tiện ích").kw(kw));
+        }
         let cmd = |icon: &'static str, title: &str, key: &str, id: &str| Item::new(icon, title.to_string(), "", key.to_string(), id.to_string()).group("Lệnh");
         items.push(cmd("folder", t("Code: Mở thư mục…"), "", "code:open"));
         items.push(cmd("git", t("Git: Mở repository…"), "", "git:open"));
@@ -2139,6 +2143,9 @@ impl App {
             self.pop_out(t);
         } else if let Some(t) = id.strip_prefix("popin:").and_then(find) {
             self.pop_in(t, true);
+        } else if let Some(pg) = id.strip_prefix("util:") {
+            self.toolbox.get_or_insert_with(toolbox::Toolbox::new).palette_open(pg);
+            self.select(Tool::Toolbox);
         } else if id == "split:swap" {
             self.swap_split();
         } else if id == "split:close" {

@@ -248,10 +248,9 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut add = |name: &str, file: &str, family: FontFamily, front: bool| {
         if let Ok(bytes) = std::fs::read(dir.join(file)) {
             let mut data = FontData::from_owned(bytes);
-            if name == "consola" {
-                // Consolas sits high in its row and Segoe UI low: bring them to the same level.
-                data.tweak.y_offset_factor = 0.15;
-            }
+            // Segoe UI sits low in its row and Consolas high: both to the middle, so text lines up
+            // with the icons and the buttons around it.
+            data.tweak.y_offset_factor = if name == "consola" { 0.07 } else { -0.08 };
             fonts.font_data.insert(name.into(), std::sync::Arc::new(data));
             let list = fonts.families.entry(family).or_default();
             if front {
@@ -1312,8 +1311,9 @@ impl ThemeEditor {
     fn top_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         use crate::i18n::{t, tf};
         use crate::kit;
+        // Before the row starts: the first label is placed by the row's height at that point.
+        ui.spacing_mut().interact_size.y = 30.0;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().interact_size.y = 30.0;
             ui.label(t("Bắt đầu từ"));
             egui::ComboBox::from_id_salt("theme-editor-base").selected_text(t("Chọn…")).width(170.0).show_ui(ui, |ui| {
                 for pal in all_themes() {

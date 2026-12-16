@@ -2088,7 +2088,7 @@ impl Database {
                         b.on_hover_text(tip).context_menu(|ui| {
                             if is_query {
                                 ui.label(RichText::new(crate::i18n::t("Tên tab")).size(11.5).color(p.fg3));
-                                let r = ui.add(egui::TextEdit::singleline(&mut t.title).desired_width(220.0));
+                                let r = ui.add(egui::TextEdit::singleline(&mut t.title).align(egui::Align2::LEFT_CENTER).desired_width(220.0));
                                 if r.lost_focus() && ui.input(|x| x.key_pressed(egui::Key::Enter)) {
                                     ui.close();
                                 }
@@ -2970,14 +2970,14 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                                 let n = OPS[c.op].1;
                                 let hint = if c.op >= 16 { "a, b, c" } else { crate::i18n::t("giá trị") };
                                 if n >= 1 {
-                                    let r = ui.add(egui::TextEdit::singleline(&mut c.a).hint_text(hint).desired_width(if n == 2 { 120.0 } else { 240.0 }));
+                                    let r = ui.add(egui::TextEdit::singleline(&mut c.a).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width(if n == 2 { 120.0 } else { 240.0 }));
                                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                         apply = true;
                                     }
                                 }
                                 if n == 2 {
                                     ui.label(RichText::new(crate::i18n::t("và")).color(p.fg3));
-                                    ui.add(egui::TextEdit::singleline(&mut c.b).hint_text(crate::i18n::t("giá trị")).desired_width(120.0));
+                                    ui.add(egui::TextEdit::singleline(&mut c.b).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("giá trị")).desired_width(120.0));
                                 }
                                 if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ điều kiện")).clicked() {
                                     remove = Some(k);
@@ -3652,7 +3652,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         egui::Popup::menu(&hist).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_max_width(680.0);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut x.hist_q).hint_text(crate::i18n::t("Tìm trong lịch sử…")).desired_width(300.0));
+                ui.add(egui::TextEdit::singleline(&mut x.hist_q).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tìm trong lịch sử…")).desired_width(300.0));
                 ui.checkbox(&mut x.hist_all, crate::i18n::t("Mọi kết nối"));
             });
             ui.label(RichText::new(crate::i18n::t(PICK_HINT)).size(11.5).color(p.fg3));
@@ -3725,7 +3725,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             ui.set_min_width(380.0);
             ui.set_max_width(560.0);
             ui.horizontal(|ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut x.save_name).hint_text(crate::i18n::t("Tên (để trống: lấy đầu câu lệnh)")).desired_width(250.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut x.save_name).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tên (để trống: lấy đầu câu lệnh)")).desired_width(250.0));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.add_enabled(!sql.trim().is_empty(), kit::primary(crate::i18n::t("Lưu truy vấn"), p)).on_hover_text(crate::i18n::t("Lưu nội dung editor; trùng tên thì ghi đè")).clicked() || enter && !sql.trim().is_empty() {
                     match crate::dbx::with_saved(|l| crate::dbx::saved_upsert(l, &conn, &x.save_name, db.as_deref(), sql)) {
