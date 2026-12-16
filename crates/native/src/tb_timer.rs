@@ -69,6 +69,18 @@ struct Saved {
     timers: Vec<SavedTimer>,
     /// The Pomodoro in progress, so a restart does not lose it (None: not started).
     pomo: Option<SavedPomo>,
+    /// The stopwatch with its laps (None: at zero).
+    sw: Option<SavedSw>,
+}
+
+/// The stopwatch as saved: a running one by when it would have started without pauses (Unix ms),
+/// a paused one by its time; the laps as their split times.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedSw {
+    elapsed_ms: u64,
+    start_ms: Option<i64>,
+    splits_ms: Vec<u64>,
 }
 
 /// The Pomodoro as saved: its phase and set, and a running phase by when it ends (Unix ms, whole
@@ -146,7 +158,7 @@ const MAX_PRESETS: usize = 16;
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, auto_work: None, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new(), timers: Vec::new(), pomo: None }
+        Saved { page: Page::Stopwatch, work_min: 25, short_min: 5, long_min: 15, cycles: 4, auto_next: false, auto_work: None, sound: true, flash: true, today: String::new(), today_done: 0, last_len: String::new(), sound_kind: SoundKind::default(), presets: Vec::new(), history: BTreeMap::new(), timers: Vec::new(), pomo: None, sw: None }
     }
 }
 
@@ -706,6 +718,36 @@ fn restore_pomo(st: &SavedPomo, len: Duration, wall_ms: i64, now: Instant) -> (P
     }
 }
 
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The stopwatch as it is saved (None at zero); `old_start` is the start saved before, kept while
+/// the new one is within 100 ms of it: the two clocks are not read at the same instant, and a
+/// value that moves each frame would rewrite the file each frame.
+fn snapshot_sw(run: &Run, splits: &[Duration], now: Instant, wall_ms: i64, old_start: Option<i64>) -> Option<SavedSw> {
+    let el = run.elapsed(now);
+    if !run.running() && el.is_zero() {
+        return None;
+    }
+    let start = run.running().then(|| wall_ms.saturating_sub(i64::try_from(el.as_millis()).unwrap_or(i64::MAX)));
+    let start_ms = match (old_start, start) {
+        (Some(o), Some(n)) if o.abs_diff(n) <= 100 => Some(o),
+        _ => start,
+    };
+    Some(SavedSw { elapsed_ms: if run.running() { 0 } else { millis(el) }, start_ms, splits_ms: splits.iter().map(|d| millis(*d)).collect() })
+}
+
+/// A saved stopwatch brought back at `wall_ms` / `now`; a running one kept counting meanwhile.
+/// Never before its last lap (the system clock may have been set back).
+fn restore_sw(st: &SavedSw, wall_ms: i64, now: Instant) -> (Run, Vec<Duration>) {
+    let mut splits: Vec<Duration> = st.splits_ms.iter().map(|ms| Duration::from_millis(*ms)).collect();
+    splits.sort_unstable();
+    let ms = st.start_ms.map_or(st.elapsed_ms, |s| u64::try_from(wall_ms.saturating_sub(s)).unwrap_or(0));
+    let acc = Duration::from_millis(ms).max(splits.last().copied().unwrap_or(ZERO));
+    (Run { acc, since: st.start_ms.map(|_| now) }, splits)
+}
+
 impl Timer {
     fn remaining(&self, now: Instant) -> Duration {
         self.total.saturating_sub(self.run.elapsed(now))
@@ -739,6 +781,8 @@ pub struct State {
     pomo: Pomo,
     /// The first click of "clear the statistics" (the second one clears), with when.
     confirm_clear: Option<Instant>,
+    /// The first "reset" of a stopwatch that has laps (the second one clears them).
+    confirm_reset: Option<Instant>,
     /// The first click of "delete" on a countdown that was started (the second one deletes).
     confirm_del: Option<(u64, Instant)>,
     /// Messages for the next frame (countdowns that ended while the app was closed).
@@ -760,6 +804,7 @@ impl Default for State {
             new_len: String::new(),
             pomo: Pomo::default(),
             confirm_clear: None,
+            confirm_reset: None,
             confirm_del: None,
             pending: Vec::new(),
         }
@@ -855,6 +900,9 @@ impl State {
                     self.pending.push(if x.repeat { tf(format!("{} lượt của \"{}\" đã xong khi ứng dụng đang đóng", ended, x.name())) } else { tf(format!("Hết giờ khi ứng dụng đang đóng: {}", x.name())) });
                 }
                 self.timers.push(x);
+            }
+            if let Some(st) = &self.s.sw {
+                (self.sw, self.splits) = restore_sw(st, wall, now);
             }
             // The Pomodoro of the last run; a phase that ran out meanwhile counts (a work session
             // on the day it ended) and the next phase waits, paused.
@@ -985,6 +1033,8 @@ impl State {
             x.end_ms = steady_end(old_end, x.end_ms);
             x
         });
+        let old_start = self.s.sw.as_ref().and_then(|x| x.start_ms);
+        self.s.sw = snapshot_sw(&self.sw, &self.splits, now, wall, old_start);
         if self.last_saved.as_ref() == Some(&self.s) {
             self.dirty_at = None;
             return;
@@ -1006,58 +1056,61 @@ impl State {
         self.tick(&ctx);
         let now = Instant::now();
         ui.spacing_mut().interact_size.y = 30.0;
-        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+        // What runs on the other pages.
+        let mut chips: Vec<(&str, String, &str)> = Vec::new();
+        if self.s.page != Page::Stopwatch && self.sw.running() {
+            chips.push(("timer", fmt_hms(self.sw.elapsed(now).as_secs()), t("Đồng hồ bấm giờ đang chạy")));
+        }
+        let n = self.running_timers();
+        if self.s.page != Page::Countdown && n > 0 {
+            let soonest = self.timers.iter().filter(|x| x.run.running()).map(|x| x.remaining(now)).min().unwrap_or(ZERO);
+            chips.push(("bell", format!("{} · {}", n, fmt_hms(ceil_secs(soonest))), t("Hẹn giờ đang chạy · cái sắp hết nhất")));
+        }
+        if self.s.page != Page::Pomodoro && self.pomo.run.running() {
+            chips.push(("history", fmt_hms(ceil_secs(self.pomo_remaining(now))), t("Pomodoro đang chạy")));
+        }
+        // No spacing under the band, so its border sits on its edge.
+        let gap = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let band = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
+            // Rows are planned from measured widths: in a wrapping row `available_width` is the
+            // width of the whole row, so the controls used to be drawn over the last chip.
+            let chips_w: f32 = chips.iter().map(|c| chip_width(ui, &c.1) + 6.0).sum();
+            let show_chips = |ui: &mut egui::Ui| {
+                for (icon, text, tip) in &chips {
+                    status_chip(ui, p, icon, text, tip);
+                }
+            };
+            let (mut chips_done, mut controls_done) = (chips.is_empty(), false);
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
                 kit::seg(ui, p, &mut self.s.page, &[(Page::Stopwatch, t("Bấm giờ")), (Page::Countdown, t("Đếm ngược")), (Page::Pomodoro, "Pomodoro")]);
-                ui.add_space(4.0);
-                // What runs on the other pages.
-                if self.s.page != Page::Stopwatch && self.sw.running() {
-                    status_chip(ui, p, "timer", &fmt_hms(self.sw.elapsed(now).as_secs()), t("Đồng hồ bấm giờ đang chạy"));
+                controls_done = ui.available_width() >= CONTROLS_W;
+                if !chips_done && ui.available_width() >= chips_w + if controls_done { CONTROLS_W } else { 0.0 } {
+                    show_chips(ui);
+                    chips_done = true;
                 }
-                let n = self.running_timers();
-                if self.s.page != Page::Countdown && n > 0 {
-                    let soonest = self.timers.iter().filter(|x| x.run.running()).map(|x| x.remaining(now)).min().unwrap_or(ZERO);
-                    status_chip(ui, p, "bell", &format!("{} · {}", n, fmt_hms(ceil_secs(soonest))), t("Hẹn giờ đang chạy · cái sắp hết nhất"));
+                if controls_done {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.alert_controls(ui, p));
                 }
-                if self.s.page != Page::Pomodoro && self.pomo.run.running() {
-                    status_chip(ui, p, "history", &fmt_hms(ceil_secs(self.pomo_remaining(now))), t("Pomodoro đang chạy"));
-                }
-                // The sound and alert controls need about 230 px: on a narrow pane they go on their
-                // own line instead of being drawn over the tabs.
-                if ui.available_width() < 240.0 {
-                    ui.end_row();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại"));
-                    if kit::icon_btn_on(ui, p, "zap", t("Nháy cửa sổ và thanh tác vụ khi hết giờ"), self.s.flash).clicked() {
-                        self.s.flash = !self.s.flash;
-                    }
-                    if kit::icon_btn_on(ui, p, "bell", t("Phát tiếng bíp khi hết giờ"), self.s.sound).clicked() {
-                        self.s.sound = !self.s.sound;
-                    }
-                    // Which sound: picking one plays it.
-                    ui.add_enabled_ui(self.s.sound, |ui| {
-                        let mut picked = None;
-                        egui::ComboBox::from_id_salt("tb-timer-sound").selected_text(self.s.sound_kind.name()).width(120.0).show_ui(ui, |ui| {
-                            for k in SoundKind::ALL {
-                                if ui.selectable_label(self.s.sound_kind == k, k.name()).clicked() {
-                                    picked = Some(k);
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text(t("Âm báo khi hết giờ (âm thanh của Windows); chọn để nghe thử"));
-                        if let Some(k) = picked {
-                            self.s.sound_kind = k;
-                            beep(k);
-                        }
-                    });
-                });
             });
+            if !controls_done {
+                ui.horizontal(|ui| {
+                    if !chips_done && ui.available_width() >= chips_w + CONTROLS_W {
+                        show_chips(ui);
+                        chips_done = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.alert_controls(ui, p));
+                });
+            }
+            if !chips_done {
+                ui.horizontal_wrapped(show_chips);
+            }
         });
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        ui.painter().hline(ui.max_rect().x_range(), band.response.rect.bottom() - 0.5, Stroke::new(1.0, p.border));
+        ui.spacing_mut().item_spacing.y = gap;
         egui::ScrollArea::vertical().id_salt("tb-timer-scroll").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1089,7 +1142,47 @@ impl State {
         self.persist(&ctx);
     }
 
+    /// Which sound, sound on / off, flash on / off and the shortcuts (in a right-to-left row).
+    fn alert_controls(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        kit::icon_btn(ui, p, "keyboard", t("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại"));
+        if kit::icon_btn_on(ui, p, "zap", t("Nháy cửa sổ và thanh tác vụ khi hết giờ"), self.s.flash).clicked() {
+            self.s.flash = !self.s.flash;
+        }
+        if kit::icon_btn_on(ui, p, "bell", t("Phát tiếng bíp khi hết giờ"), self.s.sound).clicked() {
+            self.s.sound = !self.s.sound;
+        }
+        // Which sound: picking one plays it.
+        ui.add_enabled_ui(self.s.sound, |ui| {
+            let mut picked = None;
+            egui::ComboBox::from_id_salt("tb-timer-sound").selected_text(self.s.sound_kind.name()).width(120.0).show_ui(ui, |ui| {
+                for k in SoundKind::ALL {
+                    if ui.selectable_label(self.s.sound_kind == k, k.name()).clicked() {
+                        picked = Some(k);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(t("Âm báo khi hết giờ (âm thanh của Windows); chọn để nghe thử"));
+            if let Some(k) = picked {
+                self.s.sound_kind = k;
+                beep(k);
+            }
+        });
+    }
+
     // ---- stopwatch ----
+
+    /// Back to zero. With laps the first call only asks: it would throw them away.
+    fn reset_sw(&mut self, ctx: &egui::Context) {
+        if !self.splits.is_empty() && self.confirm_reset.is_none() {
+            self.confirm_reset = Some(Instant::now());
+            ctx.request_repaint_after(Duration::from_millis(3050));
+            return;
+        }
+        self.sw = Run::default();
+        self.splits.clear();
+        self.confirm_reset = None;
+    }
 
     fn lap(&mut self, now: Instant) {
         if self.sw.running() {
@@ -1100,6 +1193,9 @@ impl State {
     fn stopwatch_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
+        if self.sw.running() || self.confirm_reset.is_some_and(|at| at.elapsed() > Duration::from_secs(3)) {
+            self.confirm_reset = None;
+        }
         if !ctx.text_edit_focused() {
             let (sp, l, r) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::L), i.consume_key(Modifiers::NONE, Key::R)));
             if sp {
@@ -1109,8 +1205,7 @@ impl State {
                 self.lap(now);
             }
             if r && !self.sw.running() {
-                self.sw = Run::default();
-                self.splits.clear();
+                self.reset_sw(&ctx);
             }
         }
         let el = self.sw.elapsed(now);
@@ -1122,20 +1217,20 @@ impl State {
                 ui.label(RichText::new(fmt_sw(el)).monospace().size(size).color(if self.sw.running() || el.is_zero() { p.fg } else { p.fg2 }));
                 let cur = el.saturating_sub(self.splits.last().copied().unwrap_or(ZERO));
                 let sub = if self.splits.is_empty() { t("Chưa có vòng nào").to_string() } else { tf(format!("Vòng {} · {}", self.splits.len() + 1, fmt_sw(cur))) };
-                ui.label(RichText::new(sub).monospace().size(14.0).color(p.fg3));
+                ui.label(RichText::new(sub).size(14.0).color(p.fg3));
             });
             ui.add_space(12.0);
             centered(ui, "sw-btns", |ui| {
-                let label = if self.sw.running() { t("Tạm dừng") } else if el.is_zero() { t("Bắt đầu") } else { t("Tiếp tục") };
+                let label = if self.sw.running() { t("Tạm ngưng") } else if el.is_zero() { t("Bắt đầu") } else { t("Tiếp tục") };
                 if ui.add(kit::primary(label, p).min_size(Vec2::new(110.0, 30.0))).on_hover_text(t("Phím Space")).clicked() {
                     self.sw.toggle(Instant::now());
                 }
                 if ui.add_enabled_ui(self.sw.running(), |ui| kit::btn(ui, p, "pin", t("Ghi vòng"))).inner.on_hover_text(t("Phím L")).clicked() {
                     self.lap(Instant::now());
                 }
-                if ui.add_enabled_ui(!self.sw.running() && !el.is_zero(), |ui| kit::btn(ui, p, "refresh", t("Đặt lại"))).inner.on_hover_text(t("Phím R (khi đã tạm dừng)")).clicked() {
-                    self.sw = Run::default();
-                    self.splits.clear();
+                let label = if self.confirm_reset.is_some() { t("Bấm lần nữa để xoá") } else { t("Đặt lại") };
+                if ui.add_enabled_ui(!self.sw.running() && !el.is_zero(), |ui| kit::btn(ui, p, "refresh", label)).inner.on_hover_text(t("Phím R (khi đã tạm dừng)")).on_disabled_hover_text(t("Phím R (khi đã tạm dừng)")).clicked() {
+                    self.reset_sw(&ctx);
                 }
             });
             ui.add_space(6.0);
@@ -1221,33 +1316,53 @@ impl State {
             head(ui, p, t("Hẹn giờ mới"), |_| {});
             let narrow = ui.available_width() < 520.0;
             let mut submit = false;
-            let mut row = |ui: &mut egui::Ui, w_label: f32, w_len: f32| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_label).hint_text(t("Nhãn (tuỳ chọn)")).desired_width(w_label).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-                let r = ui.add(egui::TextEdit::singleline(&mut self.new_len).font(egui::TextStyle::Monospace).hint_text(t("vd. 90s, 1h 5m, @14:30")).desired_width(w_len).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    submit = true;
-                    // The field keeps the keyboard, for the next one.
+            // Enter in either field adds; that field keeps the keyboard, for the next one.
+            let entered = |ui: &egui::Ui, r: &egui::Response| {
+                let hit = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if hit {
                     r.request_focus();
                 }
-                r.on_hover_text(t("Ví dụ: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (phút:giây) · 1:02:03 · số trơn là phút · @14:30 hoặc lúc 14h30: đếm đến giờ đó"));
-                if ui.add_enabled(parsed.is_some(), kit::primary(t("Thêm và chạy"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
-                    submit = true;
-                }
+                hit
             };
+            let label_box = |ui: &mut egui::Ui, text: &mut String, w: f32| {
+                let r = ui.add(egui::TextEdit::singleline(text).hint_text(t("Nhãn (tuỳ chọn)")).desired_width(w).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                entered(ui, &r)
+            };
+            let len_box = |ui: &mut egui::Ui, text: &mut String, w: f32| {
+                let r = ui.add(egui::TextEdit::singleline(text).font(egui::TextStyle::Monospace).hint_text(t("vd. 90s, 1h 5m, @14:30")).desired_width(w).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                let hit = entered(ui, &r);
+                r.on_hover_text(t("Ví dụ: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (phút:giây) · 1:02:03 · số trơn là phút · @14:30 hoặc lúc 14h30: đếm đến giờ đó"));
+                hit
+            };
+            // The button's width from the frame before, so the fields end exactly where it starts.
+            let key = ui.scope_id().with("tb-timer-add-w");
+            let btn_w: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(100.0);
             if narrow {
                 let w = ui.available_width();
-                ui.horizontal_wrapped(|ui| row(ui, w - 16.0, (w - 140.0).max(80.0)));
-            } else {
-                ui.horizontal(|ui| {
-                    let w = ui.available_width() - 130.0;
-                    row(ui, (w * 0.55).max(80.0), (w * 0.45 - 16.0).max(80.0));
-                });
+                submit |= label_box(ui, &mut self.new_label, w);
             }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let w = ui.available_width() - btn_w - 6.0;
+                if narrow {
+                    submit |= len_box(ui, &mut self.new_len, w.max(80.0));
+                } else {
+                    let label_w = ((w - 6.0) * 0.55).floor();
+                    submit |= label_box(ui, &mut self.new_label, label_w);
+                    submit |= len_box(ui, &mut self.new_len, w - 6.0 - label_w);
+                }
+                let r = ui.add_enabled(parsed.is_some(), kit::primary(t("Thêm và chạy"), p).min_size(Vec2::new(0.0, 30.0)));
+                submit |= r.clicked();
+                if (r.rect.width() - btn_w).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(key, r.rect.width()));
+                    ui.ctx().request_repaint();
+                }
+            });
             ui.add_space(2.0);
             match (parsed, self.new_len.trim().is_empty()) {
                 (Some(d), _) => {
                     let end = tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), d)));
-                    ui.label(RichText::new(format!("= {} · {end}", fmt_hms(ceil_secs(d)))).monospace().size(12.5).color(p.fg2));
+                    ui.label(RichText::new(format!("= {} · {end}", fmt_hms(ceil_secs(d)))).size(12.5).color(p.fg2));
                 }
                 (None, false) => {
                     ui.label(RichText::new(t("Không đọc được thời lượng (tối đa 99 giờ)")).size(12.5).color(red(p)));
@@ -1319,23 +1434,21 @@ impl State {
             return;
         }
         let done = self.timers.iter().filter(|x| x.done).count();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tf(format!("{} hẹn giờ · {} đang chạy", self.timers.len(), self.running_timers()))).color(p.fg2));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if done > 0 && kit::btn(ui, p, "trash", t("Xoá cái đã xong")).clicked() {
-                    self.timers.retain(|x| !x.done);
+        let count = tf(format!("{} hẹn giờ · {} đang chạy", self.timers.len(), self.running_timers()));
+        head_row(ui, &count, RichText::new(&count).color(p.fg2), |ui| {
+            if done > 0 && kit::btn(ui, p, "trash", t("Xoá cái đã xong")).clicked() {
+                self.timers.retain(|x| !x.done);
+            }
+            let now = Instant::now();
+            if self.running_timers() > 0 {
+                if kit::btn(ui, p, "pause", t("Tạm dừng tất cả")).clicked() {
+                    self.timers.iter_mut().for_each(|x| x.run.pause(now));
                 }
-                let now = Instant::now();
-                if self.running_timers() > 0 {
-                    if kit::btn(ui, p, "pause", t("Tạm dừng tất cả")).clicked() {
-                        self.timers.iter_mut().for_each(|x| x.run.pause(now));
-                    }
-                } else if self.timers.iter().any(|x| !x.done && !x.run.elapsed(now).is_zero()) && kit::btn(ui, p, "play", t("Tiếp tục tất cả")).on_hover_text(t("Chạy tiếp các hẹn giờ đang tạm dừng")).clicked() {
-                    self.timers.iter_mut().filter(|x| !x.done && !x.run.elapsed(now).is_zero()).for_each(|x| x.run.start(now));
-                }
-            });
+            } else if self.timers.iter().any(|x| !x.done && !x.run.elapsed(now).is_zero()) && kit::btn(ui, p, "play", t("Tiếp tục tất cả")).on_hover_text(t("Chạy tiếp các hẹn giờ đang tạm dừng")).clicked() {
+                self.timers.iter_mut().filter(|x| !x.done && !x.run.elapsed(now).is_zero()).for_each(|x| x.run.start(now));
+            }
         });
-        ui.add_space(6.0);
+        ui.add_space(2.0);
         let now = Instant::now();
         let mut remove = None;
         // Deleting a countdown that was started asks for a second click within 3 s.
@@ -1343,14 +1456,14 @@ impl State {
         let mut ask = None;
         for x in &mut self.timers {
             let rem = x.remaining(now);
-            let stroke = if x.done { Stroke::new(1.5, p.accent) } else { Stroke::new(1.0, p.border) };
+            let stroke = if x.done { Stroke::new(1.0, p.accent) } else { Stroke::new(1.0, p.border) };
             egui::Frame::new().fill(if x.done { kit::accent_bg(p) } else { p.bg2 }).stroke(stroke).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.push_id(x.id, |ui| {
                     ui.horizontal(|ui| {
                         crate::icons::show(ui, if x.done { "bell" } else { "timer" }, 15.0, if x.done { p.accent } else { p.fg3 });
                         let w = (ui.available_width() - 72.0).max(60.0);
-                        ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(short_len(x.total)).frame(egui::Frame::NONE).desired_width(w).font(egui::FontId::new(14.0, crate::theme::semibold())));
+                        ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(short_len(x.total)).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(egui::FontId::new(14.0, crate::theme::semibold())));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let confirm = asking == Some(x.id);
                             let started = !x.done && !x.run.elapsed(now).is_zero();
@@ -1401,7 +1514,7 @@ impl State {
                                     x.rounds = 0;
                                 }
                             } else {
-                                let (icon, tip) = if x.run.running() { ("pause", t("Tạm dừng")) } else { ("play", if rem == x.total { t("Bắt đầu") } else { t("Tiếp tục") }) };
+                                let (icon, tip) = if x.run.running() { ("pause", t("Tạm ngưng")) } else { ("play", if rem == x.total { t("Bắt đầu") } else { t("Tiếp tục") }) };
                                 if kit::btn(ui, p, icon, "").on_hover_text(tip).clicked() {
                                     x.run.toggle(Instant::now());
                                 }
@@ -1526,7 +1639,7 @@ impl State {
             });
             ui.add_space(10.0);
             centered(ui, "pomo-btns", |ui| {
-                let label = if self.pomo.run.running() { t("Tạm dừng") } else if el.is_zero() { t("Bắt đầu") } else { t("Tiếp tục") };
+                let label = if self.pomo.run.running() { t("Tạm ngưng") } else if el.is_zero() { t("Bắt đầu") } else { t("Tiếp tục") };
                 if ui.add(kit::primary(label, p).min_size(Vec2::new(110.0, 30.0))).on_hover_text(t("Phím Space")).clicked() {
                     self.pomo.run.toggle(Instant::now());
                 }
@@ -1545,6 +1658,19 @@ impl State {
                 }
             });
         });
+        // Wide: the settings and the statistics side by side, so both show without scrolling.
+        if ui.available_width() >= 900.0 {
+            ui.columns(2, |c| {
+                self.pomo_settings_ui(&mut c[0], p);
+                self.stats_ui(&mut c[1], p);
+            });
+        } else {
+            self.pomo_settings_ui(ui, p);
+            self.stats_ui(ui, p);
+        }
+    }
+
+    fn pomo_settings_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         card(ui, p, |ui| {
             head(ui, p, t("Cài đặt"), |_| {});
             let running = self.pomo.run.running();
@@ -1583,7 +1709,6 @@ impl State {
                 }
             });
         });
-        self.stats_ui(ui, p);
     }
 
     /// The work sessions of the last two weeks as bars, with today, this week, the streak and the
@@ -1623,7 +1748,7 @@ impl State {
             }
             // The numbers.
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.0;
+                ui.spacing_mut().item_spacing = Vec2::new(18.0, 8.0);
                 let today_s = days.last().map_or(DayStat::default(), |d| d.1);
                 for (label, value) in [
                     (t("Hôm nay"), tf(format!("{} phiên · {}", today_s.sessions, fmt_mins(today_s.focus_min)))),
@@ -1631,10 +1756,13 @@ impl State {
                     (t("Chuỗi ngày"), tf(format!("{} ngày", streak))),
                     (t("Tổng cộng"), tf(format!("{} phiên · {}", all.sessions, fmt_mins(all.focus_min)))),
                 ] {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(label).size(11.5).color(p.fg3));
-                        ui.label(RichText::new(value).family(crate::theme::semibold()).color(p.fg));
-                    });
+                    // Painted as one block of its exact size: a `vertical` in a wrapping row takes
+                    // what is left of the row and folds its text instead of going to the next row.
+                    let (a, b) = ui.fonts_mut(|f| (f.layout_no_wrap(label.to_string(), egui::FontId::proportional(11.5), p.fg3), f.layout_no_wrap(value, egui::FontId::new(13.0, crate::theme::semibold()), p.fg)));
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(a.size().x.max(b.size().x), a.size().y + 3.0 + b.size().y), egui::Sense::hover());
+                    let below = r.min + Vec2::new(0.0, a.size().y + 3.0);
+                    ui.painter().galley(r.min, a, p.fg3);
+                    ui.painter().galley(below, b, p.fg);
                 }
             });
             ui.add_space(10.0);
@@ -1710,30 +1838,38 @@ fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 /// A card title with actions on the right.
-/// When the title and the actions did not fit on one line (measured when last drawn on one), the
-/// actions go on their own line under the title instead of over it.
 fn head(ui: &mut egui::Ui, p: &Palette, title: &str, right: impl FnOnce(&mut egui::Ui)) {
-    let title_rt = RichText::new(title).family(crate::theme::semibold()).size(13.5).color(p.fg);
+    head_row(ui, title, RichText::new(title).family(crate::theme::semibold()).size(13.5).color(p.fg), right);
+}
+
+/// A text with actions on the right. When both did not fit on one line (measured when last
+/// drawn), the actions go on their own line under the text instead of over it.
+fn head_row(ui: &mut egui::Ui, name: &str, title: RichText, right: impl FnOnce(&mut egui::Ui)) {
     // Keyed without digits, so a count in the title does not lose the measure.
-    let key = ui.scope_id().with(("tb-timer-head", title.chars().filter(|c| !c.is_ascii_digit()).collect::<String>()));
+    let key = ui.scope_id().with(("tb-timer-head", name.chars().filter(|c| !c.is_ascii_digit()).collect::<String>()));
     let need: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+    let (tw, rw);
     if need > ui.available_width() {
-        ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
-            ui.label(title_rt);
-        });
-        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), right);
+        tw = ui
+            .horizontal(|ui| {
+                ui.set_min_height(30.0);
+                ui.label(title).rect.width()
+            })
+            .inner;
+        rw = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::right_to_left(Align::Center), right).response.rect.width();
     } else {
-        ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
-            let tw = ui.label(title_rt).rect.width();
-            let rw = ui.with_layout(Layout::right_to_left(Align::Center), right).response.rect.width();
-            let w = tw + rw + 2.0 * ui.spacing().item_spacing.x;
-            if (w - need).abs() > 0.5 {
-                ui.data_mut(|d| d.insert_temp(key, w));
-                ui.ctx().request_repaint();
-            }
-        });
+        (tw, rw) = ui
+            .horizontal(|ui| {
+                ui.set_min_height(30.0);
+                let tw = ui.label(title).rect.width();
+                (tw, ui.with_layout(Layout::right_to_left(Align::Center), right).response.rect.width())
+            })
+            .inner;
+    }
+    let w = tw + rw + 2.0 * ui.spacing().item_spacing.x;
+    if (w - need).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(key, w));
+        ui.ctx().request_repaint();
     }
     ui.add_space(4.0);
 }
@@ -1773,6 +1909,14 @@ fn progress(ui: &mut egui::Ui, p: &Palette, frac: f32, col: Color32) {
         let r = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width() * f, rect.height()));
         ui.painter().rect_filled(r, 2.0, col);
     }
+}
+
+/// The room of `alert_controls`: the sound list (120), three 24 px buttons and the gaps.
+const CONTROLS_W: f32 = 214.0;
+
+/// How wide `status_chip` draws `text`: its margins, the icon, the gap and the text.
+fn chip_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::monospace(12.0), Color32::WHITE).size().x) + 16.0 + 12.0 + 4.0
 }
 
 /// A small pill in the toolbar for what runs on another page.
@@ -2176,6 +2320,30 @@ mod tests {
         let sv = Saved { timers: vec![snapshot(&x, t0, wall), SavedTimer::default()], ..Saved::default() };
         let back: Saved = serde_json::from_str(&serde_json::to_string(&sv).unwrap()).unwrap();
         assert_eq!(clean(back).timers.len(), 1);
+    }
+
+    #[test]
+    fn the_stopwatch_survives_a_restart() {
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        assert_eq!(snapshot_sw(&Run::default(), &[], now, 1_000_000, None), None);
+        // Paused at 90 s with two laps: the same after any time away.
+        let st = snapshot_sw(&Run { acc: secs(90), since: None }, &[secs(30), secs(70)], now, 1_000_000, None).unwrap();
+        assert_eq!(st, SavedSw { elapsed_ms: 90_000, start_ms: None, splits_ms: vec![30_000, 70_000] });
+        let (run, splits) = restore_sw(&st, 9_000_000, now);
+        assert_eq!((run.acc, run.since, splits), (secs(90), None, vec![secs(30), secs(70)]));
+        // Running for 90 s, the app closed for 10 s more.
+        let st = snapshot_sw(&Run { acc: secs(90), since: Some(now) }, &[secs(30)], now, 1_000_000, None).unwrap();
+        assert_eq!(st.start_ms, Some(910_000));
+        let (run, _) = restore_sw(&st, 1_010_000, now);
+        assert!(run.running());
+        assert_eq!(run.acc, secs(100));
+        // A system clock set back never goes before the last lap.
+        assert_eq!(restore_sw(&st, 0, now).0.acc, secs(30));
+        // Jitter between frames keeps the saved start; a real pause moves it.
+        let run = Run { acc: secs(90), since: Some(now) };
+        assert_eq!(snapshot_sw(&run, &[], now, 1_000_040, Some(910_000)).unwrap().start_ms, Some(910_000));
+        assert_eq!(snapshot_sw(&run, &[], now, 1_000_500, Some(910_000)).unwrap().start_ms, Some(910_500));
     }
 
     #[test]

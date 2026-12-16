@@ -628,13 +628,19 @@ fn hl_color(p: &Palette) -> Color32 {
 impl State {
     fn load(&mut self) {
         self.loaded = true;
-        // Screenshots show the built-in state, never the user's favourites.
+        // Screenshots show the built-in state, never the user's favourites; a run with its own
+        // data folder may show that folder's, and any search.
         if shot() {
-            return;
+            if let Ok(q) = std::env::var("DEVSUITE_NATIVE_CHEAT_QUERY") {
+                self.query = q;
+            }
+            if std::env::var_os("DEVSUITE_NATIVE_DATA_DIR").is_none_or(|d| d.is_empty()) {
+                return;
+            }
         }
         // A file that cannot be read (locked, not UTF-8…) or parsed is kept (a broken one is
         // copied to `.bad-<ms>`) and never saved over in this run.
-        let k = crate::theme::load_or_keep::<Saved>(&data_path(), !cfg!(test));
+        let k = crate::theme::load_or_keep::<Saved>(&data_path(), !cfg!(test) && !shot());
         self.save_blocked = k.blocked;
         self.bad_copy = k.copy.is_some();
         self.pending_toast = k.problem.map(|m| (kit::Kind::Error, m));
@@ -992,12 +998,15 @@ impl State {
 
         let narrow = ui.available_width() < 600.0;
         self.keys(&ctx, now);
+        // No spacing under the band, so its border sits on its edge and the panes start at it.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p, narrow);
         let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        ui.painter().hline(ui.max_rect().x_range(), y - 0.5, Stroke::new(1.0, p.border));
         if self.save_blocked {
             self.blocked_bar(ui, p);
         }
+        ui.spacing_mut().item_spacing.y = gap;
 
         if narrow {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(8, 8))).show(ui, |ui| self.entries(ui, p, now, true));
@@ -1330,10 +1339,16 @@ impl State {
                         self.export_custom(&ctx);
                     }
                 }
-                if !narrow {
-                    ui.label(RichText::new(t("Bấm để sao chép · ↑↓ Enter · Ctrl+D: yêu thích")).size(11.5).color(p.fg3)).on_hover_text(t(
-                        "Phím tắt:\nCtrl+F: tìm\n↑ ↓: chọn mục\nEnter: sao chép\nCtrl+D: thêm / bỏ yêu thích\nCtrl+N: thêm mục riêng\nF2: sửa mục riêng · Delete: xoá mục riêng\nChuột phải một mục: thêm lựa chọn",
-                    ));
+                // The hint only where it fits beside the title, else a keyboard button says it.
+                let hint = t("Bấm để sao chép · ↑↓ Enter · Ctrl+D: yêu thích");
+                let w = ui.fonts_mut(|f| f.layout_no_wrap(hint.to_string(), egui::FontId::proportional(11.5), p.fg3).size().x);
+                let keys = t(
+                    "Phím tắt:\nCtrl+F: tìm\n↑ ↓: chọn mục\nEnter: sao chép\nCtrl+D: thêm / bỏ yêu thích\nCtrl+N: thêm mục riêng\nF2: sửa mục riêng · Delete: xoá mục riêng\nChuột phải một mục: thêm lựa chọn",
+                );
+                if ui.available_width() >= w + 8.0 {
+                    ui.label(RichText::new(hint).size(11.5).color(p.fg3)).on_hover_text(keys);
+                } else {
+                    kit::icon_btn(ui, p, "keyboard", keys);
                 }
             });
         });
@@ -1375,6 +1390,8 @@ impl State {
         let mut edit = None;
         let mut delete = None;
         let mut mine = None;
+        // Beside the sheet list in a small window two columns are too thin: code over description.
+        let stacked = narrow || ui.available_width() < 480.0;
         let show_sheet = searching || matches!(self.pick, Pick::Favorites | Pick::Recent);
         egui::ScrollArea::vertical().id_salt("tb-cheat-entries").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1396,7 +1413,7 @@ impl State {
                 let sel = self.selected.as_ref() == Some(&it.id);
                 let copied = self.copied.as_ref().is_some_and(|c| c.0 == it.id);
                 let label = if show_sheet && !searching { Some(it.sheet.as_str()) } else { None };
-                let (resp, starred) = entry_row(ui, p, (si, ei), &it, &ws, label, fav, sel, copied, narrow);
+                let (resp, starred) = entry_row(ui, p, (si, ei), &it, &ws, label, fav, sel, copied, stacked);
                 if starred {
                     star = Some((si, ei));
                 } else if resp.clicked() {
@@ -1481,6 +1498,9 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws
     let desc_text = if it.desc.is_empty() { "—" } else { it.desc.as_str() };
     let desc_g = painter.layout_job(hl_job(desc_text, ws, egui::FontId::proportional(13.0), p.fg2, hl, desc_w));
     let label_g = sheet.map(|s| painter.layout_no_wrap(s.to_string(), egui::FontId::proportional(11.0), p.fg3));
+    // The first lines of both texts are centred on one line, whatever their fonts.
+    let first_h = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.height());
+    let desc_dy = (4.0 + (first_h(&code_g) - first_h(&desc_g)) / 2.0).max(0.0);
     let chip_h = code_g.size().y + 8.0;
     let label_h = label_g.as_ref().map_or(0.0, |g| g.size().y + 2.0);
     let right_h = desc_g.size().y + label_h;
@@ -1504,7 +1524,7 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws
     painter.galley(egui::pos2(chip.left() + chip_pad, chip.top() + 4.0), code_g, p.fg);
 
     // The description, and the sheet's name in the favourites.
-    let desc_pos = if narrow { egui::pos2(rect.left() + pad_x, chip.bottom() + 5.0) } else { egui::pos2(rect.left() + pad_x + code_w + gap, rect.top() + pad_y + 4.0) };
+    let desc_pos = if narrow { egui::pos2(rect.left() + pad_x, chip.bottom() + 5.0) } else { egui::pos2(rect.left() + pad_x + code_w + gap, rect.top() + pad_y + desc_dy) };
     let desc_bottom = desc_pos.y + desc_g.size().y;
     painter.galley(desc_pos, desc_g, p.fg2);
     if let Some(g) = label_g {
