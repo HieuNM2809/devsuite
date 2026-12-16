@@ -8330,6 +8330,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tháng {m}", "Month {m}"),
             ("ÂL {lm}", "Lunar {lm}"),
             ("Chỉ sao chép {} mục đầu trong {} mục", "Copied only the first {} of {} items"),
+            ("Đầu vào giống một JWT.", "The input looks like a JWT."),
+            ("Đầu vào có vẻ đã được mã hoá.", "The input looks already encoded."),
+            ("(văn bản rỗng)", "(empty text)"),
         ])
     })
 }
