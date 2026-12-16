@@ -119,7 +119,43 @@ pub fn decode(bytes: &[u8], enc: Enc) -> String {
     while s.ends_with('\n') || s.ends_with('\r') {
         s.pop();
     }
-    s
+    if s.contains('\x1b') { strip_ansi(&s) } else { s }
+}
+
+/// Text without its terminal escape sequences (colours, cursor moves, titles, links): a log
+/// captured from a console showed them as "[32m" around the words, and hid its levels.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match it.peek().copied() {
+            // CSI: parameters, then one final character.
+            Some('[') => {
+                it.next();
+                while it.next_if(|c| matches!(c, ' '..='?')).is_some() {}
+                it.next_if(|c| matches!(c, '@'..='~'));
+            }
+            // OSC: up to BEL, or to the next escape (ESC \ ends it, and is dropped below).
+            Some(']') => {
+                while it.next_if(|c| *c != '\x07' && *c != '\x1b').is_some() {}
+                it.next_if_eq(&'\x07');
+            }
+            // Two-character sequences, with an optional intermediate (ESC ( B).
+            Some(' '..='/') => {
+                it.next();
+                it.next_if(|c| matches!(c, '0'..='~'));
+            }
+            Some('0'..='~') => {
+                it.next();
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1172,6 +1208,16 @@ impl FilterOut {
         self.matches.len() as u64 - before + self.tail.is_some_and(|t| t >= line) as u64
     }
 
+    /// Shown rows for the lines `a..=b`.
+    fn rows_between(&self, a: u64, b: u64) -> u64 {
+        self.rows_from(a) - self.rows_from(b.saturating_add(1))
+    }
+
+    /// Which match `line` is, counted from 1 (None when it does not match).
+    fn hit_no(&self, line: u64) -> Option<u64> {
+        self.is_hit(line).then(|| self.hit_lines().partition_point(|&l| l < line) as u64 + 1)
+    }
+
     /// Replaces the provisional lines at the end of `matches` with `lines`; tells whether they
     /// changed.
     fn set_provisional(&mut self, lines: &[u64]) -> bool {
@@ -1684,6 +1730,18 @@ fn fmt_count(n: u64) -> String {
     out
 }
 
+/// The sideways scroll that shows `x0..x1` in a view `w` wide: unchanged when it is in view, the
+/// start of the line when that shows it, else with some text before it.
+fn scroll_to_span(cur: f32, w: f32, x0: f32, x1: f32) -> f32 {
+    if x0 >= cur && x1 <= cur + w {
+        cur
+    } else if x1 <= w {
+        0.0
+    } else {
+        (x0 - w * 0.3).max(0.0)
+    }
+}
+
 /// Lines added since `base` (none while it is not known, or after the file shrank).
 fn new_lines(base: Option<u64>, now: u64) -> u64 {
     base.map_or(0, |b| now.saturating_sub(b))
@@ -1735,6 +1793,16 @@ struct Doc {
     hl: Option<Regex>,
     /// First row on screen.
     top: u64,
+    /// Pixels of that row above the view: only for a row taller than the view (an open JSON, a
+    /// long wrapped line), which could not be read to its end by whole rows.
+    off: f32,
+    /// The line at the top, and whether the cursor line was on screen, in the last frame.
+    top_line: u64,
+    sel_seen: bool,
+    /// A line to put back at the top once the new filter's results reach it.
+    anchor: Option<u64>,
+    /// Also scroll sideways to the match on the cursor line.
+    reveal_x: bool,
     wheel: f32,
     hscroll: f32,
     max_w: f32,
@@ -1779,6 +1847,11 @@ impl Doc {
             job_spec: None,
             hl: None,
             top: 0,
+            off: 0.0,
+            top_line: 0,
+            sel_seen: false,
+            anchor: None,
+            reveal_x: false,
             wheel: 0.0,
             hscroll: 0.0,
             max_w: 0.0,
@@ -1837,6 +1910,7 @@ impl Doc {
             self.file_gen = ix.generation;
             self.cache.clear();
             self.expanded.clear();
+            self.max_w = 0.0;
         }
         if let Some(l) = self.cache.get(&i) {
             return l.clone();
@@ -1864,6 +1938,20 @@ impl Doc {
         (lo..=l).rev().find_map(|i| parse_ts(&self.line(ix, i).text))
     }
 
+    /// The rows are about to change (another filter or mode): stay at the cursor line when it is
+    /// on screen, else at the line at the top.
+    fn keep_place(&mut self) {
+        self.max_w = 0.0;
+        if self.reveal || self.anchor.is_some() {
+            return;
+        }
+        if self.sel.is_some() && self.sel_seen {
+            self.reveal = true;
+        } else {
+            self.anchor = Some(self.top_line);
+        }
+    }
+
     /// Restarts the filter worker when the filter changed. Gives the regex error, if any.
     fn sync_filter(&mut self, spec: &FilterSpec, ctx: &egui::Context) -> Option<String> {
         if self.job_spec.as_ref() == Some(spec) {
@@ -1872,8 +1960,8 @@ impl Doc {
         self.job_spec = Some(spec.clone());
         self.job = None;
         self.hl = None;
+        self.keep_place();
         if !spec.active() {
-            self.reveal = self.sel.is_some();
             return None;
         }
         match Matcher::new(spec) {
@@ -1885,7 +1973,6 @@ impl Doc {
                 let (p2, s2, c2, o2, x2) = (self.path.clone(), self.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
                 let thread = std::thread::Builder::new().name("logview-filter".into()).spawn(move || filter_worker(p2, s2, m, c2, o2, x2)).ok().map(|h| h.thread().clone());
                 self.job = Some(FilterJob { cancel, out, thread });
-                self.reveal = self.sel.is_some();
                 None
             }
         }
@@ -1918,7 +2005,9 @@ impl Doc {
         let mut text = String::new();
         let mut n = 0;
         for r in lines.iter().filter_map(|&i| ix.range(i)) {
-            let (line, _) = read_range(&mut f, ix.enc, r);
+            let (line, line_cut) = read_range(&mut f, ix.enc, r);
+            // A line longer than `MAX_LINE_READ` is copied in part: say so.
+            cut |= line_cut;
             if n > 0 && text.len() + line.len() + 1 > MAX_COPY_BYTES {
                 cut = true;
                 break;
@@ -1967,6 +2056,11 @@ pub struct State {
     marks_clear_armed: bool,
     /// The filter history.
     queries: Vec<SavedQuery>,
+    /// Test switch DEVSUITE_NATIVE_LOGVIEW_OPEN: files (parted by "|") opened on the first frame,
+    /// so a screenshot run can show a log.
+    open_env: Option<String>,
+    /// Scroll the tab strip to the current tab.
+    tab_reveal: bool,
 }
 
 impl Default for State {
@@ -1996,6 +2090,8 @@ impl Default for State {
             hist_open: s.hist,
             marks_clear_armed: false,
             queries: s.queries,
+            open_env: std::env::var("DEVSUITE_NATIVE_LOGVIEW_OPEN").ok(),
+            tab_reveal: false,
         }
     }
 }
@@ -2046,15 +2142,62 @@ fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool, dot: Option<Color
     }
     let fg = if on { p.fg } else { kit::mix(p.fg3, p.fg, h) };
     ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, 7.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-    }
+    kit::focus_ring(ui, p, &resp, rect, 7.0);
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
+
+/// Whether a toolbar group `known` wide (None: not measured yet) goes on the row with `left` px
+/// free, after a separator taking `sep` px.
+fn group_fits(known: Option<f32>, left: f32, sep: f32) -> bool {
+    known.is_some_and(|w| w + sep <= left)
+}
+
+/// A group of widgets of a wrapping toolbar row: it starts a new row when it does not fit whole, and
+/// the separator is drawn only between two groups on the same row. Its width is measured as it is
+/// drawn; a frame where it changed is laid out again at once.
+fn group(ui: &mut egui::Ui, p: &Palette, key: &str, first: bool, add: impl FnOnce(&mut egui::Ui)) {
+    let id = egui::Id::NULL.with(("tb-logview-group", key));
+    let known = ui.data(|d| d.get_temp::<f32>(id));
+    let gap = ui.spacing().item_spacing.x;
+    if !first {
+        if group_fits(known, ui.available_size_before_wrap().x, 13.0 + gap) {
+            kit::tb_sep(ui, p);
+        } else {
+            ui.end_row();
+        }
+    }
+    let start = ui.cursor().min;
+    add(ui);
+    let end = ui.cursor().min;
+    // Wider than a whole row (it wrapped inside): always on its own rows.
+    let w = if (end.y - start.y).abs() < 1.0 { end.x - gap - start.x } else { f32::MAX };
+    if known.is_none_or(|k| (k - w).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(id, w));
+        ui.ctx().request_discard("logview: a toolbar group changed width");
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A button that can be disabled, in a wrapping row. `add_enabled_ui` makes a child that does not
+/// wrap: at the end of a row it ran past the right edge and stacked its buttons.
+fn row_btn(ui: &mut egui::Ui, p: &Palette, on: bool, icon: &str, label: &str, width: f32) -> egui::Response {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
+    ui.add_enabled_ui(on, |ui| kit::btn(ui, p, icon, label)).inner
+}
+
+/// Below this width the toolbar shows icons without labels and the boxes get narrower.
+const NARROW: f32 = 860.0;
 
 impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        if let Some(files) = self.open_env.take() {
+            for f in files.split('|').filter(|f| !f.is_empty()) {
+                self.open(PathBuf::from(f), &ctx);
+            }
+        }
         // Files dropped on the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         // Several dropped files open as several tabs.
@@ -2112,6 +2255,8 @@ impl State {
             self.save_marks();
         }
         let full = ui.max_rect();
+        // The strips touch: the page colour showed through the gaps between them.
+        let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.toolbar(ui, p);
         if self.docs.len() > 1 {
             self.tab_bar(ui, p);
@@ -2127,7 +2272,9 @@ impl State {
                 d.hist = None;
             }
         }
-        ui.painter().hline(full.x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+        let (line, _) = ui.allocate_exact_size(Vec2::new(full.width(), 1.0), Sense::hover());
+        ui.painter().hline(full.x_range(), line.center().y, Stroke::new(1.0, p.border));
+        ui.spacing_mut().item_spacing.y = gap;
         if let Some(doc) = self.docs.get_mut(self.cur) {
             if let Some(e) = doc.sync_filter(&self.spec, &ctx) {
                 self.filter_err = Some(e);
@@ -2143,7 +2290,12 @@ impl State {
             let body = egui::Rect::from_min_max(ui.cursor().min, egui::pos2(ui.max_rect().right(), ui.max_rect().bottom() - status_h));
             ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| self.view(ui, p));
             let status = egui::Rect::from_min_max(egui::pos2(body.left(), body.bottom()), ui.max_rect().right_bottom());
-            ui.scope_builder(egui::UiBuilder::new().max_rect(status), |ui| self.status(ui, p));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(status), |ui| {
+                // The bar is lower than a row of controls: at their height its text was cut off.
+                ui.spacing_mut().interact_size.y = 16.0;
+                self.status(ui, p);
+            });
+            ui.painter().hline(status.x_range(), status.top() + 0.5, Stroke::new(1.0, p.border));
             ui.advance_cursor_after_rect(egui::Rect::from_min_max(body.min, ui.max_rect().right_bottom()));
         }
         // A file hovering over the window.
@@ -2174,12 +2326,17 @@ impl State {
 
     fn close_tab(&mut self, i: usize) {
         if i < self.docs.len() {
+            let shown = i == self.cur;
             self.docs.remove(i);
             if self.cur > i || self.cur >= self.docs.len() {
                 self.cur = self.cur.saturating_sub(1);
             }
-            self.follow = false;
-            self.goto.clear();
+            // Closing another tab leaves the one shown as it is.
+            if shown {
+                self.follow = false;
+                self.goto.clear();
+            }
+            self.tab_reveal = true;
         }
     }
 
@@ -2188,6 +2345,7 @@ impl State {
             self.cur = i;
             self.follow = false;
             self.goto.clear();
+            self.tab_reveal = true;
         }
     }
 
@@ -2300,6 +2458,7 @@ impl State {
         let marks: BTreeSet<u64> = self.marks.iter().find(|(p, _)| p.eq_ignore_ascii_case(&key)).map(|(_, v)| v.iter().copied().collect()).unwrap_or_default();
         self.docs.push(Doc::open(path, ctx, marks));
         self.cur = self.docs.len() - 1;
+        self.tab_reveal = true;
         self.follow = false;
         self.goto.clear();
     }
@@ -2308,18 +2467,30 @@ impl State {
     fn tab_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut pick = None;
         let mut close = None;
+        let reveal = std::mem::take(&mut self.tab_reveal);
         kit::toolbar_frame(p).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt("tb-logview-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    // The strip has no scroll bar: the wheel moves it.
+                    if ui.rect_contains_pointer(ui.clip_rect()) {
+                        let dy = ui.input(|i| i.smooth_scroll_delta.y);
+                        if dy != 0.0 {
+                            ui.scroll_with_delta(Vec2::new(dy, 0.0));
+                        }
+                    }
                     for (i, d) in self.docs.iter().enumerate() {
                         let on = i == self.cur;
-                        let name = kit::elide(ui, &d.name(), 180.0, 12.5);
+                        // Cut in the middle: rotated logs differ at the end of their names.
+                        let name = kit::elide_middle(ui, &d.name(), 180.0, 12.5);
                         let font = FontId::proportional(12.5);
                         let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), font.clone(), p.fg).size().x);
                         let marks = d.marks.len();
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 44.0, 30.0), Sense::click());
+                        if on && reveal {
+                            resp.scroll_to_me(None);
+                        }
                         let (h, _) = kit::anim(ui, &resp);
                         let fill = if on { kit::accent_bg(p) } else { kit::mix(p.bg2, p.bg3, h) };
                         let stroke = if on { p.accent } else { crate::theme::border2(p) };
@@ -2331,6 +2502,8 @@ impl State {
                             ui.painter().rect_filled(xr, 4.0, p.bg3);
                         }
                         crate::icons::paint(ui, xr.shrink(3.0), "x", 12.0, if xresp.hovered() { p.fg } else { p.fg3 });
+                        kit::focus_ring(ui, p, &resp, rect, 7.0);
+                        kit::focus_ring(ui, p, &xresp, xr, 4.0);
                         let mut tip = d.path.to_string_lossy().into_owned();
                         if marks > 0 {
                             tip += &tf(format!("\n{marks} dấu trang"));
@@ -2366,6 +2539,8 @@ impl State {
             .collapsible(false)
             .resizable(true)
             .default_width(520.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 ui.label(RichText::new(t("Mỗi đoạn khớp regex được tô nền bằng màu đã chọn (không phân biệt hoa thường; quy tắc trên được ưu tiên). Kết quả tìm kiếm luôn ưu tiên nhất.")).size(12.0).color(p.fg2));
                 ui.add_space(6.0);
@@ -2447,10 +2622,15 @@ impl State {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                if kit::btn(ui, p, "folder", t("Mở file")).on_hover_text("Ctrl+O").clicked() {
-                    self.pick(&ctx);
-                }
-                let rb = kit::btn(ui, p, "history", t("Gần đây"));
+                let narrow = ui.available_width() < NARROW;
+                let mut rb = None;
+                group(ui, p, "open", true, |ui| {
+                    if kit::btn(ui, p, "folder", t("Mở file")).on_hover_text("Ctrl+O").clicked() {
+                        self.pick(&ctx);
+                    }
+                    rb = Some(kit::btn(ui, p, "history", t("Gần đây")));
+                });
+                let Some(rb) = rb else { return };
                 let mut open = None;
                 let mut forget = None;
                 egui::Popup::menu(&rb).show(|ui| {
@@ -2465,7 +2645,7 @@ impl State {
                             }
                             let name = Path::new(r).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
                             // A very long name would stretch the menu across the window.
-                            if ui.selectable_label(false, kit::elide(ui, &name, 420.0, 13.0)).on_hover_text(r).clicked() {
+                            if ui.selectable_label(false, kit::elide_middle(ui, &name, 420.0, 13.0)).on_hover_text(r).clicked() {
                                 open = Some(PathBuf::from(r));
                             }
                         });
@@ -2485,63 +2665,72 @@ impl State {
                     self.open(pth, &ctx);
                 }
                 let Some(doc) = self.docs.get(self.cur) else { return };
-                kit::tb_sep(ui, p);
                 let name = doc.name();
-                let w = (ui.available_width() - 480.0).clamp(80.0, 420.0);
-                ui.label(RichText::new(kit::elide(ui, &name, w, 13.5)).size(13.5).strong().color(p.fg)).on_hover_text(doc.path.to_string_lossy());
-                if kit::icon_btn(ui, p, "copy", t("Sao chép đường dẫn")).clicked() {
-                    ctx.copy_text(doc.path.to_string_lossy().into_owned());
-                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép đường dẫn"));
-                }
-                if kit::icon_btn(ui, p, "folder", t("Mở thư mục chứa")).clicked() {
-                    reveal_file(&ctx, &doc.path);
-                }
-                ui.add_space(6.0);
-                let mut wrap = self.wrap;
-                if chip(ui, p, t("Ngắt dòng"), wrap, None, t("Ngắt các dòng dài theo chiều rộng")).clicked() {
-                    wrap = !wrap;
-                }
-                if wrap != self.wrap {
-                    self.wrap = wrap;
-                    self.save();
-                }
-                if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất (Ctrl+End). Cuộn lên hoặc di chuyển con trỏ sẽ dừng theo dõi.")).clicked() {
-                    self.follow = !self.follow;
-                }
-                if chip(ui, p, t("Biểu đồ"), self.hist_open, None, t("Biểu đồ số dòng theo mức log và thời gian (cần dòng có dấu thời gian). Bấm một cột để lọc theo khoảng thời gian đó.")).clicked() {
-                    self.hist_open = !self.hist_open;
-                    self.save();
-                }
-                kit::tb_sep(ui, p);
-                self.marks_menu(ui, p, &ctx);
-                let nr = self.rules.iter().filter(|r| r.on && !r.pattern.is_empty()).count();
-                let rl = if nr > 0 { tf(format!("Tô màu ({nr})")) } else { t("Tô màu").to_string() };
-                if kit::btn(ui, p, "palette", &rl).on_hover_text(t("Quy tắc tô màu: regex → màu")).clicked() {
-                    self.rules_open = !self.rules_open;
-                }
-                let busy = self.exporting.is_some();
-                let filtered = self.docs.get(self.cur).is_some_and(|d| d.job.is_some());
-                let tip = if filtered { t("Lưu các dòng khớp bộ lọc ra một file mới (Ctrl+Shift+S)") } else { t("Lưu mọi dòng ra một file mới (Ctrl+Shift+S)") };
-                ui.add_enabled_ui(!busy, |ui| {
-                    if kit::btn(ui, p, "export", if busy { t("Đang xuất…") } else { t("Xuất…") }).on_hover_text(tip).on_disabled_hover_text(t("Đang xuất…")).clicked() {
-                        self.export(&ctx);
+                let w = (ui.available_width() - if narrow { 310.0 } else { 800.0 }).clamp(80.0, 420.0);
+                group(ui, p, "name", false, |ui| {
+                    let short = kit::elide_middle(ui, &name, w, 13.5);
+                    ui.add(egui::Label::new(RichText::new(short).size(13.5).strong().color(p.fg)).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(doc.path.to_string_lossy());
+                    if kit::icon_btn(ui, p, "copy", t("Sao chép đường dẫn")).clicked() {
+                        ctx.copy_text(doc.path.to_string_lossy().into_owned());
+                        kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép đường dẫn"));
+                    }
+                    if kit::icon_btn(ui, p, "folder", t("Mở thư mục chứa")).clicked() {
+                        reveal_file(&ctx, &doc.path);
                     }
                 });
-                crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t(
-                    "Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nCtrl+C  sao chép dòng đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Esc  bỏ chọn\nCtrl+Home  đầu file · Ctrl+End  cuối file và theo dõi\nCtrl+Shift+S  xuất các dòng đang hiện",
-                ));
-                if kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file (Ctrl+W)")).clicked() {
-                    self.close_tab(self.cur);
-                }
+                group(ui, p, "view", false, |ui| {
+                    if chip(ui, p, t("Ngắt dòng"), self.wrap, None, t("Ngắt các dòng dài theo chiều rộng")).clicked() {
+                        self.wrap = !self.wrap;
+                        self.save();
+                    }
+                    if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất (Ctrl+End). Cuộn lên hoặc di chuyển con trỏ sẽ dừng theo dõi.")).clicked() {
+                        self.follow = !self.follow;
+                    }
+                    if chip(ui, p, t("Biểu đồ"), self.hist_open, None, t("Biểu đồ số dòng theo mức log và thời gian (cần dòng có dấu thời gian). Bấm một cột để lọc theo khoảng thời gian đó.")).clicked() {
+                        self.hist_open = !self.hist_open;
+                        self.save();
+                    }
+                });
+                group(ui, p, "tools", false, |ui| {
+                    self.marks_menu(ui, p, &ctx, narrow);
+                    let nr = self.rules.iter().filter(|r| r.on && !r.pattern.is_empty()).count();
+                    let rl = match (narrow, nr) {
+                        (true, 0) => String::new(),
+                        (true, _) => nr.to_string(),
+                        (false, 0) => t("Tô màu").to_string(),
+                        (false, _) => tf(format!("Tô màu ({nr})")),
+                    };
+                    if kit::btn(ui, p, "palette", &rl).on_hover_text(t("Quy tắc tô màu: regex → màu")).clicked() {
+                        self.rules_open = !self.rules_open;
+                    }
+                    let busy = self.exporting.is_some();
+                    let filtered = self.docs.get(self.cur).is_some_and(|d| d.job.is_some());
+                    let tip = if filtered { t("Lưu các dòng khớp bộ lọc ra một file mới (Ctrl+Shift+S)") } else { t("Lưu mọi dòng ra một file mới (Ctrl+Shift+S)") };
+                    let el = if narrow { "" } else if busy { t("Đang xuất…") } else { t("Xuất…") };
+                    if row_btn(ui, p, !busy, "export", el, if narrow { 30.0 } else { 110.0 }).on_hover_text(tip).on_disabled_hover_text(t("Đang xuất…")).clicked() {
+                        self.export(&ctx);
+                    }
+                    crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t(
+                        "Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nCtrl+C  sao chép dòng đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Esc  bỏ chọn\nCtrl+Home  đầu file · Ctrl+End  cuối file và theo dõi\nCtrl+Shift+S  xuất các dòng đang hiện",
+                    ));
+                    if kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file (Ctrl+W)")).clicked() {
+                        self.close_tab(self.cur);
+                    }
+                });
             });
         });
     }
 
     /// The bookmarks button: a list of the marked lines with their text; a click jumps there.
-    fn marks_menu(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+    fn marks_menu(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, narrow: bool) {
         let Some(doc) = self.docs.get_mut(self.cur) else { return };
         let n = doc.marks.len();
-        let label = if n > 0 { tf(format!("Dấu trang ({n})")) } else { t("Dấu trang").to_string() };
+        let label = match (narrow, n) {
+            (true, 0) => String::new(),
+            (true, _) => n.to_string(),
+            (false, 0) => t("Dấu trang").to_string(),
+            (false, _) => tf(format!("Dấu trang ({n})")),
+        };
         let rb = kit::btn(ui, p, "pin", &label).on_hover_text(t("Ctrl+F2 đánh dấu dòng đang chọn · F2 / Shift+F2 tới dấu tiếp / trước"));
         let mut jump = None;
         let mut clear = false;
@@ -2613,182 +2802,196 @@ impl State {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                let w = (ui.available_width() * 0.28).clamp(140.0, 320.0);
-                // Which box holds the bad regex (only looked at while there is an error).
-                let bad_query = self.filter_err.is_some() && spec_pattern(&self.spec, &self.spec.query).is_err();
-                let bad_ex = self.filter_err.is_some() && spec_pattern(&self.spec, &self.spec.exclude).is_err();
-                let mut te = egui::TextEdit::singleline(&mut self.spec.query).id(filter_id()).hint_text(t("Lọc theo văn bản…  (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
-                if bad_query {
-                    te = te.text_color(kit::RED);
-                }
-                let r = ui.add(te);
-                if let Some(e) = self.filter_err.as_ref().filter(|_| bad_query) {
-                    ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
-                    r.clone().on_hover_text(tf(format!("Regex không hợp lệ: {e}")));
-                }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    nav = Some(!ui.input(|i| i.modifiers.shift));
-                    r.request_focus();
-                }
-                // Escape takes the focus away before the widget runs: look at lost_focus.
-                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    self.spec.query.clear();
-                }
-                // A text the user settled on (Enter, or left the box) goes to the history.
-                if r.lost_focus() && !bad_query && !self.spec.query.trim().is_empty() && self.queries.first().is_none_or(|s| s.q != self.spec.query || s.regex != self.spec.regex) {
-                    push_query(&mut self.queries, &self.spec.query, self.spec.regex);
-                    self.save();
-                }
-                let hb = ui.add_enabled_ui(!self.queries.is_empty(), |ui| kit::icon_btn(ui, p, "history", t("Bộ lọc đã dùng"))).inner.on_disabled_hover_text(t("Chưa có bộ lọc nào: nhập văn bản rồi bấm Enter"));
-                let mut pick_q: Option<SavedQuery> = None;
-                let mut forget_q = false;
-                egui::Popup::menu(&hb).show(|ui| {
-                    ui.set_min_width(260.0);
-                    ui.set_max_width(460.0);
-                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for s in &self.queries {
-                            let mut text = RichText::new(kit::elide(ui, &s.q, 400.0, 12.5)).monospace().size(12.5);
-                            if s.regex {
-                                text = text.color(p.accent);
+                let avail = ui.available_width();
+                let narrow = avail < NARROW;
+                // A narrow page gives the two boxes the whole row, less the buttons beside them.
+                let (w, ex_w) = if narrow {
+                    let boxes = avail - 122.0;
+                    ((boxes * 0.6).max(140.0), (boxes * 0.4).max(100.0))
+                } else {
+                    let w = (avail * 0.28).clamp(140.0, 320.0);
+                    (w, (w * 0.6).max(120.0))
+                };
+                group(ui, p, "text", true, |ui| {
+                    // Which box holds the bad regex (only looked at while there is an error).
+                    let bad_query = self.filter_err.is_some() && spec_pattern(&self.spec, &self.spec.query).is_err();
+                    let bad_ex = self.filter_err.is_some() && spec_pattern(&self.spec, &self.spec.exclude).is_err();
+                    let mut te = egui::TextEdit::singleline(&mut self.spec.query).id(filter_id()).hint_text(t("Lọc theo văn bản…  (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
+                    if bad_query {
+                        te = te.text_color(kit::RED);
+                    }
+                    let r = ui.add(te);
+                    if let Some(e) = self.filter_err.as_ref().filter(|_| bad_query) {
+                        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+                        r.clone().on_hover_text(tf(format!("Regex không hợp lệ: {e}")));
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        nav = Some(!ui.input(|i| i.modifiers.shift));
+                        r.request_focus();
+                    }
+                    // Escape takes the focus away before the widget runs: look at lost_focus.
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.spec.query.clear();
+                    }
+                    // A text the user settled on (Enter, or left the box) goes to the history.
+                    if r.lost_focus() && !bad_query && !self.spec.query.trim().is_empty() && self.queries.first().is_none_or(|s| s.q != self.spec.query || s.regex != self.spec.regex) {
+                        push_query(&mut self.queries, &self.spec.query, self.spec.regex);
+                        self.save();
+                    }
+                    let hb = ui.add_enabled_ui(!self.queries.is_empty(), |ui| kit::icon_btn(ui, p, "history", t("Bộ lọc đã dùng"))).inner.on_disabled_hover_text(t("Chưa có bộ lọc nào: nhập văn bản rồi bấm Enter"));
+                    let mut pick_q: Option<SavedQuery> = None;
+                    let mut forget_q = false;
+                    egui::Popup::menu(&hb).show(|ui| {
+                        ui.set_min_width(260.0);
+                        ui.set_max_width(460.0);
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            for s in &self.queries {
+                                let mut text = RichText::new(kit::elide(ui, &s.q, 400.0, 12.5)).monospace().size(12.5);
+                                if s.regex {
+                                    text = text.color(p.accent);
+                                }
+                                let tip = if s.regex { tf(format!("Regex: {}", s.q)) } else { s.q.clone() };
+                                if ui.selectable_label(s.q == self.spec.query && s.regex == self.spec.regex, text).on_hover_text(tip).clicked() {
+                                    pick_q = Some(s.clone());
+                                    ui.close();
+                                }
                             }
-                            let tip = if s.regex { tf(format!("Regex: {}", s.q)) } else { s.q.clone() };
-                            if ui.selectable_label(s.q == self.spec.query && s.regex == self.spec.regex, text).on_hover_text(tip).clicked() {
-                                pick_q = Some(s.clone());
+                        });
+                        ui.separator();
+                        if ui.button(t("Xoá lịch sử lọc")).clicked() {
+                            forget_q = true;
+                            ui.close();
+                        }
+                    });
+                    if let Some(s) = pick_q {
+                        self.spec.query = s.q;
+                        self.spec.regex = s.regex;
+                    }
+                    if forget_q {
+                        self.queries.clear();
+                        self.save();
+                    }
+                    let mut te = egui::TextEdit::singleline(&mut self.spec.exclude).id(egui::Id::NULL.with("tb-logview-exclude")).hint_text(t("Loại trừ…")).desired_width(ex_w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
+                    if bad_ex {
+                        te = te.text_color(kit::RED);
+                    }
+                    let xr = ui.add(te);
+                    if !self.spec.exclude.is_empty() && !bad_ex {
+                        // Shows that lines are being hidden, even when the box is out of focus.
+                        ui.painter().rect_stroke(xr.rect, 4.0, Stroke::new(1.0, AMBER), egui::StrokeKind::Inside);
+                    }
+                    if bad_ex {
+                        ui.painter().rect_stroke(xr.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+                    }
+                    if xr.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        self.spec.exclude.clear();
+                    }
+                    match self.filter_err.as_ref().filter(|_| bad_ex) {
+                        Some(e) => xr.on_hover_text(tf(format!("Regex không hợp lệ: {e}"))),
+                        None => xr.on_hover_text(t("Ẩn các dòng khớp ô này (văn bản, hoặc regex khi bật .*), vd: healthcheck. Esc để xoá.")),
+                    };
+                    if chip(ui, p, ".*", self.spec.regex, None, t("Biểu thức chính quy (regex)")).clicked() {
+                        self.spec.regex = !self.spec.regex;
+                    }
+                    if chip(ui, p, "Aa", self.spec.case, None, t("Phân biệt hoa thường")).clicked() {
+                        self.spec.case = !self.spec.case;
+                    }
+                });
+                group(ui, p, "levels", false, |ui| {
+                    for (k, lv) in LEVELS.iter().enumerate() {
+                        let r = chip(ui, p, lv.name(), self.spec.levels[k], Some(lv.color(p)), t("Bấm để bật/tắt, Alt+bấm để chỉ hiện mức này"));
+                        if r.clicked() {
+                            if ui.input(|i| i.modifiers.alt) {
+                                let solo = self.spec.levels.iter().enumerate().all(|(j, on)| *on == (j == k));
+                                self.spec.levels = if solo { [true; 5] } else { std::array::from_fn(|j| j == k) };
+                            } else {
+                                self.spec.levels[k] = !self.spec.levels[k];
+                            }
+                        }
+                    }
+                });
+                group(ui, p, "goto", false, |ui| {
+                    let g = ui.add(egui::TextEdit::singleline(&mut self.goto).id(goto_id()).hint_text(t("Tới dòng… (Ctrl+G)")).desired_width(150.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                    if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        // The view takes the focus in this same frame: it must not see this Enter
+                        // too (it would open the JSON of the line jumped to).
+                        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                        match parse_line_no(&self.goto) {
+                            Some(n) => {
+                                if let Some(d) = self.docs.get_mut(self.cur) {
+                                    let max = d.shared.index.read().unwrap().lines().saturating_sub(1);
+                                    let n = n.min(max);
+                                    d.sel = Some((n, n));
+                                    d.reveal = true;
+                                    self.follow = false;
+                                    ctx.memory_mut(|m| m.request_focus(view_id()));
+                                }
+                            }
+                            None => kit::toast(&ctx, kit::Kind::Error, t("Số dòng không hợp lệ")),
+                        }
+                    }
+                });
+                group(ui, p, "mode", false, |ui| {
+                    let n = self.spec.context;
+                    let label = format!("±{n}");
+                    let cr = chip(ui, p, &label, n > 0, None, t("Dòng ngữ cảnh: hiện thêm vài dòng trước và sau mỗi dòng khớp (như grep -C), để thấy cả stack trace quanh lỗi"));
+                    let mut picked = None;
+                    egui::Popup::menu(&cr).show(|ui| {
+                        ui.set_min_width(170.0);
+                        for k in CONTEXT_STEPS {
+                            let text = if k == 0 { t("Không có ngữ cảnh").to_string() } else { tf(format!("±{k} dòng")) };
+                            if ui.selectable_label(n == k, text).clicked() {
+                                picked = Some(k);
                                 ui.close();
                             }
                         }
                     });
-                    ui.separator();
-                    if ui.button(t("Xoá lịch sử lọc")).clicked() {
-                        forget_q = true;
-                        ui.close();
+                    if let Some(k) = picked.filter(|k| *k != n) {
+                        self.spec.context = k;
+                        self.save();
                     }
-                });
-                if let Some(s) = pick_q {
-                    self.spec.query = s.q;
-                    self.spec.regex = s.regex;
-                }
-                if forget_q {
-                    self.queries.clear();
-                    self.save();
-                }
-                let mut te = egui::TextEdit::singleline(&mut self.spec.exclude).hint_text(t("Loại trừ…")).desired_width((w * 0.6).max(120.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
-                if bad_ex {
-                    te = te.text_color(kit::RED);
-                }
-                let xr = ui.add(te);
-                if !self.spec.exclude.is_empty() && !bad_ex {
-                    // Shows that lines are being hidden, even when the box is out of focus.
-                    ui.painter().rect_stroke(xr.rect, 4.0, Stroke::new(1.0, AMBER), egui::StrokeKind::Inside);
-                }
-                if bad_ex {
-                    ui.painter().rect_stroke(xr.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
-                }
-                if xr.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                    self.spec.exclude.clear();
-                }
-                match self.filter_err.as_ref().filter(|_| bad_ex) {
-                    Some(e) => xr.on_hover_text(tf(format!("Regex không hợp lệ: {e}"))),
-                    None => xr.on_hover_text(t("Ẩn các dòng khớp ô này (văn bản, hoặc regex khi bật .*), vd: healthcheck. Esc để xoá.")),
-                };
-                if chip(ui, p, ".*", self.spec.regex, None, t("Biểu thức chính quy (regex)")).clicked() {
-                    self.spec.regex = !self.spec.regex;
-                }
-                if chip(ui, p, "Aa", self.spec.case, None, t("Phân biệt hoa thường")).clicked() {
-                    self.spec.case = !self.spec.case;
-                }
-                kit::tb_sep(ui, p);
-                for (k, lv) in LEVELS.iter().enumerate() {
-                    let r = chip(ui, p, lv.name(), self.spec.levels[k], Some(lv.color(p)), t("Bấm để bật/tắt, Alt+bấm để chỉ hiện mức này"));
-                    if r.clicked() {
-                        if ui.input(|i| i.modifiers.alt) {
-                            let solo = self.spec.levels.iter().enumerate().all(|(j, on)| *on == (j == k));
-                            self.spec.levels = if solo { [true; 5] } else { std::array::from_fn(|j| j == k) };
-                        } else {
-                            self.spec.levels[k] = !self.spec.levels[k];
+                    let mut mode = if self.highlight { Mode::Highlight } else { Mode::Only };
+                    if kit::seg(ui, p, &mut mode, &[(Mode::Only, t("Chỉ dòng khớp")), (Mode::Highlight, t("Tô sáng"))]) {
+                        self.highlight = mode == Mode::Highlight;
+                        if let Some(d) = self.docs.get_mut(self.cur) {
+                            d.keep_place();
                         }
+                        self.save();
                     }
-                }
-                kit::tb_sep(ui, p);
-                let tip = t("Khoảng thời gian (theo dấu thời gian đầu dòng; dòng không có dấu thời gian đi theo dòng trước nó).\nVí dụ: 2024-05-01 · 2024-05-01 10:00 · 2024-05-01T10:00:30 · 10:00 · 10:00:30.5\nNhận ISO 8601, 2024/05/01 …, [01/May/2024:10:00:00] (Apache), May  1 10:00:00 (syslog), 10:00:00.\nĐể trống một đầu: không giới hạn.");
-                for (k, txt) in [(0, &mut self.time_from), (1, &mut self.time_to)] {
-                    let bad = if k == 0 { self.time_bad.0 } else { self.time_bad.1 };
-                    let hint = if k == 0 { t("Từ thời điểm…") } else { t("Đến…") };
-                    let mut te = egui::TextEdit::singleline(txt).hint_text(hint).desired_width(132.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.0));
-                    if bad {
-                        te = te.text_color(kit::RED);
-                    }
-                    let r = ui.add(te);
-                    if bad {
-                        ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
-                    }
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                        txt.clear();
-                    }
-                    r.on_hover_text(if bad { tf(format!("Không hiểu thời điểm này.\n{tip}")) } else { tip.to_string() });
-                }
-                if (!self.time_from.is_empty() || !self.time_to.is_empty()) && kit::icon_btn(ui, p, "x", t("Bỏ khoảng thời gian")).clicked() {
-                    self.time_from.clear();
-                    self.time_to.clear();
-                }
-                kit::tb_sep(ui, p);
-                let n = self.spec.context;
-                let label = if n > 0 { format!("±{n}") } else { "±".to_string() };
-                let cr = chip(ui, p, &label, n > 0, None, t("Dòng ngữ cảnh: hiện thêm vài dòng trước và sau mỗi dòng khớp (như grep -C), để thấy cả stack trace quanh lỗi"));
-                let mut picked = None;
-                egui::Popup::menu(&cr).show(|ui| {
-                    ui.set_min_width(170.0);
-                    for k in CONTEXT_STEPS {
-                        let text = if k == 0 { t("Không có ngữ cảnh").to_string() } else { tf(format!("±{k} dòng")) };
-                        if ui.selectable_label(n == k, text).clicked() {
-                            picked = Some(k);
-                            ui.close();
-                        }
-                    }
-                });
-                if let Some(k) = picked.filter(|k| *k != n) {
-                    self.spec.context = k;
-                    self.save();
-                }
-                kit::tb_sep(ui, p);
-                let mut mode = if self.highlight { Mode::Highlight } else { Mode::Only };
-                if kit::seg(ui, p, &mut mode, &[(Mode::Only, t("Chỉ dòng khớp")), (Mode::Highlight, t("Tô sáng"))]) {
-                    self.highlight = mode == Mode::Highlight;
-                    if let Some(d) = self.docs.get_mut(self.cur) {
-                        d.reveal = d.sel.is_some();
-                    }
-                    self.save();
-                }
-                let has_filter = self.spec.active();
-                ui.add_enabled_ui(has_filter, |ui| {
+                    let has_filter = self.spec.active();
                     let none = t("Chưa có bộ lọc: nhập văn bản, chọn mức log hoặc khoảng thời gian");
-                    if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Kết quả trước (Shift+F3)")).on_disabled_hover_text(none).clicked() {
+                    if row_btn(ui, p, has_filter, "chevron-left", "", 30.0).on_hover_text(t("Kết quả trước (Shift+F3)")).on_disabled_hover_text(none).clicked() {
                         nav = Some(false);
                     }
-                    if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Kết quả tiếp (F3)")).on_disabled_hover_text(none).clicked() {
+                    if row_btn(ui, p, has_filter, "chevron-right", "", 30.0).on_hover_text(t("Kết quả tiếp (F3)")).on_disabled_hover_text(none).clicked() {
                         nav = Some(true);
                     }
                 });
-                kit::tb_sep(ui, p);
-                let g = ui.add(egui::TextEdit::singleline(&mut self.goto).id(goto_id()).hint_text(t("Tới dòng… (Ctrl+G)")).desired_width(120.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-                if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    // The view takes the focus in this same frame: it must not see this Enter
-                    // too (it would open the JSON of the line jumped to).
-                    ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-                    match parse_line_no(&self.goto) {
-                        Some(n) => {
-                            if let Some(d) = self.docs.get_mut(self.cur) {
-                                let max = d.shared.index.read().unwrap().lines().saturating_sub(1);
-                                let n = n.min(max);
-                                d.sel = Some((n, n));
-                                d.reveal = true;
-                                self.follow = false;
-                                ctx.memory_mut(|m| m.request_focus(view_id()));
-                            }
+                group(ui, p, "time", false, |ui| {
+                    let tip = t("Khoảng thời gian (theo dấu thời gian đầu dòng; dòng không có dấu thời gian đi theo dòng trước nó).\nVí dụ: 2024-05-01 · 2024-05-01 10:00 · 2024-05-01T10:00:30 · 10:00 · 10:00:30.5\nNhận ISO 8601, 2024/05/01 …, [01/May/2024:10:00:00] (Apache), May  1 10:00:00 (syslog), 10:00:00.\nĐể trống một đầu: không giới hạn.");
+                    // Wide enough for a full stamp; on a narrow page only once one is typed.
+                    let time_w = if avail < 690.0 && self.time_from.len().max(self.time_to.len()) < 16 { 110.0 } else { 172.0 };
+                    for (k, txt) in [(0, &mut self.time_from), (1, &mut self.time_to)] {
+                        let bad = if k == 0 { self.time_bad.0 } else { self.time_bad.1 };
+                        let hint = if k == 0 { t("Từ thời điểm…") } else { t("Đến…") };
+                        let mut te = egui::TextEdit::singleline(txt).hint_text(hint).id(egui::Id::NULL.with(("tb-logview-time", k))).desired_width(time_w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.0));
+                        if bad {
+                            te = te.text_color(kit::RED);
                         }
-                        None => kit::toast(&ctx, kit::Kind::Error, t("Số dòng không hợp lệ")),
+                        let r = ui.add(te);
+                        if bad {
+                            ui.painter().rect_stroke(r.rect, 4.0, Stroke::new(1.5, kit::RED), egui::StrokeKind::Inside);
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                            txt.clear();
+                        }
+                        r.on_hover_text(if bad { tf(format!("Không hiểu thời điểm này.\n{tip}")) } else { tip.to_string() });
                     }
-                }
+                    if (!self.time_from.is_empty() || !self.time_to.is_empty()) && kit::icon_btn(ui, p, "x", t("Bỏ khoảng thời gian")).clicked() {
+                        self.time_from.clear();
+                        self.time_to.clear();
+                    }
+                });
             });
         });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F3)) {
@@ -2817,11 +3020,15 @@ impl State {
         let out = doc.hist.as_ref().map(|h| h.out.clone()).unwrap();
         let (from, to) = (self.spec.from, self.spec.to);
         let mut set: Option<(Ts, Ts, bool)> = None;
+        // A low window keeps the room for the log.
+        let short = ui.max_rect().height() < 620.0;
         kit::toolbar_frame(p).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let o = out.lock().unwrap();
             let w = ui.available_width();
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 64.0), Sense::click());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 14.0;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, if short { 44.0 } else { 64.0 }), Sense::click());
             ui.painter().rect_filled(rect, 6.0, p.bg2);
             let n = ((w / 7.0) as usize).clamp(10, 160);
             let cols = o.hist.columns(n);
@@ -2861,7 +3068,8 @@ impl State {
                             y -= h;
                         }
                     }
-                    let end = Ts::from_key(start + cols.len() as i64 * cw - 1, dated);
+                    // The last stamp (to bucket precision), not the end of the last column after it.
+                    let end = Ts::from_key(o.hist.span().map_or(*start, |s| s.1 - o.hist.res), dated);
                     foot_l = fmt_ts(Ts::from_key(*start, dated));
                     foot_r = fmt_ts(end);
                     if let Some(i) = hover {
@@ -2926,6 +3134,7 @@ impl State {
         let Some(job) = doc.job.as_ref() else { return };
         let o = job.out.lock().unwrap();
         let cur = doc.sel.map(|s| s.1);
+        let done = o.caught_up;
         let all: Vec<u64> = o.all_hits();
         let hit = if fwd {
             let i = cur.map_or(0, |c| all.partition_point(|&l| l <= c));
@@ -2939,8 +3148,11 @@ impl State {
             Some(l) => {
                 doc.sel = Some((l, l));
                 doc.reveal = true;
+                doc.reveal_x = true;
                 self.follow = false;
             }
+            // Still reading the file: a match may yet come.
+            None if !done => {}
             None => kit::toast(ctx, kit::Kind::Info, t("Không có dòng nào khớp")),
         }
     }
@@ -2958,7 +3170,9 @@ impl State {
                 ui.label(RichText::new(t("Mở gần đây")).size(12.0).color(p.fg3));
                 ui.add_space(4.0);
                 let w = ui.available_width().min(520.0);
-                for r in self.recent.iter().take(8) {
+                // As many as fit: the page does not scroll (the rest is under "Gần đây").
+                let fit = (ui.available_height() / (40.0 + ui.spacing().item_spacing.y)).floor().max(1.0) as usize;
+                for r in self.recent.iter().take(fit.min(8)) {
                     let path = Path::new(r);
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| r.clone());
                     let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2969,8 +3183,8 @@ impl State {
                     }
                     crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(16.0)), "file", 16.0, p.fg2);
                     let tw = w - 44.0;
-                    ui.painter().text(egui::pos2(rect.left() + 36.0, rect.top() + 12.0), egui::Align2::LEFT_CENTER, kit::elide(ui, &name, tw, 13.0), FontId::proportional(13.0), p.fg);
-                    ui.painter().text(egui::pos2(rect.left() + 36.0, rect.top() + 28.0), egui::Align2::LEFT_CENTER, kit::elide(ui, &dir, tw, 11.0), FontId::proportional(11.0), p.fg3);
+                    ui.painter().text(egui::pos2(rect.left() + 36.0, rect.top() + 12.0), egui::Align2::LEFT_CENTER, kit::elide_middle(ui, &name, tw, 13.0), FontId::proportional(13.0), p.fg);
+                    ui.painter().text(egui::pos2(rect.left() + 36.0, rect.top() + 28.0), egui::Align2::LEFT_CENTER, kit::elide_middle(ui, &dir, tw, 11.0), FontId::proportional(11.0), p.fg3);
                     if resp.on_hover_text(r).clicked() {
                         open = Some(PathBuf::from(r));
                     }
@@ -3023,7 +3237,17 @@ impl State {
         }
         let mut right = Vec::new();
         if let Some((a, b)) = doc.sel {
-            let n = a.abs_diff(b) + 1;
+            let mut n = a.abs_diff(b) + 1;
+            if let Some(j) = &doc.job {
+                let o = j.out.lock().unwrap();
+                if !self.highlight {
+                    // The lines between that the filter hides are neither shown nor copied.
+                    n = o.rows_between(a.min(b), a.max(b)).max(1);
+                }
+                if let Some(i) = o.hit_no(b).filter(|_| a == b && !narrow) {
+                    right.push(tf(format!("Kết quả {} / {}", fmt_count(i), fmt_count(o.hit_count()))));
+                }
+            }
             right.push(if n == 1 { tf(format!("Dòng {}", fmt_count(b + 1))) } else { tf(format!("Đã chọn {} dòng", fmt_count(n))) });
         }
         if let Some(ms) = span {
@@ -3057,7 +3281,9 @@ impl State {
         if ix.indexing {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        let rect = ui.available_rect_before_wrap();
+        let mut rect = ui.available_rect_before_wrap();
+        let outer = rect;
+        let mut clear_filter = false;
         ui.painter().rect_filled(rect, 0.0, p.bg);
         if let Some(e) = &ix.error {
             let e = e.clone();
@@ -3077,17 +3303,6 @@ impl State {
         let row_line = |r: u64| -> Option<u64> { if rows_only { fo.and_then(|o| o.line(r)) } else { (r < total).then_some(r) } };
         let line_row = |l: u64| -> u64 { if rows_only { fo.map_or(0, |o| o.row_of(l)) } else { l } };
 
-        let id = view_id();
-        let resp = ui.interact(rect, id, Sense::click_and_drag());
-        ui.advance_cursor_after_rect(rect);
-        if resp.clicked() || resp.drag_started() {
-            resp.request_focus();
-        }
-        let focused = resp.has_focus();
-        if focused {
-            ctx.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false }));
-        }
-
         let font = FontId::monospace(12.5);
         let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 4.0;
         let digits = fmt_count(ix.lines().max(1)).len() as f32;
@@ -3097,25 +3312,41 @@ impl State {
         let bar_w = 10.0;
         let text_x = rect.left() + gutter + 8.0;
         let text_w = (rect.right() - bar_w - 4.0 - text_x).max(40.0);
+        // Lines wider than the view get a horizontal scroll bar under them. `max_w` only grows
+        // while the file stays the same, so the bar does not come and go with the lines shown.
+        let hbar = !wrap && total > 0 && doc.max_w > text_w;
+        if hbar {
+            rect.max.y -= bar_w;
+        }
+        let max_h = (doc.max_w - text_w + 40.0).max(0.0);
+        doc.hscroll = if hbar { doc.hscroll.min(max_h) } else { 0.0 };
+
+        let id = view_id();
+        let resp = ui.interact(rect, id, Sense::click_and_drag());
+        ui.advance_cursor_after_rect(outer);
+        if resp.clicked() || resp.drag_started() {
+            resp.request_focus();
+        }
+        let focused = resp.has_focus();
+        if focused {
+            ctx.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: false }));
+        }
+
         let vis = ((rect.height() / row_h).floor() as u64).max(1);
 
         // Input: wheel, keys, copy.
         let mut copy = false;
+        let mut wheel_rows = 0i64;
         if resp.hovered() {
             let d = ui.input(|i| i.smooth_scroll_delta);
             if d.y != 0.0 {
                 doc.wheel -= d.y / row_h;
                 let whole = doc.wheel.trunc();
                 doc.wheel -= whole;
-                if whole < 0.0 {
-                    doc.top = doc.top.saturating_sub((-whole) as u64);
-                    *follow = false;
-                } else {
-                    doc.top += whole as u64;
-                }
+                wheel_rows = whole as i64;
             }
             if !wrap && d.x != 0.0 {
-                doc.hscroll = (doc.hscroll - d.x).clamp(0.0, (doc.max_w - text_w + 40.0).max(0.0));
+                doc.hscroll = (doc.hscroll - d.x).clamp(0.0, if hbar { max_h } else { 0.0 });
             }
         }
         if focused {
@@ -3151,7 +3382,7 @@ impl State {
                     doc.hscroll = (doc.hscroll - 40.0).max(0.0);
                 }
                 if i.key_pressed(Key::ArrowRight) && !wrap {
-                    doc.hscroll = (doc.hscroll + 40.0).min((doc.max_w - text_w + 40.0).max(0.0));
+                    doc.hscroll = (doc.hscroll + 40.0).min(if hbar { max_h } else { 0.0 });
                 }
                 copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
             });
@@ -3211,8 +3442,12 @@ impl State {
             }
             let l = row_line(r)?;
             let line = doc.line(&ix, l);
-            let mut shown: String = line.text.chars().take(MAX_SHOW_CHARS).map(|c| if c == '\t' { ' ' } else { c }).collect();
-            if line.cut || shown.len() < line.text.len() {
+            // A tab is drawn as four spaces, so the indent of a stack trace shows.
+            let mut shown = String::with_capacity(line.text.len().min(MAX_SHOW_CHARS) + 8);
+            for c in line.text.chars().take(MAX_SHOW_CHARS) {
+                if c == '\t' { shown.push_str("    ") } else { shown.push(c) }
+            }
+            if line.cut || line.text.chars().nth(MAX_SHOW_CHARS).is_some() {
                 shown.push_str(" …");
             }
             let base = match line.level {
@@ -3283,14 +3518,60 @@ impl State {
             acc += h;
             max_top -= 1;
         }
-        if *follow {
-            doc.top = max_top;
+        let view_h = rect.height();
+        if doc.top > max_top {
+            (doc.top, doc.off) = (max_top, 0.0);
         }
-        if doc.reveal {
+        if wheel_rows != 0 {
+            // The user took over: do not jump back when the filter gets there.
+            (doc.reveal, doc.anchor) = (false, None);
+            if wheel_rows < 0 {
+                *follow = false;
+            }
+            let n = wheel_rows.unsigned_abs();
+            if n > 200 {
+                doc.top = if wheel_rows < 0 { doc.top.saturating_sub(n) } else { (doc.top + n).min(max_top) };
+                doc.off = 0.0;
+            } else {
+                // How far a row reaches below the view when it starts at its top.
+                let over = |lays: &mut HashMap<u64, RowLay>, doc: &mut Doc| {
+                    let r = doc.top;
+                    layout(lays, doc, ui, r);
+                    lays.get(&r).map_or(0.0, |l| (l.h - view_h).max(0.0))
+                };
+                for _ in 0..n {
+                    if wheel_rows > 0 {
+                        let room = over(&mut lays, doc);
+                        if doc.off < room {
+                            doc.off = (doc.off + row_h).min(room);
+                        } else if doc.top < max_top {
+                            (doc.top, doc.off) = (doc.top + 1, 0.0);
+                        }
+                    } else if doc.off > 0.0 {
+                        doc.off = (doc.off - row_h).max(0.0);
+                    } else if doc.top > 0 {
+                        doc.top -= 1;
+                        doc.off = over(&mut lays, doc);
+                    }
+                }
+            }
+        }
+        if *follow {
+            (doc.top, doc.off) = (max_top, f32::MAX);
+            doc.anchor = None;
+        }
+        // While a new filter is still being run, its rows near the wanted line are not there yet.
+        let ready = |l: u64| !rows_only || fo.is_some_and(|o| o.caught_up || o.done > l);
+        if let Some(a) = doc.anchor.filter(|a| ready(*a)) {
+            doc.anchor = None;
+            (doc.top, doc.off) = (line_row(a), 0.0);
+        }
+        if doc.reveal && doc.sel.is_none_or(|s| ready(s.1)) {
             doc.reveal = false;
             if let Some((_, c)) = doc.sel {
                 let r = line_row(c);
                 if r < doc.top || r >= doc.top + doc.shown.max(1) {
+                    doc.off = 0.0;
                     doc.top = if r < doc.top { r } else { r.saturating_sub(doc.shown.max(1) / 2) };
                     if r >= doc.top + vis {
                         doc.top = r.saturating_sub(vis / 2);
@@ -3299,6 +3580,28 @@ impl State {
             }
         }
         doc.top = doc.top.min(max_top);
+        // Only a row taller than the view starts above it.
+        let top = doc.top;
+        layout(&mut lays, doc, ui, top);
+        doc.off = doc.off.min(lays.get(&top).map_or(0.0, |l| (l.h - view_h).max(0.0)));
+        // A match past the right edge comes into view too.
+        if doc.reveal_x && !doc.reveal {
+            doc.reveal_x = false;
+            if let Some((_, c)) = doc.sel.filter(|_| !wrap) {
+                let r = line_row(c);
+                layout(&mut lays, doc, ui, r);
+                if let (Some(lay), Some(re)) = (lays.get(&r), hl.as_ref()) {
+                    let text = lay.text.text();
+                    if let Some(m) = re.find(text) {
+                        let at = |b: usize| lay.text.pos_from_cursor(egui::text::CCursor::new(text[..b].chars().count())).left();
+                        doc.hscroll = scroll_to_span(doc.hscroll, text_w, at(m.start()), at(m.end()));
+                        // The bar may not be up yet: the next frame keeps this position.
+                        doc.max_w = doc.max_w.max(lay.text.size().x);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
 
         // Draw.
         let painter = ui.painter_at(rect);
@@ -3306,7 +3609,7 @@ impl State {
         let mut hits: Vec<(f32, f32, u64, u64)> = Vec::new();
         let mut toggles: Vec<(egui::Rect, u64)> = Vec::new();
         let mut mark_hits: Vec<(egui::Rect, u64)> = Vec::new();
-        let mut y = rect.top();
+        let mut y = rect.top() - doc.off;
         let mut r = doc.top;
         let mut fully = 0;
         let mut max_w: f32 = 0.0;
@@ -3337,7 +3640,7 @@ impl State {
                 painter.extend(egui::Shape::dashed_line(&[egui::pos2(rect.left() + gutter, y), egui::pos2(rect.right() - bar_w, y)], sep, 6.0, 4.0));
             }
             if let Some(lv) = lay.level {
-                painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 3.0, y + 2.0), egui::vec2(3.0, row_h - 4.0)), 1.5, lv.color(p));
+                painter.rect_filled(egui::Rect::from_min_size(egui::pos2(rect.left() + 3.0, y + 2.0), egui::vec2(3.0, lay.h - 4.0)), 1.5, lv.color(p));
             }
             // The bookmark dot; a click in that strip toggles it.
             let dot = egui::pos2(rect.left() + 14.0, y + row_h / 2.0);
@@ -3370,19 +3673,30 @@ impl State {
             }
             r += 1;
         }
-        doc.max_w = max_w;
+        doc.max_w = doc.max_w.max(max_w);
         doc.shown = fully.max(1);
+        doc.sel_seen = doc.sel.is_some_and(|(_, c)| hits.iter().any(|h| h.3 == c));
+        if doc.anchor.is_none() && !doc.reveal {
+            doc.top_line = row_line(doc.top).unwrap_or(0);
+        }
         painter.vline(rect.left() + gutter, rect.y_range(), Stroke::new(1.0, p.border));
 
-        if total == 0 {
-            let msg = if rows_only && fo.is_some_and(|o| o.caught_up) {
-                t("Không có dòng nào khớp bộ lọc")
-            } else if rows_only || ix.indexing {
+        if total == 0 && rows_only && fo.is_some_and(|o| o.caught_up) {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(((rect.height() - 60.0) / 2.0).max(6.0));
+                    ui.label(RichText::new(t("Không có dòng nào khớp bộ lọc")).color(p.fg2));
+                    ui.add_space(6.0);
+                    clear_filter = kit::btn(ui, p, "x", t("Bỏ mọi bộ lọc")).clicked();
+                });
+            });
+        } else if total == 0 {
+            let msg = if rows_only || ix.indexing {
                 t("Đang đọc…")
             } else {
                 t("File trống")
             };
-            painter.text(egui::pos2(rect.center().x, rect.top() + 60.0), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), p.fg3);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), p.fg3);
         }
 
         // Clicks: JSON toggles, selection (Shift extends, dragging selects a range).
@@ -3406,7 +3720,9 @@ impl State {
             }
         }
         if resp.double_clicked() {
-            if let Some(l) = pointer.and_then(|pos| line_at(pos.y)) {
+            // Not on the JSON arrow or the bookmark strip: their two clicks have done their work.
+            let own = |pos: &egui::Pos2| toggles.iter().chain(&mark_hits).any(|(r, _)| r.contains(*pos));
+            if let Some(l) = pointer.filter(|pos| !own(pos)).and_then(|pos| line_at(pos.y)) {
                 if !doc.expanded.remove(&l) {
                     doc.expanded.insert(l);
                 }
@@ -3420,7 +3736,7 @@ impl State {
         if resp.dragged() {
             if let Some(pos) = pointer {
                 if pos.y < rect.top() {
-                    doc.top = doc.top.saturating_sub(1);
+                    (doc.top, doc.off) = (doc.top.saturating_sub(1), 0.0);
                     *follow = false;
                 } else if pos.y > rect.bottom() {
                     doc.top = (doc.top + 1).min(max_top);
@@ -3501,7 +3817,8 @@ impl State {
             if (sresp.dragged() || sresp.clicked()) && max_top > 0 {
                 if let Some(pos) = pointer {
                     let f = ((pos.y - track.top() - th / 2.0) / (track.height() - th).max(1.0)).clamp(0.0, 1.0);
-                    doc.top = (f as f64 * max_top as f64).round() as u64;
+                    (doc.top, doc.off) = ((f as f64 * max_top as f64).round() as u64, 0.0);
+                    (doc.reveal, doc.anchor) = (false, None);
                     *follow = doc.top >= max_top && *follow;
                     if doc.top < max_top {
                         *follow = false;
@@ -3511,11 +3828,37 @@ impl State {
             let hov = sresp.hovered() || sresp.dragged();
             painter.rect_filled(track, 0.0, p.bg2);
             painter.rect_filled(egui::Rect::from_min_size(egui::pos2(track.left() + 2.0, ty), egui::vec2(bar_w - 4.0, th)), 3.0, if hov { p.fg3 } else { kit::mix(p.fg3, p.bg2, 0.45) });
+            // In the highlight mode: where the matches are in the file (one look per 2 px, so any
+            // number of them costs the same).
+            if let Some(o) = fo.filter(|_| filtering && !rows_only) {
+                let all = o.hit_lines();
+                let n = (track.height() / 2.0) as u64;
+                for k in 0..n {
+                    let (a, b) = (k as u128 * total as u128 / n as u128, (k + 1) as u128 * total as u128 / n as u128);
+                    let i = all.partition_point(|&l| (l as u128) < a);
+                    if all.get(i).is_some_and(|&l| (l as u128) < b.max(a + 1)) {
+                        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(track.right() - 5.0, track.top() + k as f32 * 2.0), egui::vec2(5.0, 2.0)), 0.0, AMBER);
+                    }
+                }
+            }
             // Where the bookmarks are in the file.
             for &l in doc.marks.iter().take(MAX_MARKS) {
                 let my = track.top() + track.height() * (line_row(l) as f32 / total as f32).min(1.0);
                 painter.hline(track.x_range(), my, Stroke::new(2.0, p.accent));
             }
+        }
+        if hbar {
+            let strip = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom()), outer.right_bottom());
+            let track = egui::Rect::from_min_max(egui::pos2(rect.left() + gutter, rect.bottom()), egui::pos2(rect.right() - bar_w, outer.bottom()));
+            let hresp = ui.interact(track, id.with("hbar"), Sense::click_and_drag());
+            let tw = (track.width() * text_w / (text_w + max_h)).clamp(24.0_f32.min(track.width()), track.width());
+            if let Some(pos) = pointer.filter(|_| hresp.dragged() || hresp.clicked()) {
+                doc.hscroll = ((pos.x - track.left() - tw / 2.0) / (track.width() - tw).max(1.0)).clamp(0.0, 1.0) * max_h;
+            }
+            let x = track.left() + (track.width() - tw) * (doc.hscroll / max_h.max(1.0)).min(1.0);
+            let hov = hresp.hovered() || hresp.dragged();
+            ui.painter().rect_filled(strip, 0.0, p.bg2);
+            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(x, track.top() + 2.0), egui::vec2(tw, bar_w - 4.0)), 3.0, if hov { p.fg3 } else { kit::mix(p.fg3, p.bg2, 0.45) });
         }
         // New lines below while not following: a pill that jumps there and follows again.
         let now_lines = ix.lines();
@@ -3572,6 +3915,11 @@ impl State {
             self.follow = false;
             self.save();
         }
+        if clear_filter {
+            self.spec = FilterSpec { context: self.spec.context, regex: self.spec.regex, case: self.spec.case, ..Default::default() };
+            self.time_from.clear();
+            self.time_to.clear();
+        }
         match set_bound {
             Some((false, b)) => self.time_from = b,
             Some((true, b)) => self.time_to = b,
@@ -3585,6 +3933,45 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ansi_sequences_are_dropped() {
+        assert_eq!(strip_ansi("\x1b[32mINFO\x1b[0m đã chạy"), "INFO đã chạy");
+        assert_eq!(strip_ansi("a\x1b[1;38;5;208mb\x1b[Kc"), "abc");
+        assert_eq!(strip_ansi("\x1b]0;title\x07x \x1b]8;;http://a.b\x1b\\link\x1b]8;;\x1b\\!"), "x link!");
+        assert_eq!(strip_ansi("\x1b(Bq\x1b="), "q");
+        // Cut short at the end, or before a character outside the sequences.
+        assert_eq!(strip_ansi("x\x1b[3"), "x");
+        assert_eq!(strip_ansi("x\x1b"), "x");
+        assert_eq!(strip_ansi("\x1bạ"), "ạ");
+        // The level is found in a coloured line.
+        assert_eq!(decode(b"\x1b[31mERROR\x1b[0m no\r\n", Enc::Utf8), "ERROR no");
+        assert_eq!(detect_level(&decode(b"\x1b[31mERROR\x1b[0m no\n", Enc::Utf8)), Some(Level::Error));
+    }
+
+    #[test]
+    fn toolbar_groups_wrap_whole() {
+        assert!(!group_fits(None, 1000.0, 19.0));
+        assert!(group_fits(Some(100.0), 119.0, 19.0));
+        assert!(!group_fits(Some(100.0), 118.0, 19.0));
+        assert!(!group_fits(Some(f32::MAX), 4000.0, 19.0));
+    }
+
+    #[test]
+    fn sideways_scroll_shows_the_match() {
+        assert_eq!(scroll_to_span(50.0, 100.0, 60.0, 140.0), 50.0);
+        assert_eq!(scroll_to_span(50.0, 100.0, 10.0, 30.0), 0.0);
+        assert!((scroll_to_span(0.0, 100.0, 400.0, 420.0) - 370.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rows_and_match_number_in_a_filter() {
+        let o = FilterOut { matches: vec![2, 3, 7, 9], hits: vec![3, 9], with_context: true, tail: Some(12), tail_hit: true, ..Default::default() };
+        assert_eq!(o.rows_between(3, 9), 3);
+        assert_eq!(o.rows_between(4, 6), 0);
+        assert_eq!(o.rows_between(0, u64::MAX), 5);
+        assert_eq!((o.hit_no(3), o.hit_no(9), o.hit_no(12), o.hit_no(7)), (Some(1), Some(2), Some(3), None));
+    }
 
     fn index_all(data: &[u8], enc: Enc, start: u64, chunk: usize) -> Vec<u64> {
         let mut ix = LineIndexer::new(enc, start);
