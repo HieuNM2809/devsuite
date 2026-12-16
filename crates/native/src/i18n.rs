@@ -8374,6 +8374,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mẫu số", "Format"),
             ("Lưu kết quả ra tệp", "Save result to file"),
             ("Không có gì để lưu", "Nothing to save"),
+            ("~{} mỗi document", "~{} per document"),
+            ("{} / {} kết quả", "{} / {} hits"),
+            ("Số document mỗi trang", "Documents per page"),
+            ("Giá trị phổ biến của trường này trong trang", "Frequent values of this field on this page"),
+            ("Có trong {} / {} document của trang này", "In {} of the {} documents on this page"),
+            ("Snapshot đang chạy", "The snapshot is still running"),
         ])
     })
 }
