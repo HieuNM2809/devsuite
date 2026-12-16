@@ -8348,6 +8348,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không có thay đổi nào chưa lưu", "No unsaved changes"),
             ("Chọn thư mục repository", "Choose a repository folder"),
             ("Chọn thư mục chứa bản clone", "Choose the folder to clone into"),
+            ("Dừng lại", "Stop"),
+            ("Xem nhật ký", "View log"),
+            ("Xem trạng thái chi tiết", "View detailed status"),
+            ("Một lệnh khác đang chạy: đợi nó xong rồi thử lại.", "Another command is running: wait for it to finish, then try again."),
+            ("Đang ngắt dòng dài: bấm để giữ nguyên dòng và cuộn ngang", "Long lines are wrapped: click to keep them whole and scroll sideways"),
+            ("Đang giữ nguyên dòng: bấm để ngắt dòng dài theo khung", "Lines are kept whole: click to wrap long ones to the panel"),
+            ("Nhật ký trống", "The log is empty"),
+            ("Lệnh đọc chạy được nhưng không có dòng nào.", "The read command worked but returned no lines."),
+            ("Chưa mở nhật ký nào", "No log opened yet"),
+            ("Chọn file khoá…", "Choose a key file…"),
+            ("Cần máy chủ, người dùng và cổng hợp lệ", "A host, a user and a valid port are needed"),
         ])
     })
 }
