@@ -1004,10 +1004,27 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let s = load_saved();
+        let mut s = load_saved();
+        let (mut left, mut right) = (Side::default(), Side::default());
+        // Test switch: DEVSUITE_NATIVE_DIFF=<left file>|<right file>[|side|unified] opens two files.
+        if let Ok(v) = std::env::var("DEVSUITE_NATIVE_DIFF") {
+            let mut it = v.split('|');
+            for side in [&mut left, &mut right] {
+                let path = PathBuf::from(it.next().unwrap_or_default());
+                if let Ok((text, enc)) = read_text(&path) {
+                    side.set(text, path.file_name().unwrap_or_default().to_string_lossy().into_owned(), Some(path));
+                    side.enc = enc;
+                }
+            }
+            s.view = match it.next() {
+                Some("side") => View::Side,
+                Some("unified") => View::Unified,
+                _ => View::Input,
+            };
+        }
         State {
-            left: Side::default(),
-            right: Side::default(),
+            left,
+            right,
             view: s.view,
             opts: Opts { ws: s.ws, case: s.case, blank: s.blank },
             gran: s.gran.unwrap_or(if s.chars { Gran::Char } else { Gran::Auto }),
@@ -1143,6 +1160,9 @@ fn build_layout(n: usize, change: impl Fn(usize) -> Option<u8>, fold: bool, expa
     lay
 }
 
+/// A toolbar separator with the gap after it.
+const SEP_W: f32 = 19.0;
+
 /// A toggle chip 30 px tall: a small check box and a label.
 fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, tip: &str, on: &mut bool) -> bool {
     let font = FontId::proportional(12.5);
@@ -1169,6 +1189,34 @@ fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, tip: &str, on: &mut bool) -
         return true;
     }
     false
+}
+
+/// A `kit::btn` that may be disabled. Not `add_enabled_ui`: its child ui cannot move to the next
+/// row of a wrapping toolbar, so the button ran past the right edge and stretched the page.
+fn btn_if(ui: &mut egui::Ui, p: &Palette, on: bool, icon: &str, label: &str) -> egui::Response {
+    ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label))
+}
+
+/// Starts a toolbar group `w` wide: a separator and the group on this row, or the next row (no
+/// separator) when it does not fit, so a group is never torn and no row starts or ends with a line.
+fn group(ui: &mut egui::Ui, p: &Palette, w: f32) {
+    if ui.available_size_before_wrap().x < w + SEP_W {
+        ui.end_row();
+    } else {
+        kit::tb_sep(ui, p);
+    }
+}
+
+/// How many of the labels (`extras`: the width each adds to its button) to drop, first to last,
+/// for a group `base` wide without labels to fit in `room`.
+fn labels_to_drop(room: f32, base: f32, extras: &[f32]) -> usize {
+    let mut w = base + extras.iter().sum::<f32>();
+    let mut n = 0;
+    while w > room && n < extras.len() {
+        w -= extras[n];
+        n += 1;
+    }
+    n
 }
 
 /// A piece of a line cut into runs of whitespace and of other text, the whitespace made
@@ -1726,7 +1774,7 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 let before = self.view;
-                kit::seg(ui, p, &mut self.view, &[(View::Input, t("Nhập")), (View::Side, t("Song song")), (View::Unified, t("Hợp nhất"))]);
+                kit::seg(ui, p, &mut self.view, &[(View::Input, t("Soạn")), (View::Side, t("Song song")), (View::Unified, t("Hợp nhất"))]);
                 if self.view != before {
                     self.scroll_to = Some(0.0);
                     self.cur = None;
@@ -1742,10 +1790,13 @@ impl State {
                     self.touch();
                     self.save();
                 }
+                let text_w = |ui: &egui::Ui, s: &str, font: FontId| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font, p.fg).size().x);
                 if self.view != View::Input {
-                    kit::tb_sep(ui, p);
+                    let grans = [(Gran::Word, t("Theo từ")), (Gran::Auto, t("Thông minh")), (Gran::Char, t("Theo ký tự"))];
+                    let w = grans.iter().map(|g| text_w(ui, g.1, FontId::new(12.5, crate::theme::semibold())) + 22.0).sum::<f32>() + 6.0;
+                    group(ui, p, w);
                     let mut gran = self.gran;
-                    if kit::seg(ui, p, &mut gran, &[(Gran::Word, t("Theo từ")), (Gran::Auto, t("Tự động")), (Gran::Char, t("Theo ký tự"))]) {
+                    if kit::seg(ui, p, &mut gran, &grans) {
                         self.gran = gran;
                         self.intra.clear();
                         self.save();
@@ -1759,9 +1810,11 @@ impl State {
                         self.save();
                     }
                 }
-                kit::tb_sep(ui, p);
+                // Previous, the counter and next; with the two copy buttons in a comparison.
+                group(ui, p, if self.view == View::Input { 130.0 } else { 202.0 });
                 let nb = self.diff.as_ref().map_or(0, |d| d.blocks.len());
-                if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Thay đổi trước (Shift+F7)")).clicked() {
+                let none = t("Không có thay đổi");
+                if btn_if(ui, p, nb > 0, "chevron-left", "").on_hover_text(t("Thay đổi trước (Shift+F7)")).on_disabled_hover_text(none).clicked() {
                     self.go(-1);
                 }
                 let counter = match self.cur {
@@ -1770,54 +1823,70 @@ impl State {
                 };
                 let (r, _) = ui.allocate_exact_size(Vec2::new(58.0, 30.0), Sense::hover());
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, counter, FontId::proportional(12.5), if nb > 0 { p.fg } else { p.fg3 });
-                if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).clicked() {
+                if btn_if(ui, p, nb > 0, "chevron-right", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).on_disabled_hover_text(none).clicked() {
                     self.go(1);
                 }
                 if self.view != View::Input {
                     let can = self.ready() && self.cur.is_some();
-                    let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "arrow-left", "")).inner;
+                    let r = btn_if(ui, p, can, "arrow-left", "");
                     if r.on_hover_text(t("Sao chép thay đổi đang chọn sang bên trái (Alt+←)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
                         self.apply_change(&ctx, true);
                     }
-                    let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "arrow-right", "")).inner;
+                    let r = btn_if(ui, p, can, "arrow-right", "");
                     if r.on_hover_text(t("Sao chép thay đổi đang chọn sang bên phải (Alt+→)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
                         self.apply_change(&ctx, false);
                     }
                 }
-                kit::tb_sep(ui, p);
-                if kit::btn(ui, p, "swap", t("Đổi bên")).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
+                // The actions: labels are dropped while the group does not fit on what is left of the
+                // row, and when it does not fit even so, on a row of its own.
+                let files = self.left.path.is_some() || self.right.path.is_some();
+                let comparing = self.view != View::Input;
+                let labels = [t("Sao chép patch"), t("Đổi bên"), t("Từ bộ nhớ tạm")];
+                // A label adds its text and 16 px to the 30 px icon button.
+                let extras = labels.map(|l| text_w(ui, l, FontId::proportional(13.0)) + 16.0);
+                let icons = 4.0 + files as u8 as f32 + comparing as u8 as f32;
+                let base = icons * 36.0 + 24.0;
+                group(ui, p, base);
+                let shown = labels_to_drop(ui.available_size_before_wrap().x, base, &extras);
+                let label = |i: usize| if i < shown { "" } else { labels[i] };
+                if kit::btn(ui, p, "swap", label(1)).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
                     self.swap();
                 }
-                if kit::btn(ui, p, "import", t("Từ bộ nhớ tạm")).on_hover_text(t("Dán bộ nhớ tạm vào bên trái nếu đang trống, nếu không thì bên phải; đủ hai bên thì mở so sánh (Ctrl+Shift+V)")).clicked() {
+                if kit::btn(ui, p, "import", label(2)).on_hover_text(t("Dán bộ nhớ tạm vào bên trái nếu đang trống, nếu không thì bên phải; đủ hai bên thì mở so sánh (Ctrl+Shift+V)")).clicked() {
                     let now = ctx.input(|i| i.time);
                     self.paste_clipboard(&ctx, now);
                 }
-                if self.left.path.is_some() || self.right.path.is_some() {
+                if files {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Tải lại tệp từ đĩa (F5)")).clicked() {
                         self.ask_reload(&ctx);
                     }
                 }
                 let ready = self.ready();
-                let r = ui.add_enabled_ui(ready, |ui| kit::btn(ui, p, "copy", t("Sao chép patch"))).inner;
-                if r.on_hover_text(t("Sao chép unified diff (định dạng patch) — Ctrl+Shift+C")).clicked() {
+                let r = btn_if(ui, p, ready, "copy", label(0));
+                let tip = t("Sao chép unified diff (định dạng patch) — Ctrl+Shift+C");
+                if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                     let patch = self.patch();
                     ctx.copy_text(patch);
                     kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch"));
                 }
-                let r = ui.add_enabled_ui(ready, |ui| kit::btn(ui, p, "save", "")).inner;
-                if r.on_hover_text(t("Lưu patch ra tệp… (Ctrl+S)")).clicked() {
+                let r = btn_if(ui, p, ready, "save", "");
+                let tip = t("Lưu patch ra tệp… (Ctrl+S)");
+                if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                     self.save_patch(&ctx);
                 }
-                let one = ready && self.view != View::Input && self.cur.is_some();
-                let r = ui.add_enabled_ui(one, |ui| kit::btn(ui, p, "diff", "")).inner;
-                let tip = if one { t("Sao chép patch chỉ của thay đổi đang chọn") } else { t("Chọn một thay đổi (F7) để sao chép riêng patch của nó") };
-                if r.on_hover_text(tip).clicked() {
-                    if let Some(s) = self.patch_one() {
-                        ctx.copy_text(s);
-                        kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
+                // Only where a change can be picked: while typing it could never be used.
+                if comparing {
+                    let one = ready && self.cur.is_some();
+                    let r = btn_if(ui, p, one, "diff", "");
+                    let tip = if one { t("Sao chép patch chỉ của thay đổi đang chọn") } else { t("Chọn một thay đổi (F7) để sao chép riêng patch của nó") };
+                    if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                        if let Some(s) = self.patch_one() {
+                            ctx.copy_text(s);
+                            kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
+                        }
                     }
                 }
-                kit::icon_btn(ui, p, "keyboard", &format!("{}\n{}", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — sao chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nTự động: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"), t("Ctrl+Z (khi đang so sánh) — hoàn tác lần sao chép thay đổi gần nhất")));
+                kit::icon_btn(ui, p, "keyboard", &format!("{}\n{}", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — sao chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nThông minh: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"), t("Ctrl+Z (khi đang so sánh) — hoàn tác lần sao chép thay đổi gần nhất")));
             });
         });
     }
@@ -1864,6 +1933,8 @@ impl State {
         } else if self.view != View::Input {
             right.push(t("F7 / Shift+F7: thay đổi kế tiếp / trước").to_string());
         }
+        // The row is as tall as a control by default, more than this bar: its text hung low.
+        ui.spacing_mut().interact_size.y = 18.0;
         kit::status_bar(ui, p, &left, &right);
         ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top(), Stroke::new(1.0, p.border));
         // The added / removed counts in colour over the first item.
@@ -1974,7 +2045,7 @@ impl State {
                     egui::ScrollArea::both().id_salt(("tbdiff-edit", right)).auto_shrink([false; 2]).show(ui, |ui| {
                         let hint = t("Gõ, dán (Ctrl+V) hoặc thả tệp vào đây");
                         let size = ui.available_size();
-                        let r = ui.add(egui::TextEdit::multiline(&mut side.text).code_editor().frame(egui::Frame::NONE).margin(egui::Margin::symmetric(8, 6)).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
+                        let r = ui.add(egui::TextEdit::multiline(&mut side.text).code_editor().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6))).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
                         if r.changed() {
                             side.reindex();
                             side.edited = true;
@@ -2019,10 +2090,8 @@ impl State {
             let mut go_input = false;
             let mut open = false;
             let mut clip = false;
-            kit::empty_state(ui, p, "split", RichText::new(t("Chưa có gì để so sánh")).family(crate::theme::semibold()).size(15.0), t("Dán hoặc gõ hai văn bản ở thẻ Nhập, mở hai tệp, hoặc thả hai tệp vào cửa sổ."), |ui| {
-                ui.horizontal(|ui| {
-                    let w = 400.0;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+            kit::empty_state(ui, p, "split", RichText::new(t("Chưa có gì để so sánh")).family(crate::theme::semibold()).size(15.0), t("Dán hoặc gõ hai văn bản ở thẻ Soạn, mở hai tệp, hoặc thả hai tệp vào cửa sổ."), |ui| {
+                kit::centered_row(ui, |ui| {
                     go_input = kit::btn(ui, p, "edit", t("Nhập văn bản")).clicked();
                     open = kit::btn(ui, p, "folder", t("Mở hai tệp…")).clicked();
                     clip = kit::btn(ui, p, "import", t("Từ bộ nhớ tạm")).on_hover_text("Ctrl+Shift+V").clicked();
@@ -2842,6 +2911,16 @@ mod tests {
                 assert_eq!(block_at(&x.ublocks, i), Some(k));
             }
         }
+    }
+
+    #[test]
+    fn toolbar_labels_go_one_by_one_until_the_group_fits() {
+        let ex = [100.0, 60.0, 90.0];
+        assert_eq!(super::labels_to_drop(400.0, 150.0, &ex), 0);
+        assert_eq!(super::labels_to_drop(399.0, 150.0, &ex), 1);
+        assert_eq!(super::labels_to_drop(250.0, 150.0, &ex), 2);
+        assert_eq!(super::labels_to_drop(150.0, 150.0, &ex), 3);
+        assert_eq!(super::labels_to_drop(10.0, 150.0, &ex), 3);
     }
 
     #[test]
