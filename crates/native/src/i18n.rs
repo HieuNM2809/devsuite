@@ -8281,6 +8281,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chọn ít nhất hai dòng khác nhau để đảo", "Select at least two different lines to reverse"),
             ("Tab này chưa được lưu thành file", "This tab has not been saved to a file yet"),
             ("File có ký tự Windows-1252 không có: đã lưu dạng UTF-8", "The file has characters Windows-1252 lacks: saved as UTF-8"),
+            ("Hiện toàn bộ", "Show all"),
+            ("Xoá cả {} thông báo, kể cả những thông báo đang bị lọc bớt", "Clear all {} notifications, including the ones hidden by the filter"),
         ])
     })
 }
