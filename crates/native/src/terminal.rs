@@ -7,7 +7,7 @@
 
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
@@ -573,6 +573,17 @@ impl Cb {
         }
     }
 
+    /// The shell itself is gone: the command that ended it (exit, a kill) is over too, else its
+    /// timer would run on.
+    fn shell_ended(&mut self, line: usize, col: u16, code: Option<u32>) {
+        if let Some(b) = self.blocks.last_mut().filter(|b| b.running()) {
+            b.end = Some((line, col));
+            b.took = b.start.map(|(_, t)| t.elapsed());
+            b.exit = code.map(|c| c as i32);
+            self.unseen = Some(code.is_none_or(|c| c == 0));
+        }
+    }
+
     /// First absolute line on screen now.
     fn top(&self, s: &vt100::Screen) -> usize {
         self.dropped + s.scrollback_len() - s.scrollback().min(s.scrollback_len())
@@ -662,7 +673,8 @@ struct Session {
     parser: Arc<Mutex<vt100::Parser<Cb>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    /// Ends the shell; a thread of its own waits for the process (see spawn).
+    killer: Box<dyn ChildKiller + Send + Sync>,
     done: Arc<AtomicBool>,
     size: (u16, u16),
     /// Selection: (anchor, head) as (absolute line, column), so it stays on its text when the
@@ -680,8 +692,8 @@ struct Session {
     /// The window this tab is popped out into (see Terminal::popups): its output repaints that
     /// window. Read by the pty reader thread.
     pop_vp: Arc<Mutex<Option<egui::ViewportId>>>,
-    /// The shell's exit code once it ended (asked of the process once, see exit_code).
-    exit: Option<u32>,
+    /// The shell's exit code, set by the thread that waits for it just before `done`.
+    exit: Arc<Mutex<Option<u32>>>,
     /// A mouse button reported to the program (see mouse_report) and the cell it was last at:
     /// its release and its drags go to the program too, wherever the pointer goes.
     mouse: Option<(u8, (u16, u16))>,
@@ -734,13 +746,15 @@ impl Session {
             }
             _ => {}
         }
-        let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
         let cb = Cb { wsl: (profile.id == "wsl").then(String::new), nonce, no_c: profile.id == "cmd", ..Default::default() };
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(nz(size.0), nz(size.1), scrollback_lines(scrollback), cb)));
         let done = Arc::new(AtomicBool::new(false));
+        let exit: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let killer = child.clone_killer();
         let pop_vp: Arc<Mutex<Option<egui::ViewportId>>> = Arc::new(Mutex::new(None));
         {
             let (parser, done, ctx, writer, drawn, pop_vp) = (parser.clone(), done.clone(), ctx.clone(), writer.clone(), drawn.clone(), pop_vp.clone());
@@ -755,6 +769,28 @@ impl Session {
                     Repaint::No => {}
                 }
             };
+            // A ConPTY's output stays open until it is closed, also when the shell is gone: only
+            // the process itself tells that it ended.
+            {
+                let (parser, done, exit, repaint) = (parser.clone(), done.clone(), exit.clone(), repaint.clone());
+                std::thread::Builder::new()
+                    .name("pty-wait".into())
+                    .spawn(move || {
+                        let code = child.wait().ok().map(|st| st.exit_code());
+                        // Its last output is still on the way through the console.
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        {
+                            let mut g = parser.lock().unwrap();
+                            let line = g.callbacks().abs_cursor(g.screen());
+                            let col = g.screen().cursor_position().1;
+                            g.callbacks_mut().shell_ended(line, col, code);
+                        }
+                        *exit.lock().unwrap() = code;
+                        done.store(true, Ordering::SeqCst);
+                        repaint(std::time::Duration::ZERO);
+                    })
+                    .map_err(|e| e.to_string())?;
+            }
             std::thread::Builder::new()
                 .name("pty-read".into())
                 .spawn(move || {
@@ -792,10 +828,14 @@ impl Session {
                 })
                 .map_err(|e| e.to_string())?;
         }
-        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, child, done, size, sel: None, id, dir_ok: Mutex::new(None), shown_ok: Mutex::new(None), name: None, color: None, pop_vp, exit: None, mouse: None })
+        Ok(Self { profile: profile.clone(), cwd: cwd.to_path_buf(), parser, writer, master: pair.master, killer, done, size, sel: None, id, dir_ok: Mutex::new(None), shown_ok: Mutex::new(None), name: None, color: None, pop_vp, exit, mouse: None })
     }
 
     fn send(&mut self, b: &[u8]) {
+        // Nobody reads the input of an ended shell: once its pipe is full a write would wait forever.
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
         let mut w = self.writer.lock().unwrap();
         let _ = w.write_all(b);
         let _ = w.flush();
@@ -870,12 +910,9 @@ impl Session {
         if seen.as_ref().is_some_and(|s| s.1) { d } else { self.cwd.clone() }
     }
 
-    /// The ended shell's exit code, asked of the process once.
-    fn exit_code(&mut self) -> Option<u32> {
-        if self.exit.is_none() && self.done.load(Ordering::SeqCst) {
-            self.exit = self.child.try_wait().ok().flatten().map(|st| st.exit_code());
-        }
-        self.exit
+    /// The ended shell's exit code.
+    fn exit_code(&self) -> Option<u32> {
+        *self.exit.lock().unwrap()
     }
 
     /// Whether something is selected (cheap: no text is read).
@@ -939,7 +976,7 @@ fn popup_key(key: u64) -> (&'static str, u64) {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        let _ = self.killer.kill();
     }
 }
 
@@ -978,6 +1015,9 @@ struct Saved {
     /// Copy the selection to the clipboard as soon as the mouse lets go.
     #[serde(default)]
     copy_on_select: bool,
+    /// Close a tab whose shell ended without an error (exit, Ctrl+D).
+    #[serde(default)]
+    close_on_exit: bool,
     /// Open the Terminal tab's tabs again (folder, name, colour) at the next start.
     #[serde(default = "yes")]
     restore: bool,
@@ -1222,6 +1262,7 @@ enum Changed {
     Custom,
     PasteWarn,
     CopyOnSelect,
+    CloseOnExit,
     Restore,
     Tabs,
     Scrollback,
@@ -1310,6 +1351,10 @@ pub struct Terminal {
     scrollback: usize,
     /// Ctrl+wheel zoom gathered towards the next font step (see wheel_zoom).
     zoom_acc: f32,
+    /// Close a tab whose shell ended without an error (a setting).
+    close_on_exit: bool,
+    /// "Close tab" pressed on an ended shell's notice: its tab (by id), closed next frame.
+    close_req: Option<u64>,
 }
 
 /// A tab in its own window. The session is the same one (its shell keeps running).
@@ -1687,6 +1732,8 @@ impl Terminal {
             strip_right_w: 320.0,
             scrollback: scrollback_lines(s.as_ref().map(|s| s.scrollback).unwrap_or_else(default_scrollback)),
             zoom_acc: 0.0,
+            close_on_exit: s.as_ref().is_some_and(|s| s.close_on_exit),
+            close_req: None,
         }
     }
 
@@ -1743,6 +1790,7 @@ impl Terminal {
             Changed::Custom => s.custom = custom_cell().lock().unwrap().clone(),
             Changed::PasteWarn => s.paste_warn = self.paste_warn,
             Changed::CopyOnSelect => s.copy_on_select = self.copy_on_select,
+            Changed::CloseOnExit => s.close_on_exit = self.close_on_exit,
             Changed::Restore => s.restore = self.restore,
             Changed::Scrollback => s.scrollback = self.scrollback,
             Changed::Tabs => {
@@ -1766,6 +1814,7 @@ impl Terminal {
             custom: custom_cell().lock().unwrap().clone(),
             paste_warn: self.paste_warn,
             copy_on_select: self.copy_on_select,
+            close_on_exit: self.close_on_exit,
             restore: self.restore,
             tabs: self.saved_tabs.clone(),
             active_tab: self.saved_active,
@@ -2034,6 +2083,12 @@ impl Terminal {
                 cb.bell = false;
             }
         }
+        // Tabs whose shell ended: closed on the notice's button, or by themselves (a setting).
+        let asked = self.close_req.take();
+        let ended: Vec<u64> = self.tabs.iter().filter(|t| t.done.load(Ordering::SeqCst) && (Some(t.id) == asked || (self.close_on_exit && t.exit_code() == Some(0)))).map(|t| t.id).collect();
+        if !ended.is_empty() {
+            self.close_ids(&ended);
+        }
         // Nothing between the tab strip and what follows: the active tab is a piece of the pane.
         let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.toolbar(ui, p, &ctx);
@@ -2260,9 +2315,15 @@ impl Terminal {
         let (bg, fg) = (p.bg, p.fg);
         ui.painter().rect_filled(rect, 0.0, bg);
         let font = egui::FontId::monospace(self.font);
+        add_read_fonts(&ctx);
         let (cw, rh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
+        // Rows of whole pixels from a whole pixel on: the lines are evenly spaced, and frames and
+        // backgrounds of neighbouring rows meet.
+        let ppp = ctx.pixels_per_point();
+        let rh = whole_px(rh, ppp);
         let pad = egui::vec2(14.0, 10.0);
         let area = rect.shrink2(pad);
+        let area = egui::Rect::from_min_max(egui::pos2((area.left() * ppp).round() / ppp, (area.top() * ppp).round() / ppp), area.max);
         let rows = ((area.height() / rh).floor() as u16).max(2);
         let cols = ((area.width() / cw).floor() as u16).max(10);
         let mut zoom_step = 0;
@@ -2571,7 +2632,8 @@ impl Terminal {
                 let guard = t.parser.lock().unwrap();
                 let s = guard.screen();
                 let sel = t.sel.and_then(|sel| sel_visible(sel, guard.callbacks().top(s), s.size().0.get(), s.size().1.get()));
-                draw_grid(ui, s, area, cw, rh, &font, ansi_colors(p.dark), fg, bg, sel, p.sel);
+                let grid = Grid::new(ui, area, cw, rh, &font);
+                draw_grid(&grid, s, ansi_colors(p.dark), fg, bg, sel, p.sel);
                 // The matches are the active tab's: never drawn over the other half of a split.
                 if let Some((f, re)) = self.find.as_ref().filter(|f| !f.hits.is_empty() && idx == self.active).and_then(|f| Some((f, f.re.as_ref()?))) {
                     // Highlight the matches on screen; the current line's stronger. Lines are
@@ -2594,15 +2656,20 @@ impl Terminal {
                 }
                 let (cr, cc) = s.cursor_position();
                 if !s.hide_cursor() && s.scrollback() == 0 && !done {
-                    let r = egui::Rect::from_min_size(egui::pos2(area.left() + cc as f32 * cw, area.top() + cr as f32 * rh), egui::vec2(cw, rh));
+                    let under = s.cell(cr, cc);
+                    // On a wide character the cursor covers both its cells.
+                    let n = if under.is_some_and(|c| c.is_wide()) { 2 } else { 1 };
+                    let r = grid.rect(grid.px(cr, cc, n));
                     // Blinks only while the window has the keyboard: no repaints in the background.
                     let win = ctx.input(|i| i.focused);
                     let blink = !win || (ui.input(|i| i.time) * 1.9) as i64 % 2 == 0;
                     if focused {
                         if blink {
-                            ui.painter().rect_filled(r, 1.0, fg.gamma_multiply(0.75));
-                            if let Some(ch) = s.cell(cr, cc).map(|c| c.contents().to_string()).filter(|c| !c.is_empty()) {
-                                ui.painter().text(r.left_top(), egui::Align2::LEFT_TOP, ch, font.clone(), bg);
+                            // Opaque: the character under it is drawn again in the background's colour.
+                            let block = crate::kit::mix(bg, fg, 0.75);
+                            ui.painter().rect_filled(r, 1.0, block);
+                            if let Some(c) = under {
+                                grid.glyph(c.contents(), cr, cc, n, (bg, c.bold(), c.italic()), block);
                             }
                         }
                         if win {
@@ -2688,7 +2755,9 @@ impl Terminal {
                     Some(c) if c != 0 => crate::i18n::tf(format!("Tiến trình đã kết thúc (mã {c}).")),
                     _ => crate::i18n::t("Tiến trình đã kết thúc.").to_string(),
                 };
-                let w = (rect.width() - 24.0).clamp(120.0, 460.0);
+                // "Close tab" only where it leaves room for the message.
+                let can_close = !in_popup && rect.width() > 420.0;
+                let w = (rect.width() - 24.0).clamp(120.0, 480.0);
                 let r = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - 42.0), egui::vec2(w, 46.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Center)));
                 egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 6)).show(&mut child, |ui| {
@@ -2696,6 +2765,10 @@ impl Terminal {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::kit::btn(ui, p, "refresh", crate::i18n::t("Chạy lại")).on_hover_text(crate::i18n::t("Hoặc nhấn Enter trong khung này")).clicked() {
                             restart = true;
+                        }
+                        if can_close && crate::kit::btn(ui, p, "x", crate::i18n::t("Đóng tab")).clicked() {
+                            self.close_req = Some(t.id);
+                            ctx.request_repaint();
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(msg).color(p.fg2)).truncate());
@@ -2782,11 +2855,11 @@ impl Terminal {
                     step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
                     r.request_focus();
                 }
-                if crate::kit::icon_btn_on(ui, p, "filter", crate::i18n::t("Phân biệt hoa/thường (Alt+C)"), f.case).clicked() {
-                    f.case = !f.case;
-                }
-                if crate::kit::icon_btn_on(ui, p, "regex", crate::i18n::t("Biểu thức chính quy (Alt+R)"), f.regex).clicked() {
-                    f.regex = !f.regex;
+                // The same two toggles as Code's find bar (a funnel said "filter", not "match case").
+                for (on, label, tip) in [(&mut f.case, "Aa", crate::i18n::t("Phân biệt hoa/thường (Alt+C)")), (&mut f.regex, ".*", crate::i18n::t("Biểu thức chính quy (Alt+R)"))] {
+                    if ui.add(egui::Button::new(RichText::new(label).monospace().size(11.0)).selected(*on).min_size(egui::vec2(28.0, 24.0))).on_hover_text(tip).clicked() {
+                        *on = !*on;
+                    }
                 }
                 let label = if f.query.is_empty() {
                     RichText::new("")
@@ -2801,11 +2874,11 @@ impl Terminal {
                 if let Some(e) = &f.error {
                     lr.on_hover_text(e.as_str());
                 }
-                if crate::kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Kết quả sau (Enter)")).clicked() {
-                    step = 1;
-                }
                 if crate::kit::icon_btn(ui, p, "chevron-up", crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
                     step = -1;
+                }
+                if crate::kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Kết quả sau (Enter)")).clicked() {
+                    step = 1;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng (Esc)")).clicked() {
@@ -3084,10 +3157,15 @@ impl Terminal {
                     let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, rect.center().y), egui::vec2(18.0, 18.0));
                     let xb = ui.interact(xr, egui::Id::NULL.with(("term-close", t.id)), egui::Sense::click());
                     if xb.hovered() {
-                        ui.painter().rect_filled(xr, 5.0, crate::theme::bg4(p));
+                        ui.painter().rect_filled(xr, 5.0, if on { tp.bg3 } else { crate::theme::bg4(p) });
                     }
                     if on || b.hovered() || xb.hovered() {
-                        crate::icons::paint(ui, xr, "x", 12.0, if xb.hovered() { p.fg } else { p.fg3 });
+                        crate::icons::paint(ui, xr, "x", 12.0, match (on, xb.hovered()) {
+                            (true, true) => tp.fg,
+                            (true, false) => tp.fg2,
+                            (false, true) => p.fg,
+                            (false, false) => p.fg3,
+                        });
                     } else if ring {
                         // A background tab rang the bell: a bell where the close button goes.
                         crate::icons::paint(ui, xr.shrink(2.0), "bell", 12.0, WARN_AMBER);
@@ -3121,7 +3199,9 @@ impl Terminal {
                 }
                 let more = crate::kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Chọn shell"));
                 let list = self.profile_list();
-                egui::Popup::menu(&more).show(|ui| {
+                // Shells, SSH hosts and settings are a long list: it scrolls in a low window.
+                let menu_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
+                egui::Popup::menu(&more).show(|ui| egui::ScrollArea::vertical().max_height(menu_h).show(ui, |ui| {
                     ui.set_min_width(230.0);
                     for pr in &list {
                         let mark = if pr.key == self.default_profile { crate::i18n::t("  ✓ mặc định") } else { "" };
@@ -3194,6 +3274,11 @@ impl Terminal {
                         self.copy_on_select = cos;
                         self.persist(Changed::CopyOnSelect);
                     }
+                    let mut coe = self.close_on_exit;
+                    if ui.checkbox(&mut coe, crate::i18n::t("Tự đóng tab khi shell thoát")).on_hover_text(crate::i18n::t("Gõ exit hoặc Ctrl+D là tab đóng luôn. Shell thoát vì lỗi (mã khác 0) vẫn giữ tab để xem lại.")).changed() {
+                        self.close_on_exit = coe;
+                        self.persist(Changed::CloseOnExit);
+                    }
                     if self.embedded.is_none() {
                         let mut on = self.restore;
                         if ui.checkbox(&mut on, crate::i18n::t("Mở lại các tab khi khởi động")).on_hover_text(crate::i18n::t("Shell, thư mục, tên và màu của từng tab (không gồm SSH và AI)")).changed() {
@@ -3214,7 +3299,7 @@ impl Terminal {
                             }
                         }
                     });
-                });
+                }));
                 // Not room for every chip beside the tabs at their narrowest (a popped-out
                 // Terminal, Code's panel in a narrow window): find, clear, snippets, split and the
                 // keys fold into one "more" menu, so the chips never cover the tabs.
@@ -3626,30 +3711,27 @@ impl Terminal {
         let r = egui::Modal::new(egui::Id::NULL.with("term-ssh-form")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             let w = dialog_width(420.0, ctx.content_rect().width());
             ui.set_width(w);
-            // Fields narrow with the dialog (label column ~90 px).
-            let fw = (w - 110.0).clamp(140.0, 300.0);
+            // The fields take what the label column (~80 px) leaves.
+            let fw = (w - 84.0).clamp(140.0, 340.0);
             ui.label(RichText::new(if idx.is_some() { crate::i18n::t("Sửa kết nối SSH") } else { crate::i18n::t("Kết nối SSH mới") }).family(crate::theme::semibold()).size(16.0));
             ui.add_space(8.0);
             egui::Grid::new("ssh-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label(crate::i18n::t("Tên"));
-                ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("staging-web").desired_width(fw));
+                ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("staging-web").desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 ui.end_row();
                 ui.label(crate::i18n::t("Máy"));
-                ui.add(egui::TextEdit::singleline(&mut h.target).hint_text("user@10.0.0.5").desired_width(fw));
+                ui.add(egui::TextEdit::singleline(&mut h.target).hint_text("user@10.0.0.5").desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 ui.end_row();
                 ui.label(crate::i18n::t("Cổng"));
-                ui.add(egui::DragValue::new(&mut h.port).range(1..=65535));
+                ui.add_sized([72.0, 30.0], egui::DragValue::new(&mut h.port).range(1..=65535));
                 ui.end_row();
                 ui.label(crate::i18n::t("File khoá"));
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut h.key).hint_text(crate::i18n::t("tuỳ chọn, vd. ~/.ssh/id_ed25519")).desired_width(fw - 80.0));
-                    if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
-                        let start = dirs::home_dir().map(|d| d.join(".ssh")).unwrap_or_default();
-                        if let Some(f) = rfd::FileDialog::new().set_directory(start).pick_file() {
-                            h.key = f.to_string_lossy().into_owned();
-                        }
+                if pick_row(ui, p, fw, &mut h.key, crate::i18n::t("tuỳ chọn, vd. ~/.ssh/id_ed25519"), false) {
+                    let start = dirs::home_dir().map(|d| d.join(".ssh")).unwrap_or_default();
+                    if let Some(f) = rfd::FileDialog::new().set_directory(start).pick_file() {
+                        h.key = f.to_string_lossy().into_owned();
                     }
-                });
+                }
                 ui.end_row();
             });
             ui.add_space(6.0);
@@ -3661,12 +3743,13 @@ impl Terminal {
             }
             ui.add_space(10.0);
             let ok = !h.target.trim().is_empty() && problem.is_none();
+            let why = crate::i18n::t(problem.unwrap_or("Nhập máy (vd. user@10.0.0.5) trước"));
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(ok, |ui| {
-                    if crate::kit::primary_btn(ui, p, "", crate::i18n::t("Lưu & kết nối")).clicked() {
+                    if crate::kit::primary_btn(ui, p, "", crate::i18n::t("Lưu & kết nối")).on_disabled_hover_text(why).clicked() {
                         act = 2;
                     }
-                    if crate::kit::btn(ui, p, "", crate::i18n::t("Lưu")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Lưu")).on_disabled_hover_text(why).clicked() {
                         act = 1;
                     }
                 });
@@ -3871,27 +3954,21 @@ impl Terminal {
                     }
                     ui.end_row();
                     ui.label(crate::i18n::t("Chương trình"));
-                    ui.horizontal(|ui| {
-                        field(ui, &mut c.exe, r"C:\Program Files\PowerShell\7\pwsh.exe", fw - 70.0, true);
-                        if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
-                            if let Some(f) = rfd::FileDialog::new().add_filter(crate::i18n::t("Chương trình"), &["exe", "cmd", "bat"]).pick_file() {
-                                c.exe = f.to_string_lossy().into_owned();
-                            }
+                    if pick_row(ui, p, fw, &mut c.exe, r"C:\Program Files\PowerShell\7\pwsh.exe", true) {
+                        if let Some(f) = rfd::FileDialog::new().add_filter(crate::i18n::t("Chương trình"), &["exe", "cmd", "bat"]).pick_file() {
+                            c.exe = f.to_string_lossy().into_owned();
                         }
-                    });
+                    }
                     ui.end_row();
                     ui.label(crate::i18n::t("Tham số"));
                     field(ui, &mut c.args, "-NoLogo -NoProfile", fw, true);
                     ui.end_row();
                     ui.label(crate::i18n::t("Thư mục bắt đầu"));
-                    ui.horizontal(|ui| {
-                        field(ui, &mut c.dir, crate::i18n::t("để trống: thư mục của tab đang mở"), fw - 70.0, false);
-                        if crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked() {
-                            if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                                c.dir = d.to_string_lossy().into_owned();
-                            }
+                    if pick_row(ui, p, fw, &mut c.dir, crate::i18n::t("để trống: thư mục của tab đang mở"), false) {
+                        if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                            c.dir = d.to_string_lossy().into_owned();
                         }
-                    });
+                    }
                     ui.end_row();
                     ui.label(crate::i18n::t("Biến môi trường"));
                     ui.add(egui::TextEdit::multiline(&mut c.env).font(egui::TextStyle::Monospace).hint_text("NODE_ENV=development\nRUST_LOG=debug").desired_rows(3).desired_width(fw));
@@ -4288,6 +4365,22 @@ fn export_tab(ctx: &egui::Context, t: &Session) {
 fn on_dark(c: Color32) -> Color32 {
     let lum = (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) / 255.0;
     crate::kit::mix(c, Color32::WHITE, ((0.62 - lum) / (1.0 - lum)).clamp(0.0, 1.0))
+}
+
+/// A path field with a "Choose…" button, `w` px together like the fields above it. True when the
+/// button was pressed.
+fn pick_row(ui: &mut egui::Ui, p: &Palette, w: f32, text: &mut String, hint: &str, mono: bool) -> bool {
+    ui.allocate_ui_with_layout(egui::vec2(w, 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // The button first (from the right): the field takes what its label leaves.
+        let picked = crate::kit::btn(ui, p, "", crate::i18n::t("Chọn…")).clicked();
+        let mut e = egui::TextEdit::singleline(text).hint_text(hint).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER);
+        if mono {
+            e = e.font(egui::TextStyle::Monospace);
+        }
+        ui.add(e);
+        picked
+    })
+    .inner
 }
 
 /// An icon-only chip for the right of the tab strip: the outline and height of the agent chips.
@@ -5321,29 +5414,424 @@ fn color(c: vt100::Color, ansi: &[Color32; 16], default: Color32, bold: bool) ->
     }
 }
 
-/// Paints the visible grid: backgrounds first, then runs of text with the same style.
-#[allow(clippy::too_many_arguments)]
-fn draw_grid(ui: &egui::Ui, s: &vt100::Screen, area: egui::Rect, cw: f32, rh: f32, font: &egui::FontId, ansi: [Color32; 16], fg0: Color32, bg0: Color32, sel: Option<((u16, u16), (u16, u16))>, sel_bg: Color32) {
-    let painter = ui.painter_at(area.expand(8.0));
+/// A piece of a character drawn by us instead of the font, in whole pixels (x0, y0, x1, y1).
+#[derive(Debug, Clone, PartialEq)]
+enum Piece {
+    /// A filled box; the second value is how much of the text colour it has (1 = solid).
+    Fill([f32; 4], f32),
+    /// An open line of this width.
+    Line(Vec<[f32; 2]>, f32),
+    /// A filled convex shape.
+    Shape(Vec<[f32; 2]>),
+}
+
+/// Box drawing U+2500–257F as arms, one hex digit each for up, right, down, left:
+/// 0 none, 1 light, 2 heavy, 3 double. 0x0000: dashes, arcs and diagonals (see cell_pieces).
+#[rustfmt::skip]
+const BOX_ARMS: [u16; 128] = [
+    0x0101, 0x0202, 0x1010, 0x2020, 0, 0, 0, 0, 0, 0, 0, 0, 0x0110, 0x0210, 0x0120, 0x0220,
+    0x0011, 0x0012, 0x0021, 0x0022, 0x1100, 0x1200, 0x2100, 0x2200, 0x1001, 0x1002, 0x2001, 0x2002, 0x1110, 0x1210, 0x2110, 0x1120,
+    0x2120, 0x2210, 0x1220, 0x2220, 0x1011, 0x1012, 0x2011, 0x1021, 0x2021, 0x2012, 0x1022, 0x2022, 0x0111, 0x0112, 0x0211, 0x0212,
+    0x0121, 0x0122, 0x0221, 0x0222, 0x1101, 0x1102, 0x1201, 0x1202, 0x2101, 0x2102, 0x2201, 0x2202, 0x1111, 0x1112, 0x1211, 0x1212,
+    0x2111, 0x1121, 0x2121, 0x2112, 0x2211, 0x1122, 0x1221, 0x2212, 0x1222, 0x2122, 0x2221, 0x2222, 0, 0, 0, 0,
+    0x0303, 0x3030, 0x0310, 0x0130, 0x0330, 0x0013, 0x0031, 0x0033, 0x1300, 0x3100, 0x3300, 0x1003, 0x3001, 0x3003, 0x1310, 0x3130,
+    0x3330, 0x1013, 0x3031, 0x3033, 0x0313, 0x0131, 0x0333, 0x1303, 0x3101, 0x3303, 0x1313, 0x3131, 0x3333, 0, 0, 0,
+    0, 0, 0, 0, 0x0001, 0x1000, 0x0100, 0x0010, 0x0002, 0x2000, 0x0200, 0x0020, 0x0201, 0x1020, 0x0102, 0x2010,
+];
+
+/// Characters that must fill their cell to the edges (frames, bars, braille graphs, Powerline
+/// separators): a font's glyphs leave gaps or stick out, whatever the line height.
+fn is_cell_art(ch: char) -> bool {
+    matches!(ch, '\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}' | '\u{e0b0}'..='\u{e0b3}')
+}
+
+/// Solid shapes keep their exact colour: they meet the background of the cell beside them.
+fn is_solid_art(ch: char) -> bool {
+    matches!(ch, '\u{2580}'..='\u{259f}' | '\u{e0b0}'..='\u{e0b3}')
+}
+
+/// `v` points rounded up to a whole number of pixels.
+fn whole_px(v: f32, ppp: f32) -> f32 {
+    (v * ppp - 0.01).ceil().max(1.0) / ppp
+}
+
+/// A band of width `t` centred in `lo..hi`, on whole pixels.
+fn mid_band(lo: f32, hi: f32, t: f32) -> (f32, f32) {
+    let a = lo + ((hi - lo - t) / 2.0).floor().max(0.0);
+    (a, a + t)
+}
+
+/// One arm of a box character, as (along from, along to, across from, across to). `low`: the arm
+/// to the low side (up or left). `own` / `opp`: the styles of this arm and the one opposite;
+/// `sides`: of the two crossing it (low side first). `main`: the cell along the arm, `cross`:
+/// across it; `t`: the width of a light line.
+fn box_arm(low: bool, own: u16, opp: u16, sides: (u16, u16), main: (f32, f32), cross: (f32, f32), t: f32) -> Vec<[f32; 4]> {
+    let width = |k: u16| if k == 2 { 2.0 * t } else { t };
+    let (a, b) = sides;
+    let rails = mid_band(main.0, main.1, 3.0 * t);
+    // Where the arm stops: at the nearer / the farther line of a double crossing it, or through
+    // a single line `w` wide.
+    let near = if low { rails.0 + t } else { rails.1 - t };
+    let far = if low { rails.1 } else { rails.0 };
+    let through = |w: f32| {
+        let m = mid_band(main.0, main.1, w);
+        if low { m.1 } else { m.0 }
+    };
+    let span = |end: f32| if low { (main.0, end) } else { (end, main.1) };
+    let single = [a, b].into_iter().filter(|&k| k == 1 || k == 2).map(width).fold(0.0, f32::max);
+    if own != 3 {
+        let end = if a == 3 || b == 3 {
+            if a == 3 && b == 3 && opp == 0 { near } else { far }
+        } else {
+            through(if single > 0.0 { single } else { width(own) })
+        };
+        let (m0, m1) = span(end);
+        let c = mid_band(cross.0, cross.1, width(own));
+        return vec![[m0, m1, c.0, c.1]];
+    }
+    let c = mid_band(cross.0, cross.1, 3.0 * t);
+    [(a, b, c.0), (b, a, c.1 - t)]
+        .into_iter()
+        .map(|(side, other, at)| {
+            let end = if side == 3 { near } else if other == 3 { far } else { through(if single > 0.0 { single } else { t }) };
+            let (m0, m1) = span(end);
+            [m0, m1, at, at + t]
+        })
+        .collect()
+}
+
+/// The pieces of `ch` in a cell of whole pixels (x0, y0, x1, y1); none when it is not cell art.
+fn cell_pieces(ch: char, cell: [f32; 4]) -> Vec<Piece> {
+    let [x0, y0, x1, y1] = cell;
+    let (w, h) = (x1 - x0, y1 - y0);
+    if !is_cell_art(ch) || w < 3.0 || h < 3.0 {
+        return vec![];
+    }
+    let t = (h / 18.0).round().max(1.0);
+    let c = ch as u32;
+    let mut out = vec![];
+    let fill = |a: f32, b: f32, c: f32, d: f32| Piece::Fill([a, b, c, d], 1.0);
+    let (vx, hy) = (mid_band(x0, x1, t), mid_band(y0, y1, t));
+    let (cx, cy) = ((vx.0 + vx.1) / 2.0, (hy.0 + hy.1) / 2.0);
+    // An eighth of the cell, on a whole pixel; the last one is the edge itself.
+    let ex = |n: u32| if n >= 8 { x1 } else { x0 + (w * n as f32 / 8.0).round() };
+    let ey = |n: u32| if n >= 8 { y1 } else { y0 + (h * n as f32 / 8.0).round() };
+    match c {
+        0x2504..=0x250b | 0x254c..=0x254f => {
+            let n = match c {
+                0x2504..=0x2507 => 3,
+                0x2508..=0x250b => 4,
+                _ => 2,
+            };
+            let tw = if c % 2 == 1 { 2.0 * t } else { t };
+            let vertical = c % 4 >= 2;
+            let (lo, len) = if vertical { (y0, h) } else { (x0, w) };
+            for i in 0..n {
+                let a = lo + (len * i as f32 / n as f32).round();
+                let b = lo + (len * (i + 1) as f32 / n as f32).round();
+                // A gap after each dash, so neighbouring cells keep the rhythm.
+                let b = b - ((b - a) / 3.0).round().max(1.0);
+                if vertical {
+                    let m = mid_band(x0, x1, tw);
+                    out.push(fill(m.0, a, m.1, b));
+                } else {
+                    let m = mid_band(y0, y1, tw);
+                    out.push(fill(a, m.0, b, m.1));
+                }
+            }
+        }
+        0x256d..=0x2570 => {
+            // Rounded corners: straight in from the edges, a quarter circle between.
+            let (right, down) = (matches!(c, 0x256d | 0x2570), matches!(c, 0x256d | 0x256e));
+            let r = (w.min(h) / 2.0).floor();
+            let (sx, sy) = (if right { 1.0 } else { -1.0 }, if down { 1.0 } else { -1.0 });
+            let mut pts = vec![[cx, if down { y1 } else { y0 }]];
+            for i in 0..=6 {
+                let ang = std::f32::consts::FRAC_PI_2 * i as f32 / 6.0;
+                pts.push([cx + sx * r * (1.0 - ang.cos()), cy + sy * r * (1.0 - ang.sin())]);
+            }
+            pts.push([if right { x1 } else { x0 }, cy]);
+            out.push(Piece::Line(pts, t));
+        }
+        0x2571..=0x2573 => {
+            if c != 0x2572 {
+                out.push(Piece::Line(vec![[x0, y1], [x1, y0]], t));
+            }
+            if c != 0x2571 {
+                out.push(Piece::Line(vec![[x0, y0], [x1, y1]], t));
+            }
+        }
+        0x2500..=0x257f => {
+            let a = BOX_ARMS[(c - 0x2500) as usize];
+            let (up, right, down, left) = (a >> 12, (a >> 8) & 15, (a >> 4) & 15, a & 15);
+            for (low, own, opp) in [(true, up, down), (false, down, up)] {
+                if own != 0 {
+                    out.extend(box_arm(low, own, opp, (left, right), (y0, y1), (x0, x1), t).into_iter().map(|[m0, m1, c0, c1]| fill(c0, m0, c1, m1)));
+                }
+            }
+            for (low, own, opp) in [(true, left, right), (false, right, left)] {
+                if own != 0 {
+                    out.extend(box_arm(low, own, opp, (up, down), (x0, x1), (y0, y1), t).into_iter().map(|[m0, m1, c0, c1]| fill(m0, c0, m1, c1)));
+                }
+            }
+        }
+        0x2580 => out.push(fill(x0, y0, x1, ey(4))),
+        0x2581..=0x2588 => out.push(fill(x0, ey(8 - (c - 0x2580)), x1, y1)),
+        0x2589..=0x258f => out.push(fill(x0, y0, ex(0x2590 - c), y1)),
+        0x2590 => out.push(fill(ex(4), y0, x1, y1)),
+        0x2591..=0x2593 => out.push(Piece::Fill([x0, y0, x1, y1], (c - 0x2590) as f32 * 0.25)),
+        0x2594 => out.push(fill(x0, y0, x1, ey(1))),
+        0x2595 => out.push(fill(ex(7), y0, x1, y1)),
+        0x2596..=0x259f => {
+            // Quadrants: 1 upper left, 2 upper right, 4 lower left, 8 lower right.
+            let q = [4, 8, 1, 1 | 4 | 8, 1 | 8, 1 | 2 | 4, 1 | 2 | 8, 2, 2 | 4, 2 | 4 | 8][(c - 0x2596) as usize];
+            for (bit, l, top, r, bottom) in [(1, x0, y0, ex(4), ey(4)), (2, ex(4), y0, x1, ey(4)), (4, x0, ey(4), ex(4), y1), (8, ex(4), ey(4), x1, y1)] {
+                if q & bit != 0 {
+                    out.push(fill(l, top, r, bottom));
+                }
+            }
+        }
+        0x2800..=0x28ff => {
+            let d = (w / 4.0).min(h / 8.0).round().max(1.0);
+            for (i, (col, row)) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)].into_iter().enumerate() {
+                if (c - 0x2800) & (1 << i) != 0 {
+                    let x = x0 + (w * (2 * col + 1) as f32 / 4.0 - d / 2.0).round();
+                    let y = y0 + (h * (2 * row + 1) as f32 / 8.0 - d / 2.0).round();
+                    out.push(fill(x, y, x + d, y + d));
+                }
+            }
+        }
+        _ => {
+            // Powerline: a triangle pointing right (e0b0) or left (e0b2), or only its outline.
+            let m = (y0 + y1) / 2.0;
+            let (base, tip) = if c < 0xe0b2 { (x0, x1) } else { (x1, x0) };
+            let pts = vec![[base, y0], [tip, m], [base, y1]];
+            out.push(if c % 2 == 0 { Piece::Shape(pts) } else { Piece::Line(pts, t) });
+        }
+    }
+    out
+}
+
+/// Fonts read from disk by a background thread, waiting to be handed to egui (see want_font).
+static FONTS_READ: Mutex<Vec<(&'static str, Vec<u8>)>> = Mutex::new(Vec::new());
+const BOLD_FONT: u8 = 1;
+const CJK_FONT: u8 = 2;
+const KOREAN_FONT: u8 = 4;
+
+/// The family bold text is drawn with, once Consolas Bold is loaded.
+fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("term-bold".into())
+}
+
+/// The font to load for a character no installed font has: Chinese / Japanese or Korean.
+fn script_font(ch: char) -> Option<u8> {
+    match ch as u32 {
+        0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7ff => Some(KOREAN_FONT),
+        0x2e80..=0x9fff | 0xf900..=0xfaff | 0xfe30..=0xfe4f | 0xff00..=0xffef | 0x20000..=0x3ffff => Some(CJK_FONT),
+        _ => None,
+    }
+}
+
+/// Reads a Windows font the first time the terminal shows text that needs it (these files are
+/// up to 20 MB: never at start, never on the UI thread).
+fn want_font(ctx: &egui::Context, which: u8) {
+    static ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    if ASKED.fetch_or(which, Ordering::Relaxed) & which != 0 {
+        return;
+    }
+    let (name, files): (&'static str, &'static [&'static str]) = match which {
+        BOLD_FONT => ("term-bold", &["consolab.ttf"]),
+        KOREAN_FONT => ("term-korean", &["malgun.ttf"]),
+        _ => ("term-cjk", &["msyh.ttc", "YuGothR.ttc", "msgothic.ttc", "simsun.ttc"]),
+    };
+    let ctx = ctx.clone();
+    let _ = std::thread::Builder::new().name("term-font".into()).spawn(move || {
+        if let Some(bytes) = files.iter().find_map(|f| std::fs::read(Path::new(r"C:\Windows\Fonts").join(f)).ok()) {
+            FONTS_READ.lock().unwrap().push((name, bytes));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Hands the fonts read so far to egui; it uses them from the next frame on.
+fn add_read_fonts(ctx: &egui::Context) {
+    let read = std::mem::take(&mut *FONTS_READ.lock().unwrap());
+    for (name, bytes) in read {
+        let mut data = egui::FontData::from_owned(bytes);
+        // At the level of the regular font (theme.rs moves Consolas down a little).
+        if let Some(tweak) = ctx.fonts_mut(|f| f.definitions().font_data.get("consola").map(|d| d.tweak.clone())) {
+            data.tweak = tweak;
+        }
+        let family = if name == "term-bold" { bold_family() } else { egui::FontFamily::Monospace };
+        ctx.add_font(egui::FontInsert::new(name, data, vec![egui::InsertFontFamily { family, priority: egui::FontPriority::Lowest }]));
+    }
+}
+
+/// The least contrast text gets on its cell's background (as other terminals do): black on the
+/// dark theme or white on yellow stays legible; colours that already pass are not touched.
+const MIN_CONTRAST: f32 = 3.0;
+
+/// `fg` made legible on `bg`. The very same colour for both is hidden on purpose: left alone.
+fn legible(fg: Color32, bg: Color32) -> Color32 {
+    use crate::theme::contrast;
+    if fg == bg || contrast(fg, bg) >= MIN_CONTRAST {
+        return fg;
+    }
+    let toward = if contrast(Color32::WHITE, bg) >= contrast(Color32::BLACK, bg) { Color32::WHITE } else { Color32::BLACK };
+    crate::theme::readable(fg, bg, toward, MIN_CONTRAST)
+}
+
+/// The grid's geometry and fonts: everything in it is placed by cell, on whole pixels.
+struct Grid<'a> {
+    painter: egui::Painter,
+    area: egui::Rect,
+    cw: f32,
+    rh: f32,
+    ppp: f32,
+    font: &'a egui::FontId,
+    /// None until the bold font is loaded.
+    bold: Option<egui::FontId>,
+}
+
+impl<'a> Grid<'a> {
+    fn new(ui: &egui::Ui, area: egui::Rect, cw: f32, rh: f32, font: &'a egui::FontId) -> Self {
+        let bold = ui.fonts_mut(|f| f.definitions().families.contains_key(&bold_family())).then(|| egui::FontId::new(font.size, bold_family()));
+        Self { painter: ui.painter_at(area.expand(8.0)), area, cw, rh, ppp: ui.ctx().pixels_per_point(), font, bold }
+    }
+
+    /// Cells `c..c + n` of row `r` in whole pixels: neighbours share their edge, so nothing
+    /// shows between them.
+    fn px(&self, r: u16, c: u16, n: u16) -> [f32; 4] {
+        let x = |c: u16| ((self.area.left() + c as f32 * self.cw) * self.ppp).round();
+        let y = |r: u16| ((self.area.top() + r as f32 * self.rh) * self.ppp).round();
+        [x(c), y(r), x(c + n), y(r + 1)]
+    }
+
+    fn rect(&self, [x0, y0, x1, y1]: [f32; 4]) -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(x0 / self.ppp, y0 / self.ppp), egui::pos2(x1 / self.ppp, y1 / self.ppp))
+    }
+
+    fn font(&self, bold: bool) -> &egui::FontId {
+        self.bold.as_ref().filter(|_| bold).unwrap_or(self.font)
+    }
+
+    /// Whether `ch` can be laid out in a run with its neighbours: the font has it, one cell wide.
+    fn in_step(&self, ch: char, bold: bool) -> bool {
+        ch.is_ascii() || {
+            let font = self.font(bold);
+            self.painter.fonts_mut(|f| f.has_glyph(font, ch) && (f.glyph_width(font, ch) - self.cw).abs() < 0.05)
+        }
+    }
+
+    fn layout(&self, text: String, font: egui::FontId, fg: Color32, italic: bool) -> Arc<egui::Galley> {
+        let mut job = egui::text::LayoutJob::single_section(text, egui::TextFormat { font_id: font, color: fg, italics: italic, ..Default::default() });
+        job.wrap.max_width = f32::INFINITY;
+        self.painter.layout_job(job)
+    }
+
+    /// Neighbouring characters of one style, from column `c` on.
+    fn run(&self, text: &mut String, r: u16, c: u16, (fg, bold, italic): (Color32, bool, bool)) {
+        if !text.trim().is_empty() {
+            let g = self.layout(std::mem::take(text), self.font(bold).clone(), fg, italic);
+            self.painter.galley(egui::pos2(self.area.left() + c as f32 * self.cw, self.area.top() + r as f32 * self.rh), g, fg);
+        }
+        text.clear();
+    }
+
+    /// One cell's character (`n` cells wide) placed on its own, so whatever its font makes of it
+    /// the rest of the row stays in its columns.
+    #[allow(clippy::too_many_arguments)]
+    fn glyph(&self, text: &str, r: u16, c: u16, n: u16, (fg, bold, italic): (Color32, bool, bool), bg: Color32) {
+        let Some(ch) = text.chars().next() else { return };
+        let cell = self.px(r, c, n);
+        if is_cell_art(ch) {
+            let at = |p: &[f32; 2]| egui::pos2(p[0] / self.ppp, p[1] / self.ppp);
+            for piece in cell_pieces(ch, cell) {
+                match piece {
+                    Piece::Fill(b, part) => {
+                        self.painter.rect_filled(self.rect(b), 0.0, if part < 1.0 { crate::kit::mix(bg, fg, part) } else { fg });
+                    }
+                    Piece::Line(pts, w) => {
+                        self.painter.add(egui::Shape::line(pts.iter().map(at).collect(), egui::Stroke::new(w / self.ppp, fg)));
+                    }
+                    Piece::Shape(pts) => {
+                        self.painter.add(egui::Shape::convex_polygon(pts.iter().map(at).collect(), fg, egui::Stroke::NONE));
+                    }
+                }
+            }
+            return;
+        }
+        // The terminal's font, else the interface's (it has the symbols: ✓ ✗ ⏵ …).
+        let mut font = self.font(bold).clone();
+        let ui_font = egui::FontId::proportional(self.font.size);
+        let (own, mono, prop) = self.painter.fonts_mut(|f| (f.has_glyph(&font, ch), f.has_glyph(self.font, ch), f.has_glyph(&ui_font, ch)));
+        if !own {
+            font = if mono || !prop { self.font.clone() } else { ui_font };
+            if let Some(which) = script_font(ch).filter(|_| !mono && !prop) {
+                want_font(self.painter.ctx(), which);
+            }
+        }
+        let rect = self.rect(cell);
+        let mut g = self.layout(text.to_string(), font.clone(), fg, italic);
+        if g.size().x > rect.width() + 1.0 {
+            // Wider than its cells: smaller, so it does not run into the next character.
+            font.size *= rect.width() / g.size().x;
+            g = self.layout(text.to_string(), font, fg, italic);
+        }
+        // A text row a little lower than the cell starts at its top, like the runs beside it.
+        let y = if g.size().y <= rect.height() && g.size().y > rect.height() - 1.5 / self.ppp { rect.top() } else { rect.center().y - g.size().y / 2.0 };
+        self.painter.galley(egui::pos2(rect.center().x - g.size().x / 2.0, y), g, fg);
+    }
+}
+
+/// Paints the visible grid: all backgrounds first (so none cuts into a letter of the row above),
+/// then the underlines and runs of text with the same style.
+fn draw_grid(g: &Grid, s: &vt100::Screen, ansi: [Color32; 16], fg0: Color32, bg0: Color32, sel: Option<((u16, u16), (u16, u16))>, sel_bg: Color32) {
     let (rows, cols) = s.size();
     let (rows, cols) = (rows.get(), cols.get());
     let in_sel = |r: u16, c: u16| sel.is_some_and(|(a, b)| (r, c) >= a && (r, c) <= b);
+    let colors_of = |cell: &vt100::Cell, r: u16, c: u16| {
+        let mut fg = color(cell.fgcolor(), &ansi, fg0, cell.bold());
+        let mut bg = color(cell.bgcolor(), &ansi, bg0, false);
+        if cell.inverse() {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if in_sel(r, c) {
+            bg = sel_bg;
+        }
+        (fg, bg)
+    };
     for r in 0..rows {
-        let y = area.top() + r as f32 * rh;
-        let mut run = String::new();
-        let mut run_x = 0.0;
-        let mut run_fmt: Option<(Color32, bool, bool)> = None;
-        let flush = |run: &mut String, x: f32, fmt: Option<(Color32, bool, bool)>| {
-            if let Some((c, italic, underline)) = fmt {
-                if !run.trim().is_empty() {
-                    let mut job = egui::text::LayoutJob::single_section(std::mem::take(run), egui::TextFormat { font_id: font.clone(), color: c, italics: italic, underline: if underline { egui::Stroke::new(1.0, c) } else { egui::Stroke::NONE }, ..Default::default() });
-                    job.wrap.max_width = f32::INFINITY;
-                    let g = painter.layout_job(job);
-                    painter.galley(egui::pos2(x, y), g, c);
+        // Cells of one background as one band: (first column, end column, colour).
+        let mut band: Option<(u16, u16, Color32)> = None;
+        let paint = |band: Option<(u16, u16, Color32)>| {
+            if let Some((from, to, b)) = band.filter(|x| x.2 != bg0) {
+                g.painter.rect_filled(g.rect(g.px(r, from, to - from)), 0.0, b);
+            }
+        };
+        let mut c = 0;
+        while c < cols {
+            let Some(cell) = s.cell(r, c) else { break };
+            let n = if cell.is_wide() { 2 } else { 1 };
+            let bg = colors_of(cell, r, c).1;
+            match band.as_mut() {
+                Some(b) if b.2 == bg => b.1 = c + n,
+                _ => {
+                    paint(band);
+                    band = Some((c, c + n, bg));
                 }
             }
-            run.clear();
-        };
+            c += n;
+        }
+        paint(band);
+    }
+    // Text colours made legible, by (text, background): few pairs, many cells.
+    let mut seen: std::collections::HashMap<(Color32, Color32), Color32> = Default::default();
+    let mut wants_bold = false;
+    for r in 0..rows {
+        let mut run = String::new();
+        let mut run_c = 0;
+        let mut run_fmt: Option<(Color32, bool, bool)> = None;
         let mut c = 0;
         while c < cols {
             let Some(cell) = s.cell(r, c) else { break };
@@ -5351,44 +5839,44 @@ fn draw_grid(ui: &egui::Ui, s: &vt100::Screen, area: egui::Rect, cw: f32, rh: f3
                 c += 1;
                 continue;
             }
-            let width = if cell.is_wide() { 2 } else { 1 };
-            let bold = cell.bold();
-            let mut fg = color(cell.fgcolor(), &ansi, fg0, bold);
-            let mut bg = color(cell.bgcolor(), &ansi, bg0, false);
-            if cell.inverse() {
-                std::mem::swap(&mut fg, &mut bg);
+            let n = if cell.is_wide() { 2 } else { 1 };
+            let text = cell.contents();
+            let first = text.chars().next().unwrap_or(' ');
+            let (mut fg, bg) = colors_of(cell, r, c);
+            if !is_solid_art(first) {
+                fg = *seen.entry((fg, bg)).or_insert_with(|| legible(fg, bg));
             }
             if cell.dim() {
-                fg = fg.gamma_multiply(0.6);
+                fg = crate::kit::mix(fg, bg, 0.4);
             }
-            let x = area.left() + c as f32 * cw;
-            if in_sel(r, c) {
-                bg = sel_bg;
+            if cell.underline() {
+                // The cell's last pixel row, under spaces too (a form's empty fields).
+                let [x0, _, x1, y1] = g.px(r, c, n);
+                g.painter.rect_filled(g.rect([x0, y1 - g.ppp.round().max(1.0), x1, y1]), 0.0, fg);
             }
-            if bg != bg0 {
-                painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(cw * width as f32 + 0.5, rh)), 0.0, bg);
+            wants_bold |= cell.bold();
+            let fmt = (fg, cell.bold(), cell.italic());
+            let alone = n == 2 || is_cell_art(first) || text.chars().nth(1).is_some() || !g.in_step(first, cell.bold());
+            if alone || run_fmt != Some(fmt) {
+                if let Some(f) = run_fmt {
+                    g.run(&mut run, r, run_c, f);
+                }
+                (run_c, run_fmt) = (c, Some(fmt));
             }
-            let text = cell.contents();
-            let fmt = (fg, cell.italic(), cell.underline());
-            // Wide glyphs are drawn on their own so the grid stays aligned.
-            if width == 2 || run_fmt != Some(fmt) {
-                flush(&mut run, run_x, run_fmt);
-                run_x = x;
-                run_fmt = Some(fmt);
-            }
-            if text.is_empty() {
-                run.push(' ');
-            } else {
-                run.push_str(text);
-            }
-            if width == 2 {
-                flush(&mut run, run_x, run_fmt);
+            if alone {
+                g.glyph(text, r, c, n, fmt, bg);
                 run_fmt = None;
-                run_x = x + cw * 2.0;
+            } else {
+                run.push(first);
             }
-            c += width;
+            c += n;
         }
-        flush(&mut run, run_x, run_fmt);
+        if let Some(f) = run_fmt {
+            g.run(&mut run, r, run_c, f);
+        }
+    }
+    if wants_bold && g.bold.is_none() {
+        want_font(g.painter.ctx(), BOLD_FONT);
     }
 }
 
@@ -6643,5 +7131,159 @@ mod tests {
         assert_eq!(wheel_zoom(0.1, f32::NAN), (0.0, 0));
         assert_eq!(wheel_zoom(0.1, 0.0), (0.0, 0));
         assert_eq!(wheel_zoom(0.1, f32::INFINITY), (0.0, 0));
+    }
+
+    /// The pixels a character's filled pieces cover in a cell `w` x `h`.
+    fn ink(ch: char, w: usize, h: usize) -> Vec<Vec<bool>> {
+        let mut g = vec![vec![false; w]; h];
+        for p in cell_pieces(ch, [0.0, 0.0, w as f32, h as f32]) {
+            let Piece::Fill([x0, y0, x1, y1], _) = p else { continue };
+            assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= w as f32 && y1 <= h as f32 && x0 < x1 && y0 < y1, "{ch} leaves its {w}x{h} cell: {x0} {y0} {x1} {y1}");
+            for row in &mut g[y0 as usize..y1 as usize] {
+                row[x0 as usize..x1 as usize].fill(true);
+            }
+        }
+        g
+    }
+
+    #[test]
+    fn box_lines_meet_at_the_cell_edges() {
+        for (w, h) in [(7, 16), (8, 16), (5, 11), (9, 20), (15, 33)] {
+            // Where each style crosses an edge: the same for every character that has it.
+            let edge = |ch: char, side: usize| -> Vec<bool> {
+                let g = ink(ch, w, h);
+                match side {
+                    0 => g[0].clone(),
+                    1 => g.iter().map(|r| r[w - 1]).collect(),
+                    2 => g[h - 1].clone(),
+                    _ => g.iter().map(|r| r[0]).collect(),
+                }
+            };
+            for (i, arms) in BOX_ARMS.iter().enumerate().filter(|(_, a)| **a != 0) {
+                let ch = char::from_u32(0x2500 + i as u32).unwrap();
+                for side in 0..4 {
+                    let k = (arms >> (12 - 4 * side)) & 15;
+                    let line = match (side % 2, k) {
+                        (_, 0) => {
+                            assert!(edge(ch, side).iter().all(|x| !x), "{ch} has ink on side {side}");
+                            continue;
+                        }
+                        (0, 1) => '│',
+                        (0, 2) => '┃',
+                        (0, _) => '║',
+                        (_, 1) => '─',
+                        (_, 2) => '━',
+                        (_, _) => '═',
+                    };
+                    assert_eq!(edge(ch, side), edge(line, side), "{ch} side {side} at {w}x{h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_corners_have_no_gap() {
+        let show = |ch: char| ink(ch, 7, 7).iter().map(|r| r.iter().map(|&x| if x { '#' } else { '.' }).collect::<String>()).collect::<Vec<_>>();
+        assert_eq!(show('┌'), [".......", ".......", ".......", "...####", "...#...", "...#...", "...#..."]);
+        assert_eq!(show('╔'), [".......", ".......", "..#####", "..#....", "..#.###", "..#.#..", "..#.#.."]);
+        assert_eq!(show('╬'), ["..#.#..", "..#.#..", "###.###", ".......", "###.###", "..#.#..", "..#.#.."]);
+        assert_eq!(show('╩'), ["..#.#..", "..#.#..", "###.###", ".......", "#######", ".......", "......."]);
+        assert_eq!(show('╟'), ["..#.#..", "..#.#..", "..#.#..", "..#.###", "..#.#..", "..#.#..", "..#.#.."]);
+        assert_eq!(show('╛'), ["...#...", "...#...", "####...", "...#...", "####...", ".......", "......."]);
+    }
+
+    #[test]
+    fn block_characters_fill_their_part_of_the_cell() {
+        let n = |ch: char| ink(ch, 8, 16).iter().flatten().filter(|x| **x).count();
+        assert_eq!(n('█'), 128);
+        assert_eq!((n('▀'), n('▄'), n('▌'), n('▐')), (64, 64, 64, 64));
+        assert_eq!((n('▁'), n('▇'), n('▏'), n('▉'), n('▔'), n('▕')), (16, 112, 16, 112, 16, 16));
+        assert_eq!((n('▖'), n('▙'), n('▚'), n('▟')), (32, 96, 64, 96));
+        // Upper and lower half leave no line between them in an odd cell either.
+        let (a, b) = (ink('▀', 7, 15), ink('▄', 7, 15));
+        assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| x != y));
+        assert_eq!(cell_pieces('▒', [0.0, 0.0, 7.0, 16.0]), [Piece::Fill([0.0, 0.0, 7.0, 16.0], 0.5)]);
+        // Braille: all eight dots apart from each other.
+        assert_eq!(n('\u{28ff}'), 8 * 4);
+        assert!(cell_pieces('\u{2800}', [0.0, 0.0, 7.0, 16.0]).is_empty());
+        // Text is the font's.
+        assert!(cell_pieces('A', [0.0, 0.0, 7.0, 16.0]).is_empty());
+        for c in (0x2500..0x25a0).chain(0xe0b0..0xe0b4) {
+            assert!(!cell_pieces(char::from_u32(c).unwrap(), [0.0, 0.0, 5.0, 11.0]).is_empty(), "{c:x}");
+        }
+    }
+
+    #[test]
+    fn rows_are_whole_pixels() {
+        assert_eq!(whole_px(15.74, 1.0), 16.0);
+        assert_eq!(whole_px(16.0, 1.0), 16.0);
+        assert_eq!(whole_px(15.74, 1.25) * 1.25, 20.0);
+        assert_eq!(whole_px(0.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn text_is_made_legible_on_its_background() {
+        use crate::theme::contrast;
+        for dark in [true, false] {
+            let bg = if dark { Color32::from_rgb(0x1e, 0x1e, 0x1e) } else { Color32::from_rgb(0xfb, 0xfb, 0xfc) };
+            for fg in ansi_colors(dark) {
+                assert!(contrast(legible(fg, bg), bg) >= MIN_CONTRAST, "{fg:?} on {bg:?}");
+            }
+        }
+        // Enough contrast, or hidden on purpose: left as it is.
+        let grey = Color32::from_rgb(0xcc, 0xcc, 0xcc);
+        assert_eq!(legible(grey, Color32::BLACK), grey);
+        assert_eq!(legible(Color32::BLACK, Color32::BLACK), Color32::BLACK);
+        // On yellow the light text turns dark, not white.
+        let yellow = Color32::from_rgb(0xe5, 0xe5, 0x10);
+        assert!(legible(grey, yellow).r() < grey.r());
+    }
+
+    #[test]
+    fn missing_glyphs_know_their_font() {
+        assert_eq!(script_font('漢'), Some(CJK_FONT));
+        assert_eq!(script_font('か'), Some(CJK_FONT));
+        assert_eq!(script_font('한'), Some(KOREAN_FONT));
+        assert_eq!(script_font('✓'), None);
+        assert_eq!(script_font('ệ'), None);
+    }
+
+    #[test]
+    fn the_command_that_ends_the_shell_is_over() {
+        let mut cb = Cb::default();
+        cb.blocks.push(Block { prompt: 0, start: Some((1, std::time::Instant::now())), cmd: "exit 3".into(), ..Default::default() });
+        cb.shell_ended(2, 0, Some(3));
+        assert!(!cb.blocks[0].running());
+        assert_eq!((cb.blocks[0].end, cb.blocks[0].exit), (Some((2, 0)), Some(3)));
+        assert_eq!(cb.unseen, Some(false));
+        // No command open: nothing to end.
+        cb.shell_ended(5, 0, Some(0));
+        assert_eq!((cb.blocks[0].end, cb.blocks[0].exit), (Some((2, 0)), Some(3)));
+    }
+
+    #[test]
+    fn close_on_exit_is_off_unless_saved_on() {
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh"}"#).unwrap();
+        assert!(!s.close_on_exit);
+        let s: Saved = serde_json::from_str(r#"{"font":13.5,"profile":"pwsh","close_on_exit":true}"#).unwrap();
+        assert!(s.close_on_exit);
+    }
+
+    /// A real (harmless) shell: ConPTY keeps its output open, so only the process tells its end.
+    #[test]
+    fn an_ended_shell_is_noticed() {
+        let prof = Profile::builtin("cmd", "cmd", system32("cmd.exe"), &["/d", "/c", "exit 3"]);
+        let drawn = Arc::new(AtomicU64::new(0));
+        let mut t = Session::spawn(&egui::Context::default(), &prof, &std::env::temp_dir(), (24, 80), 1, &drawn, 1000).unwrap();
+        for _ in 0..200 {
+            if t.done.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(t.done.load(Ordering::SeqCst));
+        assert_eq!(t.exit_code(), Some(3));
+        // Typing into it does not block.
+        t.send(&[b'a'; 100_000]);
     }
 }
