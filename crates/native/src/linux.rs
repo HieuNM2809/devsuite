@@ -2884,7 +2884,14 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]], tit
                     // Mount and bar give up room to the numbers in a narrow window.
                     let w = ui.available_width();
                     let mount = d["mount"].as_str().unwrap_or("");
-                    ui.add_sized([(w * 0.25).clamp(70.0, 180.0), 20.0], egui::Label::new(RichText::new(mount).family(crate::theme::semibold())).halign(egui::Align::LEFT).truncate()).on_hover_text(format!("{mount}\n{}", d["fs"].as_str().unwrap_or("")));
+                    let mw = (w * 0.25).clamp(70.0, 180.0);
+                    // `add_sized` centres its widget; the names line up on the left.
+                    ui.allocate_ui_with_layout(egui::vec2(mw, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(mw);
+                        ui.add(egui::Label::new(RichText::new(mount).family(crate::theme::semibold())).truncate())
+                    })
+                    .inner
+                    .on_hover_text(format!("{mount}\n{}", d["fs"].as_str().unwrap_or("")));
                     let color = if pct > 90.0 { bad(p) } else if pct > 75.0 { warn(p) } else { p.accent };
                     ui.add(egui::ProgressBar::new(pct / 100.0).fill(color).desired_width((w * 0.35).clamp(60.0, 420.0)).desired_height(8.0));
                     ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!(

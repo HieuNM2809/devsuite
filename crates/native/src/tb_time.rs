@@ -562,7 +562,9 @@ impl State {
                     } else {
                         ui.add_space(6.0);
                     }
-                    crate::icons::show(ui, "calendar", 14.0, p.fg3);
+                    // As tall as the list: at the start of a row a small icon sat above its middle.
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 30.0), egui::Sense::hover());
+                    crate::icons::paint(ui, egui::Rect::from_center_size(r.center(), egui::Vec2::splat(14.0)), "calendar", 14.0, p.fg3);
                     zone_combo(ui, &mut self.s.zone);
                 }
             });
