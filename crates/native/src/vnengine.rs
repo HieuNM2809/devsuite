@@ -254,6 +254,32 @@ const RHYMES: &[&str] = &[
     "y", "ych", "yn", "ynh", "yt", "yêm", "yên", "yêng", "yêt", "yêu",
 ];
 
+/// Words of place names every form and address has that no rhyme above gives: Đắk / Đăk / Đak
+/// (Lắk, Nông, Tô, Đoa), Lắk / Lăk, Krông (Pắc, Nô). Listed whole, so that "hawk" stays "hawk".
+const PLACES: &[&str] = &["đăk", "đak", "lăk", "krông"];
+
+/// Are these letters (the start of) one of `PLACES`? The arguments are those of `check`.
+fn place_ok(chars: &[char], tone: u8, strict: bool, whole: bool) -> bool {
+    PLACES.iter().any(|p| {
+        let pc: Vec<char> = p.chars().collect();
+        // A tone only on a finished one that ends in k (the start of it is an ordinary syllable).
+        let tone_ok = tone == 0 || (matches!(tone, 1 | 5) && pc.last() == Some(&'k') && chars.len() == pc.len());
+        let same = |a: char, b: char| a == b || (!strict && (unmarked(b) == a || (b == 'đ' && a == 'd')));
+        tone_ok && chars.len() <= pc.len() && (!whole || chars.len() == pc.len()) && chars.iter().zip(&pc).all(|(&a, &b)| same(a, b))
+    })
+}
+
+/// An abbreviation of consonants that starts with đ, as everyone writes in chats and notes:
+/// đc, đt, đk, đv, ĐHQG. Not before r, l, n, s, p, d…: DDR, DDL, DDNS, DDP stay as typed.
+fn bar_abbrev(w: &Word) -> bool {
+    w.tone == 0
+        && (2..=5).contains(&w.ls.len())
+        && w.ls[0].c == 'd'
+        && w.ls[0].m == Mark::Bar
+        && matches!(w.ls[1].c, 'b' | 'c' | 'g' | 'h' | 'k' | 'q' | 't' | 'v')
+        && w.ls[1..].iter().all(|l| l.c.is_ascii_lowercase() && !is_vowel(l.c))
+}
+
 fn unmarked(c: char) -> char {
     match c {
         'ă' | 'â' => 'a',
@@ -291,6 +317,9 @@ fn check(plain: &str, tone: u8, strict: bool, whole: bool) -> bool {
     }
     if whole && tone == 0 && matches!(chars.last(), Some('c' | 'p' | 't' | 'h')) && n >= 2 && (chars[n - 1] != 'h' || chars[n - 2] == 'c') {
         return false;
+    }
+    if place_ok(&chars, tone, strict, whole) {
+        return true;
     }
     let vowel = |c: char| "aăâeêioôơuưy".contains(c);
     for ini in INITIALS.iter().chain(&[""]) {
@@ -396,7 +425,7 @@ fn build(keys: &[char], o: &Opts) -> (String, bool) {
             w.ls[n - 2].m = Mark::Horn;
         }
         changed |= did != Did::Letter;
-        seen = !o.spell || !changed || did == Did::Undo || check(&w.plain(), w.tone, true, false);
+        seen = !o.spell || !changed || did == Did::Undo || check(&w.plain(), w.tone, true, false) || bar_abbrev(&w);
     }
     if !seen {
         // "www" typed blind stays "www".
@@ -473,7 +502,8 @@ fn apply(w: &mut Word, k: char, o: &Opts, seen: bool) -> Did {
     if mark == Mark::Bar {
         if w.ls.first().is_some_and(|l| l.c == 'd') {
             if w.ls[0].m == Mark::Bar {
-                if seen {
+                // In "đtd" (ĐTDĐ) the d is a letter: no one takes the bar off that late.
+                if seen && !bar_abbrev(w) {
                     w.ls[0].m = Mark::None;
                     lit(w, k);
                     return Did::Undo;
@@ -920,8 +950,8 @@ pub fn expand_abbrev(word: &str, list: &[(String, String)], follow_case: bool) -
 
 /// The abbreviation for the word being typed: the word as shown; else the keys as typed, so that
 /// one whose letters are also mark keys still expands ("sw" shows "sư", "as" shows "á"); else
-/// the keys with every mark applied, for one written with marks that is no syllable ("đc", "đt"
-/// are shown "ddc", "ddt" by the spelling check).
+/// the keys with every mark applied, for one written with marks that is no syllable ("đl" is
+/// shown "ddl" by the spelling check).
 pub fn expand_typed(ty: &Typer, o: &Opts, capped: bool, expand: impl Fn(&str) -> Option<String>) -> Option<String> {
     if let Some(t) = expand_word(ty.shown(), capped, &expand) {
         return Some(t);
@@ -1214,6 +1244,11 @@ pub fn title_case(s: &str) -> String {
     for (i, &c) in chars.iter().enumerate() {
         let inner = matches!(c, '\'' | '’') && i > 0 && chars[i - 1].is_alphabetic() && chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
         if inner {
+            out.push(c);
+            continue;
+        }
+        if is_combining(c) {
+            // The mark of the letter before it (decomposed text): still the same word.
             out.push(c);
             continue;
         }
@@ -2607,6 +2642,40 @@ mod tests {
             let keys: Vec<char> = keys_for(syl, Method::Telex);
             assert_eq!(retone(syl, false), render(&keys, &Opts { modern: false, ..Default::default() }), "{syl}");
         }
+    }
+
+    #[test]
+    fn place_names_with_a_final_k() {
+        all_typed(
+            Opts::default(),
+            &[("DDawsk", "Đắk"), ("DDawks", "Đắk"), ("DDakws", "Đắk"), ("DDawk", "Đăk"), ("DDak", "Đak"), ("Lawsk", "Lắk"), ("Lawks", "Lắk"), ("Kroong", "Krông"), ("DDAWSK", "ĐẮK")],
+        );
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("D9a81k", "Đắk"), ("La8k1", "Lắk"), ("Kro6ng", "Krông")]);
+        // Kept when the word ends; no other word gets a final k.
+        assert_eq!(simulate("DDawsk Lawsk, DDawk Noong. Kroong Pawsc ", &Opts::default(), |_| None), "Đắk Lắk, Đăk Nông. Krông Pắc ");
+        for k in ["hawk", "lake", "lakes", "dark", "dawk", "look", "Krakow", "task"] {
+            assert_eq!(t(k), k, "keys {k}");
+        }
+        assert_eq!(retone("Đắk Lắk", false), "Đắk Lắk");
+    }
+
+    #[test]
+    fn abbreviations_with_a_barred_d_are_shown() {
+        all_typed(Opts::default(), &[("ddc", "đc"), ("DDC", "ĐC"), ("ddt", "đt"), ("ddk", "đk"), ("ddv", "đv"), ("DDHQG", "ĐHQG"), ("DDTD", "ĐTD"), ("dddc", "ddc")]);
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("d9c", "đc"), ("d9t", "đt"), ("D9H", "ĐH"), ("d9t9", "d9t9")]);
+        assert_eq!(simulate("sao ddc, ok ", &Opts::default(), |_| None), "sao đc, ok ");
+        for k in ["ddr", "DDR", "DDL", "ddns", "DDP", "ddca"] {
+            assert_eq!(t(k), k, "keys {k}");
+        }
+        // A Backspace gives the đ back, and the word goes on.
+        let mut s = Screen::new(Opts::default());
+        assert_eq!(s.keys("ddt<"), "đ");
+        assert_eq!(s.keys("i"), "đi");
+    }
+
+    #[test]
+    fn title_case_of_decomposed_text() {
+        assert_eq!(title_case("vie\u{323}\u{302}t nam"), "Vie\u{323}\u{302}t Nam");
     }
 
     /// Random text for the fuzz tests: Vietnamese letters (whole), VIQR marks, a backslash, d and

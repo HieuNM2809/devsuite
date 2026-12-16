@@ -85,9 +85,29 @@ fn config_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-vietkey.json")
 }
 
+/// The settings file was there at the start but could not be read: what it holds (abbreviations)
+/// is not in memory, so it must not be replaced before a copy of it is kept.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+
 fn load() -> Config {
     let path = config_path();
-    let Ok(bytes) = std::fs::read(&path) else { return Config::default() };
+    // A file that is there but cannot be read now (held open by a backup or an antivirus) is tried
+    // a few times; if it stays shut, the first save keeps a copy of it (see `write_cfg`).
+    let mut tries = 0;
+    let bytes = loop {
+        match std::fs::read(&path) {
+            Ok(b) => break b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(_) if tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            Err(_) => {
+                UNREAD.store(true, Ordering::SeqCst);
+                return Config::default();
+            }
+        }
+    };
     let text = String::from_utf8_lossy(&bytes);
     serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|_| {
         // Unreadable settings are kept aside: the next save would replace them for good, and
@@ -157,7 +177,14 @@ fn write_cfg() -> Result<(), String> {
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let c = lock().cfg.clone();
     let t = serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?;
-    crate::theme::write_atomic(&config_path(), &t)
+    let path = config_path();
+    if UNREAD.load(Ordering::SeqCst) {
+        if path.exists() {
+            std::fs::copy(&path, path.with_extension("json.bak")).map_err(|e| e.to_string())?;
+        }
+        UNREAD.store(false, Ordering::SeqCst);
+    }
+    crate::theme::write_atomic(&path, &t)
 }
 
 /// Screenshot and test runs never write the user's settings.
@@ -1608,6 +1635,10 @@ pub struct VietkeyTab {
     /// Add was pressed for an abbreviation that exists with other text, at this time: a second
     /// press within a few seconds replaces it (else that text would be lost without a word).
     confirm_replace: Option<(String, f64)>,
+    /// The abbreviation row whose text is open in a box of several lines.
+    edit_long: Option<usize>,
+    /// The abbreviation just added: its row is scrolled into view once.
+    show_row: Option<usize>,
 }
 
 /// How long Undo is offered after abbreviations are deleted (seconds).
@@ -1748,11 +1779,57 @@ fn fill_now(text: &str, now: chrono::NaiveDateTime) -> String {
 /// Below this width the cards go in one column (and the status buttons under the text).
 const NARROW: f32 = 900.0;
 
-/// A small rounded label for the status card.
+/// A small rounded label, on one line. Allocated whole, so a wrapping row moves it to the next
+/// line: a Frame there gets only what is left of the row and broke its text letter by letter.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, color: Color32) {
-    egui::Frame::new().fill(p.bg3).corner_radius(9).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(11.5).color(color));
-    });
+    let shown = crate::kit::elide(ui, text, (ui.available_width() - 46.0).max(60.0), 11.5);
+    let color = crate::theme::readable(color, p.bg3, p.fg, 4.5);
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), egui::FontId::proportional(11.5), color));
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 16.0, 24.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 9.0, p.bg3);
+    ui.painter().galley(r.center() - g.size() / 2.0, g, color);
+    if shown != text {
+        resp.on_hover_text(text);
+    }
+}
+
+/// An app in a pill with × (true when pressed), and V / E before its name when `on` is given.
+/// Allocated whole, for wrapping rows (see `chip`).
+fn app_pill(ui: &mut egui::Ui, p: &Palette, name: &str, on: Option<bool>, tip: &str) -> bool {
+    let lead = if on.is_some() { 30.0 } else { 12.0 };
+    let shown = crate::kit::elide(ui, name, (ui.available_width() - lead - 31.0).max(40.0), 12.5);
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), egui::FontId::proportional(12.5), p.fg));
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(lead + g.size().x + 31.0, 30.0), egui::Sense::hover());
+    ui.painter().rect(r, 15.0, p.bg3, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    if let Some(on) = on {
+        let dot = egui::pos2(r.left() + 15.0, r.center().y);
+        ui.painter().circle_filled(dot, 10.0, if on { crate::kit::accent_bg(p) } else { p.bg2 });
+        ui.painter().text(dot, egui::Align2::CENTER_CENTER, if on { "V" } else { "E" }, egui::FontId::new(11.5, crate::theme::semibold()), if on { p.accent } else { p.fg2 });
+    }
+    ui.painter().galley(egui::pos2(r.left() + lead, r.center().y - g.size().y / 2.0), g, p.fg);
+    if shown != name {
+        resp.on_hover_text(name);
+    }
+    let x = egui::Rect::from_center_size(egui::pos2(r.right() - 15.0, r.center().y), egui::vec2(24.0, 24.0));
+    crate::kit::icon_btn(&mut ui.new_child(egui::UiBuilder::new().max_rect(x).layout(egui::Layout::left_to_right(egui::Align::Center))), p, "x", tip).clicked()
+}
+
+/// How wide `kit::btn` draws a button with this text (13 px, its icon, gap and padding).
+fn btn_w(ui: &egui::Ui, text: &str, icon: bool) -> f32 {
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), Color32::WHITE).size().x);
+    tw + 24.0 + if icon { 22.0 } else { 0.0 }
+}
+
+/// The exe name (lower case, with .exe) of what was typed or pasted to leave an app out: a bare
+/// name, or a whole path in quotes or not. None when there is no name in it.
+fn app_name(typed: &str) -> Option<String> {
+    let t = typed.trim().trim_matches('"').trim().to_lowercase();
+    let name = t.rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if name.is_empty() {
+        return None;
+    }
+    // ".exe" first: "notepad" must not be added beside "notepad.exe".
+    Some(if name.ends_with(".exe") { name.to_string() } else { format!("{name}.exe") })
 }
 
 fn card(ui: &mut egui::Ui, p: &Palette, title: &'static str, add: impl FnOnce(&mut egui::Ui)) {
@@ -1771,7 +1848,7 @@ fn hint(ui: &mut egui::Ui, p: &Palette, text: &'static str) {
 
 /// A one-line box as tall as the buttons beside it (30 px), its text in the middle.
 fn field(ui: &mut egui::Ui, text: &mut String, w: f32, hint: &str) -> egui::Response {
-    ui.add(egui::TextEdit::singleline(text).desired_width(w).min_size(egui::vec2(w, 30.0)).hint_text(hint))
+    ui.add(egui::TextEdit::singleline(text).desired_width(w).min_size(egui::vec2(w, 30.0)).align(egui::Align2::LEFT_CENTER).hint_text(hint))
 }
 
 /// A label in the first column of a settings grid.
@@ -1856,7 +1933,14 @@ impl VietkeyTab {
                 crate::kit::icon_btn(ui, p, "keyboard", &tip);
             });
         });
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let mut page = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        // Screenshot runs can look at the lower cards: DEVSUITE_NATIVE_VIETKEY_SCROLL=<points>.
+        if no_writes() {
+            if let Some(y) = std::env::var("DEVSUITE_NATIVE_VIETKEY_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                page = page.vertical_scroll_offset(y.max(0.0));
+            }
+        }
+        page.show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)).show(ui, |ui| {
                 // The two columns fill the page (no empty strip on the right); on a very wide
                 // window they stop growing and sit in the middle.
@@ -1872,13 +1956,16 @@ impl VietkeyTab {
                                 crate::icons::show(ui, "alert", 18.0, crate::kit::RED);
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(crate::i18n::t("Một bộ gõ tiếng Việt khác đang chạy. Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần — hãy thoát bộ gõ đó (chuột phải biểu tượng ở khay → Thoát) rồi Gõ Việt sẽ tự chạy.")).color(p.fg));
+                                    let title = ui.label(RichText::new(crate::i18n::t("Một bộ gõ tiếng Việt khác đang chạy")).family(crate::theme::semibold()).color(p.fg));
+                                    let body = ui.label(RichText::new(crate::i18n::t("Hai bộ gõ cùng lúc sẽ bỏ dấu hai lần: hãy thoát bộ gõ kia (chuột phải biểu tượng của nó ở khay → Thoát).")).size(12.5).color(p.fg2));
                                     // Which one, as Task Manager names it: what to look for.
                                     if let Some(name) = &self.other {
-                                        ui.label(RichText::new(crate::i18n::tf(format!("Tiến trình: {name}"))).size(12.0).color(p.fg2));
+                                        (title | body).on_hover_text(crate::i18n::tf(format!("Tiến trình: {name}")));
                                     }
                                     if running() {
-                                        ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.0).color(crate::kit::RED));
+                                        ui.label(RichText::new(crate::i18n::t("Gõ Việt cũng đang chạy: hãy dừng một trong hai.")).size(12.5).color(crate::kit::bad_text(p)));
+                                    } else if c.autostart && !self.stopped && failed.is_none() {
+                                        ui.label(RichText::new(crate::i18n::t("Gõ Việt sẽ tự chạy ngay sau đó.")).size(12.5).color(p.fg2));
                                     }
                                 });
                             });
@@ -1899,9 +1986,14 @@ impl VietkeyTab {
                         self.convert_card(ui, p, &c);
                         Self::cheat_card(ui, p, c.method);
                     } else {
+                        // The gap between the columns is the gap between the cards.
+                        let gap = ui.spacing().item_spacing.x;
+                        ui.spacing_mut().item_spacing.x = 18.0;
                         ui.columns(2, |cols| {
                             let (l, r) = cols.split_at_mut(1);
                             let (l, r) = (&mut l[0], &mut r[0]);
+                            l.spacing_mut().item_spacing.x = gap;
+                            r.spacing_mut().item_spacing.x = gap;
                             Self::method_card(l, p, &mut c);
                             self.apps_card(l, p, &mut c);
                             Self::cheat_card(l, p, c.method);
@@ -1917,6 +2009,11 @@ impl VietkeyTab {
             commit(&before, &c);
         }
         self.typing = ctx.egui_wants_keyboard_input();
+        // The start waits for the other input method to close: looked for while the page shows,
+        // or nothing would happen until the mouse moves.
+        if self.other.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(3100));
+        }
         // Switches made by the hook repaint on their own. While the simulation box has the focus
         // the tab must say so every < 2 s (see `raw_keys`); otherwise a slow refresh is enough
         // for the "app used last" chip and the check for another input method.
@@ -1972,7 +2069,11 @@ impl VietkeyTab {
             ui.set_width(ui.available_width());
             // Narrow: the buttons go under the text, which would otherwise take the whole row
             // and push them past the right edge.
-            let narrow = ui.available_width() < 640.0;
+            let label = if c.on { crate::i18n::t("Tắt tiếng Việt") } else { crate::i18n::t("Bật tiếng Việt") };
+            let second = if run { crate::i18n::t("Dừng bộ gõ") } else { crate::i18n::t("Chạy bộ gõ") };
+            // Either may be the wider, main one (150 px at least).
+            let buttons = btn_w(ui, label, false).max(150.0) + btn_w(ui, second, false).max(150.0) + 24.0;
+            let narrow = ui.available_width() < buttons + 400.0;
             ui.horizontal(|ui| {
                 let (r, resp) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::click());
                 let (h, _) = crate::kit::anim(ui, &resp);
@@ -1982,7 +2083,7 @@ impl VietkeyTab {
                     c.on = !c.on;
                 }
                 ui.add_space(14.0);
-                let text_w = (ui.available_width() - if narrow { 0.0 } else { 300.0 }).max(120.0);
+                let text_w = (ui.available_width() - if narrow { 0.0 } else { buttons }).max(120.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(text_w);
                     ui.add_space(6.0);
@@ -2063,7 +2164,7 @@ impl VietkeyTab {
                     // Leave out (or take back) the app just typed in, without the picker: the
                     // usual case after a game or a remote desktop got marks it should not.
                     if let Some(i) = c.excluded.iter().position(|x| *x == a) {
-                        chip(ui, p, &crate::i18n::tf(format!("Ứng dụng trước: {a} · bị loại trừ")), crate::kit::RED);
+                        chip(ui, p, &crate::i18n::tf(format!("Ứng dụng trước: {a} · bị loại trừ")), crate::kit::bad_text(p));
                         if crate::kit::icon_btn(ui, p, "x", &crate::i18n::tf(format!("Bỏ loại trừ {a}"))).clicked() {
                             c.excluded.remove(i);
                         }
@@ -2200,15 +2301,9 @@ impl VietkeyTab {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 for (i, a) in c.excluded.iter().enumerate() {
-                    egui::Frame::new().fill(p.bg3).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(15).inner_margin(egui::Margin { left: 12, right: 3, top: 3, bottom: 3 }).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(RichText::new(a).size(12.5).color(p.fg));
-                            if crate::kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ khỏi danh sách")).clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    });
+                    if app_pill(ui, p, a, None, crate::i18n::t("Bỏ khỏi danh sách")) {
+                        remove = Some(i);
+                    }
                 }
                 if c.excluded.is_empty() {
                     ui.label(RichText::new(crate::i18n::t("Chưa loại trừ ứng dụng nào.")).size(12.0).color(p.fg3));
@@ -2222,14 +2317,11 @@ impl VietkeyTab {
             ui.horizontal_wrapped(|ui| {
                 let r = field(ui, &mut self.new_app, 150.0, "app.exe");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).clicked() || enter {
-                    let a = self.new_app.trim().to_lowercase();
-                    if !a.is_empty() {
-                        // ".exe" first: "notepad" must not be added beside "notepad.exe".
-                        let a = if a.ends_with(".exe") { a } else { format!("{a}.exe") };
-                        if !c.excluded.contains(&a) {
-                            c.excluded.push(a);
-                        }
+                let name = app_name(&self.new_app);
+                let add = ui.add_enabled_ui(name.is_some(), |ui| crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ tên tệp .exe của ứng dụng trước."))).inner;
+                if let Some(a) = name.filter(|_| add.clicked() || enter) {
+                    if !c.excluded.contains(&a) {
+                        c.excluded.push(a);
                     }
                     self.new_app.clear();
                 }
@@ -2248,18 +2340,15 @@ impl VietkeyTab {
                 let mut forget = None;
                 let mut apps: Vec<(&String, &bool)> = c.app_state.iter().collect();
                 apps.sort();
-                for (a, on) in apps {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                        let fill = if *on { crate::kit::accent_bg(p) } else { p.bg3 };
-                        ui.painter().rect_filled(r, 5.0, fill);
-                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, if *on { "V" } else { "E" }, egui::FontId::new(12.0, crate::theme::semibold()), if *on { p.accent } else { p.fg2 });
-                        ui.label(RichText::new(a).color(p.fg));
-                        if crate::kit::icon_btn(ui, p, "x", crate::i18n::t("Quên")).clicked() {
+                // Side by side: every app ever typed in is here, one line each was a long page.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for (a, on) in apps {
+                        if app_pill(ui, p, a, Some(*on), crate::i18n::t("Quên")) {
                             forget = Some(a.clone());
                         }
-                    });
-                }
+                    }
+                });
                 if let Some(a) = forget {
                     c.app_state.remove(&a);
                 }
@@ -2317,7 +2406,7 @@ impl VietkeyTab {
             let (dot, text) = if !running() {
                 (p.fg3, crate::i18n::t("Bộ gõ chưa chạy: ô này chỉ nhận chữ không dấu."))
             } else if left_out {
-                (crate::kit::RED, crate::i18n::t("DevSuite đang nằm trong danh sách loại trừ nên ô này không có dấu."))
+                (crate::kit::bad_text(p), crate::i18n::t("DevSuite đang nằm trong danh sách loại trừ nên ô này không có dấu."))
             } else if !c.on {
                 (p.fg3, crate::i18n::t("Đang gõ tiếng Anh: bấm V ở trên hoặc phím chuyển để gõ thử."))
             } else {
@@ -2342,7 +2431,7 @@ impl VietkeyTab {
             // The engine on its own: the keys typed here are not converted by the hook (only in
             // DevSuite's window, only while this box has the focus); the result is shown below.
             ui.label(RichText::new(crate::i18n::t("Mô phỏng bộ máy")).family(crate::theme::semibold()).color(p.fg));
-            hint(ui, p, "Gõ phím thô (Telex hoặc VNI, theo cài đặt ở bên trái): kết quả hiện ngay, gồm cả gõ tắt — không cần bộ gõ chạy.");
+            hint(ui, p, "Gõ phím thô theo kiểu gõ đang chọn (Telex hoặc VNI): kết quả hiện ngay, gồm cả gõ tắt — không cần bộ gõ chạy.");
             ui.add_space(6.0);
             let sample = if c.method == Method::Telex { "Vieejt Nam ddepj quas, vn oiw!" } else { "Vie65t Nam d9e5p qua1, vn o7i!" };
             let r = ui.add(egui::TextEdit::multiline(&mut self.sim).desired_rows(2).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).hint_text(sample));
@@ -2396,11 +2485,12 @@ impl VietkeyTab {
                 // draws them: text, icon, gap and padding).
                 let gap = ui.spacing().item_spacing.x;
                 let (imp, exp) = (crate::i18n::t("Nhập"), crate::i18n::t("Xuất"));
-                let bw = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 15.0 + 7.0 + 24.0;
-                let w = (ui.available_width() - bw(imp) - bw(exp) - 2.0 * gap - 1.0).max(120.0);
+                let w = (ui.available_width() - btn_w(ui, imp, true) - btn_w(ui, exp, true) - 2.0 * gap - 1.0).max(120.0);
                 let r = field(ui, &mut self.macro_q, w, crate::i18n::t("Tìm từ tắt… (Ctrl+F)"));
                 if std::mem::take(&mut self.focus_search) {
                     r.request_focus();
+                    // The card may be below the window's edge.
+                    r.scroll_to_me(Some(egui::Align::Center));
                 }
                 if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.macro_q.clear();
@@ -2428,11 +2518,13 @@ impl VietkeyTab {
             let shown: Vec<usize> = (0..c.macros.len()).filter(|&i| macro_matches(&c.macros[i].0, &c.macros[i].1, &q)).collect();
             let gap = ui.spacing().item_spacing.x;
             let key_w = (ui.available_width() * 0.28).clamp(70.0, 120.0);
-            // Key, text, the problem mark (18 px) and the delete button (24 px).
-            let wide = (ui.available_width() - key_w - 24.0 - 18.0 - 3.0 * gap).max(80.0);
+            // A list longer than its box has a scroll bar over its right edge: room for it.
+            let bar = if shown.len() > 8 || self.edit_long.is_some() { 12.0 } else { 0.0 };
+            // Key, text, the problem mark (18 px), the edit and the delete button (24 px each).
+            let wide = (ui.available_width() - key_w - 48.0 - 18.0 - 4.0 * gap - bar).max(80.0);
             // The add row: key, text and the Add button as kit::btn draws it.
             let add = crate::i18n::t("Thêm");
-            let add_w = ui.fonts_mut(|f| f.layout_no_wrap(add.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 15.0 + 7.0 + 24.0;
+            let add_w = btn_w(ui, add, true);
             let new_w = (ui.available_width() - key_w - add_w - 2.0 * gap - 1.0).max(80.0);
             let issues = macro_issues_in(&c.macros, c.method);
             let now = ui.input(|i| i.time);
@@ -2441,14 +2533,18 @@ impl VietkeyTab {
             }
             let mut clear_all = false;
             ui.horizontal(|ui| {
-                ui.add_sized([key_w, 16.0], egui::Label::new(RichText::new(crate::i18n::t("Từ tắt")).size(11.5).color(p.fg3)));
+                // At the left edge of its column, like the one beside it.
+                let (r, _) = ui.allocate_exact_size(egui::vec2(key_w, 24.0), egui::Sense::hover());
+                ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, crate::i18n::t("Từ tắt"), egui::FontId::proportional(11.5), p.fg3);
                 ui.label(RichText::new(crate::i18n::t("Thay bằng")).size(11.5).color(p.fg3));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let n = if q.is_empty() { c.macros.len().to_string() } else { format!("{}/{}", shown.len(), c.macros.len()) };
-                    crate::kit::badge(ui, p, &n);
+                    // Over the delete buttons of the rows.
+                    ui.add_space(bar);
                     if !c.macros.is_empty() {
                         if self.confirm_clear.is_some() {
-                            let b = ui.add(egui::Button::new(RichText::new(crate::i18n::t("Bấm lần nữa để xoá hết")).size(11.5).color(crate::kit::RED)).frame(false));
+                            let b = ui.add(egui::Button::new(RichText::new(crate::i18n::t("Bấm lần nữa để xoá hết")).size(11.5).color(crate::kit::bad_text(p))).frame(false));
+                            // Goes back on its own, also when nothing else moves.
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(1000));
                             if b.clicked() {
                                 clear_all = true;
                                 self.confirm_clear = None;
@@ -2457,27 +2553,49 @@ impl VietkeyTab {
                             self.confirm_clear = Some(now);
                         }
                     }
+                    let n = if q.is_empty() { c.macros.len().to_string() } else { format!("{}/{}", shown.len(), c.macros.len()) };
+                    crate::kit::badge(ui, p, &n);
                 });
             });
             ui.add_space(2.0);
             let mut remove = None;
-            egui::ScrollArea::vertical().id_salt("vk-macros").max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            // Its height does not depend on what is left of the window below it: inside the scrolling
+            // page that was as little as 64 px (two rows).
+            egui::ScrollArea::vertical().id_salt("vk-macros").max_height(300.0).min_scrolled_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                 for &i in &shown {
                     let (k, v) = &mut c.macros[i];
                     ui.horizontal(|ui| {
                         // Ids by row, not by place on screen: a row that stops matching the
                         // search while it is edited must not hand its focus to the next one.
-                        ui.add(egui::TextEdit::singleline(k).id(egui::Id::unique(("vk-macro-key", i))).desired_width(key_w).min_size(egui::vec2(key_w, 30.0)));
-                        ui.add(egui::TextEdit::singleline(v).id(egui::Id::unique(("vk-macro-text", i))).desired_width(wide).min_size(egui::vec2(wide, 30.0)));
+                        let kr = ui.add(egui::TextEdit::singleline(k).id(egui::Id::unique(("vk-macro-key", i))).desired_width(key_w).min_size(egui::vec2(key_w, 30.0)).align(egui::Align2::LEFT_CENTER));
+                        if self.show_row == Some(i) {
+                            self.show_row = None;
+                            kr.scroll_to_me(None);
+                        }
+                        let vr = ui.add(egui::TextEdit::singleline(v).id(egui::Id::unique(("vk-macro-text", i))).desired_width(wide).min_size(egui::vec2(wide, 30.0)).align(egui::Align2::LEFT_CENTER));
+                        // A text of several lines or longer than its box is shown whole.
+                        if vr.hovered() && !vr.has_focus() && (v.contains('\n') || crate::kit::elide(ui, v, wide - 24.0, 13.0) != *v) {
+                            vr.on_hover_text(v.as_str());
+                        }
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 30.0), egui::Sense::hover());
                         if let Some(issue) = issues.get(i).copied().flatten() {
                             crate::icons::paint(ui, egui::Rect::from_center_size(r.center(), egui::vec2(15.0, 15.0)), "alert", 15.0, crate::kit::RED);
                             resp.on_hover_text(issue.text());
                         }
+                        let open = self.edit_long == Some(i);
+                        if crate::kit::icon_btn_on(ui, p, "edit", crate::i18n::t("Sửa trong ô nhiều dòng (chữ ký, địa chỉ…). Mỗi chỗ xuống dòng được gõ bằng phím Enter: ứng dụng chat có thể gửi tin ngay."), open).clicked() {
+                            self.edit_long = if open { None } else { Some(i) };
+                        }
                         if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
                             remove = Some(i);
                         }
                     });
+                    if self.edit_long == Some(i) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(key_w + gap);
+                            ui.add(egui::TextEdit::multiline(v).id(egui::Id::unique(("vk-macro-long", i))).desired_rows(4).desired_width(wide).min_size(egui::vec2(wide, 0.0)));
+                        });
+                    }
                 }
                 if shown.is_empty() {
                     let text = if c.macros.is_empty() { crate::i18n::t("Chưa có từ tắt nào.").to_string() } else { crate::i18n::tf(format!("Không có từ tắt nào khớp “{}”.", self.macro_q.trim())) };
@@ -2492,6 +2610,8 @@ impl VietkeyTab {
                 if clear_all {
                     c.macros.clear();
                 }
+                // Rows moved up: the open box belonged to a row by its place.
+                self.edit_long = None;
                 let count = before.len() - c.macros.len();
                 self.undo_macros = Some(MacroUndo { before, after: c.macros.clone(), count, at: now });
             }
@@ -2510,12 +2630,13 @@ impl VietkeyTab {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((UNDO_SECS - (now - u.at)).max(0.1)));
                 if let Some(list) = back {
                     c.macros = list;
+                    self.edit_long = None;
                     self.undo_macros = None;
                 }
             }
             let bad = issues.iter().filter(|x| x.is_some()).count();
             if bad > 0 {
-                ui.label(RichText::new(crate::i18n::tf(format!("{bad} dòng có vấn đề (dấu đỏ) — di chuột lên dấu để xem."))).size(11.5).color(crate::kit::RED));
+                ui.label(RichText::new(crate::i18n::tf(format!("{bad} dòng có vấn đề (dấu đỏ) — di chuột lên dấu để xem."))).size(11.5).color(crate::kit::bad_text(p)));
             }
             ui.add_space(6.0);
             // A pending replace is for the key it was asked for, for a few seconds.
@@ -2524,8 +2645,11 @@ impl VietkeyTab {
                 self.confirm_replace = None;
             }
             ui.horizontal(|ui| {
-                field(ui, &mut self.new_key, key_w, crate::i18n::t("từ tắt"));
+                let kr = field(ui, &mut self.new_key, key_w, crate::i18n::t("từ tắt"));
                 let r = field(ui, &mut self.new_val, new_w, crate::i18n::t("thay bằng"));
+                if kr.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    r.request_focus();
+                }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let empty = self.new_key.trim().is_empty();
                 let pressed = ui.add_enabled_ui(!empty, |ui| crate::kit::btn(ui, p, "plus", add).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ từ tắt trước."))).inner.clicked();
@@ -2545,7 +2669,12 @@ impl VietkeyTab {
                             if how == Incoming::Same {
                                 crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Từ tắt “{k}” đã có với đúng nội dung này.")));
                             }
+                            self.show_row = c.macros.iter().position(|(o, _)| *o == k).or(Some(c.macros.len()));
                             add_macros(&mut c.macros, vec![(k, v)]);
+                            // Ready for the next one.
+                            if enter {
+                                kr.request_focus();
+                            }
                             self.new_key.clear();
                             self.new_val.clear();
                             self.macro_q.clear();
@@ -2557,7 +2686,7 @@ impl VietkeyTab {
             if let Some((k, _)) = &self.confirm_replace {
                 if let Some((_, old)) = c.macros.iter().find(|(o, _)| o == k) {
                     let old = crate::kit::elide(ui, &old.replace('\n', " ⏎ "), (ui.available_width() * 0.5).max(80.0), 12.0);
-                    ui.label(RichText::new(crate::i18n::tf(format!("“{k}” đã có: “{old}”. Bấm Thêm lần nữa để thay nội dung."))).size(12.0).color(crate::kit::RED));
+                    ui.label(RichText::new(crate::i18n::tf(format!("“{k}” đã có: “{old}”. Bấm Thêm lần nữa để thay nội dung."))).size(12.0).color(crate::kit::bad_text(p)));
                 }
             }
             ui.add_space(4.0);
@@ -2624,7 +2753,7 @@ impl VietkeyTab {
             // The key and the text are cut to the width there is (in full on hover).
             let room = ui.available_width() - 24.0 - 60.0;
             let (key_w, val_w) = ((room * 0.3).clamp(60.0, 160.0), (room * 0.7).clamp(80.0, 300.0));
-            egui::ScrollArea::vertical().id_salt("vk-import").max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("vk-import").max_height(170.0).min_scrolled_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("vk-import-grid").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
                     for ((k, v), how) in pv.parsed.items.iter().zip(&plan) {
                         let (tag, color) = match how {
@@ -2767,7 +2896,10 @@ impl VietkeyTab {
                 ui.add_space(4.0);
                 let tip = crate::i18n::tf(format!("Trả lại văn bản trước lần chuyển cuối ({} ký tự)", text.chars().count()));
                 if crate::kit::btn(ui, p, "history", crate::i18n::t("Hoàn tác")).on_hover_text(tip).clicked() {
-                    self.conv = self.conv_undo.take().unwrap_or_default();
+                    // Swapped, not dropped: text edited since the conversion comes back with a
+                    // second press.
+                    let old = self.conv_undo.take().unwrap_or_default();
+                    self.conv_undo = Some(std::mem::replace(&mut self.conv, old));
                 }
             }
             if let Some(text) = out {
@@ -3063,6 +3195,17 @@ mod tests {
         assert!(!pickable("devsuite-native.exe"));
         assert!(!pickable("searchhost.exe"));
         assert!(!pickable("system"));
+    }
+
+    #[test]
+    fn an_app_to_leave_out_is_read_from_a_name_or_a_path() {
+        assert_eq!(app_name(" Notepad ").as_deref(), Some("notepad.exe"));
+        assert_eq!(app_name("GAME.EXE").as_deref(), Some("game.exe"));
+        assert_eq!(app_name("\"C:\\Program Files\\Trò Chơi\\Game.exe\"").as_deref(), Some("game.exe"));
+        assert_eq!(app_name("D:/tools/app").as_deref(), Some("app.exe"));
+        for s in ["", "  ", "\"\"", "C:\\games\\"] {
+            assert_eq!(app_name(s), None, "{s:?}");
+        }
     }
 
     #[test]
