@@ -60,6 +60,9 @@ struct Draft {
     name: String,
     #[serde(default)]
     text: String,
+    /// The file's modified time the draft was typed over (0: unknown, or no file).
+    #[serde(default)]
+    mtime: u64,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -350,6 +353,11 @@ struct Doc {
     close_after_save: bool,
     /// Shown in its own window (see `Code::popups`), not in a tab of the main editor.
     popped: bool,
+    /// Unsaved text of the last session (and the mtime it was typed over), until the file is
+    /// read. The session file must keep it meanwhile: it is the only copy.
+    draft: Option<(String, u64)>,
+    /// The version on disk (mtime) the "not saved" note of auto save was shown for.
+    conflict_told: u64,
 }
 
 impl Doc {
@@ -383,10 +391,26 @@ impl Doc {
             groups: 0,
             close_after_save: false,
             popped: false,
+            draft: None,
+            conflict_told: 0,
         }
     }
     fn is_text(&self) -> bool {
         matches!(self.body, Body::Text)
+    }
+    /// The version of the file on disk when it is not the one this tab read or wrote last:
+    /// saving over it would throw away someone else's changes. An mtime of 0 is unknown.
+    fn changed_on_disk(&self) -> Option<u64> {
+        self.path.as_deref().and_then(mtime_ms).filter(|m| self.mtime != 0 && *m != self.mtime)
+    }
+    /// What the session file keeps of this tab: text not saved, or not yet put back.
+    fn as_draft(&self) -> Option<Draft> {
+        let (text, mtime) = match &self.draft {
+            Some((t, m)) => (t.clone(), *m),
+            None if self.dirty && self.is_text() => (self.text.clone(), self.mtime),
+            None => return None,
+        };
+        Some(Draft { path: self.path.clone(), name: self.name.clone(), text, mtime })
     }
     /// Lines in `text`, counted again only after an edit.
     fn line_count(&mut self) -> usize {
@@ -429,7 +453,7 @@ struct ScmItem {
 }
 
 enum Job {
-    Open { id: u64, sel: Option<(usize, usize, usize)>, draft: Option<String> },
+    Open { id: u64, sel: Option<(usize, usize, usize)> },
     Save { id: u64, text: String },
     Gutter { id: u64 },
     Reload { id: u64 },
@@ -463,6 +487,8 @@ enum Modal {
     /// Source control: throw away one file's changes.
     Discard { rel: String, full: PathBuf, kind: DiscardKind },
     CloseDirty { id: u64 },
+    /// Saving a file that another program changed since it was read.
+    Conflict { id: u64 },
     /// Revert File on a tab too big for its edits to be undone.
     Revert { id: u64 },
     ReplaceAll { plan: Result<Vec<PlanFile>, String>, on: Vec<bool> },
@@ -805,6 +831,8 @@ pub struct Code {
     drag_tab: Option<(u64, usize)>,
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO=multi=<word>: cursors on the first matches.
     demo_multi: Option<String>,
+    /// Test switch DEVSUITE_NATIVE_CODE_DEMO: commands to run once the first file is loaded.
+    demo_late: Vec<Cmd>,
     auto_save: AutoSave,
     /// Take trailing spaces and tabs off the lines when saving.
     trim_ws: bool,
@@ -1021,6 +1049,14 @@ fn autosave_wait(elapsed: Duration) -> Duration {
     AUTO_SAVE_DELAY.saturating_sub(elapsed).max(Duration::from_millis(10))
 }
 
+/// What a drop on the window opens: (the folder, the files). Files win over folders dropped with
+/// them, so picking up a folder by accident does not replace the open one. At most 30 files.
+fn split_dropped(paths: Vec<PathBuf>, is_dir: impl Fn(&Path) -> bool) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let (dirs, mut files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| is_dir(p));
+    files.truncate(30);
+    (if files.is_empty() { dirs.into_iter().next() } else { None }, files)
+}
+
 /// The tab to show once `id` leaves `list`: the next one, else the previous one.
 fn neighbor(list: &[u64], id: u64) -> Option<u64> {
     match list.iter().position(|x| *x == id) {
@@ -1232,6 +1268,9 @@ fn ft_badge(name: &str) -> (&'static str, Color32) {
 /// one the 14 px `file` icon. `badge` overrides the badge (the "±" of a diff tab).
 fn file_icon(ui: &egui::Ui, c: egui::Pos2, name: &str, badge: Option<(&str, Color32)>) {
     let (b, color) = badge.unwrap_or_else(|| ft_badge(name));
+    // Some of the brand colours are too pale on a light theme.
+    let p = crate::theme::current(ui.ctx());
+    let color = crate::theme::readable_on(color, &[p.bg, p.panel], p.fg, 3.0);
     if b == "≡" {
         crate::icons::paint(ui, egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), "file", 14.0, color);
     } else {
@@ -1254,8 +1293,74 @@ fn name_and_dir(ui: &egui::Ui, name: &str, dir: &str, room: f32, name_size: f32,
 /// centered on its letters: Consolas keeps its line gap below them (the text looks high), Segoe
 /// UI its room above (the text looks low). Capitals are about 0.68 of the font size tall.
 fn cap_top(g: &egui::Galley, y: f32, size: f32) -> f32 {
-    let baseline = g.rows.first().and_then(|r| r.glyphs.first()).map(|gl| gl.pos.y).unwrap_or(g.size().y * 0.75);
-    y - baseline + size * 0.34
+    let first = g.rows.first().and_then(|r| r.glyphs.first());
+    let baseline = first.map(|gl| gl.pos.y).unwrap_or(g.size().y * 0.75);
+    // theme::install_fonts draws Consolas 0.15 em lower than the baseline says (a glyph taken
+    // from a fallback font is not moved).
+    let mono = g.job.sections.first().is_some_and(|s| s.format.font_id.family == egui::FontFamily::Monospace);
+    let drop = if mono && first.is_some_and(|gl| gl.font_face_ascent == gl.font_ascent) { size * 0.15 } else { 0.0 };
+    y - baseline - drop + size * 0.34
+}
+
+/// An item of the status bar: text (and an icon before it) with room around it, filled on hover.
+fn status_item(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, tip: &str, color: Color32) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), color);
+    let iw = if icon.is_empty() { 0.0 } else { 18.0 };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + iw + 16.0, 24.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 5.0, p.bg3);
+    }
+    let (x, cy) = (rect.left() + 8.0, rect.center().y);
+    if !icon.is_empty() {
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + 6.5, cy), egui::vec2(13.0, 13.0)), icon, 13.0, color);
+    }
+    ui.painter().galley(egui::pos2(x + iw, cap_top(&g, cy, 12.0)), g, color);
+    crate::kit::focus_ring(ui, p, &resp, rect, 5.0);
+    resp.on_hover_text(tip)
+}
+
+/// How many of the start page's four cards stand side by side in a column `col` wide.
+fn start_cards_per_row(col: f32) -> usize {
+    if col >= 440.0 {
+        4
+    } else if col >= 230.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Width of a search option toggle (`opt_btn`).
+const OPT_W: f32 = 28.0;
+
+/// A search option (Aa, ab, .*): a toggle of a fixed width, so the box beside it can take
+/// exactly the rest of the row.
+fn opt_btn(ui: &mut egui::Ui, p: &Palette, label: &str, tip: &str, on: bool, enabled: bool) -> egui::Response {
+    let h = ui.spacing().interact_size.y.clamp(24.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(OPT_W, h), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    if on {
+        ui.painter().rect(rect, 6.0, crate::kit::accent_bg(p), egui::Stroke::new(1.0, p.accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    } else if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.bg3);
+    }
+    let color = if !enabled { crate::kit::disabled_fg(p) } else if on { p.accent } else { p.fg2 };
+    let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::monospace(12.0), color);
+    ui.painter().galley(egui::pos2(rect.center().x - g.size().x / 2.0, cap_top(&g, rect.center().y, 12.0)), g, color);
+    crate::kit::focus_ring(ui, p, &resp, rect, 6.0);
+    resp.on_hover_text(tip)
+}
+
+/// The find bar's measures over an editor `area` wide: (bar width, text box width, status width,
+/// compact). Compact: the toggles and the replace buttons go on rows of their own.
+fn find_bar_sizes(area: f32) -> (f32, f32, f32, bool) {
+    let w = (area - 32.0).clamp(240.0, 500.0);
+    let info = if w < 430.0 { 60.0 } else { 96.0 };
+    // The chevron (24), the status, previous / next / close (76), and the gaps around the box and the status.
+    let rest = 24.0 + 6.0 + 6.0 + info + 6.0 + 76.0;
+    let toggles = 4.0 * OPT_W + 4.0 * 2.0 + 4.0;
+    let compact = w - rest - toggles < 70.0;
+    let left = w - rest - if compact { 0.0 } else { toggles };
+    (w, left.clamp(60.0, 180.0), info, compact)
 }
 
 /// One breadcrumb above the editor.
@@ -1501,7 +1606,7 @@ impl Code {
             self.save_ex(&ctx, id, true);
         }
         pop.focused = focused;
-        if !pop.ask_close {
+        if !pop.ask_close && !matches!(self.modal, Some(Modal::Conflict { id: x }) if x == id) {
             self.pop_keys(&ctx, pop);
         }
         let Some(idx) = self.docs.iter().position(|d| d.id == id) else { return };
@@ -1549,6 +1654,8 @@ impl Code {
         }
         if pop.ask_close {
             self.pop_close_prompt(&ctx, p, pop);
+        } else if matches!(self.modal, Some(Modal::Conflict { id: x }) if x == id) {
+            self.modal_ui(&ctx, p);
         }
         self.toast_ui(&ctx, p);
     }
@@ -1685,6 +1792,7 @@ impl Code {
             group_rects: [egui::Rect::NOTHING; 2],
             drag_tab: None,
             demo_multi: None,
+            demo_late: vec![],
             auto_save: s.auto_save,
             trim_ws: s.trim_ws,
             final_nl: s.final_nl,
@@ -1734,7 +1842,8 @@ impl Code {
                 }
                 c.open_file(ctx, &p, false, None);
             }
-            // DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term — screenshots only.
+            // DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term,outline,
+            // wrap,minimap,changes,split,zen — screenshots only.
             for part in std::env::var("DEVSUITE_NATIVE_CODE_DEMO").unwrap_or_default().split(',') {
                 let (k, v) = part.split_once('=').unwrap_or((part, ""));
                 match k {
@@ -1752,6 +1861,12 @@ impl Code {
                     "palette" => c.quick = Some(Quick { mode: QMode::Commands, q: String::new(), sel: 0, focus: true }),
                     "term" => c.panel = true,
                     "multi" => c.demo_multi = Some(v.into()),
+                    "outline" => c.pane = Pane::Outline,
+                    "wrap" => c.wrap = true,
+                    "minimap" => c.minimap = true,
+                    "changes" => c.demo_late.push(Cmd::OpenChanges),
+                    "split" => c.demo_late.push(Cmd::Split),
+                    "zen" => c.demo_late.push(Cmd::Zen),
                     "preview" => {
                         if let Some(src) = c.active {
                             let id = c.new_id();
@@ -1771,7 +1886,7 @@ impl Code {
             c.set_root(ctx, root, true);
         }
         for path in &s.tabs {
-            let draft = s.drafts.iter().find(|d| d.path.as_deref().is_some_and(|p| same_path(p, path))).map(|d| d.text.clone());
+            let draft = s.drafts.iter().find(|d| d.path.as_deref().is_some_and(|p| same_path(p, path))).map(|d| (d.text.clone(), d.mtime));
             c.open_inner(ctx, path, false, None, draft);
         }
         for d in s.drafts.iter().filter(|d| d.path.is_none()) {
@@ -1803,7 +1918,7 @@ impl Code {
             pane: self.pane,
             side: Some(self.side),
             panel: self.panel,
-            drafts: self.docs.iter().filter(|d| d.dirty && d.is_text()).map(|d| Draft { path: d.path.clone(), name: d.name.clone(), text: d.text.clone() }).collect(),
+            drafts: self.docs.iter().filter_map(Doc::as_draft).collect(),
             trim_ws: self.trim_ws,
             final_nl: self.final_nl,
             sticky: self.sticky,
@@ -1884,6 +1999,7 @@ impl Code {
         self.s_info.clear();
         self.scm_items.clear();
         self.scm_top = None;
+        self.branch.clear();
         self.refresh_branch(ctx);
         if self.pane == Pane::Scm {
             self.refresh_scm(ctx);
@@ -1899,6 +2015,13 @@ impl Code {
         self.expanded.clear();
         self.branch.clear();
         self.scm_items.clear();
+        // Ctrl+Enter in the message box must not commit in the folder just closed.
+        self.scm_top = None;
+        self.scm_state = crate::i18n::t("Chưa mở thư mục.").into();
+        self.sel = None;
+        self.s_seq += 1;
+        self.s_results.clear();
+        self.s_info.clear();
         self.files = None;
         self.persist();
     }
@@ -1910,6 +2033,8 @@ impl Code {
         let mut v: Vec<Entry> = std::fs::read_dir(dir)
             .map(|rd| {
                 rd.flatten()
+                    // Git's own data, not the project's (VS Code hides it too).
+                    .filter(|e| e.file_name() != ".git")
                     .map(|e| {
                         let path = e.path();
                         let dir = e.file_type().map(|t| t.is_dir() || (t.is_symlink() && path.is_dir())).unwrap_or(false);
@@ -1929,7 +2054,6 @@ impl Code {
     }
 
     fn refresh_branch(&mut self, ctx: &egui::Context) {
-        self.branch.clear();
         if let Some(r) = &self.root {
             let p = backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["rev-parse", "--abbrev-ref", "HEAD"] }));
             self.jobs.push((Job::Branch, p));
@@ -1987,7 +2111,7 @@ impl Code {
         self.persist();
     }
 
-    fn open_inner(&mut self, ctx: &egui::Context, path: &Path, preview: bool, sel: Option<(usize, usize, usize)>, draft: Option<String>) -> u64 {
+    fn open_inner(&mut self, ctx: &egui::Context, path: &Path, preview: bool, sel: Option<(usize, usize, usize)>, draft: Option<(String, u64)>) -> u64 {
         let id = self.new_id();
         let mut d = Doc::new(id, Some(path.to_path_buf()), file_name(path));
         d.preview = preview;
@@ -1996,7 +2120,8 @@ impl Code {
             d.body = Body::Image;
         } else {
             let p = backend::get(ctx, &format!("/fs/read?path={}", enc(&path.to_string_lossy())));
-            self.jobs.push((Job::Open { id, sel, draft }, p));
+            d.draft = draft;
+            self.jobs.push((Job::Open { id, sel }, p));
         }
         // A new preview tab takes the place of the old one (unless that one was edited).
         if preview {
@@ -2021,6 +2146,25 @@ impl Code {
         let (trim, final_nl, fg) = (self.trim_ws, self.final_nl, self.ed_group(id));
         let Some(d) = self.doc_mut(id) else { return };
         if !d.is_text() || d.saving {
+            return;
+        }
+        // Changed by another program since it was read: never written over without asking.
+        if let Some(m) = d.changed_on_disk() {
+            let told = std::mem::replace(&mut d.conflict_told, m) == m;
+            let name = d.name.clone();
+            if matches!(self.modal, Some(Modal::Conflict { id: x }) if x == id) {
+                return;
+            }
+            if !auto && self.modal.is_none() {
+                self.modal = Some(Modal::Conflict { id });
+                return;
+            }
+            if let Some(d) = self.doc_mut(id) {
+                d.close_after_save = false;
+            }
+            if !auto || !told {
+                self.toast(crate::i18n::tf(format!("\"{name}\" đã đổi trên đĩa nên chưa lưu. Nhấn Ctrl+S để chọn giữ bản nào.")), false);
+            }
             return;
         }
         if final_nl {
@@ -2347,7 +2491,10 @@ impl Code {
             self.scm_state = crate::i18n::t("Chưa mở thư mục.").into();
             return;
         };
-        self.scm_state = crate::i18n::t("Đang tải…").into();
+        // A list already shown stays still while it is read again.
+        if self.scm_items.is_empty() {
+            self.scm_state = crate::i18n::t("Đang tải…").into();
+        }
         self.jobs.push((Job::Top, backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["rev-parse", "--show-toplevel"] }))));
     }
 
@@ -2361,6 +2508,10 @@ impl Code {
             return;
         }
         let Some(top) = self.scm_top.clone() else { return };
+        if let Some(d) = self.docs.iter().find(|d| d.dirty && d.is_text() && !d.saving && d.changed_on_disk().is_some()) {
+            self.modal = Some(Modal::Conflict { id: d.id });
+            return;
+        }
         // Save first, then add + commit in one job.
         // A tab counts as saved only once its write has gone through (see Job::Commit).
         let dirty: Vec<&Doc> = self.docs.iter().filter(|d| d.dirty && d.path.is_some() && d.is_text() && !d.saving).collect();
@@ -2460,9 +2611,23 @@ impl Code {
 
     fn finish(&mut self, ctx: &egui::Context, job: Job, r: Result<Value, String>) {
         match job {
-            Job::Open { id, sel, draft } => {
+            Job::Open { id, sel } => {
                 let Some(d) = self.doc_mut(id) else { return };
+                let draft = d.draft.take();
+                let readable = matches!(&r, Ok(v) if v["binary"].as_bool() != Some(true));
                 match r {
+                    // The file is gone, or not text any more: the unsaved text must not go with it.
+                    _ if !readable && draft.is_some() => {
+                        d.text = draft.map(|x| x.0).unwrap_or_default();
+                        d.dirty = true;
+                        d.indent = detect_indent(&d.text);
+                        d.body = Body::Text;
+                        d.ver = d.ver.wrapping_add(1);
+                        // Whatever is there was never read by this tab: saving over it asks first.
+                        d.mtime = 1;
+                        let msg = crate::i18n::tf(format!("Không đọc được \"{}\": đã giữ bản nháp chưa lưu", d.name));
+                        self.toast(msg, false);
+                    }
                     Ok(v) if v["binary"].as_bool() == Some(true) => d.body = Body::Binary(crate::i18n::t("File nhị phân: không mở được trong editor.").into()),
                     Ok(v) => {
                         let content = v["content"].as_str().unwrap_or("");
@@ -2476,9 +2641,13 @@ impl Code {
                         if d.lang == Lang::Plain {
                             d.lang = Lang::detect(None, &d.text);
                         }
-                        if let Some(t) = draft.filter(|t| *t != d.text) {
+                        if let Some((t, over)) = draft.filter(|x| x.0 != d.text) {
                             d.text = t;
                             d.dirty = true;
+                            // Changed since the draft was typed: the save asks (`changed_on_disk`).
+                            if over != 0 {
+                                d.mtime = over;
+                            }
                         }
                         d.ver = d.ver.wrapping_add(1);
                         let focus = !d.preview;
@@ -2586,6 +2755,9 @@ impl Code {
                             d.saved = t;
                             d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
                         }
+                    } else if d.dirty && v["content"].as_str().is_some_and(|c| c.replace("\r\n", "\n") != d.saved) {
+                        // Typed in while the new version was being read: the save must still ask.
+                        d.mtime = 1;
                     }
                 }
                 // A pull or checkout outside: the change bars follow the new text.
@@ -2800,11 +2972,11 @@ impl Code {
                 }
             },
             Job::Branch => {
-                if let Ok(v) = r {
-                    if v["code"].as_i64() == Some(0) {
-                        self.branch = v["stdout"].as_str().unwrap_or("").trim().to_string();
-                    }
-                }
+                // The old name stays until the answer is here: clearing it first made it blink.
+                self.branch = match r {
+                    Ok(v) if v["code"].as_i64() == Some(0) && self.root.is_some() => v["stdout"].as_str().unwrap_or("").trim().to_string(),
+                    _ => String::new(),
+                };
             }
             Job::Files => {
                 if let Ok(v) = r {
@@ -3434,15 +3606,40 @@ impl Code {
         self.poll(&ctx);
         self.shortcuts(&ctx, actions);
         self.timers(&ctx);
+        if !self.demo_late.is_empty() && self.active_doc().is_some_and(|d| d.is_text()) {
+            for c in std::mem::take(&mut self.demo_late) {
+                self.run(&ctx, c, actions);
+            }
+        }
+        // Dragged in from Explorer: files open as tabs; a folder alone becomes the open folder.
+        let dropped: Vec<PathBuf> = if self.modal.is_some() { vec![] } else { ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()) };
+        let (folder, files) = split_dropped(dropped, |p| p.is_dir());
+        if let Some(dir) = folder {
+            self.open_folder(&ctx, dir);
+        }
+        for f in files {
+            self.open_file(&ctx, &f, false, None);
+        }
+        if self.modal.is_none() && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let area = ui.available_rect_before_wrap().shrink(8.0);
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("code-drop")));
+            painter.rect(area, 10.0, crate::kit::mix(p.bg, p.accent, 0.08).gamma_multiply(0.94), egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            painter.text(area.center(), egui::Align2::CENTER_CENTER, crate::i18n::t("Thả file để mở tab, thả thư mục để mở thư mục đó"), egui::FontId::new(15.0, crate::theme::semibold()), p.fg);
+        }
 
         if !self.zen {
             egui::Panel::bottom("code-status").exact_size(ui.spacing().interact_size.y + 6.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui, p, &ctx, actions));
         }
-        if self.side && !self.zen {
-            egui::Panel::left("code-side").resizable(true).default_size(270.0).size_range(160.0..=700.0).frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| self.side_ui(ui, p, &ctx, actions));
+        // Beside the start page in a narrow pane (split view) an empty sidebar only takes its room.
+        let idle = self.root.is_none() && self.docs.iter().all(|d| d.popped) && ui.available_width() < 520.0;
+        if self.side && !self.zen && !idle {
+            // The editor keeps 320 px, whatever the sidebar was dragged to in a bigger window.
+            let max = (ui.available_width() - 320.0).clamp(190.0, 700.0);
+            egui::Panel::left("code-side").resizable(true).default_size(300.0_f32.min(max)).size_range(190.0..=max).frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| self.side_ui(ui, p, &ctx, actions));
         }
         if self.panel && !self.zen {
-            egui::Panel::bottom("code-term").resizable(true).default_size(260.0).size_range(90.0..=900.0).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+            let max = (ui.available_height() - 140.0).clamp(90.0, 900.0);
+            egui::Panel::bottom("code-term").resizable(true).default_size(260.0_f32.min(max)).size_range(90.0..=max).frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
                 let dir = self.root.clone().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
                 let term = self.term.get_or_insert_with(|| Terminal::embedded(dir));
                 ui.horizontal(|ui| {
@@ -3487,7 +3684,10 @@ impl Code {
         }
 
         self.quick_ui(&ctx, p, actions);
-        self.modal_ui(&ctx, p);
+        // A popped-out document asks in its own window (`pop_ui`).
+        if !matches!(self.modal, Some(Modal::Conflict { id }) if self.docs.iter().any(|d| d.id == id && d.popped)) {
+            self.modal_ui(&ctx, p);
+        }
         self.toast_ui(&ctx, p);
     }
 
@@ -3908,7 +4108,9 @@ impl Code {
             ui.set_max_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let w = (ui.available_width() - 86.0).max(60.0);
+                // Exactly what the three toggles leave: when the row was wider than the panel, the
+                // panel grew every frame up to its maximum and covered the editor.
+                let w = (ui.available_width() - 3.0 * (OPT_W + 2.0)).max(60.0);
                 let r = ui.add(egui::TextEdit::singleline(&mut self.sq).hint_text(crate::i18n::t("Tìm kiếm (Enter)")).desired_width(w));
                 if std::mem::take(&mut self.s_focus) {
                     r.request_focus();
@@ -3918,7 +4120,7 @@ impl Code {
                 }
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (on, label, tip) in [(&mut self.s_case, "Aa", crate::i18n::t("Phân biệt hoa/thường")), (&mut self.s_word, "ab", crate::i18n::t("Nguyên từ")), (&mut self.s_re, ".*", crate::i18n::t("Dùng biểu thức chính quy"))] {
-                    if ui.add(egui::Button::new(RichText::new(label).monospace().size(11.5)).selected(*on).min_size(egui::vec2(26.0, 22.0))).on_hover_text(tip).clicked() {
+                    if opt_btn(ui, p, label, tip, *on, true).clicked() {
                         *on = !*on;
                         go = true;
                     }
@@ -3926,19 +4128,25 @@ impl Code {
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let w = (ui.available_width() - 96.0).max(60.0);
+                let all = crate::i18n::t("Thay tất cả");
+                let all_w = ui.fonts_mut(|f| f.layout_no_wrap(all.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 2.0 * ui.spacing().button_padding.x + 2.0;
+                let w = (ui.available_width() - all_w.ceil() - 4.0).max(60.0);
                 let r = ui.add(egui::TextEdit::singleline(&mut self.srep).hint_text(crate::i18n::t("Thay thế")).desired_width(w));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.ctrl) {
                     replace = true;
                 }
-                if ui.add_enabled(!self.s_results.is_empty(), egui::Button::new(crate::i18n::t("Thay tất cả")).min_size(egui::vec2(88.0, 0.0))).on_hover_text(crate::i18n::t("Thay tất cả kết quả và lưu xuống file (Ctrl+Enter)")).clicked() {
+                if ui.add_enabled(!self.s_results.is_empty(), egui::Button::new(all)).on_hover_text(crate::i18n::t("Thay tất cả kết quả và lưu xuống file (Ctrl+Enter)")).on_disabled_hover_text(crate::i18n::t("Không có kết quả để thay")).clicked() {
                     replace = true;
                 }
             });
-            if !self.s_info.is_empty() || !self.s_results.is_empty() {
+            if !self.s_info.is_empty() && self.s_results.is_empty() {
+                // A message (a regex error can be long): on as many lines as it needs.
+                ui.add(egui::Label::new(RichText::new(&self.s_info).size(11.5).color(p.fg2)).wrap());
+            } else if !self.s_results.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.s_info).size(11.5).color(p.fg2));
-                    if !self.s_results.is_empty() {
+                    let shown = crate::kit::elide(ui, &self.s_info, ui.available_width() - 62.0, 11.5);
+                    ui.label(RichText::new(shown).size(11.5).color(p.fg2)).on_hover_text(self.s_info.as_str());
+                    {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if crate::kit::icon_btn(ui, p, "close", crate::i18n::t("Xoá kết quả")).clicked() {
                                 clear = true;
@@ -4056,11 +4264,14 @@ impl Code {
     fn scm_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new(crate::i18n::t("QUẢN LÝ MÃ NGUỒN")).size(11.5).family(crate::theme::semibold()).color(p.fg2));
+            let title = crate::i18n::t("QUẢN LÝ MÃ NGUỒN");
+            let shown = crate::kit::elide(ui, title, ui.available_width() - 72.0, 12.0);
+            ui.label(RichText::new(shown).size(11.5).family(crate::theme::semibold()).color(p.fg2)).on_hover_text(title);
             if !self.branch.is_empty() {
-                // A long branch name is cut before the two buttons.
-                let b = crate::kit::elide(ui, &format!("⑂ {}", self.branch), ui.available_width() - 72.0, 11.5);
+                // A long branch name is cut before the two buttons (19: its icon).
+                let b = crate::kit::elide(ui, &self.branch, ui.available_width() - 72.0 - 19.0, 11.5);
                 if !b.is_empty() {
+                    crate::icons::show(ui, "git", 13.0, p.fg3);
                     ui.label(RichText::new(b).size(11.5).color(p.fg3)).on_hover_text(self.branch.as_str());
                 }
             }
@@ -4412,31 +4623,38 @@ impl Code {
 
     fn welcome_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let r = ui.available_rect_before_wrap();
-        ui.vertical_centered(|ui| {
+        // Scrolls when the window is low or the terminal is open.
+        egui::ScrollArea::vertical().id_salt("code-welcome").auto_shrink(false).show(ui, |ui| ui.vertical_centered(|ui| {
             ui.add_space((r.height() * 0.16).max(20.0));
-            ui.label(RichText::new("</>").size(54.0).color(p.accent.gamma_multiply(0.85)));
-            ui.label(RichText::new("DevSuite Code").size(26.0).family(crate::theme::semibold()).color(p.fg));
+            ui.label(RichText::new("</>").size(if r.width() < 340.0 { 36.0 } else { 54.0 }).color(p.accent.gamma_multiply(0.85)));
+            ui.label(RichText::new("DevSuite Code").size(if r.width() < 340.0 { 19.0 } else { 26.0 }).family(crate::theme::semibold()).color(p.fg));
             ui.label(RichText::new(crate::i18n::t("Trình soạn thảo native viết bằng Rust")).size(13.0).color(p.fg3));
             ui.add_space(22.0);
             // One centered column: action cards, recent folders, shortcuts.
-            let col = 560.0_f32.min(ui.available_width() - 32.0);
+            let col = 560.0_f32.min(ui.available_width() - 32.0).max(90.0);
             let side = ((ui.available_width() - col) / 2.0).max(0.0);
             ui.horizontal(|ui| {
                 ui.add_space(side);
                 ui.vertical(|ui| {
                     ui.set_width(col);
                     let gap = 10.0;
-                    let cw = (col - gap * 3.0) / 4.0;
+                    // Two by two, then one under the other, when they would be narrower than their labels.
+                    let per = start_cards_per_row(col);
+                    let cw = (col - gap * (per - 1) as f32) / per as f32;
+                    let items: [(&str, &str, &str, bool); 4] = [
+                        ("folder", crate::i18n::t("Mở thư mục…"), "", true),
+                        ("file", crate::i18n::t("Mở file…"), "Ctrl+O", false),
+                        ("plus", crate::i18n::t("File mới"), "Ctrl+N", false),
+                        ("terminal", "Terminal", "Ctrl+`", false),
+                    ];
+                    for row in 0..items.len() / per {
+                    if row > 0 {
+                        ui.add_space(gap - ui.spacing().item_spacing.y);
+                    }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        let items: [(&str, &str, &str, bool); 4] = [
-                            ("folder", crate::i18n::t("Mở thư mục…"), "", true),
-                            ("file", crate::i18n::t("Mở file…"), "Ctrl+O", false),
-                            ("plus", crate::i18n::t("File mới"), "Ctrl+N", false),
-                            ("terminal", "Terminal", "Ctrl+`", false),
-                        ];
-                        for (i, (icon, label, key, primary)) in items.into_iter().enumerate() {
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(cw, 78.0), egui::Sense::click());
+                        for (i, (icon, label, key, primary)) in items.into_iter().enumerate().skip(row * per).take(per) {
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(cw, if per == 1 { 38.0 } else { 78.0 }), egui::Sense::click());
                             let hover = resp.hovered();
                             let (fill, fg) = if primary {
                                 (if hover { crate::kit::mix(p.accent, Color32::WHITE, 0.08) } else { p.accent }, Color32::WHITE)
@@ -4445,11 +4663,18 @@ impl Code {
                             };
                             let painter = ui.painter();
                             painter.rect(rect, 10.0, fill, egui::Stroke::new(1.0, if primary { p.accent } else { p.border }), egui::StrokeKind::Inside);
+                            if per == 1 {
+                                // A low card: the icon and its label side by side.
+                                crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(18.0, 18.0)), icon, 18.0, if primary { Color32::WHITE } else { p.accent });
+                                let shown = crate::kit::elide(ui, label, cw - 46.0, 13.5);
+                                painter.text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, egui::FontId::new(13.0, crate::theme::semibold()), fg);
+                            } else {
                             // Icon, label and shortcut line as one centered block; a card without a shortcut keeps the same places.
                             crate::icons::paint(ui, egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 18.0), egui::vec2(20.0, 20.0)), icon, 20.0, if primary { Color32::WHITE } else { p.accent });
                             painter.text(rect.center() + egui::vec2(0.0, 7.0), egui::Align2::CENTER_CENTER, label, egui::FontId::new(13.0, crate::theme::semibold()), fg);
                             if !key.is_empty() {
                                 painter.text(rect.center() + egui::vec2(0.0, 24.0), egui::Align2::CENTER_CENTER, key, egui::FontId::monospace(10.5), if primary { Color32::WHITE } else { p.fg3 });
+                            }
                             }
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 match i {
@@ -4461,6 +4686,7 @@ impl Code {
                             }
                         }
                     });
+                    }
                     let section = |ui: &mut egui::Ui, title: &str| {
                         ui.add_space(26.0);
                         ui.label(RichText::new(title).size(11.5).family(crate::theme::semibold()).color(p.fg3));
@@ -4474,22 +4700,24 @@ impl Code {
                                 ui.painter().rect_filled(rect, 6.0, p.bg2);
                             }
                             crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::vec2(15.0, 15.0)), "folder", 15.0, p.accent);
-                            let name = ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, file_name(d), egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
+                            let name = ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::kit::elide(ui, &file_name(d), col - 44.0, 13.5), egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
                             let path = d.display().to_string();
                             let room = rect.right() - name.right() - 20.0;
                             let path = crate::kit::elide(ui, &path, room, 12.0);
                             ui.painter().text(egui::pos2(name.right() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, path, egui::FontId::proportional(12.0), p.fg3);
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            if resp.on_hover_text(d.display().to_string()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 self.open_folder(ctx, d.clone());
                             }
                         }
                     }
-                    section(ui, crate::i18n::t("Phím tắt"));
-                    for (l, k) in [(crate::i18n::t("Mở nhanh file"), "Ctrl+P"), (crate::i18n::t("Bảng lệnh"), "Ctrl+Shift+P"), (crate::i18n::t("Tìm trong thư mục"), "Ctrl+Shift+F"), (crate::i18n::t("Bật/tắt Terminal"), "Ctrl+`"), (crate::i18n::t("Chuyển ứng dụng"), "Ctrl+1 … Ctrl+0")] {
-                        let (rect, _) = ui.allocate_exact_size(egui::vec2(col, 28.0), egui::Sense::hover());
+                    // No room for a label beside its keys: the list is left out.
+                    let list = col >= 250.0;
+                    if list {
+                        section(ui, crate::i18n::t("Phím tắt"));
+                    }
+                    for (l, k) in [(crate::i18n::t("Mở nhanh file"), "Ctrl+P"), (crate::i18n::t("Bảng lệnh"), "Ctrl+Shift+P"), (crate::i18n::t("Tìm trong thư mục"), "Ctrl+Shift+F"), (crate::i18n::t("Bật/tắt Terminal"), "Ctrl+`"), (crate::i18n::t("Chuyển ứng dụng"), "Ctrl+1 … Ctrl+0")].into_iter().filter(|_| list) {
+                        let (rect, row) = ui.allocate_exact_size(egui::vec2(col, 28.0), egui::Sense::hover());
                         let cy = rect.center().y;
-                        let lg = ui.painter().layout_no_wrap(l.to_string(), egui::FontId::proportional(13.0), p.fg2);
-                        ui.painter().galley(egui::pos2(rect.left() + 8.0, cap_top(&lg, cy, 13.0)), lg, p.fg2);
                         // Each key in its own chip, right aligned.
                         let mut x = rect.right() - 4.0;
                         for part in k.rsplit(' ').collect::<Vec<_>>() {
@@ -4505,11 +4733,19 @@ impl Code {
                             }
                             x -= 6.0;
                         }
+                        // The label in what the keys leave.
+                        let shown = crate::kit::elide(ui, l, x - rect.left() - 10.0, 13.0);
+                        if shown != l {
+                            row.on_hover_text(l);
+                        }
+                        let lg = ui.painter().layout_no_wrap(shown, egui::FontId::proportional(13.0), p.fg2);
+                        ui.painter().galley(egui::pos2(rect.left() + 8.0, cap_top(&lg, cy, 13.0)), lg, p.fg2);
                         ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0, crate::kit::mix(p.border, p.bg, 0.5)));
                     }
+                    ui.add_space(16.0);
                 });
             });
-        });
+        }));
     }
 
     fn tabs_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, g: usize) {
@@ -4524,6 +4760,9 @@ impl Code {
         let mut pin = None;
         let mut menu: Option<(u64, &'static str)> = None;
         let can_reopen = !self.closed.is_empty();
+        // The line sits right under the tabs (the row gap left a strip there) and opens under the shown one.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+        let mut on_rect: Option<egui::Rect> = None;
         egui::Frame::new().fill(p.panel).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt(("code-tabs", g)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
@@ -4549,6 +4788,7 @@ impl Code {
                             ui.painter().rect_filled(rect, 0.0, p.bg3);
                         } else if on {
                             ui.painter().rect_filled(rect, 0.0, p.bg);
+                            on_rect = Some(rect);
                             // The focused group's tab has the accent; the other group's a quiet line.
                             ui.painter().hline(rect.x_range(), rect.top() + 1.0, egui::Stroke::new(2.0, if focused { p.accent } else { p.fg3.gamma_multiply(0.6) }));
                         } else if hover {
@@ -4628,7 +4868,18 @@ impl Code {
                 });
             });
         });
-        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
+        ui.spacing_mut().item_spacing.y = gap;
+        let (row, y) = (ui.max_rect().x_range(), ui.cursor().top() - 0.5);
+        let line = egui::Stroke::new(1.0, p.border);
+        match on_rect {
+            Some(r) => {
+                ui.painter().hline(row.min..=r.left().clamp(row.min, row.max), y, line);
+                ui.painter().hline((r.right() - 1.0).clamp(row.min, row.max)..=row.max, y, line);
+            }
+            None => {
+                ui.painter().hline(row, y, line);
+            }
+        }
         if let Some(id) = drag_start {
             self.drag_tab = Some((id, g));
         }
@@ -4901,7 +5152,8 @@ impl Code {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(14.0);
             ui.label(RichText::new("HEAD").size(12.0).family(crate::theme::semibold()).color(p.fg2));
-            ui.add_space((half - 14.0 - 60.0).max(8.0));
+            // Over its own column.
+            ui.add_space((full.left() + half + 14.0 - ui.cursor().left()).max(8.0));
             ui.label(RichText::new(crate::i18n::t("Working tree")).size(12.0).family(crate::theme::semibold()).color(p.fg2));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
@@ -4923,7 +5175,8 @@ impl Code {
         });
         ui.painter().hline(full.x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
         let font = egui::FontId::monospace(self.font - 1.0);
-        let num_font = egui::FontId::monospace((self.font - 2.5).max(8.0));
+        // The text's own size, so number and text sit on one line.
+        let num_font = font.clone();
         let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 3.0;
         let (add_bg, del_bg, add_strong, del_strong) = if p.dark {
             (Color32::from_rgba_unmultiplied(46, 160, 67, 34), Color32::from_rgba_unmultiplied(248, 81, 73, 34), Color32::from_rgb(0x3f, 0xb9, 0x50), Color32::from_rgb(0xe5, 0x53, 0x4b))
@@ -4931,7 +5184,7 @@ impl Code {
             (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9), Color32::from_rgb(0x1a, 0x7f, 0x37), Color32::from_rgb(0xcf, 0x22, 0x2e))
         };
         let digits = a.len().max(b.len()).to_string().len().max(3) as f32;
-        let num_w = 14.0 + digits * (self.font - 2.5).max(8.0) * 0.62;
+        let num_w = 14.0 + digits * font.size * 0.56;
         let mut sa = egui::ScrollArea::vertical().id_salt(("code-changes", id, g)).auto_shrink(false);
         if let Some(r) = jump {
             sa = sa.vertical_scroll_offset((r as f32 * row_h - full.height() / 3.0).max(0.0));
@@ -5104,9 +5357,9 @@ impl Code {
                         .id(ed_id)
                         .font(font.clone())
                         .code_editor()
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin { left: 0, right: 20, top: 6, bottom: 6 })
-                        .desired_width(if wrap { avail.x - 20.0 } else { f32::INFINITY })
+                        // On the frame: egui ignores `.margin` once a frame is set.
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 20, top: 6, bottom: 6 }))
+                        .desired_width(if wrap { avail.x } else { f32::INFINITY })
                         .min_size(avail)
                         .lock_focus(true)
                         .layouter(&mut layouter)
@@ -5223,7 +5476,8 @@ impl Code {
             let painter = ui.painter();
             painter.rect_filled(g_rect, 0.0, p.bg);
             let cur_line = out.cursor_range.map(|cr| galley.layout_from_cursor(cr.primary));
-            let num_font = egui::FontId::monospace((self.font - 1.5).max(8.0));
+            // The code's own size: a smaller one has another baseline, so numbers and text were not level.
+            let num_font = font.clone();
             let mut line = 1usize;
             let mut new_line = true;
             let mut line_rows: Vec<(f32, f32)> = Vec::with_capacity(lines);
@@ -5245,7 +5499,7 @@ impl Code {
                         if is_cur {
                             cur_line_no = line;
                         }
-                        painter.text(egui::pos2(g_rect.right() - 14.0, r.top() + row_h / 2.0), egui::Align2::RIGHT_CENTER, line.to_string(), num_font.clone(), if is_cur { p.fg } else { p.fg3 });
+                        painter.text(egui::pos2(g_rect.right() - 14.0, r.top()), egui::Align2::RIGHT_TOP, line.to_string(), num_font.clone(), if is_cur { p.fg } else { p.fg3 });
                     }
                 } else if let Some(last) = line_rows.last_mut() {
                     last.1 = r.top() + row_h;
@@ -5462,18 +5716,40 @@ impl Code {
         let mut toggle_scope = false;
         let ed_id = ed_key(doc.id, g);
         // Narrow popped-out windows get a narrower bar.
-        let w = 500.0_f32.min(area.width() - 48.0).max(300.0);
-        let pos = egui::pos2((area.right() - w - 24.0).max(area.left() + 4.0), area.top() + 2.0);
-        // The two boxes take what the buttons leave, so a narrow bar keeps its buttons inside.
-        let box_w = (w - 300.0).clamp(70.0, 180.0);
+        let (w, box_w, info_w, compact) = find_bar_sizes(area.width());
+        // 18: the frame's margins and border.
+        let pos = egui::pos2(area.right() - w - 18.0 - 10.0, area.top() + 4.0);
         let seed_ok = f.seed.is_some_and(|(a, b)| a < b);
         // A narrow bar: a short status ("0 / 0", "⚠"; the words on hover), so the buttons stay inside it.
-        let narrow = w < 430.0;
+        let narrow = info_w < 90.0;
+        // The search options: in the first row, or in a row of their own in a compact bar.
+        // True: "find in selection" was clicked.
+        let toggles = |ui: &mut egui::Ui, f: &mut Find| -> bool {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (on, label, tip) in [(&mut f.case, "Aa", crate::i18n::t("Phân biệt hoa/thường")), (&mut f.word, "ab", crate::i18n::t("Nguyên từ")), (&mut f.regex, ".*", crate::i18n::t("Dùng biểu thức chính quy"))] {
+                if opt_btn(ui, p, label, tip, *on, true).clicked() {
+                    *on = !*on;
+                }
+            }
+            // Find in selection: the selection the bar was opened with (several lines).
+            let on = f.scope.is_some();
+            let tip = if on || seed_ok { crate::i18n::t("Tìm trong vùng chọn (Alt+L)") } else { crate::i18n::t("Tìm trong vùng chọn (Alt+L): chọn vài dòng rồi nhấn Ctrl+F") };
+            opt_btn(ui, p, "[ ]", tip, on, on || seed_ok).clicked()
+        };
+        // Replace, replace all: which one was clicked.
+        let replace_btns = |ui: &mut egui::Ui, none: bool| -> (bool, bool) {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let why = crate::i18n::t("Không có kết quả để thay");
+            let one = ui.add_enabled_ui(!none, |ui| crate::kit::btn(ui, p, "", crate::i18n::t("Thay thế"))).inner.on_hover_text(crate::i18n::t("Thay kết quả đang chọn (Enter)")).on_disabled_hover_text(why).clicked();
+            let all = ui.add_enabled_ui(!none, |ui| crate::kit::btn(ui, p, "", crate::i18n::t("Thay tất cả"))).inner.on_hover_text(crate::i18n::t("Thay mọi kết quả (Ctrl+Alt+Enter)")).on_disabled_hover_text(why).clicked();
+            (one, all)
+        };
         egui::Area::new(egui::Id::NULL.with(("code-find", g))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(8, 6)).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.set_width(w);
                 ui.horizontal(|ui| {
-                    if ui.small_button(if f.replace { "⏷" } else { "⏵" }).on_hover_text(crate::i18n::t("Bật/tắt thay thế")).clicked() {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if crate::kit::icon_btn(ui, p, if f.replace { "chevron-down" } else { "chevron-right" }, crate::i18n::t("Bật/tắt thay thế")).clicked() {
                         f.replace = !f.replace;
                     }
                     let r = ui.add(egui::TextEdit::singleline(&mut f.q).hint_text(crate::i18n::t("Tìm")).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter / Shift+Enter: kết quả sau / trước\nAlt+Enter: đặt con trỏ ở mọi kết quả\nAlt+L: tìm trong vùng chọn\nEsc: đóng"));
@@ -5501,50 +5777,56 @@ impl Code {
                         step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
                         r.request_focus();
                     }
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (on, label, tip) in [(&mut f.case, "Aa", crate::i18n::t("Phân biệt hoa/thường")), (&mut f.word, "ab", crate::i18n::t("Nguyên từ")), (&mut f.regex, ".*", crate::i18n::t("Dùng biểu thức chính quy"))] {
-                        if ui.add(egui::Button::new(RichText::new(label).monospace().size(11.0)).selected(*on).min_size(egui::vec2(24.0, 20.0))).on_hover_text(tip).clicked() {
-                            *on = !*on;
-                        }
+                    if !compact {
+                        toggle_scope |= toggles(ui, f);
+                        ui.add_space(4.0);
                     }
-                    // Find in selection: the selection the bar was opened with (several lines).
-                    let on = f.scope.is_some();
-                    let tip = if on || seed_ok { crate::i18n::t("Tìm trong vùng chọn (Alt+L)") } else { crate::i18n::t("Tìm trong vùng chọn (Alt+L): chọn vài dòng rồi nhấn Ctrl+F") };
-                    let sr = ui.add_enabled(on || seed_ok, egui::Button::new(RichText::new("[ ]").monospace().size(11.0)).selected(on).min_size(egui::vec2(24.0, 20.0)));
-                    if sr.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                        toggle_scope = true;
-                    }
-                    let (info, full) = if let Some(e) = &f.error {
-                        (RichText::new(if narrow { "⚠" } else { crate::i18n::t("Regex lỗi") }).color(crate::kit::bad_text(p)), Some(e.clone()))
+                    let (info, bad, full) = if let Some(e) = &f.error {
+                        (if narrow { "⚠".to_string() } else { crate::i18n::t("Regex lỗi").to_string() }, true, e.clone())
                     } else if f.q.is_empty() {
-                        (RichText::new("").color(p.fg3), None)
+                        (String::new(), false, String::new())
                     } else if f.matches.is_empty() {
-                        let none = crate::i18n::t("Không có kết quả");
-                        (RichText::new(if narrow { "0 / 0" } else { none }).color(crate::kit::bad_text(p)), narrow.then(|| none.to_string()))
+                        let none = crate::i18n::t("Không có kết quả").to_string();
+                        (if narrow { "0 / 0".to_string() } else { none.clone() }, true, none)
                     } else if f.matches.len() >= FIND_MAX {
-                        (RichText::new(format!("{} / {}+", f.cur + 1, f.matches.len())).color(p.fg2), Some(crate::i18n::tf(format!("Chỉ liệt kê {FIND_MAX} kết quả đầu"))))
+                        (format!("{} / {}+", f.cur + 1, f.matches.len()), false, crate::i18n::tf(format!("Chỉ liệt kê {FIND_MAX} kết quả đầu")))
                     } else {
-                        (RichText::new(format!("{} / {}", f.cur + 1, f.matches.len())).color(p.fg2), None)
+                        let s = format!("{} / {}", f.cur + 1, f.matches.len());
+                        (s.clone(), false, s)
                     };
-                    let lr = ui.label(info.size(11.5));
-                    if let Some(full) = full {
+                    // A fixed width: the buttons after it do not move while typing.
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (ir, lr) = ui.allocate_exact_size(egui::vec2(info_w, 24.0), egui::Sense::hover());
+                    let color = if bad { crate::kit::bad_text(p) } else { p.fg2 };
+                    let shown = crate::kit::elide(ui, &info, info_w, 11.5);
+                    ui.painter().text(ir.left_center(), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), color);
+                    if !full.is_empty() {
                         lr.on_hover_text(full);
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("✕").on_hover_text(crate::i18n::t("Đóng (Esc)")).clicked() {
-                            close = true;
-                        }
-                        if ui.small_button("↓").on_hover_text(crate::i18n::t("Kết quả sau (Enter)")).clicked() {
-                            step = 1;
-                        }
-                        if ui.small_button("↑").on_hover_text(crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
-                            step = -1;
-                        }
-                    });
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if crate::kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
+                        step = -1;
+                    }
+                    if crate::kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Kết quả sau (Enter)")).clicked() {
+                        step = 1;
+                    }
+                    if crate::kit::icon_btn(ui, p, "close", crate::i18n::t("Đóng (Esc)")).clicked() {
+                        close = true;
+                    }
                 });
+                if compact {
+                    ui.horizontal(|ui| {
+                        ui.add_space(30.0);
+                        toggle_scope |= toggles(ui, f);
+                    });
+                }
                 if f.replace {
                     ui.horizontal(|ui| {
-                        ui.add_space(22.0);
+                        // The buttons are taller than the box: the row is as tall from the start, so all are centred.
+                        ui.set_height(30.0);
+                        // Under the search box: past the chevron (24) and its gap.
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_space(30.0);
                         let hint = if f.regex { crate::i18n::t("Thay thế ($1, \\n…)") } else { crate::i18n::t("Thay thế") };
                         let r = ui.add(egui::TextEdit::singleline(&mut f.rep).hint_text(hint).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter: thay thế\nCtrl+Alt+Enter: thay tất cả\nVới .*: $1 là nhóm 1, $& là cả chỗ khớp, \\n xuống dòng, \\t tab"));
                         if r.has_focus() && ui.input_mut(|i| take_key(i, Modifiers::COMMAND | Modifiers::ALT, Key::Enter)) {
@@ -5554,20 +5836,23 @@ impl Code {
                             replace_one = true;
                             r.request_focus();
                         }
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if ui.add(egui::Button::new(RichText::new("AB").monospace().size(11.0)).selected(f.keep_case).min_size(egui::vec2(24.0, 20.0))).on_hover_text(crate::i18n::t("Giữ kiểu hoa/thường khi thay (foo → bar, Foo → Bar, FOO → BAR)")).clicked() {
+                        if opt_btn(ui, p, "AB", crate::i18n::t("Giữ kiểu hoa/thường khi thay (foo → bar, Foo → Bar, FOO → BAR)"), f.keep_case, true).clicked() {
                             f.keep_case = !f.keep_case;
                         }
-                        ui.add_space(4.0);
-                        let none = f.matches.is_empty();
-                        let why = crate::i18n::t("Không có kết quả để thay");
-                        if ui.add_enabled(!none, egui::Button::new(crate::i18n::t("Thay thế")).small()).on_hover_text(crate::i18n::t("Thay kết quả đang chọn (Enter)")).on_disabled_hover_text(why).clicked() {
-                            replace_one = true;
-                        }
-                        if ui.add_enabled(!none, egui::Button::new(crate::i18n::t("Thay tất cả")).small()).on_hover_text(crate::i18n::t("Thay mọi kết quả (Ctrl+Alt+Enter)")).on_disabled_hover_text(why).clicked() {
-                            replace_all = true;
+                        if !compact {
+                            let (one, all) = replace_btns(ui, f.matches.is_empty());
+                            replace_one |= one;
+                            replace_all |= all;
                         }
                     });
+                    if compact {
+                        ui.horizontal(|ui| {
+                            ui.add_space(30.0);
+                            let (one, all) = replace_btns(ui, f.matches.is_empty());
+                            replace_one |= one;
+                            replace_all |= all;
+                        });
+                    }
                 }
             });
         });
@@ -5637,11 +5922,15 @@ impl Code {
     // ---------------------------------------------------------------- status bar
 
     fn status_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        // A narrow pane (split view) shows the items that matter most: the caret and the language
+        // stay, the others leave one by one before anything would be drawn over something else.
+        let bar = ui.available_width();
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let item = |ui: &mut egui::Ui, text: String, tip: &str| ui.add(egui::Button::new(RichText::new(text).size(12.0).color(p.fg2)).frame(false)).on_hover_text(tip).clicked();
+            // Each item has 8 px of its own on both sides, so neighbours stand 18 px apart.
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let item = |ui: &mut egui::Ui, text: String, tip: &str| status_item(ui, p, "", &text, tip, p.fg2).clicked();
             let left = if !self.branch.is_empty() {
-                format!("⑂ {}", self.branch)
+                self.branch.clone()
             } else if let Some(r) = &self.root {
                 file_name(r)
             } else {
@@ -5649,9 +5938,9 @@ impl Code {
             };
             // A long branch name leaves room for the caret, encoding and the rest on the right.
             let left_full = left.clone();
-            let left = crate::kit::elide(ui, &left, (ui.available_width() * 0.3).max(80.0), 12.0);
+            let left = crate::kit::elide(ui, &left, (bar - 560.0).min(bar * 0.3).max(80.0), 12.0);
             let tip = if left == left_full { crate::i18n::t("Mở trong Git").to_string() } else { format!("{left_full}\n{}", crate::i18n::t("Mở trong Git")) };
-            if item(ui, left, &tip) {
+            if status_item(ui, p, if self.branch.is_empty() { "folder" } else { "git" }, &left, &tip, p.fg2).clicked() {
                 if let Some(r) = &self.root {
                     actions.push(Action::OpenInGit(r.clone()));
                 }
@@ -5670,12 +5959,12 @@ impl Code {
                     if item(ui, lang.to_string(), crate::i18n::t("Chọn ngôn ngữ")) {
                         self.run(ctx, Cmd::Lang, actions);
                     }
-                    if item(ui, if crlf { "CRLF".into() } else { "LF".into() }, crate::i18n::t("Đổi kiểu xuống dòng")) {
+                    if bar >= 620.0 && item(ui, if crlf { "CRLF".into() } else { "LF".into() }, crate::i18n::t("Đổi kiểu xuống dòng")) {
                         self.run(ctx, Cmd::Eol, actions);
                     }
-                    let menu_item = |ui: &mut egui::Ui, text: String, tip: &str| ui.add(egui::Button::new(RichText::new(text).size(12.0).color(p.fg2)).frame(false)).on_hover_text(tip);
                     let mut pick: Option<Cmd> = None;
-                    let er = menu_item(ui, encoding_label(&encoding).to_string(), crate::i18n::t("Encoding: bấm để chọn encoding khi lưu"));
+                    if bar >= 480.0 {
+                    let er = status_item(ui, p, "", encoding_label(&encoding), crate::i18n::t("Encoding: bấm để chọn encoding khi lưu"), p.fg2);
                     egui::Popup::menu(&er).show(|ui| {
                         ui.label(RichText::new(crate::i18n::t("Lưu với encoding")).size(11.5).color(p.fg3));
                         for e in ENCODINGS {
@@ -5684,7 +5973,9 @@ impl Code {
                             }
                         }
                     });
-                    let ir = menu_item(ui, indent_label(&indent), crate::i18n::t("Thụt lề: bấm để đổi"));
+                    }
+                    if bar >= 620.0 {
+                    let ir = status_item(ui, p, "", &indent_label(&indent), crate::i18n::t("Thụt lề: bấm để đổi"), p.fg2);
                     egui::Popup::menu(&ir).show(|ui| {
                         ui.set_min_width(230.0);
                         ui.label(RichText::new(crate::i18n::t("Thụt lề bằng")).size(11.5).color(p.fg3));
@@ -5703,21 +5994,24 @@ impl Code {
                             }
                         }
                     });
+                    }
                     if let Some(c) = pick {
                         self.run(ctx, c, actions);
                     }
-                    let pos = if n > 0 { crate::i18n::tf(format!("Dòng {l}, Cột {c} (đã chọn {n})")) } else { crate::i18n::tf(format!("Dòng {l}, Cột {c}")) };
+                    let pos = if n > 0 && bar >= 400.0 { crate::i18n::tf(format!("Dòng {l}, Cột {c} (đã chọn {n})")) } else { crate::i18n::tf(format!("Dòng {l}, Cột {c}")) };
                     if item(ui, pos, crate::i18n::t("Đi tới dòng (Ctrl+G)")) {
                         self.run(ctx, Cmd::GotoLine, actions);
                     }
                 }
                 let on = self.auto_save != AutoSave::Off;
-                let b = ui.add(egui::Button::new(RichText::new(self.auto_save.label()).size(12.0).color(if on { p.accent } else { p.fg3 })).frame(false)).on_hover_text(crate::i18n::t("Bấm để đổi kiểu tự lưu (Tắt / Sau một lúc / Khi rời editor)"));
+                if bar >= 540.0 {
+                let b = status_item(ui, p, "", self.auto_save.label(), crate::i18n::t("Bấm để đổi kiểu tự lưu (Tắt / Sau một lúc / Khi rời editor)"), if on { p.accent } else { p.fg3 });
                 if b.clicked() {
                     self.run(ctx, Cmd::AutoSave, actions);
                 }
-                if self.wrap {
-                    ui.label(RichText::new("Wrap").size(12.0).color(p.fg3));
+                }
+                if self.wrap && bar >= 700.0 && status_item(ui, p, "", "Wrap", crate::i18n::t("Đang tự xuống dòng: bấm để tắt (Alt+Z)"), p.fg2).clicked() {
+                    self.run(ctx, Cmd::Wrap, actions);
                 }
             });
         });
@@ -5795,7 +6089,9 @@ impl Code {
                     scored.dedup_by(|a, b| a.1 == b.1);
                     for (_, f) in scored {
                         let name = f.rsplit('/').next().unwrap_or(f).to_string();
-                        items.push((name, f.clone(), String::new(), It::File(f.clone())));
+                        // A file at the root: its path is its name, not worth showing twice.
+                        let path = if name == *f { String::new() } else { f.clone() };
+                        items.push((name, path, String::new(), It::File(f.clone())));
                     }
                 }
             },
@@ -5976,7 +6272,12 @@ impl Code {
 
     fn modal_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(modal) = self.modal.as_mut() else { return };
+        if matches!(modal, Modal::Conflict { id } if !self.docs.iter().any(|d| d.id == *id)) {
+            self.modal = None;
+            return;
+        }
         let mut result: Option<bool> = None;
+        // The second button: "Don't save" (closing), "Use the file on disk" (a conflict).
         let mut dont_save = false;
         let resp = egui::Modal::new(egui::Id::NULL.with("code-modal")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             // Never wider than the window (narrow layouts).
@@ -6041,6 +6342,13 @@ impl Code {
                     ui.label(crate::i18n::tf(format!("Lưu thay đổi của \"{name}\"?")));
                     ui.label(RichText::new(crate::i18n::t("Thay đổi sẽ mất nếu không lưu.")).color(p.fg2));
                 }
+                Modal::Conflict { id } => {
+                    let name = self.docs.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
+                    ui.label(RichText::new(crate::i18n::t("File đã đổi trên đĩa")).size(16.0).family(crate::theme::semibold()));
+                    ui.add_space(6.0);
+                    ui.label(crate::i18n::tf(format!("Một chương trình khác đã sửa \"{name}\" sau khi tab này đọc nó.")));
+                    ui.label(RichText::new(crate::i18n::t("Ghi đè: giữ nội dung trong tab. Dùng bản trên đĩa: bỏ thay đổi chưa lưu trong tab.")).color(p.fg2));
+                }
                 Modal::Revert { id } => {
                     let name = self.docs.iter().find(|d| d.id == *id).map(|d| d.name.clone()).unwrap_or_default();
                     ui.label(RichText::new(crate::i18n::t("Hoàn nguyên file")).size(16.0).family(crate::theme::semibold()));
@@ -6072,8 +6380,10 @@ impl Code {
                                             ui.add_enabled_ui(!f.dirty, |ui| ui.checkbox(on, ""));
                                             file_icon(ui, ui.cursor().min + egui::vec2(7.0, 13.0), &name, None);
                                             ui.add_space(18.0);
-                                            ui.label(RichText::new(&name).size(13.0).color(if *on && !f.dirty { p.fg } else { p.fg3 }));
-                                            ui.label(RichText::new(&dir).size(11.5).color(p.fg3));
+                                            let room = ui.available_width() - if f.dirty { 170.0 } else { 60.0 };
+                                            let (shown, shown_dir) = name_and_dir(ui, &name, &dir, room, 13.0, 11.5);
+                                            ui.label(RichText::new(shown).size(13.0).color(if *on && !f.dirty { p.fg } else { p.fg3 })).on_hover_text(f.path.display().to_string());
+                                            ui.label(RichText::new(shown_dir).size(11.5).color(p.fg3));
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 ui.add_space(4.0);
                                                 ui.label(RichText::new(f.count.to_string()).size(11.5).color(p.fg2));
@@ -6117,6 +6427,7 @@ impl Code {
                         Modal::Delete { .. } => (crate::i18n::t("Chuyển vào Thùng rác"), true),
                         Modal::Discard { .. } => (crate::i18n::t("Huỷ thay đổi"), true),
                         Modal::CloseDirty { .. } => (crate::i18n::t("Lưu"), false),
+                        Modal::Conflict { .. } => (crate::i18n::t("Ghi đè"), true),
                         Modal::Revert { .. } => (crate::i18n::t("Hoàn nguyên"), true),
                         Modal::ReplaceAll { .. } => (crate::i18n::t("Thay tất cả"), true),
                     };
@@ -6134,6 +6445,10 @@ impl Code {
                         dont_save = true;
                         result = Some(true);
                     }
+                    if matches!(modal, Modal::Conflict { .. }) && crate::kit::btn(ui, p, "", crate::i18n::t("Dùng bản trên đĩa")).clicked() {
+                        dont_save = true;
+                        result = Some(true);
+                    }
                     if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
                         result = Some(false);
                     }
@@ -6144,8 +6459,13 @@ impl Code {
             result = Some(false);
         }
         let Some(ok) = result else { return };
-        let modal = self.modal.take().unwrap();
+        let Some(modal) = self.modal.take() else { return };
         if !ok {
+            if let Modal::Conflict { id } = modal {
+                if let Some(d) = self.doc_mut(id) {
+                    d.close_after_save = false;
+                }
+            }
             return;
         }
         match modal {
@@ -6232,6 +6552,21 @@ impl Code {
                     if let Some(d) = self.doc_mut(id) {
                         d.close_after_save = true;
                     }
+                    self.save(ctx, id);
+                }
+            }
+            Modal::Conflict { id } => {
+                if let Some(d) = self.doc_mut(id) {
+                    if dont_save {
+                        d.close_after_save = false;
+                    } else {
+                        // Unknown: the next save does not ask.
+                        d.mtime = 0;
+                    }
+                }
+                if dont_save {
+                    self.revert(ctx, id);
+                } else {
                     self.save(ctx, id);
                 }
             }
@@ -9863,5 +10198,74 @@ mod save_encoding_tests {
         assert_eq!(reverse_lines("a\nb\nc\n", (2, 5)), Some(("a\nc\nb\n".to_string(), (2, 5))));
         assert_eq!(reverse_lines("x", (0, 0)), None);
         assert_eq!(reverse_lines("x\nx", (0, 0)), None);
+    }
+}
+
+#[cfg(test)]
+mod pass12_tests {
+    use super::*;
+
+    #[test]
+    fn find_bar_fits_its_row() {
+        for area in [100.0, 272.0, 320.0, 400.0, 430.0, 500.0, 700.0, 2000.0] {
+            let (w, b, info, compact) = find_bar_sizes(area);
+            assert!((240.0..=500.0).contains(&w));
+            assert!((60.0..=180.0).contains(&b));
+            let row = 24.0 + 6.0 + b + 6.0 + info + 6.0 + 76.0 + if compact { 0.0 } else { 4.0 * OPT_W + 12.0 };
+            assert!(row <= w, "area {area}: row {row} in {w}");
+        }
+        assert!(find_bar_sizes(300.0).3 && !find_bar_sizes(900.0).3);
+    }
+
+    #[test]
+    fn start_cards_stack_in_a_narrow_pane() {
+        // The column is 32 px less than the pane.
+        assert_eq!([560.0, 440.0, 268.0, 196.0, 98.0].map(start_cards_per_row), [4, 4, 2, 1, 1]);
+    }
+
+    #[test]
+    fn a_file_changed_outside_is_noticed() {
+        let f = std::env::temp_dir().join(format!("devsuite-code-conflict-{}.txt", std::process::id()));
+        std::fs::write(&f, "one").unwrap();
+        let m = mtime_ms(&f).unwrap();
+        let mut d = Doc::new(1, Some(f.clone()), "x".into());
+        // Unknown, then the version read: nothing to ask.
+        assert_eq!(d.changed_on_disk(), None);
+        d.mtime = m;
+        assert_eq!(d.changed_on_disk(), None);
+        d.mtime = m - 1;
+        assert_eq!(d.changed_on_disk(), Some(m));
+        // Deleted: the save writes it again.
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(d.changed_on_disk(), None);
+    }
+
+    #[test]
+    fn a_draft_waits_for_its_file() {
+        let mut d = Doc::new(1, Some(PathBuf::from("a.rs")), "a.rs".into());
+        assert!(d.as_draft().is_none());
+        // Still loading: the session file keeps the draft.
+        d.draft = Some(("typed".into(), 7));
+        let k = d.as_draft().unwrap();
+        assert_eq!((k.text.as_str(), k.mtime), ("typed", 7));
+        // Loaded with unsaved changes, then saved.
+        d.draft = None;
+        d.body = Body::Text;
+        d.text = "more".into();
+        d.mtime = 9;
+        d.dirty = true;
+        let k = d.as_draft().unwrap();
+        assert_eq!((k.text.as_str(), k.mtime), ("more", 9));
+        d.dirty = false;
+        assert!(d.as_draft().is_none());
+    }
+
+    #[test]
+    fn drops_open_files_or_one_folder() {
+        let v = |x: &[&str]| x.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let dir = |p: &Path| p.extension().is_none();
+        assert_eq!(split_dropped(v(&["src", "lib"]), dir), (Some(PathBuf::from("src")), vec![]));
+        assert_eq!(split_dropped(v(&["src", "a.rs", "b.rs"]), dir), (None, v(&["a.rs", "b.rs"])));
+        assert_eq!(split_dropped(vec![], dir), (None, vec![]));
     }
 }
