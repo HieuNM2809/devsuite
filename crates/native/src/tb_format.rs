@@ -226,7 +226,10 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
         }
         let st = i;
         let next = src.get(i + 1).copied();
-        let k = if (c == '-' && next == Some('-')) || (c == '#' && d == Dialect::MySql) {
+        // In MySQL "--" needs a space after it to be a comment, so 5--1 is 6. Most people leave the
+        // space out of comments all the same: only "--" inside an expression reads as two signs.
+        let signs = d == Dialect::MySql && i > 0 && (word_char(src[i - 1]) || src[i - 1] == ')') && src.get(i + 2).is_some_and(|x| x.is_ascii_digit() || matches!(x, '(' | '@'));
+        let k = if (c == '-' && next == Some('-') && !signs) || (c == '#' && d == Dialect::MySql) {
             while i < n && src[i] != '\n' {
                 i += 1;
             }
@@ -401,7 +404,8 @@ impl SqlOut<'_> {
         if self.force_nl {
             let c = self.cur;
             self.nl(c);
-        } else if space_before && self.space {
+        } else if (space_before && self.space) || (s.starts_with('-') && self.out.ends_with('-')) {
+            // Two minus signs never touch: "- -1" written as "--1" starts a comment.
             self.out.push(' ');
         }
         self.out.push_str(s);
@@ -475,7 +479,8 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     let c2 = w.cur;
                     w.nl(c2);
                     w.put(c, false);
-                    w.force_nl = true;
+                    // "/* x */ a" stays on one line: breaking it made a second run differ.
+                    w.force_nl = toks.get(i + 1).is_none_or(|t| t.own_line);
                 } else {
                     w.put(c, true);
                 }
@@ -3759,6 +3764,11 @@ impl Opts {
         }
     }
 
+    /// These options with the mode and direction of `m` (the indentation and the rest stay).
+    fn with_mode_of(self, m: &Opts) -> Opts {
+        Opts { fmt: m.fmt, markup: m.markup, markup_min: m.markup_min, css_min: m.css_min, sql_min: m.sql_min, yaml_dir: m.yaml_dir, qs_dir: m.qs_dir, toml_dir: m.toml_dir, ..self }
+    }
+
     /// The mode writes its output on one line (or as small as it can).
     pub fn minified(&self) -> bool {
         match self.fmt {
@@ -4050,6 +4060,72 @@ pub fn error_excerpt(src: &str, e: &FmtError, width: usize) -> Option<(String, u
     Some((s, col - start + usize::from(start > 0)))
 }
 
+/// The text to save for a file opened with Windows line ends: every line ends "\r\n" again (the
+/// formatters write "\n"), so saving over the file does not change its line ends.
+fn windows_lines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+/// Whether most lines of a file end "\r\n".
+fn has_windows_lines(s: &str) -> bool {
+    let crlf = s.matches("\r\n").count();
+    crlf > 0 && crlf * 2 >= s.bytes().filter(|&b| b == b'\n').count()
+}
+
+/// The most characters of one line the diff draws: laying out a minified file's single line of
+/// millions would freeze the window.
+const DIFF_LINE_MAX: usize = 2000;
+
+/// A line as the diff draws it: tabs as 4 spaces, cut at `DIFF_LINE_MAX` with "…".
+fn diff_line(l: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in l.chars().enumerate() {
+        if i == DIFF_LINE_MAX {
+            out.push('…');
+            break;
+        }
+        if c == '\t' {
+            out.push_str("    ");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// How many characters wide `diff_line` draws a line.
+fn diff_line_width(l: &str) -> usize {
+    l.chars().take(DIFF_LINE_MAX + 1).enumerate().map(|(i, c)| if c == '\t' && i < DIFF_LINE_MAX { 4 } else { 1 }).sum()
+}
+
+/// The change to go to from `cur` (none yet: the first or the last), wrapping around.
+fn step_change(cur: Option<usize>, n: usize, forward: bool) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    Some(match (cur.filter(|&c| c < n), forward) {
+        (None, true) => 0,
+        (None, false) => n - 1,
+        (Some(c), true) => (c + 1) % n,
+        (Some(c), false) => (c + n - 1) % n,
+    })
+}
+
+/// How the toolbar's buttons fit a row `avail` wide, after the mode switch (`seg` wide): whether
+/// they keep their labels, and whether they share the row with the switch. `full` and `compact`
+/// are the buttons' width with and without labels.
+fn tools_fit(avail: f32, seg: f32, full: f32, compact: f32) -> (bool, bool) {
+    // The divider (13) and the spacing on both sides of it.
+    let seg = seg + 29.0;
+    if seg + full <= avail {
+        (true, true)
+    } else if seg + compact <= avail {
+        (false, true)
+    } else {
+        (full <= avail, false)
+    }
+}
+
 /// The name of a mode as the toolbar shows it.
 fn fmt_name(o: &Opts) -> &'static str {
     match o.fmt {
@@ -4096,6 +4172,31 @@ struct Done {
     ms: f64,
 }
 
+/// The input a button replaced, with what belonged to it: putting back the text alone after a swap
+/// left the converter pointing the wrong way.
+struct Prev {
+    text: String,
+    opts: Opts,
+    file_name: Option<String>,
+    crlf: bool,
+}
+
+/// A finished diff of the input and the output.
+struct Changes {
+    /// The input and output revisions compared.
+    key: (u64, u64),
+    diff: crate::tb_diff::engine::Diff,
+    /// The width of the widest line, in characters.
+    longest: usize,
+}
+
+/// A comparison running on its own thread. Closed without a result: it panicked.
+struct DiffJob {
+    key: (u64, u64),
+    rx: Receiver<Changes>,
+    since: f64,
+}
+
 pub struct State {
     opts: Opts,
     saved: Opts,
@@ -4106,6 +4207,8 @@ pub struct State {
     key: Option<u64>,
     gen: u64,
     pending: bool,
+    /// When the waiting began (egui time), to show the big loading card only for slow jobs.
+    pending_since: f64,
     tx: Option<Sender<Job>>,
     rx: Option<Receiver<Done>>,
     hl_in: syntax::Cache,
@@ -4113,14 +4216,22 @@ pub struct State {
     goto: Option<usize>,
     /// The output pane shows the changes from the input instead of the output.
     show_diff: bool,
-    /// The diff of the input and the current output, made when first shown.
-    diff: Option<(crate::tb_diff::engine::Diff, usize)>,
+    /// The last finished diff, made on a thread when shown; kept on screen while a newer one runs.
+    diff: Option<Changes>,
+    diff_job: Option<DiffJob>,
+    /// The revisions whose comparison failed, so it is not tried again every frame.
+    diff_failed: Option<(u64, u64)>,
+    /// The change F7 last went to, and the diff line to scroll to once.
+    diff_at: Option<usize>,
+    diff_scroll: Option<usize>,
     /// The name of the file last opened (a default for saving).
     file_name: Option<String>,
+    /// The opened file had Windows line ends: the result is saved with them too.
+    crlf: bool,
     files: Option<Receiver<FileMsg>>,
     /// The input before the last time a button replaced it (sample, clear, open, swap):
     /// "Hoàn tác" / Ctrl+Z puts it back.
-    undo_input: Option<String>,
+    undo_input: Option<Prev>,
     /// The line of the current error, cut around the column, and where its caret goes.
     excerpt: Option<(String, usize)>,
     /// Text was just pasted into a blank input (see `paste_mode`).
@@ -4204,24 +4315,38 @@ fn save_opts(o: &Opts) {
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
+        // Test switch DEVSUITE_NATIVE_FORMAT_DEMO=sample|diff|error: starts with the mode's sample
+        // (screenshots only).
+        let demo = std::env::var("DEVSUITE_NATIVE_FORMAT_DEMO").unwrap_or_default();
+        let input = match demo.as_str() {
+            "sample" | "diff" => sample(&opts).to_string(),
+            "error" => format!("{}\n'((<a{{\"", sample(&opts)),
+            _ => String::new(),
+        };
         State {
             opts,
             saved: opts,
-            input: String::new(),
+            input,
             output: String::new(),
             error: None,
             ms: 0.0,
             key: None,
             gen: 0,
             pending: false,
+            pending_since: 0.0,
             tx: None,
             rx: None,
             hl_in: Default::default(),
             hl_out: Default::default(),
             goto: None,
-            show_diff: false,
+            show_diff: demo == "diff",
             diff: None,
+            diff_job: None,
+            diff_failed: None,
+            diff_at: None,
+            diff_scroll: None,
             file_name: None,
+            crlf: false,
             files: None,
             undo_input: None,
             excerpt: None,
@@ -4236,8 +4361,75 @@ impl Default for State {
 
 const INPUT_ID: &str = "tb-format-input";
 
-fn small(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(p.fg2));
+/// The width of a text in the proportional font.
+fn text_w(ui: &egui::Ui, text: &str, size: f32) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(size), egui::Color32::WHITE).size().x)
+}
+
+/// The natural width of a `kit::seg` with these labels.
+fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    let font = egui::FontId::new(12.5, crate::theme::semibold());
+    6.0 + labels.iter().map(|l| 22.0 + ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), egui::Color32::WHITE).size().x)).sum::<f32>()
+}
+
+/// A label and the segmented control it names. In a wrapping row both go to the next line
+/// together: on its own the label stayed behind at the end of the line.
+fn named_seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, name: &str, tip: &str, value: &mut T, items: &[(T, &str)]) -> bool {
+    let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
+    let need = text_w(ui, name, 12.0) + ui.spacing().item_spacing.x + seg_w(ui, &labels);
+    if need > ui.available_size_before_wrap().x && ui.cursor().left() > ui.max_rect().left() + 1.0 {
+        ui.end_row();
+    }
+    let r = ui.label(RichText::new(name).size(12.0).color(p.fg2));
+    if !tip.is_empty() {
+        r.on_hover_text(tip);
+    }
+    kit::seg(ui, p, value, items)
+}
+
+/// A hint at the end of an options row: whole when it fits what is left of the line, else an
+/// info icon with the text on hover (wrapped, it took a line of its own in a small window).
+fn hint(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    if text_w(ui, text, 12.0) <= ui.available_size_before_wrap().x {
+        ui.label(RichText::new(text).size(12.0).color(p.fg2));
+    } else {
+        kit::icon_btn(ui, p, "info", text);
+    }
+}
+
+/// A toolbar button, icon only when `label` is off; `off` is why it is disabled. Added with
+/// `add_enabled`, not inside `add_enabled_ui`: a child ui does not wrap, so a button near the edge
+/// of a wrapping row ran out of the window and made the whole page wider than it.
+fn tool_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str, label: bool, tip: &str, off: Option<&str>) -> bool {
+    let r = ui.add_enabled(off.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, icon, if label { name } else { "" }));
+    r.on_hover_text(tip).on_disabled_hover_text(format!("{name}: {}", off.unwrap_or_default())).clicked()
+}
+
+/// Whether a job begun at `since` has run long enough for a loading card: quick ones would only
+/// make it flash. Asks for a repaint when it is too early to tell.
+fn is_slow(ui: &egui::Ui, since: f64) -> bool {
+    let left = 0.25 - (ui.input(|i| i.time) - since);
+    if left > 0.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
+    left <= 0.0
+}
+
+/// The small text of a pane header, cut to the room left (in full on hover); nothing when there
+/// is hardly any.
+fn head_text(ui: &mut egui::Ui, text: &str, tip: &str, color: egui::Color32) {
+    let room = ui.available_width() - 4.0;
+    if room < 36.0 {
+        return;
+    }
+    let short = kit::elide(ui, text, room, 11.5);
+    let cut = short != text;
+    let r = ui.label(RichText::new(short).size(11.5).color(color));
+    if !tip.is_empty() {
+        r.on_hover_text(tip);
+    } else if cut {
+        r.on_hover_text(text);
+    }
 }
 
 impl State {
@@ -4285,7 +4477,6 @@ impl State {
                     self.output = s;
                     self.out_rev += 1;
                     self.error = None;
-                    self.diff = None;
                 }
                 Err(e) => {
                     // The job ran on this very input: a newer edit would have a newer gen.
@@ -4334,7 +4525,7 @@ impl State {
         self.files = Some(rx);
         let ext = out_ext(&self.opts);
         let name = save_name(self.file_name.as_deref(), ext);
-        let text = self.output.clone();
+        let text = if self.crlf { windows_lines(&self.output) } else { self.output.clone() };
         let ctx = ctx.clone();
         let title = t("Lưu kết quả");
         std::thread::spawn(move || {
@@ -4364,10 +4555,14 @@ impl State {
             FileMsg::Opened(name, Ok(text)) => {
                 let ext = std::path::Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("");
                 // The mode follows the extension, or the content when the extension says nothing.
-                if let Some(o) = opts_for_ext(ext, &self.opts).or_else(|| detect(&text, &self.opts)) {
+                let mode = opts_for_ext(ext, &self.opts).or_else(|| detect(&text, &self.opts));
+                let crlf = has_windows_lines(&text);
+                // Before the mode changes: "undo" puts the old one back with the old input.
+                self.replace_input(text);
+                self.crlf = crlf;
+                if let Some(o) = mode {
                     self.opts = o;
                 }
-                self.replace_input(text);
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {name}")));
                 self.file_name = Some(name);
             }
@@ -4398,9 +4593,14 @@ impl State {
             self.out_rev += 1;
             self.error = None;
             self.pending = false;
+            self.diff = None;
+            self.diff_at = None;
             return;
         }
         let job = Job { gen: self.gen, src: self.input.clone(), opts: self.opts, ctx: ctx.clone() };
+        if !self.pending {
+            self.pending_since = ctx.input(|i| i.time);
+        }
         self.pending = true;
         if self.worker().send(job).is_err() {
             // The worker thread could not start or is gone: say so instead of spinning forever,
@@ -4426,7 +4626,8 @@ impl State {
         !self.output.is_empty() && self.error.is_none() && !self.pending
     }
 
-    /// Replaces the input by a button's doing, remembering the old one for "Hoàn tác".
+    /// Replaces the input by a button's doing, remembering the old one and its mode for "Hoàn
+    /// tác". Call it before changing the mode.
     fn replace_input(&mut self, text: String) {
         if text == self.input {
             return;
@@ -4434,18 +4635,24 @@ impl State {
         let old = std::mem::replace(&mut self.input, text);
         self.in_rev += 1;
         if !old.trim().is_empty() {
-            self.undo_input = Some(old);
+            self.undo_input = Some(Prev { text: old, opts: self.opts, file_name: self.file_name.clone(), crlf: self.crlf });
         }
+    }
+
+    /// Puts an example of the current mode in the input.
+    fn load_sample(&mut self) {
+        self.replace_input(sample(&self.opts).to_string());
+        self.file_name = None;
+        self.crlf = false;
     }
 
     /// Puts back the input from before the last replace; the current one can be put back in turn.
     fn undo_input(&mut self, ctx: &egui::Context) {
         let Some(old) = self.undo_input.take() else { return };
-        let cur = std::mem::replace(&mut self.input, old);
-        self.in_rev += 1;
-        if !cur.trim().is_empty() {
-            self.undo_input = Some(cur);
-        }
+        self.replace_input(old.text);
+        self.opts = self.opts.with_mode_of(&old.opts);
+        self.file_name = old.file_name;
+        self.crlf = old.crlf;
         kit::toast(ctx, kit::Kind::Info, t("Đã khôi phục đầu vào"));
     }
 
@@ -4514,6 +4721,10 @@ impl State {
         if copy {
             self.copy_output(&ctx);
         }
+        if (copy || save) && !self.has_output() && !self.pending {
+            // The shortcuts did nothing at all here, as if broken.
+            kit::toast(&ctx, kit::Kind::Info, if copy { t("Chưa có kết quả để sao chép") } else { t("Chưa có kết quả để lưu") });
+        }
         if open {
             self.open_file(&ctx, None);
         }
@@ -4523,8 +4734,10 @@ impl State {
         if diff {
             self.show_diff = !self.show_diff;
         }
+        // Taken before the toolbar: whatever it needs, the panes never get wider than the page.
+        let page = ui.available_rect_before_wrap();
         self.toolbar(ui, p);
-        self.panes(ui, p);
+        self.panes(ui, p, page);
         if std::mem::take(&mut self.pasted) {
             if let Some(o) = paste_mode(true, &self.input, &self.opts) {
                 self.opts = o;
@@ -4545,40 +4758,56 @@ impl State {
             ui.spacing_mut().interact_size.y = 30.0;
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             ui.horizontal_wrapped(|ui| {
+                const MODES: [(Fmt, &str); 6] = [(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Toml, "TOML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")];
+                let names = [t("Nhận dạng"), t("Ví dụ"), t("Đảo"), t("Xoá đầu vào"), t("Hoàn tác"), t("Mở tệp…"), t("Lưu kết quả…")];
+                let auto = t("Tự nhận dạng khi dán");
+                // 7 buttons, the check box, a divider (13) and 2 icons (24), with 10 gaps of 8; a
+                // labelled button is its text + 46 px, an icon-only one 30.
+                let check_w = ui.spacing().icon_width + ui.spacing().icon_spacing + text_w(ui, auto, egui::TextStyle::Button.resolve(ui.style()).size) + 4.0;
+                let fixed = check_w + 13.0 + 48.0 + 80.0;
+                let full = fixed + names.iter().map(|n| text_w(ui, n, 13.0) + 46.0).sum::<f32>();
+                let (labels, same_row) = tools_fit(ui.max_rect().width(), seg_w(ui, &MODES.map(|m| m.1)), full, fixed + names.len() as f32 * 30.0);
+
                 let mut f = self.opts.fmt;
-                if kit::seg(ui, p, &mut f, &[(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Toml, "TOML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")]) {
+                if kit::seg(ui, p, &mut f, &MODES) {
                     self.opts.fmt = f;
                 }
-                kit::tb_sep(ui, p);
+                if same_row {
+                    kit::tb_sep(ui, p);
+                } else {
+                    ui.end_row();
+                }
                 let has_out = self.has_output();
-                if ui.add_enabled_ui(!self.input.trim().is_empty(), |ui| kit::btn(ui, p, "search", t("Nhận dạng"))).inner.on_hover_text(t("Chọn chế độ theo nội dung đầu vào (Ctrl+Shift+F)")).on_disabled_hover_text(t("Đầu vào đang trống")).clicked() {
+                let empty = t("Đầu vào đang trống");
+                if tool_btn(ui, p, "search", names[0], labels, t("Chọn chế độ theo nội dung đầu vào (Ctrl+Shift+F)"), self.input.trim().is_empty().then_some(empty)) {
                     self.detect_mode(&ctx);
                 }
-                ui.checkbox(&mut self.opts.auto_detect, t("Tự nhận dạng khi dán")).on_hover_text(t("Dán vào ô đầu vào trống sẽ tự chọn chế độ theo nội dung"));
-                if kit::btn(ui, p, "snippet", t("Ví dụ")).on_hover_text(t("Nạp một đoạn mẫu cho chế độ này")).clicked() {
-                    self.replace_input(sample(&self.opts).to_string());
-                    self.file_name = None;
+                ui.checkbox(&mut self.opts.auto_detect, auto).on_hover_text(t("Dán vào ô đầu vào trống sẽ tự chọn chế độ theo nội dung"));
+                if tool_btn(ui, p, "snippet", names[1], labels, t("Nạp một đoạn mẫu cho chế độ này"), None) {
+                    self.load_sample();
                 }
                 let swap_tip = match self.opts.fmt {
                     Fmt::Yaml | Fmt::Query | Fmt::Toml => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
                     Fmt::Markup | Fmt::Css | Fmt::Sql => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
                 };
-                if ui.add_enabled_ui(has_out, |ui| kit::btn(ui, p, "swap", t("Đảo"))).inner.on_hover_text(swap_tip).on_disabled_hover_text(t("Chưa có kết quả để đảo")).clicked() {
+                if tool_btn(ui, p, "swap", names[2], labels, swap_tip, (!has_out).then_some(t("Chưa có kết quả để đảo"))) {
                     self.swap();
                 }
-                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "x", t("Xoá"))).inner.on_hover_text(t("Xoá ô đầu vào (Ctrl+Z để hoàn tác)")).on_disabled_hover_text(t("Đầu vào đang trống")).clicked() {
+                if tool_btn(ui, p, "x", names[3], labels, t("Xoá ô đầu vào (Ctrl+Z để hoàn tác)"), self.input.is_empty().then_some(empty)) {
                     self.replace_input(String::new());
                     self.file_name = None;
+                    self.crlf = false;
                 }
-                if self.undo_input.is_some() && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Khôi phục đầu vào trước lần thay gần nhất (Ctrl+Z)")).clicked() {
+                // Always there, so the buttons after it do not jump when it becomes possible.
+                if tool_btn(ui, p, "history", names[4], labels, t("Khôi phục đầu vào trước lần thay gần nhất (Ctrl+Z)"), self.undo_input.is_none().then_some(t("Không có gì để hoàn tác"))) {
                     self.undo_input(&ctx);
                 }
                 kit::tb_sep(ui, p);
-                let busy = self.files.is_some();
-                if ui.add_enabled_ui(!busy, |ui| kit::btn(ui, p, "folder", t("Mở tệp…"))).inner.on_hover_text(t("Mở tệp vào ô đầu vào, hoặc kéo thả tệp vào cửa sổ; chế độ theo đuôi tệp (Ctrl+O)")).on_disabled_hover_text(t("Đang mở hoặc lưu một tệp")).clicked() {
+                let busy = self.files.is_some().then_some(t("Đang mở hoặc lưu một tệp"));
+                if tool_btn(ui, p, "folder", names[5], labels, t("Mở tệp vào ô đầu vào, hoặc kéo thả tệp vào cửa sổ; chế độ theo đuôi tệp (Ctrl+O)"), busy) {
                     self.open_file(&ctx, None);
                 }
-                if ui.add_enabled_ui(!busy && has_out, |ui| kit::btn(ui, p, "save", t("Lưu kết quả…"))).inner.on_hover_text(t("Lưu kết quả ra tệp (Ctrl+S)")).on_disabled_hover_text(if busy { t("Đang mở hoặc lưu một tệp") } else { t("Chưa có kết quả để lưu") }).clicked() {
+                if tool_btn(ui, p, "save", names[6], labels, t("Lưu kết quả ra tệp (Ctrl+S)"), busy.or((!has_out).then_some(t("Chưa có kết quả để lưu")))) {
                     self.save_file(&ctx);
                 }
                 let wrap_tip = if self.opts.wrap { t("Bỏ ngắt dòng (Alt+Z)") } else { t("Ngắt dòng dài theo bề rộng khung (Alt+Z)") };
@@ -4587,7 +4816,7 @@ impl State {
                 }
                 kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
                     ui.label(RichText::new(t("Phím tắt")).strong());
-                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay")), ("Alt+Z", t("Ngắt dòng"))] {
+                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("F7 / Shift+F7", t("Thay đổi kế tiếp / trước")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay")), ("Alt+Z", t("Ngắt dòng"))] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).monospace().color(p.accent));
                             ui.label(what);
@@ -4601,14 +4830,12 @@ impl State {
     }
 
     fn indent_seg(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.label(RichText::new(t("Thụt lề")).size(12.0).color(p.fg2)).on_hover_text(t("Mỗi chế độ nhớ độ thụt lề riêng"));
-        kit::seg(ui, p, self.opts.indent_mut(), &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
+        named_seg(ui, p, t("Thụt lề"), t("Mỗi chế độ nhớ độ thụt lề riêng"), self.opts.indent_mut(), &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
     }
 
     /// "Pretty / minified" for the JSON a converter makes, then the indentation when pretty.
     fn json_out_opts(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        small(ui, p, "JSON");
-        kit::seg(ui, p, &mut self.opts.json_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+        named_seg(ui, p, "JSON", "", &mut self.opts.json_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
         if !self.opts.json_min {
             self.indent_seg(ui, p);
         }
@@ -4619,25 +4846,24 @@ impl State {
         match o.fmt {
             Fmt::Sql => {
                 kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::SqlServer, "SQL Server")]);
-                small(ui, p, t("Từ khóa"));
-                kit::seg(ui, p, &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
-                kit::seg(ui, p, &mut o.sql_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+                named_seg(ui, p, t("Từ khóa"), "", &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
+                kit::seg(ui, p, &mut o.sql_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
                 if !self.opts.sql_min {
                     self.indent_seg(ui, p);
                     ui.checkbox(&mut self.opts.one_col, t("Mỗi cột một dòng"));
                 } else {
-                    small(ui, p, t("Một dòng, bỏ chú thích (giữ gợi ý /*! */ và /*+ */)"));
+                    hint(ui, p, t("Một dòng, bỏ chú thích (giữ gợi ý /*! */ và /*+ */)"));
                 }
             }
             Fmt::Markup => {
                 kit::seg(ui, p, &mut o.markup, &[(Markup::Xml, "XML"), (Markup::Html, "HTML")]);
-                kit::seg(ui, p, &mut o.markup_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+                kit::seg(ui, p, &mut o.markup_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
                 if !self.opts.markup_min {
                     self.indent_seg(ui, p);
                 }
             }
             Fmt::Css => {
-                kit::seg(ui, p, &mut o.css_min, &[(false, t("Định dạng đẹp")), (true, t("Thu gọn"))]);
+                kit::seg(ui, p, &mut o.css_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
                 if !self.opts.css_min {
                     self.indent_seg(ui, p);
                 }
@@ -4648,10 +4874,9 @@ impl State {
                     self.json_out_opts(ui, p);
                 } else {
                     // YAML has no tabs: 2 or 4 spaces (a tab chosen for JSON reads as 2).
-                    ui.label(RichText::new(t("Thụt lề")).size(12.0).color(p.fg2)).on_hover_text(t("YAML chỉ thụt lề bằng dấu cách"));
                     let ind = self.opts.indent_mut();
                     let mut spaces = if *ind == Indent::Four { Indent::Four } else { Indent::Two };
-                    if kit::seg(ui, p, &mut spaces, &[(Indent::Two, "2"), (Indent::Four, "4")]) {
+                    if named_seg(ui, p, t("Thụt lề"), t("YAML chỉ thụt lề bằng dấu cách"), &mut spaces, &[(Indent::Two, "2"), (Indent::Four, "4")]) {
                         *ind = spaces;
                     }
                 }
@@ -4659,7 +4884,7 @@ impl State {
                 if self.opts.yaml_dir == Dir::B2A {
                     ui.checkbox(&mut self.opts.yaml_docs, t("Mảng → nhiều tài liệu (---)")).on_hover_text(t("Mỗi phần tử của mảng gốc thành một tài liệu YAML, ngăn bằng ---, như tệp manifest Kubernetes"));
                 } else {
-                    small(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích; nhiều tài liệu --- thành mảng"));
+                    hint(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích; nhiều tài liệu --- thành mảng"));
                 }
             }
             Fmt::Toml => {
@@ -4667,10 +4892,10 @@ impl State {
                 if self.opts.toml_dir == Dir::A2B {
                     self.json_out_opts(ui, p);
                     self.sort_check(ui);
-                    small(ui, p, t("Ngày giờ, inf và nan thành chuỗi"));
+                    hint(ui, p, t("Ngày giờ, inf và nan thành chuỗi"));
                 } else {
                     self.sort_check(ui);
-                    small(ui, p, t("JSON phải là đối tượng; TOML không có null"));
+                    hint(ui, p, t("JSON phải là đối tượng; TOML không có null"));
                 }
             }
             Fmt::Query => {
@@ -4678,7 +4903,7 @@ impl State {
                 if self.opts.qs_dir == Dir::A2B {
                     self.json_out_opts(ui, p);
                     self.sort_check(ui);
-                    small(ui, p, t("Nhận URL, query string, mỗi tham số một dòng hoặc multipart/form-data"));
+                    hint(ui, p, t("Nhận URL, query string, mỗi tham số một dòng hoặc multipart/form-data"));
                 } else {
                     ui.checkbox(&mut self.opts.qs_plus, t("Khoảng trắng thành +"));
                     self.sort_check(ui);
@@ -4692,8 +4917,8 @@ impl State {
         ui.checkbox(&mut self.opts.sort_keys, t("Sắp xếp khóa")).on_hover_text(t("Xếp khóa của mọi đối tượng theo thứ tự chữ cái (danh sách giữ nguyên thứ tự)"));
     }
 
-    fn panes(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let full = ui.available_rect_before_wrap();
+    fn panes(&mut self, ui: &mut egui::Ui, p: &Palette, page: egui::Rect) {
+        let full = egui::Rect::from_min_max(egui::pos2(page.left(), ui.available_rect_before_wrap().top()), page.max);
         let area = egui::Rect::from_min_max(full.min + egui::vec2(12.0, 10.0), full.max - egui::vec2(12.0, 12.0));
         if area.width() < 60.0 || area.height() < 60.0 {
             return;
@@ -4727,7 +4952,12 @@ impl State {
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.set_clip_rect(head.intersect(ui.clip_rect()));
         row.label(RichText::new(title).size(12.5).strong().color(p.fg));
-        kit::badge(&mut row, p, lang.name());
+        // Painted here at its own height: `kit::badge` is a frame, and a frame in a centred row
+        // stretches to the row's full 34 px.
+        let galley = row.fonts_mut(|f| f.layout_no_wrap(lang.name().to_string(), egui::FontId::proportional(11.0), p.fg2));
+        let (pill, _) = row.allocate_exact_size(egui::vec2(galley.size().x + 12.0, 18.0), egui::Sense::hover());
+        row.painter().rect_filled(pill, 9.0, p.bg3);
+        row.painter().galley(pill.center() - galley.size() / 2.0, galley, p.fg2);
         row.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
         egui::Rect::from_min_max(egui::pos2(rect.min.x + 1.0, head.bottom() + 1.0), rect.max - egui::vec2(1.0, 1.0))
     }
@@ -4736,15 +4966,15 @@ impl State {
         let (lines, chars) = self.in_counts.get(self.in_rev, &self.input);
         let file = self.file_name.clone();
         let body = Self::pane_frame(ui, p, rect, t("Đầu vào"), lang, |ui| {
-            ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự"))).size(11.5).color(p.fg3));
+            head_text(ui, &tf(format!("{lines} dòng · {chars} ký tự")), "", p.fg3);
             if let Some(name) = file {
-                let short = kit::elide(ui, &name, (ui.available_width() - 8.0).max(40.0), 11.5);
-                ui.label(RichText::new(short).size(11.5).color(p.fg2)).on_hover_text(name);
+                head_text(ui, &name, &name, p.fg2);
             }
         });
         let ctx = ui.ctx().clone();
         let id = egui::Id::NULL.with(INPUT_ID);
-        if let Some(idx) = self.goto.take() {
+        let goto = self.goto.take();
+        if let Some(idx) = goto {
             let mut st = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
             st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(idx))));
             egui::TextEdit::store_state(&ctx, id, st);
@@ -4753,26 +4983,36 @@ impl State {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         let font = egui::FontId::monospace(12.5);
         let (dark, fg) = (p.dark, p.fg);
+        // The field may change its text while it is being shown, before the revision is bumped:
+        // on a frame with any input but a moving pointer the cache compares the text itself.
+        let quiet = ctx.input(|i| i.events.iter().all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone | egui::Event::MouseWheel { .. })));
+        let rev = self.in_rev;
         let cache = &mut self.hl_in;
         let wrap = self.opts.wrap;
         let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
-            let mut job = cache.get(buf.as_str(), lang, dark, fg, &font);
+            let mut job = if quiet { cache.get_versioned(rev, buf.as_str(), lang, dark, fg, &font) } else { cache.get(buf.as_str(), lang, dark, fg, &font) };
             job.wrap.max_width = if wrap { wrap_w } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let size = inner.available_size();
         let was_blank = self.input.trim().is_empty();
         let resp = egui::ScrollArea::new([!wrap, true]).id_salt("tb-format-in").auto_shrink(false).show(&mut inner, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.input)
-                    .id(id)
-                    .code_editor()
-                    .frame(egui::Frame::NONE)
-                    .desired_width(f32::INFINITY)
-                    .min_size(size - egui::vec2(12.0, 12.0))
-                    .hint_text(t("Dán hoặc gõ mã vào đây…"))
-                    .layouter(&mut lay),
-            )
+            let out = egui::TextEdit::multiline(&mut self.input)
+                .id(id)
+                .code_editor()
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY)
+                .min_size(size - egui::vec2(12.0, 12.0))
+                .hint_text(t("Dán hoặc gõ mã vào đây…"))
+                .layouter(&mut lay)
+                .show(ui);
+            if let Some(idx) = goto {
+                // egui follows the cursor only when a key or the mouse moved it, so an error
+                // further down stayed out of sight.
+                let at = out.galley.pos_from_cursor(CCursor::new(idx)).translate(out.galley_pos.to_vec2());
+                ui.scroll_to_rect(at.expand2(egui::vec2(40.0, 0.0)), Some(egui::Align::Center));
+            }
+            out.response.response
         });
         if resp.inner.changed() {
             self.in_rev += 1;
@@ -4793,23 +5033,21 @@ impl State {
         let mut show_diff = self.show_diff;
         let title = if show_diff { t("Khác biệt") } else { t("Kết quả") };
         let body = Self::pane_frame(ui, p, rect, title, if show_diff { syntax::Lang::Diff } else { lang }, |ui| {
-            ui.add_enabled_ui(ok, |ui| {
-                if kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).on_disabled_hover_text(t("Chưa có kết quả để sao chép")).clicked() {
-                    copy = true;
-                }
-            });
+            if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", "")).on_hover_text(t("Sao chép kết quả (Ctrl+Shift+C)")).on_disabled_hover_text(t("Chưa có kết quả để sao chép")).clicked() {
+                copy = true;
+            }
             if kit::icon_btn_on(ui, p, "diff", t("Xem khác biệt giữa đầu vào và kết quả (Ctrl+D)"), show_diff).clicked() {
                 show_diff = !show_diff;
             }
             if pending {
-                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                kit::spinner(ui, 13.0, p.accent);
             } else if ok {
-                ui.label(RichText::new(tf(format!("{lines} dòng · {chars} ký tự · {ms:.1} ms"))).size(11.5).color(p.fg3));
+                head_text(ui, &tf(format!("{lines} dòng · {chars} ký tự · {ms:.1} ms")), "", p.fg3);
                 // How much smaller (or bigger) the output is than the input.
                 if let Some(pct) = size_delta_pct(in_bytes, out_bytes).filter(|&x| x != 0) {
                     let txt = format!("{}{}%", if pct < 0 { "−" } else { "+" }, pct.abs());
                     let col = if pct < 0 { crate::theme::readable(kit::GREEN, p.bg, p.fg, 4.5) } else { p.fg3 };
-                    ui.label(RichText::new(txt).size(11.5).color(col)).on_hover_text(tf(format!("Kích thước: {} → {}", crate::tb_json::human_bytes(in_bytes), crate::tb_json::human_bytes(out_bytes))));
+                    head_text(ui, &txt, &tf(format!("Kích thước: {} → {}", crate::tb_json::human_bytes(in_bytes), crate::tb_json::human_bytes(out_bytes))), col);
                 }
             }
         });
@@ -4820,13 +5058,25 @@ impl State {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         if self.input.trim().is_empty() {
             let mut load = false;
-            kit::empty_state(&mut inner, p, "braces", RichText::new(t("Chưa có gì để định dạng")).size(14.0).strong().color(p.fg), t("Dán mã vào ô đầu vào — kết quả hiện ngay tại đây."), |ui| {
-                if kit::btn(ui, p, "snippet", t("Nạp ví dụ")).clicked() {
-                    load = true;
-                }
-            });
+            let title = RichText::new(t("Chưa có gì để định dạng")).size(14.0).strong().color(p.fg);
+            let help = t("Dán mã vào ô đầu vào — kết quả hiện ngay tại đây.");
+            // The full empty state is about 220 px tall: in the stacked panes of a small window
+            // its text and button fell out of the card, so there the icon is left out.
+            if inner.available_height() >= 230.0 {
+                kit::empty_state(&mut inner, p, "braces", title, help, |ui| {
+                    load = kit::btn(ui, p, "snippet", t("Nạp ví dụ")).clicked();
+                });
+            } else {
+                inner.vertical_centered(|ui| {
+                    ui.add_space(((ui.available_height() - 88.0) / 2.0).max(0.0));
+                    ui.label(title);
+                    ui.label(RichText::new(help).color(p.fg2));
+                    ui.add_space(6.0);
+                    load = kit::btn(ui, p, "snippet", t("Nạp ví dụ")).clicked();
+                });
+            }
             if load {
-                self.replace_input(sample(&self.opts).to_string());
+                self.load_sample();
             }
             return;
         }
@@ -4864,6 +5114,12 @@ impl State {
             }
             inner.label(RichText::new(t("Kết quả lần trước:")).size(11.5).color(p.fg3));
         }
+        if self.pending && self.output.is_empty() {
+            if is_slow(&inner, self.pending_since) {
+                kit::loading(&mut inner, p, t("Đang định dạng…"));
+            }
+            return;
+        }
         let stale = self.error.is_some();
         if self.show_diff && !stale {
             self.diff_view(&mut inner, p);
@@ -4871,10 +5127,11 @@ impl State {
         }
         let font = egui::FontId::monospace(12.5);
         let (dark, fg, dim) = (p.dark, p.fg, p.fg3);
+        let rev = self.out_rev;
         let cache = &mut self.hl_out;
         let wrap = self.opts.wrap;
         let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_w: f32| {
-            let mut job = if stale { egui::text::LayoutJob::simple(buf.as_str().to_string(), font.clone(), dim, f32::INFINITY) } else { cache.get(buf.as_str(), lang, dark, fg, &font) };
+            let mut job = if stale { egui::text::LayoutJob::simple(buf.as_str().to_string(), font.clone(), dim, f32::INFINITY) } else { cache.get_versioned(rev, buf.as_str(), lang, dark, fg, &font) };
             job.wrap.max_width = if wrap { wrap_w } else { f32::INFINITY };
             ui.fonts_mut(|f| f.layout_job(job))
         };
@@ -4885,34 +5142,123 @@ impl State {
         });
     }
 
+    /// Takes in a finished comparison and starts one when the texts changed since the last: on a
+    /// thread, as two big texts with little in common take seconds. One runs at a time.
+    fn update_diff(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(job) = &self.diff_job {
+            match job.rx.try_recv() {
+                Ok(c) => {
+                    self.diff = Some(c);
+                    self.diff_at = None;
+                    self.diff_job = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.diff_failed = Some(job.key);
+                    self.diff_job = None;
+                }
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+        let key = (self.in_rev, self.out_rev);
+        // While a job runs the output is still that of an older input.
+        if self.pending || self.diff_failed == Some(key) || self.diff.as_ref().is_some_and(|d| d.key == key) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (a, b, c) = (self.input.clone(), self.output.clone(), ctx.clone());
+        let spawned = std::thread::Builder::new().name("tb-format-diff".into()).spawn(move || {
+            let made = std::panic::catch_unwind(|| {
+                let diff = crate::tb_diff::engine::diff_texts(&a, &b, Default::default());
+                let longest = diff.left.iter().chain(&diff.right).map(|l| diff_line_width(l)).max().unwrap_or(0);
+                Changes { key, diff, longest }
+            });
+            if let Ok(made) = made {
+                let _ = tx.send(made);
+            }
+            // Closed before the repaint, so a panic is seen then and not on some later frame.
+            drop(tx);
+            c.request_repaint();
+        });
+        match spawned {
+            Ok(_) => self.diff_job = Some(DiffJob { key, rx, since: ctx.input(|i| i.time) }),
+            Err(_) => self.diff_failed = Some(key),
+        }
+    }
+
+    /// Moves to the next / previous change of the diff.
+    fn go_change(&mut self, forward: bool) {
+        let Some(c) = &self.diff else { return };
+        self.diff_at = step_change(self.diff_at, c.diff.ublocks.len(), forward);
+        self.diff_scroll = self.diff_at.map(|i| c.diff.ublocks[i].start as usize);
+    }
+
     /// The input and the output as one unified diff: removed lines red, added lines green.
     fn diff_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        if self.diff.is_none() {
-            let d = crate::tb_diff::engine::diff_texts(&self.input, &self.output, Default::default());
-            let longest = d.left.iter().chain(d.right.iter()).map(|l| l.chars().count()).max().unwrap_or(0);
-            self.diff = Some((d, longest));
+        self.update_diff(&ui.ctx().clone());
+        if self.diff_failed == Some((self.in_rev, self.out_rev)) {
+            ui.label(RichText::new(t("Lỗi nội bộ của bộ định dạng")).color(crate::theme::readable(kit::RED, p.bg, p.fg, 4.5)));
+            return;
         }
-        let Some((d, longest)) = &self.diff else { return };
+        if self.diff.is_none() {
+            if self.diff_job.as_ref().is_some_and(|j| is_slow(ui, j.since)) {
+                kit::loading(ui, p, t("Đang so sánh…"));
+            }
+            return;
+        }
+        let (next, prev) = ui.input_mut(|i| {
+            // Shift+F7 first: F7 alone would match it too.
+            let prev = i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7);
+            (i.consume_key(egui::Modifiers::NONE, egui::Key::F7), prev)
+        });
+        if next || prev {
+            self.go_change(next);
+        }
+        let busy = self.diff_job.is_some();
+        let Some(Changes { diff: d, longest, .. }) = &self.diff else { return };
         if d.added == 0 && d.removed == 0 {
             kit::empty_state(ui, p, "ok", RichText::new(t("Không có khác biệt")).size(14.0).strong().color(p.fg), t("Đầu vào đã đúng như kết quả định dạng."), |_| {});
             return;
         }
+        let mut step = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("+{}", d.added)).size(12.0).strong().color(crate::theme::readable(kit::GREEN, p.bg, p.fg, 4.5)));
             ui.label(RichText::new(format!("−{}", d.removed)).size(12.0).strong().color(crate::theme::readable(kit::RED, p.bg, p.fg, 4.5)));
-            ui.label(RichText::new(tf(format!("{} thay đổi", d.ublocks.len()))).size(11.5).color(p.fg3));
+            let count = tf(format!("{} thay đổi", d.ublocks.len()));
+            let count = match self.diff_at {
+                Some(i) => format!("{}/{count}", i + 1),
+                None => count,
+            };
+            ui.label(RichText::new(count).size(11.5).color(p.fg3));
+            if kit::icon_btn(ui, p, "chevron-up", t("Thay đổi trước (Shift+F7)")).clicked() {
+                step = Some(false);
+            }
+            if kit::icon_btn(ui, p, "chevron-down", t("Thay đổi kế tiếp (F7)")).clicked() {
+                step = Some(true);
+            }
+            if busy {
+                kit::spinner(ui, 13.0, p.accent);
+            }
         });
         ui.add_space(4.0);
         let font = egui::FontId::monospace(12.5);
         let row_h = 18.0;
+        let current = self.diff_at.and_then(|i| d.ublocks.get(i)).cloned();
         let char_w = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let nums = (d.left.len().max(d.right.len()).max(1) as f32).log10().floor() + 1.0;
         let num_w = nums * char_w + 8.0;
         let gutter = num_w * 2.0 + char_w * 2.0 + 6.0;
         let width = (gutter + *longest as f32 * char_w + 12.0).max(ui.available_width());
         let (add_bg, del_bg) = (kit::GREEN.gamma_multiply(if p.dark { 0.2 } else { 0.16 }), kit::RED.gamma_multiply(if p.dark { 0.2 } else { 0.14 }));
-        egui::ScrollArea::both().id_salt("tb-format-diff").auto_shrink(false).show_rows(ui, row_h, d.ulines.len(), |ui, range| {
-            for u in &d.ulines[range] {
+        // The coloured rows of a change touch: the usual spacing striped it.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut area = egui::ScrollArea::both().id_salt("tb-format-diff").auto_shrink(false);
+        if let Some(line) = self.diff_scroll.take() {
+            // A few lines of context stay above the change.
+            area = area.vertical_scroll_offset(line.saturating_sub(3) as f32 * row_h);
+        }
+        area.show_rows(ui, row_h, d.ulines.len(), |ui, range| {
+            for (k, u) in range.clone().zip(&d.ulines[range]) {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::hover());
                 let painter = ui.painter();
                 let (bg, sign_c) = match u.sign {
@@ -4922,6 +5268,11 @@ impl State {
                 };
                 if bg != egui::Color32::TRANSPARENT {
                     painter.rect_filled(rect, 0.0, bg);
+                }
+                if current.as_ref().is_some_and(|c| c.contains(&(k as u32))) {
+                    // The change F7 is on: a bar at the visible left edge.
+                    let x = ui.clip_rect().left().max(rect.left());
+                    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + 3.0, rect.bottom())), 0.0, p.accent);
                 }
                 let y = rect.center().y;
                 let num = |n: Option<u32>| n.map(|n| (n + 1).to_string()).unwrap_or_default();
@@ -4935,10 +5286,14 @@ impl State {
                     _ => None,
                 };
                 if let Some(line) = line {
-                    painter.text(egui::pos2(rect.left() + gutter, y), egui::Align2::LEFT_CENTER, line.replace('\t', "    "), font.clone(), p.fg);
+                    painter.text(egui::pos2(rect.left() + gutter, y), egui::Align2::LEFT_CENTER, diff_line(line), font.clone(), p.fg);
                 }
             }
         });
+        if let Some(forward) = step {
+            self.go_change(forward);
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -5747,5 +6102,76 @@ a: 1"), Some("YAML → JSON"));
         // 20 MB of short lines.
         let big = "select 1;\n".repeat(2 * 1024 * 1024);
         assert_eq!(text_stats(&big), (2 * 1024 * 1024, 20 * 1024 * 1024));
+    }
+
+    #[test]
+    fn windows_line_ends_come_back_on_save() {
+        assert!(has_windows_lines("a\r\nb\r\n"));
+        assert!(has_windows_lines("a\r\nb\n"));
+        assert!(!has_windows_lines("a\r\nb\nc\nd"));
+        assert!(!has_windows_lines("a\nb") && !has_windows_lines("") && !has_windows_lines("a\rb"));
+        assert_eq!(windows_lines("a\nb\r\nc"), "a\r\nb\r\nc");
+    }
+
+    #[test]
+    fn diff_lines_expand_tabs_and_are_cut() {
+        assert_eq!(diff_line("\ta"), "    a");
+        assert_eq!(diff_line_width("\ta"), 5);
+        let long = "é".repeat(DIFF_LINE_MAX + 5);
+        assert_eq!(diff_line(&long).chars().count(), DIFF_LINE_MAX + 1);
+        assert!(diff_line(&long).ends_with('…'));
+        let tabs = "\t".repeat(DIFF_LINE_MAX + 5);
+        for s in ["", "x", "a\tb", &long, &tabs] {
+            assert_eq!(diff_line_width(s), diff_line(s).chars().count());
+        }
+    }
+
+    #[test]
+    fn changes_are_stepped_through_in_a_ring() {
+        assert_eq!(step_change(None, 0, true), None);
+        assert_eq!(step_change(None, 3, true), Some(0));
+        assert_eq!(step_change(None, 3, false), Some(2));
+        assert_eq!(step_change(Some(2), 3, true), Some(0));
+        assert_eq!(step_change(Some(0), 3, false), Some(2));
+        // A change number left from a longer diff starts over.
+        assert_eq!(step_change(Some(9), 3, true), Some(0));
+    }
+
+    #[test]
+    fn toolbar_drops_labels_before_it_takes_a_second_row() {
+        assert_eq!(tools_fit(1600.0, 500.0, 900.0, 500.0), (true, true));
+        assert_eq!(tools_fit(1076.0, 500.0, 900.0, 500.0), (false, true));
+        assert_eq!(tools_fit(1000.0, 500.0, 900.0, 500.0), (true, false));
+        assert_eq!(tools_fit(560.0, 500.0, 900.0, 500.0), (false, false));
+    }
+
+    #[test]
+    fn undo_brings_back_the_mode_but_keeps_the_settings() {
+        let old = Opts { fmt: Fmt::Yaml, ..Opts::default() };
+        let mut now = Opts { yaml_dir: Dir::B2A, sort_keys: true, ..old };
+        now.indents[Fmt::Yaml.idx()] = Indent::Four;
+        let back = now.with_mode_of(&old);
+        assert_eq!((back.fmt, back.yaml_dir), (Fmt::Yaml, Dir::A2B));
+        assert!(back.sort_keys);
+        assert_eq!(back.indent(), Indent::Four);
+    }
+
+    #[test]
+    fn sql_minus_signs_never_become_a_comment() {
+        assert_eq!(sql("select - -1, a - -b, 1 - - 2"), "SELECT\n  - -1,\n  a - -b,\n  1 - -2\n");
+        // MySQL: no space after "--" inside an expression is two signs, not a comment.
+        assert_eq!(sql("select 5--1, a--(b)"), "SELECT\n  5 - -1,\n  a - -(b)\n");
+        assert_eq!(sql_minify("select 5--1, 2", &SqlOpts { dialect: Dialect::MySql, case: KwCase::Upper, indent: Indent::Two, one_col: true }).unwrap(), "SELECT 5 - - 1,2\n");
+        assert_eq!(sql_d("select 5--1", Dialect::Postgres).unwrap(), "SELECT\n  5 --1\n");
+        assert_eq!(sql("select a --note\nfrom t"), "SELECT\n  a --note\nFROM t\n");
+    }
+
+    #[test]
+    fn sql_block_comments_before_an_item_stay_on_its_line() {
+        let out = sql("select /* c */ a, b from t");
+        assert_eq!(out, "SELECT\n  /* c */ a,\n  b\nFROM t\n");
+        assert_eq!(sql(&out), out);
+        // Alone on its line it stays alone.
+        assert_eq!(sql("select\n/* c */\na"), "SELECT\n  /* c */\n  a\n");
     }
 }
