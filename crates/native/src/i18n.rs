@@ -8294,6 +8294,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Gõ tên tệp .exe của ứng dụng trước.", "Type the app's .exe name first."),
             ("Gõ phím thô theo kiểu gõ đang chọn (Telex hoặc VNI): kết quả hiện ngay, gồm cả gõ tắt — không cần bộ gõ chạy.", "Type raw keys in the chosen input method (Telex or VNI): the result shows at once, abbreviations included — the input method need not be running."),
             ("Sửa trong ô nhiều dòng (chữ ký, địa chỉ…). Mỗi chỗ xuống dòng được gõ bằng phím Enter: ứng dụng chat có thể gửi tin ngay.", "Edit in a box of several lines (signature, address…). Each line break is typed with the Enter key: a chat app may send the message at once."),
+            ("Không có gì để làm lại", "Nothing to redo"),
+            ("Chọn một dòng trong cây trước", "Select a row in the tree first"),
+            ("Thả tệp JSON (hoặc CSV) để mở", "Drop a JSON (or CSV) file to open it"),
         ])
     })
 }
