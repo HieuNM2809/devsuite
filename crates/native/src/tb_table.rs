@@ -4182,8 +4182,7 @@ impl State {
                     egui::TextEdit::multiline(&mut self.src)
                         .font(FontId::monospace(12.5))
                         .code_editor()
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::symmetric(10, 8))
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)))
                         .desired_width(f32::INFINITY)
                         .min_size(Vec2::new(size.x - 4.0, size.y - 6.0))
                         .hint_text(t("Dán CSV hoặc TSV vào đây rồi bấm “Nạp vào bảng” (Ctrl+Enter)…")),
@@ -4734,8 +4733,7 @@ impl State {
                     egui::TextEdit::multiline(&mut shown)
                         .font(FontId::monospace(12.5))
                         .code_editor()
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::symmetric(10, 8))
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)))
                         .desired_width(f32::INFINITY)
                         .min_size(Vec2::new(size.x - 4.0, size.y - 6.0)),
                 );
