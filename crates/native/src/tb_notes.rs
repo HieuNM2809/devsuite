@@ -29,6 +29,18 @@ use std::sync::{Arc, Mutex};
 const SAVE_DELAY: f64 = 0.6;
 /// Below this width the notes view shows either the list or the editor, not both.
 const NARROW: f32 = 560.0;
+/// The height of the status bar.
+const STATUS_H: f32 = 24.0;
+
+/// The fields of a note have ids of their own: with one id for every note, Ctrl+Z after switching
+/// notes put the text of the note left behind into the open one.
+fn title_id(note: u64) -> egui::Id {
+    egui::Id::NULL.with(("tb-notes-title", note))
+}
+
+fn body_id(note: u64) -> egui::Id {
+    egui::Id::NULL.with(("tb-notes-body", note))
+}
 
 // ------------------------------------------------------------------ data
 
@@ -421,6 +433,64 @@ pub(crate) fn undo_bar(ctx: &egui::Context, p: &Palette, area: egui::Rect, key: 
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((*until - now).max(0.05)));
     }
     act
+}
+
+// ------------------------------------------------------------------ shared widgets
+
+/// Cuts text with "…" to `width` as drawn in the semibold face: `kit::elide` measures the regular
+/// one, which is narrower, so a long bold title ran up to whatever comes after it.
+pub(crate) fn elide_semibold(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
+    let font = egui::FontId::new(size, crate::theme::semibold());
+    kit::elide_with(text, width, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x))
+}
+
+/// A frameless 30 px title field. While it has no focus a title too long for it ends in "…" (the
+/// whole title on hover) instead of being cut through a letter.
+pub(crate) fn title_edit(ui: &mut egui::Ui, p: &Palette, id: egui::Id, text: &mut String, size: f32, width: f32) -> egui::Response {
+    let focused = ui.memory(|m| m.has_focus(id));
+    let font = egui::FontId::new(size, crate::theme::semibold());
+    let full = text.clone();
+    let mut cut = false;
+    let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(buf.as_str().to_string(), font.clone(), p.fg);
+        if !focused {
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        }
+        let g = ui.fonts_mut(|f| f.layout_job(job));
+        cut = g.elided;
+        g
+    };
+    let te = egui::TextEdit::singleline(text)
+        .id(id)
+        .hint_text(t("Tiêu đề"))
+        .font(font.clone())
+        .frame(egui::Frame::NONE)
+        .desired_width(width)
+        .min_size(egui::vec2(0.0, 30.0))
+        .align(egui::Align2::LEFT_CENTER)
+        .layouter(&mut lay);
+    let r = ui.add(te);
+    if cut { r.on_hover_text(full) } else { r }
+}
+
+/// How many chips of these `widths` fit in `rows` rows `width` wide, the first one at x `start`.
+/// When not all do, room for a closing "+N" chip `more` wide is kept.
+pub(crate) fn chips_that_fit(widths: &[f32], start: f32, width: f32, gap: f32, rows: usize, more: f32) -> usize {
+    let fits = |n: usize, tail: Option<f32>| {
+        let (mut x, mut row) = (start, 1);
+        for w in widths[..n].iter().copied().chain(tail) {
+            if x > 0.0 && x + w > width {
+                row += 1;
+                x = 0.0;
+            }
+            x += w + gap;
+        }
+        row <= rows
+    };
+    if fits(widths.len(), None) {
+        return widths.len();
+    }
+    (0..widths.len()).take_while(|&n| fits(n, Some(more))).last().unwrap_or(0)
 }
 
 // ------------------------------------------------------------------ text helpers
@@ -1108,9 +1178,8 @@ pub fn body_edit(body: &str, sel: (usize, usize), key: BodyKey) -> Option<crate:
 
 /// Enter in a list and Ctrl+B / Ctrl+I while the body has the focus, done before the field sees
 /// the key. Returns whether the body changed.
-fn body_keys(ctx: &egui::Context, body: &mut String) -> bool {
+fn body_keys(ctx: &egui::Context, id: egui::Id, body: &mut String) -> bool {
     use egui::{Key, KeyboardShortcut, Modifiers};
-    let id = egui::Id::NULL.with("tb-notes-body");
     if !ctx.memory(|m| m.has_focus(id)) {
         return false;
     }
@@ -1317,10 +1386,27 @@ fn arrow_btn(ui: &mut egui::Ui, p: &Palette, up: bool, enabled: bool, tip: &str)
     if enabled { resp.on_hover_text(tip) } else { resp }
 }
 
+/// How many checkboxes of a note are ticked, and how many there are (those in code do not count).
+pub fn checklist(body: &str) -> (usize, usize) {
+    // Parsed only when there can be one: this runs on every frame.
+    if !body.contains("[ ]") && !body.contains("[x]") && !body.contains("[X]") {
+        return (0, 0);
+    }
+    parse_md(body).iter().fold((0, 0), |(d, n), b| match b {
+        Blk::Item(_, Marker::Task(done, _), _) => (d + usize::from(*done), n + 1),
+        _ => (d, n),
+    })
+}
+
+/// The width of a `chip`.
+fn chip_width(ui: &egui::Ui, text: &str) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), Color32::WHITE).size().x) + 16.0
+}
+
 /// A small rounded chip (priority, due date). Returns its response.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str) -> egui::Response {
     let font = egui::FontId::proportional(11.5);
-    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), fg).size().x) + 16.0;
+    let w = chip_width(ui, text);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::click());
     let (h, _) = kit::anim(ui, &resp);
     let fill = kit::mix(fg.gamma_multiply(if p.dark { 0.18 } else { 0.11 }), fg.gamma_multiply(0.26), h);
@@ -1361,6 +1447,8 @@ pub struct State {
     search: String,
     /// Only notes with this tag are listed.
     tag_filter: Option<String>,
+    /// Every tag chip is shown, not only the first two rows.
+    all_tags: bool,
     /// The "+ thẻ" field of the open note.
     tag_input: String,
     focus_search: bool,
@@ -1405,6 +1493,7 @@ impl Default for State {
             rendered: false,
             search: String::new(),
             tag_filter: None,
+            all_tags: false,
             tag_input: String::new(),
             focus_search: false,
             focus_title: false,
@@ -1477,6 +1566,15 @@ impl State {
             }
         }
         self.sel = self.sorted_notes().first().copied();
+        // Screenshot runs can open the other views.
+        if no_write() {
+            match std::env::var("DEVSUITE_NATIVE_NOTES_VIEW").as_deref() {
+                Ok("todo") => self.view = View::Todo,
+                Ok("trash") => self.view = View::Trash,
+                Ok("read") => self.rendered = true,
+                _ => {}
+            }
+        }
     }
 
     /// Marks the data changed: it is written after a short pause.
@@ -1756,7 +1854,7 @@ impl State {
     /// now point at the new title (like Obsidian), unless another note still has the old title.
     fn finish_rename(&mut self, ctx: &egui::Context) {
         let Some((id, _)) = &self.rename_from else { return };
-        let title_focused = ctx.memory(|m| m.has_focus(egui::Id::NULL.with("tb-notes-title")));
+        let title_focused = ctx.memory(|m| m.has_focus(title_id(*id)));
         if title_focused && self.sel == Some(*id) && self.view == View::Notes {
             return;
         }
@@ -1785,18 +1883,25 @@ impl State {
         self.finish_rename(&ctx);
         self.shortcuts(ui);
 
+        let gap_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // 30 px controls from the start: a 26 px row put each taller widget lower than the last.
+            ui.spacing_mut().interact_size.y = 30.0;
             self.toolbar(ui, p);
         });
-        let y = ui.cursor().top();
+        // The strips touch: the style's row gap let the page show through as white bands.
+        let y = ui.cursor().top() + 0.5;
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        ui.add_space(1.0);
 
-        let status_h = 22.0;
+        let status_h = STATUS_H;
         let body = ui.available_rect_before_wrap();
         let body = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, (body.max.y - status_h).max(body.min.y)));
         ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             ui.set_clip_rect(body.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.y = gap_y;
             match self.view {
                 View::Notes => self.notes_ui(ui, p, body),
                 View::Todo => self.todo_ui(ui, p),
@@ -1922,9 +2027,11 @@ impl State {
         } else {
             String::new()
         };
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        let y = ui.cursor().top() + 0.5;
+        // `STATUS_H` less the bar's padding; the default 26 px row ran below the window.
+        ui.spacing_mut().interact_size.y = STATUS_H - 6.0;
         kit::status_bar(ui, p, &left, &[right]);
+        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
     }
 
     fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -1993,23 +2100,25 @@ impl State {
             if self.narrow_editor && self.note_idx(self.sel).is_some() {
                 self.editor_ui(ui, p, true);
             } else {
-                self.list_ui(ui, p, body.width());
+                self.list_ui(ui, p, body.width(), true);
             }
             return;
         }
         let list_w = (body.width() * 0.32).clamp(220.0, 320.0);
         let left = egui::Rect::from_min_size(body.min, egui::vec2(list_w, body.height()));
         let right = egui::Rect::from_min_max(egui::pos2(left.right() + 1.0, body.top()), body.max);
-        ui.painter().rect_filled(left, 0.0, p.bg2);
+        ui.painter().rect_filled(left, 0.0, p.panel);
         ui.painter().vline(left.right(), body.y_range(), Stroke::new(1.0, p.border));
         ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             ui.set_clip_rect(left);
-            self.list_ui(ui, p, list_w);
+            self.list_ui(ui, p, list_w, false);
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             ui.set_clip_rect(right);
             if self.note_idx(self.sel).is_some() {
                 self.editor_ui(ui, p, false);
+            } else if self.data.notes.is_empty() {
+                self.no_notes_ui(ui, p);
             } else {
                 let mut add = false;
                 kit::empty_state(ui, p, "edit", t("Chưa chọn ghi chú"), t("Chọn một ghi chú bên trái hoặc tạo ghi chú mới (Ctrl+N)."), |ui| {
@@ -2023,10 +2132,23 @@ impl State {
         });
     }
 
-    fn list_ui(&mut self, ui: &mut egui::Ui, p: &Palette, width: f32) {
+    /// The empty state of a library without notes.
+    fn no_notes_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut add = false;
+        kit::empty_state(ui, p, "edit", t("Chưa có ghi chú"), t("Ghi lại ý tưởng, đoạn lệnh hay việc cần nhớ. Hỗ trợ Markdown."), |ui| {
+            add = kit::primary_btn(ui, p, "plus", t("Ghi chú mới")).clicked();
+        });
+        if add {
+            let ctx = ui.ctx().clone();
+            self.new_note(&ctx);
+        }
+    }
+
+    fn list_ui(&mut self, ui: &mut egui::Ui, p: &Palette, width: f32, narrow: bool) {
         let ctx = ui.ctx().clone();
         egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 6 }).show(ui, |ui| {
             ui.set_width(width - 16.0);
+            ui.spacing_mut().interact_size.y = 30.0;
             let id = egui::Id::NULL.with("tb-notes-search");
             let r = ui
                 .horizontal(|ui| {
@@ -2085,8 +2207,16 @@ impl State {
                 ui.set_width(width - 16.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    for (tg, n) in tags.iter().take(24) {
+                    // Two rows of tags; the rest behind a "+N" chip, so the list keeps its room.
+                    let widths: Vec<f32> = tags.iter().map(|(tg, n)| chip_width(ui, &format!("#{tg} {n}"))).collect();
+                    let more = chip_width(ui, &format!("+{}", tags.len()));
+                    let fit = chips_that_fit(&widths, 0.0, width - 16.0, 4.0, 2, more);
+                    for (k, (tg, n)) in tags.iter().enumerate() {
                         let on = self.tag_filter.as_ref().is_some_and(|f| f.to_lowercase() == tg.to_lowercase());
+                        // The tag in use always shows.
+                        if k >= fit && !self.all_tags && !on {
+                            continue;
+                        }
                         let fg = if on { p.accent } else { p.fg2 };
                         let r = chip(ui, p, &format!("#{tg} {n}"), fg, if on { t("Bỏ lọc theo thẻ") } else { t("Chỉ hiện ghi chú có thẻ này") });
                         if on {
@@ -2094,6 +2224,12 @@ impl State {
                         }
                         if r.clicked() {
                             self.tag_filter = if on { None } else { Some(tg.clone()) };
+                        }
+                    }
+                    if fit < tags.len() {
+                        let (text, tip) = if self.all_tags { (t("Thu gọn").to_string(), t("Chỉ hiện các thẻ dùng nhiều nhất")) } else { (format!("+{}", tags.len() - fit), t("Hiện tất cả thẻ")) };
+                        if chip(ui, p, &text, p.accent, tip).clicked() {
+                            self.all_tags ^= true;
                         }
                     }
                 });
@@ -2106,12 +2242,14 @@ impl State {
             .filter(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search) && tag_filter.as_ref().is_none_or(|f| has_tag(&self.data.notes[i], f))))
             .collect();
         if self.data.notes.is_empty() {
-            let mut add = false;
-            kit::empty_state(ui, p, "edit", t("Chưa có ghi chú"), t("Ghi lại ý tưởng, đoạn lệnh hay việc cần nhớ. Hỗ trợ Markdown."), |ui| {
-                add = kit::btn(ui, p, "plus", t("Ghi chú mới")).clicked();
-            });
-            if add {
-                self.new_note(&ctx);
+            if narrow {
+                self.no_notes_ui(ui, p);
+            } else {
+                // The pane beside the list holds the whole empty state; one button is enough.
+                ui.vertical_centered(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new(t("Chưa có ghi chú")).size(12.0).color(p.fg3));
+                });
             }
             return;
         }
@@ -2153,7 +2291,9 @@ impl State {
                 let stamp = when(if self.data.sort == NoteSort::Created { n.created } else { n.updated }, now);
                 let sw = ui.fonts_mut(|f| f.layout_no_wrap(stamp.clone(), egui::FontId::proportional(11.0), p.fg3).size().x);
                 ui.painter().text(egui::pos2(right, row.top() + 14.0), egui::Align2::RIGHT_CENTER, &stamp, egui::FontId::proportional(11.0), p.fg3);
-                let title = kit::elide(ui, &display_title(n), (right - sw - 8.0 - x).max(0.0), 13.0);
+                let full = display_title(n);
+                let title = elide_semibold(ui, &full, (right - sw - 10.0 - x).max(0.0), 13.0);
+                let cut = title != full;
                 let tcol = if n.title.trim().is_empty() && n.body.trim().is_empty() { p.fg3 } else { p.fg };
                 ui.painter().text(egui::pos2(x, row.top() + 14.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), tcol);
                 let mut sx = row.right() - 8.0;
@@ -2178,6 +2318,7 @@ impl State {
                     pick = Some(id);
                 }
                 let pinned = n.pinned;
+                let resp = if cut { resp.on_hover_text(full) } else { resp };
                 resp.context_menu(|ui| {
                     if ui.button(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked() {
                         action = Some((id, 0));
@@ -2211,6 +2352,54 @@ impl State {
         }
     }
 
+    /// The open note's buttons, right to left. Returns whether the note changed.
+    fn note_actions(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize, delete: &mut bool) -> bool {
+        let ctx = ui.ctx().clone();
+        let mut changed = false;
+        if kit::icon_btn(ui, p, "trash", t("Chuyển vào Thùng rác")).clicked() {
+            *delete = true;
+        }
+        if kit::icon_btn(ui, p, "save", t("Xuất ra tệp .md… (Ctrl+Shift+S)")).clicked() {
+            export_note(&ctx, &self.data.notes[idx]);
+        }
+        if kit::icon_btn(ui, p, "copy", t("Chép nội dung Markdown")).clicked() {
+            ctx.copy_text(note_markdown(&self.data.notes[idx]));
+            kit::toast(&ctx, kit::Kind::Ok, t("Đã chép ghi chú"));
+        }
+        let pinned = self.data.notes[idx].pinned;
+        if kit::icon_btn_on(ui, p, "pin", if pinned { t("Bỏ ghim (Ctrl+Shift+P)") } else { t("Ghim lên đầu (Ctrl+Shift+P)") }, pinned).clicked() {
+            self.data.notes[idx].pinned ^= true;
+            changed = true;
+        }
+        let mut r = self.rendered;
+        if kit::seg(ui, p, &mut r, &[(false, t("Soạn")), (true, t("Xem"))]) {
+            self.rendered = r;
+        }
+        changed
+    }
+
+    /// The open note's title field, as wide as the room left. Returns whether it changed.
+    fn title_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize) -> bool {
+        let note_id = self.data.notes[idx].id;
+        let shown_before = display_title(&self.data.notes[idx]);
+        let width = (ui.available_width() - 4.0).max(40.0);
+        let r = title_edit(ui, p, title_id(note_id), &mut self.data.notes[idx].title, 17.0, width);
+        if self.focus_title {
+            self.focus_title = false;
+            r.request_focus();
+        }
+        // Remember the title before editing, to update [[links]] afterwards.
+        if r.has_focus() && self.rename_from.as_ref().map(|x| x.0) != Some(note_id) {
+            self.rename_from = Some((note_id, shown_before));
+        }
+        // Enter in the title moves on to the body.
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.rendered = false;
+            ui.memory_mut(|m| m.request_focus(body_id(note_id)));
+        }
+        r.changed()
+    }
+
     fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette, narrow: bool) {
         let ctx = ui.ctx().clone();
         let Some(idx) = self.note_idx(self.sel) else { return };
@@ -2222,65 +2411,44 @@ impl State {
         // Header: back (narrow), title, view switch, pin, copy, delete.
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 4 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
+            let n = &self.data.notes[idx];
+            let now = now_ms();
+            let mut info = tf(format!("Sửa lúc {} · tạo lúc {} · {} từ", when(n.updated, now), when(n.created, now), word_count(&n.body)));
+            let (done, total) = checklist(&n.body);
+            if total > 0 {
+                info = format!("{info} · {}", tf(format!("{}/{} mục đã xong", done, total)));
+            }
+            let info = RichText::new(info).size(11.0).color(p.fg3);
+            // In a small pane the buttons left the title a few letters: they go to the line below.
+            let compact = ui.available_width() < 520.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if narrow && kit::icon_btn(ui, p, "chevron-left", t("Danh sách ghi chú")).clicked() {
                     self.narrow_editor = false;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::icon_btn(ui, p, "trash", t("Chuyển vào Thùng rác")).clicked() {
-                        delete = true;
-                    }
-                    if kit::icon_btn(ui, p, "save", t("Xuất ra tệp .md… (Ctrl+Shift+S)")).clicked() {
-                        export_note(&ctx, &self.data.notes[idx]);
-                    }
-                    if kit::icon_btn(ui, p, "copy", t("Chép nội dung Markdown")).clicked() {
-                        ctx.copy_text(note_markdown(&self.data.notes[idx]));
-                        kit::toast(&ctx, kit::Kind::Ok, t("Đã chép ghi chú"));
-                    }
-                    let pinned = self.data.notes[idx].pinned;
-                    if kit::icon_btn_on(ui, p, "pin", if pinned { t("Bỏ ghim (Ctrl+Shift+P)") } else { t("Ghim lên đầu (Ctrl+Shift+P)") }, pinned).clicked() {
-                        self.data.notes[idx].pinned ^= true;
-                        changed = true;
-                    }
-                    let mut r = self.rendered;
-                    if kit::seg(ui, p, &mut r, &[(false, t("Soạn")), (true, t("Xem"))]) {
-                        self.rendered = r;
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let note_id = self.data.notes[idx].id;
-                        let shown_before = display_title(&self.data.notes[idx]);
-                        let te = egui::TextEdit::singleline(&mut self.data.notes[idx].title)
-                            .id(egui::Id::NULL.with("tb-notes-title"))
-                            .hint_text(t("Tiêu đề"))
-                            .font(egui::FontId::new(17.0, crate::theme::semibold()))
-                            .frame(egui::Frame::NONE)
-                            .desired_width(ui.available_width())
-                            .min_size(egui::vec2(0.0, 30.0))
-                            .align(egui::Align2::LEFT_CENTER);
-                        let r = ui.add(te);
-                        if self.focus_title {
-                            self.focus_title = false;
-                            r.request_focus();
-                        }
-                        if r.changed() {
-                            changed = true;
-                        }
-                        // Remember the title before editing, to update [[links]] afterwards.
-                        if r.has_focus() && self.rename_from.as_ref().map(|x| x.0) != Some(note_id) {
-                            self.rename_from = Some((note_id, shown_before));
-                        }
-                        // Enter in the title moves on to the body.
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.rendered = false;
-                            ui.memory_mut(|m| m.request_focus(egui::Id::NULL.with("tb-notes-body")));
-                        }
+                if compact {
+                    changed |= self.title_ui(ui, p, idx);
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= self.note_actions(ui, p, idx, &mut delete);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| changed |= self.title_ui(ui, p, idx));
+                    });
+                }
+            });
+            if compact {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        changed |= self.note_actions(ui, p, idx, &mut delete);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(info).truncate()));
                     });
                 });
-            });
-            let n = &self.data.notes[idx];
-            let now = now_ms();
-            ui.label(RichText::new(tf(format!("Sửa lúc {} · tạo lúc {} · {} từ", when(n.updated, now), when(n.created, now), word_count(&n.body)))).size(11.0).color(p.fg3));
+            } else {
+                ui.label(info);
+            }
+            // The chip rows below are lower than the buttons.
+            ui.spacing_mut().interact_size.y = 24.0;
             // Tags: chips with a × and a field to add more.
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -2354,7 +2522,8 @@ impl State {
             }
             open_link = lk.open;
         } else {
-            if body_keys(&ctx, &mut self.data.notes[idx].body) {
+            let bid = body_id(self.data.notes[idx].id);
+            if body_keys(&ctx, bid, &mut self.data.notes[idx].body) {
                 changed = true;
             }
             egui::ScrollArea::vertical().id_salt(("tb-notes-edit", self.sel)).auto_shrink([false; 2]).show(ui, |ui| {
@@ -2362,7 +2531,7 @@ impl State {
                     let h = ui.available_height().max(120.0);
                     let r = ui.add(
                         egui::TextEdit::multiline(&mut self.data.notes[idx].body)
-                            .id(egui::Id::NULL.with("tb-notes-body"))
+                            .id(bid)
                             .font(egui::FontId::monospace(13.0))
                             .frame(egui::Frame::NONE)
                             .hint_text(t("Viết bằng Markdown: # tiêu đề, - danh sách, - [ ] việc, **đậm**, *nghiêng*, `mã`, [liên kết](https://…), [[ghi chú khác]]"))
@@ -2414,6 +2583,7 @@ impl State {
         let today = today();
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 10, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal(|ui| {
                 // The "Thêm" button's own width (as kit::btn sizes it), so it is never clipped.
                 let bw = ui.fonts_mut(|f| f.layout_no_wrap(t("Thêm").to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
@@ -2572,9 +2742,9 @@ impl State {
                                     let c = if task.done {
                                         p.fg3
                                     } else if d < today {
-                                        kit::RED
+                                        kit::bad_text(p)
                                     } else if d == today {
-                                        Color32::from_rgb(0xd9, 0x8a, 0x1c)
+                                        kit::warn_text(p)
                                     } else {
                                         p.fg2
                                     };
@@ -2589,7 +2759,7 @@ impl State {
                             }
                         }
                         let pc = match task.prio {
-                            Prio::High => kit::RED,
+                            Prio::High => kit::bad_text(p),
                             Prio::Normal => p.accent,
                             Prio::Low => p.fg3,
                         };
@@ -2704,7 +2874,7 @@ impl State {
                         Trashed::Note(n) => ("file", t("Ghi chú"), display_title(n)),
                         Trashed::Task(x) => ("check", t("Việc"), x.text.clone()),
                     };
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::hover());
                     if ui.rect_contains_pointer(rect) {
                         ui.painter().rect_filled(rect, 7.0, p.bg2);
                     }
@@ -3164,6 +3334,25 @@ mod tests {
         assert_eq!((d.id, d.created, d.updated, d.pinned), (9, 123, 123, false));
         assert!(d.title.starts_with("Nhật ký") && d.title.len() > "Nhật ký".len());
         assert_eq!((d.body.as_str(), d.tags.clone()), (n.body.as_str(), n.tags.clone()));
+    }
+
+    #[test]
+    fn checklist_counts_ticked_boxes_outside_code() {
+        assert_eq!(checklist("no boxes [link](x)"), (0, 0));
+        assert_eq!(checklist("- [ ] a\n- [x] b\n- [X] c\n- d"), (2, 3));
+        assert_eq!(checklist("```\n- [x] code\n```\n\n- [ ] a"), (0, 1));
+    }
+
+    #[test]
+    fn chips_fill_whole_rows_and_leave_room_for_the_rest() {
+        // Three 30 px chips with 5 px gaps fill a 100 px row exactly.
+        assert_eq!(chips_that_fit(&[30.0; 6], 0.0, 100.0, 5.0, 2, 20.0), 6);
+        // A seventh does not fit in two rows: the last place goes to the "+N" chip.
+        assert_eq!(chips_that_fit(&[30.0; 7], 0.0, 100.0, 5.0, 2, 20.0), 5);
+        // The first row may start part way; a chip wider than a row still takes one.
+        assert_eq!(chips_that_fit(&[30.0; 2], 80.0, 100.0, 5.0, 1, 20.0), 0);
+        assert_eq!(chips_that_fit(&[300.0], 0.0, 100.0, 5.0, 1, 20.0), 1);
+        assert_eq!(chips_that_fit(&[], 0.0, 100.0, 5.0, 2, 20.0), 0);
     }
 
     #[test]

@@ -223,6 +223,13 @@ impl Placeholder {
     }
 }
 
+/// What a typed value is remembered under: a name is shared by every snippet (`${base}`), a tab
+/// stop number means something else in each one, so it goes with the snippet.
+fn remember_key(snippet: u64, p: &Placeholder) -> String {
+    // A name never holds a ':'.
+    if p.number().is_some() { format!("{snippet}:{}", p.name) } else { p.name.clone() }
+}
+
 enum Piece<'a> {
     Text(&'a str),
     Var(&'a str, &'a str),
@@ -486,6 +493,9 @@ pub fn mark_job(job: &mut egui::text::LayoutJob, ranges: &[std::ops::Range<usize
     job.sections = out;
 }
 
+/// The star of a favourite.
+const STAR: Color32 = Color32::from_rgb(0xe0, 0xa1, 0x1b);
+
 /// The search match colour (a soft yellow that reads in light and dark themes).
 fn match_bg(p: &Palette) -> Color32 {
     Color32::from_rgb(0xf2, 0xc9, 0x4c).gamma_multiply(if p.dark { 0.38 } else { 0.55 })
@@ -742,6 +752,8 @@ pub struct State {
     query: String,
     lang_filter: Option<String>,
     tag_filter: Vec<String>,
+    /// Every tag chip is shown, not only the first rows.
+    all_tags: bool,
     folder_filter: Option<String>,
     /// Only starred snippets are listed.
     fav_only: bool,
@@ -772,7 +784,7 @@ pub struct State {
     /// Highlight versions, by (snippet id, library rev).
     hl_ver: crate::tb_markdown::HlVersions<(u64, u64)>,
     fill: Option<FillForm>,
-    /// Values typed in fill forms this session, by placeholder name.
+    /// Values typed in fill forms this session, by `remember_key`.
     remembered: HashMap<String, String>,
     io: Option<mpsc::Receiver<Io>>,
     confirm_delete: Option<u64>,
@@ -793,6 +805,7 @@ impl Default for State {
             query: String::new(),
             lang_filter: None,
             tag_filter: Vec::new(),
+            all_tags: false,
             folder_filter: None,
             fav_only: false,
             sort: SnipSort::Updated,
@@ -865,6 +878,8 @@ impl State {
         }
         self.selected = self.snippets.iter().max_by_key(|s| s.updated).map(|s| s.id);
         self.rev += 1;
+        // Screenshot runs can open the editor of a narrow window.
+        self.narrow_editor |= shot() && std::env::var_os("DEVSUITE_NATIVE_SNIPPET_OPEN").is_some();
     }
 
     fn touch(&mut self, now: f64) {
@@ -940,6 +955,8 @@ impl State {
         s.last_used = 0;
         self.selected = Some(s.id);
         self.snippets.push(s);
+        // Narrow: the copy opens, like a new snippet.
+        self.narrow_editor = true;
         self.focus_title = true;
         self.touch(now);
     }
@@ -997,7 +1014,7 @@ impl State {
         let fields = ph
             .into_iter()
             .map(|p| {
-                let v = self.remembered.get(&p.name).cloned().unwrap_or_else(|| p.default.clone());
+                let v = self.remembered.get(&remember_key(id, &p)).cloned().unwrap_or_else(|| p.default.clone());
                 (p, v)
             })
             .collect();
@@ -1125,20 +1142,24 @@ impl State {
         let narrow = ui.available_width() < 640.0;
         self.keys(&ctx, now, narrow);
 
+        // The strips touch: the style's row gap let the page show through as white bands.
+        let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         self.toolbar(ui, p, now);
-        self.chips(ui, p);
-        let y = ui.cursor().top();
+        // Beside the list only: in a narrow window the open snippet needs the height.
+        if !(narrow && self.narrow_editor && self.selected.is_some()) {
+            self.chips(ui, p);
+        }
+        let y = ui.cursor().top() + 0.5;
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        ui.add_space(1.0);
+        ui.spacing_mut().item_spacing.y = gap;
 
         if self.snippets.is_empty() {
             let mut new = false;
             let mut import = false;
             kit::empty_state(ui, p, "code", RichText::new(t("Chưa có đoạn mã nào")).size(15.0).family(crate::theme::semibold()), t("Tạo đoạn mã đầu tiên hoặc nhập từ tệp JSON."), |ui| {
-                ui.horizontal(|ui| {
-                    // Centre the two buttons.
-                    let w = 230.0;
-                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                    new = ui.add_sized([110.0, 30.0], kit::primary(t("Tạo đoạn mã"), p)).clicked();
+                kit::centered_row(ui, |ui| {
+                    new = kit::primary_btn(ui, p, "plus", t("Tạo đoạn mã")).clicked();
                     import = kit::btn(ui, p, "import", t("Nhập")).clicked();
                 });
             });
@@ -1152,7 +1173,7 @@ impl State {
             if self.narrow_editor && self.selected.is_some() {
                 self.editor(ui, p, now, true);
             } else {
-                self.list(ui, p);
+                egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 0 }).show(ui, |ui| self.list(ui, p));
             }
         } else {
             egui::Panel::left("tb-snip-list")
@@ -1181,8 +1202,7 @@ impl State {
     fn load_error_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err: &str, now: f64) {
         let (mut retry, mut fresh) = (false, false);
         kit::empty_state(ui, p, "alert", RichText::new(t("Không mở được thư viện đoạn mã")).size(15.0).family(crate::theme::semibold()), err, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 260.0) / 2.0).max(0.0));
+            kit::centered_row(ui, |ui| {
                 retry = kit::btn(ui, p, "refresh", t("Thử lại")).clicked();
                 fresh = kit::btn(ui, p, "plus", t("Bắt đầu thư viện mới"))
                     .on_hover_text(t("Dùng thư viện mẫu và lưu đè lên tệp hiện tại, sau khi giữ một bản sao của tệp cũ (không tạo được bản sao thì không ghi đè)."))
@@ -1275,10 +1295,13 @@ impl State {
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let compact = ui.available_width() < 520.0;
-                let buttons_w = if compact { 4.0 * 36.0 } else { 306.0 };
+                // The buttons as `kit::btn` sizes them, the 24 px shortcuts icon and the gaps.
+                let labels_w: f32 = [t("Mới"), t("Nhập"), t("Xuất")].iter().map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0).sum();
+                let compact = ui.available_width() - labels_w < 260.0;
+                let buttons_w = if compact { 3.0 * 30.0 } else { labels_w } + 24.0 + 4.0 * 6.0;
                 let w = (ui.available_width() - buttons_w).max(120.0);
                 // The search box: an icon and a frameless edit in one 30 px field.
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
@@ -1287,7 +1310,10 @@ impl State {
                 crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 15.0, rect.center().y), Vec2::splat(14.0)), "search", 14.0, p.fg3);
                 let clear_w = if self.query.is_empty() { 0.0 } else { 26.0 };
                 let edit_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + 28.0, rect.top()), egui::pos2(rect.right() - 6.0 - clear_w, rect.bottom()));
-                let r = ui.put(
+                // In a ui of its own: `put` moves the row's cursor to the end of the edit, inside the
+                // box, so the next button touched it.
+                let mut field = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let r = field.put(
                     edit_rect,
                     egui::TextEdit::singleline(&mut self.query)
                         .id(egui::Id::NULL.with("tb-snip-search"))
@@ -1311,7 +1337,7 @@ impl State {
                 }
                 if clear_w > 0.0 {
                     let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 17.0, rect.center().y), Vec2::splat(24.0));
-                    if ui.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xoá tìm kiếm"))).clicked() {
+                    if field.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xoá tìm kiếm"))).clicked() {
                         self.query.clear();
                     }
                 }
@@ -1373,8 +1399,8 @@ impl State {
                     }
                     ui.add_space(6.0);
                 }
-                if !folders.is_empty() {
-                    ui.label(RichText::new(t("Thư mục")).size(11.5).color(p.fg3));
+                if let Some((fd, n)) = folders.first() {
+                    chips_label(ui, p, t("Thư mục"), chip_width(ui, fd, *n, false));
                     for (fd, n) in &folders {
                         let on = self.folder_filter.as_ref().is_some_and(|x| x.eq_ignore_ascii_case(fd));
                         // Nested folders show their last part, indented by a "›" per level.
@@ -1386,7 +1412,9 @@ impl State {
                     }
                     ui.add_space(6.0);
                 }
-                ui.label(RichText::new(t("Ngôn ngữ")).size(11.5).color(p.fg3));
+                if let Some((l, n)) = langs.first() {
+                    chips_label(ui, p, t("Ngôn ngữ"), chip_width(ui, l, *n, true));
+                }
                 for (l, n) in &langs {
                     let on = self.lang_filter.as_deref() == Some(l.as_str());
                     if chip(ui, p, l, *n, on, Some(dot_color(p, lang_of(l)))).clicked() {
@@ -1395,15 +1423,31 @@ impl State {
                 }
                 if !tags.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(t("Thẻ")).size(11.5).color(p.fg3));
-                    for (tg, n) in &tags {
+                    let widths: Vec<f32> = tags.iter().map(|(tg, n)| chip_width(ui, &format!("#{tg}"), *n, false)).collect();
+                    chips_label(ui, p, t("Thẻ"), widths[0]);
+                    // The rest of this row and one more; the other tags behind a "+N" chip, so a
+                    // big library's tags do not push the list off the page.
+                    let (row, x) = (ui.max_rect(), ui.cursor().left());
+                    let fit = crate::tb_notes::chips_that_fit(&widths, x - row.left(), row.width(), 5.0, 2, chip_width(ui, "+", tags.len(), false));
+                    for (k, (tg, n)) in tags.iter().enumerate() {
                         let on = self.tag_filter.iter().any(|x| x.eq_ignore_ascii_case(tg));
+                        // A tag in use always shows.
+                        if k >= fit && !self.all_tags && !on {
+                            continue;
+                        }
                         if chip(ui, p, &format!("#{tg}"), *n, on, None).clicked() {
                             if on {
                                 self.tag_filter.retain(|x| !x.eq_ignore_ascii_case(tg));
                             } else {
                                 self.tag_filter.push(tg.clone());
                             }
+                        }
+                    }
+                    if fit < tags.len() {
+                        let (text, tip) = if self.all_tags { (t("Thu gọn").to_string(), t("Chỉ hiện các thẻ dùng nhiều nhất")) } else { (format!("+{}", tags.len() - fit), t("Hiện tất cả thẻ")) };
+                        let r = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.accent)).selectable(false).sense(Sense::click()));
+                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                            self.all_tags ^= true;
                         }
                     }
                 }
@@ -1535,24 +1579,22 @@ impl State {
         let id = self.snippets[i].id;
         let mut changed = false;
         let (mut do_copy, mut do_dup, mut do_del, mut do_fav, mut do_md) = (false, false, false, false, false);
-        if narrow {
-            egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 0 }).show(ui, |ui| {
-                if kit::btn(ui, p, "chevron-left", t("Quay lại")).clicked() {
-                    self.narrow_editor = false;
-                }
-            });
-        }
         let pad = if narrow { 8 } else { 0 };
         egui::Frame::new().inner_margin(egui::Margin::same(pad)).show(ui, |ui| {
             // Title and actions.
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let actions_w = 36.0 * 3.0 + 110.0;
+                if narrow && kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Quay lại")).clicked() {
+                    self.narrow_editor = false;
+                }
+                // "Sao chép" (104), three 30 px buttons and the gaps, with some air after the title.
+                let actions_w = 104.0 + 3.0 * 30.0 + 4.0 * 6.0 + 8.0;
                 let s = &mut self.snippets[i];
-                let r = ui.add_sized(
-                    [(ui.available_width() - actions_w).max(80.0), 30.0],
-                    egui::TextEdit::singleline(&mut s.title).font(egui::FontId::new(16.0, crate::theme::semibold())).hint_text(t("Tiêu đề")).align(egui::Align2::LEFT_CENTER).frame(egui::Frame::NONE),
-                );
+                // An id per snippet: with a shared one, Ctrl+Z after picking another snippet put
+                // the title of the one left behind into it.
+                let width = (ui.available_width() - actions_w).max(80.0);
+                let r = crate::tb_notes::title_edit(ui, p, egui::Id::NULL.with(("tb-snip-title", id)), &mut s.title, 16.0, width);
                 if self.focus_title {
                     r.request_focus();
                     if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), r.id) {
@@ -1566,7 +1608,10 @@ impl State {
                     do_del = kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá")).clicked();
                     do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản (Ctrl+D)")).clicked();
                     let fav = self.snippets[i].favorite;
-                    do_fav = kit::icon_btn_on(ui, p, "star", if fav { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao — vào mục Yêu thích (Ctrl+Shift+S)") }, fav).clicked();
+                    // As big as its neighbours; the star is gold when set.
+                    let r = kit::btn(ui, p, "", "").on_hover_text(if fav { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao — vào mục Yêu thích (Ctrl+Shift+S)") });
+                    crate::icons::paint(ui, egui::Rect::from_center_size(r.rect.center(), Vec2::splat(15.0)), "star", 15.0, if fav { STAR } else { p.fg2 });
+                    do_fav = r.clicked();
                     let cb = ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text(t("Sao chép mã (Ctrl+Enter); chuột phải: dạng khối Markdown"));
                     do_copy = cb.clicked();
                     cb.context_menu(|ui| {
@@ -1613,10 +1658,13 @@ impl State {
                 .response
                 .on_hover_text(t("Thư mục"));
                 let cur = lang_of(&s.lang);
-                let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 30.0), Sense::hover());
-                ui.painter().circle_filled(dr.center(), 4.5, dot_color(p, cur));
+                // The dot sits in the box with the name: between the two boxes it belonged to neither.
+                let dot = dot_color(p, cur);
+                let dot = egui::Atom::paint(Vec2::splat(10.0), move |ui, args| {
+                    ui.painter().circle_filled(args.rect.center(), 4.5, dot);
+                });
                 let label = if cur == Lang::Plain && !s.lang.eq_ignore_ascii_case(Lang::Plain.name()) { s.lang.clone() } else { cur.name().to_string() };
-                egui::ComboBox::from_id_salt(("tb-snip-lang", id)).selected_text(label).width(140.0).height(320.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt(("tb-snip-lang", id)).selected_text((dot, label)).width(140.0).height(320.0).show_ui(ui, |ui| {
                     for l in Lang::ALL {
                         if l == Lang::Mermaid {
                             continue;
@@ -1626,7 +1674,9 @@ impl State {
                             changed = true;
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text(t("Ngôn ngữ"));
                 let mut remove = None;
                 for (k, tg) in s.tags.iter().enumerate() {
                     if tag_chip(ui, p, tg).clicked() {
@@ -1661,18 +1711,50 @@ impl State {
             ui.add_space(6.0);
             {
                 let s = &mut self.snippets[i];
-                let r = ui.add(egui::TextEdit::multiline(&mut s.description).hint_text(t("Mô tả ngắn (không bắt buộc)")).desired_rows(1).desired_width(f32::INFINITY));
+                let did = egui::Id::NULL.with(("tb-snip-desc", id));
+                let r = ui.add(egui::TextEdit::multiline(&mut s.description).id(did).hint_text(t("Mô tả ngắn (không bắt buộc)")).desired_rows(1).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 changed |= r.changed();
             }
             ui.add_space(8.0);
             // The code, highlighted.
-            // Narrow, the footer's stats may need a second row.
-            let footer_h = if narrow { 46.0 } else { 26.0 };
-            let code_h = (ui.available_height() - footer_h - 6.0).max(120.0);
+            // The footer: the placeholders on the left, the stats on the right, or under them when
+            // both do not fit in one row (measured first: the code box takes the height left).
+            let (ph, used, stats) = {
+                let s = &self.snippets[i];
+                let used = (s.uses > 0).then(|| {
+                    let last = chrono::DateTime::from_timestamp(s.last_used, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string()).unwrap_or_default();
+                    tf(format!("Đã dùng {} lần, gần nhất {}", s.uses, last))
+                });
+                let date = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default();
+                let stats = tf(format!("{} dòng · {} ký tự · {}", s.code.lines().count().max(1), s.code.chars().count(), date));
+                (placeholders(&s.code), used, stats)
+            };
+            let wide = |x: &str, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(x.to_string(), egui::FontId::proportional(size), p.fg3).size().x);
+            let hint = format!("{} ${{name}} · ${{name:default}} · ${{1:text}}", t("Tạo biến bằng"));
+            let badges: Vec<(String, f32)> = ph
+                .iter()
+                .map(|v| {
+                    let short = kit::elide(ui, &v.label(), 120.0, 11.0);
+                    let w = wide(&short, 11.0) + 12.0;
+                    (short, w)
+                })
+                .collect();
+            let stats_w = wide(&stats, 11.5) + used.as_ref().map_or(0.0, |u| wide(u, 11.5) + 20.0);
+            let hits = match_ranges(&self.snippets[i].code, &self.query).len();
+            let hits_text = (hits > 0).then(|| tf(format!("{} chỗ khớp tìm kiếm", hits)));
+            let hits_w = hits_text.as_ref().map_or(0.0, |h| wide(h, 11.5) + 16.0);
+            let label_w = if ph.is_empty() { wide(&hint, 11.5) } else { wide(t("Biến:"), 11.5) + 5.0 };
+            let row_w = ui.available_width();
+            // Badges past one row are counted in a "+N" badge.
+            let widths: Vec<f32> = badges.iter().map(|b| b.1).collect();
+            let shown = crate::tb_notes::chips_that_fit(&widths, label_w, (row_w - hits_w).max(0.0), 5.0, 1, 40.0);
+            let left_w = label_w + widths[..shown].iter().map(|w| w + 5.0).sum::<f32>() + if shown < widths.len() { 45.0 } else { 0.0 } + hits_w;
+            let two_rows = left_w + 16.0 + stats_w > row_w;
+            let footer_h = if two_rows { 45.0 } else { 20.0 };
+            let code_h = (ui.available_height() - footer_h - 6.0 - 2.0 * ui.spacing().item_spacing.y - 2.0).max(120.0);
             let lang = lang_of(&self.snippets[i].lang);
             let (dark, fg) = (p.dark, p.fg);
             let (query, mbg) = (self.query.clone(), match_bg(p));
-            let hits = match_ranges(&self.snippets[i].code, &query).len();
             let hl = &mut self.hl;
             let hv = &mut self.hl_ver;
             let mut first = true;
@@ -1711,43 +1793,44 @@ impl State {
             });
             ui.add_space(6.0);
             // Footer: placeholders and stats.
-            let s = &self.snippets[i];
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let ph = placeholders(&s.code);
-                if ph.is_empty() {
-                    ui.label(RichText::new(format!("{} ${{name}} · ${{name:default}} · ${{1:text}}", t("Tạo biến bằng"))).size(11.5).color(p.fg3));
-                } else {
-                    ui.label(RichText::new(t("Biến:")).size(11.5).color(p.fg3));
-                    for v in &ph {
-                        kit::badge(ui, p, &v.label()).on_hover_text(if v.default.is_empty() { String::new() } else { tf(format!("Mặc định: {}", v.default)) });
-                    }
-                }
-                if hits > 0 {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(tf(format!("{} chỗ khớp tìm kiếm", hits))).size(11.5).color(p.accent));
-                }
-                let used = (s.uses > 0).then(|| {
-                    let last = chrono::DateTime::from_timestamp(s.last_used, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string()).unwrap_or_default();
-                    tf(format!("Đã dùng {} lần, gần nhất {}", s.uses, last))
-                });
-                let date = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default();
-                let stats = tf(format!("{} dòng · {} ký tự · {}", s.code.lines().count().max(1), s.code.chars().count(), date));
-                // The stats sit on the right; when the variables leave too little room they go to
-                // a row of their own instead of being drawn over the badges.
-                let font = egui::FontId::proportional(11.5);
-                let need = [Some(&stats), used.as_ref()].into_iter().flatten().map(|x| ui.fonts_mut(|f| f.layout_no_wrap(x.clone(), font.clone(), p.fg3).size().x) + 16.0).sum::<f32>();
-                if ui.available_width() < need {
-                    ui.end_row();
-                }
+            let stats_ui = |ui: &mut egui::Ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(u) = used {
+                    if let Some(u) = &used {
                         ui.label(RichText::new(u).size(11.5).color(p.fg3));
                         ui.label(RichText::new("·").size(11.5).color(p.fg3));
                     }
-                    ui.label(RichText::new(stats).size(11.5).color(p.fg3));
+                    ui.label(RichText::new(&stats).size(11.5).color(p.fg3));
                 });
+            };
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                if ph.is_empty() {
+                    ui.label(RichText::new(&hint).size(11.5).color(p.fg3));
+                } else {
+                    ui.label(RichText::new(t("Biến:")).size(11.5).color(p.fg3));
+                    for (v, (short, _)) in ph.iter().zip(&badges).take(shown) {
+                        let tip = if v.default.is_empty() { v.name.clone() } else { tf(format!("Mặc định: {}", v.default)) };
+                        kit::badge(ui, p, short).on_hover_text(tip);
+                    }
+                    if shown < ph.len() {
+                        kit::badge(ui, p, &format!("+{}", ph.len() - shown)).on_hover_text(ph[shown..].iter().map(|v| v.label()).collect::<Vec<_>>().join("\n"));
+                    }
+                }
+                if let Some(h) = &hits_text {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(h).size(11.5).color(p.accent));
+                }
+                if !two_rows {
+                    stats_ui(ui);
+                }
             });
+            if two_rows {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    stats_ui(ui);
+                });
+            }
         });
         if changed {
             self.snippets[i].updated = now_ts();
@@ -1830,7 +1913,7 @@ impl State {
             let values: HashMap<String, String> = form.fields.iter().map(|(ph, v)| (ph.name.clone(), if v.is_empty() { ph.default.clone() } else { v.clone() })).collect();
             for (ph, v) in &form.fields {
                 if !v.is_empty() {
-                    self.remembered.insert(ph.name.clone(), v.clone());
+                    self.remembered.insert(remember_key(form.id, ph), v.clone());
                 }
             }
             ctx.copy_text(fill(&form.code, &values));
@@ -1887,15 +1970,30 @@ fn display_title(s: &str) -> String {
     if s.trim().is_empty() { t("(không tên)").to_string() } else { s.trim().to_string() }
 }
 
+/// The label of a group of filter chips. It moves to the next row with its first chip
+/// (`next_w` wide) instead of staying alone at the end of one.
+fn chips_label(ui: &mut egui::Ui, p: &Palette, text: &str, next_w: f32) {
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), p.fg3).size().x);
+    let (row, x) = (ui.max_rect(), ui.cursor().left());
+    if x > row.left() && x + w + 5.0 + next_w > row.right() {
+        ui.end_row();
+    }
+    ui.label(RichText::new(text).size(11.5).color(p.fg3));
+}
+
+/// The width of a `chip`.
+fn chip_width(ui: &egui::Ui, text: &str, count: usize, dot: bool) -> f32 {
+    let w = |s: String, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(s, egui::FontId::proportional(size), Color32::WHITE).size().x);
+    w(text.to_string(), 12.0) + w(count.to_string(), 10.5) + if dot { 38.0 } else { 26.0 }
+}
+
 /// A filter chip: a rounded pill, accent when on.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool, dot: Option<Color32>) -> egui::Response {
     let font = egui::FontId::proportional(12.0);
     let small = egui::FontId::proportional(10.5);
     let n = count.to_string();
-    let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), p.fg).size().x);
-    let nw = ui.fonts_mut(|f| f.layout_no_wrap(n.clone(), small.clone(), p.fg).size().x);
     let dw = if dot.is_some() { 12.0 } else { 0.0 };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + nw + 26.0 + dw, 24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_width(ui, text, count, dot.is_some()), 24.0), Sense::click());
     let (h, _) = kit::anim(ui, &resp);
     let fill = if on { kit::accent_bg(p) } else { kit::mix(p.bg, p.bg3, h) };
     let stroke = if on { p.accent.gamma_multiply(0.7) } else { kit::mix(p.border, p.accent, h * 0.6) };
@@ -1944,13 +2042,16 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool, query: &str) -> (
     // Language (or the copy button while hovered) on the right of the title line.
     let lang = s.lang.clone();
     let lw = ui.fonts_mut(|f| f.layout_no_wrap(lang.clone(), egui::FontId::proportional(11.0), p.fg).size().x);
-    let side = if hovered { 28.0 } else { lw + 20.0 };
+    // 10.5 px of it is the dot and its gap to the name, the rest keeps the title off the dot.
+    let side = if hovered { 30.0 } else { lw + 22.0 };
     // A starred snippet has a small star before its title.
     let star_w = if s.favorite { 16.0 } else { 0.0 };
     if s.favorite {
-        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(left + 6.0, rect.top() + 15.0), Vec2::splat(12.0)), "star", 12.0, Color32::from_rgb(0xe0, 0xa1, 0x1b));
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(left + 6.0, rect.top() + 15.0), Vec2::splat(12.0)), "star", 12.0, STAR);
     }
-    let title = kit::elide(ui, &display_title(&s.title), (right - left - side - star_w).max(10.0), 13.0);
+    let full = display_title(&s.title);
+    let title = crate::tb_notes::elide_semibold(ui, &full, (right - left - side - star_w).max(10.0), 13.0);
+    let cut = title != full;
     ui.painter().text(egui::pos2(left + star_w, rect.top() + 15.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
     let mut copy = false;
     if hovered {
@@ -1975,6 +2076,9 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool, query: &str) -> (
     }
     let desc = s.description.trim();
     let mut tip: Vec<String> = Vec::new();
+    if cut {
+        tip.push(full);
+    }
     if !s.folder.is_empty() {
         tip.push(tf(format!("Thư mục: {}", s.folder)));
     }
@@ -2008,6 +2112,14 @@ mod tests {
                 Placeholder { name: "name".into(), default: String::new() },
             ]
         );
+    }
+
+    #[test]
+    fn typed_values_are_shared_by_name_but_not_by_tab_stop() {
+        let ph = |n: &str| Placeholder { name: n.into(), default: String::new() };
+        assert_eq!(remember_key(1, &ph("base")), remember_key(2, &ph("base")));
+        assert_ne!(remember_key(1, &ph("1")), remember_key(2, &ph("1")));
+        assert_eq!(remember_key(7, &ph("1")), "7:1");
     }
 
     #[test]
