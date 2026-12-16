@@ -9,6 +9,7 @@
 
 use crate::i18n::{t, tf};
 use crate::kit;
+use crate::tb_calc::{keep_together, seg_w, text_w};
 use crate::theme::Palette;
 use eframe::egui::{self, vec2, RichText, Sense, Stroke};
 use serde::{Deserialize, Serialize};
@@ -467,7 +468,8 @@ pub fn convert(cat: Cat, from: usize, to: usize, v: f64, css: &CssCtx) -> f64 {
 // ---- numbers ----
 
 /// Reads a number as people type it: "1234.5", "1,234.5", "1 234,5", "1.234,5", "-2e-3", "1_000".
-/// A lone comma is a decimal comma unless it is followed by exactly three digits ("1,234").
+/// A lone comma is a decimal comma unless it can group thousands: one to three digits, not
+/// starting with 0, before it and exactly three after ("1,234", but "0,125" is an eighth).
 pub fn parse_number(s: &str) -> Option<f64> {
     let s: String = s.trim().chars().filter(|c| !matches!(c, '_' | ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' | '\'')).collect();
     if s.is_empty() {
@@ -480,8 +482,10 @@ pub fn parse_number(s: &str) -> Option<f64> {
         // The one that comes last is the decimal mark.
         if s.rfind(',') > s.rfind('.') { s.replace('.', "").replace(',', ".") } else { s.replace(',', "") }
     } else if commas == 1 {
-        let after = s.split(',').nth(1).unwrap_or("");
-        let thousands = after.len() == 3 && after.chars().all(|c| c.is_ascii_digit());
+        let (head, after) = s.split_once(',').unwrap_or((&s, ""));
+        let head = head.trim_start_matches(['-', '+']);
+        // "0,125" and "12345,678" cannot be grouped thousands: the comma is the decimal mark.
+        let thousands = after.len() == 3 && after.chars().all(|c| c.is_ascii_digit()) && (1..=3).contains(&head.len()) && !head.starts_with('0');
         if thousands { s.replace(',', "") } else { s.replace(',', ".") }
     } else if commas > 1 {
         s.replace(',', "")
@@ -1110,8 +1114,8 @@ fn show_load_problems(ctx: &egui::Context) {
 }
 
 fn load_saved() -> Saved {
-    // A screenshot run shows the defaults, whatever the user last typed.
-    if shot_mode() {
+    // A screenshot run shows the defaults, whatever the user last typed (or its own data folder).
+    if crate::tb_calc::shot_defaults() {
         return Saved::default();
     }
     load_kept(&saved_path(), &KEEP_SAVED)
@@ -1284,6 +1288,10 @@ fn num_drag(ui: &mut egui::Ui, v: &mut f64, range: std::ops::RangeInclusive<f64>
     ui.add_sized([86.0, 30.0], egui::DragValue::new(v).range(range).speed(speed).suffix(suffix)).changed()
 }
 
+/// The width of the download card beside the table, and the content width from which it goes there.
+const DOWNLOAD_W: f32 = 380.0;
+const SIDE_BY_SIDE_W: f32 = 1100.0;
+
 impl State {
     fn touch(&mut self) {
         self.dirty = Some(Instant::now());
@@ -1389,18 +1397,27 @@ impl State {
         if w >= 640.0 {
             let list_w = 196.0;
             let h = ui.available_height();
+            // 0 between the two panes only: they inherited it, so titles touched their icons and
+            // labels their boxes.
+            let (sx, sy) = (ui.spacing().item_spacing.x, ui.spacing().item_spacing.y);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.allocate_ui_with_layout(vec2(list_w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_min_size(vec2(list_w, h));
+                    // A selected row fills its clip rect, which was the whole page: its band ran
+                    // on behind the content pane.
+                    let pane = egui::Rect::from_min_size(ui.max_rect().min, vec2(list_w, h));
+                    ui.shrink_clip_rect(pane);
                     egui::ScrollArea::vertical().id_salt("tbu-cats").auto_shrink([false, false]).show(ui, |ui| {
                         ui.add_space(6.0);
                         self.cat_list(ui, p);
                     });
                 });
                 let x = ui.cursor().left();
-                ui.painter().vline(x, ui.max_rect().top()..=ui.max_rect().top() + h, Stroke::new(1.0, p.border));
+                // From the toolbar's line, over the spacing between them.
+                ui.painter().vline(x, ui.max_rect().top() - sy..=ui.max_rect().top() + h, Stroke::new(1.0, p.border));
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = sx;
                     self.content(ui, p, false);
                 });
             });
@@ -1427,8 +1444,10 @@ impl State {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
             self.focus_quick = true;
         }
-        kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        let bar = kit::toolbar_frame(p).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The row starts as tall as its boxes, so what comes before the first one centres on it.
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal_wrapped(|ui| {
                 crate::icons::show(ui, "search", 15.0, p.fg3);
                 let w = (ui.available_width() * 0.45).clamp(200.0, 380.0);
@@ -1516,12 +1535,21 @@ impl State {
                     }
                     None => {}
                 }
-                kit::tb_sep(ui, p);
+                let small = || egui::FontId::proportional(12.0);
+                let sp = ui.spacing().item_spacing.x;
+                let need = 13.0 + sp + text_w(ui, t("Số lẻ"), small()) + sp + seg_w(ui, &["0", "2", "4", "6", "8", "12"]);
+                if !keep_together(ui, need) {
+                    kit::tb_sep(ui, p);
+                }
                 ui.label(RichText::new(t("Số lẻ")).size(12.0).color(p.fg2));
                 let mut dp = self.dp;
                 if kit::seg(ui, p, &mut dp, &[(0, "0"), (2, "2"), (4, "4"), (6, "6"), (8, "8"), (12, "12")]) {
                     self.dp = dp;
                     self.touch();
+                }
+                let need = text_w(ui, t("Nhóm số"), small()) + sp + seg_w(ui, &["1,234", "1 234", "1234"]);
+                if !keep_together(ui, need + 8.0) {
+                    ui.add_space(8.0);
                 }
                 ui.label(RichText::new(t("Nhóm số")).size(12.0).color(p.fg2));
                 let mut g = self.group;
@@ -1531,8 +1559,8 @@ impl State {
                 }
             });
         });
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        let bar = bar.response.rect;
+        ui.painter().hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, p.border));
     }
 
     /// The quick result as shown, as copied, and as copied with its unit (Shift).
@@ -1567,6 +1595,8 @@ impl State {
         egui::ScrollArea::vertical().id_salt("tbu-content").auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 14, top: 12, bottom: 12 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                // Rows as tall as their 30 px boxes: a label before one sat 2 px above its text.
+                ui.spacing_mut().interact_size.y = 30.0;
                 if narrow {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t("Loại")).size(12.0).color(p.fg2));
@@ -1625,8 +1655,30 @@ impl State {
                 if cat == Cat::Css {
                     self.css_settings(ui, p);
                 }
+                let download = matches!(cat, Cat::Rate | Cat::Data);
+                let w = ui.available_width();
+                if download && w >= SIDE_BY_SIDE_W {
+                    // A wide pane: the download card beside the table, whose fields would
+                    // otherwise stretch to over 1000 px.
+                    let gap = 12.0;
+                    let sx = ui.spacing().item_spacing.x;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(vec2(w - DOWNLOAD_W - gap, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.x = sx;
+                            ui.set_width(w - DOWNLOAD_W - gap);
+                            self.table(ui, p);
+                        });
+                        ui.allocate_ui_with_layout(vec2(DOWNLOAD_W, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.x = sx;
+                            ui.set_width(DOWNLOAD_W);
+                            card(ui, p, t("Thời gian tải"), |ui| self.download_card(ui, p));
+                        });
+                    });
+                    return;
+                }
                 self.table(ui, p);
-                if matches!(cat, Cat::Rate | Cat::Data) {
+                if download {
                     ui.add_space(12.0);
                     card(ui, p, t("Thời gian tải"), |ui| self.download_card(ui, p));
                 }
@@ -1640,7 +1692,11 @@ impl State {
                 let mut changed = false;
                 ui.label(RichText::new(t("Cỡ chữ gốc")).size(12.0).color(p.fg2));
                 changed |= num_drag(ui, &mut self.css.font, 1.0..=400.0, 0.2, " px");
-                ui.add_space(10.0);
+                let sp = ui.spacing().item_spacing.x;
+                let need = 10.0 + text_w(ui, t("Khung nhìn"), egui::FontId::proportional(12.0)) + 86.0 * 2.0 + 12.0 + sp * 3.0;
+                if !keep_together(ui, need) {
+                    ui.add_space(10.0);
+                }
                 ui.label(RichText::new(t("Khung nhìn")).size(12.0).color(p.fg2));
                 changed |= num_drag(ui, &mut self.css.vw, 1.0..=20_000.0, 2.0, " px");
                 ui.label(RichText::new("×").color(p.fg3));
@@ -1718,7 +1774,7 @@ impl State {
                         }
                     }
                     let tip = t("Sao chép số (Shift: kèm đơn vị)");
-                    let c = kit::icon_btn(ui, p, "copy", tip);
+                    let c = ui.add_enabled_ui(value.is_some(), |ui| kit::icon_btn(ui, p, "copy", tip)).inner;
                     if c.clicked() {
                         if let Some(v) = value {
                             let mut s = self.raw(v);
@@ -1880,6 +1936,9 @@ impl State {
             let bad = read_value(&self.dl_size).map_or(!self.dl_size.trim().is_empty(), |v| v < 0.0);
             changed |= field(ui, p, "tbu-dl-size", &mut self.dl_size, 90.0, "4", bad, false).changed();
             changed |= unit_combo(ui, "tbu-dl-size-unit", Cat::Data, &mut self.dl_size_unit);
+            // The speed goes to the next line whole (label, box and unit) when it does not fit.
+            let need = text_w(ui, t("ở tốc độ"), egui::FontId::proportional(12.0)) + 90.0 + 96.0 + ui.spacing().item_spacing.x * 2.0;
+            keep_together(ui, need);
             ui.label(RichText::new(t("ở tốc độ")).size(12.0).color(p.fg2));
             let bad = read_value(&self.dl_rate).map_or(!self.dl_rate.trim().is_empty(), |v| v <= 0.0);
             changed |= field(ui, p, "tbu-dl-rate", &mut self.dl_rate, 90.0, "100", bad, false).changed();
@@ -2106,6 +2165,12 @@ mod tests {
         assert_eq!(parse_number("1 234,5"), Some(1234.5));
         assert_eq!(parse_number("1,5"), Some(1.5));
         assert_eq!(parse_number("1,234"), Some(1234.0));
+        assert_eq!(parse_number("-12,345"), Some(-12345.0));
+        // Not thousands: a decimal comma with three decimals.
+        assert_eq!(parse_number("0,125"), Some(0.125));
+        assert_eq!(parse_number("-0,125"), Some(-0.125));
+        assert_eq!(parse_number(",125"), Some(0.125));
+        assert_eq!(parse_number("12345,678"), Some(12345.678));
         assert_eq!(parse_number("1,234,567"), Some(1_234_567.0));
         assert_eq!(parse_number("1.234.567"), Some(1_234_567.0));
         assert_eq!(parse_number("-2e-3"), Some(-0.002));

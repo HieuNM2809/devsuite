@@ -2658,7 +2658,8 @@ struct Saved {
     base_to: u32,
     /// User variables as (name, value saved with `engine::val_store`).
     vars: Vec<(String, String)>,
-    funcs_open: bool,
+    /// The function list opened or closed by hand; None: open when the pane is tall enough.
+    funcs_show: Option<bool>,
     fl_single: bool,
     /// How the result is shown: thousands separator, and decimals (-1: shortest form).
     sep: engine::Sep,
@@ -2688,7 +2689,7 @@ impl Default for Saved {
             base_from: 10,
             base_to: 36,
             vars: Vec::new(),
-            funcs_open: false,
+            funcs_show: None,
             fl_single: false,
             sep: engine::Sep::None,
             dp: -1,
@@ -2739,6 +2740,46 @@ fn insert_name(input: &str, name: &str) -> String {
 
 const HISTORY_MAX: usize = 200;
 const CONTROL_H: f32 = 30.0;
+/// From this pane height the function list starts open: closed, the page ended half way down.
+const FUNCS_OPEN_H: f32 = 640.0;
+
+/// A screenshot run shows the defaults, unless it was given a data folder of its own.
+pub fn shot_defaults() -> bool {
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    set("DEVSUITE_NATIVE_SHOT") && !set("DEVSUITE_NATIVE_DATA_DIR")
+}
+
+/// The width of one line of `text`.
+pub fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x)
+}
+
+/// The width `kit::seg` takes for these labels (12.5 px semibold, 22 px padding each, 3 px inset).
+pub fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    labels.iter().map(|l| text_w(ui, l, egui::FontId::new(12.5, crate::theme::semibold())) + 22.0).sum::<f32>() + 6.0
+}
+
+/// In a wrapping row: starts a new line when the next `need` px do not fit on this one, so a
+/// label is never left at the end of a line with its control on the next. True when it did.
+pub fn keep_together(ui: &mut egui::Ui, need: f32) -> bool {
+    if ui.cursor().left() <= ui.max_rect().left() + 1.0 || ui.available_size_before_wrap().x >= need {
+        return false;
+    }
+    ui.end_row();
+    // end_row starts a line 0 px high: its first label would sit above the taller control after it.
+    ui.set_row_height(CONTROL_H);
+    true
+}
+
+/// A small pill (a count, a type). `kit::badge` takes the height of its row, a tall pill in the
+/// 30 px rows here.
+fn pill(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    let font = egui::FontId::proportional(11.0);
+    let w = (text_w(ui, text, font.clone()) + 12.0).max(18.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+    ui.painter().rect_filled(r, 9.0, p.bg3);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, font, p.fg2);
+}
 
 fn saved_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-tb-calc.json")
@@ -2802,6 +2843,10 @@ pub struct State {
     /// Focus the input (and put the cursor at its end) next frame.
     focus_input: bool,
     dirty: bool,
+    /// The height of the pane under the tabs, and of the variables card in the last frame: the
+    /// history beside the calculator fills what is left of it.
+    view_h: f32,
+    vars_h: f32,
 }
 
 impl Default for State {
@@ -2826,6 +2871,8 @@ impl Default for State {
             hist_cursor: None,
             focus_input: true,
             dirty: false,
+            view_h: 0.0,
+            vars_h: 96.0,
         }
     }
 }
@@ -2910,7 +2957,7 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if !self.loaded {
             self.loaded = true;
-            if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
+            if !shot_defaults() {
                 self.s = load_saved();
             }
             show_load_problems(ui.ctx());
@@ -2970,6 +3017,7 @@ impl State {
         // The converter fields are saved too: a change to any of them marks the settings dirty.
         let fields = |s: &Saved| [s.data_in.clone(), s.time_in.clone(), s.base_in.clone(), s.pct_a.clone(), s.pct_b.clone()];
         let fields_before = fields(&self.s);
+        self.view_h = ui.available_height();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3100,23 +3148,35 @@ impl State {
             let hist_w = 280.0;
             let gap = 12.0;
             let main_w = ui.available_width() - hist_w - gap;
+            // The gap is for the two columns only: inside them controls keep the usual spacing.
+            let sx = ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.allocate_ui_with_layout(Vec2::new(main_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = sx;
                     ui.set_width(main_w);
                     self.main_column(ui, p);
                 });
                 ui.allocate_ui_with_layout(Vec2::new(hist_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = sx;
                     ui.set_width(hist_w);
-                    self.history_ui(ui, p);
+                    // 24: the page's margins; 22: the gap between the cards, and a little spare
+                    // so this column alone never makes the page scroll.
+                    self.history_ui(ui, p, (self.view_h - 24.0 - self.vars_h - 22.0).max(200.0));
                     ui.add_space(12.0);
+                    let top = ui.cursor().top();
                     self.vars_ui(ui, p);
+                    let h = ui.min_rect().bottom() - top;
+                    if (h - self.vars_h).abs() > 0.5 {
+                        self.vars_h = h;
+                        ui.ctx().request_repaint();
+                    }
                 });
             });
         } else {
             self.main_column(ui, p);
             ui.add_space(12.0);
-            self.history_ui(ui, p);
+            self.history_ui(ui, p, 0.0);
             ui.add_space(12.0);
             self.vars_ui(ui, p);
         }
@@ -3189,7 +3249,7 @@ impl State {
                         }
                     }
                 }
-                if kit::btn(ui, p, "close", "").on_hover_text(t("Xoá (Esc)")).clicked() {
+                if ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::btn(ui, p, "close", "")).inner.on_hover_text(t("Xoá (Esc)")).on_disabled_hover_text(t("Ô nhập đang trống")).clicked() {
                     clear = true;
                 }
             });
@@ -3274,9 +3334,9 @@ impl State {
                 ui.add(egui::Label::new(RichText::new(&main).font(mono(22.0)).color(p.fg)).wrap());
             });
             if matches!(v, Val::Float(_)) {
-                kit::badge(ui, p, "f64");
+                pill(ui, p, "f64");
             } else {
-                kit::badge(ui, p, "i128");
+                pill(ui, p, "i128");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::btn(ui, p, "", "IEEE-754").on_hover_text(t("Xem số này được lưu thế nào dưới dạng số thực IEEE-754")).clicked() {
@@ -3305,6 +3365,8 @@ impl State {
                 self.s.sep = sep;
                 self.dirty = true;
             }
+            let need = text_w(ui, t("Số lẻ"), egui::FontId::proportional(11.5)) + ui.spacing().item_spacing.x + seg_w(ui, &[t("Tự động"), "0", "2", "4", "8"]);
+            keep_together(ui, need);
             caption(ui, p, t("Số lẻ"));
             let mut d = self.s.dp;
             if kit::seg(ui, p, &mut d, &[(-1, t("Tự động")), (0, "0"), (2, "2"), (4, "4"), (8, "8")]) {
@@ -3451,8 +3513,9 @@ impl State {
         let nib_gap = 8.0;
         let gap = 2.0;
         let groups = (per_row / 4) as f32;
-        let cell = ((w - (groups - 1.0) * nib_gap - (per_row as f32 - groups) * gap) / per_row as f32).clamp(12.0, 26.0);
-        let row_h = cell + 16.0;
+        let cell = ((w - (groups - 1.0) * nib_gap - (per_row as f32 - groups) * gap) / per_row as f32).clamp(12.0, if per_row == 32 { 34.0 } else { 26.0 });
+        // Room for the bit number under the cell: at 16 it touched the row below.
+        let row_h = cell + 21.0;
         let rows = 64 / per_row;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h * rows as f32), Sense::hover());
         let mut clicked = None;
@@ -3490,15 +3553,19 @@ impl State {
         clicked
     }
 
-    fn history_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// `min_h`: the height the card fills beside the calculator (0: as tall as its content).
+    fn history_ui(&mut self, ui: &mut egui::Ui, p: &Palette, min_h: f32) {
         let mut load: Option<String> = None;
         let mut clear = false;
         let mut remove = None;
+        // Less the card's padding and border.
+        let inner_h = (min_h - 26.0).max(0.0);
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.set_min_height(inner_h);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(t("Lịch sử")).family(crate::theme::semibold()));
-                kit::badge(ui, p, &self.s.history.len().to_string());
+                pill(ui, p, &self.s.history.len().to_string());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.confirm == Some(Confirm::History) {
                         match confirm_clear(ui, p) {
@@ -3520,9 +3587,10 @@ impl State {
             ui.add_space(6.0);
             if self.s.history.is_empty() {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(16.0);
+                    // Centred in the card: the header takes 41 px, the icon and text about 100.
+                    ui.add_space(((inner_h - 41.0 - 100.0) / 2.0).max(16.0));
                     let ir = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover()).0;
-                        crate::icons::paint(ui, ir, "history", 24.0, p.fg3);
+                    crate::icons::paint(ui, ir, "history", 24.0, p.fg3);
                     ui.add_space(6.0);
                     ui.label(RichText::new(t("Chưa có phép tính nào")).color(p.fg2));
                     caption(ui, p, t("Nhấn Enter để lưu kết quả vào đây; ↑ / ↓ trong ô nhập để gọi lại."));
@@ -3555,7 +3623,8 @@ impl State {
                 caption(ui, p, t("Không có phép tính nào khớp bộ lọc."));
                 return;
             }
-            egui::ScrollArea::vertical().id_salt("tb-calc-hist").max_height(520.0).auto_shrink([false, true]).show(ui, |ui| {
+            let list_h = if min_h > 0.0 { (inner_h - 41.0 - if filtering { 40.0 } else { 0.0 }).max(88.0) } else { 520.0 };
+            egui::ScrollArea::vertical().id_salt("tb-calc-hist").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                 for (i, h) in self.s.history.iter().enumerate() {
                     if !q.is_empty() && !hist_matches(h, &q) {
                         continue;
@@ -3633,7 +3702,7 @@ impl State {
             ui.horizontal(|ui| {
                 ui.set_min_height(CONTROL_H);
                 ui.label(RichText::new(t("Biến")).family(crate::theme::semibold()));
-                kit::badge(ui, p, &self.vars.len().to_string());
+                pill(ui, p, &self.vars.len().to_string());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.confirm == Some(Confirm::Vars) {
                         match confirm_clear(ui, p) {
@@ -3691,36 +3760,48 @@ impl State {
 
     fn funcs_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let valid = matches!(self.result, Some(Ok(_)));
+        let open = self.s.funcs_show.unwrap_or(self.view_h >= FUNCS_OPEN_H);
         let mut pick: Option<String> = None;
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
             let (h, _) = kit::anim(ui, &resp);
             let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0, rect.center().y), Vec2::splat(16.0));
-            crate::icons::paint(ui, ir, if self.s.funcs_open { "chevron-down" } else { "chevron-right" }, 14.0, kit::mix(p.fg3, p.fg, h));
+            crate::icons::paint(ui, ir, if open { "chevron-down" } else { "chevron-right" }, 14.0, kit::mix(p.fg3, p.fg, h));
             ui.painter().text(egui::pos2(rect.left() + 22.0, rect.center().y), egui::Align2::LEFT_CENTER, t("Hàm, hằng và phép toán"), egui::FontId::new(13.0, crate::theme::semibold()), kit::mix(p.fg2, p.fg, h));
             if resp.on_hover_text(t("Mở / thu gọn danh sách")).clicked() {
-                self.s.funcs_open = !self.s.funcs_open;
+                self.s.funcs_show = Some(!open);
                 self.dirty = true;
             }
-            if !self.s.funcs_open {
+            if !open {
                 return;
             }
             ui.add_space(6.0);
             caption(ui, p, t("Nhấn một hàm để bọc biểu thức đang đúng, hoặc chèn vào cuối ô nhập."));
             ui.add_space(6.0);
-            let cols = if ui.available_width() >= 640.0 { 2 } else { 1 };
-            egui::Grid::new("tb-calc-funcs").num_columns(cols * 2).spacing([10.0, 4.0]).show(ui, |ui| {
-                for row in engine::FUNC_INFO.chunks(cols) {
+            // Equal columns with the descriptions lined up and cut with "…" (full text on hover):
+            // a Grid took their full width and ran past the card's edge.
+            let w = ui.available_width();
+            let cols = if w >= 1080.0 { 3 } else if w >= 640.0 { 2 } else { 1 };
+            let gap = 16.0;
+            let col_w = ((w - gap * (cols - 1) as f32) / cols as f32).floor();
+            let sig_w = engine::FUNC_INFO.iter().map(|f| text_w(ui, f.1, egui::FontId::proportional(13.0))).fold(0.0, f32::max) + 24.0;
+            for row in engine::FUNC_INFO.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
                     for (name, sig, desc) in row {
-                        if kit::btn(ui, p, "", sig).on_hover_text(t(desc)).clicked() {
+                        let (cell, _) = ui.allocate_exact_size(Vec2::new(col_w, CONTROL_H), Sense::hover());
+                        let mut cu = ui.new_child(egui::UiBuilder::new().id_salt(("tb-calc-func", *name)).max_rect(cell).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                        cu.spacing_mut().item_spacing.x = 0.0;
+                        let b = kit::btn(&mut cu, p, "", sig).on_hover_text(t(desc));
+                        if b.clicked() {
                             pick = Some(insert_func(&self.input, name, valid));
                         }
-                        ui.label(RichText::new(t(desc)).size(12.5).color(p.fg2));
+                        cu.add_space((sig_w - b.rect.width()).max(0.0) + 10.0);
+                        cu.add(egui::Label::new(RichText::new(t(desc)).size(12.5).color(p.fg2)).truncate());
                     }
-                    ui.end_row();
-                }
-            });
+                });
+            }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 caption(ui, p, t("Hằng"));
@@ -3790,7 +3871,10 @@ impl State {
                         Err(e) => self.fl_err = Some(e),
                     }
                 }
-                ui.add_space(6.0);
+                let need = 6.0 + text_w(ui, t("Bit (hex)"), egui::FontId::proportional(11.5)) + ui.spacing().item_spacing.x + 220.0;
+                if !keep_together(ui, need) {
+                    ui.add_space(6.0);
+                }
                 caption(ui, p, t("Bit (hex)"));
                 let r = ui.add(egui::TextEdit::singleline(&mut self.fl_hex).id(egui::Id::NULL.with("tb-calc-fl-hex")).font(mono(14.0)).desired_width(220.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER));
                 if r.changed() {
@@ -3924,8 +4008,8 @@ impl State {
         let per_row: u32 = if w >= 32.0 * 20.0 + 7.0 * 8.0 || (n == 32 && w >= 32.0 * 10.0 + 7.0 * 8.0 + 24.0 * 2.0) { 32 } else { 16 };
         let (nib_gap, gap) = (8.0, 2.0);
         let groups = (per_row / 4) as f32;
-        let cell = ((w - (groups - 1.0) * nib_gap - (per_row as f32 - groups) * gap) / per_row as f32).clamp(10.0, 26.0);
-        let row_h = cell + 16.0;
+        let cell = ((w - (groups - 1.0) * nib_gap - (per_row as f32 - groups) * gap) / per_row as f32).clamp(10.0, if per_row == 32 { 34.0 } else { 26.0 });
+        let row_h = cell + 21.0;
         let rows = n.div_ceil(per_row);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, row_h * rows as f32), Sense::hover());
         let mut clicked = None;
@@ -3998,6 +4082,8 @@ impl State {
         let gap = 12.0;
         let widest = rows.iter().map(|(l, _, s)| measure(ui, l, &font(*s))).fold(0.0, f32::max);
         let label_w = widest.min(ui.available_width() * 0.4).ceil().max(40.0);
+        // The copy buttons line up just after the widest value, not at the far edge of a wide pane.
+        let value_w = rows.iter().map(|r| measure(ui, &r.1, &mono(13.5))).fold(0.0, f32::max).ceil() + 2.0;
         for (label, value, strong) in rows {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -4009,9 +4095,9 @@ impl State {
                 if shown != *label {
                     resp.on_hover_text(label);
                 }
-                let vw = (ui.available_width() - 24.0 - gap).max(60.0);
+                let vw = value_w.max(320.0).min(ui.available_width() - 24.0 - gap).max(60.0);
                 ui.allocate_ui_with_layout(Vec2::new(vw, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    // Full width, so the copy buttons line up on the right.
+                    // The same width in every row, so the copy buttons line up.
                     ui.set_min_width(vw);
                     ui.add(egui::Label::new(RichText::new(value).font(mono(13.5)).color(p.fg)).wrap());
                 });
@@ -4117,6 +4203,8 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 caption(ui, p, t("Số"));
                 ui.add(egui::TextEdit::singleline(&mut self.s.base_in).id(egui::Id::NULL.with("tb-calc-base")).font(mono(14.0)).desired_width(260.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER));
+                let need = text_w(ui, t("Từ hệ"), egui::FontId::proportional(11.5)) + ui.spacing().item_spacing.x + seg_w(ui, &["2", "8", "10", "16", t("Khác")]);
+                keep_together(ui, need);
                 caption(ui, p, t("Từ hệ"));
                 let mut from = self.s.base_from;
                 let named = [(2u32, "2"), (8, "8"), (10, "10"), (16, "16")];
@@ -4165,7 +4253,7 @@ impl State {
                         let s = engine::signed_radix(v, self.s.base_to);
                         // Wrapped in the room left of the copy button (a 128-digit binary would
                         // push it past the edge).
-                        let w = (ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(60.0);
+                        let w = (text_w(ui, &s, mono(13.5)).ceil() + 2.0).min(ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(60.0);
                         ui.allocate_ui_with_layout(Vec2::new(w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(&s).font(mono(13.5)).color(p.fg)).wrap());
                         });
@@ -4292,6 +4380,11 @@ mod page_tests {
         assert_eq!((s.data_in.as_str(), s.time_in.as_str(), s.base_in.as_str(), s.pct_a.as_str(), s.pct_b.as_str()), ("1", "90", "255", "45", "60"));
         let s: Saved = serde_json::from_str(r#"{"base_in":"0xff","pct_b":"80"}"#).unwrap();
         assert_eq!((s.base_in.as_str(), s.pct_b.as_str(), s.pct_a.as_str()), ("0xff", "80", "45"));
+        // The function list: an older file's "funcs_open" is ignored (automatic), a choice is kept.
+        let s: Saved = serde_json::from_str(r#"{"funcs_open":false}"#).unwrap();
+        assert_eq!(s.funcs_show, None);
+        let s: Saved = serde_json::from_str(&serde_json::to_string(&Saved { funcs_show: Some(false), ..Saved::default() }).unwrap()).unwrap();
+        assert_eq!(s.funcs_show, Some(false));
     }
 
     #[test]
