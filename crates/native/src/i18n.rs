@@ -8333,6 +8333,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đầu vào giống một JWT.", "The input looks like a JWT."),
             ("Đầu vào có vẻ đã được mã hoá.", "The input looks already encoded."),
             ("(văn bản rỗng)", "(empty text)"),
+            ("Dùng bản trên đĩa", "Use the file on disk"),
+            ("Ghi đè: giữ nội dung trong tab. Dùng bản trên đĩa: bỏ thay đổi chưa lưu trong tab.", "Overwrite: keep what is in the tab. Use the file on disk: drop the tab's unsaved changes."),
+            ("Một chương trình khác đã sửa \"{name}\" sau khi tab này đọc nó.", "Another program changed \"{name}\" after this tab read it."),
+            ("\"{name}\" đã đổi trên đĩa nên chưa lưu. Nhấn Ctrl+S để chọn giữ bản nào.", "\"{name}\" changed on disk, so it was not saved. Press Ctrl+S to choose which version to keep."),
+            ("Không đọc được \"{}\": đã giữ bản nháp chưa lưu", "Could not read \"{}\": the unsaved draft was kept"),
+            ("Thả file để mở tab, thả thư mục để mở thư mục đó", "Drop files to open them as tabs, or a folder to open it"),
+            ("Đang tự xuống dòng: bấm để tắt (Alt+Z)", "Word wrap is on: click to turn it off (Alt+Z)"),
         ])
     })
 }
