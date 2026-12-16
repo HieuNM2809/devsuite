@@ -187,6 +187,17 @@ pub struct State {
     city_filter: String,
     /// The unit a bare number in the converter is read in (None: detected by size).
     unit: Option<Unit>,
+    /// The top of the scrolled content and the height of the view, for lists that fill it.
+    view: (f32, f32),
+}
+
+/// A change made just before the app closes (or the page goes away) is still written.
+impl Drop for State {
+    fn drop(&mut self) {
+        if self.loaded && !cfg!(test) && self.last_saved.as_ref() != Some(&self.s) {
+            store_saved(&self.s);
+        }
+    }
 }
 
 impl Default for State {
@@ -218,6 +229,7 @@ impl Default for State {
             diff_init: false,
             city_filter: String::new(),
             unit: None,
+            view: (0.0, 0.0),
         }
     }
 }
@@ -297,16 +309,84 @@ fn cell(ui: &mut egui::Ui, w: f32, text: RichText) {
     });
 }
 
+/// A row of exactly `h` that is tinted under the pointer, so the copy button at the far right of
+/// a wide card is seen to belong to the text at its left.
+fn row(ui: &mut egui::Ui, p: &Palette, h: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let old = std::mem::replace(&mut ui.spacing_mut().interact_size.y, h);
+    let r = ui
+        .horizontal(|ui| {
+            ui.set_min_height(h);
+            add(ui);
+        })
+        .response
+        .rect;
+    ui.spacing_mut().interact_size.y = old;
+    if ui.rect_contains_pointer(r) {
+        ui.painter().set(bg, egui::epaint::RectShape::filled(r.expand2(egui::vec2(6.0, 1.0)), 5.0, p.bg3));
+    }
+}
+
+/// Label / value rows, in two columns (read down, then right) when there is room for both.
+fn kv_rows(ui: &mut egui::Ui, p: &Palette, rows: &[(String, String)]) {
+    if ui.available_width() < 1000.0 || rows.len() < 2 {
+        for (k, v) in rows {
+            kv(ui, p, k, v);
+        }
+        return;
+    }
+    let (left, right) = rows.split_at(rows.len().div_ceil(2));
+    ui.scope(|ui| {
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 28.0);
+        ui.columns(2, |cols| {
+            for (ui, part) in cols.iter_mut().zip([left, right]) {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (k, v) in part {
+                    kv(ui, p, k, v);
+                }
+            }
+        });
+    });
+}
+
+/// One span of the meeting planner: how long or how far off, then its time in every city. The
+/// times go on their own lines under it when they do not fit: cut, the last city was lost.
+fn hours_row(ui: &mut egui::Ui, p: &Palette, lead: &str, color: Color32, text: &str) {
+    const LEAD_W: f32 = 84.0;
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, p.fg).size().x);
+    let gap = ui.spacing().item_spacing.x;
+    let fits = tw + 1.0 <= ui.available_width() - LEAD_W - gap - 32.0;
+    row(ui, p, 28.0, |ui| {
+        cell(ui, LEAD_W, RichText::new(lead).family(crate::theme::semibold()).color(color));
+        let w = (ui.available_width() - 32.0).max(40.0);
+        cell(ui, w, RichText::new(if fits { text } else { "" }).monospace().color(p.fg));
+        copy_btn(ui, p, text);
+    });
+    if !fits {
+        ui.add(egui::Label::new(RichText::new(text).monospace().color(p.fg)).wrap());
+        ui.add_space(4.0);
+    }
+}
+
+/// "Copy all", disabled while there is nothing to copy.
+fn copy_all(ui: &mut egui::Ui, p: &Palette, items: &[String]) {
+    ui.add_enabled_ui(!items.is_empty(), |ui| {
+        if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
+            copy(ui.ctx(), &items.join("\n"));
+        }
+    });
+}
+
 /// A label / value row with a copy button; the label goes above the value when narrow.
 fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
     let narrow = ui.available_width() < 440.0;
     if narrow {
         ui.label(RichText::new(label).size(11.5).color(p.fg3));
     }
-    ui.horizontal(|ui| {
-        ui.set_min_height(26.0);
+    row(ui, p, 26.0, |ui| {
         if !narrow {
-            cell(ui, 180.0, RichText::new(label).color(p.fg2));
+            cell(ui, 196.0, RichText::new(label).color(p.fg2));
         }
         let w = (ui.available_width() - 32.0).max(40.0);
         cell(ui, w, RichText::new(value).monospace().color(p.fg));
@@ -314,7 +394,6 @@ fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
     });
 }
 
-/// A status line: a coloured icon and a text.
 /// Wakes the page after `after` so a clock on it moves, but not while the window is minimised:
 /// nothing is seen then, and restoring the window repaints it anyway.
 fn clock_tick(ctx: &egui::Context, after: std::time::Duration) {
@@ -323,6 +402,7 @@ fn clock_tick(ctx: &egui::Context, after: std::time::Duration) {
     }
 }
 
+/// A status line: a coloured icon and a text.
 fn status(ui: &mut egui::Ui, icon: &str, color: Color32, text: &str) {
     ui.horizontal_wrapped(|ui| {
         crate::icons::show(ui, icon, 14.0, color);
@@ -331,14 +411,14 @@ fn status(ui: &mut egui::Ui, icon: &str, color: Color32, text: &str) {
 }
 
 /// A scrolling list of generated values, each with its own copy button.
-fn out_list(ui: &mut egui::Ui, p: &Palette, id: &str, items: &[String]) {
+fn out_list(ui: &mut egui::Ui, p: &Palette, id: &str, items: &[String], max_h: f32) {
     egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let digits = items.len().to_string().len() as f32;
-        egui::ScrollArea::vertical().id_salt(("tb-time-out", id)).max_height(360.0).auto_shrink([false, true]).show_rows(ui, 28.0, items.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt(("tb-time-out", id)).max_height(max_h).auto_shrink([false, true]).show_rows(ui, 28.0, items.len(), |ui, range| {
             for i in range {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(28.0);
+                // Exactly the height given to show_rows: taller rows pushed the last ones out of reach.
+                row(ui, p, 28.0, |ui| {
                     if items.len() > 1 {
                         cell(ui, 10.0 + digits * 8.0, RichText::new(format!("{}", i + 1)).size(11.5).color(p.fg3));
                     }
@@ -369,12 +449,15 @@ fn city_zone_label(c: &City, when: DateTime<Utc>, en: bool) -> String {
     format!("{} · {}{}", if en { c.en } else { c.vi }, offset_label(off), if dst { " · DST" } else { "" })
 }
 
+/// The width of the time zone list in the toolbar.
+const ZONE_W: f32 = 210.0;
+
 fn zone_combo(ui: &mut egui::Ui, zone: &mut Zone) {
     let (now, en) = (Utc::now(), crate::i18n::english());
     let label = zone_label(*zone);
     // Truncated on one line: a long city name ("Los Angeles / San Francisco · UTC-07:00 · DST")
     // would otherwise wrap and make the toolbar row taller.
-    let r = egui::ComboBox::from_id_salt("tb-time-zone").width(210.0).height(420.0).truncate().selected_text(label.clone()).show_ui(ui, |ui| {
+    let r = egui::ComboBox::from_id_salt("tb-time-zone").width(ZONE_W).height(420.0).truncate().selected_text(label.clone()).show_ui(ui, |ui| {
         ui.selectable_value(zone, Zone::Local, zone_label(Zone::Local));
         ui.selectable_value(zone, Zone::Utc, "UTC");
         ui.separator();
@@ -453,23 +536,44 @@ impl State {
             if let Some(m) = problem {
                 kit::toast(ui.ctx(), kit::Kind::Error, m);
             }
+            // Screenshot runs only: states that are not saved, so a data folder cannot set them.
+            if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+                self.input = std::env::var("DEVSUITE_NATIVE_TIME_INPUT").unwrap_or_default();
+                match std::env::var("DEVSUITE_NATIVE_TIME_DIFF").as_deref() {
+                    Ok("add") => self.diff_mode = DiffMode::Add,
+                    Ok("format") => self.diff_mode = DiffMode::Format,
+                    _ => {}
+                }
+            }
         }
         let en = crate::i18n::english();
         ui.spacing_mut().interact_size.y = 30.0;
+        // No gap between the toolbar, its border and the page (a strip of page colour showed there).
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = gap;
             ui.horizontal_wrapped(|ui| {
                 kit::seg(ui, p, &mut self.s.page, &[(Page::Stamp, t("Dấu thời gian")), (Page::Diff, t("Khoảng thời gian")), (Page::Cron, "Cron"), (Page::Meet, t("Lịch họp")), (Page::Gen, t("Bộ tạo"))]);
                 if !matches!(self.s.page, Page::Gen | Page::Meet) {
-                    ui.add_space(6.0);
+                    // The icon goes to the next line together with its list, not alone at the end of this one.
+                    if ui.available_size_before_wrap().x < 6.0 + 14.0 + ZONE_W + 3.0 * ui.spacing().item_spacing.x {
+                        ui.end_row();
+                    } else {
+                        ui.add_space(6.0);
+                    }
                     crate::icons::show(ui, "calendar", 14.0, p.fg3);
                     zone_combo(ui, &mut self.s.zone);
                 }
             });
         });
         let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        ui.painter().hline(ui.max_rect().x_range(), y + 0.5, Stroke::new(1.0, p.border));
+        ui.add_space(1.0);
+        let view_h = ui.available_height();
         egui::ScrollArea::vertical().id_salt("tb-time-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            self.view = (ui.cursor().top(), view_h);
+            ui.spacing_mut().item_spacing.y = gap;
             egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 match self.s.page {
@@ -482,6 +586,12 @@ impl State {
             });
         });
         self.persist(ui.ctx());
+    }
+
+    /// The height from here to the bottom of the view (when scrolled to the top), at least 360:
+    /// a long list of results fills a tall window instead of stopping half way down.
+    fn list_height(&self, ui: &egui::Ui) -> f32 {
+        (self.view.1 - (ui.cursor().top() - self.view.0) - 26.0).max(360.0)
     }
 
     fn persist(&mut self, ctx: &egui::Context) {
@@ -520,16 +630,28 @@ impl State {
                 });
             });
             ui.add_space(6.0);
-            kv(ui, p, t("Unix (giây)"), &now.timestamp().to_string());
-            kv(ui, p, t("Unix (mili giây)"), &now.timestamp_millis().to_string());
-            kv(ui, p, "ISO 8601 (UTC)", &now.to_rfc3339_opts(SecondsFormat::Secs, true));
             let iw = z.iso_week();
-            kv(ui, p, t("Tuần ISO · ngày trong năm"), &format!("{}-W{:02}-{} · {}", iw.year(), iw.week(), z.weekday().number_from_monday(), z.ordinal()));
+            kv_rows(
+                ui,
+                p,
+                &[
+                    (t("Unix (giây)").to_string(), now.timestamp().to_string()),
+                    (t("Unix (mili giây)").to_string(), now.timestamp_millis().to_string()),
+                    ("ISO 8601 (UTC)".to_string(), now.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                    (t("Tuần ISO · ngày trong năm").to_string(), format!("{}-W{:02}-{} · {}", iw.year(), iw.week(), z.weekday().number_from_monday(), z.ordinal())),
+                ],
+            );
         });
 
+        // The converter comes before the world clock: in a small window its field was below the fold.
+        self.convert_ui(ui, p, en, now);
         let typed = parse_instant_as(&self.input, now, zone, self.unit).ok().map(|x| x.0);
         self.world_clock(ui, p, en, now, typed);
+    }
 
+    /// The converter's field and, under it, the moment in every notation.
+    fn convert_ui(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool, now: DateTime<Utc>) {
+        let zone = self.s.zone;
         card(ui, p, |ui| {
             head(ui, p, t("Chuyển đổi"), |_| {});
             if input_row(ui, p, &mut self.input, t("Số Unix, ISO 8601, RFC 2822 hoặc 2024-05-01 10:00")) {
@@ -543,7 +665,7 @@ impl State {
                 self.unit = None;
                 ui.label(RichText::new(t("Ví dụ (bấm để thử):")).size(12.0).color(p.fg3));
                 ui.horizontal_wrapped(|ui| {
-                    for ex in ["1700000000", "1700000000123", "2024-05-01T10:00:00Z", "Wed, 01 May 2024 10:00:00 +0700", "2024-05-01 10:00", "1 May 2024 10:00", "3 days ago", "hôm qua", "+2h 30m", "14:30"] {
+                    for ex in ["1700000000", "1700000000123", "2024-05-01T10:00:00Z", "Wed, 01 May 2024 10:00:00 +0700", "2024-05-01 10:00", "1 May 2024 10:00", "3 days ago", "hôm qua", "+2h 30m", "14:30", "01ARYZ6S41TSV4RRFFQ69G5FAV"] {
                         if kit::btn(ui, p, "", ex).clicked() {
                             self.input = ex.into();
                         }
@@ -598,14 +720,14 @@ impl State {
                     copy(ui.ctx(), &all);
                 }
             });
-            for (k, v) in stamp_rows(dt, now, zone, en) {
-                kv(ui, p, &k, &v);
-            }
+            kv_rows(ui, p, &stamp_rows(dt, now, zone, en));
         });
     }
 
     /// The world clock: the chosen cities at this moment, or at the converter's moment.
     fn world_clock(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool, now: DateTime<Utc>, typed: Option<DateTime<Utc>>) {
+        /// Room for "00:00:00" at 16 px.
+        const CLOCK_W: f32 = 82.0;
         let at_input = self.clock_at_input && typed.is_some();
         let when = if at_input { typed.unwrap_or(now) } else { now };
         let base_date = in_zone(when, self.s.zone).date_naive();
@@ -646,18 +768,19 @@ impl State {
                 // Narrow: name, time and buttons on the line, the date under them (a date column
                 // there would push the buttons past the right edge).
                 let narrow = ui.available_width() < 400.0;
-                ui.horizontal(|ui| {
-                    ui.set_min_height(30.0);
+                row(ui, p, 28.0, |ui| {
                     let w = ui.available_width();
                     let gap = ui.spacing().item_spacing.x;
-                    let name_w = if narrow { (w - 96.0 - 2.0 * 24.0 - 4.0 * gap).max(60.0) } else { (w * 0.32).clamp(110.0, 240.0) };
+                    let name_w = if narrow { (w - CLOCK_W - 2.0 * 24.0 - 4.0 * gap).max(60.0) } else { (w * 0.28).clamp(110.0, 240.0) };
                     cell(ui, name_w, RichText::new(if en { c.en } else { c.vi }).color(p.fg));
-                    cell(ui, 96.0, RichText::new(local.format("%H:%M:%S").to_string()).monospace().size(16.0).color(p.fg));
+                    cell(ui, CLOCK_W, RichText::new(local.format("%H:%M:%S").to_string()).monospace().size(16.0).color(p.fg));
                     let rest = (ui.available_width() - 72.0).max(60.0);
                     let wide = rest > 260.0;
                     let date_w = if wide { rest - 130.0 } else { rest };
                     if !narrow {
-                        cell(ui, date_w, RichText::new(format!("{date}{day}")).size(12.5).color(date_col));
+                        // No room for the offset column: the offset follows the date.
+                        let off_text = if wide { String::new() } else { format!(" · {}", offset_label(off)) };
+                        cell(ui, date_w, RichText::new(format!("{date}{day}{off_text}")).size(12.5).color(date_col));
                     }
                     if wide && !narrow {
                         let lab = if dst { format!("{} · DST", offset_label(off)) } else { offset_label(off) };
@@ -746,9 +869,7 @@ impl State {
                             copy(ui.ctx(), &rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
                         }
                     });
-                    for (k, v) in &rows {
-                        kv(ui, p, k, v);
-                    }
+                    kv_rows(ui, p, &rows);
                 });
                 if vn {
                     holiday_card(ui, p, en, in_zone(a, zone).date_naive(), in_zone(b, zone).date_naive());
@@ -802,9 +923,7 @@ impl State {
                                 copy(ui.ctx(), &rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
                             }
                         });
-                        for (k, v) in &rows {
-                            kv(ui, p, k, v);
-                        }
+                        kv_rows(ui, p, &rows);
                     }
                     None => status(ui, "alert", kit::bad_text(p), t("Kết quả nằm ngoài khoảng ngày giờ hợp lệ.")),
                 });
@@ -853,9 +972,7 @@ impl State {
                     copy(ui.ctx(), &rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
                 }
             });
-            for (k, v) in &rows {
-                kv(ui, p, k, v);
-            }
+            kv_rows(ui, p, &rows);
         });
     }
 
@@ -963,16 +1080,20 @@ impl State {
             });
             if lines.is_empty() {
                 status(ui, "info", p.fg3, t("Không có giờ làm việc chung trong ngày này. Thử nới giờ làm việc hoặc chọn ngày khác."));
+                // The next best: the hours that take everyone the least out of the working day.
+                let near = nearest_hours(&slots, from, to, 3);
+                if !near.is_empty() {
+                    ui.add_space(4.0);
+                    labeled(ui, p, t("Giờ ít lệch nhất so với giờ làm việc:"));
+                }
+                for (h, off) in near {
+                    let lead = tf(format!("lệch {} giờ", trim_float(f64::from(off) / 60.0, 2)));
+                    hours_row(ui, p, &lead, kit::warn_text(p), &run_text(&cities, &slots, h, h + 1, en));
+                }
             }
             for (i, l) in lines.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(28.0);
-                    let (a, b) = runs[i];
-                    cell(ui, 64.0, RichText::new(tf(format!("{} giờ", b - a))).family(crate::theme::semibold()).color(kit::ok_text(p)));
-                    let w = (ui.available_width() - 32.0).max(40.0);
-                    cell(ui, w, RichText::new(l).monospace().color(p.fg));
-                    copy_btn(ui, p, l);
-                });
+                let (a, b) = runs[i];
+                hours_row(ui, p, &tf(format!("{} giờ", b - a)), kit::ok_text(p), l);
             }
         });
         // The "now" marker moves.
@@ -1052,8 +1173,7 @@ impl State {
             let w = ui.available_width();
             let (w1, w2) = ((w * 0.3).clamp(90.0, 160.0), (w * 0.22).clamp(60.0, 140.0));
             for (k, f) in kinds {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(26.0);
+                row(ui, p, 26.0, |ui| {
                     cell(ui, w1, RichText::new(k.name(en)).color(p.fg2));
                     cell(ui, w2, RichText::new(&f.src).monospace().color(p.accent));
                     let rest = ui.available_width().max(40.0);
@@ -1081,16 +1201,17 @@ impl State {
                 status(ui, "info", p.fg3, t("Có lần đổi giờ trong danh sách (tính như Vixie cron): khi vặn đồng hồ lên, lịch giờ cố định rơi vào giờ bị bỏ qua chạy ngay sau lúc đổi; khi vặn lùi, lịch có * ở phút hoặc giờ chạy cả hai lượt của giờ lặp lại, lịch giờ cố định chỉ chạy một lần."));
             }
             for (i, r) in runs.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(26.0);
+                row(ui, p, 26.0, |ui| {
                     cell(ui, 24.0, RichText::new(format!("{}", i + 1)).size(11.5).color(p.fg3));
                     let narrow = ui.available_width() < 420.0;
-                    let rel = relative((r.with_timezone(&Utc) - now).num_seconds(), en);
-                    let w = (ui.available_width() - 32.0 - if narrow { 0.0 } else { 130.0 }).max(40.0);
+                    let rel = relative_fine((r.with_timezone(&Utc) - now).num_seconds(), en);
+                    // The relative time stands right after the date, not across a wide card from it.
+                    let w = if narrow { ui.available_width() - 32.0 } else { (ui.available_width() - 32.0 - 160.0).min(320.0) }.max(40.0);
                     let text = if mixed { format!("{} ({})", human(r, en), offset_label(r.offset().local_minus_utc() / 60)) } else { human(r, en) };
                     cell(ui, w, RichText::new(text).monospace().color(p.fg));
                     if !narrow {
-                        cell(ui, 126.0, RichText::new(rel).size(12.0).color(p.fg3));
+                        let rest = (ui.available_width() - 32.0).max(40.0);
+                        cell(ui, rest, RichText::new(rel).size(12.0).color(p.fg3));
                     }
                     copy_btn(ui, p, &lines[i]);
                 });
@@ -1154,6 +1275,8 @@ impl State {
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                // Further apart than a box and its own label.
+                ui.spacing_mut().item_spacing.x = 16.0;
                 ui.checkbox(&mut self.s.uuid_upper, t("Chữ hoa"));
                 ui.checkbox(&mut self.s.uuid_dashes, t("Có gạch nối"));
                 ui.checkbox(&mut self.s.uuid_braces, t("Ngoặc { }"));
@@ -1161,9 +1284,7 @@ impl State {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 again |= ui.add(kit::primary(t("Tạo mới"), p).min_size(egui::vec2(0.0, 30.0))).clicked();
-                if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
-                    copy(ui.ctx(), &self.uuid_text.join("\n"));
-                }
+                copy_all(ui, p, &self.uuid_text);
             });
         });
         let key = (self.s.uuid_v7, self.s.uuid_n.clamp(1, 1000));
@@ -1181,7 +1302,7 @@ impl State {
             self.uuid_text = self.uuids.iter().map(|b| format_uuid(b, fmt.0, fmt.1, fmt.2)).collect();
         }
         if !self.uuid_text.is_empty() {
-            out_list(ui, p, "uuid", &self.uuid_text);
+            out_list(ui, p, "uuid", &self.uuid_text, self.list_height(ui));
         }
     }
 
@@ -1190,7 +1311,14 @@ impl State {
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 labeled(ui, p, t("Độ dài"));
-                ui.add(egui::Slider::new(&mut self.s.pw.len, 4..=128).show_value(false));
+                // The rail was the card's own colour, and the handle as tall as a button.
+                let old = ui.style().clone();
+                ui.spacing_mut().slider_width = 200.0;
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.visuals_mut().widgets.inactive.bg_fill = crate::theme::border2(p);
+                ui.visuals_mut().selection.bg_fill = p.accent;
+                ui.add(egui::Slider::new(&mut self.s.pw.len, 4..=128).show_value(false).trailing_fill(true));
+                ui.set_style(old);
                 number(ui, &mut self.s.pw.len, 4..=128, 56.0);
                 ui.add_space(8.0);
                 labeled(ui, p, t("Số lượng"));
@@ -1198,6 +1326,7 @@ impl State {
             });
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
                 ui.checkbox(&mut self.s.pw.lower, "a–z");
                 ui.checkbox(&mut self.s.pw.upper, "A–Z");
                 ui.checkbox(&mut self.s.pw.digits, "0–9");
@@ -1214,9 +1343,7 @@ impl State {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 again |= ui.add(kit::primary(t("Tạo mới"), p).min_size(egui::vec2(0.0, 30.0))).clicked();
-                if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
-                    copy(ui.ctx(), &self.pws.join("\n"));
-                }
+                copy_all(ui, p, &self.pws);
             });
         });
         self.s.pw.len = self.s.pw.len.clamp(4, 128);
@@ -1231,7 +1358,7 @@ impl State {
             self.pw_key = Some(key);
         }
         if !self.pws.is_empty() {
-            out_list(ui, p, "pw", &self.pws);
+            out_list(ui, p, "pw", &self.pws, self.list_height(ui));
         }
     }
 
@@ -1287,9 +1414,7 @@ impl State {
             }
             ui.horizontal(|ui| {
                 again |= ui.add(kit::primary(t("Tạo mới"), p).min_size(egui::vec2(0.0, 30.0))).clicked();
-                if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
-                    copy(ui.ctx(), &self.rands.join("\n"));
-                }
+                copy_all(ui, p, &self.rands);
             });
         });
         let s = &self.s;
@@ -1310,7 +1435,7 @@ impl State {
             }
         }
         if !self.rands.is_empty() {
-            out_list(ui, p, "rand", &self.rands);
+            out_list(ui, p, "rand", &self.rands, self.list_height(ui));
         }
     }
 }
@@ -1591,7 +1716,7 @@ fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots:
     painter.text(egui::pos2(rect.left(), y + row_h / 2.0), egui::Align2::LEFT_CENTER, t("Giờ chung"), egui::FontId::new(12.5, crate::theme::semibold()), p.fg2);
     for (h, s) in slots.iter().enumerate() {
         let cr = egui::Rect::from_min_size(egui::pos2(col_x(h) + 1.0, y + row_h / 2.0 - 4.0), Vec2::new(cw - 2.0, 8.0));
-        painter.rect_filled(cr, 4.0, if s.all { kit::GREEN } else { kit::mix(p.bg3, p.bg, 0.5) });
+        painter.rect_filled(cr, 4.0, if s.all { kit::GREEN } else { p.bg3 });
     }
     if let Some(h) = hovered {
         let col = egui::Rect::from_min_max(egui::pos2(col_x(h), rect.top() - 1.0), egui::pos2(col_x(h + 1), rect.bottom() - gap + 1.0));
@@ -1829,6 +1954,18 @@ pub enum Source {
     Relative,
     /// JavaScript's `Date.toString()`: "Wed May 01 2024 10:00:00 GMT+0700 (Indochina Time)".
     JsDate,
+    /// An id that carries its creation time.
+    Id(IdKind),
+}
+
+/// The ids whose creation time can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdKind {
+    /// Version 1, 6 or 7.
+    Uuid(u8),
+    Ulid,
+    /// MongoDB's 12-byte ObjectId.
+    ObjectId,
 }
 
 impl Source {
@@ -1851,6 +1988,11 @@ impl Source {
             (Source::Relative, false) => "Thời gian tương đối (tính từ bây giờ)",
             (Source::Relative, true) => "Relative time (from now)",
             (Source::JsDate, _) => "JavaScript Date",
+            (Source::Id(IdKind::Uuid(1)), _) => "UUID v1",
+            (Source::Id(IdKind::Uuid(6)), _) => "UUID v6",
+            (Source::Id(IdKind::Uuid(_)), _) => "UUID v7",
+            (Source::Id(IdKind::Ulid), _) => "ULID",
+            (Source::Id(IdKind::ObjectId), _) => "MongoDB ObjectId",
         }
     }
 }
@@ -2016,6 +2158,9 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
     if let Some((ns, unit)) = parse_unix_as(s, unit) {
         return from_nanos(ns).map(|d| (d, Source::Unix(unit))).ok_or("range");
     }
+    if let Some(r) = id_time(s) {
+        return r.map(|(d, k)| (d, Source::Id(k)));
+    }
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
         return Ok((d.with_timezone(&Utc), Source::Iso));
     }
@@ -2077,9 +2222,57 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
     Err("format")
 }
 
+/// The creation time inside an id: UUID v1 / v6 / v7 (with or without dashes, braces or
+/// "urn:uuid:"), ULID, MongoDB ObjectId. None when the text is no such id; Err("uuid") for a UUID
+/// of a version without a time.
+fn id_time(s: &str) -> Option<Result<(DateTime<Utc>, IdKind), &'static str>> {
+    // Everything below indexes bytes.
+    if !s.is_ascii() {
+        return None;
+    }
+    let body = s.strip_prefix("urn:uuid:").unwrap_or(s);
+    let body = body.strip_prefix('{').and_then(|b| b.strip_suffix('}')).unwrap_or(body);
+    let b = body.as_bytes();
+    let hex = if b.len() == 36 && [8, 13, 18, 23].iter().all(|&i| b[i] == b'-') { body.replace('-', "") } else { body.to_string() };
+    let is_hex = hex.bytes().all(|c| c.is_ascii_hexdigit());
+    if hex.len() == 32 && is_hex {
+        let v = u128::from_str_radix(&hex, 16).ok()?;
+        // 100 ns ticks since 1582-10-15, the start of the Gregorian calendar.
+        let gregorian = |ticks: u128| from_nanos((ticks as i128 - 0x01b2_1dd2_1381_4000) * 100);
+        let (low, mid, high) = (v >> 96, v >> 80 & 0xffff, v >> 64 & 0xfff);
+        let version = (v >> 76 & 0xf) as u8;
+        let when = match version {
+            _ if v >> 62 & 3 != 2 => None,
+            1 => gregorian(high << 48 | mid << 32 | low),
+            6 => gregorian(low << 28 | mid << 12 | high),
+            7 => from_nanos((v >> 80) as i128 * 1_000_000),
+            _ => None,
+        };
+        return Some(when.map(|d| (d, IdKind::Uuid(version))).ok_or("uuid"));
+    }
+    if s.len() == 24 && is_hex {
+        let secs = i64::from_str_radix(&s[..8], 16).ok()?;
+        return Some(DateTime::from_timestamp(secs, 0).map(|d| (d, IdKind::ObjectId)).ok_or("range"));
+    }
+    // ULID: 26 Crockford base-32 digits (no I, L, O, U), the first ten are milliseconds in 48 bits.
+    if s.len() == 26 && s.as_bytes()[0] <= b'7' {
+        let mut ms = 0i128;
+        for (i, c) in s.bytes().enumerate() {
+            let d = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".iter().position(|x| *x == c.to_ascii_uppercase())?;
+            if i < 10 {
+                ms = ms * 32 + d as i128;
+            }
+        }
+        return Some(from_nanos(ms * 1_000_000).map(|d| (d, IdKind::Ulid)).ok_or("range"));
+    }
+    None
+}
+
 /// The message for a parse error.
 pub fn parse_error_text(e: &str, en: bool) -> &'static str {
     match (e, en) {
+        ("uuid", false) => "UUID này không chứa thời gian (chỉ UUID v1, v6 và v7 có).",
+        ("uuid", true) => "This UUID holds no time (only UUID v1, v6 and v7 do).",
         ("range", false) => "Ngoài khoảng hỗ trợ: chỉ đọc được năm 1 đến 9999.",
         ("range", true) => "Out of range: only years 1 to 9999 are supported.",
         ("gap", false) => "Giờ này không tồn tại trong múi giờ đã chọn (đổi giờ mùa hè).",
@@ -2139,6 +2332,31 @@ pub fn relative(delta: i64, en: bool) -> String {
         (false, true) => format!("in {}", plural(n, one, many)),
         (true, false) => format!("{n} {vi} trước"),
         (false, false) => format!("{n} {vi} nữa"),
+    }
+}
+
+/// [`relative`] with the next smaller unit from an hour to a month away, so runs 15 minutes apart
+/// do not all read "in 1 hour": "1 giờ 22 phút nữa" / "in 2 days 3 hours".
+pub fn relative_fine(delta: i64, en: bool) -> String {
+    let a = delta.unsigned_abs() as i64;
+    let (secs, vi, one, many) = if (3600..86_400).contains(&a) {
+        (60, "phút", "minute", "minutes")
+    } else if (86_400..30 * 86_400).contains(&a) {
+        (3600, "giờ", "hour", "hours")
+    } else {
+        return relative(delta, en);
+    };
+    let big = if a < 86_400 { 3600 } else { 86_400 };
+    let (n, m) = (a / big, a % big / secs);
+    if m == 0 {
+        return relative(delta, en);
+    }
+    let (bvi, bone, bmany) = if big == 3600 { ("giờ", "hour", "hours") } else { ("ngày", "day", "days") };
+    match (delta < 0, en) {
+        (true, true) => format!("{} {} ago", plural(n, bone, bmany), plural(m, one, many)),
+        (false, true) => format!("in {} {}", plural(n, bone, bmany), plural(m, one, many)),
+        (true, false) => format!("{n} {bvi} {m} {vi} trước"),
+        (false, false) => format!("{n} {bvi} {m} {vi} nữa"),
     }
 }
 
@@ -3249,6 +3467,8 @@ pub fn values_text(f: &Field, kind: FieldKind, en: bool) -> String {
     if vals.len() as u32 == hi - lo + 1 {
         return if en { "every value".into() } else { "mọi giá trị".into() };
     }
+    // A weekday by its name: "1–5" does not say which day a week starts on.
+    let name = |v: u32| if kind == FieldKind::Dow { value_name(v, kind, en) } else { v.to_string() };
     // Runs of three or more as "a–b".
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
@@ -3258,10 +3478,10 @@ pub fn values_text(f: &Field, kind: FieldKind, en: bool) -> String {
             j += 1;
         }
         if j >= i + 2 {
-            out.push(format!("{}–{}", vals[i], vals[j]));
+            out.push(format!("{}–{}", name(vals[i]), name(vals[j])));
         } else {
             for v in &vals[i..=j] {
-                out.push(v.to_string());
+                out.push(name(*v));
             }
         }
         i = j + 1;
@@ -3749,6 +3969,34 @@ pub fn overlap_runs(slots: &[MeetSlot]) -> Vec<(usize, usize)> {
         out.push((a, slots.len()));
     }
     out
+}
+
+/// For a day without shared hours: up to `n` hours that take the cities the least out of their
+/// working day, as (slot, how far the worst-off city is from it in minutes), best first. Hours
+/// that are on a weekend somewhere are left out.
+pub fn nearest_hours(slots: &[MeetSlot], from: u32, to: u32, n: usize) -> Vec<(usize, u32)> {
+    let (from, to) = (from as i64 * 60, to as i64 * 60);
+    let mut v: Vec<(i64, i64, usize)> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.cells.is_empty() && s.cells.iter().all(|c| c.local.weekday().num_days_from_monday() < 5))
+        .map(|(i, s)| {
+            let off = s.cells.iter().map(|c| {
+                let m = i64::from(c.local.hour() * 60 + c.local.minute());
+                // Before the day starts or after it ends, whichever is closer around the clock.
+                if m < from {
+                    (from - m).min(m + 60 + 1440 - to)
+                } else if m + 60 > to {
+                    (m + 60 - to).min(from + 1440 - m)
+                } else {
+                    0
+                }
+            });
+            (off.clone().max().unwrap_or(0), off.sum(), i)
+        })
+        .collect();
+    v.sort_unstable();
+    v.into_iter().take(n).map(|(worst, _, i)| (i, worst as u32)).collect()
 }
 
 /// A run of shared hours in every city: "Hà Nội 14:00–16:00 · London 08:00–10:00".
@@ -4311,6 +4559,53 @@ mod tests {
         assert!(meeting_slots(&cities(&["hanoi", "tokyo"]), sat, 9, 18).iter().all(|x| !x.all));
         assert!(meeting_slots(&[], mon, 9, 18).is_empty());
         assert_eq!(run_text(&hl, &s, 3, 3, true), "");
+    }
+
+    #[test]
+    fn the_least_bad_hours_are_found() {
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let s = meeting_slots(&cities(&["hanoi", "london", "newyork"]), mon, 9, 18);
+        // 19:00 in Hanoi is 07:00 in New York: both two hours out.
+        assert_eq!(nearest_hours(&s, 9, 18, 3), vec![(19, 120), (18, 180), (20, 180)]);
+        let sat = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        assert!(nearest_hours(&meeting_slots(&cities(&["hanoi", "tokyo"]), sat, 9, 18), 9, 18, 3).is_empty());
+        assert!(nearest_hours(&[], 9, 18, 3).is_empty());
+    }
+
+    #[test]
+    fn ids_give_their_creation_time() {
+        let t = utc(2022, 2, 22, 19, 22, 22);
+        // The examples of RFC 9562, the ULID specification and the MongoDB manual.
+        for (s, v) in [("017F22E2-79B0-7CC3-98C4-DC0C0C07398F", 7), ("C232AB00-9414-11EC-B3C8-9F6BDECED846", 1), ("{1ec9414c-232a-6b00-b3c8-9f6bdeced846}", 6), ("urn:uuid:017f22e279b07cc398c4dc0c0c07398f", 7)] {
+            assert_eq!(parse_instant(s, now(), Zone::Utc), Ok((t, Source::Id(IdKind::Uuid(v)))), "{s}");
+        }
+        let (d, src) = parse_instant("01ARYZ6S41TSV4RRFFQ69G5FAV", now(), Zone::Utc).unwrap();
+        assert_eq!((d.timestamp_millis(), src), (1_469_918_176_385, Source::Id(IdKind::Ulid)));
+        assert_eq!(parse_instant("507f1f77bcf86cd799439011", now(), Zone::Utc), Ok((utc(2012, 10, 17, 21, 13, 27), Source::Id(IdKind::ObjectId))));
+        // A random UUID has no time, and near misses are not ids.
+        assert_eq!(parse_instant("550e8400-e29b-41d4-a716-446655440000", now(), Zone::Utc), Err("uuid"));
+        assert_eq!(parse_instant("01ARYZ6S41TSV4RRFFQ69G5FAU", now(), Zone::Utc), Err("format"));
+        assert_eq!(parse_instant("{}", now(), Zone::Utc), Err("format"));
+        assert_eq!(parse_instant("đđđđđđđđđđđđđ", now(), Zone::Utc), Err("format"));
+    }
+
+    #[test]
+    fn relative_times_with_two_units() {
+        assert_eq!(relative_fine(4920, false), "1 giờ 22 phút nữa");
+        assert_eq!(relative_fine(-3660, true), "1 hour 1 minute ago");
+        assert_eq!(relative_fine(7200, true), "in 2 hours");
+        assert_eq!(relative_fine(2 * 86_400 + 3 * 3600 + 59, true), "in 2 days 3 hours");
+        assert_eq!(relative_fine(600, false), "10 phút nữa");
+        assert_eq!(relative_fine(40 * 86_400, false), "1 tháng nữa");
+        assert_eq!(relative_fine(i64::MIN, true), relative(i64::MIN, true));
+    }
+
+    #[test]
+    fn weekday_values_are_named() {
+        let c = parse_cron("0 9 * * 1-5").unwrap();
+        assert_eq!(values_text(&c.dow, FieldKind::Dow, false), "Thứ Hai–Thứ Sáu");
+        let c = parse_cron("0 9 * * 0,6").unwrap();
+        assert_eq!(values_text(&c.dow, FieldKind::Dow, true), "Sunday, Saturday");
     }
 
     #[test]
