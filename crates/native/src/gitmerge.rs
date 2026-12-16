@@ -71,6 +71,8 @@ pub struct Merge {
     /// "<<<<<<<" lines of a block that never closes (kept as common text by `parse`): still
     /// unresolved, so saving stays blocked until they are fixed by hand.
     stray: usize,
+    /// Long unchanged runs shown whole, by segment index (folded to their ends otherwise).
+    unfolded: std::collections::HashSet<usize>,
 }
 
 /// The picks (and a hand-edited result they replaced) before one change.
@@ -413,6 +415,12 @@ impl Merge {
         let raw = read_text(&full)?;
         let mut m = Self::from_text(path, &raw);
         m.full = full;
+        // Test switch: DEVSUITE_NATIVE_GIT_MERGE=picked | result opens with every conflict taken from ours / on the result tab.
+        match std::env::var("DEVSUITE_NATIVE_GIT_MERGE").as_deref() {
+            Ok("picked") => m.set_all(Pick::Ours),
+            Ok("result") => m.result_tab = true,
+            _ => {}
+        }
         Ok(m)
     }
 
@@ -429,7 +437,7 @@ impl Merge {
         let base_marks = own_marks(&segs);
         let lines = conflict_lines(&segs);
         let stray = stray_opens(&segs);
-        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false, stray }
+        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false, stray, unfolded: Default::default() }
     }
 
     /// The picks now, with the result text when it was edited by hand.
@@ -752,9 +760,18 @@ fn ink(p: &Palette, c: Color32) -> Color32 {
 
 /// A small rounded label: text on a tint of `color`.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, color: Color32) -> egui::Response {
-    egui::Frame::new().fill(color.gamma_multiply(0.16)).corner_radius(9).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(11.5).color(ink(p, color)).family(crate::theme::semibold()));
-    }).response
+    // Painted, not a Frame: in a row a Frame's inside is as tall as a control, and the label then
+    // looks like one more button.
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::new(11.5, crate::theme::semibold()), ink(p, color));
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 16.0, 22.0), egui::Sense::hover());
+    ui.painter().rect_filled(r, 11.0, color.gamma_multiply(0.16));
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, p.fg);
+    resp
+}
+
+/// The width of one line of `text`.
+fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x)
 }
 
 /// One of the header's bulk actions.
@@ -808,8 +825,8 @@ fn bulk_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, b: Bulk) {
         } else {
             ("history", crate::i18n::t("Hoàn tác lựa chọn vừa rồi (Ctrl+Z)"), crate::i18n::t("Chưa có lựa chọn nào để hoàn tác"))
         };
-        let r = ui.add_enabled_ui(can, |ui| kit::icon_btn(ui, p, icon, tip)).inner;
-        let r = if can { r } else { r.on_disabled_hover_text(off) };
+        // Not add_enabled_ui: its child ui cannot move to the next row when the buttons wrap.
+        let r = ui.add_enabled(can, |ui: &mut egui::Ui| kit::icon_btn(ui, p, icon, &if can { tip.to_string() } else { format!("{tip}\n{off}") }));
         if r.clicked() {
             if redo {
                 m.redo();
@@ -857,40 +874,63 @@ fn code_block(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, chosen:
     let fill = if chosen { edge.gamma_multiply(if p.dark { 0.18 } else { 0.10 }) } else { p.bg2 };
     let r = egui::Frame::new().fill(fill).stroke(Stroke::new(if chosen { 1.5 } else { 1.0 }, if chosen { edge } else { p.border })).corner_radius(4).inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        // Only the last line end: blank lines at the end are part of the side.
-        let t = if text.is_empty() { crate::i18n::t("(trống)") } else { text.strip_suffix('\n').unwrap_or(text) };
-        if text.is_empty() || !marks.contains(&true) {
-            ui.label(RichText::new(t).monospace().size(12.5).color(if text.is_empty() { p.fg3 } else { p.fg }));
-            return;
-        }
-        let plain = egui::TextFormat { font_id: egui::FontId::monospace(12.5), color: p.fg, ..Default::default() };
-        let hl = egui::TextFormat { background: edge.gamma_multiply(if p.dark { 0.30 } else { 0.18 }), ..plain.clone() };
-        let mut job = egui::text::LayoutJob::default();
-        for (k, line) in t.split('\n').enumerate() {
-            if k > 0 {
-                job.append("\n", 0.0, plain.clone());
-            }
-            let on = marks.get(k).copied().unwrap_or(false);
-            // A changed blank line still shows its tint.
-            job.append(if on && line.is_empty() { " " } else { line }, 0.0, if on { hl.clone() } else { plain.clone() });
-        }
-        ui.add(egui::Label::new(job).wrap());
+        // Plain left-aligned text: in the justified layout of `ui.columns` egui drops the first
+        // line's indentation and stretches the spaces of wrapped lines.
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| code_text(ui, p, text, edge, marks));
     });
     // The side's colour as a bar down the left edge.
     let rr = r.response.rect;
     ui.painter().rect_filled(egui::Rect::from_min_max(rr.min + egui::vec2(1.0, 1.0), egui::pos2(rr.left() + 4.0, rr.bottom() - 1.0)), egui::CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, edge.gamma_multiply(if chosen { 1.0 } else { 0.6 }));
 }
 
+/// What a side's block says in place of text that would look like an empty box: None for text
+/// with something to see.
+fn blank_note(text: &str) -> Option<&'static str> {
+    if text.is_empty() {
+        Some(crate::i18n::t("(trống)"))
+    } else if text.trim().is_empty() {
+        Some(crate::i18n::t("(chỉ có khoảng trắng)"))
+    } else {
+        None
+    }
+}
+
+/// The text of a `code_block`.
+fn code_text(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, marks: &[bool]) {
+    if let Some(note) = blank_note(text) {
+        ui.label(RichText::new(note).size(12.5).italics().color(p.fg3));
+        return;
+    }
+    // Only the last line end: blank lines at the end are part of the side.
+    let t = text.strip_suffix('\n').unwrap_or(text);
+    if !marks.contains(&true) {
+        ui.add(egui::Label::new(RichText::new(t).monospace().size(12.5).color(p.fg)).wrap());
+        return;
+    }
+    let plain = egui::TextFormat { font_id: egui::FontId::monospace(12.5), color: p.fg, ..Default::default() };
+    let hl = egui::TextFormat { background: edge.gamma_multiply(if p.dark { 0.30 } else { 0.18 }), ..plain.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    for (k, line) in t.split('\n').enumerate() {
+        if k > 0 {
+            job.append("\n", 0.0, plain.clone());
+        }
+        let on = marks.get(k).copied().unwrap_or(false);
+        // A changed blank line still shows its tint.
+        job.append(if on && line.is_empty() { " " } else { line }, 0.0, if on { hl.clone() } else { plain.clone() });
+    }
+    ui.add(egui::Label::new(job).wrap());
+}
+
 /// The confirmation for an `Ask`; returns the answer once given (true = go ahead).
 fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<bool> {
     let mut answer = None;
     let (title, text, ok) = match a {
-        Ask::All(pk) => (
+        Ask::All(pk) if pk != Pick::None => (
             crate::i18n::t("Ghi đè kết quả đã sửa tay?"),
             crate::i18n::tf(format!("Bạn đã sửa tay tab Kết quả. Lấy hết {} sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.", pick_label(pk).to_lowercase())),
             crate::i18n::t("Ghi đè"),
         ),
-        Ask::One(..) | Ask::Simple => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
+        Ask::All(_) | Ask::One(..) | Ask::Simple => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
         Ask::Back => (crate::i18n::t("Bỏ thay đổi chưa lưu?"), crate::i18n::tf(format!("Các lựa chọn và chỉnh sửa cho {} chưa được lưu. File trên đĩa giữ nguyên.", m.path)), crate::i18n::t("Bỏ và quay lại")),
         Ask::Disk => (crate::i18n::t("File đã đổi trên đĩa"), crate::i18n::tf(format!("{} đã bị sửa (hoặc xoá) bên ngoài từ lúc mở trình gộp. Lưu sẽ ghi đè các thay đổi đó.", m.path)), crate::i18n::t("Vẫn lưu")),
     };
@@ -993,7 +1033,14 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     }
     // Bulk picks and undo / redo go in the header row when it has room, else on a row of their own.
     let bulk = if total > 0 { bulk_items(m, done) } else { Vec::new() };
-    let wide = ui.available_width() >= bulk_width(ui, &bulk) + 620.0;
+    // Measured, so a language with shorter labels keeps the one row longer.
+    let semi = |size| egui::FontId::new(size, crate::theme::semibold());
+    let title_w = text_w(ui, crate::i18n::t("Gộp 3 bên"), egui::FontId::new(15.0, crate::theme::bold())) + 8.0;
+    let path_w = text_w(ui, &m.path, semi(13.0)).min(220.0);
+    // Back, the merge icon, the keys button and save, the gaps between them and the frame's margins.
+    let fixed = text_w(ui, crate::i18n::t("Quay lại"), semi(13.0)) + 46.0 + 16.0 + 24.0 + text_w(ui, crate::i18n::t("Lưu & đánh dấu đã giải quyết"), semi(13.0)) + 22.0 + 5.0 * 8.0 + 22.0;
+    let wide = ui.available_width() >= fixed + title_w + path_w + bulk_width(ui, &bulk);
+    let titled = ui.available_width() >= fixed + title_w + path_w;
     // Header: back, title and file, the bulk picks and save.
     egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1004,7 +1051,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             }
             crate::icons::show(ui, "merge", 16.0, p.accent);
             // Very narrow: the path and save need the room more than the title.
-            if ui.available_width() >= 560.0 {
+            if titled {
                 ui.label(RichText::new(crate::i18n::t("Gộp 3 bên")).family(crate::theme::bold()).size(15.0));
             }
             // Right side first, so the path gets what is left.
@@ -1029,7 +1076,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let room = ui.available_width() - 4.0;
-                    let shown = kit::elide(ui, &m.path, room, 13.0);
+                    // The middle goes first: the file name at the end says the most.
+                    let shown = kit::elide_middle(ui, &m.path, room, 13.0);
                     let r = ui.label(RichText::new(&shown).color(p.fg2));
                     if shown != m.path {
                         r.on_hover_text(&m.path);
@@ -1068,7 +1116,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             } else {
                 chip(ui, p, &crate::i18n::tf(format!("Còn {remaining} xung đột")), AMBER);
             }
-            if !m.manual {
+            // A narrow result tab needs the room for its two buttons.
+            if !m.manual && (row_wide || !m.result_tab) {
                 ui.label(RichText::new(crate::i18n::tf(format!("{done}/{total} đã chọn"))).size(12.0).color(p.fg3));
             }
         }
@@ -1087,8 +1136,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                     ui.ctx().copy_text(m.result.clone());
                     kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã copy"));
                 }
-                let r = ui.add_enabled_ui(remaining > 0, |ui| kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Chọn dấu xung đột tiếp theo trong kết quả (F8)"))).inner;
-                let r = if remaining > 0 { r } else { r.on_disabled_hover_text(crate::i18n::t("Kết quả không còn dấu xung đột")) };
+                let tip = if remaining > 0 { crate::i18n::t("Chọn dấu xung đột tiếp theo trong kết quả (F8)") } else { crate::i18n::t("Kết quả không còn dấu xung đột") };
+                let r = ui.add_enabled(remaining > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "arrow-down", tip));
                 if r.clicked() {
                     m.jump = true;
                 }
@@ -1108,7 +1157,9 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     ui.add_space(4.0);
     if m.result_tab {
         egui::ScrollArea::vertical().id_salt("merge-result").auto_shrink(false).show(ui, |ui| {
-            let out = egui::TextEdit::multiline(&mut m.result).id_salt("merge-result-edit").code_editor().desired_width(f32::INFINITY).desired_rows(30).show(ui);
+            // At least as tall as the pane, so a short file's box does not end half way down.
+            let room = egui::vec2(0.0, ui.available_height());
+            let out = egui::TextEdit::multiline(&mut m.result).id_salt("merge-result-edit").code_editor().margin(egui::Margin::symmetric(10, 8)).desired_width(f32::INFINITY).min_size(room).show(ui);
             if out.response.changed() {
                 m.manual = true;
             }
@@ -1157,11 +1208,12 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         return out;
     }
     let mut chosen: Option<(usize, Pick)> = None;
+    let mut unfold: Option<usize> = None;
     let cur = m.cur.min(total - 1);
     let mut scroll = std::mem::take(&mut m.scroll);
     let mut n = 0;
     egui::ScrollArea::vertical().id_salt("merge-hunks").auto_shrink(false).show(ui, |ui| {
-        for s in &m.segs {
+        for (k, s) in m.segs.iter().enumerate() {
             match s {
                 Seg::Same(t) => {
                     let lines: Vec<&str> = t.strip_suffix('\n').unwrap_or(t).split('\n').collect();
@@ -1170,11 +1222,14 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                             ui.label(RichText::new(ls.join("\n")).monospace().size(12.5).color(p.fg3));
                         }
                     };
-                    if lines.len() <= 7 {
+                    if lines.len() <= 7 || m.unfolded.contains(&k) {
                         show(ui, &lines);
                     } else {
                         show(ui, &lines[..3]);
-                        ui.label(RichText::new(crate::i18n::tf(format!("⋯ {} dòng giống nhau", lines.len() - 6))).size(11.5).color(p.fg3).italics());
+                        let more = RichText::new(crate::i18n::tf(format!("⋯ {} dòng giống nhau, bấm để hiện", lines.len() - 6))).size(11.5);
+                        if ui.add(egui::Button::new(more.color(p.fg3)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            unfold = Some(k);
+                        }
                         show(ui, &lines[lines.len() - 3..]);
                     }
                 }
@@ -1189,6 +1244,9 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                         let w = ui.available_width();
                         // The pick buttons share the title row only when they fit beside it.
                         let fits = w >= picks.iter().map(|v| pick_w(ui, pick_label(*v)) + 6.0).sum::<f32>() + 240.0;
+                        // As tall as the buttons from the start: the labels, placed first, are
+                        // then centred on them.
+                        let row_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, if fits { 30.0 } else { 26.0 });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(RichText::new(crate::i18n::tf(format!("Xung đột {}/{total}", i + 1))).family(crate::theme::semibold()));
@@ -1207,6 +1265,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                                 });
                             }
                         });
+                        ui.spacing_mut().interact_size.y = row_h;
                         if !fits {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -1225,7 +1284,9 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                         let side = |ui: &mut egui::Ui, title: &str, name: &str, c: Color32, text: &str, marks: &[bool]| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(RichText::new("●").size(11.0).color(c));
+                                // Painted: the "●" glyph is tiny in the UI font and sits low.
+                                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 4.0, c);
                                 let r = ui.label(RichText::new(title).size(12.0).color(ink(p, c)).family(crate::theme::semibold()));
                                 if marks.contains(&true) {
                                     r.on_hover_text(legend);
@@ -1277,6 +1338,9 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             }
         }
     });
+    if let Some(k) = unfold {
+        m.unfolded.insert(k);
+    }
     if let Some((i, v)) = chosen {
         m.cur = i;
         if out.is_none() {
@@ -1709,6 +1773,14 @@ mod tests {
         assert_eq!(bulk_items(&m, 1), vec![Bulk::Ours, Bulk::Theirs, Bulk::Clear, Bulk::Undo, Bulk::Redo]);
         assert_eq!(card_picks(false), vec![Pick::Ours, Pick::Theirs, Pick::Both, Pick::BothRev]);
         assert_eq!(card_picks(true).last(), Some(&Pick::Auto));
+    }
+
+    #[test]
+    fn a_side_with_nothing_to_see_says_so() {
+        assert!(blank_note("").is_some());
+        assert!(blank_note("\n  \t\n").is_some());
+        assert_ne!(blank_note(""), blank_note("\n"));
+        assert_eq!(blank_note("\n    x\n"), None);
     }
 
     #[test]
