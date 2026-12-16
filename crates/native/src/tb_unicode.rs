@@ -1131,7 +1131,11 @@ pub fn name(c: char) -> Option<String> {
     }
     let d = nfd_chars(&c.to_string());
     if d.len() < 2 || !d[0].is_ascii_alphabetic() {
-        return None;
+        // The two letters of a flag emoji, then the symbols and emoji the name search knows.
+        if let 0x1F1E6..=0x1F1FF = c as u32 {
+            return char::from_u32('A' as u32 + c as u32 - 0x1F1E6).map(|l| format!("REGIONAL INDICATOR SYMBOL LETTER {l}"));
+        }
+        return NAMED.iter().find(|n| n.0 == c as u32).map(|n| n.1.to_string());
     }
     let mut marks: Vec<&str> = Vec::new();
     for &m in &d[1..] {
@@ -2247,8 +2251,9 @@ fn show_load_problems(ctx: &egui::Context) {
 }
 
 fn load_opts() -> Opts {
-    // A screenshot run (or a test) shows the defaults, not the user's settings.
-    if shot_mode() || cfg!(test) {
+    // A screenshot run (or a test) shows the defaults, not the user's settings; a screenshot run
+    // with its own data folder reads that one.
+    if cfg!(test) || (shot_mode() && std::env::var_os("DEVSUITE_NATIVE_DATA_DIR").is_none()) {
         return Opts::default();
     }
     load_kept(&saved_path(), &KEEP_SAVED)
@@ -2330,6 +2335,15 @@ fn glyph(c: char, odd: Option<Odd>) -> Glyph {
 
 // ---------- state ----------
 
+/// `glyph`, but the bare code ("1F49D") for a char no loaded font can draw: every such char looked
+/// the same, as an empty box.
+fn glyph_drawn(ui: &egui::Ui, c: char, odd: Option<Odd>) -> Glyph {
+    match glyph(c, odd) {
+        Glyph::Text(_) if !ui.fonts_mut(|f| f.has_glyph(&egui::FontId::proportional(17.0), c)) => Glyph::Tag(format!("{:04X}", c as u32)),
+        g => g,
+    }
+}
+
 /// The visible characters of the analysed text, for the length tab.
 struct Graphs {
     text: String,
@@ -2393,10 +2407,18 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         let o = load_opts();
+        // DEVSUITE_NATIVE_UNICODE_DEMO (screenshot runs only): start with the sample text and look
+        // the variable's value up; "name:heart" searches by name instead.
+        let demo = if shot_mode() && !cfg!(test) { std::env::var("DEVSUITE_NATIVE_UNICODE_DEMO").ok() } else { None };
+        let (lookup, name_q) = match demo.as_deref().map(|d| (d, d.strip_prefix("name:"))) {
+            Some((_, Some(n))) => (String::new(), n.to_string()),
+            Some((d, None)) => (d.to_string(), String::new()),
+            None => (String::new(), String::new()),
+        };
         State {
             saved_o: o.clone(),
             o,
-            input: String::new(),
+            input: if demo.is_some() { SAMPLE.to_string() } else { String::new() },
             gen: 1,
             an: None,
             an_gen: 0,
@@ -2409,12 +2431,12 @@ impl Default for State {
             undo: None,
             clean_cache: None,
             vn_cache: None,
-            lookup: String::new(),
+            lookup,
             lookup_res: Ok(Vec::new()),
             lookup_parsed: None,
             esc_cache: None,
             focus_lookup: false,
-            name_q: String::new(),
+            name_q,
             name_res: None,
             focus_name: false,
             gr_cache: None,
@@ -2493,9 +2515,11 @@ impl State {
         show_load_problems(&ctx);
         self.refresh(&ctx);
 
-        kit::toolbar_frame(p).show(ui, |ui| {
+        let bar = kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add_space(3.0);
+            // The row starts as tall as its buttons, so the 28 px switch is centred beside them.
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 let before = self.o.tab;
@@ -2527,10 +2551,10 @@ impl State {
             });
             ui.add_space(3.0);
         });
-        let y = ui.cursor().top();
-        ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
+        // On the toolbar's own edge: at the cursor it floated a few pixels under it.
+        ui.painter().hline(ui.max_rect().x_range(), bar.response.rect.bottom() - 0.5, Stroke::new(1.0, p.border));
 
-        egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin { left: 10, right: 10, top: 5, bottom: 10 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if self.o.tab == Tab::Lookup {
                 egui::ScrollArea::vertical().id_salt("tb-uni-lookup").auto_shrink([false, false]).show(ui, |ui| self.lookup_ui(ui, p));
@@ -2606,7 +2630,7 @@ impl State {
             chip(ui, p, &tf(format!("{} byte UTF-8", s.utf8)), t("Kích thước khi lưu UTF-8"), None);
             chip(ui, p, &tf(format!("{} đơn vị UTF-16", s.utf16)), t("Độ dài trong JavaScript, Java, C# (string.length)"), None);
             chip(ui, p, &tf(format!("{} từ", s.words)), t("Các cụm cách nhau bởi khoảng trắng, có ít nhất một chữ hoặc số"), None);
-            chip(ui, p, &tf(format!("{} dòng", s.lines)), t("Tính cả CRLF, CR, LF và U+2028/2029"), None);
+            chip(ui, p, &tf(format!("{} dòng chữ", s.lines)), t("Tính cả CRLF, CR, LF và U+2028/2029"), None);
             if s.non_ascii > 0 {
                 chip(ui, p, &tf(format!("{} ngoài ASCII", s.non_ascii)), t("Ký tự có mã trên U+007F"), None);
             }
@@ -2668,17 +2692,30 @@ impl State {
             let non_lbl = tf(format!("Ngoài ASCII ({})", a.stats.non_ascii));
             kit::seg(ui, p, &mut self.o.filter, &[(Filter::All, t("Tất cả")), (Filter::NonAscii, non_lbl.as_str()), (Filter::Odd, odd_lbl.as_str())]);
             ui.checkbox(&mut self.o.dedup, t("Gộp trùng lặp")).on_hover_text(t("Mỗi ký tự một dòng, kèm số lần xuất hiện"));
-            // On a narrow page the right-aligned group gets its own row: squeezed into what was
-            // left of this one, it was drawn over the filter.
-            if ui.available_width() < 240.0 {
+            // What is left of this row decides how much of the right-aligned group shows: squeezed
+            // in whole it was drawn over the checkbox. The button alone gets its own row if needed.
+            let count = tf(format!("{} dòng", self.rows.len()));
+            let width = |s: &str, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(size), p.fg).size().x);
+            let (btn_w, count_w) = (width(t("Sao chép bảng"), 13.0) + 46.0, width(&count, 12.0));
+            let left = ui.available_size_before_wrap().x;
+            let own_row = left < btn_w + 8.0;
+            let room = if own_row { ui.max_rect().width() } else { left };
+            let (show_count, show_keys) = (room >= btn_w + count_w + 16.0, room >= btn_w + count_w + 39.0);
+            if own_row {
                 ui.end_row();
+                ui.set_row_height(30.0);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::btn(ui, p, "table", t("Sao chép bảng")).on_hover_text(t("Sao chép dạng TSV để dán vào bảng tính")).clicked() {
                     ui.ctx().copy_text(rows_tsv(&self.rows, self.o.dedup));
                     kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", self.rows.len())));
                 }
-                ui.label(RichText::new(tf(format!("{} dòng", self.rows.len()))).size(12.0).color(p.fg3));
+                if show_count {
+                    ui.label(RichText::new(count.as_str()).size(12.0).color(p.fg3));
+                }
+                if !show_keys {
+                    return;
+                }
                 crate::icons::show(ui, "keyboard", 15.0, p.fg3).on_hover_text(t("Phím tắt (khi không gõ trong ô nhập):\n↑ / ↓: chọn dòng\nHome / End: dòng đầu / dòng cuối\nEnter: tra mã ký tự đang chọn\nBấm đúp một dòng: tra mã\nChuột phải: sao chép mã, tên, UTF-8"));
             });
         });
@@ -2949,7 +2986,8 @@ impl State {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let w = (ui.available_width() - 40.0).max(120.0);
+            crate::icons::show(ui, "hash", 15.0, p.fg3);
+            let w = (ui.available_width() - 38.0).max(120.0);
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.lookup).align(egui::Align2::LEFT_CENTER)
                     .id_salt("tb-uni-lookup-edit")
@@ -2962,7 +3000,8 @@ impl State {
                 r.request_focus();
                 self.focus_lookup = false;
             }
-            if !self.lookup.is_empty() && kit::btn(ui, p, "x", "").on_hover_text(t("Xoá")).clicked() {
+            // Always there (disabled while empty), so both fields end at the same edge as the cards.
+            if ui.add_enabled_ui(!self.lookup.is_empty(), |ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).inner.clicked() {
                 self.lookup.clear();
             }
         });
@@ -2983,16 +3022,19 @@ impl State {
             Ok(v) if v.is_empty() => {
                 let mut pick = None;
                 kit::empty_state(ui, p, "search", t("Tra ký tự theo mã"), t("Gõ mã theo kiểu nào cũng được: U+, HTML, JavaScript, Rust, Python, CSS, URL, hoặc dán chính ký tự."), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        // Centre the examples under the help line.
-                        let w: f32 = LOOKUP_EXAMPLES.len() as f32 * 110.0;
-                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    // Centred by its measured width where the row fits, wrapping in a narrow window.
+                    let mut examples = |ui: &mut egui::Ui| {
                         for ex in LOOKUP_EXAMPLES {
                             if kit::btn(ui, p, "", ex).clicked() {
                                 pick = Some(ex);
                             }
                         }
-                    });
+                    };
+                    if ui.available_width() >= 440.0 {
+                        kit::centered_row(ui, &mut examples);
+                    } else {
+                        ui.horizontal_wrapped(&mut examples);
+                    }
                 });
                 if let Some(ex) = pick {
                     self.lookup = ex.to_string();
@@ -3065,9 +3107,10 @@ impl State {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             crate::icons::show(ui, "search", 15.0, p.fg3);
-            let w = (ui.available_width() - 40.0).max(120.0);
+            let w = (ui.available_width() - 38.0).max(120.0);
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.name_q)
+                    .align(egui::Align2::LEFT_CENTER)
                     .id_salt("tb-uni-name-edit")
                     .desired_width(w)
                     .min_size(egui::vec2(0.0, 30.0))
@@ -3080,7 +3123,7 @@ impl State {
             if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.name_q.clear();
             }
-            if !self.name_q.is_empty() && kit::btn(ui, p, "close", "").on_hover_text(t("Xoá")).clicked() {
+            if ui.add_enabled_ui(!self.name_q.is_empty(), |ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).inner.clicked() {
                 self.name_q.clear();
             }
         });
@@ -3107,7 +3150,7 @@ impl State {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
                 let (h, _) = kit::anim(ui, &resp);
                 ui.painter().rect(rect, 6.0, kit::mix(p.bg2, p.bg3, h), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                let s = match glyph(*c, None) {
+                let s = match glyph_drawn(ui, *c, None) {
                     Glyph::Tag(s) => s,
                     Glyph::Text(s) => s,
                 };
@@ -3166,7 +3209,7 @@ impl State {
             egui::Grid::new("tb-uni-lens").num_columns(3).spacing(egui::vec2(16.0, 6.0)).show(ui, |ui| {
                 for (label, n, help) in rows {
                     ui.label(RichText::new(label).size(12.5).color(p.fg2));
-                    ui.label(RichText::new(n.to_string()).monospace().size(15.0).strong());
+                    ui.label(RichText::new(n.to_string()).size(14.0).family(crate::theme::semibold()).color(p.fg));
                     ui.add(egui::Label::new(RichText::new(help).size(11.5).color(p.fg3)).wrap());
                     ui.end_row();
                 }
@@ -3179,6 +3222,8 @@ impl State {
         });
         ui.add_space(8.0);
         card(ui, p, t("Cắt theo giới hạn"), |ui| {
+            // Set before the row: its first label is level with the 30 px boxes after it.
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 ui.label(RichText::new(t("Tối đa")).size(12.0).color(p.fg2));
@@ -3240,12 +3285,12 @@ impl State {
             }
             let font = egui::FontId::new(11.5, crate::theme::semibold());
             let w = ui.available_width();
-            let cols = [0.0, 48.0, 104.0, 170.0, 230.0];
+            let cols = [0.0, 48.0, 128.0, 212.0, 272.0];
             let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
             for (x, h) in cols.iter().zip(["#", t("Ký tự"), t("Điểm mã"), "UTF-8", "UTF-16"]) {
                 ui.painter().text(egui::pos2(hr.left() + x + 6.0, hr.center().y), egui::Align2::LEFT_CENTER, h, font.clone(), p.fg2);
             }
-            ui.painter().text(egui::pos2(hr.left() + 296.0, hr.center().y), egui::Align2::LEFT_CENTER, t("Mã"), font.clone(), p.fg2);
+            ui.painter().text(egui::pos2(hr.left() + 338.0, hr.center().y), egui::Align2::LEFT_CENTER, t("Mã"), font.clone(), p.fg2);
             ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, p.border));
             egui::ScrollArea::vertical().id_salt("tb-uni-graphemes").max_height(360.0).auto_shrink([false, true]).show_rows(ui, ROW_H, count, |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -3271,16 +3316,19 @@ impl State {
                     let at = |x: f32| egui::pos2(rect.left() + x + 6.0, y);
                     let painter = ui.painter();
                     painter.text(at(cols[0]), egui::Align2::LEFT_CENTER, (i + 1).to_string(), egui::FontId::proportional(12.0), p.fg3);
-                    let shown = if n_cp == 1 {
-                        match glyph(cps[0], odd(None, cps[0], None)) {
-                            Glyph::Tag(s) | Glyph::Text(s) => s,
+                    let big = egui::FontId::proportional(17.0);
+                    let (shown, font) = if n_cp == 1 {
+                        match glyph_drawn(ui, cps[0], odd(None, cps[0], None)) {
+                            // A tag ("NBSP") is a name, not the character: small, as in the table.
+                            Glyph::Tag(s) => (s, egui::FontId::monospace(10.5)),
+                            Glyph::Text(s) => (s, big),
                         }
                     } else {
-                        cps.iter().collect()
+                        (cps.iter().collect(), big)
                     };
                     // Kept in its column: a wide cluster no longer paints over the counts.
                     let glyph_col = egui::Rect::from_x_y_ranges(rect.left() + cols[1]..=rect.left() + cols[2], rect.y_range()).intersect(rect);
-                    painter.with_clip_rect(glyph_col.intersect(painter.clip_rect())).text(at(cols[1]), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(17.0), p.fg);
+                    painter.with_clip_rect(glyph_col.intersect(painter.clip_rect())).text(at(cols[1]), egui::Align2::LEFT_CENTER, shown, font, p.fg);
                     let strong = |n: usize| if n > 1 { kit::warn_text(p) } else { p.fg2 };
                     let mono = egui::FontId::monospace(12.5);
                     painter.text(at(cols[2]), egui::Align2::LEFT_CENTER, n_cp.to_string(), mono.clone(), strong(n_cp));
@@ -3288,8 +3336,8 @@ impl State {
                     let u16n = len_in(g, LenUnit::Utf16);
                     painter.text(at(cols[4]), egui::Align2::LEFT_CENTER, u16n.to_string(), mono.clone(), p.fg2);
                     let codes = cluster_codes(&cps, n_cp);
-                    let shown = kit::elide(ui, &codes, (rect.width() - 300.0).max(20.0), 12.0);
-                    ui.painter().text(egui::pos2(rect.left() + 296.0, y), egui::Align2::LEFT_CENTER, shown, mono, p.fg);
+                    let shown = kit::elide(ui, &codes, (rect.width() - 342.0).max(20.0), 12.0);
+                    ui.painter().text(egui::pos2(rect.left() + 338.0, y), egui::Align2::LEFT_CENTER, shown, mono, p.fg);
                     // The names are looked up only while the row is hovered.
                     let resp = resp.on_hover_ui(|ui| {
                         let mut tip = cps.iter().map(|&c| format!("{}  {}", ucode(c), name(c).unwrap_or_else(|| block(c).to_string()))).collect::<Vec<_>>();
@@ -3344,6 +3392,8 @@ impl State {
                 for f in flags.iter().take(MAX) {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        // Level with the word: the tags hung above its line.
+                        ui.set_row_height(24.0);
                         let mut job = egui::text::LayoutJob::default();
                         let plain = egui::TextFormat { font_id: egui::FontId::monospace(14.0), color: p.fg, ..Default::default() };
                         let bad = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
@@ -3446,7 +3496,7 @@ impl State {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(84.0), Sense::click());
                 ui.painter().rect_filled(r, 10.0, p.bg2);
-                match glyph(c, odd) {
+                match glyph_drawn(ui, c, odd) {
                     Glyph::Tag(s) => {
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, s, egui::FontId::monospace(15.0), if odd.is_some() { kit::warn_text(p) } else { p.fg2 });
                     }
@@ -3592,7 +3642,7 @@ impl Cols {
             }
         };
         let idx = take(w >= 460.0, 56.0);
-        let glyph = take(true, 64.0).unwrap_or(0.0);
+        let glyph = take(true, 80.0).unwrap_or(0.0);
         let code = take(true, 86.0).unwrap_or(0.0);
         let utf8 = take(w >= 660.0, 100.0);
         let utf16 = take(w >= 800.0, 90.0);
@@ -3648,7 +3698,7 @@ impl Cols {
             let s = if self.dedup { format!("×{}", r.n) } else { (r.pos + 1).to_string() };
             painter.text(at(x), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(12.0), p.fg3);
         }
-        match glyph(r.c, r.odd) {
+        match glyph_drawn(ui, r.c, r.odd) {
             Glyph::Tag(s) => {
                 let col = if r.odd.is_some() { kit::warn_text(p) } else { p.fg2 };
                 let g = painter.layout_no_wrap(s, egui::FontId::monospace(10.5), col);
@@ -3734,18 +3784,29 @@ fn readable(c: Color32, p: &Palette) -> Color32 {
     crate::theme::readable(c, p.bg, p.fg, 4.5)
 }
 
+/// A rounded tag of exactly its text's size. Not a Frame with a label: in a wrapping row the label
+/// inside wrapped in what was left of the row, down to one character per line in a narrow window.
+fn tag_box(ui: &mut egui::Ui, text: &str, font: egui::FontId, fg: Color32, fill: Color32, pad: Vec2, sense: Sense) -> egui::Response {
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, fg));
+    let (rect, resp) = ui.allocate_exact_size(g.size() + pad * 2.0, sense);
+    ui.painter().rect_filled(rect, 10.0, fill);
+    ui.painter().galley(rect.min + pad, g, fg);
+    resp.widget_info(|| egui::WidgetInfo::labeled(if sense.senses_click() { egui::Role::Button } else { egui::Role::Label }, true, text));
+    resp
+}
+
 /// A small count chip; `color` makes it a clickable warning.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, tip: &str, color: Option<Color32>) -> egui::Response {
     let (fill, fg) = match color {
         Some(c) => (c.gamma_multiply(if p.dark { 0.22 } else { 0.13 }), readable(c, p)),
         None => (p.bg2, p.fg2),
     };
-    let r = egui::Frame::new().fill(fill).corner_radius(10).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(12.0).color(fg));
-    });
-    let resp = ui.interact(r.response.rect, egui::Id::NULL.with(("tb-uni-chip", text)), if color.is_some() { Sense::click() } else { Sense::hover() });
-    if color.is_some() && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let resp = tag_box(ui, text, egui::FontId::proportional(12.0), fg, fill, egui::vec2(9.0, 4.0), if color.is_some() { Sense::click() } else { Sense::hover() });
+    if color.is_some() {
+        kit::focus_ring(ui, p, &resp, resp.rect, 10.0);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
     }
     resp.on_hover_text(tip)
 }
@@ -3762,9 +3823,8 @@ fn notice(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, color: Color32
 }
 
 fn pill(ui: &mut egui::Ui, p: &Palette, text: &str, color: Color32) {
-    egui::Frame::new().fill(color.gamma_multiply(if p.dark { 0.2 } else { 0.12 })).corner_radius(10).inner_margin(egui::Margin::symmetric(8, 1)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(11.5).family(crate::theme::semibold()).color(readable(color, p)));
-    });
+    let fill = color.gamma_multiply(if p.dark { 0.2 } else { 0.12 });
+    tag_box(ui, text, egui::FontId::new(11.5, crate::theme::semibold()), readable(color, p), fill, egui::vec2(8.0, 1.0), Sense::hover());
 }
 
 /// A bordered block with a title.
@@ -3785,7 +3845,11 @@ fn result_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
         ui.horizontal(|ui| {
             ui.set_min_height(30.0);
             let lw = if ui.available_width() > 520.0 { 210.0 } else { 120.0 };
-            ui.add_sized([lw, 22.0], egui::Label::new(RichText::new(label).size(12.5).color(p.fg2)).truncate());
+            // Left-aligned: `add_sized` centred each label in its column.
+            ui.allocate_ui_with_layout(egui::vec2(lw, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(lw);
+                ui.add(egui::Label::new(RichText::new(label).size(12.5).color(p.fg2)).truncate());
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                     ctx.copy_text(value.to_string());
@@ -4345,6 +4409,14 @@ mod tests {
         let rows = escape_rows(&['&']);
         assert!(rows.iter().any(|r| r.1 == "&amp;"));
         assert_eq!(rows.iter().find(|r| r.0 == "Unicode").map(|r| r.1.as_str()), Some("U+0026"));
+    }
+
+    #[test]
+    fn emoji_and_flag_letters_have_names() {
+        assert_eq!(name('\u{1F600}').as_deref(), Some("GRINNING FACE"));
+        assert_eq!(name('\u{1F1FB}').as_deref(), Some("REGIONAL INDICATOR SYMBOL LETTER V"));
+        assert_eq!(name('\u{1F1FF}').as_deref(), Some("REGIONAL INDICATOR SYMBOL LETTER Z"));
+        assert_eq!(name('\u{E000}'), None);
     }
 
     #[test]

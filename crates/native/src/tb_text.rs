@@ -28,6 +28,8 @@ use crate::theme::Palette;
 const BIG: usize = 256 * 1024;
 /// Below this width the panes stack and the category switch becomes a drop-down.
 const NARROW: f32 = 640.0;
+/// Height of the status bar.
+const BAR_H: f32 = 24.0;
 
 // ---- ops begin
 pub mod ops {
@@ -2576,9 +2578,17 @@ fn run_big(o: &Opts, input: &str, list_b: &str, want_stats: bool, want_extra: bo
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
+        // DEVSUITE_NATIVE_TEXT_DEMO (screenshot runs only): start with the sample text, or with
+        // two short lists for the comparison.
+        let demo = !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() && std::env::var_os("DEVSUITE_NATIVE_TEXT_DEMO").is_some();
+        let (input, list_b) = match (demo, opts.cat) {
+            (false, _) => (String::new(), String::new()),
+            (true, Cat::Compare) => ("Hà Nội\nHuế\nĐà Nẵng\nCần Thơ\n".to_string(), "huế\nCần Thơ\nĐà Lạt\n".to_string()),
+            (true, _) => (SAMPLE.to_string(), String::new()),
+        };
         State {
-            input: String::new(),
-            gen: 0,
+            input,
+            gen: 1,
             saved: opts.clone(),
             opts,
             done: None,
@@ -2588,7 +2598,7 @@ impl Default for State {
             in_stats: (0, ops::Stats::default()),
             in_extra: None,
             out_info: String::new(),
-            list_b: String::new(),
+            list_b,
             save_at: None,
             file_name: None,
             undo: None,
@@ -2671,13 +2681,27 @@ impl State {
     /// A text file dropped on the page becomes the input (list A when comparing).
     fn dropped_file(&mut self, ctx: &egui::Context) {
         let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty())) else { return };
+        self.open_file(ctx, &path);
+    }
+
+    /// Writes the output to a file picked in a dialog.
+    fn save_output(&self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new().set_title(t("Lưu kết quả ra tệp")).set_file_name("result.txt").save_file() else { return };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match crate::theme::write_atomic(&path, &self.output_text()) {
+            Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {name}"))),
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
+        }
+    }
+
+    fn open_file(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if size > MAX_FILE {
             kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp {name} quá lớn ({} MB, tối đa 20 MB)", size / (1024 * 1024))));
             return;
         }
-        match std::fs::read(&path) {
+        match std::fs::read(path) {
             Ok(bytes) => {
                 let (text, lossy) = ops::decode_text(&bytes);
                 if text.contains('\0') {
@@ -2779,22 +2803,26 @@ impl State {
         show_load_problems(&ctx);
         let narrow = ui.available_width() < NARROW;
         self.shortcuts(&ctx);
-        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+        let bar = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.toolbar(ui, p, narrow);
         });
-        let r = ui.min_rect();
+        // The frame's own rect: the page's can be the whole window.
+        let r = bar.response.rect;
         ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
         self.refresh(&ctx);
         self.persist(&ctx);
         self.dropped_file(&ctx);
 
-        let bar_h = 24.0;
+        // The status bar is an 18 px row in a frame with 3 px margins; the spacing egui adds
+        // between the body and the bar counts too (the bar's text was cut at the window's edge).
+        let gap = ui.spacing().item_spacing.y;
         let avail = ui.available_size();
-        let body = egui::vec2(avail.x, (avail.y - bar_h).max(120.0));
+        let body = egui::vec2(avail.x, (avail.y - BAR_H - gap).max(120.0));
         let body_rect = ui
             .allocate_ui_with_layout(body, egui::Layout::top_down(egui::Align::Min), |ui| {
-                egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                // 5 px above and below: with the spacing around the body that makes 10 on every side.
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
                     let size = ui.available_size();
                     self.panes(ui, p, size, narrow);
                 });
@@ -2807,7 +2835,10 @@ impl State {
             ui.painter().rect(r, 10.0, kit::accent_bg(p).gamma_multiply(0.92), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả tệp văn bản để mở làm đầu vào"), egui::FontId::proportional(15.0), p.accent);
         }
-        self.status(ui, p);
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = BAR_H - 6.0;
+            self.status(ui, p);
+        });
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -2864,7 +2895,7 @@ impl State {
         let cats = [
             (Cat::Case, t("Chữ hoa/thường")),
             (Cat::Viet, t("Tiếng Việt")),
-            (Cat::Lines, t("Dòng")),
+            (Cat::Lines, t("Các dòng")),
             (Cat::Find, t("Tìm & thay")),
             (Cat::Columns, t("Cột / CSV")),
             (Cat::Escape, t("Thoát chuỗi")),
@@ -2930,7 +2961,7 @@ impl State {
                 Cat::Escape => self.escape_bar(ui, p),
                 Cat::Compare => self.compare_bar(ui, p),
                 Cat::Stats => {
-                    ui.label(RichText::new(t("Số liệu của văn bản đầu vào, cập nhật khi gõ.")).color(p.fg2));
+                    lbl(ui, p, t("Số liệu của văn bản đầu vào, cập nhật khi gõ."));
                 }
             }
         });
@@ -2972,15 +3003,15 @@ impl State {
             }
         }
         if matches!(self.opts.lines, L::Dedupe | L::Unique | L::CountDup) {
-            ui.end_row();
-            ui.checkbox(&mut self.opts.line_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối")).on_hover_text(t("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một"));
+            next_row(ui);
+            check(ui, &mut self.opts.line_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối")).on_hover_text(t("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một"));
         }
         match self.opts.lines {
             L::Wrap => {
-                ui.end_row();
-                ui.label(RichText::new(t("Độ rộng")).color(p.fg2));
+                next_row(ui);
+                lbl(ui, p, t("Độ rộng"));
                 ui.add_sized([70.0, 30.0], egui::DragValue::new(&mut self.opts.wrap_width).range(1..=10_000).speed(0.3));
-                ui.label(RichText::new(t("ký tự")).color(p.fg2));
+                lbl(ui, p, t("ký tự"));
                 for w in [40u32, 72, 80, 100, 120] {
                     if chip(ui, p, &w.to_string(), self.opts.wrap_width == w).clicked() {
                         self.opts.wrap_width = w;
@@ -2988,28 +3019,28 @@ impl State {
                 }
             }
             L::Affix => {
-                ui.end_row();
-                ui.label(RichText::new(t("Tiền tố")).color(p.fg2));
+                next_row(ui);
+                lbl(ui, p, t("Tiền tố"));
                 field(ui, &mut self.opts.prefix, 140.0, "- ");
-                ui.label(RichText::new(t("Hậu tố")).color(p.fg2));
+                lbl(ui, p, t("Hậu tố"));
                 field(ui, &mut self.opts.suffix, 140.0, ",");
             }
             L::Number => {
-                ui.end_row();
-                ui.label(RichText::new(t("Bắt đầu từ")).color(p.fg2));
+                next_row(ui);
+                lbl(ui, p, t("Bắt đầu từ"));
                 ui.add_sized([70.0, 30.0], egui::DragValue::new(&mut self.opts.start).range(-1_000_000..=1_000_000).speed(0.2));
-                ui.label(RichText::new(t("Mẫu")).color(p.fg2));
+                lbl(ui, p, t("Mẫu số"));
                 field(ui, &mut self.opts.num_fmt, 110.0, "{n}. ").on_hover_text(t("{n} số · {a} {A} chữ cái · {i} {I} số La Mã · {line} vị trí của dòng (mặc định ở sau)"));
                 for (f, l) in [("{n}. ", "1."), ("{n}) ", "1)"), ("[{n}] ", "[1]"), ("#{n} ", "#1"), ("{a}) ", "a)"), ("{I}. ", "I."), ("{n}\t", "1 Tab")] {
                     if chip(ui, p, l, self.opts.num_fmt == f).on_hover_text(f).clicked() {
                         self.opts.num_fmt = f.into();
                     }
                 }
-                ui.checkbox(&mut self.opts.num_zero, t("Thêm số 0 (01, 02…)"));
-                ui.checkbox(&mut self.opts.num_skip_empty, t("Không đánh số dòng trống"));
+                check(ui, &mut self.opts.num_zero, t("Thêm số 0 (01, 02…)"));
+                check(ui, &mut self.opts.num_skip_empty, t("Không đánh số dòng trống"));
             }
             L::Shuffle => {
-                ui.end_row();
+                next_row(ui);
                 if kit::btn(ui, p, "refresh", t("Xáo lại")).clicked() {
                     self.opts.shuffle_seed = self.opts.shuffle_seed.wrapping_add(0x9E37_79B9);
                 }
@@ -3019,18 +3050,22 @@ impl State {
     }
 
     fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let w = ((ui.available_width() - 60.0) / 2.0).clamp(140.0, 280.0);
-        ui.label(RichText::new(t("Tìm")).color(p.fg2));
+        // Both fields share the row when they fit next to their labels, else each has its own: a
+        // field that did not fit used to drop under its label.
+        let labels = text_w(ui, t("Tìm")) + text_w(ui, t("Thay bằng"));
+        let avail = ui.available_width();
+        let one_row = avail - labels - 3.0 * 6.0 >= 280.0;
+        let w = if one_row { ((avail - labels - 3.0 * 6.0) / 2.0 - 1.0).min(280.0) } else { (avail - text_w(ui, t("Thay bằng")) - 7.0).clamp(80.0, 280.0) };
+        lbl(ui, p, t("Tìm"));
         field(ui, &mut self.opts.find, w, if self.opts.regex { r"(\d+)-(\w+)" } else { t("Chuỗi cần tìm") });
         let replacing = self.opts.find_mode == ops::FindMode::Replace;
-        ui.add_enabled_ui(replacing, |ui| {
-            ui.label(RichText::new(t("Thay bằng")).color(p.fg2));
-            let r = field(ui, &mut self.opts.replace, w, if self.opts.regex { "$2_$1" } else { "" });
-            if !replacing {
-                r.on_disabled_hover_text(t("Chỉ dùng ở chế độ Thay thế"));
-            }
-        });
-        ui.end_row();
+        if !one_row {
+            next_row(ui);
+        }
+        lbl(ui, p, t("Thay bằng"));
+        let hint = if self.opts.regex { "$2_$1" } else { "" };
+        ui.add_enabled(replacing, egui::TextEdit::singleline(&mut self.opts.replace).hint_text(hint).desired_width(w).min_size(egui::vec2(w, 30.0)).align(egui::Align2::LEFT_CENTER)).on_disabled_hover_text(t("Chỉ dùng ở chế độ Thay thế"));
+        next_row(ui);
         kit::seg(
             ui,
             p,
@@ -3042,12 +3077,12 @@ impl State {
                 (ops::FindMode::Extract, t("Trích chỗ khớp")),
             ],
         );
-        ui.checkbox(&mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; dùng $1, ${tên} trong chuỗi thay"));
-        ui.checkbox(&mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
-        ui.checkbox(&mut self.opts.whole_word, t("Nguyên từ"));
-        ui.end_row();
+        check(ui, &mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; dùng $1, ${tên} trong chuỗi thay"));
+        check(ui, &mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
+        check(ui, &mut self.opts.whole_word, t("Nguyên từ"));
+        next_row(ui);
         // Ready-made patterns: a click puts the regex in the find box (and turns regex on).
-        ui.label(RichText::new(t("Mẫu có sẵn")).color(p.fg2)).on_hover_text(t("Chọn \"Trích chỗ khớp\" để lấy riêng từng email, liên kết, số điện thoại… mỗi cái một dòng"));
+        lbl(ui, p, t("Mẫu có sẵn")).on_hover_text(t("Chọn \"Trích chỗ khớp\" để lấy riêng từng email, liên kết, số điện thoại… mỗi cái một dòng"));
         for (label, pat) in ops::PRESETS {
             let on = self.opts.regex && self.opts.find == pat;
             if chip(ui, p, t(label), on).on_hover_text(pat).clicked() {
@@ -3061,7 +3096,7 @@ impl State {
     fn columns_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         use ops::{ColMode, Delim, Quote, TableOut};
         kit::seg(ui, p, &mut self.opts.col_mode, &[(ColMode::Convert, t("Đổi định dạng bảng")), (ColMode::Split, t("Tách thành dòng")), (ColMode::Join, t("Nối các dòng"))]);
-        ui.end_row();
+        next_row(ui);
         let delims = [(Delim::Auto, t("Tự nhận")), (Delim::Comma, t("Dấu phẩy ,")), (Delim::Tab, t("Tab")), (Delim::Semicolon, t("Chấm phẩy ;")), (Delim::Pipe, t("Gạch đứng |")), (Delim::Spaces, t("Khoảng trắng"))];
         let delim_combo = |ui: &mut egui::Ui, id: &str, v: &mut Delim| {
             let cur = delims.iter().find(|d| d.0 == *v).map_or("", |d| d.1);
@@ -3073,9 +3108,9 @@ impl State {
         };
         match self.opts.col_mode {
             ColMode::Convert => {
-                ui.label(RichText::new(t("Từ")).color(p.fg2));
+                lbl(ui, p, t("Từ"));
                 delim_combo(ui, "tb-text-col-from", &mut self.opts.col_from);
-                ui.label(RichText::new(t("Sang")).color(p.fg2));
+                lbl(ui, p, t("Sang"));
                 let outs = [(TableOut::Csv, "CSV"), (TableOut::Tsv, "TSV"), (TableOut::Semicolon, t("Chấm phẩy ;")), (TableOut::Pipe, t("Gạch đứng |")), (TableOut::Aligned, t("Cột thẳng hàng")), (TableOut::Markdown, "Markdown")];
                 let cur = outs.iter().find(|d| d.0 == self.opts.col_to).map_or("", |d| d.1);
                 egui::ComboBox::from_id_salt("tb-text-col-to").selected_text(cur).width(130.0).show_ui(ui, |ui| {
@@ -3083,18 +3118,18 @@ impl State {
                         ui.selectable_value(&mut self.opts.col_to, d, l);
                     }
                 });
-                ui.label(RichText::new(t("Cột")).color(p.fg2));
+                lbl(ui, p, t("Cột"));
                 field(ui, &mut self.opts.col_spec, 90.0, t("tất cả")).on_hover_text(t("Số thứ tự cột, từ 1: 1,3-5 hoặc 2- (để trống: tất cả). Có thể đổi thứ tự: 3,1"));
-                ui.checkbox(&mut self.opts.col_trim, t("Cắt khoảng trắng"));
+                check(ui, &mut self.opts.col_trim, t("Cắt khoảng trắng"));
             }
             ColMode::Split => {
-                ui.label(RichText::new(t("Tách theo")).color(p.fg2));
+                lbl(ui, p, t("Tách theo"));
                 delim_combo(ui, "tb-text-col-split", &mut self.opts.col_from);
-                ui.checkbox(&mut self.opts.col_trim, t("Cắt khoảng trắng"));
-                ui.checkbox(&mut self.opts.col_skip_empty, t("Bỏ mục trống"));
+                check(ui, &mut self.opts.col_trim, t("Cắt khoảng trắng"));
+                check(ui, &mut self.opts.col_skip_empty, t("Bỏ mục trống"));
             }
             ColMode::Join => {
-                ui.label(RichText::new(t("Ngăn cách")).color(p.fg2));
+                lbl(ui, p, t("Ngăn cách"));
                 field(ui, &mut self.opts.join_sep, 70.0, ", ").on_hover_text(t("\\t là tab, \\n là xuống dòng"));
                 for sep in [", ", ",", ";", " | ", "\\t"] {
                     let label = if sep == "\\t" { "Tab".to_string() } else { format!("\"{sep}\"") };
@@ -3102,12 +3137,12 @@ impl State {
                         self.opts.join_sep = sep.into();
                     }
                 }
-                ui.end_row();
-                ui.label(RichText::new(t("Bao mỗi mục")).color(p.fg2));
+                next_row(ui);
+                lbl(ui, p, t("Bao mỗi mục"));
                 kit::seg(ui, p, &mut self.opts.join_quote, &[(Quote::None, t("Không")), (Quote::Single, "'…'"), (Quote::Double, "\"…\""), (Quote::Backtick, "`…`")]);
-                ui.checkbox(&mut self.opts.join_paren, t("Bọc trong ( )")).on_hover_text(t("Ví dụ danh sách IN của SQL: ('a', 'b')"));
-                ui.checkbox(&mut self.opts.col_trim, t("Cắt khoảng trắng"));
-                ui.checkbox(&mut self.opts.col_skip_empty, t("Bỏ dòng trống"));
+                check(ui, &mut self.opts.join_paren, t("Bọc trong ( )")).on_hover_text(t("Ví dụ danh sách IN của SQL: ('a', 'b')"));
+                check(ui, &mut self.opts.col_trim, t("Cắt khoảng trắng"));
+                check(ui, &mut self.opts.col_skip_empty, t("Bỏ dòng trống"));
             }
         }
     }
@@ -3124,20 +3159,26 @@ impl State {
             (EscLang::Regex, false) => t("Tìm đúng nguyên văn: thêm \\ trước . * + ? ( ) [ ] { } | ^ $"),
             (EscLang::Regex, true) => t("Bỏ \\ trước ký tự đặc biệt; giữ \\d, \\w…"),
         };
+        // On its own row when it does not fit after the switches, instead of breaking in two with
+        // the second half back at the left edge.
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(tip.to_string(), egui::FontId::proportional(12.0), p.fg3).size().x);
+        if tw > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
         ui.label(RichText::new(tip).size(12.0).color(p.fg3));
     }
 
     fn compare_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         use ops::CmpOut;
         kit::seg(ui, p, &mut self.opts.cmp_out, &[(CmpOut::OnlyA, t("Chỉ có trong A")), (CmpOut::OnlyB, t("Chỉ có trong B")), (CmpOut::Both, t("Có trong cả hai")), (CmpOut::Union, t("Gộp, không trùng"))]);
-        ui.checkbox(&mut self.opts.cmp_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối")).on_hover_text(t("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một"));
+        check(ui, &mut self.opts.cmp_loose, t("Không phân biệt hoa/thường và khoảng trắng đầu/cuối")).on_hover_text(t("Chữ dựng sẵn (NFC) và tổ hợp (NFD) cũng coi là một"));
     }
 
     fn lorem_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         kit::seg(ui, p, &mut self.opts.lorem_lang, &[(LoremLang::Vietnamese, t("Tiếng Việt")), (LoremLang::Latin, t("Latin"))]);
-        kit::seg(ui, p, &mut self.opts.lorem_unit, &[(LoremUnit::Paragraphs, t("Đoạn")), (LoremUnit::Sentences, t("Câu")), (LoremUnit::Words, t("Từ"))]);
-        ui.add(egui::DragValue::new(&mut self.opts.lorem_count).range(1..=1000).speed(0.2));
-        ui.checkbox(&mut self.opts.lorem_classic, t("Mở đầu kinh điển"));
+        kit::seg(ui, p, &mut self.opts.lorem_unit, &[(LoremUnit::Paragraphs, t("Đoạn")), (LoremUnit::Sentences, t("Câu")), (LoremUnit::Words, t("Từ đơn"))]);
+        ui.add_sized([60.0, 30.0], egui::DragValue::new(&mut self.opts.lorem_count).range(1..=1000).speed(0.2));
+        check(ui, &mut self.opts.lorem_classic, t("Mở đầu kinh điển"));
         if kit::btn(ui, p, "refresh", t("Tạo lại")).clicked() {
             self.opts.lorem_seed = self.opts.lorem_seed.wrapping_add(0x9E37_79B9);
         }
@@ -3182,7 +3223,7 @@ impl State {
 
     /// List B of the comparison, under the input (list A).
     fn list_b_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
-        pane(ui, p, size, "tb-text-b", |ui| {
+        pane(ui, p, p.bg, size, "tb-text-b", |ui| {
             let mut clear = false;
             let mut swap = false;
             let n = self.list_b.lines().filter(|l| !l.trim().is_empty()).count();
@@ -3210,20 +3251,22 @@ impl State {
     }
 
     fn input_a(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2, compare: bool) {
-        pane(ui, p, size, "tb-text-in", |ui| {
+        pane(ui, p, p.bg, size, "tb-text-in", |ui| {
             let mut sample = false;
             let mut clear = false;
             let mut undo = false;
+            let mut open = false;
             let counts = count_line(&self.in_stats.1);
             let info = match &self.file_name {
                 Some(n) if counts.is_empty() => n.clone(),
                 Some(n) => format!("{n} · {counts}"),
                 None => counts,
             };
-            let n_btn = if self.undo.is_some() { 3 } else { 2 };
+            let n_btn = if self.undo.is_some() { 4 } else { 3 };
             pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &info, n_btn, |ui| {
                 clear = ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào (có thể hoàn tác)"))).inner.clicked();
                 sample = kit::icon_btn(ui, p, "text", t("Chèn văn bản mẫu")).clicked();
+                open = kit::icon_btn(ui, p, "folder", t("Mở tệp văn bản")).clicked();
                 if self.undo.is_some() {
                     undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại văn bản trước lần xoá, chèn mẫu, mở tệp hoặc dùng kết quả gần nhất (bấm lần nữa để làm lại)")).clicked();
                 }
@@ -3239,6 +3282,11 @@ impl State {
             if undo {
                 self.undo();
             }
+            if open {
+                if let Some(path) = rfd::FileDialog::new().set_title(t("Mở tệp văn bản")).pick_file() {
+                    self.open_file(&ui.ctx().clone(), &path);
+                }
+            }
             let resp = editor(ui, p, &mut self.input, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
             if resp.changed() {
                 self.gen += 1;
@@ -3248,22 +3296,29 @@ impl State {
     }
 
     fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
-        pane(ui, p, size, "tb-text-out", |ui| {
+        pane(ui, p, p.bg2, size, "tb-text-out", |ui| {
             let stats = self.opts.cat == Cat::Stats;
             let title = if stats { t("Thống kê") } else { t("Kết quả") };
             let info = if stats { String::new() } else { self.out_info.clone() };
             let mut copy = false;
             let mut swap = false;
             let can_swap = !stats && self.job.is_none() && !self.out.text.is_empty();
-            pane_head(ui, p, title, &info, if stats { 2 } else { 3 }, |ui| {
+            let mut save = false;
+            let can_copy = if stats { !self.input.is_empty() } else { !self.out.text.is_empty() };
+            pane_head(ui, p, title, &info, if stats { 3 } else { 4 }, |ui| {
                 kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào"));
-                copy = kit::icon_btn(ui, p, "copy", t("Sao chép kết quả (Ctrl+Shift+C)")).clicked();
+                // Disabled with the reason on hover while there is no result.
+                copy = ui.add_enabled_ui(can_copy, |ui| kit::icon_btn(ui, p, "copy", if can_copy { t("Sao chép kết quả (Ctrl+Shift+C)") } else { t("Không có gì để sao chép") })).inner.clicked();
+                save = ui.add_enabled_ui(can_copy && self.job.is_none(), |ui| kit::icon_btn(ui, p, "save", if can_copy { t("Lưu kết quả ra tệp") } else { t("Không có gì để lưu") })).inner.clicked();
                 if !stats {
                     swap = ui.add_enabled_ui(can_swap, |ui| kit::icon_btn(ui, p, "swap", t("Dùng kết quả làm đầu vào (Ctrl+Shift+S)"))).inner.clicked();
                 }
             });
             if copy {
                 self.copy_output(ui.ctx());
+            }
+            if save {
+                self.save_output(ui.ctx());
             }
             if swap {
                 self.swap();
@@ -3282,15 +3337,11 @@ impl State {
                     Cat::Find => t("Biểu thức chính quy không hợp lệ"),
                     _ => t("Không xử lý được văn bản này"),
                 };
-                kit::empty_state(ui, p, "alert", RichText::new(title).color(p.fg), e, |_| {});
+                empty(ui, p, "alert", title, e, "");
             } else if self.opts.cat == Cat::Compare && self.input.trim().is_empty() && self.list_b.trim().is_empty() {
-                kit::empty_state(ui, p, "diff", RichText::new(t("Chưa có danh sách")).size(15.0).color(p.fg), t("Dán danh sách A ở ô trên và danh sách B ở ô dưới, mỗi dòng một mục."), |_| {});
+                empty(ui, p, "diff", t("Chưa có danh sách"), t("Dán danh sách A ở ô trên và danh sách B ở ô dưới, mỗi dòng một mục."), "");
             } else if self.input.is_empty() && !matches!(self.opts.cat, Cat::Lorem | Cat::Compare) {
-                let mut sample = false;
-                kit::empty_state(ui, p, "text", RichText::new(t("Chưa có văn bản")).size(15.0).color(p.fg), t("Nhập hoặc dán văn bản vào ô Đầu vào: kết quả hiện ở đây ngay khi gõ."), |ui| {
-                    sample = kit::btn(ui, p, "text", t("Thử văn bản mẫu")).clicked();
-                });
-                if sample {
+                if empty(ui, p, "text", t("Chưa có văn bản"), t("Nhập hoặc dán văn bản vào ô Đầu vào: kết quả hiện ở đây ngay khi gõ."), t("Thử văn bản mẫu")) {
                     self.set_input(SAMPLE.to_string());
                 }
             } else {
@@ -3309,7 +3360,7 @@ impl State {
         }
         left.extend([
             tf(format!("{} từ", st.words)),
-            tf(format!("{} dòng", st.lines)),
+            tf(format!("{} dòng chữ", st.lines)),
             tf(format!("{} byte UTF-8", st.bytes)),
         ]);
         if st.words > 0 {
@@ -3323,7 +3374,8 @@ impl State {
             right.push(n.clone());
         }
         if let Some(e) = &self.out.error {
-            right.push(e.clone());
+            // The right side never shrinks by itself: a long error ran over the whole bar.
+            right.push(kit::elide(ui, e, ui.available_width() * 0.5, 11.5));
         }
         kit::status_bar(ui, p, &left, &right);
     }
@@ -3369,10 +3421,10 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
         (st.chars.to_string(), t("Ký tự")),
         (st.graphemes.to_string(), t("Ký tự hiển thị")),
         (st.chars_no_space.to_string(), t("Không khoảng trắng")),
-        (st.words.to_string(), t("Từ")),
+        (st.words.to_string(), t("Số từ")),
         (x.distinct.to_string(), t("Từ khác nhau")),
         (st.sentences.to_string(), t("Câu")),
-        (st.lines.to_string(), t("Dòng")),
+        (st.lines.to_string(), t("Các dòng")),
         (st.paragraphs.to_string(), t("Đoạn")),
         (st.bytes.to_string(), t("Byte UTF-8")),
         (tf(ops::duration_vi(st.reading_secs)), t("Thời gian đọc")),
@@ -3381,6 +3433,9 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
         (tf(format!("{} ký tự", x.longest.1)), longest_label.as_str()),
     ];
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // The gaps are added by hand: with egui's spacing on top, rows were 18 px apart and
+        // columns 8.
+        ui.spacing_mut().item_spacing.y = 0.0;
         let w = ui.available_width();
         let cols = ((w + 8.0) / 160.0).floor().clamp(1.0, 4.0) as usize;
         let cw = (w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
@@ -3415,7 +3470,7 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
                         ui.set_min_width(lw);
                         ui.add(egui::Label::new(RichText::new(word).monospace().color(p.fg)).truncate());
                     });
-                    let bw = (ui.available_width() - 60.0).max(20.0);
+                    let bw = (ui.available_width() - 44.0).max(20.0);
                     let (r, _) = ui.allocate_exact_size(egui::vec2(bw, 10.0), Sense::hover());
                     ui.painter().rect_filled(r, 4.0, p.bg3);
                     let fill = egui::Rect::from_min_size(r.min, egui::vec2((r.width() * *n as f32 / max).max(4.0), r.height()));
@@ -3431,11 +3486,14 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
 }
 
 /// A rounded pane of `size` with a frame; the body fills it.
-fn pane(ui: &mut egui::Ui, p: &Palette, size: Vec2, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+fn pane(ui: &mut egui::Ui, p: &Palette, fill: egui::Color32, size: Vec2, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect(rect, 8.0, p.bg2, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    // Not the gap between panes, which the parent sets as its spacing: the text started lower in
+    // the stacked input panes than in the result.
+    child.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
     add(&mut child);
 }
 
@@ -3474,6 +3532,69 @@ fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, inter
         resp = Some(ui.add(te));
     });
     resp.unwrap_or_else(|| ui.label(""))
+}
+
+/// Starts the next row of a toolbar at the height of its controls: after `end_row` egui gives a
+/// row no height, so its first label sat at the top of the row instead of level with the boxes.
+fn next_row(ui: &mut egui::Ui) {
+    ui.end_row();
+    ui.set_row_height(30.0);
+}
+
+/// The width of a toolbar label.
+fn text_w(ui: &egui::Ui, text: &str) -> f32 {
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), egui::Color32::WHITE).size().x)
+}
+
+/// A toolbar label as tall as the controls (30 px), so it is level with them wherever the row wraps.
+fn lbl(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), p.fg2));
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(g.size().x, 30.0), Sense::hover());
+    ui.painter().galley(egui::pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, p.fg2);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    resp
+}
+
+/// A toolbar checkbox, set off from the control before it (its box touched the previous label).
+fn check(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    if ui.cursor().left() > ui.max_rect().left() + 1.0 {
+        ui.add_space(8.0);
+    }
+    ui.checkbox(on, label)
+}
+
+/// The free space above an empty state's text in a pane `h` high (`None`: room for the full one
+/// with its icon).
+fn empty_pad(h: f32, text_h: f32) -> Option<f32> {
+    if h >= 290.0 { None } else { Some(((h - text_h) / 2.0).max(0.0)) }
+}
+
+/// An empty or error state; true when its button (none when `action` is empty) is clicked. In a
+/// short pane the icon is left out and the text is centred: `kit::empty_state` needs about 290 px
+/// and was cut in the stacked layout.
+fn empty(ui: &mut egui::Ui, p: &Palette, icon: &str, title: &str, help: &str, action: &str) -> bool {
+    let mut clicked = false;
+    let h = ui.available_height();
+    let help_h = ui.fonts_mut(|f| f.layout(help.to_string(), egui::FontId::proportional(13.0), p.fg2, ui.available_width()).size().y);
+    let gap = 6.0;
+    let text_h = 20.0 + gap + help_h;
+    let with_btn = !action.is_empty() && h >= text_h + gap + 30.0;
+    match empty_pad(h, if with_btn { text_h + gap + 30.0 } else { text_h }) {
+        None => kit::empty_state(ui, p, icon, RichText::new(title).size(15.0).color(p.fg), help, |ui| {
+            clicked = !action.is_empty() && kit::btn(ui, p, icon, action).clicked();
+        }),
+        Some(pad) => {
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = gap;
+                // add_space takes no spacing of its own.
+                ui.add_space(pad);
+                ui.label(RichText::new(title).size(14.0).family(crate::theme::semibold()).color(p.fg));
+                ui.label(RichText::new(help).size(13.0).color(p.fg2));
+                clicked = with_btn && kit::btn(ui, p, icon, action).clicked();
+            });
+        }
+    }
+    clicked
 }
 
 /// A one-line text field with a hint, 30 px tall.
@@ -3717,6 +3838,13 @@ mod tests {
         let r = run3(&o, "a@b.vn, x\nc@d.com");
         assert_eq!(r.text, "a@b.vn\nc@d.com");
         assert!(r.note.as_deref().is_some_and(|n| n.contains('2')));
+    }
+
+    #[test]
+    fn short_panes_get_the_compact_empty_state() {
+        assert_eq!(empty_pad(600.0, 80.0), None);
+        assert_eq!(empty_pad(120.0, 80.0), Some(20.0));
+        assert_eq!(empty_pad(60.0, 80.0), Some(0.0));
     }
 
     #[test]
