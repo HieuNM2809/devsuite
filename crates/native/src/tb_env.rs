@@ -365,6 +365,12 @@ pub fn export_block(sh: Shell, vars: &[(&str, &str)]) -> (String, usize) {
     (out.join(nl), skipped)
 }
 
+/// The variables as one JSON object, indented (for "env" in launch.json, a test fixture).
+pub fn env_json(vars: &[(&str, &str)]) -> String {
+    let map: serde_json::Map<String, serde_json::Value> = vars.iter().map(|(n, v)| (n.to_string(), serde_json::Value::from(*v))).collect();
+    serde_json::to_string_pretty(&map).unwrap_or_default()
+}
+
 /// A PATH value from entries: joined with `;`, an entry holding a `;` in quotes.
 pub fn join_path(entries: &[String]) -> String {
     entries.iter().map(|e| if e.contains(';') { format!("\"{e}\"") } else { e.clone() }).collect::<Vec<_>>().join(";")
@@ -1409,6 +1415,7 @@ fn load() -> Snapshot {
 
 use crate::i18n::{t, tf};
 use crate::kit;
+use crate::tb_net::{bar_row, btn_on, slot, trailing};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -1590,29 +1597,35 @@ fn elide_font(ui: &egui::Ui, text: &str, width: f32, font: &egui::FontId) -> Str
     kit::elide_with(text, width, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x))
 }
 
+/// The width `kit::seg` gives `labels`.
+fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    let font = egui::FontId::new(12.5, crate::theme::semibold());
+    labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x) + 22.0).sum::<f32>() + 6.0
+}
+
 /// The search field: a 30 px rounded box with a magnifier and a clear button.
 fn search_box(ui: &mut egui::Ui, p: &Palette, text: &mut String, hint: &str, width: f32, focus: bool) -> egui::Response {
-    let mut resp = None;
-    egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(7).inner_margin(egui::Margin::symmetric(8, 0)).show(ui, |ui| {
-        ui.set_width(width - 16.0);
-        ui.set_height(28.0);
-        ui.horizontal_centered(|ui| {
-            crate::icons::show(ui, "search", 14.0, p.fg3);
-            let clear_w = if text.is_empty() { 0.0 } else { 26.0 };
-            let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE).desired_width((ui.available_width() - clear_w).max(40.0)));
-            if focus {
-                r.request_focus();
-            }
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                text.clear();
-            }
-            if !text.is_empty() && kit::icon_btn(ui, p, "close", t("Xoá")).clicked() {
-                text.clear();
-            }
-            resp = Some(r);
-        });
-    });
-    resp.expect("search box drawn")
+    slot(ui, width, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let rect = ui.max_rect();
+        let back = ui.painter().add(egui::Shape::Noop);
+        ui.add_space(8.0);
+        crate::icons::show(ui, "search", 14.0, p.fg3);
+        let clear_w = if text.is_empty() { 8.0 } else { 34.0 };
+        let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).frame(egui::Frame::NONE).desired_width((ui.available_width() - clear_w).max(40.0)));
+        if focus {
+            r.request_focus();
+        }
+        // egui drops the focus on Escape before the field is drawn: lost_focus sees the key.
+        if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            text.clear();
+        }
+        if !text.is_empty() && kit::icon_btn(ui, p, "close", t("Xoá (Esc)")).clicked() {
+            text.clear();
+        }
+        let line = if r.has_focus() { p.accent } else { crate::theme::border2(p) };
+        ui.painter().set(back, egui::epaint::RectShape::new(rect, 7.0, p.bg, Stroke::new(1.0, line), egui::StrokeKind::Inside));
+        r
+    })
 }
 
 /// A row's background: hover and open states, edge to edge.
@@ -1631,16 +1644,6 @@ fn row_buttons(ui: &mut egui::Ui, rect: egui::Rect, width: f32) -> egui::Ui {
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
     c.spacing_mut().item_spacing.x = 2.0;
     c
-}
-
-/// Adds `add` right-aligned at the end of a row when `min` px are left, else in the flow: a
-/// right-to-left block squeezed into a full row draws its buttons over the widgets before it.
-fn trailing<R>(ui: &mut egui::Ui, min: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if ui.available_width() >= min {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
-    } else {
-        add(ui)
-    }
 }
 
 fn open_folder(ctx: &egui::Context, dir: &str) {
@@ -1814,11 +1817,12 @@ impl State {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let (nv, np) = self.snap.as_ref().map_or((0, 0), |s| (s.vars.len(), s.path.len()));
-        let narrow = ui.available_width() < 640.0;
+        let narrow = ui.available_width() < 760.0;
         kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = 30.0;
+                // As tall as the tabs, so the buttons at the right line up with them.
+                ui.set_min_height(32.0);
                 let l_vars = if nv > 0 { tf(format!("Biến ({nv})")) } else { t("Biến").to_string() };
                 let l_path = if np > 0 { format!("PATH ({np})") } else { "PATH".to_string() };
                 let before = self.tab;
@@ -1856,9 +1860,12 @@ impl State {
         if self.broken_only && snap.broken.is_empty() {
             self.broken_only = false;
         }
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            let sw = if w < 560.0 { w } else { (w - 330.0).clamp(200.0, 460.0) };
+            // The search takes what the filter and the eye leave, or a line of its own: with a
+            // guessed width the eye was pushed alone onto a second line.
+            let rest = w - seg_w(ui, &[t("Tất cả"), t("Người dùng"), t("Hệ thống"), t("Tiến trình")]) - 24.0 - 2.0 * 8.0 - 1.0;
+            let sw = if rest < 180.0 { w } else { rest.min(460.0) };
             let focus = std::mem::take(&mut self.focus_search);
             search_box(ui, p, &mut self.search, t("Tìm theo tên hoặc giá trị (Ctrl+F)"), sw, focus);
             kit::seg(ui, p, &mut self.origin, &[(OriginFilter::All, t("Tất cả")), (OriginFilter::User, t("Người dùng")), (OriginFilter::System, t("Hệ thống")), (OriginFilter::Process, t("Tiến trình"))]);
@@ -1911,7 +1918,7 @@ impl State {
         });
         // Copy every shown variable as shell commands (hidden secrets are left out). Wraps in a
         // narrow pane instead of clipping the import / export buttons.
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             ui.label(RichText::new(tf(format!("Sao chép {} biến đang hiện dạng:", rows.len()))).size(12.0).color(p.fg2));
             for sh in [Shell::PowerShell, Shell::Cmd, Shell::Bash] {
@@ -1928,6 +1935,15 @@ impl State {
                     }
                     copy(ctx, text, msg);
                 }
+            }
+            if kit::btn(ui, p, "copy", "JSON").on_hover_text(t("Một đối tượng JSON gồm tên và giá trị, vd. cho \"env\" trong launch.json; giá trị bí mật đang ẩn không được chép.")).clicked() {
+                let shown: Vec<(&str, &str)> = rows.iter().filter(|r| !is_secret_var(&r.name, &r.value) || self.reveal_all || self.revealed.contains(&r.name)).map(|r| (r.name.as_str(), r.value.as_str())).collect();
+                let hidden = rows.len() - shown.len();
+                let mut msg = tf(format!("Đã sao chép {} biến dạng JSON", shown.len()));
+                if hidden > 0 {
+                    msg += &tf(format!(" · bỏ {hidden} bí mật đang ẩn"));
+                }
+                copy(ctx, env_json(&shown), msg);
             }
             kit::tb_sep(ui, p);
             if kit::btn(ui, p, "export", t("Xuất .env…")).on_hover_text(t("Lưu các biến của người dùng (HKCU\\Environment) thành file .env")).clicked() {
@@ -2117,7 +2133,7 @@ impl State {
                 }
             }
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
+            bar_row(ui, true, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new(t("Sao chép lệnh đặt biến:")).size(12.0).color(p.fg2));
                 for sh in [Shell::PowerShell, Shell::Cmd, Shell::Bash] {
@@ -2132,7 +2148,7 @@ impl State {
                             }
                         }
                         None => {
-                            ui.add_enabled_ui(false, |ui| kit::btn(ui, p, "copy", sh.label())).response.on_disabled_hover_text(tf(format!("{} không đặt được biến này (tên hoặc giá trị không hợp lệ ở shell đó).", sh.label())));
+                            btn_on(ui, p, false, "copy", sh.label()).on_disabled_hover_text(tf(format!("{} không đặt được biến này (tên hoặc giá trị không hợp lệ ở shell đó).", sh.label())));
                         }
                     }
                 }
@@ -2165,7 +2181,7 @@ impl State {
         let shadow = snap.path.iter().filter(|e| !e.shadowed.is_empty()).count();
         // The pane's width, not what is left of the row after the switch.
         let w = ui.available_width();
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             kit::seg(ui, p, &mut self.path_view, &[(PathView::Active, t("Đang dùng")), (PathView::System, t("Hệ thống (HKLM)"))]);
             let focus = std::mem::take(&mut self.focus_search);
@@ -2326,7 +2342,7 @@ impl State {
         let missing = snap.sys_flags.iter().filter(|f| f.missing).count();
         let dups = snap.sys_flags.iter().filter(|f| f.dup_of.is_some()).count();
         let w = ui.available_width();
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             kit::seg(ui, p, &mut self.path_view, &[(PathView::Active, t("Đang dùng")), (PathView::System, t("Hệ thống (HKLM)"))]);
             let focus = std::mem::take(&mut self.focus_search);
@@ -2651,7 +2667,7 @@ impl State {
         let dups = ed.flags.iter().filter(|f| f.dup_of.is_some()).count();
         let missing = ed.flags.iter().filter(|f| f.missing).count();
         let in_sys = ed.flags.iter().filter(|f| f.in_system && f.dup_of.is_none()).count();
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let w = (ui.available_width() - 520.0).clamp(180.0, 360.0);
             let r = ui.add(egui::TextEdit::singleline(&mut ed.add).align(egui::Align2::LEFT_CENTER).hint_text(t("Thêm thư mục, vd: C:\\tools\\bin")).font(egui::FontId::monospace(12.5)).desired_width(w).min_size(Vec2::new(0.0, 30.0)));
@@ -2680,29 +2696,23 @@ impl State {
                 }
             }
             kit::tb_sep(ui, p);
-            ui.add_enabled_ui(dups > 0, |ui| {
-                if kit::btn(ui, p, "copy", &tf(format!("Bỏ mục trùng ({dups})"))).on_hover_text(t("Giữ lần xuất hiện đầu tiên của mỗi thư mục")).clicked() {
-                    ed.entries = drop_duplicates(&ed.entries, expand_here);
-                    edited = true;
-                }
-            });
-            ui.add_enabled_ui(missing > 0, |ui| {
-                if kit::btn(ui, p, "alert", &tf(format!("Bỏ thư mục không tồn tại ({missing})"))).clicked() {
-                    let keep: Vec<String> = ed.entries.iter().zip(&ed.flags).filter(|(_, f)| !f.missing).map(|(e, _)| e.clone()).collect();
-                    ed.entries = keep;
-                    edited = true;
-                }
-            });
-            ui.add_enabled_ui(ed.changed(), |ui| {
-                if kit::btn(ui, p, "history", t("Hoàn tác hết")).clicked() {
-                    ed.entries = ed.orig_entries.clone();
-                    edited = true;
-                }
-            });
+            if btn_on(ui, p, dups > 0, "copy", &tf(format!("Bỏ mục trùng ({dups})"))).on_hover_text(t("Giữ lần xuất hiện đầu tiên của mỗi thư mục")).clicked() {
+                ed.entries = drop_duplicates(&ed.entries, expand_here);
+                edited = true;
+            }
+            if btn_on(ui, p, missing > 0, "alert", &tf(format!("Bỏ thư mục không tồn tại ({missing})"))).clicked() {
+                let keep: Vec<String> = ed.entries.iter().zip(&ed.flags).filter(|(_, f)| !f.missing).map(|(e, _)| e.clone()).collect();
+                ed.entries = keep;
+                edited = true;
+            }
+            if btn_on(ui, p, ed.changed(), "history", t("Hoàn tác hết")).on_disabled_hover_text(t("Chưa có thay đổi nào")).clicked() {
+                ed.entries = ed.orig_entries.clone();
+                edited = true;
+            }
             trailing(ui, 300.0, |ui| {
                 let can = ed.changed();
                 ui.add_enabled_ui(can, |ui| {
-                    if ui.add(kit::primary(t("Xem thay đổi…"), p).min_size(Vec2::new(0.0, 30.0))).on_hover_text(t("Xem khác biệt trước khi ghi")).clicked() {
+                    if ui.add(kit::primary(t("Xem thay đổi…"), p).min_size(Vec2::new(0.0, 30.0))).on_hover_text(t("Xem khác biệt trước khi ghi")).on_disabled_hover_text(t("Chưa có thay đổi nào")).clicked() {
                         ed.review = true;
                         ed.err = None;
                     }
@@ -2919,7 +2929,7 @@ impl State {
 
     fn which_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
         let w = ui.available_width();
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             let focus = std::mem::take(&mut self.which_focus) | std::mem::take(&mut self.focus_search);
             search_box(ui, p, &mut self.which_q, t("Tên lệnh, ví dụ git"), if w < 520.0 { w } else { (w - 300.0).clamp(220.0, 420.0) }, focus);
@@ -3022,9 +3032,9 @@ impl State {
         }
         let running = self.tools.iter().filter(|s| **s == ToolStatus::Running).count();
         let found = self.tools.iter().filter(|s| matches!(s, ToolStatus::Done { .. } | ToolStatus::Timeout { .. } | ToolStatus::Failed { .. })).count();
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
-            let r = ui.add_enabled_ui(running == 0, |ui| kit::btn(ui, p, "refresh", t("Kiểm tra lại"))).inner;
+            let r = btn_on(ui, p, running == 0, "refresh", t("Kiểm tra lại"));
             if r.clicked() {
                 self.start_tools(ctx);
             }
@@ -3035,7 +3045,7 @@ impl State {
                 ui.label(RichText::new(tf(format!("Tìm thấy {found} / {} công cụ trong PATH", TOOLS.len()))).size(12.0).color(p.fg2));
             }
             let can = running == 0 && !self.tools.is_empty();
-            let r = ui.add_enabled_ui(can, |ui| kit::btn(ui, p, "copy", t("Sao chép báo cáo"))).inner;
+            let r = btn_on(ui, p, can, "copy", t("Sao chép báo cáo"));
             let r = if can { r.on_hover_text(t("Mỗi công cụ một dòng: phiên bản và đường dẫn, để dán vào báo lỗi hoặc tin nhắn")) } else { r.on_disabled_hover_text(t("Chờ kiểm tra xong")) };
             if r.clicked() {
                 let rows: Vec<(&str, &ToolStatus)> = TOOLS.iter().zip(&self.tools).map(|(s, st)| (s.label, st)).collect();
@@ -3513,6 +3523,15 @@ mod tests {
         assert_eq!(text, "export A='1'\nexport C='3'");
         assert_eq!(skipped, 1);
         assert_eq!(export_block(Shell::Cmd, &[("A", "1"), ("C", "3")]).0, "set \"A=1\"\r\nset \"C=3\"");
+    }
+
+    #[test]
+    fn json_copy_keeps_every_value() {
+        assert_eq!(env_json(&[]), "{}");
+        let text = env_json(&[("A", "C:\\x \"y\""), ("Tên", "dòng 1\ndòng 2")]);
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back["A"], "C:\\x \"y\"");
+        assert_eq!(back["Tên"], "dòng 1\ndòng 2");
     }
 
     #[test]

@@ -801,13 +801,17 @@ impl OneDrive {
                 }
                 let cur_root = self.cwd.as_deref().and_then(|c| self.root_of(c)).map(|(n, _)| n.clone()).unwrap_or_default();
                 let mut pick: Option<PathBuf> = None;
-                egui::ComboBox::from_id_salt("od-root").selected_text(cur_root).width(if roomy { 190.0 } else { 140.0 }).show_ui(ui, |ui| {
+                // Cut, not wrapped: in a wrapping toolbar a long account name ("OneDrive - Company")
+                // broke onto a second line and made the box taller than the buttons.
+                let root_tip = cur_root.clone();
+                let cr = egui::ComboBox::from_id_salt("od-root").selected_text(cur_root).width(if roomy { 190.0 } else { 140.0 }).truncate().show_ui(ui, |ui| {
                     for (name, path) in &self.roots {
                         if ui.selectable_label(false, name).clicked() {
                             pick = Some(path.clone());
                         }
                     }
                 });
+                cr.response.on_hover_text(root_tip);
                 if let Some(pth) = pick {
                     self.go(pth);
                 }
@@ -845,7 +849,9 @@ impl OneDrive {
                 let kind_txt = RichText::new(flabel.as_str()).color(if any { p.accent } else { p.fg2 });
                 let both = self.kind != Kind::All && self.sync != SyncFilter::All;
                 let kw = if both { if roomy { 190.0 } else { 150.0 } } else if roomy { 120.0 } else { 100.0 };
-                let kr = egui::ComboBox::from_id_salt("od-kind").selected_text(kind_txt).width(kw).show_ui(ui, |ui| {
+                // In a slot: a combo box drawn straight into a wrapping row never moves to the next
+                // line, the right edge cut it.
+                let kr = crate::tb_net::slot(ui, kw, egui::Layout::left_to_right(egui::Align::Center), |ui| egui::ComboBox::from_id_salt("od-kind").selected_text(kind_txt).width(kw).truncate().show_ui(ui, |ui| {
                     for k in KINDS {
                         if ui.selectable_label(self.kind == k, kind_label(k)).clicked() {
                             self.kind = k;
@@ -859,7 +865,7 @@ impl OneDrive {
                             self.reveal = true;
                         }
                     }
-                });
+                }));
                 let tip = crate::i18n::t("Chỉ hiện một loại mục hoặc một trạng thái đồng bộ");
                 kr.response.on_hover_text(if any { format!("{flabel}\n{tip}") } else { tip.to_string() });
                 if crate::kit::btn(ui, p, "new-folder", "").on_hover_text(crate::i18n::t("Thư mục mới… (Ctrl+Shift+N)")).clicked() {
@@ -976,7 +982,8 @@ impl OneDrive {
                         if pr.skipped > 0 {
                             txt += &crate::i18n::tf(format!(" · bỏ qua {} thư mục chưa có trên máy", pr.skipped));
                         }
-                        ui.label(small(txt, p.fg3));
+                        // Cut when long: from the right it ran over the left edge of a narrow tab.
+                        ui.add(egui::Label::new(small(txt.clone(), p.fg3)).truncate()).on_hover_text(txt);
                     }
                 } else {
                     let total: u64 = shown.iter().filter(|e| !e.dir).map(|e| e.size).sum();

@@ -16,6 +16,7 @@
 
 use crate::i18n::{t, tf};
 use crate::kit;
+use crate::tb_net::{bar_row, btn_w, trailing};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -1558,11 +1559,55 @@ impl Drop for State {
     }
 }
 
-fn card(ui: &mut egui::Ui, p: &Palette, w: f32, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
-        ui.set_width(w);
-        add(ui)
-    });
+/// The space between cards.
+const CARD_GAP: f32 = 10.0;
+
+/// Cards in a row `avail` wide and the content width of each (12 px padding and a 1 px border at
+/// both sides): three when they fit, else two, else one.
+fn card_grid(avail: f32) -> (usize, f32) {
+    let n = if avail >= 750.0 { 3 } else if avail >= 500.0 { 2 } else { 1 };
+    (n, ((avail - CARD_GAP * (n - 1) as f32) / n as f32 - 26.0).max(60.0))
+}
+
+/// Draws `items` as cards, `grid.0` a row, those of a row equally tall.
+/// The rows are built here: a Frame inside a wrapping row neither moves to the next line (the
+/// network and disk cards were drawn past the right edge) nor stacks its own content (it inherits
+/// the row's layout, so "45%" sat beside "CPU").
+fn cards(ui: &mut egui::Ui, p: &Palette, id: &str, grid: (usize, f32), items: Vec<Box<dyn FnOnce(&mut egui::Ui) + '_>>) {
+    let (n, w) = grid;
+    let mut items = items.into_iter();
+    for row in 0.. {
+        let line: Vec<_> = items.by_ref().take(n.max(1)).collect();
+        if line.is_empty() {
+            break;
+        }
+        // The height of the tallest card, measured as the row is drawn and kept for the next frame.
+        let hid = egui::Id::NULL.with(("sysmon-cards", id, row, n));
+        let min = ui.data(|d| d.get_temp::<f32>(hid)).unwrap_or(0.0);
+        let mut tallest = 0.0f32;
+        if row > 0 {
+            ui.add_space(CARD_GAP - ui.spacing().item_spacing.y);
+        }
+        ui.horizontal_top(|ui| {
+            let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, CARD_GAP);
+            for add in line {
+                egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(12).show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.set_width(w);
+                        ui.set_min_height(min);
+                        let top = ui.cursor().top();
+                        add(ui);
+                        tallest = tallest.max(ui.cursor().top() - top - ui.spacing().item_spacing.y);
+                    });
+                });
+            }
+        });
+        if (tallest - min).abs() > 0.5 && !ui.is_sizing_pass() {
+            ui.data_mut(|d| d.insert_temp(hid, tallest));
+            ui.ctx().request_discard("sysmon cards measured their height");
+        }
+    }
 }
 
 fn load_color(p: &Palette, pct: f32) -> Color32 {
@@ -1685,16 +1730,6 @@ fn head(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool, desc: bool, right
     let lbl = egui::Label::new(RichText::new(text).size(12.5).family(crate::theme::semibold()).color(if on { p.accent } else { p.fg2 })).sense(egui::Sense::click()).selectable(false);
     let r = if right { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.add(lbl)).inner } else { ui.add(lbl) };
     r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-/// Adds `add` right-aligned at the end of a row when `min` px are left, else in the flow: a
-/// right-to-left block squeezed into a full row draws its buttons over the widgets before it.
-fn trailing<R>(ui: &mut egui::Ui, min: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    if ui.available_width() >= min {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
-    } else {
-        add(ui)
-    }
 }
 
 fn right_label(ui: &mut egui::Ui, text: RichText) {
@@ -1831,11 +1866,10 @@ impl State {
     fn overview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, s: &Snap) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let avail = ui.available_width();
-            // Three cards a row when they fit, else one per row.
-            let w = if avail >= 3.0 * 250.0 { ((avail - 2.0 * 10.0) / 3.0 - 26.0).min(340.0) } else if avail >= 2.0 * 250.0 { (avail - 10.0) / 2.0 - 26.0 } else { avail - 26.0 };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
-                card(ui, p, w, |ui| {
+            let grid = card_grid(avail);
+            {
+                let mut list: Vec<Box<dyn FnOnce(&mut egui::Ui) + '_>> = Vec::new();
+                list.push(Box::new(|ui: &mut egui::Ui| {
                     ui.label(RichText::new("CPU").size(11.5).color(p.fg3));
                     ui.label(RichText::new(format!("{:.0}%", s.cpu)).size(24.0).family(crate::theme::semibold()).color(load_text(p, s.cpu)));
                     sparkline(ui, p, &s.cpu_hist, p.accent);
@@ -1844,10 +1878,10 @@ impl State {
                         core_bars(ui, p, &s.core_cpu);
                     }
                     ui.label(RichText::new(tf(format!("{} bộ xử lý logic", s.cores))).size(12.0).color(p.fg3));
-                });
+                }));
                 let used = s.mem_total.saturating_sub(s.mem_avail);
                 let mp = pct(used, s.mem_total);
-                card(ui, p, w, |ui| {
+                list.push(Box::new(move |ui: &mut egui::Ui| {
                     ui.label(RichText::new(t("BỘ NHỚ")).size(11.5).color(p.fg3));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(format!("{mp:.0}%")).size(24.0).family(crate::theme::semibold()).color(load_text(p, mp)));
@@ -1856,8 +1890,8 @@ impl State {
                     sparkline(ui, p, &s.mem_hist, PURPLE);
                     let cu = s.commit_total.saturating_sub(s.commit_avail);
                     ui.label(RichText::new(tf(format!("Còn trống {} · Commit {} / {}", size(s.mem_avail), size(cu), size(s.commit_total)))).size(12.0).color(p.fg3));
-                });
-                card(ui, p, w, |ui| {
+                }));
+                list.push(Box::new(|ui: &mut egui::Ui| {
                     ui.label(RichText::new(t("HỆ THỐNG")).size(11.5).color(p.fg3));
                     ui.add_space(2.0);
                     let threads: u64 = s.procs.iter().map(|x| x.threads as u64).sum();
@@ -1876,13 +1910,13 @@ impl State {
                             ui.end_row();
                         }
                     });
-                });
+                }));
                 let (rx_l, tx_l, rd_l, wr_l) = (t("Nhận"), t("Gửi"), t("Đọc"), t("Ghi"));
                 for (title, rates, la, lb, empty) in [
                     (t("MẠNG"), s.net.as_ref(), rx_l, tx_l, t("Không đọc được bộ đếm mạng.")),
                     (t("Ổ ĐĨA ĐỌC / GHI"), s.disk_io.as_ref(), rd_l, wr_l, t("Không đọc được bộ đếm ổ đĩa.")),
                 ] {
-                    card(ui, p, w, |ui| {
+                    list.push(Box::new(move |ui: &mut egui::Ui| {
                         ui.label(RichText::new(title).size(11.5).color(p.fg3));
                         match rates {
                             Some(r) => {
@@ -1907,9 +1941,10 @@ impl State {
                                 ui.label(RichText::new(empty).size(12.0).color(p.fg3));
                             }
                         }
-                    });
+                    }));
                 }
-            });
+                cards(ui, p, "top", grid, list);
+            }
 
             ui.add_space(16.0);
             ui.label(RichText::new(t("Ổ đĩa")).family(crate::theme::semibold()).size(14.0));
@@ -1917,12 +1952,12 @@ impl State {
             if s.disks.is_empty() {
                 ui.label(RichText::new(t("Không có ổ đĩa cục bộ nào.")).color(p.fg3));
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            {
+                let mut list: Vec<Box<dyn FnOnce(&mut egui::Ui) + '_>> = Vec::new();
                 for d in &s.disks {
                     let used = d.total.saturating_sub(d.free);
                     let dp = pct(used, d.total);
-                    card(ui, p, w, |ui| {
+                    list.push(Box::new(move |ui: &mut egui::Ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(d.root.trim_end_matches('\\')).family(crate::theme::semibold()).size(14.0));
                             let mut sub = d.label.clone();
@@ -1938,21 +1973,24 @@ impl State {
                         bar(ui, p, dp / 100.0, load_color(p, dp));
                         ui.add_space(4.0);
                         ui.label(RichText::new(tf(format!("Trống {} / {} ({:.0}% đã dùng)", size(d.free), size(d.total), dp))).size(12.0).color(p.fg3));
-                    });
+                    }));
                 }
-            });
+                cards(ui, p, "disks", grid, list);
+            }
 
             ui.add_space(16.0);
-            let mut go: Option<u32> = None;
-            let mut go_name: Option<String> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+            // Cells: several cards write them.
+            let go: std::cell::Cell<Option<u32>> = Default::default();
+            let go_name: std::cell::Cell<Option<String>> = Default::default();
+            {
+                let (go, go_name) = (&go, &go_name);
+                let mut cards_list: Vec<Box<dyn FnOnce(&mut egui::Ui) + '_>> = Vec::new();
                 let mut by_cpu: Vec<&Proc> = s.procs.iter().filter(|x| x.pid != 0).collect();
                 sort_procs(&mut by_cpu, PSort::Cpu, true);
                 let mut by_mem: Vec<&Proc> = s.procs.iter().collect();
                 sort_procs(&mut by_mem, PSort::Mem, true);
                 for (title, list, cpu) in [(t("Dùng CPU nhiều nhất"), by_cpu, true), (t("Dùng bộ nhớ nhiều nhất"), by_mem, false)] {
-                    card(ui, p, w, |ui| {
+                    cards_list.push(Box::new(move |ui: &mut egui::Ui| {
                         ui.label(RichText::new(title).family(crate::theme::semibold()));
                         ui.add_space(4.0);
                         for x in list.iter().take(6) {
@@ -1971,13 +2009,13 @@ impl State {
                                 .response
                                 .interact(egui::Sense::click());
                             if r.on_hover_text(tf(format!("PID {} · bấm để xem trong danh sách tiến trình", x.pid))).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                go = Some(x.pid);
+                                go.set(Some(x.pid));
                             }
                         }
-                    });
+                    }));
                 }
                 // Programs that run as many processes (browsers, editors, Node) added up.
-                card(ui, p, w, |ui| {
+                cards_list.push(Box::new(move |ui: &mut egui::Ui| {
                     ui.label(RichText::new(t("Theo ứng dụng (gộp tiến trình cùng tên)")).family(crate::theme::semibold()));
                     ui.add_space(4.0);
                     for g in group_by_name(&s.procs).iter().take(6) {
@@ -1999,18 +2037,19 @@ impl State {
                             .interact(egui::Sense::click());
                         let tip = tf(format!("{} tiến trình · CPU {:.1}% · bấm để lọc danh sách tiến trình theo tên này", g.count, g.cpu));
                         if r.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            go_name = Some(g.name.clone());
+                            go_name.set(Some(g.name.clone()));
                         }
                     }
-                });
-            });
-            if let Some(name) = go_name {
+                }));
+                cards(ui, p, "tops", grid, cards_list);
+            }
+            if let Some(name) = go_name.take() {
                 self.tab = Tab::Procs;
                 self.pfilter = name.to_lowercase();
                 self.collapsed.clear();
                 self.scroll_sel = true;
             }
-            if let Some(pid) = go {
+            if let Some(pid) = go.take() {
                 self.tab = Tab::Procs;
                 self.pfilter.clear();
                 self.collapsed.clear();
@@ -2038,7 +2077,7 @@ impl State {
         let search_id = egui::Id::NULL.with("sysmon-proc-search");
         let mut end: Option<u32> = None;
         let now_ft = filetime_now();
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             let w = (ui.available_width() - 330.0).clamp(140.0, 340.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).id(search_id).hint_text(t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
@@ -2061,7 +2100,8 @@ impl State {
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t(
                 "Phím tắt:\nCtrl+F  tìm tiến trình (tên, đường dẫn, PID hoặc pid:1234) · Esc  xoá ô tìm\n↑ / ↓  chọn dòng trên / dưới\n← / →  thu gọn / mở nhánh (dạng cây)\nDelete  dừng tiến trình đang chọn (có hỏi lại)\nBấm tiêu đề cột để sắp xếp (được ghi nhớ)",
             ));
-            trailing(ui, 190.0, |ui| {
+            let need = btn_w(ui, t("Dừng tiến trình")) + 24.0 + ui.spacing().item_spacing.x;
+            trailing(ui, need, |ui| {
                 let has = self.sel.is_some_and(|pid| rows.iter().any(|x| x.pid == pid));
                 let r = ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "x", t("Dừng tiến trình"))).inner;
                 let r = if has { r.on_hover_text(t("Dừng tiến trình đang chọn (Delete)")) } else { r.on_disabled_hover_text(t("Chọn một tiến trình trong danh sách trước")) };
@@ -2270,7 +2310,7 @@ impl State {
         let by = shown_port_sort(self.port_sort, all);
         sort_ports(&mut rows, by, self.port_desc);
         let search_id = egui::Id::NULL.with("sysmon-port-search");
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             let w = (ui.available_width() - 420.0).clamp(160.0, 300.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.qport).id(search_id).hint_text(t("Cổng, tiến trình hoặc pid:1234… vd: 3000 (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
@@ -2319,21 +2359,23 @@ impl State {
                 } else {
                     ui.label(RichText::new(tf(format!("Cổng {port} đang được dùng bởi:"))).family(crate::theme::semibold()));
                     for x in users {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.set_min_height(30.0);
+                        bar_row(ui, true, |ui| {
                             let name = if x.name.is_empty() { t("(không rõ)") } else { x.name.as_str() };
                             ui.label(RichText::new(name).family(crate::theme::semibold()).size(14.0));
                             ui.label(RichText::new(format!("PID {}", x.pid)).monospace().color(p.fg2));
                             ui.label(RichText::new(format!("{} {}", proto_name(x.proto, x.v6), endpoint(&x.addr, x.v6, x.port))).monospace().size(12.0).color(p.fg3));
                             // The path is cut to leave the buttons their room (else they draw over it).
-                            let room = ui.available_width() - 170.0;
+                            // What is left of this line: `available_width` is the whole line here.
+                            let gap = ui.spacing().item_spacing.x;
+                            let need = btn_w(ui, t("Dừng…")) + 2.0 * (30.0 + gap);
+                            let room = ui.available_size_before_wrap().x - need - 2.0 * gap;
                             if let Some(path) = s.procs.iter().find(|pr| pr.pid == x.pid).map(|pr| pr.path.as_str()).filter(|s| !s.is_empty() && room > 40.0) {
                                 ui.scope(|ui| {
                                     ui.set_max_width(room);
                                     ui.add(egui::Label::new(RichText::new(path).size(12.0).color(p.fg3)).truncate());
                                 });
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            trailing(ui, need, |ui| {
                                 if kit::btn(ui, p, "x", t("Dừng…")).clicked() {
                                     end = Some(x.pid);
                                 }
@@ -2367,12 +2409,18 @@ impl State {
             let mut browse: Option<String> = None;
             // Narrower address columns below ~760 px so the process name keeps its room.
             let wide = ui.available_width() >= 760.0;
+            // With every connection listed, seven columns are wider than the smallest window: the
+            // protocol one goes (a UDP row says so in its state column, which is empty otherwise).
+            let show_proto = wide || !all;
             let mut tb = TableBuilder::new(ui)
-                .id_salt(("sysmon-ports", wide))
+                .id_salt(("sysmon-ports", wide, all))
                 .striped(true)
                 .sense(egui::Sense::click())
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::exact(62.0))
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            if show_proto {
+                tb = tb.column(Column::exact(62.0));
+            }
+            tb = tb
                 .column(Column::initial(if wide { 150.0 } else { 104.0 }).at_least(80.0).resizable(true).clip(true))
                 .column(Column::exact(64.0));
             if all {
@@ -2380,7 +2428,10 @@ impl State {
             }
             tb = tb.column(Column::exact(70.0)).column(Column::remainder().at_least(80.0).clip(true));
             tb.header(28.0, |mut h| {
-                let mut cols: Vec<(&str, PortSort, bool)> = vec![(t("Giao thức"), PortSort::Proto, false), (t("Địa chỉ"), PortSort::Addr, false), (t("Cổng"), PortSort::Port, true)];
+                let mut cols: Vec<(&str, PortSort, bool)> = vec![(t("Địa chỉ"), PortSort::Addr, false), (t("Cổng"), PortSort::Port, true)];
+                if show_proto {
+                    cols.insert(0, (t("Giao thức"), PortSort::Proto, false));
+                }
                 if all {
                     cols.push((t("Đầu xa"), PortSort::Remote, false));
                     cols.push((t("Trạng thái"), PortSort::State, false));
@@ -2398,9 +2449,11 @@ impl State {
             .body(|body| {
                 body.rows(28.0, rows.len(), |mut row| {
                     let x = rows[row.index()];
-                    row.col(|ui| {
-                        ui.label(RichText::new(proto_name(x.proto, x.v6)).size(12.0).color(if x.proto == Proto::Tcp { p.accent } else { PURPLE }));
-                    });
+                    if show_proto {
+                        row.col(|ui| {
+                            ui.label(RichText::new(proto_name(x.proto, x.v6)).size(12.0).color(if x.proto == Proto::Tcp { p.accent } else { PURPLE }));
+                        });
+                    }
                     row.col(|ui| {
                         ui.add(egui::Label::new(RichText::new(&x.addr).monospace().size(12.5)).truncate().selectable(false));
                         match bind_scope(&x.addr) {
@@ -2420,7 +2473,7 @@ impl State {
                             ui.add(egui::Label::new(RichText::new(r).monospace().size(12.5).color(p.fg2)).truncate().selectable(false));
                         });
                         row.col(|ui| {
-                            let st = if x.proto == Proto::Udp { "" } else { tcp_state(x.state) };
+                            let st = if x.proto != Proto::Udp { tcp_state(x.state) } else if show_proto { "" } else { "UDP" };
                             ui.label(RichText::new(st).size(11.5).color(if x.state == TCP_LISTEN { kit::ok_text(p) } else { p.fg2 }));
                         });
                     }
@@ -2547,13 +2600,13 @@ impl State {
                     .collect()
             })
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
+        bar_row(ui, true, |ui| {
             let w = (ui.available_width() - 460.0).clamp(160.0, 300.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.qstart).id(search_id).hint_text(t("Tên, lệnh hoặc nơi đăng ký… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
             if std::mem::take(&mut self.focus_search) {
                 r.request_focus();
             }
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.qstart.clear();
             }
             if !self.qstart.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
@@ -2565,7 +2618,8 @@ impl State {
                 ui.label(RichText::new(tf(format!("{} / {} mục · {off} đang tắt · đọc lúc {}", rows.len(), sn.items.len(), sn.at))).size(12.0).color(p.fg3));
             }
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+F  tìm\n↑ / ↓  chọn dòng\nCtrl+C  sao chép lệnh của dòng đang chọn\nF5  đọc lại\nChuột phải một dòng để sao chép hoặc mở thư mục"));
-            trailing(ui, 230.0, |ui| {
+            let need = btn_w(ui, t("Cài đặt khởi động")) + 30.0 + 14.0 + 2.0 * ui.spacing().item_spacing.x;
+            trailing(ui, need, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đọc lại (F5)")).clicked() {
                         self.reload_startup(&ctx);
@@ -2903,6 +2957,17 @@ mod tests {
 
     fn po(proto: Proto, port: u16, pid: u32, name: &str, state: u32) -> Port {
         Port { proto, v6: false, addr: "0.0.0.0".into(), port, remote: None, state, pid, name: name.into() }
+    }
+
+    #[test]
+    fn cards_fill_the_row_exactly() {
+        for (avail, n) in [(1596.0f32, 3usize), (750.0, 3), (749.0, 2), (500.0, 2), (499.0, 1)] {
+            let (k, w) = card_grid(avail);
+            assert_eq!(k, n, "{avail}");
+            let total = (w + 26.0) * n as f32 + CARD_GAP * (n - 1) as f32;
+            assert!((total - avail).abs() < 0.01, "{avail}: {total}");
+        }
+        assert_eq!(card_grid(0.0), (1, 60.0));
     }
 
     #[test]
