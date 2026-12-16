@@ -8359,6 +8359,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chưa mở nhật ký nào", "No log opened yet"),
             ("Chọn file khoá…", "Choose a key file…"),
             ("Cần máy chủ, người dùng và cổng hợp lệ", "A host, a user and a valid port are needed"),
+            ("Không tạo được dữ liệu", "Could not generate the data"),
+            ("Cột đã ở cuối", "This column is already last"),
+            ("Cột đã ở đầu", "This column is already first"),
+            ("Cột này không còn trong danh sách", "This column is no longer in the list"),
+            ("Bấm để tới cột này trong danh sách", "Click to go to this column in the list"),
         ])
     })
 }
