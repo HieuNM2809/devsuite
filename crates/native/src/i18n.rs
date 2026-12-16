@@ -8285,6 +8285,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Xoá cả {} thông báo, kể cả những thông báo đang bị lọc bớt", "Clear all {} notifications, including the ones hidden by the filter"),
             ("Chuyển cột sang trái", "Move column left"),
             ("Chuyển cột sang phải", "Move column right"),
+            ("{}/{} mục đã xong", "{}/{} items done"),
+            ("Chỉ hiện các thẻ dùng nhiều nhất", "Show only the most used tags"),
+            ("Hiện tất cả thẻ", "Show all tags"),
         ])
     })
 }
