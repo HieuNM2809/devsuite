@@ -8320,6 +8320,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thông minh", "Smart"),
             ("Dán hoặc gõ hai văn bản ở thẻ Soạn, mở hai tệp, hoặc thả hai tệp vào cửa sổ.", "Paste or type two texts in the Edit tab, open two files, or drop two files on the window."),
             ("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — sao chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nThông minh: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ", "Shortcuts:\nF7 / Shift+F7 — next / previous change\nAlt+↓ / Alt+↑ — next / previous change\nAlt+← / Alt+→ — copy the selected change to the left / right\nCtrl+Shift+C — copy patch\nCtrl+S — save patch to a file\nF5 — reload files from disk\nCtrl+Shift+V — paste the clipboard into the empty side\nShift + mouse wheel — scroll sideways\n\nSmart: a lone changed line is highlighted by character, longer changes by word"),
+            ("Bỏ mọi bộ lọc", "Clear all filters"),
+            ("Kết quả {} / {}", "Match {} / {}"),
         ])
     })
 }
