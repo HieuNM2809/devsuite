@@ -3229,7 +3229,7 @@ impl State {
             let n = self.list_b.lines().filter(|l| !l.trim().is_empty()).count();
             let info = if n == 0 { String::new() } else { tf(format!("{n} dòng")) };
             pane_head(ui, p, t("Danh sách B"), &info, 2, |ui| {
-                clear = ui.add_enabled_ui(!self.list_b.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá danh sách B"))).inner.clicked();
+                clear = ui.add_enabled(!self.list_b.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "trash", t("Xoá danh sách B"))).clicked();
                 swap = kit::icon_btn(ui, p, "swap", t("Đổi chỗ A và B")).clicked();
             });
             if clear {
@@ -3264,7 +3264,7 @@ impl State {
             };
             let n_btn = if self.undo.is_some() { 4 } else { 3 };
             pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &info, n_btn, |ui| {
-                clear = ui.add_enabled_ui(!self.input.is_empty(), |ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào (có thể hoàn tác)"))).inner.clicked();
+                clear = ui.add_enabled(!self.input.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào (có thể hoàn tác)"))).clicked();
                 sample = kit::icon_btn(ui, p, "text", t("Chèn văn bản mẫu")).clicked();
                 open = kit::icon_btn(ui, p, "folder", t("Mở tệp văn bản")).clicked();
                 if self.undo.is_some() {
@@ -3308,10 +3308,10 @@ impl State {
             pane_head(ui, p, title, &info, if stats { 3 } else { 4 }, |ui| {
                 kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào"));
                 // Disabled with the reason on hover while there is no result.
-                copy = ui.add_enabled_ui(can_copy, |ui| kit::icon_btn(ui, p, "copy", if can_copy { t("Sao chép kết quả (Ctrl+Shift+C)") } else { t("Không có gì để sao chép") })).inner.clicked();
-                save = ui.add_enabled_ui(can_copy && self.job.is_none(), |ui| kit::icon_btn(ui, p, "save", if can_copy { t("Lưu kết quả ra tệp") } else { t("Không có gì để lưu") })).inner.clicked();
+                copy = ui.add_enabled(can_copy, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", if can_copy { t("Sao chép kết quả (Ctrl+Shift+C)") } else { t("Không có gì để sao chép") })).clicked();
+                save = ui.add_enabled(can_copy && self.job.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "save", if can_copy { t("Lưu kết quả ra tệp") } else { t("Không có gì để lưu") })).clicked();
                 if !stats {
-                    swap = ui.add_enabled_ui(can_swap, |ui| kit::icon_btn(ui, p, "swap", t("Dùng kết quả làm đầu vào (Ctrl+Shift+S)"))).inner.clicked();
+                    swap = ui.add_enabled(can_swap, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "swap", t("Dùng kết quả làm đầu vào (Ctrl+Shift+S)"))).clicked();
                 }
             });
             if copy {

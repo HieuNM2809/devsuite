@@ -2324,7 +2324,7 @@ impl State {
             }
             kit::seg(ui, p, &mut self.port_view, &[(PortView::Listen, t("Đang nghe")), (PortView::All, t("Mọi kết nối"))]);
             kit::seg(ui, p, &mut self.proto, &[(ProtoFilter::Any, t("Tất cả")), (ProtoFilter::Tcp, "TCP"), (ProtoFilter::Udp, "UDP")]);
-            ui.label(RichText::new(tf(format!("{} dòng", rows.len()))).size(12.0).color(p.fg3));
+            ui.label(RichText::new(tf(format!("{} hàng", rows.len()))).size(12.0).color(p.fg3));
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t(
                 "Tìm kiếm:\n3000 hoặc :3000  ai đang dùng cổng 3000\npid:1234  mọi socket của tiến trình 1234\nnode, 127.0.0.1, udp, established  theo tên, địa chỉ, giao thức, trạng thái\nCtrl+F  tới ô tìm · Esc  xoá ô tìm\nChuột phải một dòng để sao chép hoặc dừng tiến trình",
             ));

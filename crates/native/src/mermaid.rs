@@ -4413,10 +4413,10 @@ impl Mermaid {
                         r.request_focus();
                     }
                     let has = !ranges.is_empty();
-                    if ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "", t("Thay thế"))).inner.clicked() {
+                    if ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "", t("Thay thế"))).clicked() {
                         one = true;
                     }
-                    if ui.add_enabled_ui(has, |ui| kit::btn(ui, p, "", t("Thay tất cả"))).inner.clicked() {
+                    if ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "", t("Thay tất cả"))).clicked() {
                         all = true;
                     }
                 });

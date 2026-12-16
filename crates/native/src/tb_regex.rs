@@ -3420,11 +3420,9 @@ impl State {
                 add = true;
             }
             let can_lines = !self.text.trim().is_empty() && self.cases.len() < MAX_CASES;
-            ui.add_enabled_ui(can_lines, |ui| {
-                if kit::btn(ui, p, "import", t("Từ văn bản thử")).on_hover_text(t("Mỗi dòng của văn bản thử thành một ca, kỳ vọng theo kết quả hiện tại")).clicked() {
-                    from_text = true;
-                }
-            });
+            if ui.add_enabled(can_lines, |ui: &mut egui::Ui| kit::btn(ui, p, "import", t("Từ văn bản thử"))).on_hover_text(t("Mỗi dòng của văn bản thử thành một ca, kỳ vọng theo kết quả hiện tại")).clicked() {
+                from_text = true;
+            }
             kit::seg(ui, p, &mut whole, &[(false, t("Chứa mẫu")), (true, t("Khớp toàn bộ"))]);
             if !self.cases.is_empty() && kit::icon_btn(ui, p, "trash", t("Xoá mọi ca")).clicked() {
                 clear = true;

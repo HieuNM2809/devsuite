@@ -4178,7 +4178,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("vd. 90s, 1h 5m, 1:30", "e.g. 90s, 1h 5m, 1:30"),
             ("{name}: {e}", "{name}: {e}"),
             ("{n} / {max} byte", "{n} / {max} bytes"),
-            ("{ones} bit 1", "{ones} one bits"),
+            ("{ones} bit 1", "{ones} bits set"),
             ("{} / {} byte", "{} / {} bytes"),
             ("{} byte UTF-8", "{} UTF-8 bytes"),
             ("{} shard", "{} shards"),
@@ -6810,7 +6810,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Cổng, tiến trình hoặc PID… vd: 3000", "Port, process or PID… e.g. 3000"),
             ("Đang nghe", "Listening"),
             ("Mọi kết nối", "All connections"),
-            ("{} dòng", "{} rows"),
+            ("{} dòng", "{} lines"),
+            ("{} hàng", "{} rows"),
             ("Cổng {port} đang trống: không có tiến trình nào đang nghe.", "Port {port} is free: no process is listening on it."),
             ("Cổng {port} đang được dùng bởi:", "Port {port} is used by:"),
             ("(không rõ)", "(unknown)"),
@@ -7086,7 +7087,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Lọc theo tiêu đề, tác giả, SHA…", "Filter by subject, author, SHA…"),
             ("Tìm trong tiêu đề, nội dung message, tác giả, SHA…", "Search subject, message body, author, SHA…"),
             ("Xoá bộ lọc", "Clear filter"),
-            ("Tiêu đề", "Subject"),
+            ("Tiêu đề", "Title"),
+            ("Tiêu đề thư", "Subject"),
+            ("Tiêu đề commit", "Subject"),
+            ("Sổ ghi chú", "Notes"),
             ("Cả nội dung", "Full message"),
             ("{} khớp nội dung", "{} message matches"),
             ("{} khớp nội dung, {} ngoài phần đã tải", "{} message matches, {} outside the loaded commits"),
@@ -8520,7 +8524,9 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let src = std::fs::read_to_string(&path).unwrap();
             // A bare `t(` is this module's only where the file imports it: vnengine's tests have a `t` of their own.
-            let bare = ["use crate::i18n::t;", "use crate::i18n::{", "= crate::i18n::t;"].iter().any(|x| src.contains(x));
+            let bare = ["use crate::i18n::t;", "use crate::i18n::tf;", "use crate::i18n::{", "= crate::i18n::t;"].iter().any(|x| src.contains(x));
+            // api.rs and apix.rs call it `tr`.
+            let alias = src.contains("i18n::t as tr") || src.contains("i18n::t(s)") || src.contains("fn tr(");
             let toks = lex(&src);
             let id = |i: usize, s: &str| matches!(toks.get(i), Some(Tok::Id(x)) if x == s);
             let p = |i: usize, ch: char| toks.get(i) == Some(&Tok::P(ch));
@@ -8542,13 +8548,18 @@ mod tests {
                     continue;
                 }
                 let qualified = i >= 3 && id(i - 3, "i18n") && p(i - 2, ':') && p(i - 1, ':');
-                let own = qualified || (bare && !(i >= 1 && (p(i - 1, '.') || p(i - 1, ':') || id(i - 1, "fn"))));
+                let own = qualified || (bare && !(i >= 1 && (p(i - 1, '.') || (p(i - 1, ':') && p(i.wrapping_sub(2), ':')) || id(i - 1, "fn"))));
                 if own && p(i + 1, '(') {
                     if let (true, Some(Tok::Str(s))) = (id(i, "t"), toks.get(i + 2)) {
                         ts.push((name.clone(), s.clone()));
                     }
                     if let (true, Some(Tok::Str(s))) = (id(i, "tf") && id(i + 2, "format") && p(i + 3, '!') && p(i + 4, '('), toks.get(i + 5)) {
                         tfs.push((name.clone(), s.clone()));
+                    }
+                }
+                if alias && id(i, "tr") && p(i + 1, '(') && !(i >= 1 && (p(i - 1, '.') || id(i - 1, "fn"))) {
+                    if let Some(Tok::Str(s)) = toks.get(i + 2) {
+                        ts.push((name.clone(), s.clone()));
                     }
                 }
                 i += 1;

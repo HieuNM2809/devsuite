@@ -2694,7 +2694,7 @@ impl State {
             ui.checkbox(&mut self.o.dedup, t("Gộp trùng lặp")).on_hover_text(t("Mỗi ký tự một dòng, kèm số lần xuất hiện"));
             // What is left of this row decides how much of the right-aligned group shows: squeezed
             // in whole it was drawn over the checkbox. The button alone gets its own row if needed.
-            let count = tf(format!("{} dòng", self.rows.len()));
+            let count = tf(format!("{} hàng", self.rows.len()));
             let width = |s: &str, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(size), p.fg).size().x);
             let (btn_w, count_w) = (width(t("Sao chép bảng"), 13.0) + 46.0, width(&count, 12.0));
             let left = ui.available_size_before_wrap().x;
@@ -3001,7 +3001,7 @@ impl State {
                 self.focus_lookup = false;
             }
             // Always there (disabled while empty), so both fields end at the same edge as the cards.
-            if ui.add_enabled_ui(!self.lookup.is_empty(), |ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).inner.clicked() {
+            if ui.add_enabled(!self.lookup.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).clicked() {
                 self.lookup.clear();
             }
         });
@@ -3123,7 +3123,7 @@ impl State {
             if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.name_q.clear();
             }
-            if ui.add_enabled_ui(!self.name_q.is_empty(), |ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).inner.clicked() {
+            if ui.add_enabled(!self.name_q.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).clicked() {
                 self.name_q.clear();
             }
         });

@@ -1962,7 +1962,7 @@ impl State {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let mut v = self.view;
-            if kit::seg(ui, p, &mut v, &[(View::Notes, t("Ghi chú")), (View::Todo, &todo_label), (View::Trash, &trash_label)]) {
+            if kit::seg(ui, p, &mut v, &[(View::Notes, t("Sổ ghi chú")), (View::Todo, &todo_label), (View::Trash, &trash_label)]) {
                 self.view = v;
                 self.edit_task = None;
                 self.edit_due = None;

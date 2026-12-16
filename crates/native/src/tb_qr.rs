@@ -3350,7 +3350,7 @@ impl State {
             Preset::Email => {
                 heading(ui, p, t("Thư điện tử"));
                 field(ui, p, t("Người nhận"), &mut self.email.to, "ten@example.com");
-                field(ui, p, t("Tiêu đề"), &mut self.email.subject, "");
+                field(ui, p, t("Tiêu đề thư"), &mut self.email.subject, "");
                 label(ui, p, t("Nội dung thư"));
                 ui.add(egui::TextEdit::multiline(&mut self.email.body).desired_rows(4).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)));
             }

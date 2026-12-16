@@ -3588,7 +3588,7 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                 repo.goto_head(ctx);
             }
             let was = repo.deep;
-            kit::seg(ui, p, &mut repo.deep, &[(false, crate::i18n::t("Tiêu đề")), (true, crate::i18n::t("Cả nội dung"))]);
+            kit::seg(ui, p, &mut repo.deep, &[(false, crate::i18n::t("Tiêu đề commit")), (true, crate::i18n::t("Cả nội dung"))]);
             if repo.deep != was {
                 // Search at once when switched on.
                 repo.filter_at = 0.0;

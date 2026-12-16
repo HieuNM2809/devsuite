@@ -361,20 +361,20 @@ fn pager(ui: &mut egui::Ui, p: &Palette, from: u64, size: u64, total: u64, busy:
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let last = last_page(total, size);
         let page = from / size;
-        if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).inner.clicked() {
+        if ui.add_enabled(page < last && !busy, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "last", crate::i18n::t("Trang cuối"))).clicked() {
             to = Some(last);
         }
-        if ui.add_enabled_ui(page < last && !busy, |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).inner.clicked() {
+        if ui.add_enabled(page < last && !busy, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Trang sau"))).clicked() {
             to = Some(page + 1);
         }
         let pl = ui.label(RichText::new(format!("{} / {}", page + 1, last + 1)).size(12.0));
         if total > RESULT_WINDOW {
             pl.on_hover_text(crate::i18n::t("Chỉ duyệt được 10 000 kết quả đầu: thu hẹp truy vấn hoặc khoảng thời gian để xem phần còn lại."));
         }
-        if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).inner.clicked() {
+        if ui.add_enabled(page > 0 && !busy, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Trang trước"))).clicked() {
             to = Some(page - 1);
         }
-        if ui.add_enabled_ui(page > 0 && !busy, |ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).inner.clicked() {
+        if ui.add_enabled(page > 0 && !busy, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "first", crate::i18n::t("Trang đầu"))).clicked() {
             to = Some(0);
         }
     });
@@ -5383,11 +5383,11 @@ impl EsView {
             // Previous / next document of the page, as Kibana's document flyout.
             let prev = doc_step(i, n, -1);
             let next = doc_step(i, n, 1);
-            if ui.add_enabled_ui(prev.is_some(), |ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Document trước (↑)"))).inner.clicked() {
+            if ui.add_enabled(prev.is_some(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-left", crate::i18n::t("Document trước (↑)"))).clicked() {
                 step = prev;
             }
             ui.label(RichText::new(format!("{} / {n}", i + 1)).size(11.5).color(p.fg3));
-            if ui.add_enabled_ui(next.is_some(), |ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Document sau (↓)"))).inner.clicked() {
+            if ui.add_enabled(next.is_some(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-right", crate::i18n::t("Document sau (↓)"))).clicked() {
                 step = next;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5594,7 +5594,7 @@ impl EsView {
             if kit::btn(ui, p, "braces", crate::i18n::t("Định dạng")).on_hover_text(crate::i18n::t("Định dạng body JSON của các request được chọn, giữ thứ tự khoá (Ctrl+I)")).clicked() {
                 fmt = true;
             }
-            if ui.add_enabled_ui(!chosen.is_empty(), |ui| kit::btn(ui, p, "terminal", "cURL")).inner.on_hover_text(crate::i18n::t("Sao chép các request được chọn dạng lệnh cURL ($ES_URL là địa chỉ cluster)")).clicked() {
+            if ui.add_enabled(!chosen.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "terminal", "cURL")).on_hover_text(crate::i18n::t("Sao chép các request được chọn dạng lệnh cURL ($ES_URL là địa chỉ cluster)")).clicked() {
                 curl = true;
             }
             kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt Console:\nCtrl+Enter — chạy request tại con trỏ / vùng chọn\nCtrl+I — định dạng body JSON\nCtrl+/ — bật / tắt chú thích các dòng\nCtrl+↑ / Ctrl+↓ — request trước / sau\nEnter — xuống dòng giữ thụt lề\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
@@ -6502,7 +6502,7 @@ impl EsView {
                     let ok = confirm_ok(need, typed);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let b = ui.add_enabled_ui(ok, |ui| kit::danger_btn(ui, p, "", label.as_str())).inner;
+                        let b = ui.add_enabled(ok, |ui: &mut egui::Ui| kit::danger_btn(ui, p, "", label.as_str()));
                         let b = b.on_disabled_hover_text(crate::i18n::tf(format!("Gõ \"{need}\" để xác nhận:")));
                         if ok && (b.clicked() || enter) {
                             // A bulk path names every index: the toast shows its start.
@@ -6544,7 +6544,7 @@ impl EsView {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         let can = valid && !path_t.is_empty();
-                        let b = if danger { ui.add_enabled_ui(can, |ui| kit::danger_btn(ui, p, "", crate::i18n::t("Gửi"))).inner } else { ui.add_enabled(can, kit::primary(crate::i18n::t("Gửi"), p).min_size(egui::vec2(0.0, 30.0))) };
+                        let b = if danger { ui.add_enabled(can, |ui: &mut egui::Ui| kit::danger_btn(ui, p, "", crate::i18n::t("Gửi"))) } else { ui.add_enabled(can, kit::primary(crate::i18n::t("Gửi"), p).min_size(egui::vec2(0.0, 30.0))) };
                         if can && b.clicked() {
                             run = Some((title.clone(), method.clone(), path.trim().to_string(), Some(body.clone())));
                             close = true;

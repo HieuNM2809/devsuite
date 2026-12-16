@@ -272,6 +272,10 @@ pub fn install_fonts(ctx: &egui::Context) {
     add("seguisym-b", "seguisym.ttf", bold(), false);
     add("segoeui-sb-fallback", "segoeui.ttf", semibold(), false);
     add("segoeui-b-fallback", "segoeui.ttf", bold(), false);
+    // Text boxes are monospace: symbols and emoji need a font there too.
+    if fonts.font_data.contains_key("seguisym") {
+        fonts.families.entry(FontFamily::Monospace).or_default().push("seguisym".into());
+    }
     // egui panics on an empty family: fall back to the built-in font when Segoe UI is missing.
     for fam in [semibold(), bold()] {
         let base = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();

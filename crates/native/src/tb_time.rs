@@ -1037,11 +1037,9 @@ impl State {
                 if kit::icon_btn(ui, p, "chevron-right", t("Ngày sau (Alt+→)")).clicked() {
                     self.meet_day += 1;
                 }
-                ui.add_enabled_ui(self.meet_day != 0, |ui| {
-                    if kit::btn(ui, p, "calendar", t("Hôm nay")).clicked() {
-                        self.meet_day = 0;
-                    }
-                });
+                if ui.add_enabled(self.meet_day != 0, |ui: &mut egui::Ui| kit::btn(ui, p, "calendar", t("Hôm nay"))).clicked() {
+                    self.meet_day = 0;
+                }
                 ui.add_space(10.0);
                 labeled(ui, p, t("Giờ làm việc"));
                 number(ui, &mut self.s.work_from, 0..=23, 48.0);
