@@ -39,7 +39,25 @@ pub fn anim(ui: &egui::Ui, resp: &egui::Response) -> (f32, f32) {
 /// Cuts text with "…" so it fits in `width` at `size`.
 pub fn elide(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
     let font = egui::FontId::proportional(size);
-    elide_with(text, width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
+    elide_with(&one_line(text), width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
+}
+
+/// The most characters of a text that is cut to one line: more than the widest window shows.
+const ELIDE_CHARS: usize = 2000;
+
+/// `text` as one line for `elide`: a line break drew a second line over the row below (it becomes a
+/// space), and a huge value (a pasted file) was measured whole on every frame.
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let cut = text.char_indices().nth(ELIDE_CHARS).map(|(i, _)| i);
+    let head = &text[..cut.unwrap_or(text.len())];
+    if cut.is_none() && !head.contains(['\n', '\r', '\t']) {
+        return text.into();
+    }
+    let mut s = head.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ");
+    if cut.is_some() {
+        s.push('…');
+    }
+    s.into()
 }
 
 /// The font-free part of `elide`: `measure` gives the width of a string. Keeps the longest prefix
@@ -241,10 +259,24 @@ impl egui::Widget for Primary {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         // A justified layout (add_sized, full-width columns) stretches the button.
         let (l, avail) = (*ui.layout(), ui.available_size());
-        let min = Vec2::new(if l.horizontal_justify() { avail.x } else { self.min.x }, if l.vertical_justify() { avail.y } else { self.min.y });
-        solid_btn(ui, &self.p, self.base, "", &self.text, min)
+        // Not to an unbounded width (inside a horizontal scroll area).
+        let (jx, jy) = (l.horizontal_justify() && avail.x.is_finite(), l.vertical_justify() && avail.y.is_finite());
+        let min = Vec2::new(if jx { avail.x } else { self.min.x }, if jy { avail.y } else { self.min.y });
+        // A label wider than the size asked for is cut (full text on hover): the button grew over
+        // its neighbours instead.
+        let font = egui::FontId::new(13.0, crate::theme::semibold());
+        let label = if jx { elide_with(&self.text, (avail.x - SOLID_MIN_PAD).max(0.0), |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x)) } else { self.text.clone() };
+        let resp = solid_btn(ui, &self.p, self.base, "", &label, min, jx.then_some(avail.x));
+        if label == self.text {
+            return resp;
+        }
+        name_button(&resp, &self.text);
+        resp.on_hover_text(&self.text).on_disabled_hover_text(&self.text)
     }
 }
+
+/// The least padding (both sides together) around the label of a `Primary` whose width is given.
+const SOLID_MIN_PAD: f32 = 10.0;
 
 /// The fill of a solid (white-text) button: `base` darkened a little on hover and more while
 /// pressed. Always darker, never lighter, so the white label only gains contrast.
@@ -253,15 +285,15 @@ fn solid_fill(base: Color32, h: f32, d: f32) -> Color32 {
 }
 
 /// A solid 30 px button with white text and an optional leading icon, painted like `btn` (hover,
-/// press sink, keyboard focus ring), at least `min` large.
-fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &str, min: Vec2) -> egui::Response {
+/// press sink, keyboard focus ring), at least `min` large, exactly `width` wide when given.
+fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &str, min: Vec2, width: Option<f32>) -> egui::Response {
     let font = egui::FontId::new(13.0, crate::theme::semibold());
     let tw = if label.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x) };
     let iw = if icon.is_empty() { 0.0 } else { 15.0 };
     let gap = if iw > 0.0 && tw > 0.0 { 7.0 } else { 0.0 };
     let w = if tw == 0.0 { 30.0 } else { tw + iw + gap + 26.0 };
     let enabled = ui.is_enabled();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.max(min.x), min.y.max(24.0)), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.unwrap_or(w.max(min.x)), min.y.max(24.0)), Sense::click());
     let (h, d) = if enabled { anim(ui, &resp) } else { (0.0, 0.0) };
     let r = rect.translate(Vec2::new(0.0, d));
     let (fill, fg) = if enabled { (solid_fill(base, h, d), Color32::WHITE) } else { (p.bg3, faded(p.fg2, p.bg3)) };
@@ -292,7 +324,7 @@ fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &
 
 /// The main action of a view as a painted 30 px accent button (hover darkens, press sinks).
 pub fn primary_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
-    solid_btn(ui, p, crate::theme::accent_fill(p), icon, label, Vec2::new(0.0, 30.0))
+    solid_btn(ui, p, crate::theme::accent_fill(p), icon, label, Vec2::new(0.0, 30.0), None)
 }
 
 /// `RED` darkened until a white label has 4.5:1 on it (3.9:1 as it is).
@@ -303,7 +335,7 @@ fn danger_fill() -> Color32 {
 /// A destructive action (delete, drop, force push) as a solid red 30 px button.
 #[allow(dead_code)] // New: for confirmations in the tools.
 pub fn danger_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
-    solid_btn(ui, p, danger_fill(), icon, label, Vec2::new(0.0, 30.0))
+    solid_btn(ui, p, danger_fill(), icon, label, Vec2::new(0.0, 30.0), None)
 }
 
 
@@ -777,6 +809,7 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
         });
         return;
     }
+    let drawn: Vec<(String, f64)> = list.iter().map(|t| (t.text.clone(), t.born)).collect();
     let mut closed = None;
     let mut hovered = None;
     let screen = ctx.content_rect();
@@ -851,12 +884,26 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     let covered = area.response.rect.expand2(egui::vec2(12.0, 6.0)).translate(egui::vec2(0.0, 6.0));
     ctx.data_mut(|d| {
         d.insert_temp(toasts_rect_id(), (shown, covered));
-        d.insert_temp(toasts_id(), list.clone());
+        // A worker thread may have raised a toast while these were drawn: it is kept.
+        let stored = d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id());
+        *stored = keep_new_toasts(list.clone(), std::mem::take(stored), &drawn, now);
     });
     let ages: Vec<(f64, f64)> = list.iter().map(|t| (now - t.born, t.life())).collect();
     if let Some(wait) = toast_wait(&ages) {
         ctx.request_repaint_after(wait);
     }
+}
+
+/// The toasts to keep after a frame: `list` (as drawn, without the one just closed) and those in
+/// `stored` that were not there when the frame began (`drawn`: text and birth time of each).
+fn keep_new_toasts(mut list: Vec<Toast>, stored: Vec<Toast>, drawn: &[(String, f64)], now: f64) -> Vec<Toast> {
+    for t in stored {
+        // One that had run out before the frame began was not drawn either: it goes.
+        if now - t.born < t.life() && !drawn.iter().any(|(text, born)| *text == t.text && *born == t.born) {
+            push_toast(&mut list, t);
+        }
+    }
+    list
 }
 
 /// How long a toast takes to fade in, and to fade out at the end of its life (seconds).
@@ -958,10 +1005,11 @@ pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &
     // on past the panel edge and the count was clipped away.
     let room = rect.width() - TREE_TEXT_X - TREE_PAD_R;
     let measure = |t: &str, f: &egui::FontId| ui.fonts_mut(|fs| fs.layout_no_wrap(t.to_string(), f.clone(), p.fg).size().x);
-    let name_w = if text.is_empty() { 0.0 } else { measure(text, &font) };
+    let line = one_line(text);
+    let name_w = if line.is_empty() { 0.0 } else { measure(&line, &font) };
     let extra_w = if extra.is_empty() { 0.0 } else { measure(extra, &xfont) };
     let (name_room, show_extra) = tree_row_room(room, name_w, extra_w);
-    let name = if name_w > name_room { elide_with(text, name_room, |t| measure(t, &font)) } else { text.to_string() };
+    let name = if name_w > name_room { elide_with(&line, name_room, |t| measure(t, &font)) } else { line.into_owned() };
     let g = ui.painter().layout_no_wrap(name, font, p.fg);
     let pos = egui::pos2(rect.left() + TREE_TEXT_X, rect.center().y - g.size().y / 2.0);
     let w = g.size().x;
@@ -1259,8 +1307,8 @@ fn seg_draw(ui: &mut egui::Ui, p: &Palette, key: egui::Id, selected: usize, item
         .map(|((t, tw), w)| if *tw <= w - SEG_MIN_PAD + 0.5 { t.to_string() } else { elide_with(t, w - SEG_MIN_PAD, &measure) })
         .collect();
     let (track, _) = ui.allocate_exact_size(Vec2::new(total, h), Sense::hover());
-    let track_fill = if p.dark { p.bg3 } else { mix(p.bg3, Color32::from_rgb(0xe6, 0xe8, 0xec), 0.6) };
-    ui.painter().rect_filled(track, (h / 3.4).round(), track_fill);
+    // The theme's own tone: a fixed cold grey looked foreign on Paper, Mint and Rose.
+    ui.painter().rect_filled(track, (h / 3.4).round(), p.bg3);
     let mut x = track.left() + inset;
     let mut cells = Vec::new();
     for w in &widths {
@@ -1447,6 +1495,8 @@ mod tests {
         for p in all_palettes() {
             let (pill, fg) = seg_pill(&p);
             assert!(contrast(fg, pill) >= 4.5, "{}: selected segment {:.2}", p.id, contrast(fg, pill));
+            // The other labels, on the track.
+            assert!(contrast(p.fg2, p.bg3) >= 4.5, "{}: segment label {:.2}", p.id, contrast(p.fg2, p.bg3));
             for on in [p.bg2, p.bg3] {
                 let c = faded(p.fg2, on);
                 assert!(contrast(c, on) >= DISABLED_CONTRAST, "{}: disabled label", p.id);
@@ -1606,6 +1656,27 @@ mod tests {
         assert_eq!(l.len(), TOAST_MAX);
         assert_eq!(l.last().map(|t| (t.text.as_str(), t.born)), Some(("t4", 20.0)));
         assert_eq!(l.iter().filter(|t| t.text == "t4").count(), 1);
+    }
+
+    #[test]
+    fn toasts_raised_during_a_frame_are_kept() {
+        let (a, b) = (toast("a", 10.0), toast("b", 11.0));
+        let drawn = [("a".to_string(), 10.0), ("b".to_string(), 11.0)];
+        // "a" was clicked away while a worker raised "c".
+        let kept = keep_new_toasts(vec![b.clone()], vec![a, b, toast("c", 11.5)], &drawn, 11.5);
+        assert_eq!(kept.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        // One that ran out before the frame does not come back.
+        assert!(keep_new_toasts(vec![], vec![toast("old", -1000.0)], &[], 11.5).is_empty());
+    }
+
+    #[test]
+    fn elided_text_is_one_line() {
+        assert!(matches!(one_line("một dòng"), std::borrow::Cow::Borrowed("một dòng")));
+        assert_eq!(one_line("a\r\nb\nc\td"), "a b c d");
+        let long = "ế".repeat(ELIDE_CHARS + 1);
+        let cut = one_line(&long);
+        assert_eq!(cut.chars().count(), ELIDE_CHARS + 1);
+        assert!(cut.ends_with('…'));
     }
 
     #[test]
