@@ -3091,9 +3091,11 @@ fn api_answer(v: &Value) -> Result<String, String> {
     if v["stop_reason"] == "max_tokens" {
         return Err(ai_cut());
     }
-    match v["content"][0]["text"].as_str() {
-        Some(a) => ai_extract(a),
-        None => Err(v["error"]["message"].as_str().unwrap_or("API error").to_string()),
+    // The text need not come first: a "thinking" block may stand before it.
+    let text: String = v["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect();
+    match text.trim() {
+        a if !a.is_empty() => ai_extract(a),
+        _ => Err(v["error"]["message"].as_str().unwrap_or("API error").to_string()),
     }
 }
 
@@ -8580,6 +8582,9 @@ mod tests {
         assert_eq!(api_answer(&v("end_turn", whole)).unwrap(), "flowchart LR\n A --> B\n");
         assert!(api_answer(&v("max_tokens", whole)).is_err());
         assert!(ai_extract("```mermaid\nflowchart LR\n A --> B").is_err());
+        // Another block before the text.
+        let r = serde_json::json!({ "content": [{ "type": "thinking", "thinking": "hm" }, { "type": "text", "text": whole }] });
+        assert_eq!(api_answer(&r).unwrap(), "flowchart LR\n A --> B\n");
         assert_eq!(ai_extract("flowchart LR\n A --> B").unwrap(), "flowchart LR\n A --> B\n");
         assert_eq!(api_answer(&serde_json::json!({ "error": { "message": "no" } })), Err("no".to_string()));
     }
