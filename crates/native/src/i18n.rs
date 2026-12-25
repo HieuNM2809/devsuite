@@ -9191,6 +9191,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Còn file xung đột: giải quyết và stage chúng trong Git trước", "Files still in conflict: resolve and stage them in Git first"),
             ("File đang được lưu: thử lại sau giây lát", "The file is being saved: try again in a moment"),
             ("Xuống dòng, không chạy (AI; PowerShell chỉ khi Windows hỗ trợ)", "New line without running (AI; PowerShell only where Windows supports it)"),
+            ("chưa nhập được lệnh lấy một phần dữ liệu từ tệp hoặc stdin; chỉ nhận một tệp làm cả body (--data-binary @tệp) hoặc tệp trong form (-F tên=@tệp)", "a command that takes part of its data from a file or stdin cannot be imported; only one file as the whole body (--data-binary @file) or files in a form (-F name=@file)"),
         ])
     })
 }
