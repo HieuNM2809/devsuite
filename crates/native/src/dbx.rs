@@ -3374,6 +3374,115 @@ fn parse_csv(text: &str, sep: char) -> Sheet {
     Sheet { columns, rows }
 }
 
+/// Clipboard text as rows of cells: tab-separated lines as spreadsheets and the grid copy them, a
+/// cell with a tab, a line break or a quote in it being quoted. Text on one line without a tab,
+/// or one JSON value, is a single cell as it is.
+pub fn paste_grid(text: &str) -> Vec<Vec<String>> {
+    if text.is_empty() {
+        return vec![];
+    }
+    let t = text.trim();
+    let json = t.starts_with(['{', '[']) && serde_json::from_str::<Value>(t).is_ok();
+    let line = text.trim_end_matches(['\r', '\n']);
+    if json || !line.contains(['\t', '\r', '\n']) {
+        return vec![vec![if json { text } else { line }.to_string()]];
+    }
+    let (mut rows, mut row, mut cell) = (vec![], vec![], String::new());
+    let mut quoted = false;
+    // Something of a row was read since the last line break.
+    let mut any = false;
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        any = true;
+        match c {
+            '"' if quoted && it.peek() == Some(&'"') => {
+                cell.push('"');
+                it.next();
+            }
+            '"' if quoted => quoted = false,
+            _ if quoted => cell.push(c),
+            '"' if cell.is_empty() => quoted = true,
+            '\t' => row.push(std::mem::take(&mut cell)),
+            '\r' if it.peek() == Some(&'\n') => {}
+            '\r' | '\n' => {
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+                any = false;
+            }
+            _ => cell.push(c),
+        }
+    }
+    if any {
+        row.push(cell);
+        rows.push(row);
+    }
+    rows
+}
+
+/// A CREATE TABLE written on one line (SQLite keeps it as typed) with each column and constraint
+/// on a line of its own. DDL that already has line breaks inside a statement is left as it is.
+pub fn ddl_lines(ddl: &str) -> String {
+    ddl.split('\n').map(ddl_line).collect::<Vec<_>>().join("\n")
+}
+
+fn ddl_line(st: &str) -> String {
+    let c: Vec<char> = st.chars().collect();
+    let up = st.trim_start().to_uppercase();
+    if !up.starts_with("CREATE") || !up.split_whitespace().take(4).any(|w| w == "TABLE") {
+        return st.to_string();
+    }
+    let mut out = String::new();
+    let (mut depth, mut i, mut opened) = (0usize, 0, false);
+    while i < c.len() {
+        if matches!(c[i], '\'' | '"' | '`' | '[') {
+            // Never closed: it goes on in the next line.
+            let Some(e) = quote_close(&c, i).map(|e| e.clamp(i + 1, c.len())) else { return st.to_string() };
+            out.extend(&c[i..e]);
+            i = e;
+            continue;
+        }
+        let mut eat = false;
+        match c[i] {
+            // Comments may hold commas and quotes: left as typed.
+            '-' if c.get(i + 1) == Some(&'-') => return st.to_string(),
+            '/' if c.get(i + 1) == Some(&'*') => return st.to_string(),
+            // CREATE TABLE … AS SELECT: no column list.
+            '(' if !opened && out.to_uppercase().split_whitespace().any(|w| w == "AS") => return st.to_string(),
+            '(' => {
+                depth += 1;
+                out.push('(');
+                if depth == 1 && !opened {
+                    opened = true;
+                    out.push_str("\n  ");
+                    eat = true;
+                }
+            }
+            ')' => {
+                // The list opened first is the only one split.
+                if depth == 1 {
+                    out.push('\n');
+                    out.push(')');
+                    out.extend(&c[i + 1..]);
+                    return out;
+                }
+                depth = depth.saturating_sub(1);
+                out.push(')');
+            }
+            ',' if depth == 1 => {
+                out.push_str(",\n  ");
+                eat = true;
+            }
+            x => out.push(x),
+        }
+        i += 1;
+        while eat && c.get(i).is_some_and(|x| x.is_whitespace()) {
+            i += 1;
+        }
+    }
+    // Not closed on this line: the statement goes on below, already laid out by hand.
+    st.to_string()
+}
+
 /// A text file's content: UTF-8 (a BOM dropped), or UTF-16 with a BOM (what Excel's "Unicode
 /// text" and PowerShell write). Other bytes that are no UTF-8: an error naming the encoding to use.
 fn decode_text(bytes: &[u8]) -> Result<String, String> {
@@ -4540,5 +4649,25 @@ mod tests {
         assert_eq!(s.columns, vec!["a", "b"]);
         assert_eq!(s.rows[1], vec![Value::Null, json!("x")]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clipboard_cells() {
+        let g = |t: &str| paste_grid(t);
+        assert_eq!(g("a\tb\r\n\tc\r\n"), vec![vec!["a", "b"], vec!["", "c"]]);
+        assert_eq!(g("\"x\ty\"\t\"say \"\"hi\"\"\"\n\"l1\nl2\"\tz"), vec![vec!["x\ty", "say \"hi\""], vec!["l1\nl2", "z"]]);
+        // One cell: as it is, quotes included, without the line break Excel adds.
+        assert_eq!(g("\"quoted\" text\r\n"), vec![vec!["\"quoted\" text"]]);
+        assert_eq!(g("{\n  \"a\": 1\n}"), vec![vec!["{\n  \"a\": 1\n}"]]);
+        assert_eq!(g("1\n\n3"), vec![vec!["1"], vec![""], vec!["3"]]);
+        assert!(g("").is_empty());
+    }
+
+    #[test]
+    fn one_line_ddl() {
+        assert_eq!(ddl_lines("CREATE TABLE t(id INTEGER, p DECIMAL(12,2) DEFAULT 'a,(b', UNIQUE (id, p)) STRICT"), "CREATE TABLE t(\n  id INTEGER,\n  p DECIMAL(12,2) DEFAULT 'a,(b',\n  UNIQUE (id, p)\n) STRICT");
+        for same in ["CREATE TABLE t (\n  id INTEGER,\n  n TEXT\n)", "CREATE INDEX i ON t (a, b)", "CREATE TABLE t(a TEXT, -- note\n b TEXT)", "CREATE TABLE t AS SELECT count(*) FROM u", "CREATE TABLE t(a TEXT DEFAULT 'x", ""] {
+            assert_eq!(ddl_lines(same), same);
+        }
     }
 }
