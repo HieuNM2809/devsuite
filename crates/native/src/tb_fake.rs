@@ -163,10 +163,40 @@ const LOREM: &[&str] = &[
     "mollit", "anim", "id", "est", "laborum",
 ];
 
-const LOREM_VI: &[&str] = &[
-    "trời", "xanh", "mây", "trắng", "nắng", "vàng", "con", "đường", "phố", "nhỏ", "người", "đi", "về", "trên", "dưới", "cánh", "đồng", "lúa", "chín", "gió", "thổi", "nhẹ", "qua", "hàng", "cây",
-    "bên", "sông", "nước", "chảy", "mãi", "ngày", "mai", "sẽ", "khác", "những", "câu", "chuyện", "kể", "lại", "từ", "xưa", "làng", "quê", "yên", "bình", "buổi", "sáng", "sớm", "tiếng", "chim",
-    "hót", "trong", "vườn", "hoa", "nở", "rộ", "mùa", "xuân", "thành", "phố", "đông", "vui", "ánh", "đèn", "lung", "linh", "chiều", "tà", "biển", "rộng", "sóng", "vỗ", "bờ", "cát", "mịn",
+/// Vietnamese sentences are put together from these: a time, who, and what they do (no tense
+/// words, so any three fit).
+const VI_TIMES: &[&str] = &["Sáng nay", "Chiều nay", "Tối qua", "Hôm qua", "Cuối tuần này", "Đầu tháng", "Mỗi sáng thứ hai", "Sau giờ làm", "Trước giờ nghỉ trưa", "Vài hôm nay"];
+const VI_WHO: &[&str] = &["khách hàng", "cả nhóm", "anh Minh", "chị Lan", "bộ phận kho", "đội kỹ thuật", "cửa hàng", "nhân viên giao hàng", "phòng kế toán", "quản lý chi nhánh", "người nhận", "bạn Hương"];
+const VI_DOES: &[&str] = &[
+    "kiểm tra lại đơn hàng trước khi giao", "gọi điện xác nhận địa chỉ", "họp bàn kế hoạch quý tới", "gửi báo cáo doanh thu qua email", "đề nghị giao hàng trong giờ hành chính", "đổi sang màu xanh dương",
+    "nhận hàng tại quầy lễ tân", "cập nhật số lượng tồn kho", "yêu cầu xuất hóa đơn công ty", "thử tính năng mới trên điện thoại", "hẹn gặp đối tác ở quán cà phê gần văn phòng", "chuyển khoản phần tiền còn lại",
+    "gói quà kèm thiệp chúc mừng", "phản hồi rất nhanh và nhiệt tình", "đặt thêm hai sản phẩm cùng loại", "sắp xếp lại kệ trưng bày", "ghi chú lại các yêu cầu đặc biệt", "bảo trì máy chủ trong một giờ",
+    "đánh giá dịch vụ năm sao", "dời lịch hẹn sang tuần sau",
+];
+
+/// Products of the row, name and category together: (Vietnamese name, category, English name,
+/// category).
+const PRODUCTS: &[(&str, &str, &str, &str)] = &[
+    ("Áo thun cotton", "Thời trang", "Cotton T-Shirt", "Clothing"),
+    ("Quần jean nam", "Thời trang", "Men's Jeans", "Clothing"),
+    ("Giày thể thao", "Thời trang", "Running Shoes", "Clothing"),
+    ("Balo laptop", "Thời trang", "Laptop Backpack", "Clothing"),
+    ("Tai nghe không dây", "Điện tử", "Wireless Headphones", "Electronics"),
+    ("Bàn phím cơ", "Điện tử", "Mechanical Keyboard", "Electronics"),
+    ("Chuột không dây", "Điện tử", "Wireless Mouse", "Electronics"),
+    ("Sạc dự phòng 10000 mAh", "Điện tử", "Power Bank 10000 mAh", "Electronics"),
+    ("Bình giữ nhiệt", "Gia dụng", "Insulated Bottle", "Home"),
+    ("Đèn bàn LED", "Gia dụng", "LED Desk Lamp", "Home"),
+    ("Nồi chiên không dầu", "Gia dụng", "Air Fryer", "Home"),
+    ("Ấm đun siêu tốc", "Gia dụng", "Electric Kettle", "Home"),
+    ("Sổ tay bìa cứng", "Văn phòng phẩm", "Hardcover Notebook", "Stationery"),
+    ("Bút gel xanh", "Văn phòng phẩm", "Blue Gel Pen", "Stationery"),
+    ("Cà phê rang xay", "Thực phẩm", "Ground Coffee", "Food"),
+    ("Mật ong hoa nhãn", "Thực phẩm", "Raw Honey", "Food"),
+    ("Hạt điều rang muối", "Thực phẩm", "Roasted Cashews", "Food"),
+    ("Kem chống nắng", "Mỹ phẩm", "Sunscreen", "Beauty"),
+    ("Sữa rửa mặt", "Mỹ phẩm", "Face Wash", "Beauty"),
+    ("Son dưỡng môi", "Mỹ phẩm", "Lip Balm", "Beauty"),
 ];
 
 /// US area codes for the en-US locale; the numbers use 555-0100…0199, kept for fiction.
@@ -227,12 +257,14 @@ pub enum Kind {
     Username,
     /// Text made of other columns of the same row: "{first_name}.{last_name}", "{#}" the row number.
     Template,
+    /// A product of a shop, or its category: columns of both in a row match.
+    Product,
 }
 
 impl Kind {
     /// The type picker's groups, in order.
     pub const GROUPS: &'static [(&'static str, &'static [Kind])] = &[
-        ("Người & liên hệ", &[Kind::NameVi, Kind::NameEn, Kind::Gender, Kind::Username, Kind::Email, Kind::PhoneVn, Kind::AddressVn, Kind::Company]),
+        ("Người & liên hệ", &[Kind::NameVi, Kind::NameEn, Kind::Gender, Kind::Username, Kind::Email, Kind::PhoneVn, Kind::AddressVn, Kind::Company, Kind::Product]),
         ("Số", &[Kind::Seq, Kind::Int, Kind::Decimal, Kind::Bool]),
         ("Thời gian", &[Kind::Date, Kind::DateTime]),
         ("Văn bản", &[Kind::Enum, Kind::Pattern, Kind::Template, Kind::Lorem, Kind::LoremVi]),
@@ -264,6 +296,7 @@ impl Kind {
             Kind::Gender => t("Giới tính"),
             Kind::Username => t("Tên đăng nhập"),
             Kind::Template => t("Ghép từ cột"),
+            Kind::Product => t("Sản phẩm / danh mục"),
         }
     }
 }
@@ -304,6 +337,9 @@ pub struct Column {
     pub unique: bool,
     /// Percent of cells left empty (null).
     pub nulls: u8,
+    /// Whole and decimal numbers: only multiples of this ("1000" for prices in đồng); blank: any.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub step: String,
 }
 
 impl Default for Column {
@@ -315,7 +351,7 @@ impl Default for Column {
 impl Column {
     /// A column of `kind` with that kind's default parameters.
     pub fn new(name: &str, kind: Kind) -> Self {
-        let mut c = Column { name: name.to_string(), kind, min: String::new(), max: String::new(), decimals: 0, list: String::new(), option: 0, unique: false, nulls: 0 };
+        let mut c = Column { name: name.to_string(), kind, min: String::new(), max: String::new(), decimals: 0, list: String::new(), option: 0, unique: false, nulls: 0, step: String::new() };
         c.reset_params();
         c
     }
@@ -341,6 +377,7 @@ impl Column {
         self.list = list.into();
         self.option = option;
         self.unique = false;
+        self.step.clear();
     }
 
     fn with(mut self, f: impl FnOnce(&mut Column)) -> Self {
@@ -372,6 +409,11 @@ pub enum Gen {
     Int(i64, i64),
     /// Scaled bounds (value × 10^decimals) and the decimals.
     Decimal(i64, i64, u8),
+    /// Whole (dec None) or decimal numbers that are k × step, k from lo to hi; step is scaled like
+    /// Decimal's bounds.
+    Multiple { lo: i64, hi: i64, step: i64, dec: Option<u8> },
+    /// en-US names, and 0 the product or 1 its category.
+    Product { en: bool, part: u8 },
     /// Chance of true, in percent.
     Bool(u8),
     /// Days from the common era.
@@ -501,7 +543,7 @@ fn render_template(parts: &[TPart], vals: &[Val], row: u64) -> String {
 impl Gen {
     /// Whether the values are numbers (right-aligned in the preview and in Markdown).
     pub fn numeric(&self) -> bool {
-        matches!(self, Gen::Int(..) | Gen::Decimal(..) | Gen::Seq(..) | Gen::Enum(_, true) | Gen::DateTime(_, _, 2 | 3))
+        matches!(self, Gen::Int(..) | Gen::Decimal(..) | Gen::Multiple { .. } | Gen::Seq(..) | Gen::Enum(_, true) | Gen::DateTime(_, _, 2 | 3))
     }
 }
 
@@ -534,6 +576,27 @@ pub fn parse_datetime(s: &str, end: bool) -> Option<i64> {
     let d = parse_date(&s)?;
     let dt = if end { d.and_hms_opt(23, 59, 59)? } else { d.and_hms_opt(0, 0, 0)? };
     Some(dt.and_utc().timestamp())
+}
+
+/// The k with lo <= k × step <= hi, as a range; None when there is none. `step` is positive.
+fn multiples(lo: i64, hi: i64, step: i64) -> Option<(i64, i64)> {
+    let first = lo.div_euclid(step) + i64::from(lo.rem_euclid(step) != 0);
+    let last = hi.div_euclid(step);
+    (first <= last).then_some((first, last))
+}
+
+/// The numbers lo..=hi, or their multiples of the column's step when it has one.
+fn stepped(c: &Column, lo: i64, hi: i64, dec: Option<u8>) -> Result<Gen, String> {
+    if c.step.trim().is_empty() {
+        return Ok(dec.map_or(Gen::Int(lo, hi), |d| Gen::Decimal(lo, hi, d)));
+    }
+    let step = match dec {
+        None => c.step.trim().parse().ok(),
+        Some(d) => parse_scaled(&c.step, d),
+    };
+    let step = step.filter(|s| *s > 0).ok_or_else(|| t("Bội số phải lớn hơn 0").to_string())?;
+    let (lo, hi) = multiples(lo, hi, step).ok_or_else(|| tf(format!("Không có bội số nào của {} trong khoảng này", c.step.trim())))?;
+    Ok(Gen::Multiple { lo, hi, step, dec })
 }
 
 /// The items of an enum list: split on commas and new lines, trimmed, empty ones dropped.
@@ -572,13 +635,14 @@ pub fn compile_kind_in(c: &Column, loc: Locale) -> Result<Gen, String> {
         Kind::Username => Gen::Username { unique: c.unique },
         Kind::Int => {
             let (lo, hi) = range(c.min.trim().parse().ok(), c.max.trim().parse().ok())?;
-            Gen::Int(lo, hi)
+            stepped(c, lo, hi, None)?
         }
         Kind::Decimal => {
             let d = c.decimals.min(6);
             let (lo, hi) = range(parse_scaled(&c.min, d), parse_scaled(&c.max, d))?;
-            Gen::Decimal(lo, hi, d)
+            stepped(c, lo, hi, Some(d))?
         }
+        Kind::Product => Gen::Product { en, part: c.option.min(1) },
         Kind::Seq => {
             let start = c.min.trim().parse().map_err(|_| t("Số bắt đầu không hợp lệ").to_string())?;
             let step = c.max.trim().parse().map_err(|_| t("Bước không hợp lệ").to_string())?;
@@ -656,11 +720,13 @@ pub fn compile(cols: &[Column]) -> Result<Spec, Vec<(usize, String)>> {
 pub fn compile_in(cols: &[Column], loc: Locale) -> Result<Spec, Vec<(usize, String)>> {
     let mut errs = Vec::new();
     let mut gens = Vec::new();
+    // Names compare like `same_name`; a set, as this runs every frame and a pasted table is long.
+    let mut seen = std::collections::HashSet::new();
     for (i, c) in cols.iter().enumerate() {
         let name = c.name.trim();
         if name.is_empty() {
             errs.push((i, t("Tên cột trống").to_string()));
-        } else if cols[..i].iter().any(|o| same_name(&o.name, name)) {
+        } else if !seen.insert(name.to_lowercase()) {
             errs.push((i, t("Tên cột bị trùng").to_string()));
         }
         match compile_kind_in(c, loc).and_then(|g| match g {
@@ -733,6 +799,8 @@ pub struct Person {
     pub given: &'static str,
     pub en_first: &'static str,
     pub en_last: &'static str,
+    /// What the row sells: an index into `PRODUCTS`.
+    pub product: usize,
 }
 
 fn person(rng: &mut Rng) -> Person {
@@ -744,6 +812,8 @@ fn person(rng: &mut Rng) -> Person {
         given: rng.pick(if male { VI_GIVEN_MALE } else { VI_GIVEN_FEMALE }),
         en_first: rng.pick(if male { EN_FIRST_MALE } else { EN_FIRST_FEMALE }),
         en_last: rng.pick(EN_LAST),
+        // Last, so the names of a seed stay what they were.
+        product: rng.below(PRODUCTS.len() as u64) as usize,
     }
 }
 
@@ -883,6 +953,16 @@ fn sentences(rng: &mut Rng, words: &[&str], n: u8) -> String {
     out.join(" ")
 }
 
+/// `n` Vietnamese sentences; the time is left out of some, and always after the first.
+fn sentences_vi(rng: &mut Rng, n: u8) -> String {
+    let mut out = Vec::new();
+    for i in 0..n.max(1) {
+        let (time, who, does) = (rng.pick(VI_TIMES), rng.pick(VI_WHO), rng.pick(VI_DOES));
+        out.push(if rng.chance(50) && i == 0 { format!("{time}, {who} {does}.") } else { format!("{} {does}.", capitalize(who)) });
+    }
+    out.join(" ")
+}
+
 fn uuid_v4(rng: &mut Rng) -> String {
     let mut b = [0u8; 16];
     b[..8].copy_from_slice(&rng.next_u64().to_le_bytes());
@@ -980,6 +1060,14 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
         Gen::Uuid => Val::Str(uuid_v4(rng)),
         Gen::Int(lo, hi) => Val::Int(rng.range(*lo, *hi)),
         Gen::Decimal(lo, hi, d) => Val::Num(rng.range(*lo, *hi), *d),
+        Gen::Multiple { lo, hi, step, dec } => {
+            let n = rng.range(*lo, *hi).saturating_mul(*step);
+            dec.map_or(Val::Int(n), |d| Val::Num(n, d))
+        }
+        Gen::Product { en, part } => {
+            let (name, cat, name_en, cat_en) = PRODUCTS[p.product % PRODUCTS.len()];
+            Val::Str(match (en, part) { (false, 0) => name, (false, _) => cat, (true, 0) => name_en, (true, _) => cat_en }.to_string())
+        }
         Gen::Bool(pct) => Val::Bool(rng.chance(*pct)),
         Gen::Date(lo, hi) => Val::Str(date_text(rng.range(*lo as i64, *hi as i64) as i32)),
         Gen::DateTime(lo, hi, style) => {
@@ -999,7 +1087,7 @@ pub fn gen_value(g: &Gen, rng: &mut Rng, row: u64, p: &Person, email_en: bool) -
             }
         }
         Gen::Lorem(n) => Val::Str(sentences(rng, LOREM, *n)),
-        Gen::LoremVi(n) => Val::Str(sentences(rng, LOREM_VI, *n)),
+        Gen::LoremVi(n) => Val::Str(sentences_vi(rng, *n)),
         Gen::Ip(k) => Val::Str(ip(rng, *k)),
         Gen::Url => Val::Str(url(rng)),
         Gen::Color(upper) => {
@@ -1236,9 +1324,9 @@ pub fn sql_lit(v: &Val, d: Dialect, out: &mut String) {
 
 fn sql_type(k: Kind, g: &Gen, d: Dialect) -> String {
     let (my, pg, lite): (String, String, &str) = match g {
-        Gen::Int(..) | Gen::Seq(..) => ("BIGINT".into(), "BIGINT".into(), "INTEGER"),
+        Gen::Int(..) | Gen::Seq(..) | Gen::Multiple { dec: None, .. } => ("BIGINT".into(), "BIGINT".into(), "INTEGER"),
         Gen::Enum(_, true) => ("BIGINT".into(), "BIGINT".into(), "INTEGER"),
-        Gen::Decimal(_, _, dec) => (format!("DECIMAL(20,{dec})"), format!("NUMERIC(20,{dec})"), "REAL"),
+        Gen::Decimal(_, _, dec) | Gen::Multiple { dec: Some(dec), .. } => (format!("DECIMAL(20,{dec})"), format!("NUMERIC(20,{dec})"), "REAL"),
         Gen::Bool(_) => ("BOOLEAN".into(), "BOOLEAN".into(), "INTEGER"),
         Gen::Date(..) => ("DATE".into(), "DATE".into(), "TEXT"),
         Gen::DateTime(_, _, 2 | 3) => ("BIGINT".into(), "BIGINT".into(), "INTEGER"),
@@ -1442,11 +1530,14 @@ pub struct Config {
     pub out: OutOpts,
     /// The data locale of phones, addresses and companies.
     pub locale: Locale,
+    /// The seed as typed: opening the page again gives the same data (blank: a new one).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub seed: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { columns: preset(0).1, rows: 100, out: OutOpts::default(), locale: Locale::Vi }
+        Config { columns: preset(0).1, rows: 100, out: OutOpts::default(), locale: Locale::Vi, seed: String::new() }
     }
 }
 
@@ -1495,6 +1586,7 @@ pub fn preset(i: usize) -> (&'static str, Vec<Column>, &'static str) {
                     c.min = "50000".into();
                     c.max = "5000000".into();
                     c.decimals = 0;
+                    c.step = "1000".into();
                 }),
                 c("status", Kind::Enum).with(|c| c.list = "pending, paid, shipped, delivered, cancelled".into()),
                 c("shipping_address", Kind::AddressVn),
@@ -1507,12 +1599,13 @@ pub fn preset(i: usize) -> (&'static str, Vec<Column>, &'static str) {
             t("Sản phẩm"),
             vec![
                 c("id", Kind::Seq),
-                c("name", Kind::Enum).with(|c| c.list = "Áo thun, Quần jean, Giày thể thao, Balo, Tai nghe, Bàn phím cơ, Chuột không dây, Bình giữ nhiệt, Đèn bàn, Sổ tay".into()),
-                c("category", Kind::Enum).with(|c| c.list = "Thời trang, Điện tử, Gia dụng, Văn phòng phẩm".into()),
+                c("name", Kind::Product),
+                c("category", Kind::Product).with(|c| c.option = 1),
                 c("price", Kind::Decimal).with(|c| {
                     c.min = "10000".into();
                     c.max = "2000000".into();
                     c.decimals = 0;
+                    c.step = "1000".into();
                 }),
                 c("stock", Kind::Int).with(|c| {
                     c.min = "0".into();
@@ -1527,7 +1620,7 @@ pub fn preset(i: usize) -> (&'static str, Vec<Column>, &'static str) {
             "products",
         ),
         _ => (
-            t("Người dùng"),
+            t("Hồ sơ người dùng"),
             vec![
                 c("id", Kind::Seq),
                 c("full_name", Kind::NameVi),
@@ -1719,6 +1812,7 @@ pub fn guess_column(name: &str, ty: &str, loc: Locale) -> Column {
             if dong {
                 c.min = "10000".into();
                 c.max = "2000000".into();
+                c.step = "1000".into();
             } else if whole < 4 {
                 c.max = (10u32.pow(whole) - 1).to_string();
             }
@@ -1893,7 +1987,7 @@ const PASTE_MAX: usize = 300;
 pub fn columns_from_text(text: &str, loc: Locale) -> Result<(Option<String>, Vec<Column>), String> {
     let text = text.trim_start_matches('\u{feff}').trim();
     let low = text.to_ascii_lowercase();
-    let (table, defs): (Option<String>, Vec<(String, String)>) = if low.contains("create") && low.contains("table") && text.contains('(') {
+    let (table, defs): (Option<String>, Vec<(String, String)>) = if !text.starts_with(['{', '[']) && low.contains("create") && low.contains("table") && text.contains('(') {
         let (name, defs) = parse_create_table(text).unwrap_or_default();
         ((!name.is_empty()).then_some(name), defs)
     } else if text.starts_with(['{', '[']) {
@@ -2023,6 +2117,7 @@ fn store_saved(s: &Saved, wait: bool) {
 // ======================================================================================
 
 use crate::kit;
+use crate::syntax;
 use crate::theme::Palette;
 use eframe::egui::{self, RichText, Stroke};
 use std::sync::{mpsc, Arc};
@@ -2098,6 +2193,8 @@ pub struct State {
     keep: bool,
     /// The preview's cut texts and column widths, for the result and pixel scale they were measured at.
     grid: Option<(Arc<Generated>, f32, Grid)>,
+    /// The text view's colours.
+    hl: syntax::Cache,
 }
 
 /// What the column-set file threads report. An empty error means the dialog was cancelled.
@@ -2151,6 +2248,7 @@ impl Default for State {
             undo: None,
             keep: false,
             grid: None,
+            hl: syntax::Cache::default(),
         }
     }
 }
@@ -2201,7 +2299,7 @@ fn field(ui: &mut egui::Ui, s: &mut String, w: f32, hint: &str) -> egui::Respons
 }
 
 /// What a combo box needs besides its text: the button's side padding, the arrow and its gap.
-const COMBO_EXTRA: f32 = 41.0;
+const COMBO_EXTRA: f32 = 45.0;
 
 /// The text of a combo box `w` wide, cut with "…" when it is longer: egui widens the box for a
 /// long text instead, over whatever comes next. The second value is the full text when cut.
@@ -2227,7 +2325,7 @@ fn combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, v: &mut 
 
 impl State {
     fn key(&self) -> String {
-        format!("{}#{}", serde_json::to_string(&self.saved.current).unwrap_or_default(), self.seed)
+        format!("{}#{}", self.data_key(), serde_json::to_string(&self.saved.current.out).unwrap_or_default())
     }
 
     /// The key without the output options: the same data in another format has the same one.
@@ -2368,6 +2466,7 @@ impl State {
     fn new_seed(&mut self, ctx: &egui::Context) {
         self.seed = fresh_seed();
         self.seed_text = self.seed.to_string();
+        self.saved.current.seed = self.seed_text.clone();
         self.start(ctx);
     }
 
@@ -2530,6 +2629,10 @@ impl State {
                 kit::toast(&ctx, kit::Kind::Error, m);
             }
             self.last_saved = Some(self.saved.clone());
+            if let Some(s) = seed_from_text(&self.saved.current.seed) {
+                self.seed = s;
+                self.seed_text = self.saved.current.seed.clone();
+            }
         }
         let now = ctx.input(|i| i.time);
         self.poll(&ctx);
@@ -2566,7 +2669,10 @@ impl State {
         ui.painter().hline(ui.max_rect().x_range(), y + 0.5, Stroke::new(1.0, p.border));
         let mut full = ui.available_rect_before_wrap();
         full.min.y = (y + 1.0).min(full.max.y);
-        if !narrow {
+        if !narrow && self.saved.current.columns.is_empty() && self.out.is_none() && self.job.is_none() {
+            // Nothing to show on the right: one empty state, not two side by side.
+            ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| self.columns_ui(ui, p));
+        } else if !narrow {
             let lw = (full.width() * 0.44).clamp(380.0, 560.0);
             let left = egui::Rect::from_min_size(full.min, egui::vec2(lw, full.height()));
             let right = egui::Rect::from_min_max(egui::pos2(left.right() + 1.0, full.top()), full.max);
@@ -2640,7 +2746,7 @@ impl State {
             let (line, color) = match &self.paste {
                 None => (String::new(), p.fg2),
                 Some(Err(e)) => (e.clone(), err_color(p)),
-                Some(Ok((_, cols))) => (format!("{}: {}", tf(format!("{} cột", cols.len())), cols.iter().map(|c| format!("{} ({})", c.name, c.kind.label_in(loc))).collect::<Vec<_>>().join(", ")), p.fg2),
+                Some(Ok((_, cols))) => (format!("{}  ·  {}", tf(format!("{} cột", cols.len())), cols.iter().map(|c| format!("{}: {}", c.name, c.kind.label_in(loc))).collect::<Vec<_>>().join("  ·  ")), p.fg2),
             };
             // One line always, so the buttons do not move while typing.
             let short = kit::elide(ui, &line, ui.available_width() - 2.0, 12.0);
@@ -2706,6 +2812,7 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 let ok = compile_in(&self.saved.current.columns, self.saved.current.locale).is_ok();
+                let none = self.saved.current.columns.is_empty();
                 let label = if self.out.is_some() && self.out_key == self.key() { t("Tạo lại") } else { t("Tạo dữ liệu") };
                 // Rows, seed and the run button stay on one row: all of them go to the next when
                 // they do not fit. Captions 12 px, the button's semibold 13 px text in 13 px
@@ -2713,11 +2820,21 @@ impl State {
                 // (24) and six 8 px gaps.
                 let small = egui::FontId::proportional(12.0);
                 let run_w = text_w(ui, t("Số dòng"), small.clone()) + text_w(ui, t("Hạt"), small) + text_w(ui, label, egui::FontId::new(13.0, crate::theme::semibold())) + 26.0 + 86.0 + 96.0 + 30.0 + 24.0 + 6.0 * 8.0;
+                let run_btn = |ui: &mut egui::Ui| {
+                    let why = if none { t("Chưa có cột nào") } else { t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu.") };
+                    ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", label))
+                        .on_hover_text(t("Tạo với hạt hiện tại (Ctrl+Enter); cùng hạt cho ra cùng dữ liệu"))
+                        .on_disabled_hover_text(why)
+                        .clicked()
+                };
                 // In a narrow window the menus lose their labels when that keeps one row (46 px:
                 // a button's icon and padding).
                 let names = [Some(t("Mẫu")), Some(t("Bộ cột")), self.keep.then(|| t("Chưa lưu cài đặt")), self.undo.is_some().then(|| t("Hoàn tác"))];
                 let menus: f32 = names.iter().flatten().map(|s| text_w(ui, s, egui::FontId::proportional(13.0)) + 46.0 + 8.0).sum();
                 let short = narrow && ui.available_width() < menus + run_w;
+                // Not even then (a split view): the run button goes next to the menus, so there are
+                // two rows and not three.
+                let tight = short && ui.available_width() < names.iter().flatten().count() as f32 * 38.0 + run_w;
                 let lab = |s: &'static str| if short { "" } else { s };
                 let tip = |r: egui::Response, s: &str| if short { r.on_hover_text(s) } else { r };
                 // Presets.
@@ -2737,13 +2854,19 @@ impl State {
                     }
                 });
                 // Saved sets. The list icon alone: a disk would read as "save the file".
-                let b = kit::btn(ui, p, if short { "list" } else { "save" }, lab(t("Bộ cột")));
+                let b = kit::btn(ui, p, "list", lab(t("Bộ cột")));
                 let b = tip(b, t("Bộ cột"));
                 if self.test_sets {
                     egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&b));
                 }
                 let open = egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.set_min_width(260.0);
+                    const MENU_W: f32 = 320.0;
+                    ui.set_width(MENU_W);
+                    // A menu takes the borders off its widgets, the name field's too: it looked
+                    // like loose text.
+                    let line = Stroke::new(1.0, crate::theme::border2(p));
+                    ui.visuals_mut().widgets.inactive.bg_stroke = line;
+                    ui.visuals_mut().widgets.hovered.bg_stroke = line;
                     if self.saved.sets.is_empty() {
                         ui.label(RichText::new(t("Chưa lưu bộ cột nào")).color(p.fg3));
                     }
@@ -2751,32 +2874,28 @@ impl State {
                     let mut load = None;
                     let armed = self.confirm_set;
                     let mut arm = None;
-                    for (i, s) in self.saved.sets.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            let on = armed == Some(i);
-                            let tip = if on { t("Bấm lần nữa để xoá bộ cột này") } else { t("Xoá bộ cột này") };
-                            if kit::icon_btn_on(ui, p, "trash", tip, on).clicked() {
-                                if on {
-                                    remove = Some(i);
-                                } else {
-                                    arm = Some(i);
+                    egui::ScrollArea::vertical().id_salt("tb-fake-sets").max_height(280.0).show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (i, s) in self.saved.sets.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let on = armed == Some(i);
+                                // Less the delete button, and the scroll bar when there is one.
+                                let bar = if self.saved.sets.len() > 8 { 12.0 } else { 0.0 };
+                                if set_row(ui, p, s, MENU_W - 24.0 - 4.0 - bar, on).clicked() {
+                                    load = Some(i);
                                 }
-                            }
-                            if on {
-                                ui.label(RichText::new(t("Bấm lần nữa để xoá")).size(11.5).color(err_color(p)));
-                            }
-                            // A very long name is cut, or it would widen the menu past the window.
-                            let short = kit::elide(ui, &s.name, 240.0, 13.0);
-                            let txt = format!("{}  ·  {}", short, tf(format!("{} cột", s.columns.len())));
-                            let mut r = ui.add(egui::Button::new(txt).frame(false));
-                            if short != s.name {
-                                r = r.on_hover_text(s.name.as_str());
-                            }
-                            if r.clicked() {
-                                load = Some(i);
-                            }
-                        });
-                    }
+                                let tip = if on { t("Bấm lần nữa để xoá bộ cột này") } else { t("Xoá bộ cột này") };
+                                if kit::icon_btn_on(ui, p, "trash", tip, on).clicked() {
+                                    if on {
+                                        remove = Some(i);
+                                    } else {
+                                        arm = Some(i);
+                                    }
+                                }
+                            });
+                        }
+                    });
                     if let Some(i) = load {
                         let s = self.saved.sets[i].clone();
                         self.load_columns(s.columns, s.table.as_deref(), s.locale);
@@ -2795,12 +2914,16 @@ impl State {
                     ui.separator();
                     ui.label(RichText::new(t("Lưu các cột hiện tại thành bộ:")).size(12.0).color(p.fg2));
                     ui.horizontal(|ui| {
-                        let r = field(ui, &mut self.set_name, 170.0, t("Tên bộ cột"));
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let ok = !self.set_name.trim().is_empty() && !self.saved.current.columns.is_empty();
                         // A set of this name is replaced: the button says so.
                         let old = self.saved.sets.iter().any(|s| same_name(&s.name, &self.set_name));
-                        let mut save = ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", if old { t("Ghi đè") } else { t("Lưu") }));
+                        let save_label = if old { t("Ghi đè") } else { t("Lưu") };
+                        // The field takes what the button (13 px padding a side) leaves.
+                        let bw = text_w(ui, save_label, egui::FontId::new(13.0, crate::theme::semibold())) + 26.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let r = field(ui, &mut self.set_name, MENU_W - bw - 8.0, t("Tên bộ cột"));
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let ok = !self.set_name.trim().is_empty() && !self.saved.current.columns.is_empty();
+                        let mut save = ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", save_label));
                         if old {
                             save = save.on_hover_text(t("Đã có bộ cột tên này; các cột hiện tại sẽ thay nó"));
                         }
@@ -2848,10 +2971,20 @@ impl State {
                     kit::tb_sep(ui, p);
                     self.region_seg(ui, p);
                 }
-                if ui.available_size_before_wrap().x >= 13.0 + 8.0 + run_w {
+                if tight {
+                    if run_btn(ui) {
+                        self.start(&ctx);
+                    }
+                    shortcuts_btn(ui, p);
+                    ui.end_row();
+                    ui.set_row_height(30.0);
+                }
+                if !tight && ui.available_size_before_wrap().x >= 13.0 + 8.0 + run_w {
                     kit::tb_sep(ui, p);
                 }
-                keep_together(ui, run_w);
+                if !tight {
+                    keep_together(ui, run_w);
+                }
                 cap_for(ui, p, t("Số dòng"), 86.0);
                 ui.add_sized([86.0, 30.0], egui::DragValue::new(&mut self.saved.current.rows).range(1..=MAX_ROWS).speed(10.0))
                     .on_hover_text(t("Từ 1 đến 100.000 dòng"));
@@ -2862,26 +2995,17 @@ impl State {
                     if let Some(s) = seed_from_text(&self.seed_text) {
                         self.seed = s;
                     }
+                    self.saved.current.seed = self.seed_text.trim().to_string();
                 }
                 if kit::btn(ui, p, "refresh", "").on_hover_text(t("Hạt ngẫu nhiên mới rồi tạo lại")).clicked() {
                     self.new_seed(&ctx);
                 }
-                let why = if self.saved.current.columns.is_empty() { t("Chưa có cột nào") } else { t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu.") };
-                if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", label))
-                    .on_hover_text(t("Tạo với hạt hiện tại (Ctrl+Enter); cùng hạt cho ra cùng dữ liệu"))
-                    .on_disabled_hover_text(why)
-                    .clicked() {
-                    self.start(&ctx);
-                }
-                kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
-                    ui.label(RichText::new(t("Phím tắt")).strong());
-                    for (k, what) in [("Ctrl+Enter", t("Tạo dữ liệu")), ("Ctrl+S", t("Lưu tệp…")), ("Ctrl+Shift+C", t("Sao chép")), ("Ctrl+Z", t("Khôi phục các cột vừa thay / xoá"))] {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(k).monospace().color(p.accent));
-                            ui.label(what);
-                        });
+                if !tight {
+                    if run_btn(ui) {
+                        self.start(&ctx);
                     }
-                });
+                    shortcuts_btn(ui, p);
+                }
             });
         });
         bar.response.rect.bottom()
@@ -3065,46 +3189,49 @@ impl State {
                 }
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            if narrow {
-                kind_combo(ui, p, c, i, loc, kind_w);
+        // The rest starts under the name, not under the number.
+        egui::Frame::new().inner_margin(egui::Margin { left: (num_w + 6.0) as i8, ..egui::Margin::ZERO }).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                if narrow {
+                    kind_combo(ui, p, c, i, loc, kind_w);
+                }
+                params_ui(ui, p, c, i, loc);
+                let need = text_w(ui, t("Rỗng"), egui::FontId::proportional(12.0)) + 6.0 + 62.0;
+                keep_together(ui, need + 8.0);
+                // At the right edge, under the buttons, so it is in one line down the cards.
+                if ui.cursor().left() > ui.max_rect().left() + 0.5 {
+                    ui.add_space((ui.available_size_before_wrap().x - need - 1.0).max(0.0));
+                }
+                cap(ui, p, t("Rỗng"));
+                ui.add_sized([62.0, 30.0], egui::DragValue::new(&mut c.nulls).range(0..=100).suffix(" %")).on_hover_text(t("Tỉ lệ ô để trống (null)"));
+            });
+            if errs.is_empty() {
+                // A live sample of the column, from the current seed.
+                if let Ok(g) = compile_kind_in(c, loc) {
+                    let mut rng = Rng::new(lane_seed(seed, 0, i as u64));
+                    let mut pr = Rng::new(lane_seed(seed, 0, u64::MAX));
+                    let who = person(&mut pr);
+                    let v = tpl_sample.unwrap_or_else(|| gen_value(&g, &mut rng, 0, &who, email_en).text().unwrap_or_default());
+                    // A line of text, not a row of 30 px controls.
+                    ui.spacing_mut().interact_size.y = 18.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("VD:")).size(12.0).color(p.fg3));
+                        // Cut to what is left after the caption, whose width depends on the language.
+                        let s = kit::elide(ui, &v, ui.available_width() - 2.0, 12.0);
+                        let cut = s != v;
+                        let r = ui.add(egui::Label::new(RichText::new(s).size(12.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
+                        if cut {
+                            r.on_hover_text(v);
+                        }
+                    });
+                }
+            } else {
+                for e in errs {
+                    ui.label(RichText::new(*e).size(12.0).color(err_color(p)));
+                }
             }
-            params_ui(ui, p, c, i, loc);
-            // A little apart from the type's own parameters, unless it starts a row.
-            let need = text_w(ui, t("Rỗng"), egui::FontId::proportional(12.0)) + 6.0 + 62.0;
-            keep_together(ui, need + 8.0);
-            if ui.cursor().left() > ui.max_rect().left() + 0.5 {
-                ui.add_space(8.0);
-            }
-            cap(ui, p, t("Rỗng"));
-            ui.add_sized([62.0, 30.0], egui::DragValue::new(&mut c.nulls).range(0..=100).suffix(" %")).on_hover_text(t("Tỉ lệ ô để trống (null)"));
         });
-        if errs.is_empty() {
-            // A live sample of the column, from the current seed.
-            if let Ok(g) = compile_kind_in(c, loc) {
-                let mut rng = Rng::new(lane_seed(seed, 0, i as u64));
-                let mut pr = Rng::new(lane_seed(seed, 0, u64::MAX));
-                let who = person(&mut pr);
-                let v = tpl_sample.unwrap_or_else(|| gen_value(&g, &mut rng, 0, &who, email_en).text().unwrap_or_default());
-                // A line of text, not a row of 30 px controls.
-                ui.spacing_mut().interact_size.y = 18.0;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
-                    // Cut to what is left after the caption, whose width depends on the language.
-                    let s = kit::elide(ui, &v, ui.available_width() - 2.0, 12.0);
-                    let cut = s != v;
-                    let r = ui.add(egui::Label::new(RichText::new(s).size(12.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
-                    if cut {
-                        r.on_hover_text(v);
-                    }
-                });
-            }
-        } else {
-            for e in errs {
-                ui.label(RichText::new(*e).size(12.0).color(err_color(p)));
-            }
-        }
         action
     }
 
@@ -3212,7 +3339,7 @@ impl State {
                     }
                 });
             }
-            self.format_options(ui, p);
+            // The options last: the view switch keeps its place when the format changes.
             if !view_up {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -3220,6 +3347,7 @@ impl State {
                     self.out_info(ui, p, stale && problems.is_empty());
                 });
             }
+            self.format_options(ui, p);
             // The result below is from before a column went wrong: say which, and go there.
             if self.out.is_some() && !problems.is_empty() {
                 self.problem_row(ui, p, &problems);
@@ -3276,19 +3404,30 @@ impl State {
                 }
             }
             View::Text => {
+                if o.lines > TEXT_LINES {
+                    let note = tf(format!("Đang hiện {} / {} dòng văn bản. Sao chép hoặc Lưu tệp để lấy đủ.", TEXT_LINES, o.lines));
+                    note_line(ui, p, &note);
+                }
+                let lang = match o.format {
+                    Format::Json | Format::Ndjson => syntax::Lang::Json,
+                    Format::Sql => syntax::Lang::Sql,
+                    Format::Markdown => syntax::Lang::Markdown,
+                    Format::Csv if self.saved.current.out.delim == Delim::Tab => syntax::Lang::Tsv,
+                    Format::Csv => syntax::Lang::Csv,
+                };
+                let hl = &mut self.hl;
                 egui::ScrollArea::both().id_salt("tb-fake-text").auto_shrink([false, false]).show(ui, |ui| {
-                    egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                        if o.lines > TEXT_LINES {
-                            ui.label(RichText::new(tf(format!("Đang hiện {} / {} dòng văn bản. Sao chép hoặc Lưu tệp để lấy đủ.", TEXT_LINES, o.lines))).size(12.0).color(p.fg3));
-                            ui.add_space(4.0);
-                        }
+                    egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: if o.lines > TEXT_LINES { 2 } else { 10 }, bottom: 12 }).show(ui, |ui| {
                         let mut s = o.head.as_str();
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
                         // One record a line, scrolled sideways: wrapped, the records run together.
                         let mut lay = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
-                            let job = egui::text::LayoutJob::simple(text.as_str().to_string(), egui::TextStyle::Monospace.resolve(ui.style()), p.fg, f32::INFINITY);
+                            let mut job = hl.get(text.as_str(), lang, p.dark, p.fg, &font);
+                            job.wrap.max_width = f32::INFINITY;
                             ui.fonts_mut(|f| f.layout_job(job))
                         };
-                        ui.add(egui::TextEdit::multiline(&mut s).code_editor().desired_width(f32::INFINITY).desired_rows(4).layouter(&mut lay));
+                        // No frame: a box wider than the pane showed only two of its sides.
+                        ui.add(egui::TextEdit::multiline(&mut s).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).desired_rows(4).layouter(&mut lay));
                     });
                 });
             }
@@ -3335,7 +3474,9 @@ impl State {
             // 24 px of padding in the button, 12 px free on both sides.
             let room = (ui.available_width() - 48.0).clamp(60.0, 420.0);
             for (i, name, why) in &problems[..show] {
-                let text = format!("{}. {}: {}", i + 1, name, why);
+                // A column without a name is told by its number alone, not "3. column 3".
+                let nameless = self.saved.current.columns.get(*i).is_none_or(|c| c.name.trim().is_empty());
+                let text = if nameless { format!("{}. {}", i + 1, why) } else { format!("{}. {}: {}", i + 1, name, why) };
                 let short = kit::elide(ui, &text, room, 13.0);
                 let r = kit::btn(ui, p, "", &short);
                 let r = if short != text { r.on_hover_text(text) } else { r };
@@ -3360,7 +3501,7 @@ fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
 /// included), and whether the type goes to the next row, the name taking all the room.
 fn card_widths(room: f32) -> (f32, f32, bool) {
     // About half each, 190 px being enough for the longest type name.
-    let kind = (room * 0.56).clamp(150.0, 190.0);
+    let kind = (room * 0.58).clamp(150.0, 190.0);
     let name = room - 6.0 - kind;
     if name < 110.0 {
         (room.max(60.0), 180.0, true)
@@ -3421,14 +3562,14 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Họ và tên"), t("Tên riêng"), t("Họ")], 110.0);
         }
         Kind::Email => {
-            combo(ui, ("tb-fake-o", i), &mut c.option, &["example.com", "example.org", t("Cả hai")], 120.0);
+            combo(ui, ("tb-fake-o", i), &mut c.option, &["example.com", "example.org", t("Cả hai")], 126.0);
             ui.checkbox(&mut c.unique, t("Không trùng")).on_hover_text(t("Thêm số thứ tự dòng vào email để mọi email đều khác nhau"));
         }
         Kind::PhoneVn if en => {
-            combo(ui, ("tb-fake-o", i), &mut c.option, &["(212) 555-0147", "212-555-0147", "+1 212 555 0147"], 140.0);
+            combo(ui, ("tb-fake-o", i), &mut c.option, &["(212) 555-0147", "212-555-0147", "+1 212 555 0147"], 150.0);
         }
         Kind::PhoneVn => {
-            combo(ui, ("tb-fake-o", i), &mut c.option, &["0912345678", "0912 345 678", "+84 912 345 678"], 140.0);
+            combo(ui, ("tb-fake-o", i), &mut c.option, &["0912345678", "0912 345 678", "+84 912 345 678"], 150.0);
         }
         Kind::AddressVn if en => {
             combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Đầy đủ"), t("Số nhà, đường"), t("Thành phố"), t("Bang"), t("Mã ZIP")], 140.0);
@@ -3441,14 +3582,20 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             field(ui, &mut c.min, 90.0, "1");
             cap_for(ui, p, t("đến"), 90.0);
             field(ui, &mut c.max, 90.0, "1000");
+            step_field(ui, p, c);
         }
         Kind::Decimal => {
-            cap_for(ui, p, t("Từ"), 90.0);
-            field(ui, &mut c.min, 90.0, "0");
-            cap_for(ui, p, t("đến"), 90.0);
-            field(ui, &mut c.max, 90.0, "1000");
+            cap_for(ui, p, t("Từ"), 80.0);
+            field(ui, &mut c.min, 80.0, "0");
+            cap_for(ui, p, t("đến"), 80.0);
+            field(ui, &mut c.max, 80.0, "1000");
             cap_for(ui, p, t("Số lẻ"), 44.0);
             ui.add_sized([44.0, 30.0], egui::DragValue::new(&mut c.decimals).range(0..=6));
+            step_field(ui, p, c);
+        }
+        Kind::Product => {
+            combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Tên sản phẩm"), t("Danh mục")], 140.0);
+            hint(ui, p, t("Tên và danh mục cùng dòng khớp nhau"));
         }
         Kind::Seq => {
             cap_for(ui, p, t("Bắt đầu"), 80.0);
@@ -3472,7 +3619,7 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             cap_for(ui, p, t("đến"), 130.0);
             field(ui, &mut c.max, 130.0, "YYYY-MM-DD HH:MM");
             // Same values as the old ISO checkbox (0 / 1), so saved columns keep their style.
-            combo(ui, ("tb-fake-o", i), &mut c.option, &["2024-05-01 13:45:00", "2024-05-01T13:45:00", t("Unix (giây)"), t("Unix (mili giây)")], 170.0);
+            combo(ui, ("tb-fake-o", i), &mut c.option, &["2024-05-01 13:45:00", "2024-05-01T13:45:00", t("Unix (giây)"), t("Unix (mili giây)")], 178.0);
         }
         Kind::Enum => {
             let w = list_w(ui);
@@ -3494,7 +3641,7 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             combo(ui, ("tb-fake-o", i), &mut c.option, &["IPv4", t("IPv4 nội bộ"), "IPv6"], 120.0);
         }
         Kind::Gender => {
-            combo(ui, ("tb-fake-o", i), &mut c.option, &[t("Nam / Nữ"), "male / female", "M / F"], 130.0);
+            combo(ui, ("tb-fake-o", i), &mut c.option, &["Nam / Nữ", "male / female", "M / F"], 130.0);
             hint(ui, p, t("Khớp với tên cùng dòng"));
         }
         Kind::Username => {
@@ -3513,6 +3660,42 @@ fn params_ui(ui: &mut egui::Ui, p: &Palette, c: &mut Column, i: usize, loc: Loca
             hint(ui, p, help);
         }
     }
+}
+
+/// The "multiple of" field of a number column.
+fn step_field(ui: &mut egui::Ui, p: &Palette, c: &mut Column) {
+    cap_for(ui, p, t("Bội số"), 64.0);
+    field(ui, &mut c.step, 64.0, "1").on_hover_text(t("Chỉ lấy bội số của số này, ví dụ 1000 cho giá tiền đồng; để trống là số bất kỳ"));
+}
+
+/// The keyboard icon at the end of the toolbar: the page's shortcuts on hover.
+fn shortcuts_btn(ui: &mut egui::Ui, p: &Palette) {
+    kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
+        ui.label(RichText::new(t("Phím tắt")).strong());
+        for (k, what) in [("Ctrl+Enter", t("Tạo dữ liệu")), ("Ctrl+S", t("Lưu tệp…")), ("Ctrl+Shift+C", t("Sao chép")), ("Ctrl+Z", t("Khôi phục các cột vừa thay / xoá"))] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(k).monospace().color(p.accent));
+                ui.label(what);
+            });
+        }
+    });
+}
+
+/// A saved set in the menu, `w` wide: its name, and on the right its size or, once its delete
+/// button was pressed, what a second press does.
+fn set_row(ui: &mut egui::Ui, p: &Palette, s: &NamedSet, w: f32, armed: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.bg3);
+    }
+    kit::focus_ring(ui, p, &resp, rect, 6.0);
+    let (side, color) = if armed { (t("Bấm lần nữa để xoá").to_string(), err_color(p)) } else { (tf(format!("{} cột", s.columns.len())), p.fg2) };
+    let side_w = text_w(ui, &side, egui::FontId::proportional(12.0));
+    ui.painter().text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, side, egui::FontId::proportional(12.0), color);
+    let short = kit::elide(ui, &s.name, w - side_w - 28.0, 13.0);
+    ui.painter().text(rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, &short, egui::FontId::proportional(13.0), p.fg);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, s.name.as_str()));
+    if short != s.name { resp.on_hover_text(s.name.as_str()) } else { resp }
 }
 
 /// A note among a card's controls, moved to the next row whole rather than broken over two.
@@ -3593,6 +3776,16 @@ impl Grid {
     }
 }
 
+/// The line of small text over the result, cut to the pane (the whole of it on hover).
+fn note_line(ui: &mut egui::Ui, p: &Palette, note: &str) {
+    let (nr, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
+    let short = kit::elide(ui, note, nr.width() - 24.0, 12.0);
+    ui.painter().text(nr.left_center() + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, &short, egui::FontId::proportional(12.0), p.fg3);
+    if short != note {
+        resp.on_hover_text(note);
+    }
+}
+
 /// The first rows in a table: a row number, then the columns, numbers to the right; null cells
 /// read "null". The header stays while the rows scroll. Right-click a cell to copy it or its row;
 /// a click on a header returns its name.
@@ -3601,12 +3794,7 @@ fn table_ui(ui: &mut egui::Ui, p: &Palette, o: &Generated, g: &Grid) -> Option<S
     ui.spacing_mut().item_spacing.y = 0.0;
     let menu = t("Chuột phải vào một ô để sao chép ô hoặc cả dòng");
     let note = if o.rows > o.preview.len() { format!("{} · {}", tf(format!("{} dòng đầu trong {} dòng", o.preview.len(), o.rows)), menu) } else { menu.to_string() };
-    let (nr, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
-    let short = kit::elide(ui, &note, nr.width() - 24.0, 12.0);
-    ui.painter().text(nr.left_center() + egui::vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, &short, egui::FontId::proportional(12.0), p.fg3);
-    if short != note {
-        resp.on_hover_text(note);
-    }
+    note_line(ui, p, &note);
     // The header is drawn after the rows, once this frame's sideways scroll is known.
     let (head, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::hover());
     let font = egui::FontId::proportional(CELL_SIZE);
@@ -4413,6 +4601,46 @@ mod tests {
     }
 
     #[test]
+    fn multiples_stay_in_range_and_products_match() {
+        assert_eq!(multiples(1, 10, 3), Some((1, 3)));
+        assert_eq!(multiples(-7, -1, 3), Some((-2, -1)));
+        assert_eq!(multiples(4, 5, 3), None);
+        assert_eq!(multiples(i64::MIN, i64::MAX, 1), Some((i64::MIN, i64::MAX)));
+        let price = Column::new("p", Kind::Decimal).with(|c| {
+            c.min = "10500".into();
+            c.max = "13000".into();
+            c.step = "1000".into();
+        });
+        assert_eq!(compile_kind(&price).unwrap(), Gen::Multiple { lo: 11, hi: 13, step: 100_000, dec: Some(2) });
+        let cols = [price.clone(), Column::new("n", Kind::Product), Column::new("c", Kind::Product).with(|c| c.option = 1)];
+        let spec = spec_of(&cols);
+        for r in 0..200 {
+            let v = row_values(&spec, 5, r);
+            assert!(["11000.00", "12000.00", "13000.00"].contains(&v[0].text().unwrap().as_str()), "{v:?}");
+            assert!(PRODUCTS.iter().any(|x| v[1] == Val::Str(x.0.into()) && v[2] == Val::Str(x.1.into())), "{v:?}");
+        }
+        let o = OutOpts { format: Format::Sql, create_table: true, ..OutOpts::default() };
+        assert!(run(&cols, 1, 1, &o).text.contains("`p` DECIMAL(20,2) NOT NULL"));
+        // Zero, negative, not a number, or no multiple in the range.
+        for bad in ["0", "-5", "x", "9000000"] {
+            assert!(compile_kind(&price.clone().with(|c| c.step = bad.into())).is_err(), "{bad}");
+        }
+        // A file from before the step reads as "any number".
+        let old: Column = serde_json::from_str("{\"name\":\"a\",\"kind\":\"int\",\"min\":\"1\",\"max\":\"9\"}").unwrap();
+        assert_eq!(compile_kind(&old).unwrap(), Gen::Int(1, 9));
+    }
+
+    #[test]
+    fn vietnamese_sentences_are_whole() {
+        let mut r = Rng::new(6);
+        for n in 1..=5u8 {
+            let s = sentences_vi(&mut r, n);
+            assert_eq!(s.matches('.').count(), n as usize, "{s}");
+            assert!(s.ends_with('.') && s.chars().next().unwrap().is_uppercase(), "{s}");
+        }
+    }
+
+    #[test]
     fn a_lone_empty_csv_cell_keeps_its_row() {
         let mut c = Column::new("x", Kind::Int);
         c.nulls = 100;
@@ -4449,6 +4677,8 @@ mod tests {
         got.sort_by_key(|k| k.0);
         assert_eq!(got, [("day", Kind::Date), ("firstName", Kind::NameEn), ("id", Kind::Seq), ("ok", Kind::Bool), ("score", Kind::Decimal), ("seen", Kind::DateTime), ("x", Kind::Lorem)]);
         assert_eq!(columns_from_text("{\"a\":1}\n{\"a\":2}", Locale::Vi).unwrap().1.len(), 1);
+        // JSON that mentions a table is still JSON.
+        assert_eq!(kinds(&columns_from_text("{\"create\": 1, \"note\": \"table (x)\"}", Locale::Vi).unwrap().1).len(), 2);
         assert!(columns_from_text("{oops", Locale::Vi).is_err());
         assert!(columns_from_text("  ", Locale::Vi).is_err());
         let (_, cols) = columns_from_text("id;\"Họ tên\";Số điện thoại;id\n1;An;09;2", Locale::Vi).unwrap();
