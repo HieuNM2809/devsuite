@@ -9233,6 +9233,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đóng bây giờ sẽ dừng việc đang chạy và bỏ thay đổi chưa lưu ở đây:", "Closing now stops the running work and drops the unsaved changes here:"),
             ("Đóng luôn", "Close anyway"),
             ("Ở lại", "Stay"),
+            ("Các bộ cột trong tệp đều đã có sẵn", "All column sets in the file are already here"),
+            ("Đã nhập {} bộ cột. Tên đã có nên lưu thành: {}{}", "Imported {} column sets. Names already in use were saved as: {}{}"),
+            ("Nhập bộ cột từ tệp JSON (bộ trùng tên được thêm với tên mới)", "Import column sets from a JSON file (a set whose name is taken gets a new name)"),
+            ("Kết quả vượt {} nên đã dừng ở dòng {}. Hãy giảm số dòng hoặc số cột.", "The result is over {}, so it stopped at row {}. Use fewer rows or columns."),
+            ("Không lưu được cài đặt của trang này: {}. Sẽ thử lại khi có thay đổi mới hoặc khi đóng trang.", "Could not save this page's settings: {}. It is tried again at the next change or when the page closes."),
+            ("Nhóm hex ở vị trí {} có số chữ số lẻ ({}): thiếu một chữ số", "The hex group at position {} has an odd number of digits ({}): one is missing"),
+            ("Văn bản dài ({}): chỉ hiện phần đầu và không sửa được ở đây; toàn bộ vẫn được dùng.", "Long text ({}): only the start is shown and it cannot be edited here; all of it is still used."),
+            ("Kết quả quá lớn ({}) để đưa lên đầu vào: tối đa 10 MB. Hãy lưu thành tệp.", "The result is too large ({}) to move to the input: 10 MB at most. Save it to a file."),
+            ("Đổi kích thước {} × {} px thành {} × {} px cần hơn {} bộ nhớ: hãy chọn chiều cao nhỏ hơn hoặc cắt bớt chiều rộng trước", "Resizing {} × {} px to {} × {} px needs more than {} of memory: choose a smaller height or crop the width first"),
+            ("{} ảnh mất hồ sơ màu (ICC) khi lưu {}: màu có thể khác ảnh gốc", "{} images lost their colour profile (ICC) when saved as {}: colours may differ from the original"),
+            ("Hồ sơ màu (ICC) của ảnh không giữ được ở định dạng này: màu có thể khác ảnh gốc.", "This format cannot keep the image's colour profile (ICC): colours may differ from the original."),
+            ("BMP, GIF và ICO không giữ hồ sơ màu (ICC): ảnh Display P3 hoặc Adobe RGB sẽ lệch màu.", "BMP, GIF and ICO do not keep the colour profile (ICC): Display P3 and Adobe RGB images will look different."),
         ])
     })
 }
