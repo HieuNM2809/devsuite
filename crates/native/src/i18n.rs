@@ -8743,6 +8743,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thiếu '{c}' đóng khối", "Missing '{c}' to close the block"),
             ("Hoàn tác nạp mẫu", "Undo load"),
             ("Trả lại mẫu, cờ, chuỗi thay thế và các ca kiểm thử trước khi nạp; bấm lần nữa để quay lại mẫu vừa nạp", "Brings back the pattern, flags, replacement and tests from before the load; click again to return to the loaded pattern"),
+            ("Bỏ bản nháp?", "Discard draft?"),
+            ("Bấm lần nữa để bỏ các thay đổi chưa ghi", "Press again to discard the changes that were not written"),
+            ("Sao chép TÊN=giá trị", "Copy NAME=value"),
+            ("Máy chủ gần đây:", "Recent hosts:"),
+            ("Cổng gần đây:", "Recent ports:"),
+            ("Windows cần khoảng 2 giây mới báo một cổng bị từ chối: với thời gian chờ ngắn, cổng đóng cũng hiện \"hết giờ\". Chọn 3 s để phân biệt cổng đóng với cổng bị lọc.", "Windows takes about 2 seconds to report a refused port: with a short wait, a closed port also shows \"timed out\". Choose 3 s to tell a closed port from a filtered one."),
+            ("Tên máy và địa chỉ của mọi card mạng dạng văn bản, để dán vào phiếu hỗ trợ", "This PC's name and the addresses of every network adapter as text, to paste into a support ticket"),
         ])
     })
 }
