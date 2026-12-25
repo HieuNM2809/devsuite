@@ -1388,6 +1388,35 @@ pub mod engine {
         s
     }
 
+    /// What loading a pattern replaces, kept so that it can be undone.
+    #[derive(Clone, Debug, PartialEq, Default)]
+    pub struct Setup {
+        pub pattern: String,
+        pub flags: Flags,
+        pub tpl: String,
+        pub cases: Vec<Case>,
+        pub cases_whole: bool,
+        pub name: String,
+        /// The test text the load filled in, and the (blank) text before it.
+        pub text: Option<(String, String)>,
+    }
+
+    impl Setup {
+        /// Going back to this from `now` brings something back: it held something, and it differs.
+        pub fn worth_undo(&self, now: &Setup) -> bool {
+            let held = !(self.pattern.is_empty() && self.tpl.is_empty() && self.cases.is_empty());
+            held && (&self.pattern, self.flags, &self.tpl, &self.cases, self.cases_whole) != (&now.pattern, now.flags, &now.tpl, &now.cases, now.cases_whole)
+        }
+
+        /// Puts back the text from before the load, unless it was edited since. Gives the pair
+        /// that reverses this.
+        pub fn restore_text(&self, text: &mut String) -> Option<(String, String)> {
+            let (put, before) = self.text.as_ref().filter(|x| x.0 == *text)?;
+            *text = before.clone();
+            Some((before.clone(), put.clone()))
+        }
+    }
+
     // ---------- unit tests (input → should match or not) ----------
 
     /// One unit test of a pattern: an input and whether the pattern should match it.
@@ -1694,6 +1723,8 @@ pub struct State {
     reveal_span: Option<(usize, usize)>,
     /// Screenshot runs: the toolbar popup to show open.
     demo_popup: Option<&'static str>,
+    /// What the last loaded pattern replaced: the status line offers to bring it back.
+    load_undo: Option<Setup>,
 }
 
 /// A search for older inputs that still runs after this many seconds no longer holds back the
@@ -1805,6 +1836,7 @@ impl Default for State {
             old_flights: Vec::new(),
             reveal_span: None,
             demo_popup: None,
+            load_undo: None,
             pattern: String::new(),
             flags: Flags::default(),
             text: String::new(),
@@ -2094,13 +2126,46 @@ impl State {
         self.mark();
     }
 
+    /// The pattern with all that goes with it, as it is now.
+    fn setup(&self) -> Setup {
+        Setup { pattern: self.pattern.clone(), flags: self.flags, tpl: self.tpl.clone(), cases: self.cases.clone(), cases_whole: self.cases_whole, name: self.save_name.clone(), text: None }
+    }
+
+    /// After a load: keeps what it replaced (`old`, with the text `text`) for undo.
+    fn keep_replaced(&mut self, mut old: Setup, text: String) {
+        if text != self.text {
+            old.text = Some((self.text.clone(), text));
+        }
+        self.load_undo = old.worth_undo(&self.setup()).then_some(old);
+    }
+
+    /// Brings back what the last load replaced. What is there now is kept in turn: a second
+    /// click goes forward again, so edits made since the load are not lost either.
+    fn undo_load(&mut self) {
+        let Some(old) = self.load_undo.take() else { return };
+        let mut now = self.setup();
+        now.text = old.restore_text(&mut self.text);
+        self.pattern = old.pattern;
+        self.flags = old.flags;
+        self.tpl = old.tpl;
+        self.cases = old.cases;
+        self.cases_whole = old.cases_whole;
+        self.cases_ver += 1;
+        self.save_name = old.name;
+        self.sel = None;
+        self.load_undo = Some(now);
+        self.mark();
+    }
+
     /// Puts a library pattern in the page, with its sample text when there is no text yet.
     fn use_library(&mut self, k: usize) {
+        let (old, text) = (self.setup(), self.text.clone());
         let (_, pat, fl, sample) = LIBRARY[k];
         self.set_pattern(pat, fl);
         if self.text.trim().is_empty() {
             self.text = sample.to_string();
         }
+        self.keep_replaced(old, text);
     }
 
     /// Screenshot runs: keeps the popup of the button `r` open when it was asked for.
@@ -2482,6 +2547,7 @@ impl State {
         }
         if let Some(k) = load {
             let sp = self.saved.patterns[k].clone();
+            let (old, text) = (self.setup(), self.text.clone());
             self.set_pattern(&sp.pattern, &sp.flags);
             // Saving again after an edit updates the same entry.
             self.save_name = sp.name;
@@ -2496,6 +2562,7 @@ impl State {
             self.cases = sp.tests;
             self.cases_whole = sp.tests_whole;
             self.cases_ver += 1;
+            self.keep_replaced(old, text);
             egui::Popup::close_all(ui.ctx());
         }
         if let Some(k) = del {
@@ -2571,7 +2638,9 @@ impl State {
         });
         if let Some(k) = load {
             let sp = self.saved.recent[k].clone();
+            let (old, text) = (self.setup(), self.text.clone());
             self.set_pattern(&sp.pattern, &sp.flags);
+            self.keep_replaced(old, text);
             egui::Popup::close_all(ui.ctx());
         }
         if let Some(k) = del {
@@ -2748,9 +2817,11 @@ impl State {
                 if ui.link(RichText::new(t("Chạy lại")).size(12.5)).clicked() {
                     self.mark();
                 }
+                self.undo_link(ui);
                 return;
             }
             self.status_text(ui, p);
+            self.undo_link(ui);
             // After the text, so nothing moves when it comes and goes.
             let secs = ui.input(|i| i.time) - self.started;
             if self.busy() && self.in_flight.load(Ordering::SeqCst) && secs > SLOW_AFTER {
@@ -2761,6 +2832,13 @@ impl State {
                 }
             }
         });
+    }
+
+    /// After loading a saved, recent or library pattern: a link that brings back what it replaced.
+    fn undo_link(&mut self, ui: &mut egui::Ui) {
+        if self.load_undo.is_some() && ui.link(RichText::new(t("Hoàn tác nạp mẫu")).size(12.5)).on_hover_text(t("Trả lại mẫu, cờ, chuỗi thay thế và các ca kiểm thử trước khi nạp; bấm lần nữa để quay lại mẫu vừa nạp")).clicked() {
+            self.undo_load();
+        }
     }
 
     /// The status line's text: the error, or what was found.
@@ -4437,6 +4515,26 @@ mod tests {
         // (?U) sets the swap, it does not toggle the U of the toolbar.
         let lazy = |pat: &str, u: bool| explain(pat, Flags { u, ..Default::default() }).iter().any(|t| t.kind == Tk::Quant && t.desc.contains("lười"));
         assert!(lazy("(?U)a+", false) && lazy("(?U)a+", true) && !lazy("(?-U)a+", true));
+    }
+
+    #[test]
+    fn a_load_can_be_undone() {
+        let old = Setup { pattern: "a".into(), cases: vec![Case { input: "x".into(), expect: true }], ..Default::default() };
+        let new = Setup { pattern: "a".into(), ..Default::default() };
+        // Lost test cases alone are worth it; nothing replaced, or no change, is not.
+        assert!(old.worth_undo(&new));
+        assert!(!old.worth_undo(&Setup { name: "n".into(), ..old.clone() }));
+        assert!(!Setup::default().worth_undo(&new));
+        // A text filled in by the load goes away and comes back; an edited one stays.
+        let old = Setup { text: Some(("sample".into(), "".into())), ..old };
+        let mut text = "sample".to_string();
+        let back = Setup { text: old.restore_text(&mut text), ..Default::default() };
+        assert_eq!(text, "");
+        back.restore_text(&mut text);
+        assert_eq!(text, "sample");
+        text.push('!');
+        assert!(old.restore_text(&mut text).is_none());
+        assert_eq!(text, "sample!");
     }
 
     #[test]
