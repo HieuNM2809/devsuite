@@ -1874,7 +1874,12 @@ pub fn text_from_file(b: &[u8]) -> Result<String, String> {
 fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    let res = std::fs::write(&tmp, bytes).and_then(|()| crate::theme::replace_file(&tmp, path));
+    let write = || {
+        let mut f = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()
+    };
+    let res = write().and_then(|()| crate::theme::replace_file(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -2173,6 +2178,12 @@ impl State {
         };
     }
 
+    /// Whether text encoded in this mode is one long run, to be broken anywhere. Not hex (its bytes
+    /// may be spaced, and a break must not split one) nor HTML / Unicode, which still have words.
+    fn unspaced(&self) -> bool {
+        matches!(self.o.mode, Mode::Base64 | Mode::Url | Mode::BaseN)
+    }
+
     /// Whether the result pane shows decoded bytes as hex.
     fn hex_view(&self) -> bool {
         self.o.out_hex && self.o.dir == Dir::Decode && matches!(self.o.mode, Mode::Base64 | Mode::Hex | Mode::BaseN)
@@ -2462,7 +2473,9 @@ impl State {
                     // Split view: two rows. One row shrank to "Bas…" twice and "HM…".
                     let labels = items.map(|(_, l)| l);
                     let tight = seg_w(ui, &labels) - 12.0 * items.len() as f32;
-                    let two = ui.available_width() < tight + 36.0;
+                    // The keyboard button after the modes: the gaps and its 24 px.
+                    let keys_w = ui.spacing().item_spacing.x + 6.0 + 24.0;
+                    let two = ui.available_width() < tight + keys_w;
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         let (first, second) = items.split_at(if two { 5 } else { items.len() });
@@ -2471,7 +2484,9 @@ impl State {
                             picked |= kit::seg(ui, p, &mut m, first);
                         }
                         ui.horizontal(|ui| {
-                            picked |= kit::seg(ui, p, &mut m, if two { second } else { first });
+                            // Less than the row: a control shrunk to all of it pushed the button out of sight.
+                            let room = egui::vec2((ui.available_width() - keys_w).max(60.0), 28.0);
+                            picked |= ui.allocate_ui(room, |ui| kit::seg(ui, p, &mut m, if two { second } else { first })).inner;
                             ui.add_space(6.0);
                             kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| shortcuts_card(ui, p));
                         });
@@ -2777,7 +2792,7 @@ impl State {
                         (Mode::Unicode, Dir::Decode) => t("Dán chuỗi có \\u00e9 \\u{1f600} …"),
                         _ => t("Gõ hoặc dán văn bản…"),
                     };
-                    let any = self.o.dir == Dir::Decode && self.o.mode != Mode::Html;
+                    let any = self.o.dir == Dir::Decode && self.unspaced();
                     let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| mono_galley(ui, buf.as_str(), wrap, any);
                     egui::ScrollArea::vertical().id_salt("tb-enc-in").max_height(bh).show(ui, |ui| {
                         let r = ui.add(egui::TextEdit::multiline(&mut self.input).layouter(&mut lay).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(hint));
@@ -2865,7 +2880,7 @@ impl State {
         let can_hex = self.binary_hex_ready();
         // Hex of the bytes is another view of them, not something to encode back.
         let can_swap = !self.hex_view();
-        let encoded = self.hex_view() || (self.o.dir == Dir::Encode && self.o.mode != Mode::Html);
+        let encoded = self.o.dir == Dir::Encode && self.unspaced();
         let mut copy_hex = false;
         let note = self.note.clone();
         // Borrowed, not cloned: the result can be tens of MB and this runs every frame.
@@ -4466,6 +4481,21 @@ mod tests {
         assert_eq!(hash_form(h, false, false), h);
         assert_eq!(hash_form(h, true, false), h.to_uppercase());
         assert_eq!(hash_form(h, true, true), "1B2M2Y8AsgTpgAmY7PhCfg==");
+    }
+
+    #[test]
+    fn write_file_replaces_whole() {
+        let dir = std::env::temp_dir().join(format!("devsuite-enc-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("dữ liệu.bin");
+        write_file(&f, b"a longer first version").unwrap();
+        write_file(&f, &[0, 255, 1]).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), [0, 255, 1]);
+        // No temp file is left beside it, nor after a save that fails (a folder that is not empty is in the way).
+        std::fs::create_dir_all(dir.join("sub").join("inner")).unwrap();
+        assert!(write_file(&dir.join("sub"), b"x").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
