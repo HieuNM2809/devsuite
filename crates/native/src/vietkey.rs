@@ -510,12 +510,18 @@ enum Incoming {
 
 /// Each abbreviation of a file with how it stands against `list` (for the preview).
 fn plan_import(list: &[(String, String)], items: &[(String, String)]) -> Vec<Incoming> {
+    // Worked out on every frame of the preview: a lookup per row, not a walk through the list. The
+    // first of a repeated one counts, as when typing.
+    let mut known: HashMap<&str, &String> = HashMap::with_capacity(list.len());
+    for (k, v) in list {
+        known.entry(k).or_insert(v);
+    }
     items
         .iter()
-        .map(|(k, v)| match list.iter().find(|(o, _)| o == k) {
+        .map(|(k, v)| match known.get(k.as_str()) {
             None => Incoming::New,
-            Some((_, old)) if old == v => Incoming::Same,
-            Some((_, old)) => Incoming::Changed(old.clone()),
+            Some(old) if *old == v => Incoming::Same,
+            Some(old) => Incoming::Changed(old.to_string()),
         })
         .collect()
 }
@@ -1657,6 +1663,8 @@ pub struct VietkeyTab {
     edit_long: Option<usize>,
     /// The abbreviation just added: its row is scrolled into view once.
     show_row: Option<usize>,
+    /// The row with a problem gone to last.
+    issue_at: Option<usize>,
 }
 
 /// How long Undo is offered after abbreviations are deleted (seconds).
@@ -1719,22 +1727,30 @@ fn reachable(key: &str, method: Method) -> bool {
 
 /// The problem of each abbreviation row, if any, with this way of typing.
 fn macro_issues_in(list: &[(String, String)], method: Method) -> Vec<Option<MacroIssue>> {
+    let mut above = std::collections::HashSet::with_capacity(list.len());
     list.iter()
-        .enumerate()
-        .map(|(i, (k, _))| {
+        .map(|(k, _)| {
+            let first = above.insert(k.as_str());
             if k.trim().is_empty() {
                 Some(MacroIssue::Empty)
             } else if k.chars().any(char::is_whitespace) {
                 Some(MacroIssue::Space)
             } else if !reachable(k, method) {
                 Some(MacroIssue::Unreachable)
-            } else if list[..i].iter().any(|(o, _)| o == k) {
+            } else if !first {
                 Some(MacroIssue::Dup)
             } else {
                 None
             }
         })
         .collect()
+}
+
+/// The row with a problem after `last`, from the top again after the last one.
+fn next_issue(issues: &[Option<MacroIssue>], last: Option<usize>) -> Option<usize> {
+    let bad = |i: &usize| issues[*i].is_some();
+    let from = last.map_or(0, |l| l + 1).min(issues.len());
+    (from..issues.len()).find(bad).or_else(|| (0..from).find(bad))
 }
 
 /// Does an abbreviation row match the search `q`? In its key or its text, any case. A search
@@ -1752,14 +1768,14 @@ fn macro_matches(key: &str, text: &str, q: &str) -> bool {
 
 /// "keys → text" for each set of keys, as the engine types them with these options.
 fn examples(keys: &[&str], o: &Opts) -> String {
-    keys.iter().map(|k| format!("{k} → {}", vnengine::render(&k.chars().collect::<Vec<_>>(), o))).collect::<Vec<_>>().join("   ·   ")
+    keys.iter().map(|k| format!("{k} → {}", vnengine::render(&k.chars().collect::<Vec<_>>(), o))).collect::<Vec<_>>().join("  ·  ")
 }
 
 /// English and code words whose Telex keys give a syllable no one writes in Vietnamese ("test" →
-/// "tét", "err" → "er", "nginx" → "ngĩn"), offered in one press. Not those that type a common word
+/// "tét", "err" → "er", "param" → "pẩm"), offered in one press. Not those that type a common word
 /// ("this" is thí, "list" lít, "these" thế, "char" chả).
 const CODE_WORDS: &[&str] = &[
-    "arr", "axis", "boxes", "chosen", "core", "deref", "desc", "diff", "dist", "docs", "does", "err", "goes", "less", "loss", "mass", "miss", "mongo", "more", "nginx", "off", "ops", "param", "params", "pass", "perf", "pos", "post", "queue", "reset", "resp", "reuse", "sys", "term", "test", "those", "uri", "usr", "wrong",
+    "arr", "axis", "chosen", "deref", "desc", "dest", "diff", "dist", "docs", "err", "exe", "gist", "less", "loss", "mass", "miss", "mongo", "off", "ops", "orm", "pair", "param", "params", "pass", "perf", "pos", "posix", "post", "queue", "reset", "resp", "reuse", "sys", "term", "test", "uri", "usr", "wrong",
 ];
 
 /// The words to keep as typed in what the user wrote (apart by blanks or commas): letters without
@@ -1874,7 +1890,8 @@ fn card(ui: &mut egui::Ui, p: &Palette, title: &'static str, add: impl FnOnce(&m
         ui.set_width(ui.available_width());
         ui.label(RichText::new(crate::i18n::t(title)).size(13.5).family(crate::theme::semibold()).color(p.fg));
         ui.add_space(8.0);
-        add(ui);
+        // `ui.columns` lays out justified: a hint of two lines got wide gaps between its words.
+        ui.vertical(add);
     });
     ui.add_space(12.0);
 }
@@ -2305,17 +2322,25 @@ impl VietkeyTab {
 
     fn method_card(ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
         card(ui, p, "Cách gõ", |ui| {
-            egui::Grid::new("vk-opts").num_columns(2).spacing([16.0, 10.0]).min_row_height(30.0).show(ui, |ui| {
-                grid_label(ui, p, crate::i18n::t("Kiểu gõ"));
+            // In a split view the choices go under their labels: beside them they were cut short.
+            let stacked = ui.available_width() < 440.0;
+            egui::Grid::new(("vk-opts", stacked)).num_columns(if stacked { 1 } else { 2 }).spacing([16.0, if stacked { 6.0 } else { 10.0 }]).min_row_height(if stacked { 0.0 } else { 30.0 }).show(ui, |ui| {
+                let label = |ui: &mut egui::Ui, text: &str| {
+                    grid_label(ui, p, text);
+                    if stacked {
+                        ui.end_row();
+                    }
+                };
+                label(ui, crate::i18n::t("Kiểu gõ"));
                 crate::kit::seg(ui, p, &mut c.method, &[(Method::Telex, "Telex"), (Method::Vni, "VNI")]);
                 ui.end_row();
-                grid_label(ui, p, crate::i18n::t("Đặt dấu"));
+                label(ui, crate::i18n::t("Đặt dấu"));
                 crate::kit::seg(ui, p, &mut c.modern, &[(true, crate::i18n::t("Kiểu mới: hoà, thuý")), (false, crate::i18n::t("Kiểu cũ: hòa, thúy"))]);
                 ui.end_row();
-                grid_label(ui, p, crate::i18n::t("Chính tả"));
+                label(ui, crate::i18n::t("Chính tả"));
                 crate::kit::seg(ui, p, &mut c.spell, &[(true, crate::i18n::t("Kiểm tra")), (false, crate::i18n::t("Không kiểm tra"))]);
                 ui.end_row();
-                grid_label(ui, p, crate::i18n::t("Phím chuyển Việt/Anh"));
+                label(ui, crate::i18n::t("Phím chuyển Việt/Anh"));
                 crate::kit::seg(ui, p, &mut c.hotkey, &[(Hotkey::CtrlShift, "Ctrl+Shift"), (Hotkey::AltZ, "Alt+Z")]);
                 ui.end_row();
             });
@@ -2383,7 +2408,7 @@ impl VietkeyTab {
             }
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                let r = field(ui, &mut self.new_keep, 150.0, "test, nginx");
+                let r = field(ui, &mut self.new_keep, 150.0, "test, post");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let new = kept_words(&self.new_keep, &c.keep);
                 let add = ui.add_enabled(!new.is_empty(), |ui: &mut egui::Ui| {
@@ -2537,7 +2562,7 @@ impl VietkeyTab {
             ui.add(egui::TextEdit::multiline(&mut self.try_text).desired_rows(3).desired_width(f32::INFINITY).hint_text(if c.method == Method::Telex { "Vieejt Nam ddepj quas!" } else { "Vie65t Nam d9e5p qua1!" }));
             if !self.try_text.is_empty() {
                 ui.add_space(6.0);
-                if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá hết")).clicked() {
                     self.try_text.clear();
                 }
             }
@@ -2578,7 +2603,7 @@ impl VietkeyTab {
                         ui.ctx().copy_text(out.clone());
                         crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã chép"));
                     }
-                    if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                    if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá hết")).clicked() {
                         self.sim.clear();
                     }
                 });
@@ -2670,7 +2695,9 @@ impl VietkeyTab {
                         }
                     }
                     let n = if q.is_empty() { c.macros.len().to_string() } else { format!("{}/{}", shown.len(), c.macros.len()) };
-                    crate::kit::badge(ui, p, &n);
+                    if !c.macros.is_empty() {
+                        crate::kit::badge(ui, p, &n);
+                    }
                 });
             });
             ui.add_space(2.0);
@@ -2678,7 +2705,17 @@ impl VietkeyTab {
             // Its height does not depend on what is left of the window below it: inside the scrolling
             // page that was as little as 64 px (two rows).
             egui::ScrollArea::vertical().id_salt("vk-macros").max_height(300.0).min_scrolled_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                // Rows out of sight only take their place: a list of thousands from another input
+                // method would lay out every one of its boxes on every frame. Never the one being
+                // edited or shown, which would lose the keyboard.
+                let view = ui.clip_rect().expand(200.0);
                 for &i in &shown {
+                    let top = ui.cursor().top();
+                    let held = self.show_row == Some(i) || self.edit_long == Some(i) || ui.memory(|m| m.has_focus(egui::Id::unique(("vk-macro-key", i))) || m.has_focus(egui::Id::unique(("vk-macro-text", i))));
+                    if !held && (top + 30.0 < view.top() || top > view.bottom()) {
+                        ui.allocate_space(egui::vec2(1.0, 30.0));
+                        continue;
+                    }
                     let (k, v) = &mut c.macros[i];
                     let multi = v.contains('\n');
                     ui.horizontal(|ui| {
@@ -2765,7 +2802,19 @@ impl VietkeyTab {
             let bad = issues.iter().filter(|x| x.is_some()).count();
             if bad > 0 {
                 ui.add_space(6.0);
-                ui.label(RichText::new(crate::i18n::tf(format!("{bad} dòng có vấn đề (dấu đỏ) — di chuột lên dấu để xem."))).size(11.5).color(crate::kit::bad_text(p)));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(crate::i18n::tf(format!("{bad} dòng có vấn đề (dấu đỏ) — di chuột lên dấu để xem."))).size(11.5).color(crate::kit::bad_text(p)));
+                    // The row may be anywhere in a long list; each press goes on to the next one.
+                    if crate::kit::btn(ui, p, "search", crate::i18n::t("Tới dòng lỗi")).clicked() {
+                        if let Some(i) = next_issue(&issues, self.issue_at) {
+                            self.issue_at = Some(i);
+                            self.macro_q.clear();
+                            self.show_row = Some(i);
+                            ui.memory_mut(|m| m.request_focus(egui::Id::unique(("vk-macro-key", i))));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
             }
             ui.add_space(6.0);
             // A pending replace is for the key it was asked for, for a few seconds.
@@ -2858,7 +2907,8 @@ impl VietkeyTab {
         let changed = plan.iter().filter(|x| matches!(x, Incoming::Changed(_))).count();
         let same = plan.len() - new - changed;
         let mut done: Option<bool> = None;
-        egui::Frame::new().fill(crate::kit::mix(p.bg2, p.accent, if p.dark { 0.10 } else { 0.05 })).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, p.accent, 0.4))).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+        let fill = crate::kit::mix(p.bg2, p.accent, if p.dark { 0.10 } else { 0.05 });
+        egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, crate::kit::mix(p.border, p.accent, 0.4))).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "folder", 15.0, p.accent);
@@ -2880,46 +2930,52 @@ impl VietkeyTab {
             });
             ui.add_space(6.0);
             // The key and the text are cut to the width there is (in full on hover).
-            let room = ui.available_width() - 24.0 - 60.0;
-            let (key_w, val_w) = ((room * 0.3).clamp(60.0, 160.0), (room * 0.7).clamp(80.0, 300.0));
-            egui::ScrollArea::vertical().id_salt("vk-import").max_height(170.0).min_scrolled_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("vk-import-grid").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-                    for ((k, v), how) in pv.parsed.items.iter().zip(&plan) {
-                        let (tag, color) = match how {
-                            Incoming::New => (crate::i18n::t("Mới"), crate::kit::GREEN),
-                            Incoming::Changed(_) => (crate::i18n::t("Khác"), p.accent),
-                            Incoming::Same => (crate::i18n::t("Đã có"), p.fg3),
-                        };
-                        ui.label(RichText::new(tag).size(11.5).color(color));
-                        // Measured in the proportional font: monospace runs wider, hence the margin.
-                        let key = crate::kit::elide(ui, k, key_w * 0.8, 13.0);
-                        let kr = ui.label(RichText::new(&key).monospace().color(p.fg));
-                        if key != *k {
-                            kr.on_hover_text(k.as_str());
-                        }
-                        let full = v.replace('\n', " ⏎ ");
-                        let shown = crate::kit::elide(ui, &full, val_w, 12.5);
-                        let cut = shown != full;
-                        let r = ui.label(RichText::new(shown).size(12.5).color(p.fg2));
-                        match how {
-                            Incoming::Changed(old) => {
-                                r.on_hover_text(crate::i18n::tf(format!("Hiện tại: {old}")));
-                            }
-                            _ if cut => {
-                                r.on_hover_text(v.as_str());
-                            }
-                            _ => {}
-                        }
-                        ui.end_row();
+            const TAG_W: f32 = 100.0;
+            let room = ui.available_width() - TAG_W - 36.0;
+            let (key_w, val_w) = ((room * 0.3).clamp(60.0, 160.0), (room * 0.7).max(80.0));
+            // Only the rows in sight are drawn: a file may hold thousands.
+            let rows = pv.parsed.items.len();
+            egui::ScrollArea::vertical().id_salt("vk-import").max_height(170.0).min_scrolled_height(170.0).auto_shrink([false, true]).show_rows(ui, 24.0, rows, |ui, range| {
+                for i in range {
+                    let ((k, v), how) = (&pv.parsed.items[i], &plan[i]);
+                    let (tag, color) = match how {
+                        Incoming::New => (crate::i18n::t("Mới"), crate::kit::GREEN),
+                        Incoming::Changed(_) => (crate::i18n::t("Khác nội dung"), p.accent),
+                        Incoming::Same => (crate::i18n::t("Đã có"), p.fg3),
+                    };
+                    let full = v.replace('\n', " ⏎ ");
+                    // Measured in the proportional font: monospace runs wider, hence the margin.
+                    let key = crate::kit::elide(ui, k, key_w * 0.8, 13.0);
+                    let shown = crate::kit::elide(ui, &full, val_w, 12.5);
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
+                    let at = |x: f32| egui::pos2(r.left() + x, r.center().y);
+                    ui.painter().text(at(0.0), egui::Align2::LEFT_CENTER, tag, egui::FontId::proportional(11.5), crate::theme::readable(color, fill, p.fg, 4.5));
+                    ui.painter().text(at(TAG_W), egui::Align2::LEFT_CENTER, &key, egui::FontId::monospace(12.5), p.fg);
+                    ui.painter().text(at(TAG_W + key_w + 12.0), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(12.5), p.fg2);
+                    let mut tip = vec![];
+                    if key != *k || shown != full {
+                        tip.push(format!("{k} → {v}"));
                     }
-                });
+                    if let Incoming::Changed(old) = how {
+                        tip.push(crate::i18n::tf(format!("Hiện tại: {old}")));
+                    }
+                    if !tip.is_empty() {
+                        resp.on_hover_text(tip.join("\n"));
+                    }
+                }
             });
             ui.add_space(6.0);
             if changed > 0 {
-                ui.horizontal(|ui| {
+                let mut choice = |ui: &mut egui::Ui| {
                     grid_label(ui, p, crate::i18n::t("Từ tắt đã có"));
                     crate::kit::seg(ui, p, &mut pv.overwrite, &[(true, crate::i18n::t("Thay bằng nội dung trong tệp")), (false, crate::i18n::t("Giữ nội dung hiện tại"))]);
-                });
+                };
+                // Under its label where both do not fit beside each other (a split view).
+                if ui.available_width() < 480.0 {
+                    choice(ui);
+                } else {
+                    ui.horizontal(choice);
+                }
                 ui.add_space(6.0);
             }
             ui.horizontal(|ui| {
@@ -2994,43 +3050,47 @@ impl VietkeyTab {
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Bỏ dấu")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Bỏ dấu")).clicked() {
                         out = Some(vnengine::strip_marks(&self.conv));
                     }
-                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("VIẾT HOA")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("VIẾT HOA")).clicked() {
                         out = Some(self.conv.to_uppercase());
                     }
-                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("viết thường")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("viết thường")).clicked() {
                         out = Some(self.conv.to_lowercase());
                     }
-                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Viết Hoa Đầu Từ")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Viết Hoa Đầu Từ")).clicked() {
                         out = Some(vnengine::title_case(&self.conv));
                     }
-                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Dấu kiểu mới")).on_hover_text(crate::i18n::t("Đặt lại dấu thanh theo kiểu mới: hòa → hoà, thúy → thuý, khỏe → khoẻ. Từ không phải tiếng Việt giữ nguyên.")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Dấu kiểu mới")).on_hover_text(crate::i18n::t("Đặt lại dấu thanh theo kiểu mới: hòa → hoà, thúy → thuý, khỏe → khoẻ. Từ không phải tiếng Việt giữ nguyên.")).clicked() {
                         out = Some(vnengine::retone(&self.conv, true));
                     }
-                    if crate::kit::btn(ui, p, "edit", crate::i18n::t("Dấu kiểu cũ")).on_hover_text(crate::i18n::t("Đặt lại dấu thanh theo kiểu cũ: hoà → hòa, thuý → thúy, khoẻ → khỏe. Từ không phải tiếng Việt giữ nguyên.")).clicked() {
+                    if crate::kit::btn(ui, p, "", crate::i18n::t("Dấu kiểu cũ")).on_hover_text(crate::i18n::t("Đặt lại dấu thanh theo kiểu cũ: hoà → hòa, thuý → thúy, khoẻ → khỏe. Từ không phải tiếng Việt giữ nguyên.")).clicked() {
                         out = Some(vnengine::retone(&self.conv, false));
-                    }
-                    if crate::kit::btn(ui, p, "copy", crate::i18n::t("Chép")).clicked() {
-                        ui.ctx().copy_text(self.conv.clone());
-                        crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã chép"));
-                    }
-                    if crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
-                        out = Some(String::new());
                     }
                 });
             });
-            if let Some(text) = self.conv_undo.as_ref() {
-                ui.add_space(4.0);
-                let tip = crate::i18n::tf(format!("Trả lại văn bản trước lần chuyển cuối ({} ký tự)", text.chars().count()));
-                if crate::kit::btn(ui, p, "history", crate::i18n::t("Hoàn tác")).on_hover_text(tip).clicked() {
+            // What to do with the text, apart from what changes it; always there, so nothing moves
+            // when Undo becomes possible.
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(!empty, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "copy", crate::i18n::t("Chép"))).clicked() {
+                    ui.ctx().copy_text(self.conv.clone());
+                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã chép"));
+                }
+                if ui.add_enabled(!empty, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "trash", crate::i18n::t("Xoá hết"))).clicked() {
+                    out = Some(String::new());
+                }
+                let n = self.conv_undo.as_ref().map_or(0, |t| t.chars().count());
+                let tip = crate::i18n::tf(format!("Trả lại văn bản trước lần chuyển cuối ({n} ký tự)"));
+                let undo = ui.add_enabled(self.conv_undo.is_some(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "history", crate::i18n::t("Hoàn tác")).on_hover_text(tip));
+                if undo.clicked() {
                     // Swapped, not dropped: text edited since the conversion comes back with a
                     // second press.
                     let old = self.conv_undo.take().unwrap_or_default();
                     self.conv_undo = Some(std::mem::replace(&mut self.conv, old));
                 }
-            }
+            });
             if let Some(text) = out {
                 if text == self.conv {
                     crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::t("Văn bản không đổi."));
@@ -3149,7 +3209,7 @@ mod tests {
     #[test]
     fn examples_show_what_the_engine_types() {
         let o = Opts::default();
-        assert_eq!(examples(&["hoaf", "class"], &o), "hoaf → hoà   ·   class → class");
+        assert_eq!(examples(&["hoaf", "class"], &o), "hoaf → hoà  ·  class → class");
         assert_eq!(examples(&["hoaf"], &Opts { modern: false, ..o }), "hoaf → hòa");
         assert_eq!(examples(&[], &o), "");
     }
@@ -3363,6 +3423,20 @@ mod tests {
         // From the tab into the settings; files from before have none.
         assert_eq!(merge(&Config::default(), &c, &Config::default()).keep, c.keep);
         assert!(serde_json::from_str::<Config>(r#"{"on":true}"#).unwrap().keep.is_empty());
+    }
+
+    #[test]
+    fn going_to_the_next_row_with_a_problem_comes_round() {
+        let list = pairs(&[("a", "1"), ("a", "2"), ("b", "3"), ("a b", "4")]);
+        let issues = macro_issues(&list);
+        assert_eq!(issues, vec![None, Some(MacroIssue::Dup), None, Some(MacroIssue::Space)]);
+        assert_eq!(next_issue(&issues, None), Some(1));
+        assert_eq!(next_issue(&issues, Some(1)), Some(3));
+        assert_eq!(next_issue(&issues, Some(3)), Some(1));
+        // The list got shorter since, or nothing is wrong any more.
+        assert_eq!(next_issue(&issues, Some(99)), Some(1));
+        assert_eq!(next_issue(&[None, None], Some(0)), None);
+        assert_eq!(next_issue(&[], None), None);
     }
 
     #[test]
