@@ -9150,6 +9150,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Nhân đôi {} dòng đã chọn", "Duplicate {} selected rows"),
             ("Đã sao chép {} ô kèm tiêu đề", "Copied {} cells with headers"),
             ("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", "Table too large: about {} cells, the limit is {} cells."),
+            ("Bảng đã đủ 64 màu", "The palette already has 64 colours"),
+            ("Đưa lại màu {c} vừa bỏ khỏi bảng màu (Ctrl+Z)", "Bring back the colour {c} removed from the palette (Ctrl+Z)"),
         ])
     })
 }
