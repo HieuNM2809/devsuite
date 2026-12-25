@@ -62,6 +62,10 @@ pub mod engine {
         UnitMix,
         /// A unit raised to a power (MB × MB): neither a size nor a duration.
         UnitPower,
+        /// "1,5": a comma where the decimal dot belongs.
+        DecimalComma,
+        /// "1.250.000": dots between the thousands.
+        DotGroups,
         /// Brackets or prefix operators nested deeper than `MAX_DEPTH`.
         TooDeep,
     }
@@ -108,6 +112,8 @@ pub mod engine {
                 Reserved(n) => tf(format!("'{n}' là tên dành sẵn, không gán được")),
                 UnitMix => t("Không trộn được dung lượng với thời gian trong một biểu thức").into(),
                 UnitPower => t("Kết quả không còn là dung lượng hay thời gian (vd. MB × MB)").into(),
+                DecimalComma => t("Dùng dấu chấm cho số lẻ, vd. 1.5").into(),
+                DotGroups => t("Dấu chấm không dùng để nhóm hàng nghìn, viết 1,250,000 hoặc 1250000").into(),
                 TooDeep => tf(format!("Lồng nhau quá sâu: tối đa {MAX_DEPTH} tầng ngoặc")),
             }
         }
@@ -609,13 +615,10 @@ pub mod engine {
         }
     }
 
-    /// "1,250,000 * 2": the commas that group thousands turned into `_`, which the lexer skips (one
-    /// character for one, so error positions stay). Inside a function call a comma separates.
-    fn ungroup(src: &str) -> String {
-        if !src.contains(',') {
-            return src.to_string();
-        }
-        let mut c: Vec<char> = src.chars().collect();
+    /// The words and numbers of `c` outside function calls, each with the commas right inside it.
+    /// Inside a call a comma separates.
+    fn loose_words(c: &[char]) -> Vec<std::ops::Range<usize>> {
+        let mut out = Vec::new();
         // The open brackets: true for those of a call.
         let mut open: Vec<bool> = Vec::new();
         let mut i = 0;
@@ -630,18 +633,75 @@ pub mod engine {
                 i += 1;
                 continue;
             }
-            // A word or a number, with the commas right inside it.
             let start = i;
             while i < c.len() && (c[i].is_alphanumeric() || matches!(c[i], '_' | '.') || (c[i] == ',' && c.get(i + 1).is_some_and(char::is_ascii_digit))) {
                 i += 1;
             }
-            let int = c[start..i].iter().take_while(|x| x.is_ascii_digit() || **x == ',').count();
-            let word: String = c[start..start + int].iter().collect();
-            let mut groups = word.split(',');
-            let head = groups.next().unwrap_or("");
-            let grouped = (1..=3).contains(&head.len()) && !head.starts_with('0') && groups.all(|g| g.len() == 3) && !c[start + int..i].contains(&',');
-            if grouped && !open.contains(&true) {
-                for x in &mut c[start..start + int] {
+            if !open.contains(&true) {
+                out.push(start..i);
+            }
+        }
+        out
+    }
+
+    /// "1,234,567": digits in thousands with `sep` between them.
+    fn grouped(num: &str, sep: char) -> bool {
+        let mut groups = num.split(sep);
+        let head = groups.next().unwrap_or("");
+        num.contains(sep) && (1..=3).contains(&head.len()) && !head.starts_with('0') && groups.all(|g| g.len() == 3) && num.chars().all(|x| x == sep || x.is_ascii_digit())
+    }
+
+    /// The first number written the Vietnamese way ("1,5", "1.234,5", "1.250.000"), which no line
+    /// can hold here, and the line with all of them written with a dot. No such line when another
+    /// number in it can be read two ways ("1,234", "1.234"): that would be a guess.
+    fn comma_style(src: &str) -> Option<(CalcError, Option<String>)> {
+        if !src.contains([',', '.']) {
+            return None;
+        }
+        let c: Vec<char> = src.chars().collect();
+        let (mut first, mut unsure) = (None, false);
+        let (mut out, mut at) = (String::new(), 0);
+        for r in loose_words(&c) {
+            let word: String = c[r.clone()].iter().collect();
+            let (num, rest) = word.split_at(word.find(|x: char| !x.is_ascii_digit() && x != ',' && x != '.').unwrap_or(word.len()));
+            let (int, frac) = num.split_once(',').map_or((num, None), |(i, f)| (i, Some(f)));
+            let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+            let dots = grouped(int, '.');
+            let (kind, mark, fixed) = match frac {
+                Some(f) if !grouped(num, ',') && digits(f) && (dots || digits(int)) && !rest.contains(',') => (ErrKind::DecimalComma, int.len(), format!("{}.{f}", int.replace('.', ""))),
+                None if dots && int.matches('.').count() > 1 && !rest.contains(',') => (ErrKind::DotGroups, int.find('.').unwrap_or(0), int.replace('.', "")),
+                _ => {
+                    unsure |= frac.is_some() || dots || rest.contains(',');
+                    continue;
+                }
+            };
+            first.get_or_insert(CalcError { pos: r.start + mark, kind });
+            out.extend(&c[at..r.start]);
+            out.push_str(&fixed);
+            out.push_str(rest);
+            at = r.end;
+        }
+        out.extend(&c[at..]);
+        first.map(|e| (e, (!unsure).then_some(out)))
+    }
+
+    /// The line `src` with its decimal commas turned into dots, when that is what is wrong with it.
+    pub fn comma_fix(src: &str) -> Option<String> {
+        comma_style(src)?.1
+    }
+
+    /// "1,250,000 * 2": the commas that group thousands turned into `_`, which the lexer skips (one
+    /// character for one, so error positions stay). Inside a function call a comma separates.
+    fn ungroup(src: &str) -> String {
+        if !src.contains(',') {
+            return src.to_string();
+        }
+        let mut c: Vec<char> = src.chars().collect();
+        for r in loose_words(&c) {
+            let int = c[r.clone()].iter().take_while(|x| x.is_ascii_digit() || **x == ',').count();
+            let word: String = c[r.start..r.start + int].iter().collect();
+            if grouped(&word, ',') && !c[r.start + int..r.end].contains(&',') {
+                for x in &mut c[r.start..r.start + int] {
                     if *x == ',' {
                         *x = '_';
                     }
@@ -660,6 +720,9 @@ pub mod engine {
     pub fn eval_vars(src: &str, ans: Option<Val>, vars: &Vars) -> Result<Val, CalcError> {
         if src.trim().is_empty() {
             return err(0, ErrKind::Empty);
+        }
+        if let Some((e, _)) = comma_style(src) {
+            return Err(e);
         }
         let toks = lex(&ungroup(src))?;
         let mut p = Parser { toks: &toks, i: 0, ans, vars, depth: 0, pct: None };
@@ -1877,6 +1940,10 @@ pub mod engine {
             e.pos += off;
             e
         };
+        // Before the units are rewritten: "1,5 MB" would come out as "1,(5 * …)".
+        if let Some((e, _)) = comma_style(&rhs) {
+            return Err(shift(e));
+        }
         match unit_rewrite(&rhs).map_err(shift)? {
             None => eval_vars(&rhs, ans, vars).map(|v| (name, v, None)).map_err(shift),
             Some(u) => {
@@ -2392,6 +2459,28 @@ pub mod engine {
             assert_eq!(e("1,234 +").0, 7);
             assert_eq!(run_units("1,500 MB", None, &Vars::new()).unwrap().1.as_f64(), 1.5e9);
             assert_eq!(ungroup("x1,234 + é,1"), "x1,234 + é,1");
+        }
+
+        #[test]
+        fn a_decimal_comma_is_explained_and_can_be_fixed() {
+            let fix = |s: &str| comma_fix(s).unwrap_or_default();
+            let at = |s: &str| run_units(s, None, &Vars::new()).map(|_| ()).unwrap_err();
+            assert_eq!(at("1,5 + 2"), CalcError { pos: 1, kind: ErrKind::DecimalComma });
+            assert_eq!(at("x = 2 * 0,125"), CalcError { pos: 9, kind: ErrKind::DecimalComma });
+            assert_eq!(at("1,5 MB"), CalcError { pos: 1, kind: ErrKind::DecimalComma });
+            assert_eq!(at("1.250.000 * 2"), CalcError { pos: 1, kind: ErrKind::DotGroups });
+            assert_eq!(eval("(1,5 + 2)", None), Err(CalcError { pos: 2, kind: ErrKind::DecimalComma }));
+            for (s, want) in [("1,5 + 2", "1.5 + 2"), ("x = 0,125MB", "x = 0.125MB"), ("1.234,5 - 1.250.000", "1234.5 - 1250000"), ("1234,567e3 + max(1,2)", "1234.567e3 + max(1,2)"), ("é + 1,5", "é + 1.5")] {
+                assert_eq!(fix(s), want, "{s}");
+            }
+            // Another number that can be read two ways: explained, not guessed.
+            for s in ["1,234 + 2,5", "1.234 + 2,5", "1,234.5 + 2,5"] {
+                assert_eq!((fix(s).as_str(), at(s).kind), ("", ErrKind::DecimalComma), "{s}");
+            }
+            // Fine as they are, or wrong for another reason.
+            for s in ["1,234 * 2", "1.234 * 2", "max(1,5)", "1.5 + 2", "1,2,3", "0x1,5", ""] {
+                assert_eq!(comma_style(s), None, "{s}");
+            }
         }
 
         #[test]
@@ -3875,6 +3964,17 @@ impl State {
                     });
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(error_job(&self.input, e.pos, p)).wrap());
+                    if let Some(fixed) = engine::comma_fix(&self.input) {
+                        ui.add_space(4.0);
+                        let text = tf(format!("Sửa thành {fixed}"));
+                        let shown = kit::elide(ui, &text, ui.available_width() - 60.0, 13.0);
+                        let r = kit::btn(ui, p, "check", &shown);
+                        let r = if shown == text { r } else { r.on_hover_text(&fixed) };
+                        if r.clicked() {
+                            self.input = fixed;
+                            self.focus_input = true;
+                        }
+                    }
                 }
                 Some(Ok(v)) => self.values_ui(ui, p, v),
             }
@@ -3930,7 +4030,11 @@ impl State {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            caption(ui, p, t("Hiển thị"));
+            // Too narrow for both: the choices alone, not the word on a line of its own.
+            let need = text_w(ui, t("Hiển thị"), egui::FontId::proportional(11.5)) + ui.spacing().item_spacing.x + seg_w(ui, &[t("Không nhóm"), "1,234.5", "1.234,5", "1 234.5"]);
+            if ui.available_width() >= need {
+                caption(ui, p, t("Hiển thị"));
+            }
             let mut sep = self.s.sep;
             if kit::seg(ui, p, &mut sep, &[(engine::Sep::None, t("Không nhóm")), (engine::Sep::Comma, "1,234.5"), (engine::Sep::Dot, "1.234,5"), (engine::Sep::Space, "1 234.5")]) {
                 self.s.sep = sep;

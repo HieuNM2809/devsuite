@@ -704,6 +704,7 @@ impl State {
         // A pasted column of timestamps: the one-line field joins its lines with spaces.
         let text = self.input.clone();
         let list = instant_list(&text, now, zone);
+        let bad = list.iter().filter(|x| x.1.is_none()).count();
         card(ui, p, |ui| {
             head(ui, p, t("Chuyển đổi"), |_| {});
             if input_row(ui, p, &mut self.input, t("Số Unix, ISO 8601, RFC 2822 hoặc 2024-05-01 10:00")) {
@@ -723,12 +724,16 @@ impl State {
                         }
                     }
                 });
+                ui.label(RichText::new(t("Dán cả một cột cũng được: mỗi thời điểm thành một dòng kết quả.")).size(12.0).color(p.fg3));
                 return;
             }
             if !list.is_empty() {
                 // The units are detected per line; one picked for an earlier number must not stay hidden.
                 self.unit = None;
-                status(ui, "ok", kit::ok_text(p), &tf(format!("Đã nhận dạng: {} thời điểm", list.len())));
+                status(ui, "ok", kit::ok_text(p), &tf(format!("Đã nhận dạng: {} thời điểm", list.len() - bad)));
+                if bad > 0 {
+                    ui.label(RichText::new(tf(format!("{} mục không đọc được", bad))).size(12.5).color(kit::bad_text(p)));
+                }
                 if list.len() == LIST_MAX {
                     ui.label(RichText::new(tf(format!("Chỉ đọc {LIST_MAX} thời điểm đầu tiên"))).size(12.0).color(p.fg3));
                 }
@@ -790,35 +795,43 @@ impl State {
     }
 
     /// Several pasted timestamps: each one, its time in the chosen zone and the time since the one
-    /// before it (what a log's column of Unix times is pasted for).
-    fn list_card(&self, ui: &mut egui::Ui, p: &Palette, en: bool, list: &[(&str, DateTime<Utc>)]) {
+    /// before it (what a log's column of Unix times is pasted for). One that cannot be read keeps
+    /// its place, so the copied column still fits beside the pasted one.
+    fn list_card(&self, ui: &mut egui::Ui, p: &Palette, en: bool, list: &[(&str, Option<DateTime<Utc>>)]) {
         let zone = self.s.zone;
+        let iso = |d: DateTime<Utc>| in_zone(d, zone).to_rfc3339_opts(SecondsFormat::AutoSi, false);
         card(ui, p, |ui| {
             head(ui, p, t("Kết quả"), |ui| {
                 if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
                     // Tab-separated, so it pastes into a spreadsheet as two columns.
-                    let all = list.iter().map(|(src, d)| format!("{src}\t{}", in_zone(*d, zone).to_rfc3339_opts(SecondsFormat::AutoSi, false))).collect::<Vec<_>>().join("\n");
+                    let all = list.iter().map(|(src, d)| format!("{src}\t{}", d.map_or(String::new(), iso))).collect::<Vec<_>>().join("\n");
                     copy(ui.ctx(), &all);
                 }
             });
-            ui.label(RichText::new(tf(format!("Theo {}", zone_label(zone)))).size(11.5).color(p.fg3));
+            ui.label(RichText::new(zone_label(zone)).size(11.5).color(p.fg3));
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("tb-time-list").max_height(420.0).auto_shrink([false, true]).show_rows(ui, 26.0, list.len(), |ui, range| {
                 for i in range {
                     let (src, d) = list[i];
-                    let z = in_zone(d, zone);
                     row(ui, p, 26.0, |ui| {
                         let w = ui.available_width() - 40.0;
                         let narrow = w < 560.0;
                         cell(ui, if narrow { w * 0.38 } else { (w * 0.3).min(300.0) }, RichText::new(src).monospace().color(p.fg2));
+                        let Some(d) = d else {
+                            let rest = (ui.available_width() - COPY_W).max(40.0);
+                            cell(ui, rest, RichText::new(t("không đọc được")).size(12.5).color(kit::bad_text(p)));
+                            return;
+                        };
+                        let z = in_zone(d, zone);
                         let rest = ui.available_width() - COPY_W;
                         cell(ui, if narrow { rest } else { (rest - 150.0).min(340.0) }.max(40.0), RichText::new(human(&z, en)).monospace().color(p.fg));
                         if !narrow {
-                            let gap = if i > 0 { signed_span((d - list[i - 1].1).num_milliseconds()) } else { String::new() };
+                            let before = list[..i].iter().rev().find_map(|x| x.1);
+                            let gap = before.map_or(String::new(), |b| signed_span((d - b).num_milliseconds()));
                             let rest = (ui.available_width() - COPY_W).max(40.0);
                             cell(ui, rest, RichText::new(gap).monospace().size(12.0).color(p.fg3));
                         }
-                        copy_btn(ui, p, &z.to_rfc3339_opts(SecondsFormat::AutoSi, false));
+                        copy_btn(ui, p, &iso(d));
                     });
                 }
             });
@@ -2413,25 +2426,66 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
 /// The most timestamps read from one pasted list.
 const LIST_MAX: usize = 1000;
 
-/// Several timestamps in one input, separated by spaces, commas or semicolons: Unix numbers, ISO
-/// 8601 with a "T" and ids, which hold no space themselves. Empty unless there are two or more
-/// (at most [`LIST_MAX`] are read) and every one is readable.
-pub fn instant_list(s: &str, now: DateTime<Utc>, zone: Zone) -> Vec<(&str, DateTime<Utc>)> {
+/// How many of the words at the start of `w` (ranges in `s`) make one timestamp: "2024-05-01
+/// 10:00:00", with milliseconds after a comma and an offset or UTC, holds spaces; all else is one word.
+fn moment_words(s: &str, w: &[(usize, usize)]) -> usize {
+    let word = |k: usize| w.get(k).map_or("", |r| s[r.0..r.1].trim_matches(|c: char| matches!(c, '"' | '\'' | '`')));
+    let gap = |k: usize| w.get(k).map_or("", |r| &s[w[k - 1].1..r.0]);
+    let blank = |k: usize| !gap(k).is_empty() && gap(k).trim().is_empty();
+    let digits = |x: &str| x.bytes().filter(u8::is_ascii_digit).count();
+    let date = word(0).len() == 10 && digits(word(0)) == 8 && word(0).contains(['-', '/']);
+    if !(date && blank(1) && word(1).starts_with(|c: char| c.is_ascii_digit()) && word(1).contains(':')) {
+        return 1;
+    }
+    let mut n = 2;
+    if gap(n) == "," && word(n).len() == 3 && digits(word(n)) == 3 {
+        n += 1;
+    }
+    let z = word(n);
+    let offset = z.starts_with(['+', '-']) && digits(z) == 4 && matches!(z.len(), 5 | 6);
+    if blank(n) && (offset || matches!(z, "UTC" | "GMT")) {
+        n += 1;
+    }
+    n
+}
+
+/// Several timestamps in one input, separated by spaces, commas or semicolons, each with its
+/// moment (None: unreadable, such as a NULL or the column's name). Empty unless two or more, and
+/// more than half of them, can be read; at most [`LIST_MAX`] are taken.
+pub fn instant_list(s: &str, now: DateTime<Utc>, zone: Zone) -> Vec<(&str, Option<DateTime<Utc>>)> {
     // Cheap and sure first: one timestamp with spaces in it is not a list.
     if !s.trim().contains([' ', '\t', '\n', ',', ';']) || parse_instant(s, now, zone).is_ok() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']')).map(unquote).filter(|x| !x.is_empty()).take(LIST_MAX) {
-        // An id (24 characters or more) may hold few digits; else a short number is a piece of a date ("1 May 2024"), not a moment.
-        let digits = tok.bytes().filter(u8::is_ascii_digit).count();
-        let whole = tok.len() >= 24 || digits >= 8 && (is_bare_number(tok) || tok.contains('T'));
-        match parse_instant(tok, now, zone) {
-            Ok((d, _)) if whole => out.push((tok, d)),
-            _ => return Vec::new(),
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (i, c) in s.char_indices().chain([(s.len(), ' ')]) {
+        if !(c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']')) {
+            start = start.or(Some(i));
+        } else if let Some(a) = start.take() {
+            words.push((a, i));
+        }
+        // A timestamp has four words at most.
+        if words.len() >= 4 * LIST_MAX {
+            break;
         }
     }
-    if out.len() < 2 { Vec::new() } else { out }
+    let mut i = 0;
+    while i < words.len() && out.len() < LIST_MAX {
+        let n = moment_words(s, &words[i..]);
+        let tok = unquote(&s[words[i].0..words[i + n - 1].1]);
+        i += n;
+        if tok.is_empty() {
+            continue;
+        }
+        // An id (24 characters or more) may hold few digits; else a short number is a piece of a date ("1 May 2024"), not a moment.
+        let digits = tok.bytes().filter(u8::is_ascii_digit).count();
+        let whole = tok.len() >= 24 || digits >= 8;
+        out.push((tok, if whole { parse_instant(tok, now, zone).ok().map(|x| x.0) } else { None }));
+    }
+    let good = out.iter().filter(|x| x.1.is_some()).count();
+    if good < 2 || good * 2 <= out.len() { Vec::new() } else { out }
 }
 
 /// "+5m 3s", "−2h", "0s": the time since the line before.
@@ -5306,7 +5360,7 @@ mod tests {
 
     #[test]
     fn a_pasted_column_is_a_list() {
-        let list = |s: &str| instant_list(s, now(), Zone::Utc).iter().map(|x| x.1.timestamp()).collect::<Vec<_>>();
+        let list = |s: &str| instant_list(s, now(), Zone::Utc).iter().map(|x| x.1.map_or(-1, |d| d.timestamp())).collect::<Vec<_>>();
         assert_eq!(list("1700000000 1700000060"), [1_700_000_000, 1_700_000_060]);
         assert_eq!(list("[1700000000, 1700000060]"), [1_700_000_000, 1_700_000_060]);
         assert_eq!(list("\"2024-05-01T10:00:00Z\", 1700000000123,"), [1_714_557_600, 1_700_000_000]);
@@ -5317,6 +5371,13 @@ mod tests {
         assert!(list("1700000000").is_empty() && list("1700000000,").is_empty());
         assert!(list("1 May 2024").is_empty() && list("2024-05-01 10:00").is_empty());
         assert!(list("1700000000 xin chào").is_empty() && list("12 34").is_empty());
+        // What a database or a log writes holds spaces; an unreadable line keeps its place.
+        assert_eq!(list("2024-05-01 10:00:00 2024-05-01 10:00:05"), [1_714_557_600, 1_714_557_605]);
+        assert_eq!(list("\"2024-05-01 10:00:00\", \"2024-05-01 17:00:00 +0700\""), [1_714_557_600, 1_714_557_600]);
+        assert_eq!(list("2024-05-01 10:00:00,123  2024-05-01 10:00:05 UTC 1714557606"), [1_714_557_600, 1_714_557_605, 1_714_557_606]);
+        assert_eq!(list("2024-05-01 2024-05-02"), [1_714_521_600, 1_714_608_000]);
+        assert_eq!(list("created_at 1700000000 NULL 1700000060 1700000061"), [-1, 1_700_000_000, -1, 1_700_000_060, 1_700_000_061]);
+        assert!(list("một hai 1700000000 1700000060").is_empty());
         assert_eq!(signed_span(303_000), "+5m 3s");
         assert_eq!(signed_span(-7_200_000), "−2h");
         assert_eq!(signed_span(0), "0s");

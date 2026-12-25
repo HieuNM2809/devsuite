@@ -1939,6 +1939,9 @@ impl State {
                         }
                         if k > 0 && kit::icon_btn(ui, p, "arrow-up", t("Đưa lên trên")).clicked() {
                             act = Some(Act::Up(k));
+                        } else if k == 0 && n > 1 {
+                            // The arrow's place, so the category names line up.
+                            ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
                         }
                         // Only in the room left: in the narrow layout the full name painted over
                         // the result.
@@ -1970,7 +1973,7 @@ impl State {
                         ui.label(RichText::new(to_sym).monospace().size(13.0).color(p.fg2));
                         // Too little room left for the buttons (narrow layout): they go on a line
                         // of their own instead of painting past the right edge.
-                        let need = (if k > 0 { 5.0 } else { 4.0 }) * (24.0 + ui.spacing().item_spacing.x);
+                        let need = (if n > 1 { 5.0 } else { 4.0 }) * (24.0 + ui.spacing().item_spacing.x);
                         let room = ui.available_width() >= need;
                         if room {
                             buttons(ui);
