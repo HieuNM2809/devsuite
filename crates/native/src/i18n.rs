@@ -9318,6 +9318,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tệp lớn ({:.1} MB): chỉ nạp và soi 1 MB đầu.", "Large file ({:.1} MB): only the first 1 MB is loaded and inspected."),
             ("Token quá dài ({}): chỉ đọc được token tối đa 1 MB.", "The token is too long ({}): tokens up to 1 MB can be read."),
             ("Nội dung dán quá dài ({}): ô này nhận tối đa 64 KB", "The pasted text is too long ({}): this box takes at most 64 KB"),
+            ("Shift+nhấp tiêu đề cột   Sắp xếp thêm theo cột đó", "Shift+click a column header   Sort by that column too"),
+            ("Sắp xếp thêm theo cột này  (Shift+nhấp)", "Also sort by this column  (Shift+click)"),
+            ("File .gz giải nén ra quá {} MB: hãy tự giải nén rồi mở file đó", "The .gz file unpacks to more than {} MB: unpack it yourself, then open that file"),
+            ("Cặp đã so sánh gần đây", "Recently compared pairs"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())
