@@ -1353,6 +1353,8 @@ pub struct State {
     /// The palette was deleted after the swatches (Ctrl+Z undoes the newest first).
     undo_pal_last: bool,
     dropper: Option<Dropper>,
+    /// The colours picked from the screen or pasted, newest first (this session only).
+    recent: Vec<Rgba>,
     /// When something worth saving last changed (saved ~0.8 s later).
     dirty: Option<Instant>,
     /// (fg, bg) → nearest colours passing 4.5:1 and 7:1.
@@ -1384,6 +1386,16 @@ pub struct State {
     import_text: String,
     /// The text last scanned and the colours found (a big paste is not scanned every frame).
     import_cache: Option<(String, Vec<Rgba>)>,
+}
+
+/// How many picked or pasted colours are remembered.
+const MAX_RECENT: usize = 12;
+
+/// Puts `c` first among the recent colours; one already there moves up instead of standing twice.
+fn push_recent(list: &mut Vec<Rgba>, c: Rgba) {
+    list.retain(|x| x.to_u8() != c.to_u8());
+    list.insert(0, c);
+    list.truncate(MAX_RECENT);
 }
 
 /// What the export card turns into code.
@@ -1496,6 +1508,7 @@ impl Default for State {
             pal_rename: None,
             undo_pal_last: false,
             dropper: None,
+            recent: if shot_show("recent") { ["#1e90ff", "#ff6347", "#2e8b57", "#ffd700"].iter().filter_map(|s| parse(s)).collect() } else { Vec::new() },
             dirty: None,
             suggest_cache: None,
             palettes,
@@ -1913,6 +1926,7 @@ impl State {
             Some(s) => {
                 let c = Rgba::from_u8(s.rgb[0], s.rgb[1], s.rgb[2], 255);
                 self.set_color(c);
+                push_recent(&mut self.recent, c);
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lấy màu {} tại ({}, {})", fmt_hex(c), s.x, s.y)));
             }
             None => kit::toast(ctx, kit::Kind::Error, t("Không đọc được điểm ảnh dưới con trỏ")),
@@ -2022,6 +2036,7 @@ impl State {
         if let Some(s) = pasted {
             if let Some(c) = parse(&s) {
                 self.set_color(c);
+                push_recent(&mut self.recent, c);
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dán màu {}", fmt_hex(c))));
             } else {
                 let found = extract_colors(&s, MAX_SWATCHES);
@@ -2029,6 +2044,7 @@ impl State {
                     0 => kit::toast(ctx, kit::Kind::Info, t("Bộ nhớ tạm không có mã màu")),
                     1 => {
                         self.set_color(found[0]);
+                        push_recent(&mut self.recent, found[0]);
                         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dán màu {}", fmt_hex(found[0]))));
                     }
                     n => {
@@ -2144,6 +2160,9 @@ impl State {
                         self.set_color(c);
                         // Keep what the user typed while they type.
                         self.input = text;
+                        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+                            push_recent(&mut self.recent, c);
+                        }
                     } else {
                         // The start of a colour name is not an error yet: the names are offered.
                         self.input_bad = name_matches(&self.input, 1).is_empty();
@@ -2275,6 +2294,21 @@ impl State {
             self.hsva = v;
             self.picked();
         }
+        if !self.recent.is_empty() {
+            ui.add_space(6.0);
+            ui.label(small(t("Vừa hút hoặc dán"), p));
+            let mut load = None;
+            swatch_row(ui, 18.0, 5.0, |ui| {
+                for c in &self.recent {
+                    if swatch(ui, p, *c, 18.0).on_hover_text(tf(format!("{} — bấm để chọn", fmt_hex(*c)))).clicked() {
+                        load = Some(*c);
+                    }
+                }
+            });
+            if let Some(c) = load {
+                self.set_color(c);
+            }
+        }
     }
 
     fn formats(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2298,24 +2332,28 @@ impl State {
         rows.push(("Flutter", fmt_flutter(c)));
         rows.push(("GLSL", fmt_glsl(c)));
         // Two columns when the longest of these fits half the card.
-        if ui.available_width() >= 700.0 {
+        let full = ui.available_width();
+        // The last row ends where the copy buttons above it end.
+        let mut last = full.min(560.0);
+        if full >= 700.0 {
+            last = full.min((full + ui.spacing().item_spacing.x) / 2.0 + 440.0);
             let half = rows.len().div_ceil(2);
             let (left, right) = rows.split_at(half);
             ui.columns(2, |cols| {
-                Self::format_rows(&mut cols[0], p, left);
-                Self::format_rows(&mut cols[1], p, right);
+                Self::format_rows(&mut cols[0], p, left, 440.0);
+                Self::format_rows(&mut cols[1], p, right, 440.0);
             });
         } else {
-            Self::format_rows(ui, p, &rows);
+            Self::format_rows(ui, p, &rows, last);
         }
         // Twice as long as the others: a row of its own.
-        Self::format_rows(ui, p, &[("SwiftUI", fmt_swiftui(c))]);
+        Self::format_rows(ui, p, &[("SwiftUI", fmt_swiftui(c))], last);
     }
 
-    fn format_rows(ui: &mut egui::Ui, p: &Palette, rows: &[(&str, String)]) {
+    fn format_rows(ui: &mut egui::Ui, p: &Palette, rows: &[(&str, String)], max: f32) {
         // The copy button stays near its value: across a wide card it was a screen away. Each row
         // gets the width itself: the card's minimum width overrules set_max_width.
-        let w = ui.available_width().min(if rows.len() == 1 { 560.0 } else { 440.0 });
+        let w = ui.available_width().min(max);
         for (label, value) in rows {
             let label = *label;
             ui.allocate_ui_with_layout(vec2(w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3830,6 +3868,18 @@ mod tests {
         assert_eq!(u, PalUndo::Colour(1, 1, "#ffffffff".into()));
         assert!(u.fits(&[pal(1), pal(2)]));
         assert!(!u.fits(&[pal(1), pal(MAX_SWATCHES)]) && !u.fits(&[pal(1)]));
+    }
+
+    #[test]
+    fn recent_colours_are_newest_first_and_never_twice() {
+        let mut l = Vec::new();
+        for i in 0..15 {
+            push_recent(&mut l, rgb(i, 0, 0));
+        }
+        assert_eq!(l.len(), MAX_RECENT);
+        assert_eq!((l[0].to_u8(), l[11].to_u8()), ([14, 0, 0, 255], [3, 0, 0, 255]));
+        push_recent(&mut l, rgb(3, 0, 0));
+        assert_eq!((l.len(), l[0].to_u8(), l[11].to_u8()), (MAX_RECENT, [3, 0, 0, 255], [4, 0, 0, 255]));
     }
 
     #[test]

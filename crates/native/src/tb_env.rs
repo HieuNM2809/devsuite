@@ -692,9 +692,18 @@ pub enum ImportKind {
     New,
     /// Holds the value stored now.
     Change(String),
+    /// Removes the variable; holds the value stored now. Never made by a .env file.
+    Delete(String),
     Same,
     /// Not written, with the reason.
     Skip(&'static str),
+}
+
+impl ImportKind {
+    /// Whether the registry is changed by such a row.
+    fn writes(&self) -> bool {
+        matches!(self, ImportKind::New | ImportKind::Change(_) | ImportKind::Delete(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -764,13 +773,50 @@ pub fn risky_var(name: &str) -> bool {
 
 /// Whether an import row starts ticked: it would write something, and its name is not risky.
 pub fn import_default_pick(r: &ImportRow) -> bool {
-    matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && !risky_var(&r.name)
+    r.kind.writes() && !risky_var(&r.name)
+}
+
+/// The change of one user variable, for the same review as an import. `value` None: delete it;
+/// `add`: a new one, which must not exist yet. The Err is a message id.
+pub fn var_change(current: &[RegVal], name: &str, value: Option<&str>, add: bool) -> Result<ImportRow, &'static str> {
+    let name = name.trim();
+    let was = current.iter().find(|v| v.name.eq_ignore_ascii_case(name));
+    if MERGED_VARS.contains(&name.to_uppercase().as_str()) {
+        return Err("PATH chỉ sửa bằng trình sửa PATH");
+    }
+    let Some(value) = value else {
+        let w = was.ok_or("Biến không còn trong registry. Đọc lại (F5).")?;
+        return Ok(ImportRow { name: w.name.clone(), value: String::new(), kind: ImportKind::Delete(w.value.clone()), expand: w.expand });
+    };
+    if add && was.is_some() {
+        return Err("Đã có biến tên này. Đóng ô này rồi sửa biến đó.");
+    }
+    if was.is_none() && !dotenv_name_ok(name) {
+        return Err("Tên biến không hợp lệ");
+    }
+    if value.is_empty() {
+        return Err("Giá trị trống. Muốn bỏ biến thì dùng Xoá.");
+    }
+    if value.contains('\0') {
+        return Err("Giá trị chứa ký tự NUL");
+    }
+    // A REG_EXPAND_SZ stays one, also when its last `%NAME%` went.
+    let expand = was.is_some_and(|w| w.expand) || expand_env(value, |_| Some(String::new())) != value;
+    let kind = match was {
+        Some(w) if w.value == value => ImportKind::Same,
+        Some(w) => ImportKind::Change(w.value.clone()),
+        None => ImportKind::New,
+    };
+    Ok(ImportRow { name: was.map_or(name, |w| w.name.as_str()).to_string(), value: value.to_string(), kind, expand })
 }
 
 /// File names of the .env import backups start with this.
 const IMPORT_BACKUP_PREFIX: &str = "native-env-user-backup-";
 /// How many import backups are kept.
 const IMPORT_BACKUPS_KEPT: usize = 5;
+/// The same for changes of one variable, apart so that small edits do not push out an import's.
+const VAR_BACKUP_PREFIX: &str = "native-env-var-backup-";
+const VAR_BACKUPS_KEPT: usize = 20;
 
 /// The backup an import writes before it changes anything: only the rows it is about to write,
 /// with the value each has now (`now`: the user's variables). A row that is new gets a comment
@@ -779,9 +825,18 @@ const IMPORT_BACKUPS_KEPT: usize = 5;
 pub fn import_backup_text(now: &[RegVal], rows: &[ImportRow], stamp: &str) -> String {
     let mut out = format!("# HKCU\\Environment ({stamp}): the values before the import\n");
     let mut pairs: Vec<(&str, &str)> = Vec::new();
-    for r in rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_))) {
+    for r in rows.iter().filter(|r| r.kind.writes()) {
         match now.iter().find(|v| v.name.eq_ignore_ascii_case(&r.name)) {
-            Some(v) => pairs.push((v.name.as_str(), v.value.as_str())),
+            Some(v) => {
+                if v.expand {
+                    out.push_str(&format!("# {} is REG_EXPAND_SZ\n", v.name.replace(['\r', '\n'], " ")));
+                }
+                if !dotenv_name_ok(&v.name) {
+                    // No .env line can carry this name: kept as JSON.
+                    out.push_str(&format!("# {}\n", env_json(&[(v.name.as_str(), v.value.as_str())]).replace(['\r', '\n'], " ")));
+                }
+                pairs.push((v.name.as_str(), v.value.as_str()));
+            }
             None => out.push_str(&format!("# {} was not set\n", r.name.replace(['\r', '\n'], " "))),
         }
     }
@@ -974,7 +1029,7 @@ pub fn decode_text(b: &[u8]) -> (String, bool) {
 /// For a file that was not all readable text: the rows that hold U+FFFD would write damaged text
 /// to the registry, so they are skipped. The other rows are fine.
 pub fn skip_undecoded(rows: &mut [ImportRow]) {
-    for r in rows.iter_mut().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_))) {
+    for r in rows.iter_mut().filter(|r| r.kind.writes()) {
         if r.name.contains('\u{FFFD}') || r.value.contains('\u{FFFD}') {
             r.kind = ImportKind::Skip("Có ký tự không đọc được: lưu file dạng UTF-8 rồi nhập lại");
         }
@@ -1255,6 +1310,7 @@ mod reg {
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn RegSetValueExW(key: Hkey, name: *const u16, reserved: u32, ty: u32, data: *const u8, len: u32) -> i32;
+        fn RegDeleteValueW(key: Hkey, name: *const u16) -> i32;
     }
 
     #[link(name = "user32")]
@@ -1269,8 +1325,17 @@ mod reg {
     }
 
     /// Sets HKCU\Environment\<name>. Only called after the user confirmed a reviewed change
-    /// (the PATH editor or a .env import); never from tests.
+    /// (the PATH editor, a .env import or one variable); never from tests.
     pub fn write_user_value(name: &str, value: &str, expand: bool) -> Result<(), String> {
+        set_user_value(name, Some((value, expand)))
+    }
+
+    /// Deletes HKCU\Environment\<name>, under the same rule.
+    pub fn delete_user_value(name: &str) -> Result<(), String> {
+        set_user_value(name, None)
+    }
+
+    fn set_user_value(name: &str, value: Option<(&str, bool)>) -> Result<(), String> {
         if cfg!(test) {
             return Err("tests never write the registry".into());
         }
@@ -1282,9 +1347,15 @@ mod reg {
             return Err(std::io::Error::from_raw_os_error(rc).to_string());
         }
         let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-        let data: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: the buffers live across the call and the length is in bytes, NUL included.
-        let rc = unsafe { RegSetValueExW(key, name.as_ptr(), 0, if expand { REG_EXPAND_SZ } else { REG_SZ }, data.as_ptr() as *const u8, (data.len() * 2) as u32) };
+        let rc = match value {
+            Some((value, expand)) => {
+                let data: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+                // SAFETY: the buffers live across the call and the length is in bytes, NUL included.
+                unsafe { RegSetValueExW(key, name.as_ptr(), 0, if expand { REG_EXPAND_SZ } else { REG_SZ }, data.as_ptr() as *const u8, (data.len() * 2) as u32) }
+            }
+            // SAFETY: `name` is NUL-terminated and the key is open.
+            None => unsafe { RegDeleteValueW(key, name.as_ptr()) },
+        };
         // SAFETY: `key` was opened above.
         unsafe { RegCloseKey(key) };
         if rc != ERROR_SUCCESS {
@@ -1387,13 +1458,13 @@ fn read_user_vars() -> Result<Vec<RegVal>, String> {
     }
 }
 
-/// Writes the confirmed rows of a .env import: checks every value it changes is still what the
+/// Writes the confirmed rows of a .env import, or the change of one variable (`one`): checks every value it changes is still what the
 /// review showed, keeps the old values of those rows in a backup .env file (the newest five are
 /// kept), writes, and tells running
 /// programs. Gives the backup file's path. Never in a screenshot run, never from the tests.
 /// On failure: the message and how many variables were already written (a write can fail midway,
 /// after some rows went in; those are then told to running programs too).
-fn apply_import(rows: &[ImportRow]) -> Result<PathBuf, (String, usize)> {
+fn apply_import(rows: &[ImportRow], one: bool) -> Result<PathBuf, (String, usize)> {
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || cfg!(test) {
         return Err((t("Không ghi trong chế độ chụp màn hình.").to_string(), 0));
     }
@@ -1402,7 +1473,7 @@ fn apply_import(rows: &[ImportRow]) -> Result<PathBuf, (String, usize)> {
         let cur = now.iter().find(|v| v.name.eq_ignore_ascii_case(&r.name)).map(|v| v.value.as_str());
         let expected = match &r.kind {
             ImportKind::New => None,
-            ImportKind::Change(old) => Some(old.as_str()),
+            ImportKind::Change(old) | ImportKind::Delete(old) => Some(old.as_str()),
             _ => continue,
         };
         if cur != expected {
@@ -1411,15 +1482,19 @@ fn apply_import(rows: &[ImportRow]) -> Result<PathBuf, (String, usize)> {
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let data = devsuite_server::default_data_dir();
-    let backup = data.join(format!("{IMPORT_BACKUP_PREFIX}{stamp}.env"));
+    let (prefix, keep) = if one { (VAR_BACKUP_PREFIX, VAR_BACKUPS_KEPT) } else { (IMPORT_BACKUP_PREFIX, IMPORT_BACKUPS_KEPT) };
+    let backup = data.join(format!("{prefix}{stamp}.env"));
     crate::theme::write_atomic(&backup, &import_backup_text(&now, rows, &stamp)).map_err(|e| (e, 0))?;
     // Keep only the newest few (older ones held every variable, secrets included).
-    prune_backups(&data, IMPORT_BACKUP_PREFIX, ".env", IMPORT_BACKUPS_KEPT);
+    prune_backups(&data, prefix, ".env", keep);
     #[cfg(windows)]
     {
         let mut written = 0;
-        for r in rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_))) {
-            if let Err(e) = reg::write_user_value(&r.name, &r.value, r.expand) {
+        for r in rows.iter().filter(|r| r.kind.writes()) {
+            // The type stored now counts too: it may have become REG_EXPAND_SZ since the review.
+            let expand = r.expand || now.iter().any(|v| v.expand && v.name.eq_ignore_ascii_case(&r.name));
+            let res = if matches!(r.kind, ImportKind::Delete(_)) { reg::delete_user_value(&r.name) } else { reg::write_user_value(&r.name, &r.value, expand) };
+            if let Err(e) = res {
                 if written > 0 {
                     std::thread::spawn(reg::broadcast_env_change);
                 }
@@ -1796,6 +1871,7 @@ pub struct State {
     path_view: PathView,
     export_dlg: Option<ExportDlg>,
     import_dlg: Option<ImportDlg>,
+    var_dlg: Option<VarDlg>,
     /// The variable that was right-clicked: egui ties an open menu to the row's place in the list,
     /// which another read (F5) can give to another variable.
     menu_var: Option<VarRow>,
@@ -1814,7 +1890,20 @@ struct ExportDlg {
     secrets: bool,
 }
 
-/// A .env import being reviewed. Nothing is written until "Ghi" is pressed.
+/// The form of one user variable: a new one, or the one to change. It hands over to the review of
+/// an import (ImportDlg), which writes, and waits behind it.
+struct VarDlg {
+    add: bool,
+    name: String,
+    value: String,
+    /// The value when the form opened.
+    was: String,
+    reveal: bool,
+    focus: bool,
+    err: Option<String>,
+}
+
+/// A .env import, or the change of one variable, being reviewed. Nothing is written until "Ghi" is pressed.
 struct ImportDlg {
     file: String,
     rows: Vec<ImportRow>,
@@ -1826,6 +1915,8 @@ struct ImportDlg {
     reveal: bool,
     err: Option<String>,
     done: bool,
+    /// The only row is a change made by hand, not read from a file.
+    one: bool,
 }
 
 impl ImportDlg {
@@ -1837,8 +1928,12 @@ impl ImportDlg {
         }
         let unsure = |r: &ImportRow| doubt.contains(&r.name.to_uppercase());
         let pick = rows.iter().map(|r| import_default_pick(r) && !unsure(r)).collect();
-        let doubtful = rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && unsure(r)).count();
-        ImportDlg { file, rows, pick, bad, doubtful, reveal: false, err: None, done: false }
+        let doubtful = rows.iter().filter(|r| r.kind.writes() && unsure(r)).count();
+        ImportDlg { file, rows, pick, bad, doubtful, reveal: false, err: None, done: false, one: false }
+    }
+
+    fn one(row: ImportRow, reveal: bool) -> Self {
+        ImportDlg { file: format!("HKCU\\{USER_KEY}"), rows: vec![row], pick: vec![true], bad: Vec::new(), doubtful: 0, reveal, err: None, done: false, one: true }
     }
 }
 
@@ -2104,7 +2199,7 @@ fn open_env_dialog(ctx: &egui::Context) {
 
 impl State {
     /// Opens the made-up machine on the state a screenshot asked for: vars, open, stale, path,
-    /// syspath, edit, leave, review, which, tools, export or import.
+    /// syspath, edit, leave, review, which, tools, export, import, varedit, varadd, varreview or vardelete.
     fn open_demo(&mut self, ctx: &egui::Context, name: &str) {
         // A fixed time: two shots of the same state are the same picture.
         let snap = Arc::new(Snapshot { at: "09:41:00".to_string(), took_ms: 12, ..load() });
@@ -2139,6 +2234,10 @@ impl State {
             }
             "tools" => self.tab = Tab::Tools,
             "export" => self.export_dlg = read_user_vars().ok().map(|vars| ExportDlg { vars, secrets: false }),
+            "varedit" => self.open_var(ctx, "TEMP", false),
+            "varadd" => self.var_dlg = Some(VarDlg { add: true, name: "DEMO_TOKEN".to_string(), value: "made-up".to_string(), was: String::new(), reveal: false, focus: true, err: None }),
+            "varreview" => self.review_var(ctx, "ANDROID_HOME", Some(r"D:\Android\Sdk"), false, false),
+            "vardelete" => self.review_var(ctx, "NODE_OPTIONS", None, false, false),
             "import" => self.import_dlg = read_user_vars().ok().map(|cur| ImportDlg::new(r"C:\Users\demo\project\.env".to_string(), demo::DOTENV, false, &cur)),
             _ => {}
         }
@@ -2286,6 +2385,7 @@ impl State {
             }
         });
         self.export_ui(&ctx, p);
+        self.var_ui(&ctx, p);
         self.import_ui(&ctx, p);
     }
 
@@ -2312,7 +2412,7 @@ impl State {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let open_label = if narrow { "" } else { t("Mở Biến môi trường của Windows") };
-                    if kit::btn(ui, p, "external", open_label).on_hover_text(t("Mở hộp thoại Biến môi trường của Windows để sửa biến (DevSuite chỉ đọc).")).clicked() {
+                    if kit::btn(ui, p, "external", open_label).on_hover_text(t("Mở hộp thoại Biến môi trường của Windows, nơi sửa được cả biến hệ thống")).clicked() {
                         open_env_dialog(ctx);
                     }
                     let busy = self.load_rx.is_some();
@@ -2424,7 +2524,10 @@ impl State {
                 }
                 copy(ctx, env_json(&shown), msg);
             }
-            sep_before(ui, p, btn_w(ui, t("Xuất .env…")));
+            sep_before(ui, p, btn_w(ui, t("Thêm biến…")));
+            if kit::btn(ui, p, "plus", t("Thêm biến…")).on_hover_text(t("Thêm một biến của người dùng (HKCU\\Environment)")).clicked() {
+                self.var_dlg = Some(VarDlg { add: true, name: String::new(), value: String::new(), was: String::new(), reveal: false, focus: true, err: None });
+            }
             if kit::btn(ui, p, "export", t("Xuất .env…")).on_hover_text(t("Lưu các biến của người dùng (HKCU\\Environment) thành file .env")).clicked() {
                 match read_user_vars() {
                     Ok(vars) => self.export_dlg = Some(ExportDlg { vars, secrets: false }),
@@ -2649,6 +2752,18 @@ impl State {
                 }
             }
             ui.add_space(6.0);
+            if matches!(r.origin, Origin::User | Origin::UserOverSystem) && !MERGED_VARS.contains(&r.name.to_uppercase().as_str()) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if kit::btn(ui, p, "edit", t("Sửa…")).on_hover_text(t("Đổi giá trị lưu trong registry của biến này")).clicked() {
+                        self.open_var(ctx, &r.name, reveal);
+                    }
+                    if kit::btn(ui, p, "trash", t("Xoá…")).on_hover_text(t("Xoá biến này khỏi các biến của người dùng (có hỏi lại)")).clicked() {
+                        self.review_var(ctx, &r.name, None, false, reveal);
+                    }
+                });
+                ui.add_space(6.0);
+            }
             bar_row(ui, true, |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new(t("Sao chép lệnh đặt biến:")).size(12.0).color(p.fg2));
@@ -3050,6 +3165,103 @@ impl State {
         self.import_dlg = Some(ImportDlg::new(path.display().to_string(), &text, damaged, &current));
     }
 
+    /// Opens the form on the value stored now, not on the one the list was read with.
+    fn open_var(&mut self, ctx: &egui::Context, name: &str, reveal: bool) {
+        match read_user_vars().map(|v| v.into_iter().find(|v| v.name.eq_ignore_ascii_case(name))) {
+            Ok(Some(v)) => self.var_dlg = Some(VarDlg { add: false, name: v.name, was: v.value.clone(), value: v.value, reveal, focus: true, err: None }),
+            Ok(None) => kit::toast(ctx, kit::Kind::Error, t("Biến không còn trong registry. Đọc lại (F5).")),
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được biến của người dùng: {e}"))),
+        }
+    }
+
+    /// Puts one change (None: a delete) before the user, against the registry as it is now.
+    fn review_var(&mut self, ctx: &egui::Context, name: &str, value: Option<&str>, add: bool, reveal: bool) {
+        let err = match read_user_vars().map(|cur| var_change(&cur, name, value, add)) {
+            Ok(Ok(row)) if row.kind == ImportKind::Same => t("Registry đang có đúng giá trị này").to_string(),
+            Ok(Ok(row)) => return self.import_dlg = Some(ImportDlg::one(row, reveal)),
+            Ok(Err(why)) => t(why).to_string(),
+            Err(e) => tf(format!("Không đọc được biến của người dùng: {e}")),
+        };
+        match self.var_dlg.as_mut() {
+            Some(d) => d.err = Some(err),
+            None => kit::toast(ctx, kit::Kind::Error, err),
+        }
+    }
+
+    fn var_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.import_dlg.is_some() {
+            return;
+        }
+        let Some(dlg) = self.var_dlg.as_mut() else { return };
+        let mut answer = None;
+        let m = egui::Modal::new(egui::Id::NULL.with("env-var")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(560.0_f32.min(ctx.content_rect().width() - 60.0));
+            ui.label(RichText::new(if dlg.add { t("Thêm biến của người dùng") } else { t("Sửa biến của người dùng") }).family(crate::theme::semibold()).size(15.0));
+            ui.add_space(8.0);
+            if dlg.add {
+                ui.label(RichText::new(t("Tên biến")).size(12.0).color(p.fg2));
+                let r = ui.add(egui::TextEdit::singleline(&mut dlg.name).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)));
+                if std::mem::take(&mut dlg.focus) {
+                    r.request_focus();
+                }
+            } else {
+                ui.add(egui::Label::new(RichText::new(&dlg.name).monospace().strong().color(p.fg)).wrap());
+            }
+            // The stored value may carry a password that the typed one no longer has.
+            let secret = is_secret_var(&dlg.name, &dlg.value) || is_secret_var(&dlg.name, &dlg.was);
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                ui.label(RichText::new(t("Giá trị")).size(12.0).color(p.fg2));
+                if secret && kit::icon_btn_on(ui, p, if dlg.reveal { "eye-off" } else { "eye" }, if dlg.reveal { t("Ẩn giá trị") } else { t("Hiện giá trị") }, dlg.reveal).clicked() {
+                    dlg.reveal = !dlg.reveal;
+                }
+            });
+            // Only a value that already has several lines keeps them: a pasted line end would
+            // otherwise go into the variable unseen.
+            let lines = dlg.was.contains(['\n', '\r']);
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                let mut te = egui::TextEdit::multiline(&mut dlg.value).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).desired_rows(3).password(secret && !dlg.reveal);
+                if !lines {
+                    te = te.return_key(None);
+                }
+                let r = ui.add(te);
+                if std::mem::take(&mut dlg.focus) {
+                    r.request_focus();
+                }
+            });
+            if !lines && dlg.value.contains(['\n', '\r']) {
+                dlg.value.retain(|c| !matches!(c, '\n' | '\r'));
+            }
+            if let Some(e) = &dlg.err {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(kit::bad_text(p))).wrap());
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let ready = !dlg.name.trim().is_empty() && dlg.value != dlg.was;
+                if ui.add_enabled(ready, kit::primary(t("Xem lại…"), p)).on_disabled_hover_text(if dlg.add { t("Nhập tên và giá trị trước") } else { t("Giá trị chưa đổi") }).clicked() {
+                    answer = Some(true);
+                }
+                if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        // A click beside the form does not throw away what was typed.
+        if m.should_close() && !(dlg.value != dlg.was && m.backdrop_response.clicked()) {
+            answer = answer.or(Some(false));
+        }
+        match answer {
+            Some(true) => {
+                dlg.err = None;
+                let (name, value, add, reveal) = (dlg.name.clone(), dlg.value.clone(), dlg.add, dlg.reveal);
+                self.review_var(ctx, &name, Some(&value), add, reveal);
+            }
+            Some(false) => self.var_dlg = None,
+            None => {}
+        }
+    }
+
     /// The review of an import: every row with its change; only the ticked ones are written, and
     /// only after "Ghi vào registry".
     fn import_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -3057,13 +3269,16 @@ impl State {
         let mut answer = None;
         let m = egui::Modal::new(egui::Id::NULL.with("env-import")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(680.0_f32.min(ctx.content_rect().width() - 60.0));
-            ui.label(RichText::new(t("Nhập biến của người dùng từ .env?")).family(crate::theme::semibold()).size(15.0));
+            let delete = dlg.rows.iter().any(|r| matches!(r.kind, ImportKind::Delete(_)));
+            ui.label(RichText::new(if delete { t("Xoá biến của người dùng?") } else if dlg.one { t("Ghi thay đổi này?") } else { t("Nhập biến của người dùng từ .env?") }).family(crate::theme::semibold()).size(15.0));
             ui.add(egui::Label::new(RichText::new(&dlg.file).monospace().size(11.5).color(p.fg3)).truncate());
             let n = |k: fn(&ImportKind) -> bool| dlg.rows.iter().filter(|r| k(&r.kind)).count();
             let (new, chg, same, skip) = (n(|k| *k == ImportKind::New), n(|k| matches!(k, ImportKind::Change(_))), n(|k| *k == ImportKind::Same), n(|k| matches!(k, ImportKind::Skip(_))));
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(tf(format!("thêm {new}, đổi {chg}, giống {same}, bỏ qua {skip}"))).size(12.0).color(p.fg2));
-                let has_secret = dlg.rows.iter().any(|r| is_secret_var(&r.name, &r.value));
+                if !dlg.one {
+                    ui.label(RichText::new(tf(format!("thêm {new}, đổi {chg}, giống {same}, bỏ qua {skip}"))).size(12.0).color(p.fg2));
+                }
+                let has_secret = dlg.rows.iter().any(|r| is_secret_var(&r.name, &r.value) || matches!(&r.kind, ImportKind::Change(old) | ImportKind::Delete(old) if is_secret_var(&r.name, old)));
                 if has_secret {
                     let (icon, tip) = if dlg.reveal { ("eye-off", t("Ẩn giá trị bí mật")) } else { ("eye", t("Hiện giá trị bí mật")) };
                     if kit::icon_btn_on(ui, p, icon, tip, dlg.reveal).clicked() {
@@ -3081,11 +3296,12 @@ impl State {
             if dlg.doubtful > 0 {
                 ui.label(RichText::new(tf(format!("Có dấu nháy mở mà không đóng: {} biến đọc được sau đó chưa được chọn, vì có thể là một phần của giá trị trong nháy.", dlg.doubtful))).size(12.0).color(kit::warn_text(p)));
             }
-            let risky = dlg.rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && risky_var(&r.name)).count();
+            let risky = dlg.rows.iter().filter(|r| r.kind.writes() && risky_var(&r.name)).count();
             if risky > 0 {
                 ui.horizontal_wrapped(|ui| {
                     crate::icons::show(ui, "alert", 14.0, kit::warn_text(p));
-                    ui.label(RichText::new(tf(format!("Chưa chọn {risky} biến có thể đổi cách chương trình khác chạy (vd. NODE_OPTIONS, PATHEXT). Chỉ chọn nếu bạn tin file này."))).size(12.0).color(kit::warn_text(p)));
+                    let text = if dlg.one { t("Biến này đổi cách chương trình khác chạy: xem kỹ trước khi ghi.").to_string() } else { tf(format!("Chưa chọn {risky} biến có thể đổi cách chương trình khác chạy (vd. NODE_OPTIONS, PATHEXT). Chỉ chọn nếu bạn tin file này.")) };
+                    ui.label(RichText::new(text).size(12.0).color(kit::warn_text(p)));
                 });
             }
             ui.add_space(6.0);
@@ -3103,18 +3319,21 @@ impl State {
                         let reveal = dlg.reveal;
                         ui.horizontal(|ui| {
                             ui.set_min_height(26.0);
-                            let writable = matches!(r.kind, ImportKind::New | ImportKind::Change(_));
-                            ui.add_enabled_ui(writable, |ui| ui.checkbox(&mut dlg.pick[i], ""));
+                            let writable = r.kind.writes();
+                            if !dlg.one {
+                                ui.add_enabled_ui(writable, |ui| ui.checkbox(&mut dlg.pick[i], ""));
+                            }
                             let (mark, col) = match &r.kind {
                                 ImportKind::New => ("+", kit::ok_text(p)),
                                 ImportKind::Change(_) => ("~", kit::warn_text(p)),
+                                ImportKind::Delete(_) => ("−", kit::bad_text(p)),
                                 ImportKind::Same => ("=", p.fg3),
                                 ImportKind::Skip(_) => ("×", p.fg3),
                             };
                             ui.label(RichText::new(mark).monospace().strong().color(col));
                             ui.allocate_ui_with_layout(Vec2::new(name_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.set_min_width(name_w);
-                                let risky = writable && risky_var(&r.name);
+                                let risky = writable && !dlg.one && risky_var(&r.name);
                                 let room = name_w - if risky { 21.0 } else { 0.0 };
                                 ui.scope(|ui| {
                                     ui.set_max_width(room);
@@ -3127,25 +3346,32 @@ impl State {
                             let newv = shown_value(&r.name, &r.value, reveal);
                             let text = match &r.kind {
                                 ImportKind::Change(old) => format!("{}  →  {}", shown_value(&r.name, old, reveal), newv),
+                                ImportKind::Delete(old) => shown_value(&r.name, old, reveal).to_string(),
                                 ImportKind::Skip(why) => format!("{newv}  ({})", t(*why)),
                                 _ => newv.to_string(),
                             };
-                            ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.fg2)).truncate());
+                            // One change has room to be read whole.
+                            let text = egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.fg2));
+                            ui.add(if dlg.one { text.wrap() } else { text.truncate() });
                         });
                     }
                 });
             });
             ui.add_space(8.0);
-            ui.label(RichText::new(t("Không biến nào bị xoá: chỉ thêm hoặc đổi các dòng được chọn. Giá trị cũ của các dòng đó được lưu ra một file sao lưu .env trước khi ghi (giữ 5 bản mới nhất). Chương trình đang chạy (cả DevSuite) giữ giá trị cũ cho tới khi mở lại.")).size(12.0).color(p.fg2));
+            ui.label(RichText::new(if dlg.one { t("Giá trị cũ được lưu ra một file sao lưu .env trước khi ghi (giữ 20 bản mới nhất). Chương trình đang chạy (cả DevSuite) giữ giá trị cũ cho tới khi mở lại.") } else { t("Không biến nào bị xoá: chỉ thêm hoặc đổi các dòng được chọn. Giá trị cũ của các dòng đó được lưu ra một file sao lưu .env trước khi ghi (giữ 5 bản mới nhất). Chương trình đang chạy (cả DevSuite) giữ giá trị cũ cho tới khi mở lại.") }).size(12.0).color(p.fg2));
             if let Some(e) = &dlg.err {
                 ui.add_space(4.0);
                 ui.label(RichText::new(e).color(kit::bad_text(p)));
             }
             ui.add_space(12.0);
-            let count = dlg.pick.iter().zip(&dlg.rows).filter(|(on, r)| **on && matches!(r.kind, ImportKind::New | ImportKind::Change(_))).count();
+            let count = dlg.pick.iter().zip(&dlg.rows).filter(|(on, r)| **on && r.kind.writes()).count();
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(count > 0, |ui| {
-                    if ui.add(kit::primary(tf(format!("Ghi {count} biến vào registry")), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                    if delete {
+                        if kit::danger_btn(ui, p, "trash", t("Xoá biến này")).clicked() {
+                            answer = Some(true);
+                        }
+                    } else if ui.add(kit::primary(tf(format!("Ghi {count} biến vào registry")), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
                         answer = Some(true);
                     }
                 });
@@ -3160,7 +3386,11 @@ impl State {
         match answer {
             Some(true) => {
                 let rows: Vec<ImportRow> = dlg.rows.iter().zip(&dlg.pick).filter(|(_, on)| **on).map(|(r, _)| r.clone()).collect();
-                match apply_import(&rows) {
+                match apply_import(&rows, dlg.one) {
+                    Ok(backup) if rows.iter().any(|r| matches!(r.kind, ImportKind::Delete(_))) => {
+                        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xoá biến {}. Bản sao lưu: {}", dlg.rows[0].name, backup.display())));
+                        dlg.done = true;
+                    }
                     Ok(backup) => {
                         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã ghi {} biến. Bản sao lưu: {}. Mở lại terminal / DevSuite để dùng giá trị mới.", rows.len(), backup.display())));
                         dlg.done = true;
@@ -3179,6 +3409,7 @@ impl State {
         }
         if self.import_dlg.as_ref().is_some_and(|d| d.done) {
             self.import_dlg = None;
+            self.var_dlg = None;
             self.reload(ctx);
         }
     }
@@ -4103,7 +4334,34 @@ mod tests {
     #[test]
     fn import_never_writes_in_tests() {
         let rows = vec![ImportRow { name: "DEVSUITE_TEST_NEVER".into(), value: "1".into(), kind: ImportKind::New, expand: false }];
-        assert!(apply_import(&rows).is_err());
+        assert!(apply_import(&rows, false).is_err());
+    }
+
+    #[test]
+    fn one_variable_keeps_its_type_and_refuses_what_it_cannot_hold() {
+        let cur = vec![rv("Tools", r"%USERPROFILE%\t", true), rv("PLAIN", "a", false)];
+        let r = var_change(&cur, "TOOLS", Some(r"C:\t"), false).unwrap();
+        assert_eq!((r.name.as_str(), r.expand, r.kind), ("Tools", true, ImportKind::Change(r"%USERPROFILE%\t".into())));
+        assert_eq!(var_change(&cur, "PLAIN", Some("a"), false).unwrap().kind, ImportKind::Same);
+        assert!(!var_change(&cur, "PLAIN", Some("b"), false).unwrap().expand);
+        assert!(var_change(&cur, "PLAIN", Some(r"%TEMP%\b"), false).unwrap().expand);
+        assert_eq!(var_change(&cur, "plain", None, false).unwrap().kind, ImportKind::Delete("a".into()));
+        assert!(var_change(&cur, "GONE", None, false).is_err());
+        assert_eq!(var_change(&cur, " NEW ", Some("1"), true).unwrap().name, "NEW");
+        for (n, v) in [("plain", "1"), ("path", "x"), ("A=B", "1"), ("", "1"), ("N", ""), ("N", "a\0b")] {
+            assert!(var_change(&cur, n, Some(v), true).is_err(), "{n}");
+        }
+        assert!(var_change(&[rv("Path", "a", true)], "Path", None, false).is_err());
+    }
+
+    #[test]
+    fn the_backup_of_a_deleted_variable_holds_its_value_and_type() {
+        let now = vec![rv("T", r"%X%\a b", true), rv("My Var", "kept", false)];
+        let rows: Vec<ImportRow> = now.iter().map(|v| var_change(&now, &v.name, None, false).unwrap()).collect();
+        let text = import_backup_text(&now, &rows, "s");
+        assert!(text.contains("# T is REG_EXPAND_SZ\n") && text.contains("T='%X%\\a b'\n"), "{text}");
+        // No .env line can carry this name.
+        assert!(text.contains("My Var") && text.contains("kept"), "{text}");
     }
 
     #[test]

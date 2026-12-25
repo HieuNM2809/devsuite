@@ -15,7 +15,7 @@ use base64::Engine as _;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, RgbaImage};
+use image::{DynamicImage, GenericImage, GenericImageView, ImageDecoder, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -328,6 +328,52 @@ pub enum Op {
     FlipV,
     Orient(Orientation),
     Adjust(Adjust),
+    /// Paints the area solid black: nothing of it is left in the picture.
+    Cover(u32, u32, u32, u32),
+    /// Makes the area coarse squares. Text can sometimes be guessed from them.
+    Pixelate(u32, u32, u32, u32),
+}
+
+/// The side of the squares an area of w×h px is pixelated with: about three over its short side,
+/// so a line of text does not stay readable.
+pub fn pixel_block(w: u32, h: u32) -> u32 {
+    w.min(h).div_ceil(3).clamp(8, 96)
+}
+
+/// Hides (x, y, w, h) of the picture, in its own pixel format. The mean of a square is weighted by
+/// alpha, so the colour hidden in transparent pixels does not come out.
+pub fn hide_area(img: &DynamicImage, x: u32, y: u32, w: u32, h: u32, pixelate: bool) -> DynamicImage {
+    let mut out = img.clone();
+    let (iw, ih) = img.dimensions();
+    let Some((x, y, w, h)) = clamp_crop(x, y, w, h, iw, ih) else { return out };
+    let block = if pixelate { pixel_block(w, h) } else { w.max(h) };
+    for by in (y..y + h).step_by(block as usize) {
+        for bx in (x..x + w).step_by(block as usize) {
+            let (ex, ey) = ((bx + block).min(x + w), (by + block).min(y + h));
+            let mut fill = image::Rgba([0, 0, 0, 255]);
+            if pixelate {
+                let (mut sum, mut alpha) = ([0u64; 3], 0u64);
+                for py in by..ey {
+                    for px in bx..ex {
+                        let c = img.get_pixel(px, py).0;
+                        for (s, v) in sum.iter_mut().zip(c) {
+                            *s += v as u64 * c[3] as u64;
+                        }
+                        alpha += c[3] as u64;
+                    }
+                }
+                let n = (ex - bx) as u64 * (ey - by) as u64;
+                let mean = |s: u64| (s + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
+                fill = image::Rgba([mean(sum[0]), mean(sum[1]), mean(sum[2]), ((alpha + n / 2) / n) as u8]);
+            }
+            for py in by..ey {
+                for px in bx..ex {
+                    out.put_pixel(px, py, fill);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Resizes without halos: colours are weighted by their alpha, so the (usually black) colour hidden
@@ -391,6 +437,8 @@ pub fn apply_op(img: &DynamicImage, op: Op) -> DynamicImage {
             i
         }
         Op::Adjust(a) => DynamicImage::ImageRgba8(apply_adjust(img, a)),
+        Op::Cover(x, y, w, h) => hide_area(img, x, y, w, h, false),
+        Op::Pixelate(x, y, w, h) => hide_area(img, x, y, w, h, true),
     }
 }
 
@@ -2105,6 +2153,13 @@ impl State {
         }
     }
 
+    /// The picture with edits not saved: closing DevSuite would lose them.
+    #[allow(dead_code)] // For Toolbox::unsaved, which is wired in separately.
+    pub fn unsaved(&self) -> Option<String> {
+        let d = self.doc.as_ref().filter(|d| d.unsaved())?;
+        Some(if d.info.name.is_empty() { t("(không tên)").to_string() } else { d.info.name.clone() })
+    }
+
     /// The crop selected on a `w`×`h` image; None when it is the whole image.
     fn crop_of(&self, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
         clamp_crop(self.crop.0, self.crop.1, self.crop.2, self.crop.3, w, h).filter(|c| *c != (0, 0, w, h))
@@ -2978,7 +3033,7 @@ impl State {
         let Some((w, h)) = self.doc.as_ref().map(|d| d.img.dimensions()) else { return };
         let ctx = ui.ctx().clone();
         let idle = self.busy.is_none();
-        heading(ui, p, t("Cắt ảnh"));
+        heading(ui, p, t("Cắt hoặc che một vùng"));
         let was = self.crop_drag;
         kit::seg(ui, p, &mut self.crop_drag, &[(false, t("Kéo để dời ảnh")), (true, t("Kéo để chọn vùng"))]);
         if self.crop_drag && !was {
@@ -3032,6 +3087,18 @@ impl State {
             let (x, y, cw, ch) = self.crop;
             self.edit(&ctx, Op::Crop(x, y, cw, ch));
         }
+        ui.horizontal_wrapped(|ui| {
+            let (x, y, cw, ch) = self.crop;
+            for (icon, label, tip, op) in [
+                ("eye-off", t("Che kín vùng"), t("Tô đen vùng đã chọn: chắc chắn nhất để giấu mật khẩu, số điện thoại, tên. Ảnh lưu hoặc chép sau đó không còn gì ở vùng này (Ctrl+Z để hoàn tác)"), Op::Cover(x, y, cw, ch)),
+                ("droplet", t("Làm mờ ô vuông"), t("Biến vùng đã chọn thành các ô màu lớn. Chữ làm mờ đôi khi vẫn đoán lại được: thứ cần giấu thật thì dùng Che kín vùng"), Op::Pixelate(x, y, cw, ch)),
+            ] {
+                let r = ui.add_enabled(idle && cropping, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label));
+                if r.on_hover_text(tip).on_disabled_hover_text(if idle { t("Chọn một vùng nhỏ hơn ảnh trước") } else { t("Đang bận — đợi việc hiện tại xong") }).clicked() {
+                    self.edit(&ctx, op);
+                }
+            }
+        });
         ui.add_space(2.0);
         note(ui, p, t("Kéo trong vùng để dời, kéo cạnh hoặc góc để đổi cỡ; Shift + kéo để vẽ vùng mới. Enter để cắt, Esc để bỏ vùng."));
     }
@@ -3908,6 +3975,32 @@ mod tests {
         let img = DynamicImage::ImageRgba8(RgbaImage::new(10, 8));
         assert_eq!(apply_op(&img, Op::Crop(4, 4, 100, 100)).dimensions(), (6, 4));
         assert_eq!(apply_op(&img, Op::Crop(50, 0, 1, 1)).dimensions(), (10, 8));
+    }
+
+    #[test]
+    fn a_hidden_area_leaves_nothing_of_it_and_the_rest_alone() {
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_fn(40, 30, |x, y| image::Rgba([x as u8, y as u8, 200, 128])));
+        let out = apply_op(&img, Op::Cover(10, 5, 20, 100));
+        assert_eq!(out.dimensions(), (40, 30));
+        for (x, y, c) in out.pixels() {
+            let inside = (10..30).contains(&x) && y >= 5;
+            assert_eq!(c.0, if inside { [0, 0, 0, 255] } else { [x as u8, y as u8, 200, 128] });
+        }
+        // Outside the picture: nothing happens. The pixel format stays.
+        assert_eq!(apply_op(&img, Op::Cover(40, 0, 5, 5)).as_bytes(), img.as_bytes());
+        let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(9, 9, image::Luma([90])));
+        assert!(matches!(apply_op(&gray, Op::Cover(1, 1, 2, 2)), DynamicImage::ImageLuma8(_)));
+    }
+
+    #[test]
+    fn pixelated_squares_are_flat_and_ignore_transparent_colours() {
+        assert_eq!((pixel_block(200, 20), pixel_block(300, 120), pixel_block(5000, 4000)), (8, 40, 96));
+        // One 8×8 square: half opaque 100, half fully transparent white.
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_fn(16, 8, |x, _| if x < 4 { image::Rgba([100, 100, 100, 255]) } else { image::Rgba([255, 255, 255, 0]) }));
+        let out = apply_op(&img, Op::Pixelate(0, 0, 8, 8));
+        for (x, _, c) in out.pixels() {
+            assert_eq!(c.0, if x < 8 { [100, 100, 100, 128] } else { [255, 255, 255, 0] });
+        }
     }
 
     #[test]
