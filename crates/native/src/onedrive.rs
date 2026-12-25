@@ -216,7 +216,7 @@ const TILE_H: f32 = 144.0;
 const GRID_GAP: f32 = 8.0;
 const THUMB_BOX: f32 = 68.0;
 /// Thumbnails are decoded at twice the box (sharp on high-DPI screens); the details panel
-/// preview larger. At most THUMB_CAP / PREVIEW_CAP are kept, THUMB_JOBS decoded at a time.
+/// preview larger. At most THUMB_CAP (more in a large grid) / PREVIEW_CAP are kept, THUMB_JOBS decoded at a time.
 const THUMB_PX: u32 = 136;
 const PREVIEW_PX: u32 = 480;
 const THUMB_CAP: usize = 160;
@@ -422,6 +422,13 @@ struct ThumbCache<V> {
     tick: u64,
     done: HashMap<ThumbKey, (Option<V>, u64)>,
     pending: HashSet<ThumbKey>,
+}
+
+/// How many thumbnails to keep for a grid of `cols` by `rows` tiles: always more than are on
+/// screen (two rows can show in part), or the ones in view push each other out and are decoded
+/// again without end.
+fn thumb_cap(cols: usize, rows: usize) -> usize {
+    THUMB_CAP.max(2 * cols * (rows + 2))
 }
 
 impl<V: Clone> ThumbCache<V> {
@@ -1992,6 +1999,7 @@ impl OneDrive {
         let stride = TILE_H + GRID_GAP;
         let h = (avail - (ui.cursor().top() - top).max(34.0)).max(120.0);
         self.page = ((h / stride).floor() as usize).max(1);
+        self.thumbs.cap = thumb_cap(cols, self.page);
         let focus_idx = self.focus.as_ref().and_then(|f| shown.iter().position(|e| &e.path == f));
         let searching = self.search.is_some();
         let base = self.cwd.clone().unwrap_or_default();
@@ -3106,12 +3114,57 @@ fn eq_ci(a: &Path, b: &Path) -> bool {
     if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
         return true;
     }
-    let norm = |p: &Path| {
-        let s = p.to_string_lossy().to_lowercase().replace('/', "\\");
-        s.trim_end_matches('\\').to_string()
-    };
-    norm(a) == norm(b)
+    fold(a).trim_end_matches('\\') == fold(b).trim_end_matches('\\')
 }
+
+/// A path as Windows compares it: capitals, `/` as `\`. Not `to_lowercase`, which makes one name
+/// of ß and ẞ, of K and the Kelvin sign, of Ω and the Ohm sign: those are different files.
+fn fold(p: &Path) -> String {
+    p.to_string_lossy()
+        .chars()
+        .map(|c| match c {
+            '/' => '\\',
+            _ if c.is_ascii() => c.to_ascii_uppercase(),
+            _ => {
+                let mut up = c.to_uppercase();
+                match (up.next(), up.next()) {
+                    // Only a real pair (đ / Đ), one letter each way.
+                    (Some(u), None) if u.to_lowercase().eq([c]) => u,
+                    _ => c,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Renames `old` to `new` and never replaces anything (`std::fs::rename` does): another item of
+/// that name is an AlreadyExists error, decided by Windows itself in one step. A change of case
+/// only is the same item and goes through.
+#[cfg(windows)]
+fn rename_new(old: &Path, new: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    // Past MAX_PATH only the \\?\ form works.
+    let wide = |p: &Path| {
+        let s = p.to_string_lossy();
+        if s.chars().count() < 240 || s.starts_with(r"\\?\") {
+            return windows::core::HSTRING::from(p.as_os_str());
+        }
+        let mut long = std::ffi::OsString::from(if s.starts_with(r"\\") { r"\\?\UNC\" } else { r"\\?\" });
+        long.push(s.strip_prefix(r"\\").unwrap_or(&s).replace('/', "\\"));
+        windows::core::HSTRING::from(long.as_os_str())
+    };
+    // The Win32 code inside the HRESULT, for the message and the kind of the error.
+    unsafe { MoveFileExW(&wide(old), &wide(new), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
+
+#[cfg(not(windows))]
+fn rename_new(old: &Path, new: &Path) -> std::io::Result<()> {
+    if new.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(old, new)
+}
+
 /// The OneDrive folder `p` is in (or is): whole folder names only, so "OneDrive - Contoso" is not
 /// taken for "OneDrive"; the longest one when they nest.
 fn root_for<'a>(roots: &'a [(String, PathBuf)], p: &Path) -> Option<&'a (String, PathBuf)> {
@@ -3120,15 +3173,14 @@ fn root_for<'a>(roots: &'a [(String, PathBuf)], p: &Path) -> Option<&'a (String,
 
 /// `p` is strictly under `root` (never `root` itself), compared without case as Windows does.
 fn inside(p: &Path, root: &Path) -> bool {
-    let p = p.to_string_lossy().to_lowercase().replace('/', "\\");
-    let r = root.to_string_lossy().to_lowercase().replace('/', "\\");
+    let (p, r) = (fold(p), fold(root));
     let r = r.trim_end_matches('\\');
     !r.is_empty() && p.len() > r.len() + 1 && p.starts_with(r) && p[r.len()..].starts_with('\\')
 }
 
 /// `paths` without those inside another of them.
 fn outermost(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let key = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string();
+    let key = |p: &Path| fold(p).trim_end_matches('\\').to_string();
     let all: HashSet<String> = paths.iter().map(|p| key(p)).collect();
     paths.into_iter().filter(|p| !p.ancestors().skip(1).any(|a| all.contains(&key(a)))).collect()
 }
@@ -3639,13 +3691,7 @@ impl OneDrive {
         let result = match &target {
             _ if shot_run() => Err(crate::i18n::t("Không ghi trong chế độ chụp màn hình.").to_string()),
             Some(old) => {
-                let new = old.with_file_name(&name);
-                // A change of case only ("bao cao" to "Bao cao", "đ" to "Đ") is the same item.
-                if new.symlink_metadata().is_ok() && !eq_ci(&new, old) {
-                    Err(crate::i18n::tf(format!("{name} đã tồn tại")))
-                } else {
-                    std::fs::rename(old, &new).map_err(|e| e.to_string())
-                }
+                rename_new(old, &old.with_file_name(&name)).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { crate::i18n::tf(format!("{name} đã tồn tại")) } else { e.to_string() })
             }
             None => std::fs::create_dir(cwd.join(&name)).map_err(|e| e.to_string()),
         };
@@ -4324,7 +4370,7 @@ impl OneDrive {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(40.0);
                                 if c.done {
-                                    let s = if kind == ReportKind::Large { t("Không có file nào ở đây.") } else { t("Không có file trùng nhau.") };
+                                    let s = if c.stopped { t("Đã dừng trước khi tìm thấy gì.") } else if kind == ReportKind::Large { t("Không có file nào ở đây.") } else { t("Không có file trùng nhau.") };
                                     ui.label(RichText::new(s).color(p.fg2));
                                 } else {
                                     ui.add(egui::Spinner::new().size(18.0).color(p.accent));
@@ -5105,6 +5151,7 @@ fn hash_file(path: &Path, cancel: &AtomicBool) -> Option<[u8; 32]> {
 
 /// The duplicates report: files of the same size, then the same SHA-256. Only files on this
 /// device are read (`local`, checked again just before); online-only ones are counted, not read.
+/// Stopped while comparing, it keeps the groups found so far.
 fn dupes_report(root: &Path, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<Entry>>, unpop: &dyn Fn(&Entry) -> bool, local: &dyn Fn(&Path) -> bool, cancel: &AtomicBool, st: &Mutex<ReportState>) {
     let mut files = Vec::new();
     let mut capped = false;
@@ -5144,13 +5191,13 @@ fn dupes_report(root: &Path, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<
     }
     let mut out = Vec::new();
     for group in groups {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut hashed = Vec::new();
         for e in group {
             if cancel.load(Ordering::Relaxed) {
-                if let Ok(mut g) = st.lock() {
-                    g.c.stopped = true;
-                }
-                return;
+                break;
             }
             if !local(&e.path) {
                 cloud += 1;
@@ -6293,6 +6340,72 @@ mod tests {
         let st = Mutex::new(ReportState::default());
         large_report(Path::new(r"C:\od"), &mut |d| fake_list(&t, d), &unpop, &AtomicBool::new(true), &st);
         assert!(st.lock().unwrap().c.stopped);
+    }
+
+    #[test]
+    fn rename_never_replaces_another_file() {
+        let d = temp_dir("rename");
+        // Names Windows keeps apart although their lower case is the same.
+        for (a, b) in [("stra\u{1E9E}e.txt", "stra\u{DF}e.txt"), ("\u{212A}.txt", "K.txt"), ("\u{2126}.txt", "\u{3A9}.txt")] {
+            std::fs::write(d.join(a), "one").unwrap();
+            std::fs::write(d.join(b), "two").unwrap();
+            assert!(!eq_ci(&d.join(a), &d.join(b)));
+            assert_eq!(rename_new(&d.join(a), &d.join(b)).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(d.join(a)).unwrap(), "one");
+            assert_eq!(std::fs::read_to_string(d.join(b)).unwrap(), "two");
+        }
+        // A change of case only, Vietnamese letters too, and a new name.
+        std::fs::write(d.join("đơn.txt"), "x").unwrap();
+        assert!(eq_ci(&d.join("đơn.txt"), &d.join("ĐƠN.TXT")));
+        rename_new(&d.join("đơn.txt"), &d.join("Đơn.txt")).unwrap();
+        assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name() == "Đơn.txt"));
+        rename_new(&d.join("Đơn.txt"), &d.join("khác.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("khác.txt")).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_large_grid_decodes_each_picture_once() {
+        assert_eq!(thumb_cap(5, 4), THUMB_CAP);
+        // 4K: 30 x 13 tiles in view, each asked for in every frame.
+        let mut c: ThumbCache<u32> = ThumbCache::new(thumb_cap(30, 13), 3);
+        let keys: Vec<ThumbKey> = (0..30 * 13).map(|i| key(&format!("p{i}"), 1)).collect();
+        let mut made = 0;
+        for _ in 0..200 {
+            let todo: Vec<ThumbKey> = keys.iter().filter(|k| c.get(k).is_none() && c.claim(k)).cloned().collect();
+            made += todo.len();
+            for k in todo {
+                c.finish(k, Some(0));
+            }
+        }
+        assert_eq!(made, keys.len());
+    }
+
+    #[test]
+    fn a_stopped_duplicates_report_keeps_what_it_found() {
+        let d = temp_dir("dupes-stop");
+        for (n, body) in [("a.txt", "a long body"), ("b.txt", "a long body"), ("c.txt", "short"), ("d.txt", "short")] {
+            std::fs::write(d.join(n), body).unwrap();
+        }
+        let mut list = |dir: &Path| -> std::io::Result<Vec<Entry>> {
+            Ok(std::fs::read_dir(dir)?.flatten().map(|c| Entry { name: c.file_name().to_string_lossy().into_owned(), path: c.path(), dir: false, size: c.metadata().unwrap().len(), mtime: 0, state: "local" }).collect())
+        };
+        // Stopped at the first small file: the large pair was compared by then.
+        let cancel = AtomicBool::new(false);
+        let local = |p: &Path| {
+            if matches!(name_of(p).as_str(), "c.txt" | "d.txt") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            true
+        };
+        let st = Mutex::new(ReportState::default());
+        dupes_report(&d, &mut list, &|_: &Entry| false, &local, &cancel, &st);
+        let g = st.lock().unwrap();
+        assert!(g.c.stopped);
+        assert_eq!(g.groups.len(), 1);
+        assert_eq!(g.groups[0].items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
