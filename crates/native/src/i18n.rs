@@ -9133,6 +9133,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("{} dòng log", "{} lines"),
             ("Chưa đọc được hết file", "The file has not been read to its end"),
             ("Regex không hợp lệ", "Invalid regex"),
+            ("Chọn nơi lưu tài liệu: ảnh dán được cất trong thư mục images cạnh tệp đó", "Choose where to save the document: pasted images go into the images folder next to that file"),
+            ("Xuất HTML…", "Export HTML…"),
+            ("Trang web một tệp, có nền sáng và tối; ảnh trên máy và sơ đồ Mermaid nằm luôn trong tệp", "A one-file web page, light and dark; local images and Mermaid diagrams are inside the file"),
+            ("Cấp tiêu đề", "Heading"),
         ])
     })
 }
