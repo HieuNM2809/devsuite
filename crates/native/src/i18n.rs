@@ -6782,7 +6782,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tiến trình ({np})", "Processes ({np})"),
             ("Cổng ({nl})", "Ports ({nl})"),
             ("Làm mới ngay", "Refresh now"),
-            ("Tự động", "Live"),
+            ("Tự động", "Auto"),
             ("Tạm dừng", "Paused"),
             ("Đã tạm dừng", "Paused"),
             ("Mỗi 2 giây · {} ms", "Every 2 s · {} ms"),
