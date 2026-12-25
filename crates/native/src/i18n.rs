@@ -8928,6 +8928,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bề rộng", "Width"),
             ("Vừa bề rộng, xem từ trên xuống (phím 2)", "Fit the width, starting from the top (key 2)"),
             ("Vừa bề rộng", "Fit width"),
+            ("… và còn nữa: chỉ hiện 29 chỗ khác đầu tiên", "… and more: only the first 29 differences are shown"),
+            ("U+{v:04X} là nửa cặp thay thế UTF-16, không phải một ký tự", "U+{v:04X} is half of a UTF-16 surrogate pair, not a character"),
+            ("U+{v:X} vượt quá U+10FFFF", "U+{v:X} is beyond U+10FFFF"),
+            ("\\u{…} cần 1–6 chữ số hex và dấu }", "\\u{…} needs 1–6 hex digits and a closing }"),
+            ("\\u cần đúng 4 chữ số hex", "\\u needs exactly 4 hex digits"),
         ])
     })
 }
