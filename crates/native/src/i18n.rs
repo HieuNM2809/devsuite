@@ -8395,6 +8395,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tháng nhuận", "Leap month"),
             ("Mở ngày này trong Google Calendar (Enter)", "Open this day in Google Calendar (Enter)"),
             ("Bấm một ngày để xem, bấm lần nữa (hoặc Enter) để mở trong Google Calendar. ←↑→↓ chọn ngày, PgUp/PgDn đổi tháng (Shift: năm), Home về hôm nay.", "Click a day to see it, click it again (or press Enter) to open it in Google Calendar. ←↑→↓ pick a day, PgUp/PgDn change month (Shift: year), Home goes to today."),
+            ("Cú pháp Rust regex; trong chuỗi thay dùng $1, ${tên}, \\n (xuống dòng), \\t (tab)", "Rust regex syntax; in the replacement use $1, ${name}, \\n (line break), \\t (tab)"),
+            ("Mỗi kết quả giống nhau chỉ hiện một lần", "List identical matches only once"),
+            ("Hoàn tác: trả lại văn bản trước lần thay đổi gần nhất (bấm lần nữa để làm lại)", "Undo: bring back the text before the last change (click again to redo)"),
+            ("Tìm ký tự và emoji theo tên tiếng Anh (hoặc vài từ khoá tiếng Việt).\n\nPhím tắt:\nCtrl+F: tới ô tìm theo tên\nEsc: xoá ô\nEnter: tra kết quả đầu tiên\nBấm một ô kết quả: tra mã; chuột phải: sao chép", "Find characters and emoji by English name (or a few Vietnamese keywords).\n\nShortcuts:\nCtrl+F: go to the name search\nEsc: clear the box\nEnter: look up the first result\nClick a result: look it up; right-click: copy"),
         ])
     })
 }
