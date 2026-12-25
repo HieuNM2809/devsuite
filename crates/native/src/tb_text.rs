@@ -3099,8 +3099,12 @@ impl State {
         let key = (self.gen, self.opts.clone());
         // One worker at a time: while one runs (even for older text) the next run waits for it,
         // so typing into a big text does not start a thread per key press. Its end repaints.
+        // Quick work does not wait: a slow regex kept every other tool from showing anything.
         if self.job.is_some() {
-            return;
+            if self.slow() {
+                return;
+            }
+            self.job = None;
         }
         let stale = big && self.counts_stale();
         if self.done.as_ref() == Some(&key) && !stale {
@@ -4389,6 +4393,15 @@ mod tests {
         s.opts.regex = false;
         s.refresh(&ctx);
         assert!(s.job.is_none() && s.out.warn.is_none());
+        // A regex still running does not hold up a quick tool, and its answer is not shown later.
+        s.opts.regex = true;
+        s.refresh(&ctx);
+        assert!(s.job.is_some());
+        s.opts.cat = Cat::Case;
+        s.opts.case = Case::Upper;
+        s.refresh(&ctx);
+        assert!(s.job.is_none());
+        assert_eq!(s.out.text, text.to_uppercase());
     }
 
     #[test]
