@@ -2,6 +2,80 @@
 
 [English](CHANGELOG.md)
 
+## Chưa phát hành: đợt 13
+
+Các thay đổi trong đợt 13 của bản native: mọi công cụ và trang Tiện ích được rà lại về lỗi, mất dữ liệu, cửa sổ hẹp và các tính năng hằng ngày còn thiếu. Số phiên bản chưa được nâng.
+
+### Bản native: khung ứng dụng
+- **Mới:** cài đặt chia thành các tab, command palette có mục riêng cho từng tab. Ctrl+\ mở lại cặp chia đôi gần nhất (trừ khi đang ở Code), mức thu phóng Ctrl+= / Ctrl+- được giữ làm cỡ chữ. Palette ưu tiên từ trọn vẹn hơn các chữ cái rời, nên `cron`, `uuid` hay `git` ra đúng trang trước tiên.
+- **Sửa:** bảng chọn màu nền và màu nhấn không còn tự đóng cùng với cài đặt. Khung cài đặt không còn bị cắt ở 400 px. Arke tạm ẩn khi palette, cài đặt hoặc hộp thoại nằm trên nó. Khi chia đôi, bấm vào hộp thoại đang nằm trên khung kia không còn làm công cụ của nó mất bàn phím.
+- **Giao diện:** dấu chọn, nút tròn, đường viền và vòng focus rõ hơn; chế độ tương phản có tác dụng cả trong Database và API; nút chính phản hồi khi rê chuột và khi có focus; thông báo dài hiện lâu hơn. Trong tiếng Anh, số đếm một hiện là "1 file", không phải "1 files".
+
+### Bản native: khoá và sao lưu
+- **Mới:** hộp thoại khôi phục liệt kê chỗ khác nhau của từng phần, bỏ bớt được từng phần. Lần khôi phục gần nhất hoàn tác được trong 7 ngày. Bản sao lưu có thêm ngày đã lưu trong Lịch, đơn vị, hẹn giờ, môi trường của Database và tìm kiếm của Elasticsearch.
+- **Sửa:** một phần bị hỏng không còn chặn việc khôi phục các phần còn lại; bản sao lưu hỏng được liệt kê thay vì biến mất và không được tính là bản của hôm nay; bản sao lưu rỗng bị từ chối, ổ đĩa đầy được báo rõ.
+
+### Bản native: Tiện ích
+- **Thay đổi:** danh sách hiện mỗi trang một dòng, mô tả nằm trong tooltip, nên gần như mọi trang đều vừa. Ô tìm hiểu cả từ liên quan như `password` hay `compare`, bằng tiếng Anh và tiếng Việt.
+
+### Bản native: Database và Elasticsearch
+- **Database, mới:** F4 hoặc menu của ô mở dòng mà khoá ngoại trỏ tới; dán được các ô chép từ bảng tính; đặt NULL hoặc chuỗi rỗng cho mọi ô đang chọn; Tab / Shift+Tab sửa ô kế tiếp / trước; SQL có màu trong trình soạn thảo, DDL và phần xem trước SQL.
+- **Database, sửa (mất dữ liệu):** ô được mở ra mà không sửa thì giữ nguyên (trước đây NULL thành chuỗi rỗng, `12.50` thành `12.5`). Ctrl+S khi đang gõ lưu cả ô đó, ô bị cuộn khỏi tầm nhìn vẫn giữ chữ.
+- **Database, sửa:** Cấu trúc hiện đủ cột khi cửa sổ hẹp; bảng đang mở được đánh dấu trong cây.
+- **Elasticsearch, mới:** kéo hoặc bấm biểu đồ để phóng to khoảng thời gian; cột giờ địa phương; ô lọc trong phần chọn index và trong Quản lý; phần chọn index có data stream; tạo alias; **Ngừng chờ** một request chậm.
+- **Elasticsearch, sửa:** document, template, index hoặc alias bị cluster từ chối được mở lại cùng nội dung đã gõ và lý do. Câu trả lời có shard lỗi hoặc document lỗi không còn được báo là thành công. Lỗi khi tải hiện nút thử lại thay vì tải mãi. Đóng hộp thoại đang sửa sẽ hỏi trước, force merge và rollover cũng vậy.
+
+### Bản native: API
+- **Mới:** các tab đang mở trở lại sau khi khởi động lại; biến lấy từ response được lưu; sửa hàng loạt dùng được cho môi trường.
+- **Sửa:** biến lồng nhau luôn được thay đúng, `:id` không còn làm đổi `:idx`. Lệnh cURL chép từ trình duyệt được đọc đúng. Sửa hàng loạt giữ mô tả, dấu bí mật và file. Request gửi lại từ lịch sử lấy phần bí mật đã che từ request đã lưu, nếu không có thì dừng gửi và nói lý do. Khi dịch vụ Relay thiếu hoặc đã dừng, ứng dụng giải thích và chỉ cách xử lý.
+- **Khung hẹp:** dưới 680 px, khung hiện danh sách hoặc nội dung, có nút chuyển trên header.
+- **Thay đổi:** ứng dụng không còn kèm sẵn collection API nào.
+
+### Bản native: Code và Git
+- **Code, mới:** màu và chữ cái trạng thái git trong Explorer, dùng được phím mũi tên, Enter, F2 và Del; Ctrl+C / Ctrl+X khi không chọn gì lấy cả dòng; Ctrl+Shift+F tìm phần đang chọn.
+- **Code, sửa:** khung dưới 520 px mở thanh bên đè lên trình soạn thảo (Ctrl+B) thay vì ép hẹp nó. Diff có số dòng trong phần xem git, vừa khung hẹp và không còn mất dòng bị xoá bắt đầu bằng `-- `. Thanh tìm không còn che các dòng đầu, chuyển tab giữ vị trí cuộn, mở nhanh không còn kẹt ở bước lập chỉ mục.
+- **Git, mới:** ảnh được hiện trước và sau thay đổi; ô lọc nhánh, remote và tag ở thanh bên.
+- **Git, sửa:** **Bỏ stage tất cả** giữ lượt merge đang dở, **Stage tất cả** hỏi trước khi có file xung đột. File tên `[x].t` không còn bị hiểu là mẫu khớp cả `x.t`. Đổi tên file hiện đúng là đổi tên. Các dòng đã chọn và lượt amend đang dở vẫn còn sau khi làm mới. Ô commit luôn trong tầm nhìn khi khung thấp.
+- **Trình gộp:** từ bị thay đổi được đánh dấu trong dòng đã sửa, tải lại được file khi nó đã đổi trên đĩa. **Sửa (mất dữ liệu):** dấu mốc bản gốc thứ hai không còn làm rơi nội dung của bản gốc.
+- **So sánh văn bản, mới:** thanh công cụ gọn hơn, Ctrl+F tìm cả trong dòng đang gập, Ctrl+Z / Ctrl+Y qua mọi thay đổi đã chép. **Sửa:** hai file chỉ khác kiểu xuống dòng không còn bị báo là giống hệt; khi lưu sẽ hỏi nếu file đã đổi trên đĩa, và giữ kiểu xuống dòng của file.
+
+### Bản native: Terminal và Linux
+- **Terminal, mới:** thanh cuộn có dấu cho lệnh lỗi và chỗ khớp; kéo được vạch chia đôi, Alt+mũi tên để chuyển khung; Shift+bấm nới vùng chọn; tab hiện lệnh đang chạy hoặc thư mục.
+- **Terminal, sửa:** Alt+chữ cái từng bị gửi hai lần; Enter hoặc Esc dùng để đóng hộp thoại không còn lọt vào shell; Alt+C / Alt+R trong ô tìm không còn gõ chữ vào ô; cuộn chậm bằng bánh xe hoặc touchpad không còn bị bỏ qua.
+- **Linux, mới:** cảnh báo ở trang tổng quan mở trang giải thích nó; mở shell trong container; đọc lại log bằng sudo; Terminal, Sửa và Xoá trong menu của server.
+- **Linux, sửa:** đăng nhập thất bại không còn tự thử lại, vì có thể khiến máy bị fail2ban chặn. Form server hỏi trước khi bỏ thay đổi chưa lưu. Lệnh được chạy tối đa 10 phút, **Dừng chờ** để thôi đợi sớm hơn.
+
+### Bản native: OneDrive, Mermaid, Lịch
+- **OneDrive, sửa:** tên dài được cắt gọn trong hộp thoại, đổi tên vẫn giữ bộ lọc, F5 chờ hộp thoại đang mở đóng lại.
+- **Mermaid, mới:** ngoặc, dấu nháy hoặc khối chưa đóng được báo lỗi kèm dòng và cột, bấm một lần để sửa. Sơ đồ tuần tự vẽ được message `-)` và `-x`; sơ đồ git nối đúng merge có tag và cherry-pick; Gantt đọc `dateFormat`, `excludes` và `axisFormat`.
+- **Mermaid, sửa:** sơ đồ mới từ AI hỏi trước khi thay phần chưa lưu và không còn gắn với file đang mở. Khung dưới 560 px đặt trình soạn thảo phía trên sơ đồ.
+- **Lịch, mới:** bấm vào một ngày để xem thông tin lịch âm, kèm ngày hoàng đạo hay hắc đạo; bấm lần nữa để mở trong Google Calendar. Ngày âm lịch đã lưu sửa được. Khung lịch âm chia hai cột khi đủ chỗ.
+- **Lịch, sửa:** phần đổi ngày từng lệch một năm với tháng 1/1900 và cuối năm âm lịch 2100; không còn báo "đã lưu" khi lưu thất bại.
+
+### Bản native: Gõ Việt
+- **Mới:** danh sách từ luôn giữ nguyên như đã gõ, thêm các từ lập trình thường gặp bằng một lần bấm; `sđt`, `QĐ`, `HĐND`, `HĐLĐ` gõ được chữ đ (`HDD`, `TDD` giữ nguyên); Backspace sau dấu cách cho gõ tiếp từ trước đó.
+- **Sửa:** các từ tiếng Anh như lists, tests, deeper, reference giữ nguyên, `tesst`, `sofft` cho ra test, soft. Dấu gõ muộn vẫn cho đúng từ (`dduwocwj`, `vietej`).
+
+### Bản native: các trang Tiện ích
+- **JSON:** chọn mảng làm các dòng CSV; gợi ý khi gõ truy vấn (Tab); hoàn tác tới 20 bước; mở được file UTF-16. Sửa: So sánh và Schema không còn tràn qua mép phải.
+- **Bảng CSV:** tới dòng (Ctrl+G), chọn cột hoặc dòng (Ctrl+Space / Shift+Space), các menu Chèn, Xoá và Dọn dữ liệu có nhãn. **Sửa (mất dữ liệu):** khi lưu sẽ hỏi nếu chương trình khác đã đổi file. Đọc lại văn bản với dấu phân cách khác vẫn giữ file và bảng mã của nó.
+- **Định dạng mã:** thanh công cụ hai hàng và khung kết quả lớn hơn. Thủ tục SQL, `CASE`, `DELIMITER` và dữ liệu `COPY` được trình bày mà không mất gì. Sửa: kết quả HTML, XML và CSS giữ đúng ý nghĩa; YAML sang JSON đọc được anchor, alias và gộp `<<`.
+- **Dữ liệu mẫu:** đoán cột từ CREATE TABLE, JSON hoặc dòng tiêu đề CSV; các cột sai được liệt kê, bấm để tới từng cột.
+- **Xem file log:** chọn được chữ trong một dòng; mức log lấy từ mã HTTP của dòng nginx / Apache; đọc thời gian Unix trong dòng JSON. Sửa: không cho xuất khi file còn đang đọc hoặc lọc, vì file mới từng bị thiếu dòng; F3 bắt đầu từ các dòng đang hiện.
+- **Regex:** các mẫu thường dùng ngay ở màn hình đầu; dừng được lượt tìm lâu; khi không khớp, trang cho biết cờ nào sẽ giúp; hoàn tác được việc nạp mẫu. Sửa: `$` khớp trước dấu xuống dòng kiểu Windows, `\n`, `\t` dùng được trong chuỗi thay thế.
+- **Thời gian:** khoảng thời gian có phần thập phân (`1.5h`, `PT1.5S`), cả dòng crontab, thời gian trong dấu nháy; ngày làm việc có thể tính cả ngày cuối; cập nhật ngày lễ 2026 và 2027, Vancouver giữ giờ mùa hè từ tháng 3/2026.
+- **Hẹn giờ và Tra cứu nhanh:** vòng trung bình, nhanh nhất và chậm nhất; Shift+Enter điền các chỗ `<trống>` của một mục tra cứu trước khi chép; thêm 35 mục và sửa các mục sai. Sửa: đổi thời lượng Pomodoro không còn làm kết thúc lượt đang chạy; lưu thất bại được báo và thử lại.
+- **Màu sắc, Ảnh, Mã QR:** kéo cạnh để đổi và dời vùng cắt; **Lưu rồi mở** trước khi thay ảnh còn chỉnh sửa chưa lưu; đổi tên và sửa được bảng màu; xem lần lượt các mã của một loạt; mở liên kết đã quét.
+- **Mã hoá & Hash:** xem byte đã giải mã dạng chữ hoặc hex; đối chiếu chữ ký webhook và cả file SHA256SUMS; khoá HMAC có thể là Base64; đọc được văn bản UTF-16. Sửa: dữ liệu gzip nhiều phần được đọc đủ.
+- **Xử lý văn bản và Ký tự Unicode:** mỗi công cụ văn bản có mẫu riêng; liệt kê mỗi kết quả khớp một lần; ký tự dùng gần đây. Sửa: câu không còn bị ngắt ở dấu chấm trong `example.com` hay `3.5`; hoàn tác ở trang Unicode giữ văn bản hiện tại.
+- **Máy tính lập trình và Đổi đơn vị:** `200 + 10%` là 220, `round(x, n)`, `log(1000, 10)`; thêm đơn vị như EB, carat, chỉ và lượng. Sửa: hệ số inHg từng sai; phím mũi tên xuống không còn xoá dòng đang gõ.
+- **Markdown:** nút trên thanh công cụ có tên; các menu Chèn, Xuất và Công cụ; ảnh chụp màn hình dán vào được lưu trong `images/` cạnh tài liệu; callout kiểu Obsidian và `==tô sáng==`. **Sửa (mất dữ liệu):** Mới và Mở không còn làm mất chữ gõ khi câu hỏi lưu đang mở. **Sửa (bảo mật):** đường dẫn ảnh không còn trỏ được tới thư mục chia sẻ qua mạng.
+- **Ghi chú và Đoạn mã:** bảng trong phần xem ghi chú; Ctrl+Enter chép đoạn mã đã điền. **Sửa (mất dữ liệu):** thay đổi được lưu ít nhất mỗi 3 giây khi đang gõ, lưu thất bại được thử lại; ghi chú bị xoá hết chữ vào thùng rác kèm nội dung cũ; file ghi chú không đọc được hiện trang lỗi thay vì danh sách trống; tên việc, hạn và thẻ đang gõ được giữ khi chuyển mục.
+- **Biến môi trường, Giám sát hệ thống, Mạng:** menu chuột phải trên biến; chép "Máy này" dạng chữ; F5 làm mới mọi tab của Giám sát hệ thống. Sửa: đóng bản nháp PATH đã sửa phải bấm hai lần; phần kiểm tra cổng nói rõ rằng chờ ngắn có thể khiến cổng đóng hiện là hết thời gian chờ.
+
+### Đã kiểm tra những gì
+Ứng dụng đã được build với tất cả các thay đổi này, và logic mới có unit test. Chưa phải mọi thay đổi giao diện trong mục này đều đã được xem trên ứng dụng đang chạy.
+
 ## Chưa phát hành: đợt 12
 
 Các thay đổi trong đợt 12 của bản native, phần lớn về bố cục và độ dễ đọc khi cửa sổ rộng và hẹp. Số phiên bản chưa được nâng.
