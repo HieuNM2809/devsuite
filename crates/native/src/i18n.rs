@@ -8384,6 +8384,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Giá trị phổ biến của trường này trong trang", "Frequent values of this field on this page"),
             ("Có trong {} / {} document của trang này", "In {} of the {} documents on this page"),
             ("Snapshot đang chạy", "The snapshot is still running"),
+            ("Mở tool trong cửa sổ riêng / đưa về cửa sổ chính", "Open the tool in its own window / bring it back"),
+            ("Tìm tiện ích", "Search tools"),
+            ("Tiện ích trước / sau", "Previous / next tool"),
         ])
     })
 }
