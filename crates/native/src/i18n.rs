@@ -9155,6 +9155,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đưa lại màu {c} vừa bỏ khỏi bảng màu (Ctrl+Z)", "Bring back the colour {c} removed from the palette (Ctrl+Z)"),
             ("Thêm alias", "Add alias"),
             ("Vòng tròn", "Turn"),
+            ("Chỉ so sánh 64 KB đầu của nội dung", "Only the first 64 KB of the body were compared"),
         ])
     })
 }
