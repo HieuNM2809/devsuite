@@ -211,6 +211,8 @@ struct Run {
     math: bool,
     /// Small raised text: footnote references, `<sup>` and `<sub>`.
     sup: bool,
+    /// `==text==`: highlighted, as in Obsidian and Typora.
+    mark: bool,
     link: Option<String>,
     image: Option<String>,
     /// `<img width>`, in points.
@@ -245,6 +247,9 @@ enum Block {
     Math { tex: String, text: String },
     /// `kind` is set for GitHub alerts (`> [!NOTE]` …).
     Quote { kind: Option<BlockQuoteKind>, blocks: Vec<Block> },
+    /// A callout as Obsidian writes them: `> [!kind] Title`, any kind, `fold` for `[!kind]+` (open)
+    /// and `[!kind]-` (closed). The five bare GitHub alerts stay `Quote`.
+    Callout { kind: String, title: Vec<Run>, fold: Option<bool>, blocks: Vec<Block> },
     /// `loose`: items were separated by blank lines, so they get paragraph spacing.
     List { start: Option<u64>, loose: bool, items: Vec<Item> },
     Rule,
@@ -265,6 +270,8 @@ type DefEntry = (Vec<Run>, Vec<Vec<Block>>);
 enum Frame {
     Root(Vec<Block>),
     Quote(Option<BlockQuoteKind>, Vec<Block>),
+    /// A quote whose first line turned out to be a callout head: (kind, title, fold, blocks).
+    Callout(String, Vec<Run>, Option<bool>, Vec<Block>),
     List(Option<u64>, bool, Vec<Item>),
     Item(Option<bool>, usize, Vec<Block>),
     Note(String, Vec<Block>),
@@ -277,7 +284,7 @@ enum Frame {
 impl Frame {
     fn blocks(&mut self) -> Option<&mut Vec<Block>> {
         match self {
-            Frame::Root(b) | Frame::Quote(_, b) | Frame::Item(_, _, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) | Frame::Def(b) => Some(b),
+            Frame::Root(b) | Frame::Quote(_, b) | Frame::Callout(_, _, _, b) | Frame::Item(_, _, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) | Frame::Def(b) => Some(b),
             Frame::List(..) | Frame::DefList(_) => None,
         }
     }
@@ -363,7 +370,23 @@ impl Parse {
 
     /// The runs collected so far, bare URLs linked, outer white space trimmed.
     fn take_runs(&mut self) -> Vec<Run> {
-        trim_runs(emojify_runs(autolink(std::mem::take(&mut self.runs))))
+        trim_runs(mark_runs(emojify_runs(autolink(std::mem::take(&mut self.runs)))))
+    }
+
+    /// At the end of a quote's first line: when it is a callout head (`[!kind] Title`), the quote
+    /// becomes a callout and the line its title. True when it did.
+    fn callout_line(&mut self) -> bool {
+        if !matches!(self.stack.last(), Some(Frame::Quote(None, b)) if b.is_empty()) || self.in_heading || self.image.is_some() {
+            return false;
+        }
+        let Some(first) = self.runs.first_mut().filter(|r| !r.code && !r.math && r.image.is_none()) else { return false };
+        let Some((kind, fold, at)) = callout_head(&first.text) else { return false };
+        first.text.drain(..at);
+        let title = self.take_runs();
+        if let Some(f) = self.stack.last_mut() {
+            *f = Frame::Callout(kind, title, fold, vec![]);
+        }
+        true
     }
 
     fn flush(&mut self) {
@@ -441,6 +464,7 @@ impl Parse {
                     self.push(Block::Math { text: tex_pretty(&tex), tex });
                 }
             }
+            Event::SoftBreak | Event::HardBreak if self.callout_line() => {}
             Event::SoftBreak => self.text(" "),
             Event::HardBreak => self.text("\n"),
             Event::Rule => {
@@ -588,7 +612,10 @@ impl Parse {
             return;
         }
         match t {
-            TagEnd::Paragraph => self.flush(),
+            TagEnd::Paragraph => {
+                self.callout_line();
+                self.flush();
+            }
             TagEnd::Heading(level) => {
                 self.in_heading = false;
                 let runs = self.take_runs();
@@ -602,8 +629,10 @@ impl Parse {
             }
             TagEnd::BlockQuote(_) => {
                 self.close_md();
-                if let Some(Frame::Quote(kind, blocks)) = self.pop_if(|f| matches!(f, Frame::Quote(..))) {
-                    self.push(Block::Quote { kind, blocks });
+                match self.pop_if(|f| matches!(f, Frame::Quote(..) | Frame::Callout(..))) {
+                    Some(Frame::Quote(kind, blocks)) => self.push(Block::Quote { kind, blocks }),
+                    Some(Frame::Callout(kind, title, fold, blocks)) => self.push(Block::Callout { kind, title, fold, blocks }),
+                    _ => {}
                 }
             }
             TagEnd::CodeBlock => {
@@ -919,6 +948,7 @@ impl Parse {
         while self.stack.len() > 1 {
             let b = match self.stack.pop() {
                 Some(Frame::Quote(kind, blocks)) => Block::Quote { kind, blocks },
+                Some(Frame::Callout(kind, title, fold, blocks)) => Block::Callout { kind, title, fold, blocks },
                 Some(Frame::List(start, loose, items)) => Block::List { start, loose, items },
                 Some(Frame::Item(task, no, blocks)) => Block::List { start: None, loose: false, items: vec![Item { task, no, blocks }] },
                 Some(Frame::Center(b)) => Block::Center(b),
@@ -1053,6 +1083,85 @@ fn trim_runs(mut runs: Vec<Run>) -> Vec<Run> {
         r.text = r.text.trim_end().to_string();
     }
     runs
+}
+
+/// Reads the head of a callout, `[!kind]`, `[!kind]+` or `[!kind]-`, at the start of a quote's first
+/// line: the kind (lowercase), whether it folds and starts open, and where the title starts. None
+/// for other text.
+pub fn callout_head(s: &str) -> Option<(String, Option<bool>, usize)> {
+    let rest = s.strip_prefix("[!")?;
+    let end = rest.find(']')?;
+    let kind = &rest[..end];
+    if kind.is_empty() || kind.len() > 24 || !kind.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        return None;
+    }
+    let after = &rest[end + 1..];
+    let fold = match after.as_bytes().first() {
+        Some(b'+') => Some(true),
+        Some(b'-') => Some(false),
+        _ => None,
+    };
+    let after = if fold.is_some() { &after[1..] } else { after };
+    let title = after.trim_start();
+    // Something straight after the bracket is ordinary text ("[!note]s").
+    if !after.is_empty() && title.len() == after.len() {
+        return None;
+    }
+    Some((kind.to_ascii_lowercase(), fold, s.len() - title.len()))
+}
+
+/// Cuts `text` at its `==highlighted==` parts: (highlighted, text) pieces; None when there are
+/// none. Like emphasis, the marks hug the text and stand apart from letters outside, so `a==b`
+/// and `x == y` stay as they are.
+pub fn mark_split(text: &str) -> Option<Vec<(bool, &str)>> {
+    let mut out = vec![];
+    let (mut last, mut from) = (0, 0);
+    while let Some(i) = text[from..].find("==").map(|k| from + k) {
+        let body = i + 2;
+        let before = text[..i].chars().next_back();
+        let opens = before.is_none_or(|c| !c.is_alphanumeric() && c != '=') && text[body..].chars().next().is_some_and(|c| !c.is_whitespace() && c != '=');
+        let close = if opens {
+            text[body..].match_indices("==").map(|(k, _)| body + k).find(|&k| {
+                let after = text[k + 2..].chars().next();
+                text[..k].chars().next_back().is_some_and(|c| !c.is_whitespace() && c != '=') && after.is_none_or(|c| !c.is_alphanumeric() && c != '=')
+            })
+        } else {
+            None
+        };
+        match close {
+            Some(k) => {
+                if i > last {
+                    out.push((false, &text[last..i]));
+                }
+                out.push((true, &text[body..k]));
+                last = k + 2;
+                from = last;
+            }
+            // Past the whole run of `=`.
+            None => from = body + text[body..].len() - text[body..].trim_start_matches('=').len(),
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if last < text.len() {
+        out.push((false, &text[last..]));
+    }
+    Some(out)
+}
+
+/// `==text==` in plain text runs becomes highlighted text; code, math, images and links are left
+/// alone.
+fn mark_runs(runs: Vec<Run>) -> Vec<Run> {
+    let mut out = Vec::with_capacity(runs.len());
+    for r in runs {
+        let plain = !r.code && !r.math && r.image.is_none() && r.link.is_none();
+        match if plain { mark_split(&r.text) } else { None } {
+            Some(parts) => out.extend(parts.into_iter().map(|(mark, t)| Run { text: t.to_string(), mark, ..r.clone() })),
+            None => out.push(r),
+        }
+    }
+    out
 }
 
 /// Bare `http(s)://` and `www.` URLs in text become links, like GitHub's autolinks.
@@ -1822,6 +1931,11 @@ fn outline_into(blocks: &[Block], o: &mut Outline, toc: bool) {
             }
             Block::Para(rs) => runs(o, rs),
             Block::Quote { blocks, .. } | Block::Center(blocks) => outline_into(blocks, o, toc),
+            Block::Callout { title, blocks, fold, .. } => {
+                runs(o, title);
+                // A folded callout may be closed: nothing in it to scroll to.
+                outline_into(blocks, o, toc && fold.is_none());
+            }
             Block::List { items, .. } => items.iter().for_each(|it| outline_into(&it.blocks, o, toc)),
             // Collapsed sections cannot be scrolled to.
             Block::Details { summary, blocks, .. } => {
@@ -1849,9 +1963,14 @@ fn toolbar_width(ui: &egui::Ui, outline: &Outline, env: &Env, toc: bool) -> f32 
         return toc_w;
     }
     // As `kit::btn` measures a button with an icon and a label.
-    let label = crate::i18n::tf(format!("Tải {n} ảnh")).to_string();
+    let label = load_label(n);
     let w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), Color32::WHITE).size().x) + 46.0;
     if toc_w > 0.0 { w + 6.0 + toc_w } else { w }
+}
+
+/// The label of the button that loads `n` web images.
+fn load_label(n: usize) -> String {
+    if n == 1 { crate::i18n::t("Tải ảnh").to_string() } else { crate::i18n::tf(format!("Tải {n} ảnh")).to_string() }
 }
 
 /// The floating buttons at the top right of the preview: "Tải N ảnh" (web images not loaded yet)
@@ -1871,7 +1990,7 @@ fn toolbar_ui(ui: &mut egui::Ui, outline: &Outline, env: &mut Env, view: egui::R
         toc_popup(&b, &outline.toc, p);
     }
     if !pending.is_empty() {
-        let label = crate::i18n::tf(format!("Tải {} ảnh", pending.len()));
+        let label = load_label(pending.len());
         let b = crate::kit::btn(&mut bar, p, "image", &label).on_hover_text(crate::i18n::t("Tải các ảnh trên mạng của trang này (mỗi ảnh tối đa 10 MB)"));
         if b.clicked() {
             for u in pending {
@@ -1976,6 +2095,7 @@ fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
         Block::Math { tex, text } => math_block_ui(ui, tex, text, env, cx, key_of(("math", tex, i, cx.depth))),
         Block::Code { lang, text } => code_ui(ui, lang, text, env, cx, key_of(("code", text, lang, i, cx.depth))),
         Block::Quote { kind, blocks } => quote_ui(ui, *kind, blocks, env, cx),
+        Block::Callout { kind, title, fold, blocks } => callout_ui(ui, callout_style(kind, p.dark, p.fg2), title, *fold, blocks, env, cx, key_of(("callout", kind, blocks.len(), i, cx.depth))),
         Block::List { start, loose, items } => list_ui(ui, *start, *loose, items, env, cx),
         Block::Rule => {
             let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), (cx.size * 0.25).round()), egui::Sense::hover());
@@ -2005,6 +2125,15 @@ fn inline_ui(ui: &mut egui::Ui, runs: &[Run], env: &mut Env, cx: Cx, lh: f32, st
         }
         let w = runs_width(ui, &line, env, cx, lh, strong);
         let room = ui.available_width();
+        // One run of plain text longer than the room (a table cell): egui aligns each of its lines.
+        if let [r] = line.as_slice() {
+            if w > room && !r.code && !r.math && !r.sup && r.link.is_none() && r.image.is_none() {
+                let job = run_job(r, &r.text, env.p, cx, lh, strong);
+                let side = if align >= 1.0 { egui::Align::Max } else { egui::Align::Center };
+                ui.with_layout(egui::Layout::top_down(side), |ui| ui.add(egui::Label::new(job).wrap()));
+                continue;
+            }
+        }
         row_ui(ui, &line, env, cx, lh, strong, if w < room { ((room - w) * align).floor() } else { 0.0 });
     }
 }
@@ -2097,6 +2226,11 @@ fn inline_code_bg(p: &Palette) -> Color32 {
     crate::theme::mix(p.bg, p.fg, if p.dark { 0.1 } else { 0.07 })
 }
 
+/// Behind `==highlighted==` text: a marker's yellow that the text still reads on.
+fn mark_bg(p: &Palette) -> Color32 {
+    crate::theme::mix(p.bg, Color32::from_rgb(0xff, 0xd3, 0x3d), if p.dark { 0.3 } else { 0.5 })
+}
+
 /// Math spans: a faint accent tint, so they read apart from `code`.
 fn math_bg(p: &Palette) -> Color32 {
     crate::theme::mix(p.bg, p.accent, if p.dark { 0.13 } else { 0.07 })
@@ -2152,6 +2286,9 @@ fn run_job(r: &Run, text: &str, p: &Palette, cx: Cx, lh: f32, strong: bool) -> L
     } else {
         let family = if r.strong || strong { crate::theme::semibold() } else { egui::FontFamily::Proportional };
         f.font_id = egui::FontId::new(if r.sup { (cx.size * 0.75).round() } else { cx.size }, family);
+        if r.mark {
+            f.background = mark_bg(p);
+        }
     }
     if r.sup {
         // Without a line height the text keeps to the top of the row: raised.
@@ -2400,17 +2537,17 @@ fn copy_button(ui: &mut egui::Ui, frame: egui::Rect, text: &str, salt: u64, p: &
 }
 
 /// GitHub's alert colour (light, dark), icon and title.
-fn alert_style(k: BlockQuoteKind, dark: bool) -> (Color32, &'static str, &'static str) {
+fn alert_style(k: BlockQuoteKind, dark: bool) -> (Color32, &'static str, String) {
     let c = |l: u32, d: u32| {
         let v = if dark { d } else { l };
         Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
     };
     match k {
-        BlockQuoteKind::Note => (c(0x0969da, 0x4493f8), "info", crate::i18n::t("Ghi chú")),
-        BlockQuoteKind::Tip => (c(0x1a7f37, 0x3fb950), "ok", crate::i18n::t("Mẹo")),
-        BlockQuoteKind::Important => (c(0x8250df, 0xab7df8), "bell", crate::i18n::t("Quan trọng")),
-        BlockQuoteKind::Warning => (c(0x9a6700, 0xd29922), "alert", crate::i18n::t("Cảnh báo")),
-        BlockQuoteKind::Caution => (c(0xd1242f, 0xf85149), "alert", crate::i18n::t("Thận trọng")),
+        BlockQuoteKind::Note => (c(0x0969da, 0x4493f8), "info", crate::i18n::t("Ghi chú").to_string()),
+        BlockQuoteKind::Tip => (c(0x1a7f37, 0x3fb950), "ok", crate::i18n::t("Mẹo").to_string()),
+        BlockQuoteKind::Important => (c(0x8250df, 0xab7df8), "bell", crate::i18n::t("Quan trọng").to_string()),
+        BlockQuoteKind::Warning => (c(0x9a6700, 0xd29922), "alert", crate::i18n::t("Cảnh báo").to_string()),
+        BlockQuoteKind::Caution => (c(0xd1242f, 0xf85149), "alert", crate::i18n::t("Thận trọng").to_string()),
     }
 }
 
@@ -2421,32 +2558,113 @@ fn alert_fill(color: Color32, bg: Color32, dark: bool) -> Color32 {
 
 fn quote_ui(ui: &mut egui::Ui, kind: Option<BlockQuoteKind>, blocks: &[Block], env: &mut Env, cx: Cx) {
     let p = env.p;
-    let bar = (cx.size * 0.25).round();
-    let alert = kind.map(|k| alert_style(k, p.dark));
-    let (v, right) = if alert.is_some() { ((cx.size * 0.6).round().min(40.0) as i8, (cx.size * 0.8).round().min(60.0) as i8) } else { (0, 0) };
-    let mut frame = egui::Frame::new().inner_margin(egui::Margin { left: (bar + cx.size).round().min(120.0) as i8, right, top: v, bottom: v });
-    if let Some((color, _, _)) = alert {
-        // A tinted callout; the bar squares off its left side.
-        frame = frame.fill(alert_fill(color, p.bg, p.dark)).corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 });
+    if let Some(k) = kind {
+        callout_ui(ui, alert_style(k, p.dark), &[], None, blocks, env, cx, 0);
+        return;
     }
+    let bar = (cx.size * 0.25).round();
+    let left = (bar + cx.size).round().min(120.0) as i8;
+    let r = egui::Frame::new().inner_margin(egui::Margin { left, ..Default::default() }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        // Plain quotes are muted.
+        blocks_ui(ui, blocks, env, Cx { fg: p.fg2, tight: false, ..cx }, None);
+    });
+    let rr = r.response.rect;
+    ui.painter().rect_filled(egui::Rect::from_min_max(rr.left_top(), egui::pos2(rr.left() + bar, rr.bottom())), 0.0, p.border);
+}
+
+/// The kinds of Obsidian callout (with their other names) as (colour, icon, title); a kind of the
+/// user's own looks like a note and is titled by its name. `muted` is the colour of a quote.
+fn callout_style(kind: &str, dark: bool, muted: Color32) -> (Color32, &'static str, String) {
+    use crate::i18n::t;
+    let (note, tip, important, warning, caution) = (BlockQuoteKind::Note, BlockQuoteKind::Tip, BlockQuoteKind::Important, BlockQuoteKind::Warning, BlockQuoteKind::Caution);
+    let (like, icon, title) = match kind {
+        "note" => return alert_style(note, dark),
+        "tip" | "hint" => return alert_style(tip, dark),
+        "important" => return alert_style(important, dark),
+        "warning" | "attention" => return alert_style(warning, dark),
+        "caution" => return alert_style(caution, dark),
+        "info" => (note, "info", t("Thông tin")),
+        "todo" => (note, "check", t("Việc cần làm")),
+        "abstract" | "summary" | "tldr" => (note, "list", t("Tóm tắt")),
+        "success" | "check" | "done" => (tip, "ok", t("Thành công")),
+        "question" | "help" | "faq" => (warning, "help", t("Câu hỏi")),
+        "failure" | "fail" | "missing" => (caution, "x", t("Thất bại")),
+        "danger" => (caution, "zap", t("Nguy hiểm")),
+        "error" | "bug" => (caution, "alert", t("Lỗi")),
+        "example" => (important, "list", t("Ví dụ")),
+        "quote" | "cite" => return (muted, "note", t("Trích dẫn").to_string()),
+        own => {
+            let mut c = own.chars();
+            let name = c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect());
+            return (alert_style(note, dark).0, "info", name);
+        }
+    };
+    (alert_style(like, dark).0, icon, title.to_string())
+}
+
+/// The colour, icon and title of the callouts of `kind`, for a menu that inserts them.
+pub fn callout_look(kind: &str, p: &Palette) -> (Color32, &'static str, String) {
+    callout_style(kind, p.dark, p.fg2)
+}
+
+/// The title a callout of `kind` has when it gives none.
+pub fn callout_title(kind: &str) -> String {
+    callout_style(kind, false, Color32::GRAY).2
+}
+
+/// A tinted box with a coloured bar, an icon and a title (`title`, else the style's own). With
+/// `fold` a click on the title opens and closes it.
+#[allow(clippy::too_many_arguments)]
+fn callout_ui(ui: &mut egui::Ui, style: (Color32, &'static str, String), title: &[Run], fold: Option<bool>, blocks: &[Block], env: &mut Env, cx: Cx, salt: u64) {
+    let p = env.p;
+    let (color, icon, name) = style;
+    let bar = (cx.size * 0.25).round();
+    let (v, right) = ((cx.size * 0.6).round().min(40.0) as i8, (cx.size * 0.8).round().min(60.0) as i8);
+    let id = egui::Id::NULL.with(("md-callout", salt));
+    let open = fold.is_none_or(|start| ui.ctx().data(|d| d.get_temp(id)).unwrap_or(start));
+    // The bar squares off the left side.
+    let frame = egui::Frame::new()
+        .inner_margin(egui::Margin { left: (bar + cx.size).round().min(120.0) as i8, right, top: v, bottom: v })
+        .fill(alert_fill(color, p.bg, p.dark))
+        .corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 });
     let r = frame.show(ui, |ui| {
         // As wide as the column whatever the text: a short callout is not a small box.
         ui.set_width(ui.available_width());
-        if let Some((color, icon, title)) = alert {
-            ui.spacing_mut().interact_size.y = (cx.size * 1.5).round();
-            ui.horizontal(|ui| {
-                crate::icons::show(ui, icon, 16.0, color);
-                ui.add_space(8.0);
-                ui.label(RichText::new(title).size(cx.size).family(crate::theme::semibold()).color(color));
+        let lh = (cx.size * 1.5).round();
+        let top = ui.cursor().top();
+        ui.horizontal_top(|ui| {
+            let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, lh), egui::Sense::hover());
+            crate::icons::paint(ui, ir, icon, 16.0, color);
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                // Room for the arrow at the right end.
+                let w = ui.available_width() - if fold.is_some() { 24.0 } else { 0.0 };
+                ui.set_max_width(w.max(40.0));
+                let own = [Run { text: name, ..Default::default() }];
+                inline_ui(ui, if title.is_empty() { &own } else { title }, env, Cx { fg: color, center: false, ..cx }, lh, true, 0.0);
             });
-            ui.add_space((cx.size * 0.4).round());
+        });
+        if fold.is_some() {
+            let line = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+            let arrow = egui::Rect::from_min_size(egui::pos2(line.right() - 18.0, top), egui::vec2(18.0, lh));
+            crate::icons::paint(ui, arrow, if open { "chevron-down" } else { "chevron-right" }, 16.0, color);
+            // A title with a link in it keeps the link's clicks: only the arrow folds then.
+            let hit = if title.iter().any(|r| r.link.is_some()) { arrow } else { line };
+            let resp = ui.interact(hit, id, egui::Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(id, !open));
+            }
         }
-        // Plain quotes are muted; alerts keep the body colour.
-        let fg = if alert.is_some() { cx.fg } else { p.fg2 };
-        blocks_ui(ui, blocks, env, Cx { fg, tight: false, ..cx }, None);
+        if open && !blocks.is_empty() {
+            ui.add_space((cx.size * 0.4).round());
+            blocks_ui(ui, blocks, env, Cx { tight: false, ..cx }, None);
+        }
     });
     let rr = r.response.rect;
-    let color = alert.map_or(p.border, |a| a.0);
     ui.painter().rect_filled(egui::Rect::from_min_max(rr.left_top(), egui::pos2(rr.left() + bar, rr.bottom())), 0.0, color);
 }
 
@@ -2855,7 +3073,7 @@ pub fn anchors(text: &str) -> HashSet<String> {
                 Block::Heading { slug, .. } => {
                     out.insert(slug.clone());
                 }
-                Block::Quote { blocks, .. } | Block::Center(blocks) | Block::Details { blocks, .. } => walk(blocks, out),
+                Block::Quote { blocks, .. } | Block::Callout { blocks, .. } | Block::Center(blocks) | Block::Details { blocks, .. } => walk(blocks, out),
                 Block::List { items, .. } => items.iter().for_each(|it| walk(&it.blocks, out)),
                 Block::Footnotes(notes) => {
                     for (label, blocks) in notes {
@@ -2917,8 +3135,10 @@ fn resolve(base: Option<&Path>, url: &str) -> Option<PathBuf> {
     if path.is_empty() {
         return None;
     }
-    let full = if let Some(rest) = path.strip_prefix(['/', '\\']) {
-        repo_root(base?).join(rest)
+    let full = if path.starts_with(['/', '\\']) {
+        // Every leading slash goes: joining what is left of `/\\server\share` would give a network
+        // path, and reading it would send the Windows login to that server.
+        repo_root(base?).join(path.trim_start_matches(['/', '\\']))
     } else if Path::new(&path).is_absolute() {
         PathBuf::from(&path)
     } else {
@@ -2979,6 +3199,12 @@ fn image_label(url: &str, alt: &str) -> String {
     if alt.is_empty() { url } else { alt }.to_string()
 }
 
+/// `image_label`, saying so when the file is not there.
+fn text_label(url: &str, alt: &str, missing: bool) -> String {
+    let l = image_label(url, alt);
+    if missing { format!("{l} ({})", crate::i18n::t("không tìm thấy tệp")) } else { l }
+}
+
 /// The picture icon before `image_label`: the width it takes, its gap included.
 fn image_icon_w(size: f32) -> f32 {
     size.round() + 4.0
@@ -3033,8 +3259,8 @@ enum Source {
     File(PathBuf),
     Data,
     Web(String),
-    /// Not loadable: a missing file, another scheme, a web image not allowed yet.
-    Text { web: Option<String> },
+    /// Not loadable: a missing file (`missing`), another scheme, a web image not allowed yet.
+    Text { web: Option<String>, missing: bool },
 }
 
 fn source(url: &str, env: &Env) -> Source {
@@ -3042,17 +3268,18 @@ fn source(url: &str, env: &Env) -> Source {
         return Source::Data;
     }
     if let Some(p) = file_url(url) {
-        return if p.is_file() { Source::File(p) } else { Source::Text { web: None } };
+        return if p.is_file() { Source::File(p) } else { Source::Text { web: None, missing: true } };
     }
     if is_remote(url) {
         return match fetch_url(url) {
             Some(f) if env.images.allowed.contains(&f) => Source::Web(f),
-            f => Source::Text { web: f },
+            f => Source::Text { web: f, missing: false },
         };
     }
-    match resolve(env.base.as_deref(), url).filter(|p| p.is_file()) {
-        Some(p) => Source::File(p),
-        None => Source::Text { web: None },
+    match resolve(env.base.as_deref(), url) {
+        Some(p) if p.is_file() => Source::File(p),
+        // Without a folder to look in (a document not saved yet) nothing is known to be missing.
+        found => Source::Text { web: None, missing: found.is_some() },
     }
 }
 
@@ -3062,8 +3289,8 @@ fn image_width(ui: &egui::Ui, r: &Run, url: &str, env: &Env, cx: Cx) -> f32 {
         Source::File(path) => Some(image_key(&path)),
         Source::Data => Some(key_of(("data", url))),
         Source::Web(f) => Some(web_key(&f)),
-        Source::Text { web } => {
-            let job = run_job(&Run { link: Some(String::new()), ..Default::default() }, &image_label(url, &r.text), env.p, cx, (cx.size * 1.5).round(), false);
+        Source::Text { web, missing } => {
+            let job = run_job(&Run { link: Some(String::new()), ..Default::default() }, &text_label(url, &r.text, missing), env.p, cx, (cx.size * 1.5).round(), false);
             let pill = if web.is_some() { 4.0 + pill_size(ui, cx.size).x } else { 0.0 };
             return image_icon_w(cx.size) + ui.fonts_mut(|f| f.layout_job(job)).size().x + pill;
         }
@@ -3093,10 +3320,18 @@ fn image_ui(ui: &mut egui::Ui, url: &str, r: &Run, env: &mut Env, cx: Cx) {
             }
             (key, res)
         }
-        Source::Text { web } => {
+        Source::Text { missing: true, .. } if r.link.is_none() => {
+            // Not a link: there is nothing to open. The tooltip says where it was looked for.
+            let job = run_job(&Run::default(), &text_label(url, alt, true), p, Cx { fg: p.fg3, ..cx }, (cx.size * 1.5).round(), false);
+            image_icon(ui, cx.size, p.fg3);
+            let place = link_file(env.base.as_deref(), url).map_or_else(|| url.to_string(), |f| f.display().to_string());
+            ui.add(egui::Label::new(job)).on_hover_text(place);
+            return;
+        }
+        Source::Text { web, missing } => {
             // Web images load only when asked: the alt text links to the target meanwhile.
             let target = r.link.as_deref().unwrap_or(url);
-            let job = run_job(&Run { link: Some(target.to_string()), ..Default::default() }, &image_label(url, alt), p, cx, (cx.size * 1.5).round(), false);
+            let job = run_job(&Run { link: Some(target.to_string()), ..Default::default() }, &text_label(url, alt, missing), p, cx, (cx.size * 1.5).round(), false);
             image_icon(ui, cx.size, p.accent);
             let resp = ui.add(egui::Link::new(job)).on_hover_text(target);
             if resp.clicked() {
@@ -3734,6 +3969,52 @@ mod tests {
         // Network paths are never read.
         for u in ["file://server/share/x.png", "file:////server/share/x.png", "file:///%5C%5Cserver/x.png", "file://localhost//server/x", "file:///\\\\server\\x"] {
             assert_eq!(file_url(u), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn callout_heads() {
+        assert_eq!(callout_head("[!TIP] Mẹo"), Some(("tip".into(), None, 7)));
+        assert_eq!(callout_head("[!faq]- Sao?"), Some(("faq".into(), Some(false), 8)));
+        assert_eq!(callout_head("[!my-kind]+"), Some(("my-kind".into(), Some(true), 11)));
+        for s in ["[!note]s", "[!]", "[!a b] x", "[note]", "", "[!ghi chú]", "[!note"] {
+            assert_eq!(callout_head(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn obsidian_callouts_have_titles_and_fold() {
+        let b = parse("> [!TIP] Dùng **make**\n> Nhanh hơn.\n\n> [!question]- Vì sao?\n>\n> Vì thế.\n\n> [!info]\n> Chữ\n\n> Chữ [!note] giữa câu\n");
+        assert_eq!(
+            b,
+            vec![
+                Block::Callout { kind: "tip".into(), title: vec![run("Dùng "), Run { strong: true, ..run("make") }], fold: None, blocks: vec![para("Nhanh hơn.")] },
+                Block::Callout { kind: "question".into(), title: vec![run("Vì sao?")], fold: Some(false), blocks: vec![para("Vì thế.")] },
+                Block::Callout { kind: "info".into(), title: vec![], fold: None, blocks: vec![para("Chữ")] },
+                Block::Quote { kind: None, blocks: vec![para("Chữ [!note] giữa câu")] },
+            ]
+        );
+        // Headings inside keep their anchors.
+        assert!(anchors("> [!info] A\n> ## Trong\n").contains("trong"));
+    }
+
+    #[test]
+    fn highlighted_text() {
+        assert_eq!(mark_split("nộp ==trước thứ Sáu==!"), Some(vec![(false, "nộp "), (true, "trước thứ Sáu"), (false, "!")]));
+        assert_eq!(mark_split("==a== ==b=="), Some(vec![(true, "a"), (false, " "), (true, "b")]));
+        for s in ["a==b và c==d", "x == y && z == t", "====", "==mở", "", "=== a ==="] {
+            assert_eq!(mark_split(s), None, "{s}");
+        }
+        let b = parse("Nộp ==sớm== và `==mã==`\n");
+        assert_eq!(b, vec![Block::Para(vec![run("Nộp "), Run { mark: true, ..run("sớm") }, run(" và "), Run { code: true, ..run("==mã==") }])]);
+    }
+
+    #[test]
+    fn image_paths_never_reach_the_network() {
+        let base = Path::new("C:/repo/docs");
+        for u in ["/\\\\server\\share\\x.png", "/%2F%2Fserver/share/x.png", "%5C%5Cserver%5Cshare%5Cx.png", "\\\\\\server\\share\\x.png"] {
+            let p = resolve(Some(base), u).unwrap();
+            assert!(p.starts_with("C:/"), "{u} -> {}", p.display());
         }
     }
 }
