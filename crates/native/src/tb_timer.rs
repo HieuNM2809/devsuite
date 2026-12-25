@@ -622,6 +622,13 @@ fn least_min(el: Duration) -> u32 {
     if el.is_zero() { 1 } else { u32::try_from(el.as_secs() / 60 + 1).unwrap_or(u32::MAX) }
 }
 
+/// `least_min` for the number field of a phase now `set` minutes long: never above `set`. The
+/// field raises a value under its range, so a phase that reached its end after this frame's
+/// `tick` had its length grow by a minute (and saved).
+fn field_low(el: Duration, set: u32) -> u32 {
+    least_min(el).min(set)
+}
+
 // ---------- state ----------
 
 struct Timer {
@@ -803,6 +810,17 @@ impl Timer {
             self.run.start(now);
         }
     }
+    /// Another length: this countdown starts over with it, running unless it was paused or not started.
+    fn set_len(&mut self, len: Duration, now: Instant) {
+        let go = self.run.running() || self.done;
+        self.total = len;
+        self.extra = ZERO;
+        self.run = Run::default();
+        self.done = false;
+        if go {
+            self.run.start(now);
+        }
+    }
     fn name(&self) -> String {
         if self.label.trim().is_empty() { short_len(self.base()) } else { self.label.trim().to_string() }
     }
@@ -838,6 +856,8 @@ pub struct State {
     confirm_reset: Option<Instant>,
     /// The first click of "delete" on a countdown that was started (the second one deletes).
     confirm_del: Option<(u64, Instant)>,
+    /// The countdown whose length is being typed again, the text, and whether to focus the field.
+    edit_len: Option<(u64, String, bool)>,
     /// Messages for the next frame (countdowns that ended while the app was closed).
     pending: Vec<String>,
 }
@@ -860,6 +880,7 @@ impl Default for State {
             confirm_clear: None,
             confirm_reset: None,
             confirm_del: None,
+            edit_len: None,
             pending: Vec::new(),
         }
     }
@@ -969,6 +990,10 @@ impl State {
                     self.pending.push(if x.repeat { tf(format!("{} lượt của \"{}\" đã xong khi ứng dụng đang đóng", ended, x.name())) } else { tf(format!("Hết giờ khi ứng dụng đang đóng: {}", x.name())) });
                 }
                 self.timers.push(x);
+            }
+            // Screenshots only: the first countdown with its length being typed.
+            if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() && std::env::var_os("DEVSUITE_NATIVE_TIMER_EDIT").is_some() {
+                self.edit_len = self.timers.first().map(|x| (x.id, short_len(x.base()), true));
             }
             if let Some(st) = &self.s.sw {
                 (self.sw, self.splits) = restore_sw(st, wall, now);
@@ -1176,16 +1201,18 @@ impl State {
                     chips_done = true;
                 }
                 if controls_done {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.alert_controls(ui, p));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.alert_controls(ui, p, SOUND_W));
                 }
             });
             if !controls_done {
                 ui.horizontal(|ui| {
-                    if !chips_done && ui.available_width() >= chips_w + CONTROLS_W {
+                    // The sound list gives up some width to keep the chips on this row.
+                    if !chips_done && ui.available_width() >= chips_w + CONTROLS_W - SOUND_W + SOUND_MIN_W {
                         show_chips(ui);
                         chips_done = true;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.alert_controls(ui, p));
+                    let sound_w = (ui.available_width() - (CONTROLS_W - SOUND_W)).clamp(SOUND_MIN_W, SOUND_W);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.alert_controls(ui, p, sound_w));
                 });
             }
             if !chips_done {
@@ -1226,7 +1253,7 @@ impl State {
     }
 
     /// Which sound, sound on / off, flash on / off and the shortcuts (in a right-to-left row).
-    fn alert_controls(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn alert_controls(&mut self, ui: &mut egui::Ui, p: &Palette, sound_w: f32) {
         kit::icon_btn(ui, p, "keyboard", t("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại"));
         if kit::icon_btn_on(ui, p, "zap", t("Nháy cửa sổ và thanh tác vụ khi hết giờ"), self.s.flash).clicked() {
             self.s.flash = !self.s.flash;
@@ -1237,7 +1264,7 @@ impl State {
         // Which sound: picking one plays it.
         ui.add_enabled_ui(self.s.sound, |ui| {
             let mut picked = None;
-            egui::ComboBox::from_id_salt("tb-timer-sound").selected_text(self.s.sound_kind.name()).width(120.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("tb-timer-sound").selected_text(self.s.sound_kind.name()).width(sound_w).truncate().show_ui(ui, |ui| {
                 for k in SoundKind::ALL {
                     if ui.selectable_label(self.s.sound_kind == k, k.name()).clicked() {
                         picked = Some(k);
@@ -1275,6 +1302,7 @@ impl State {
 
     fn stopwatch_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        let (page_top, view_h) = (ui.min_rect().top(), ui.clip_rect().height());
         let now = Instant::now();
         if self.sw.running() || self.confirm_reset.is_some_and(|at| at.elapsed() > Duration::from_secs(3)) {
             self.confirm_reset = None;
@@ -1357,7 +1385,10 @@ impl State {
             });
             let line = ui.cursor().top();
             ui.painter().hline(ui.min_rect().x_range(), line, Stroke::new(1.0, p.border));
-            egui::ScrollArea::vertical().id_salt("tb-timer-laps").max_height(360.0).auto_shrink([false, true]).show_rows(ui, 26.0, rows.len(), |ui, range| {
+            // Down to the end of the window, but always some rows. Measured from the top of the
+            // page: a height taken from the screen position would grow while the page scrolls.
+            let laps_h = (view_h - (line - page_top) - 58.0).max(260.0);
+            egui::ScrollArea::vertical().id_salt("tb-timer-laps").max_height(laps_h).auto_shrink([false, true]).show_rows(ui, 26.0, rows.len(), |ui, range| {
                 for i in range {
                     let r = rows[rows.len() - 1 - i];
                     let tag = match bw {
@@ -1423,7 +1454,7 @@ impl State {
                 entered(ui, &r)
             };
             let len_box = |ui: &mut egui::Ui, text: &mut String, w: f32| {
-                let r = ui.add(egui::TextEdit::singleline(text).font(egui::TextStyle::Monospace).hint_text(t("vd. 90s, 1h 5m, @14:30")).desired_width(w).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                let r = ui.add(egui::TextEdit::singleline(text).font(egui::FontId::monospace(13.0)).hint_text(t("vd. 90s, 1h 5m, @14:30")).desired_width(w).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 let hit = entered(ui, &r);
                 r.on_hover_text(t("Ví dụ: 90s · 5m · 1h 5m · 2m30 · 1.5h · 1:30 (phút:giây) · 1:02:03 · số trơn là phút · @14:30 hoặc lúc 14h30: đếm đến giờ đó"));
                 hit
@@ -1553,101 +1584,22 @@ impl State {
         // Deleting a countdown that was started asks for a second click within 3 s.
         let asking = self.confirm_del.filter(|(_, at)| at.elapsed() < Duration::from_secs(3)).map(|(id, _)| id);
         let mut ask = None;
-        for x in &mut self.timers {
-            let rem = x.remaining(now);
-            let stroke = if x.done { Stroke::new(1.0, p.accent) } else { Stroke::new(1.0, p.border) };
-            egui::Frame::new().fill(if x.done { kit::accent_bg(p) } else { p.bg2 }).stroke(stroke).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.push_id(x.id, |ui| {
-                    ui.horizontal(|ui| {
-                        crate::icons::show(ui, if x.done { "bell" } else { "timer" }, 15.0, if x.done { p.accent } else { p.fg3 });
-                        let w = (ui.available_width() - 72.0).max(60.0);
-                        let base = short_len(x.base());
-                        let r = ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(base).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(egui::FontId::new(14.0, crate::theme::semibold())));
-                        if !r.has_focus() && kit::elide(ui, &x.label, w - 8.0, 14.0) != x.label {
-                            r.on_hover_text(x.label.as_str());
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let confirm = asking == Some(x.id);
-                            let started = !x.done && !x.run.elapsed(now).is_zero();
-                            if kit::icon_btn_on(ui, p, "trash", if confirm { t("Bấm lần nữa để xoá hẹn giờ") } else { t("Xoá hẹn giờ") }, confirm).clicked() {
-                                if confirm || !started {
-                                    remove = Some(x.id);
-                                } else {
-                                    ask = Some(x.id);
-                                }
-                            }
-                            if kit::icon_btn_on(ui, p, "swap", t("Lặp lại: hết giờ thì báo rồi tự chạy lại từ đầu"), x.repeat).clicked() {
-                                x.repeat = !x.repeat;
-                                // A finished timer set to repeat starts its next round.
-                                if x.repeat && x.done {
-                                    x.rewind();
-                                    x.run.start(Instant::now());
-                                }
-                            }
-                        });
-                    });
-                    let size = (ui.available_width() / 7.0).clamp(28.0, 46.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let col = if x.done { p.accent } else if x.run.running() { p.fg } else { p.fg2 };
-                        ui.label(RichText::new(fmt_hms(ceil_secs(rem))).monospace().size(size).color(col));
-                        ui.add_space(8.0);
-                        if x.done {
-                            ui.label(RichText::new(t("Hết giờ!")).family(crate::theme::semibold()).size(15.0).color(p.accent));
-                            ui.add_space(8.0);
-                        }
-                        // The buttons are one group, as wide as last frame, so the row wraps them under
-                        // the digits when narrow instead of running past the right edge.
-                        let key = ui.scope_id().with("tb-timer-btns");
-                        let bw: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
-                        let group = ui.allocate_ui_with_layout(Vec2::new(bw, size + 6.0), Layout::left_to_right(Align::Center), |ui| {
-                            if x.done {
-                                // Both start over: the rounds of an earlier repeat are not carried on.
-                                if ui.add(kit::primary(t("Chạy lại"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
-                                    x.rewind();
-                                    x.run.start(Instant::now());
-                                }
-                                if kit::btn(ui, p, "check", t("Tắt")).on_hover_text(t("Đưa về lúc đầu, không chạy")).clicked() {
-                                    x.rewind();
-                                }
-                            } else {
-                                let (icon, tip) = if x.run.running() { ("pause", t("Tạm ngưng")) } else { ("play", if rem == x.total { t("Bắt đầu") } else { t("Tiếp tục") }) };
-                                if kit::btn(ui, p, icon, "").on_hover_text(tip).clicked() {
-                                    x.run.toggle(Instant::now());
-                                }
-                                if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đặt lại")).clicked() {
-                                    let was = x.run.running();
-                                    x.rewind();
-                                    if was {
-                                        x.run.start(Instant::now());
-                                    }
-                                }
-                            }
-                            if kit::btn(ui, p, "plus", &tf(format!("{} phút", 1))).on_hover_text(t("Thêm 1 phút cho lượt này")).clicked() {
-                                x.add_minute(Instant::now());
-                            }
-                        });
-                        let used = group.response.rect.width();
-                        if (used - bw).abs() > 0.5 {
-                            ui.data_mut(|d| d.insert_temp(key, used));
-                            ui.ctx().request_repaint();
-                        }
-                    });
-                    if x.run.running() || x.rounds > 0 {
-                        let mut line = Vec::new();
-                        if x.run.running() {
-                            line.push(tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), rem))));
-                        }
-                        if x.repeat || x.rounds > 0 {
-                            line.push(tf(format!("Lặp lại · đã xong {} lượt", x.rounds)));
-                        }
-                        ui.label(RichText::new(line.join(" · ")).size(12.0).color(p.fg3));
+        let edit_len = &mut self.edit_len;
+        // As many cards side by side as fit, in rows, so a wide window shows more of them at once.
+        let n = ((ui.available_width() / 520.0) as usize).clamp(1, 3);
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for row in self.timers.chunks_mut(n) {
+            ui.columns(n, |cols| {
+                for (ui, x) in cols.iter_mut().zip(row) {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    match timer_card(ui, p, x, now, asking == Some(x.id), edit_len) {
+                        Some(CardAct::Ask) => ask = Some(x.id),
+                        Some(CardAct::Remove) => remove = Some(x.id),
+                        None => {}
                     }
-                    let frac = if x.total.is_zero() { 0.0 } else { 1.0 - rem.as_secs_f32() / x.total.as_secs_f32() };
-                    progress(ui, p, frac, if x.done { p.accent } else if x.run.running() { p.accent } else { p.fg3 });
-                });
+                }
             });
-            ui.add_space(8.0);
+            ui.add_space(4.0);
         }
         if let Some(id) = ask {
             self.confirm_del = Some((id, Instant::now()));
@@ -1753,29 +1705,37 @@ impl State {
         });
         // Wide: the settings and the statistics side by side, so both show without scrolling.
         if ui.available_width() >= 900.0 {
+            ui.spacing_mut().item_spacing.x = 10.0;
             ui.columns(2, |c| {
-                self.pomo_settings_ui(&mut c[0], p);
-                self.stats_ui(&mut c[1], p);
+                c.iter_mut().for_each(|ui| ui.spacing_mut().item_spacing.x = 6.0);
+                let bottom = self.pomo_settings_ui(&mut c[0], p);
+                self.stats_ui(&mut c[1], p, Some(bottom));
             });
         } else {
             self.pomo_settings_ui(ui, p);
-            self.stats_ui(ui, p);
+            self.stats_ui(ui, p, None);
         }
     }
 
-    fn pomo_settings_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// Returns where the card ends.
+    fn pomo_settings_ui(&mut self, ui: &mut egui::Ui, p: &Palette) -> f32 {
         card(ui, p, |ui| {
             head(ui, p, t("Cài đặt"), |_| {});
             let running = self.pomo.run.running();
             // The phase under way cannot be made shorter than what has passed: it would end at once
             // and count as done. A typed number counts when finished ("30" is not 3 on the way).
             let cur = self.pomo.phase;
-            let least = least_min(self.pomo.run.elapsed(Instant::now()));
-            let low = |ph: Phase, max: u32| if ph == cur { least.min(max) } else { 1 };
+            let set = match cur {
+                Phase::Work => self.s.work_min,
+                Phase::Short => self.s.short_min,
+                Phase::Long => self.s.long_min,
+            };
+            let least = field_low(self.pomo.run.elapsed(Instant::now()), set);
+            let low = |ph: Phase| if ph == cur { least } else { 1 };
             egui::Grid::new("tb-timer-pomo-set").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                 for (ph, label, v, max) in [(Phase::Work, t("Tập trung (phút)"), &mut self.s.work_min, 180u32), (Phase::Short, t("Nghỉ ngắn (phút)"), &mut self.s.short_min, 60), (Phase::Long, t("Nghỉ dài (phút)"), &mut self.s.long_min, 120)] {
                     ui.label(RichText::new(label).color(p.fg2));
-                    ui.add_sized([90.0, 30.0], egui::DragValue::new(v).range(low(ph, max)..=max).speed(0.2).update_while_editing(false));
+                    ui.add_sized([90.0, 30.0], egui::DragValue::new(v).range(low(ph)..=max).speed(0.2).update_while_editing(false));
                     ui.end_row();
                 }
                 ui.label(RichText::new(t("Số phiên trước nghỉ dài")).color(p.fg2));
@@ -1800,18 +1760,19 @@ impl State {
             ui.horizontal(|ui| {
                 if kit::btn(ui, p, "refresh", t("Về mặc định 25 / 5 / 15")).clicked() {
                     let d = Saved::default();
-                    self.s.work_min = d.work_min.max(low(Phase::Work, 180));
-                    self.s.short_min = d.short_min.max(low(Phase::Short, 60));
-                    self.s.long_min = d.long_min.max(low(Phase::Long, 120));
+                    self.s.work_min = d.work_min.max(low(Phase::Work));
+                    self.s.short_min = d.short_min.max(low(Phase::Short));
+                    self.s.long_min = d.long_min.max(low(Phase::Long));
                     self.s.cycles = d.cycles;
                 }
             });
-        });
+        })
+        .bottom()
     }
 
     /// The work sessions of the last two weeks as bars, with today, this week, the streak and the
-    /// total.
-    fn stats_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// total. The card ends at `bottom` when it stands beside another one.
+    fn stats_ui(&mut self, ui: &mut egui::Ui, p: &Palette, bottom: Option<f32>) {
         let ctx = ui.ctx().clone();
         let today = chrono::Local::now().date_naive();
         let days = last_days(&self.s.history, today, 14);
@@ -1842,6 +1803,9 @@ impl State {
             });
             if all.sessions == 0 {
                 ui.label(RichText::new(t("Chưa có phiên tập trung nào. Mỗi phiên chạy hết giờ sẽ được tính vào ngày hôm đó.")).color(p.fg2));
+                if let Some(b) = bottom {
+                    ui.set_min_height((b - 12.0 - ui.min_rect().top()).max(0.0));
+                }
                 return;
             }
             // The numbers.
@@ -1867,7 +1831,7 @@ impl State {
             // Bars: sessions per day, the last 14 days.
             let max = days.iter().map(|d| d.1.sessions).max().unwrap_or(0).max(1);
             let w = ui.available_width();
-            let h = 90.0;
+            let h = bottom.map_or(90.0, |b| b - 12.0 - 18.0 - ui.cursor().top()).clamp(90.0, 260.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h + 18.0), egui::Sense::hover());
             let slot = rect.width() / days.len() as f32;
             let bar_w = (slot * 0.6).clamp(6.0, 28.0);
@@ -1893,6 +1857,159 @@ impl State {
     }
 }
 
+/// What a click on a countdown's card asks of the list.
+enum CardAct {
+    /// The first click of "delete" on a started one.
+    Ask,
+    Remove,
+}
+
+/// One countdown: its label and buttons, the digits, what it does, its progress.
+fn timer_card(ui: &mut egui::Ui, p: &Palette, x: &mut Timer, now: Instant, confirm: bool, edit_len: &mut Option<(u64, String, bool)>) -> Option<CardAct> {
+    let mut act = None;
+    let stroke = if x.done { Stroke::new(1.0, p.accent) } else { Stroke::new(1.0, p.border) };
+    egui::Frame::new().fill(if x.done { kit::accent_bg(p) } else { p.bg2 }).stroke(stroke).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.push_id(x.id, |ui| {
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, if x.done { "bell" } else { "timer" }, 15.0, if x.done { p.accent } else { p.fg3 });
+                let w = (ui.available_width() - 104.0).max(60.0);
+                let base = short_len(x.base());
+                let r = ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(base).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(egui::FontId::new(14.0, crate::theme::semibold())));
+                if !r.has_focus() && kit::elide(ui, &x.label, w - 8.0, 14.0) != x.label {
+                    r.on_hover_text(x.label.as_str());
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let started = !x.done && !x.run.elapsed(now).is_zero();
+                    if kit::icon_btn_on(ui, p, "trash", if confirm { t("Bấm lần nữa để xoá hẹn giờ") } else { t("Xoá hẹn giờ") }, confirm).clicked() {
+                        if confirm || !started {
+                            act = Some(CardAct::Remove);
+                        } else {
+                            act = Some(CardAct::Ask);
+                        }
+                    }
+                    let editing = edit_len.as_ref().is_some_and(|e| e.0 == x.id);
+                    if kit::icon_btn_on(ui, p, "edit", t("Đổi thời lượng"), editing).clicked() {
+                        *edit_len = if editing { None } else { Some((x.id, short_len(x.base()), true)) };
+                    }
+                    if kit::icon_btn_on(ui, p, "swap", t("Lặp lại: hết giờ thì báo rồi tự chạy lại từ đầu"), x.repeat).clicked() {
+                        x.repeat = !x.repeat;
+                        // A finished timer set to repeat starts its next round.
+                        if x.repeat && x.done {
+                            x.rewind();
+                            x.run.start(Instant::now());
+                        }
+                    }
+                });
+            });
+            if edit_len.as_ref().is_some_and(|e| e.0 == x.id) {
+                if let Some(d) = len_editor(ui, p, edit_len) {
+                    x.set_len(d, Instant::now());
+                }
+            }
+            let rem = x.remaining(now);
+            let size = (ui.available_width() / 7.0).clamp(28.0, 46.0);
+            ui.horizontal_wrapped(|ui| {
+                let col = if x.done { p.accent } else if x.run.running() { p.fg } else { p.fg2 };
+                digits(ui, &fmt_hms(ceil_secs(rem)), size, col);
+                ui.add_space(8.0);
+                if x.done {
+                    ui.label(RichText::new(t("Hết giờ!")).family(crate::theme::semibold()).size(15.0).color(p.accent));
+                    ui.add_space(8.0);
+                }
+                // The buttons are one group, as wide as last frame, so the row wraps them under
+                // the digits when narrow instead of running past the right edge.
+                let key = ui.scope_id().with("tb-timer-btns");
+                let bw: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+                let group = ui.allocate_ui_with_layout(Vec2::new(bw, size + 6.0), Layout::left_to_right(Align::Center), |ui| {
+                    if x.done {
+                        // Both start over: the rounds of an earlier repeat are not carried on.
+                        if ui.add(kit::primary(t("Chạy lại"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                            x.rewind();
+                            x.run.start(Instant::now());
+                        }
+                        if kit::btn(ui, p, "check", t("Tắt")).on_hover_text(t("Đưa về lúc đầu, không chạy")).clicked() {
+                            x.rewind();
+                        }
+                    } else {
+                        let (icon, tip) = if x.run.running() { ("pause", t("Tạm ngưng")) } else { ("play", if rem == x.total { t("Bắt đầu") } else { t("Tiếp tục") }) };
+                        if kit::btn(ui, p, icon, "").on_hover_text(tip).clicked() {
+                            x.run.toggle(Instant::now());
+                        }
+                        if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đặt lại")).clicked() {
+                            let was = x.run.running();
+                            x.rewind();
+                            if was {
+                                x.run.start(Instant::now());
+                            }
+                        }
+                    }
+                    if kit::btn(ui, p, "plus", &tf(format!("{} phút", 1))).on_hover_text(t("Thêm 1 phút cho lượt này")).clicked() {
+                        x.add_minute(Instant::now());
+                    }
+                });
+                let used = group.response.rect.width();
+                if (used - bw).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(key, used));
+                    ui.ctx().request_repaint();
+                }
+            });
+            // Always there, so the cards of one row are equally high.
+            let mut line = vec![short_len(x.total)];
+            if x.run.running() {
+                line.push(tf(format!("Xong lúc {}", end_clock(chrono::Local::now().naive_local(), rem))));
+            }
+            if x.repeat || x.rounds > 0 {
+                line.push(tf(format!("Lặp lại · đã xong {} lượt", x.rounds)));
+            }
+            let line = line.join(" · ");
+            ui.add(egui::Label::new(RichText::new(line).size(12.0).color(p.fg3)).truncate());
+            let frac = if x.total.is_zero() { 0.0 } else { 1.0 - rem.as_secs_f32() / x.total.as_secs_f32() };
+            progress(ui, p, frac, if x.done { p.accent } else if x.run.running() { p.accent } else { p.fg3 });
+        });
+    });
+    act
+}
+
+/// The big digits of a countdown, centred by their ink in a row of `size` + 6: the line box of a
+/// large font is not centred on its digits, which stood 5 px above the buttons beside them.
+fn digits(ui: &mut egui::Ui, text: &str, size: f32, col: Color32) {
+    let g = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::monospace(size), col));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x, size + 6.0), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    let y = rect.center().y - g.mesh_bounds.center().y;
+    ui.painter().galley(egui::pos2(rect.left(), y), g, col);
+}
+
+/// The row that types a countdown's length again; the new length when it is applied. Closes
+/// itself then, and on Esc or "Huỷ".
+fn len_editor(ui: &mut egui::Ui, p: &Palette, edit: &mut Option<(u64, String, bool)>) -> Option<Duration> {
+    let (_, text, focus) = edit.as_mut()?;
+    let (mut apply, mut close) = (false, false);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let r = ui.add(egui::TextEdit::singleline(text).font(egui::FontId::monospace(13.0)).hint_text(t("vd. 90s, 1h 5m, @14:30")).desired_width(150.0).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+        if std::mem::take(focus) {
+            r.request_focus();
+        }
+        // Enter with a length that cannot be read keeps the field for a correction.
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            apply = true;
+            r.request_focus();
+        }
+        close = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape));
+        let ok = parse_len(text).is_some();
+        apply |= ui.add_enabled(ok, kit::primary(t("Áp dụng"), p)).on_hover_text(t("Đếm lại từ đầu với thời lượng này (Enter)")).on_disabled_hover_text(t("Không đọc được thời lượng (tối đa 99 giờ)")).clicked();
+        close |= kit::btn(ui, p, "close", t("Huỷ")).on_hover_text("Esc").clicked();
+    });
+    ui.add_space(4.0);
+    let len = parse_len(text).filter(|_| apply);
+    if close || len.is_some() {
+        *edit = None;
+    }
+    len
+}
+
 /// Minutes as "45 phút" or "2 giờ 5 phút".
 fn fmt_mins(m: u32) -> String {
     if m < 60 { tf(format!("{} phút", m)) } else { tf(format!("{} giờ {} phút", m / 60, m % 60)) }
@@ -1902,7 +2019,7 @@ fn fmt_mins(m: u32) -> String {
 fn export_laps(ctx: &egui::Context, rows: &[LapRow]) {
     let name = format!("laps-{}.csv", chrono::Local::now().format("%Y%m%d-%H%M"));
     let Some(path) = rfd::FileDialog::new().set_title(t("Xuất bảng vòng")).set_file_name(name).add_filter("CSV", &["csv"]).save_file() else { return };
-    match std::fs::write(&path, format!("\u{feff}{}", laps_csv(rows))) {
+    match crate::theme::write_atomic(&path, &format!("\u{feff}{}", laps_csv(rows))) {
         Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
         Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được tệp: {}", e))),
     }
@@ -1926,13 +2043,14 @@ fn phase_color(p: &Palette, ph: Phase) -> Color32 {
     }
 }
 
-/// A bordered card filling the width.
-fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+/// A bordered card filling the width; returns where it is.
+fn card(ui: &mut egui::Ui, p: &Palette, add: impl FnOnce(&mut egui::Ui)) -> egui::Rect {
+    let r = egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui);
     });
     ui.add_space(10.0);
+    r.response.rect
 }
 
 /// A card title with actions on the right.
@@ -2011,6 +2129,9 @@ fn progress(ui: &mut egui::Ui, p: &Palette, frac: f32, col: Color32) {
 
 /// The room of `alert_controls`: the sound list (120), three 24 px buttons and the gaps.
 const CONTROLS_W: f32 = 214.0;
+/// The width of the sound list, and the least it shrinks to.
+const SOUND_W: f32 = 120.0;
+const SOUND_MIN_W: f32 = 84.0;
 
 /// How wide `status_chip` draws `text`: its margins, the icon, the gap and the text.
 fn chip_width(ui: &egui::Ui, text: &str) -> f32 {
@@ -2031,6 +2152,33 @@ fn status_chip(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, tip: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phase_at_its_end_keeps_its_length_in_the_field() {
+        assert_eq!(field_low(Duration::from_secs(25 * 60), 25), 25);
+        assert_eq!(field_low(Duration::from_millis(25 * 60_000 + 40), 25), 25);
+        assert_eq!(field_low(Duration::from_secs(10 * 60), 25), 11);
+        assert_eq!(field_low(ZERO, 25), 1);
+    }
+
+    #[test]
+    fn a_new_length_starts_the_countdown_over() {
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let new = Duration::from_secs(600);
+        let mut x = Timer { id: 1, label: String::new(), total: Duration::from_secs(120), extra: Duration::from_secs(60), run: Run { acc: ZERO, since: Some(t0) }, done: false, repeat: false, rounds: 0 };
+        x.set_len(new, at(30));
+        assert_eq!((x.total, x.extra, x.remaining(at(40))), (new, ZERO, Duration::from_secs(590)));
+        // A paused one stays paused, a finished one runs.
+        x.run.pause(at(40));
+        x.set_len(new, at(50));
+        assert!(!x.run.running());
+        assert_eq!(x.remaining(at(90)), new);
+        x.run.stop_at(new);
+        x.done = true;
+        x.set_len(new, at(100));
+        assert!(x.run.running() && !x.done);
+    }
 
     fn secs(s: &str) -> Option<f64> {
         parse_duration(s).map(|d| d.as_secs_f64())

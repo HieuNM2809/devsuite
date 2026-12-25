@@ -82,6 +82,11 @@ impl Config {
     fn opts(&self) -> Opts {
         Opts { method: self.method, modern: self.modern, spell: self.spell, auto_cap: self.auto_cap, restore: self.restore }
     }
+
+    /// The app `exe` (lower case) is one the input method does not touch.
+    fn leaves_out(&self, exe: &str) -> bool {
+        self.excluded.iter().any(|x| x == exe)
+    }
 }
 
 fn config_path() -> std::path::PathBuf {
@@ -355,8 +360,17 @@ fn commit(before: &Config, edited: &Config) {
 
 // ------------------------------------------------------------------ abbreviation files
 
+/// The first line of the files we write starts with this, in every version so far.
+const MACRO_HEADER: &str = "# Gõ Việt";
+
+/// A text on one line of our file. Spaces at its ends are written \s: the reader drops bare ones
+/// (files edited by hand have them around the separator).
 fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\r', "").replace('\n', "\\n")
+    let s = s.replace('\\', "\\\\").replace('\t', "\\t").replace('\r', "").replace('\n', "\\n");
+    let body = s.trim_matches(' ');
+    let lead = if body.is_empty() { 0 } else { s.len() - s.trim_start_matches(' ').len() };
+    let trail = s.len() - lead - body.len();
+    format!("{}{body}{}", "\\s".repeat(lead), "\\s".repeat(trail))
 }
 
 fn unescape(s: &str) -> String {
@@ -370,6 +384,7 @@ fn unescape(s: &str) -> String {
         match it.next() {
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
+            Some('s') => out.push(' '),
             Some('\\') => out.push('\\'),
             Some(o) => {
                 out.push('\\');
@@ -382,9 +397,10 @@ fn unescape(s: &str) -> String {
 }
 
 /// The abbreviations as a text file: a line each, "abbreviation=text" (a Tab instead of the = for
-/// an abbreviation that has = or : in it). Line breaks and Tabs in the text are written \n, \t.
+/// an abbreviation that has = or : in it). Line breaks and Tabs in the text are written \n, \t,
+/// spaces at its ends \s.
 fn export_macros(m: &[(String, String)]) -> String {
-    let mut out = String::from("# Gõ Việt — gõ tắt: từ tắt=thay bằng\r\n");
+    let mut out = format!("{MACRO_HEADER} — gõ tắt: từ tắt=thay bằng\r\n");
     for (k, v) in m.iter().filter(|(k, _)| !k.trim().is_empty()) {
         let k = k.trim();
         let sep = if k.contains(['=', ':']) { '\t' } else { '=' };
@@ -427,7 +443,8 @@ impl ParsedMacros {
 
 /// Reads an abbreviation file: JSON (a list of {"key","value"} or [key, value], or one object of
 /// key: value), or text with a line each, "từ=thay bằng", "từ:thay bằng" or a Tab between the
-/// two. Lines starting with # or ; are notes; an abbreviation is one word.
+/// two. Lines starting with # or ; are notes; an abbreviation is one word. Only a file of ours
+/// (its header among the notes at the top) has \n, \t, \s: elsewhere "C:\new" is just that.
 fn read_macros(text: &str) -> ParsedMacros {
     let text = text.trim_start_matches('\u{feff}');
     let t = text.trim_start();
@@ -436,6 +453,7 @@ fn read_macros(text: &str) -> ParsedMacros {
             return p;
         }
     }
+    let ours = text.lines().map(str::trim).take_while(|l| l.is_empty() || l.starts_with(['#', ';'])).any(|l| l.starts_with(MACRO_HEADER));
     let mut p = ParsedMacros::default();
     for line in text.lines() {
         let t = line.trim_end_matches('\r').trim_start();
@@ -449,7 +467,8 @@ fn read_macros(text: &str) -> ParsedMacros {
             p.skipped += 1;
             continue;
         };
-        p.push(k, unescape(v.trim()));
+        // Ours: only plain blanks go, a no-break space at an end belongs to the text.
+        p.push(k, if ours { unescape(v.trim_matches([' ', '\t'])) } else { v.trim().to_string() });
     }
     p
 }
@@ -621,6 +640,10 @@ pub fn is_on() -> bool {
 
 pub fn toggle() {
     let mut s = lock();
+    // Switched with the mouse (tray, the app's own switch): no key told which window is in front
+    // now, and the state is remembered for that one.
+    #[cfg(windows)]
+    win::adopt_front(&mut s);
     toggle_locked(&mut s);
 }
 
@@ -766,6 +789,78 @@ mod win {
     static PENDING: AtomicBool = AtomicBool::new(false);
     /// The Z of Alt+Z is still held: its repeats are swallowed, they do not switch again.
     static HOT_HELD: AtomicBool = AtomicBool::new(false);
+    /// The last window in front that is an app's, as Windows tells of each change (0: not known).
+    static FRONT: AtomicIsize = AtomicIsize::new(0);
+
+    // Declared here: the windows crate has them under a feature this crate does not turn on. This
+    // only tells of windows coming to the front; it sees no input.
+    type WinEventProc = unsafe extern "system" fn(isize, u32, HWND, i32, i32, u32, u32);
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWinEventHook(min: u32, max: u32, module: isize, f: WinEventProc, pid: u32, tid: u32, flags: u32) -> isize;
+        fn UnhookWinEvent(hook: isize) -> i32;
+    }
+    const FOREGROUND_CHANGED: u32 = 3; // EVENT_SYSTEM_FOREGROUND
+    const OUT_OF_CONTEXT: u32 = 0; // WINEVENT_OUTOFCONTEXT: called from this thread's message loop
+
+    /// A window class of the taskbar, the hidden tray icons or the Alt+Tab view: in front only on
+    /// the way to something else (a click on our tray icon), not an app to remember a state for.
+    fn passing_class(class: &str) -> bool {
+        matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland" | "ForegroundStaging" | "MultitaskingViewFrame" | "XamlExplorerHostIslandWindow")
+    }
+
+    fn passing(h: isize) -> bool {
+        if h == 0 || h == TRAY.load(Ordering::SeqCst) {
+            return true;
+        }
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(HWND(h as _), &mut buf) }.max(0) as usize;
+        passing_class(&String::from_utf16_lossy(&buf[..n]))
+    }
+
+    /// The app window to remember when Windows told of `event`: the one in front `now` (the news
+    /// comes a little late), or `event` itself when that is already the taskbar.
+    fn app_window(now: isize, event: isize, passing: impl Fn(isize) -> bool) -> Option<isize> {
+        [now, event].into_iter().find(|h| !passing(*h))
+    }
+
+    fn note_front(event: isize) {
+        let now = unsafe { GetForegroundWindow() }.0 as isize;
+        if let Some(h) = app_window(now, event, passing) {
+            FRONT.store(h, Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "system" fn front_proc(_: isize, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+        note_front(hwnd.0 as isize);
+    }
+
+    /// Another window is in front: a new word, and the app it belongs to.
+    fn enter_window(s: &mut Shared, fg: HWND) {
+        s.fg = fg.0 as isize;
+        s.typer.reset();
+        s.glued = false;
+        s.sentence = vnengine::Sentence::Mid;
+        s.exe = exe_of(fg);
+        if !s.exe.is_empty() {
+            let exe = s.exe.clone();
+            s.recent.retain(|x| *x != exe);
+            s.recent.insert(0, exe);
+            s.recent.truncate(15);
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        s.own_fg = pid != 0 && pid == std::process::id();
+    }
+
+    /// Before a switch by mouse: takes the window in front as the current one. Its own state is
+    /// not loaded: the user switches what the icon shows.
+    pub fn adopt_front(s: &mut Shared) {
+        let h = FRONT.load(Ordering::SeqCst);
+        if h != 0 && h != s.fg {
+            enter_window(s, HWND(h as _));
+        }
+    }
 
     // The watchdog. Windows takes a low-level hook away, without a word, when it answers late
     // too often (a busy or sleeping machine): typing would just stop being Vietnamese.
@@ -926,6 +1021,17 @@ mod win {
         matches!(code, 0x20 | 0x0D | 0x09 | 0x6A..=0x6F | 0xBA..=0xDF | 0xE2) || ((0x30..=0x39).contains(&code) && shift)
     }
 
+    /// The digit typed by a key that does not end a word: the top row (`own`: the layout has the
+    /// digits there; Shift with one ends the word) or the numpad.
+    fn digit_of(code: u16, own: bool) -> Option<char> {
+        let d = match code {
+            0x30..=0x39 if own => code - 0x30,
+            0x60..=0x69 => code - 0x60,
+            _ => return None,
+        };
+        char::from_digit(d as u32, 10)
+    }
+
     /// The character a key that ends a word types, as far as sentences go (US layout): . ! ?,
     /// blanks, a new line, closing quotes and brackets; anything else (arrows too) is `x`.
     fn sentence_char(code: u16, shift: bool) -> char {
@@ -1038,6 +1144,29 @@ mod win {
         if is_up && vk == VK_Z {
             HOT_HELD.store(false, Ordering::SeqCst);
         }
+        let fg = unsafe { GetForegroundWindow() };
+        let fgi = fg.0 as isize;
+        // Our own hidden window is in front while the tray menu is open: nothing to type into, and
+        // not an app to remember a state for.
+        let tray_menu = fgi != 0 && fgi == TRAY.load(Ordering::SeqCst);
+        // A new window in front: a new word, and maybe that app's own on / off. Before the switch
+        // keys: they count for this window.
+        if is_down && !tray_menu && fgi != s.fg {
+            enter_window(&mut s, fg);
+            if !passing(fgi) {
+                FRONT.store(fgi, Ordering::SeqCst);
+            }
+            if s.cfg.per_app {
+                if let Some(on) = s.cfg.app_state.get(&s.exe).copied() {
+                    if on != s.cfg.on {
+                        s.cfg.on = on;
+                        later(repaint);
+                        refresh_tray();
+                    }
+                }
+            }
+        }
+        let left_out = !tray_menu && s.cfg.leaves_out(&s.exe);
         match s.cfg.hotkey {
             Hotkey::CtrlShift => {
                 if is_down && ((ctrl_key && down(VK_SHIFT)) || (shift_key && down(VK_CONTROL))) {
@@ -1057,8 +1186,9 @@ mod win {
                         // The held key repeating: one switch for one press.
                         return true;
                     }
-                    // Not with Ctrl (AltGr is Ctrl+Alt) or Win.
-                    if down(VK_MENU) && !down(VK_CONTROL) && !down(VK_LWIN) && !down(VK_RWIN) {
+                    // Not with Ctrl (AltGr is Ctrl+Alt) or Win; in an app that is left out the
+                    // shortcut is the app's own.
+                    if !left_out && down(VK_MENU) && !down(VK_CONTROL) && !down(VK_LWIN) && !down(VK_RWIN) {
                         HOT_HELD.store(true, Ordering::SeqCst);
                         toggle_locked(&mut s);
                         drop(s);
@@ -1071,39 +1201,9 @@ mod win {
         if !is_down {
             return false;
         }
-        let fg = unsafe { GetForegroundWindow() };
-        let fgi = fg.0 as isize;
-        if fgi != 0 && fgi == TRAY.load(Ordering::SeqCst) {
-            // Our own hidden window is in front while the tray menu is open: nothing to type
-            // into, and not an app to remember a state for.
+        if tray_menu {
             s.typer.reset();
             return false;
-        }
-        // A new window in front: a new word, and maybe that app's own on / off.
-        if fgi != s.fg {
-            s.fg = fgi;
-            s.typer.reset();
-            s.glued = false;
-            s.sentence = vnengine::Sentence::Mid;
-            let exe = exe_of(fg);
-            if !exe.is_empty() {
-                s.recent.retain(|x| *x != exe);
-                s.recent.insert(0, exe.clone());
-                s.recent.truncate(15);
-                if s.cfg.per_app {
-                    if let Some(on) = s.cfg.app_state.get(&exe).copied() {
-                        if on != s.cfg.on {
-                            s.cfg.on = on;
-                            later(repaint);
-                            refresh_tray();
-                        }
-                    }
-                }
-            }
-            s.exe = exe;
-            let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
-            s.own_fg = pid != 0 && pid == std::process::id();
         }
         // DevSuite's own simulation box wants the raw keys.
         if s.own_fg && raw_keys() {
@@ -1111,7 +1211,7 @@ mod win {
             return false;
         }
         // Off, or an app that is left out: nothing is touched, abbreviations included.
-        if !s.cfg.on || s.cfg.excluded.iter().any(|x| *x == s.exe) {
+        if !s.cfg.on || left_out {
             return false;
         }
         if matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CAPITAL) {
@@ -1191,14 +1291,18 @@ mod win {
                 return true;
             }
         }
-        // A word that is not Vietnamese goes back to its keys, then the key that ended it.
-        if ends {
-            if let Some(e) = s.typer.finish_kept(&s.cfg.keep).or_else(|| s.typer.finish(&opts)) {
-                s.typer.reset();
-                drop(s);
-                send(&e, Some(kb));
-                return true;
-            }
+        // A word that is not Vietnamese goes back to its keys, then the key that ended it. A digit
+        // only does that for the words to keep ("test1").
+        let edit = if ends {
+            s.typer.finish_kept(&s.cfg.keep).or_else(|| s.typer.finish(&opts))
+        } else {
+            digit_of(code, own).and_then(|d| s.typer.finish_kept_at_digit(&s.cfg.keep, d))
+        };
+        if let Some(e) = edit {
+            s.typer.reset();
+            drop(s);
+            send(&e, Some(kb));
+            return true;
         }
         if vk == VK_SPACE {
             // Only Space: Tab, Enter or a dot may take a completion the app offers, and then the
@@ -1464,6 +1568,7 @@ mod win {
             for flag in [&CLICKED, &PENDING, &HOT_HELD] {
                 flag.store(false, Ordering::SeqCst);
             }
+            FRONT.store(0, Ordering::SeqCst);
             // The hooks first: without the keyboard one there is no input method, and the tab
             // says why (no tray icon is put up for it).
             let (mut kb, mut ms) = match hook(hinst) {
@@ -1490,6 +1595,9 @@ mod win {
                 TRAY.store(h.0 as isize, Ordering::SeqCst);
                 tray_add(h.0 as isize);
             }
+            // Without it (0) the window of the last key counts, as `handle` notes it.
+            let front = SetWinEventHook(FOREGROUND_CHANGED, FOREGROUND_CHANGED, 0, front_proc, 0, 0, OUT_OF_CONTEXT);
+            note_front(0);
             // GetMessage gives -1 on an error: that ends the loop too.
             let mut hooked = true;
             while !STOP.load(Ordering::SeqCst) && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -1518,6 +1626,10 @@ mod win {
             if hooked {
                 unhook(kb, ms);
             }
+            if front != 0 {
+                UnhookWinEvent(front);
+            }
+            FRONT.store(0, Ordering::SeqCst);
             if let Some(h) = hwnd {
                 tray(h.0 as isize, NIM_DELETE);
                 let _ = DestroyWindow(h);
@@ -1545,6 +1657,33 @@ mod win {
             assert!(!own_char(0x103, 0x31)); // Vietnamese layout of Windows: the 1 key types ă
             assert!(!own_char(0x8000_0041, 0x41)); // a dead key
             assert!(!own_char(0x51, 0x31)); // lower case is only looked at for letters
+        }
+
+        #[test]
+        fn the_taskbar_is_not_the_app_in_front() {
+            for c in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"] {
+                assert!(passing_class(c), "{c}");
+            }
+            // The desktop and folder windows are places to type in.
+            for c in ["Notepad", "Progman", "CabinetWClass", "Chrome_WidgetWin_1", ""] {
+                assert!(!passing_class(c), "{c}");
+            }
+            // 1 is the taskbar, 0 no window.
+            let bar = |h: isize| h < 2;
+            assert_eq!(app_window(5, 5, bar), Some(5));
+            assert_eq!(app_window(6, 5, bar), Some(6)); // late news: the newest window counts
+            assert_eq!(app_window(1, 5, bar), Some(5)); // already on to the tray icon
+            assert_eq!(app_window(1, 1, bar), None); // the click on the tray: the app before stays
+            assert_eq!(app_window(0, 0, bar), None);
+        }
+
+        #[test]
+        fn digits_of_the_top_row_and_the_numpad() {
+            assert_eq!(digit_of(0x31, true), Some('1'));
+            assert_eq!(digit_of(0x31, false), None); // French: the 1 key types &
+            assert_eq!(digit_of(0x69, false), Some('9'));
+            assert_eq!(digit_of(0x41, true), None);
+            assert_eq!(digit_of(0x6A, true), None);
         }
 
         #[test]
@@ -2091,7 +2230,7 @@ impl VietkeyTab {
             return;
         }
         if show.contains("import") {
-            let parsed = read_macros("vn=Việt Nam\nko=không có\nhn=Hà Nội\nhn=Hà Nội (thủ đô)\nsig=Trân trọng,\\nPhòng Kỹ thuật\nkhông phải dòng gõ tắt\n");
+            let parsed = read_macros("# Gõ Việt\nvn=Việt Nam\nko=không có\nhn=Hà Nội\nhn=Hà Nội (thủ đô)\nsig=Trân trọng,\\nPhòng Kỹ thuật\nkhông phải dòng gõ tắt\n");
             self.import = Some(ImportPreview { file: "go-tat-phong-ky-thuat-2026-ban-cuoi.txt".into(), parsed, overwrite: true });
         }
         if show.contains("texts") {
@@ -3153,6 +3292,37 @@ mod tests {
         let text = export_macros(&list);
         assert!(text.starts_with('#'));
         assert_eq!(parse_macros(&text), list);
+    }
+
+    #[test]
+    fn spaces_at_the_ends_of_an_abbreviation_come_back() {
+        let list = pairs(&[("dear", "Dear "), ("in", "  hai  "), ("sp", "   "), ("nb", "\u{a0}x\u{a0}"), ("bs", "\\s "), ("nl", " a \n b "), ("no", "")]);
+        let text = export_macros(&list);
+        assert!(text.contains("dear=Dear\\s\r\n"), "{text}");
+        assert_eq!(parse_macros(&text), list);
+    }
+
+    #[test]
+    fn abbreviation_files_of_earlier_versions_are_read() {
+        // The two forms written before: a Tab between, then =; \\ \n \t in the text, bare spaces.
+        for text in ["# Gõ Việt — gõ tắt: từ tắt<Tab>thay bằng\r\nsig\tChào,\\nHiếu\\tC:\\\\new\\\\s\r\nvn\tViệt Nam \r\n", "\u{feff}# Gõ Việt — gõ tắt: từ tắt=thay bằng\r\nsig=Chào,\\nHiếu\\tC:\\\\new\\\\s\r\nvn = Việt Nam\r\n"] {
+            assert_eq!(parse_macros(text), pairs(&[("sig", "Chào,\nHiếu\tC:\\new\\s"), ("vn", "Việt Nam")]));
+        }
+    }
+
+    #[test]
+    fn backslashes_in_files_of_other_input_methods_stay() {
+        assert_eq!(parse_macros("p:C:\\new\\tools\\src\\\\x"), pairs(&[("p", "C:\\new\\tools\\src\\\\x")]));
+        // Our header counts only among the notes at the top.
+        assert_eq!(parse_macros("p=a\\nb\n# Gõ Việt"), pairs(&[("p", "a\\nb")]));
+        assert_eq!(parse_macros("; mine\n\n# Gõ Việt\np=a\\nb"), pairs(&[("p", "a\nb")]));
+    }
+
+    #[test]
+    fn an_app_left_out_is_found_by_its_exe() {
+        let c = Config { excluded: vec!["code.exe".into()], ..Default::default() };
+        assert!(c.leaves_out("code.exe"));
+        assert!(!c.leaves_out("notepad.exe") && !c.leaves_out(""));
     }
 
     #[test]

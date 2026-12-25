@@ -9091,6 +9091,14 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Số dòng: {}", "Lines: {}"),
             ("Dán hoặc gõ hai văn bản ở thẻ Soạn, mở hai tệp, hoặc thả hai tệp hay hai thư mục vào cửa sổ.", "Paste or type two texts in the Edit tab, open two files, or drop two files or two folders on the window."),
             ("(chưa có tệp này)", "(no such file yet)"),
+            ("Đếm lại từ đầu với thời lượng này (Enter)", "Count again from the start with this length (Enter)"),
+            ("Đổi thời lượng", "Change length"),
+            ("Bỏ qua commit đang rebase? Commit này sẽ không còn trên branch, cùng phần xung đột đã giải quyết cho nó.", "Skip the commit being rebased? It will no longer be on the branch, along with the conflicts resolved for it."),
+            ("Dùng bản của mình (ours) cho {path}? Nội dung file hiện tại, kể cả phần đã giải quyết bằng tay, sẽ bị ghi đè. Không thể hoàn tác.", "Use our version (ours) of {path}? What is in the file now, including anything resolved by hand, will be overwritten. This cannot be undone."),
+            ("Dùng bản của họ (theirs) cho {path}? Nội dung file hiện tại, kể cả phần đã giải quyết bằng tay, sẽ bị ghi đè. Không thể hoàn tác.", "Use their version (theirs) of {path}? What is in the file now, including anything resolved by hand, will be overwritten. This cannot be undone."),
+            ("Đang dở viết lại lịch sử: bấm Tiếp tục hoặc Huỷ ở thanh phía trên trước.", "A history rewrite is unfinished: press Continue or Abandon in the bar above first."),
+            ("HEAD đã đổi từ lúc bật Amend nên chưa sửa commit nào. Xem lại commit cuối rồi bật lại Amend nếu cần.", "HEAD has changed since Amend was ticked, so no commit was amended. Check the last commit, then tick Amend again if needed."),
+            ("Phần làm dở đã bị bỏ khi huỷ: chỉ còn quay về {branch}.", "The unfinished step was dropped by the cancel: all that is left is to go back to {branch}."),
         ])
     })
 }
