@@ -180,6 +180,12 @@ fn dash_comment(c: &[char], i: usize, engine: &str) -> bool {
     c[i] == '-' && c.get(i + 1) == Some(&'-') && (!bs_escapes(engine) || c.get(i + 2).is_none_or(|x| x.is_whitespace() || x.is_control()))
 }
 
+/// Where a `--` or `#` comment ends: at the end of the line, which for PostgreSQL is a lone
+/// carriage return too (the statement after it runs there, so it must be seen).
+fn line_end(ch: char, engine: &str) -> bool {
+    ch == '\n' || ch == '\r' && engine.starts_with("postgres")
+}
+
 /// The end (exclusive) of the `/* … */` comment at `c[i]`; `None` when it is never closed. In
 /// PostgreSQL and SQL Server comments nest; in MySQL and SQLite the first `*/` ends it.
 fn comment_end(c: &[char], i: usize, engine: &str) -> Option<usize> {
@@ -220,7 +226,7 @@ fn e_goes_on(c: &[char], mut i: usize) -> Option<usize> {
     let mut line = false;
     while i < c.len() {
         if c[i] == '-' && c.get(i + 1) == Some(&'-') {
-            while i < c.len() && c[i] != '\n' {
+            while i < c.len() && !line_end(c[i], "postgres") {
                 i += 1;
             }
         } else if c[i].is_whitespace() {
@@ -287,7 +293,7 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
     while i < c.len() {
         if dash_comment(&c, i, engine) || hash_comment(&c, i, engine) {
             let st = i;
-            while i < c.len() && c[i] != '\n' {
+            while i < c.len() && !line_end(c[i], engine) {
                 i += 1;
             }
             open |= exec && past(st, i);
@@ -837,7 +843,7 @@ fn split_scan(c: &[char], from: usize, engine: &str, blocks: bool, out: &mut Vec
     while i < n {
         let ch = c[i];
         if dash_comment(c, i, engine) || hash_comment(c, i, engine) {
-            while i < n && c[i] != '\n' {
+            while i < n && !line_end(c[i], engine) {
                 i += 1;
             }
             continue;
@@ -1959,7 +1965,7 @@ fn bracket_close(c: &[char], i: usize, engine: &str) -> Option<usize> {
                 continue;
             }
             '-' if c.get(j + 1) == Some(&'-') => {
-                while j < c.len() && c[j] != '\n' {
+                while j < c.len() && !line_end(c[j], engine) {
                     j += 1;
                 }
                 continue;
@@ -2069,7 +2075,7 @@ fn tokens_gap(s: &str, engine: &str) -> Vec<(Tok, bool)> {
             // end of its line. In PostgreSQL it is an operator: a string after it may go on in the
             // next line.
             let st = i;
-            while i < n && c[i] != '\n' {
+            while i < n && !line_end(c[i], engine) {
                 i += 1;
             }
             push(&mut out, Tok::Comment(c[st..i].iter().collect::<String>().trim_end().to_string()), &mut gap);
@@ -2485,7 +2491,7 @@ fn in_text_or_comment(c: &[char], pos: usize, engine: &str) -> bool {
         let ch = c[i];
         if ch == '-' && c.get(i + 1) == Some(&'-') {
             // To the end of the line; the cursor just before the line break is still in it.
-            let end = c[i..].iter().position(|x| *x == '\n').map_or(c.len(), |k| i + k);
+            let end = c[i..].iter().position(|x| line_end(*x, engine)).map_or(c.len(), |k| i + k);
             if pos <= end {
                 return true;
             }
@@ -5864,6 +5870,18 @@ mod tests {
             assert!(!saved_upsert(&mut l, "a", name, None, &crate::database::mask_sql_secrets("CREATE USER a IDENTIFIED BY 'real'")));
         }
         assert_eq!(l, kept);
+    }
+
+    #[test]
+    fn fix3_carriage_return_ends_a_postgres_comment() {
+        let sql = "-- clean up\rDELETE FROM orders;";
+        assert!(is_write(sql, "postgres"));
+        assert_eq!(dangers(sql, "postgres").len(), 1);
+        assert_eq!(statements("-- a\rSELECT 1; SELECT 2", "postgres").len(), 2);
+        // MySQL and SQLite read on to the line feed.
+        assert!(!is_write(sql, "mysql"));
+        assert!(!is_write(sql, "sqlite"));
+        assert!(is_write("-- clean up\r\nDELETE FROM orders;", "mysql"));
     }
 
     #[test]

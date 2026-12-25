@@ -168,7 +168,7 @@ fn lead_words(sql: &str, n: usize) -> Vec<String> {
         } else if let Some(x) = t.strip_prefix("/*") {
             x.split_once("*/").map_or("", |p| p.1)
         } else if t.starts_with("--") || t.starts_with('#') {
-            t.split_once('\n').map_or("", |p| p.1)
+            t.split_once(['\n', '\r']).map_or("", |p| p.1)
         } else {
             break;
         }
@@ -648,6 +648,9 @@ pub(crate) struct Edit {
     preview: Option<Vec<String>>,
     /// A row was just added: the grid scrolls to it and selects it (it is below the last row).
     added: bool,
+    /// A save wrote only some of the changes, and which is not known: the rows shown may no longer
+    /// be what the table holds, so an edit is kept even when it equals the value shown.
+    partial: bool,
 }
 
 /// A foreign key of the table shown, to open the row it points to.
@@ -785,7 +788,7 @@ fn put_cell(e: &mut Edit, rows: &[Value], r: usize, c: usize, v: Value) {
             }
         }
         None => {
-            if rows[r][c] == v {
+            if rows[r][c] == v && !e.partial {
                 e.cells.remove(&(r, c));
             } else {
                 e.cells.insert((r, c), v);
@@ -1231,12 +1234,18 @@ impl Drop for Database {
 }
 
 impl Database {
-    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    /// Work that closing DevSuite would cut off or lose, unsaved row edits included (see
+    /// `ToolHooks` in main.rs).
     pub fn busy(&self) -> Option<String> {
-        let v: Vec<&str> = self.tabs.iter().filter(|t| tab_running(t).is_some()).map(|t| t.title.as_str()).collect();
+        let v: Vec<&str> = self.tabs.iter().filter(|t| keeps_open(t)).map(|t| t.title.as_str()).collect();
         (!v.is_empty()).then(|| v.join(", "))
     }
 
+    /// Takes in the answers and sends a script's next statement while nothing here is drawn
+    /// (another tool shown, DevSuite locked or minimised). Draws nothing.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+    }
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
@@ -3398,6 +3407,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         // not the new rows, which a second save would add twice.
                         t.edit.inserts.clear();
                         t.edit.editing = None;
+                        t.edit.partial = t.edit.count() > 0;
                         t.note = Some((crate::i18n::tf(format!("Chỉ {n}/{sent} thay đổi được ghi: có dòng không còn khớp khoá (đã bị sửa hoặc xoá ở nơi khác). Các dòng sửa và xoá được giữ lại để bạn kiểm tra; Bỏ thay đổi để tải lại bảng.")), true));
                         if t.edit.count() == 0 {
                             load_data(ctx, t);
@@ -6598,7 +6608,7 @@ fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8
                     i += 1;
                 }
             } else {
-                while i < end && c[i] != '\n' {
+                while i < end && !matches!(c[i], '\n' | '\r') {
                     i += 1;
                 }
             }
@@ -6635,9 +6645,10 @@ fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8
                 }
             } else {
                 inner_secrets(c, (start + 1, close), found);
-                // `"password": "…"`: the name is quoted itself.
+                // `"password": "…"` or `"password" = '…'`: the name is quoted itself.
                 let mut after = c[i..].iter().skip_while(|x| x.is_whitespace());
-                if close - start <= 40 && after.next() == Some(&':') && after.next() != Some(&':') {
+                let next = after.next();
+                if close - start <= 40 && (next == Some(&':') && after.next() != Some(&':') || q == '"' && next == Some(&'=')) {
                     armed = secret_word(&c[start + 1..close].iter().collect::<String>().to_lowercase());
                 }
             }
@@ -7991,6 +8002,33 @@ mod tests {
             t.job = Some((kind, backend::spawn(&egui::Context::default(), async { Ok(Value::Null) })));
             assert_eq!(keeps_open(&t), asks, "{kind}");
         }
+    }
+
+    #[test]
+    fn fix3_edit_kept_after_a_partial_save() {
+        let rows = vec![json!(["a"])];
+        let mut e = Edit::default();
+        put_cell(&mut e, &rows, 0, 0, json!("b"));
+        put_cell(&mut e, &rows, 0, 0, json!("a"));
+        assert!(e.cells.is_empty());
+        // The table may hold "b" by now: going back to "a" has to be written.
+        e.partial = true;
+        put_cell(&mut e, &rows, 0, 0, json!("a"));
+        assert_eq!(e.cells.get(&(0, 0)), Some(&json!("a")));
+        e.clear();
+        assert!(!e.partial);
+    }
+
+    #[test]
+    fn fix3_quoted_password_column() {
+        let want = format!("UPDATE users SET \"password\" = '{SECRET_MASK}' WHERE id = 1");
+        assert_eq!(mask_sql_secrets("UPDATE users SET \"password\" = 'S3cret' WHERE id = 1"), want);
+        assert_eq!(mask_sql_secrets(&want), want);
+        for q in ["select \"password\", 'x' from t", "select \"password\"::text, 'x'", "select \"city\" = 'x'"] {
+            assert_eq!(mask_sql_secrets(q), q);
+        }
+        // A lone carriage return ends the comment for PostgreSQL.
+        assert_eq!(lead_words("-- note\rBEGIN; x", 1), ["begin"]);
     }
 
     #[test]
