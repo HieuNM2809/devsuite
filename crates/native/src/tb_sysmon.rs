@@ -115,6 +115,8 @@ pub struct Snap {
     pub disks: Vec<Disk>,
     pub took_ms: u32,
     pub err: Option<String>,
+    /// Why a socket table could not be read (`ports` is then not the whole list).
+    pub ports_err: Option<String>,
 }
 
 /// Two throughput series (received / sent, or read / written), bytes per second.
@@ -558,6 +560,22 @@ pub fn protect_reason(pid: u32, name: &str, own: u32) -> Option<&'static str> {
     None
 }
 
+/// The process picked earlier (its PID, creation time and name), if it still runs: a PID alone may
+/// belong to a new process by now. With an unknown creation time (0) the name has to match.
+pub fn find_same<'a>(procs: &'a [Proc], pid: u32, created: u64, name: &str) -> Option<&'a Proc> {
+    procs.iter().find(|x| x.pid == pid && x.name.eq_ignore_ascii_case(name) && (created == 0 || x.created == created))
+}
+
+/// The same question about an open process, asked right before it is ended: `now_created` and
+/// `now_path` are what Windows says about it at this moment.
+pub fn still_same(created: u64, name: &str, now_created: Option<u64>, now_path: &str) -> bool {
+    if created != 0 {
+        return now_created == Some(created);
+    }
+    let file = now_path.rsplit(['\\', '/']).next().unwrap_or("");
+    !file.is_empty() && file.to_lowercase() == name.to_lowercase()
+}
+
 pub fn push_hist(h: &mut Vec<f32>, v: f32) {
     h.push(v);
     if h.len() > HIST {
@@ -697,18 +715,44 @@ pub fn startup_matches(x: &StartupItem, q: &str) -> bool {
     q.is_empty() || x.name.to_lowercase().contains(q) || x.command.to_lowercase().contains(q) || x.location.to_lowercase().contains(q)
 }
 
+/// Programs that only run something else: one that is running says nothing about the item.
+const HOSTS: &[&str] = &["cmd.exe", "rundll32.exe", "regsvr32.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe", "mshta.exe", "conhost.exe"];
+
 /// The running process started from the item's program, if any.
 pub fn startup_running<'a>(x: &StartupItem, procs: &'a [Proc]) -> Option<&'a Proc> {
-    if x.exe.is_empty() {
+    let file = x.exe.rsplit(['\\', '/']).next().unwrap_or("");
+    if file.is_empty() || HOSTS.iter().any(|h| h.eq_ignore_ascii_case(file)) {
         return None;
     }
     procs.iter().find(|p| !p.path.is_empty() && p.path.eq_ignore_ascii_case(&x.exe))
 }
 
+/// The full path of a startup program: a bare name ("rundll32.exe", "cmd") is looked up with
+/// `find`, as Windows does. Empty when it cannot be told: a relative path must not be looked for
+/// in DevSuite's own working folder.
+pub fn startup_exe(exe: &str, find: impl Fn(&str) -> Option<String>) -> String {
+    if exe.is_empty() || std::path::Path::new(exe).is_absolute() {
+        return exe.to_string();
+    }
+    if exe.contains(['\\', '/', ':']) {
+        return String::new();
+    }
+    find(exe).unwrap_or_default()
+}
+
+/// Where Windows finds a program given by name: System32, the Windows folder, then PATH.
+fn find_program(name: &str) -> Option<String> {
+    let var = |n: &str| std::env::var(n).ok();
+    let mut dirs: Vec<String> = var("SystemRoot").map(|r| vec![format!(r"{r}\System32"), r]).unwrap_or_default();
+    dirs.extend(crate::tb_env::split_path(&var("PATH").unwrap_or_default()).iter().map(|d| expand_pct(d, var)));
+    let pathext = crate::tb_env::parse_pathext(var("PATHEXT").as_deref());
+    crate::tb_env::tool_program(name, &dirs, &pathext, crate::tb_env::file_exists).map(|h| h.path.display().to_string())
+}
+
 /// Builds an item from what was read.
 fn startup_item(name: String, command: String, location: String, scope: StartScope, once: bool, enabled: bool, folder_file: bool) -> StartupItem {
     let expanded = expand_pct(&command, |n| std::env::var(n).ok());
-    let exe = if folder_file { expanded.clone() } else { split_command(&expanded).0 };
+    let exe = if folder_file { expanded.clone() } else { startup_exe(&split_command(&expanded).0, find_program) };
     let exe_exists = !exe.is_empty() && std::path::Path::new(&exe).exists();
     StartupItem { name, command, location, scope, once, enabled, exe, exe_exists }
 }
@@ -885,6 +929,7 @@ mod sys {
     const AF_INET: u32 = 2;
     const AF_INET6: u32 = 23;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
 
     fn ft(f: FILETIME) -> u64 {
         (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
@@ -1017,7 +1062,7 @@ mod sys {
     }
 
     fn if_samples() -> Option<Vec<IfSample>> {
-        let b = table(|p, s| unsafe { GetIfTable(Some(p as _), s, false) })?;
+        let b = table(|p, s| unsafe { GetIfTable(Some(p as _), s, false) }).ok()?;
         Some(
             rows::<MIB_IFROW>(&b)
                 .into_iter()
@@ -1139,7 +1184,7 @@ mod sys {
                 Err(e) => s.err = Some(e),
             }
             let names: HashMap<u32, &str> = s.procs.iter().map(|p| (p.pid, p.name.as_str())).collect();
-            s.ports = ports(&names);
+            (s.ports, s.ports_err) = ports(&names);
 
             // Disks change slowly: every 5th sample (10 s).
             if self.tick % 5 == 0 {
@@ -1188,19 +1233,19 @@ mod sys {
         }
     }
 
-    /// One IP Helper table in a u32-aligned buffer, grown until it fits.
-    fn table(f: impl Fn(*mut core::ffi::c_void, *mut u32) -> u32) -> Option<Vec<u32>> {
+    /// One IP Helper table in a u32-aligned buffer, grown until it fits; else the error code.
+    fn table(f: impl Fn(*mut core::ffi::c_void, *mut u32) -> u32) -> Result<Vec<u32>, u32> {
         let mut size = 4096u32;
         for _ in 0..5 {
             let mut buf = vec![0u32; size as usize / 4 + 1];
             let mut sz = (buf.len() * 4) as u32;
             match f(buf.as_mut_ptr() as _, &mut sz) {
-                0 => return Some(buf),
+                0 => return Ok(buf),
                 ERROR_INSUFFICIENT_BUFFER => size = sz + 4096,
-                _ => return None,
+                e => return Err(e),
             }
         }
-        None
+        Err(ERROR_INSUFFICIENT_BUFFER)
     }
 
     /// The rows after a table's dwNumEntries.
@@ -1211,10 +1256,21 @@ mod sys {
         (0..n.min(room)).map(|i| unsafe { std::ptr::read_unaligned(ptr.add(i)) }).collect()
     }
 
-    fn ports(names: &HashMap<u32, &str>) -> Vec<Port> {
+    /// Every socket, and what could not be read: a missing table must not look like free ports.
+    fn ports(names: &HashMap<u32, &str>) -> (Vec<Port>, Option<String>) {
         let name = |pid: u32| names.get(&pid).map_or_else(String::new, |s| s.to_string());
         let mut out = Vec::new();
-        if let Some(b) = table(|p, s| unsafe { GetExtendedTcpTable(Some(p), s, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) }) {
+        let mut errs: Vec<String> = Vec::new();
+        let mut read = |what: &str, v6: bool, r: Result<Vec<u32>, u32>| match r {
+            Ok(b) => Some(b),
+            // A PC without IPv6 has no such table.
+            Err(ERROR_NOT_SUPPORTED) if v6 => None,
+            Err(e) => {
+                errs.push(format!("{what}: {}", std::io::Error::from_raw_os_error(e as i32)));
+                None
+            }
+        };
+        if let Some(b) = read("TCP", false, table(|p, s| unsafe { GetExtendedTcpTable(Some(p), s, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) })) {
             for r in rows::<MIB_TCPROW_OWNER_PID>(&b) {
                 let listen = r.dwState == TCP_LISTEN;
                 out.push(Port {
@@ -1229,7 +1285,7 @@ mod sys {
                 });
             }
         }
-        if let Some(b) = table(|p, s| unsafe { GetExtendedTcpTable(Some(p), s, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) }) {
+        if let Some(b) = read("TCPv6", true, table(|p, s| unsafe { GetExtendedTcpTable(Some(p), s, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0) })) {
             for r in rows::<MIB_TCP6ROW_OWNER_PID>(&b) {
                 let listen = r.dwState == TCP_LISTEN;
                 out.push(Port {
@@ -1244,12 +1300,12 @@ mod sys {
                 });
             }
         }
-        if let Some(b) = table(|p, s| unsafe { GetExtendedUdpTable(Some(p), s, false, AF_INET, UDP_TABLE_OWNER_PID, 0) }) {
+        if let Some(b) = read("UDP", false, table(|p, s| unsafe { GetExtendedUdpTable(Some(p), s, false, AF_INET, UDP_TABLE_OWNER_PID, 0) })) {
             for r in rows::<MIB_UDPROW_OWNER_PID>(&b) {
                 out.push(Port { proto: Proto::Udp, v6: false, addr: ipv4_from_dword(r.dwLocalAddr).to_string(), port: port_from_dword(r.dwLocalPort), remote: None, state: 0, pid: r.dwOwningPid, name: name(r.dwOwningPid) });
             }
         }
-        if let Some(b) = table(|p, s| unsafe { GetExtendedUdpTable(Some(p), s, false, AF_INET6, UDP_TABLE_OWNER_PID, 0) }) {
+        if let Some(b) = read("UDPv6", true, table(|p, s| unsafe { GetExtendedUdpTable(Some(p), s, false, AF_INET6, UDP_TABLE_OWNER_PID, 0) })) {
             for r in rows::<MIB_UDP6ROW_OWNER_PID>(&b) {
                 out.push(Port {
                     proto: Proto::Udp,
@@ -1263,7 +1319,7 @@ mod sys {
                 });
             }
         }
-        out
+        (out, (!errs.is_empty()).then(|| errs.join("; ")))
     }
 
     /// Fixed, removable and RAM disks. Network drives are left out: a disconnected one can block
@@ -1300,10 +1356,16 @@ mod sys {
         }
     }
 
-    /// Ends `pid`, after checking it is still the process created at `created` (PIDs are reused).
-    pub fn kill(pid: u32, created: u64) -> Result<(), String> {
+    /// Ends `pid`, after checking it is still the process created at `created` (PIDs are reused),
+    /// or, when that time is unknown (0), still a process of the program `name`. The open handle
+    /// keeps the PID from being reused between the check and the end.
+    pub fn kill(pid: u32, created: u64, name: &str) -> Result<(), String> {
         let h = Handle(unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|e| err_text(&e))?);
-        if created != 0 && times(h.0).map(|t| t.0) != Some(created) {
+        let path = image_path(h.0);
+        if created == 0 && path.is_empty() {
+            return Err(t("Không kiểm tra được đây có còn là tiến trình đã chọn hay không, nên không dừng.").to_string());
+        }
+        if !still_same(created, name, times(h.0).map(|t| t.0), &path) {
             return Err(t("Tiến trình đã thoát; PID này nay thuộc một tiến trình khác.").to_string());
         }
         unsafe { TerminateProcess(h.0, 1) }.map_err(|e| err_text(&e))
@@ -1322,7 +1384,7 @@ mod sys {
             Snap { err: Some(t("Trình giám sát hệ thống chỉ hỗ trợ Windows.").to_string()), ..Default::default() }
         }
     }
-    pub fn kill(_pid: u32, _created: u64) -> Result<(), String> {
+    pub fn kill(_pid: u32, _created: u64, _name: &str) -> Result<(), String> {
         Err(t("Trình giám sát hệ thống chỉ hỗ trợ Windows.").to_string())
     }
 }
@@ -1452,6 +1514,7 @@ mod demo {
             disks: vec![disk("C:\\", "Windows", "NTFS", false, 476, 31), disk("D:\\", "A data disk with a long label", "NTFS", false, 1863, 402), disk("E:\\", "", "exFAT", true, 58, 44)],
             took_ms: 14,
             err: None,
+            ports_err: None,
         }
     }
 
@@ -1674,6 +1737,12 @@ pub struct State {
     qstart: String,
     start_scope: ScopeFilter,
     start_sel: Option<usize>,
+    /// What was right-clicked. egui ties an open menu to the row number, and a new sample puts
+    /// another process in that row: the menus act on these, never on the row.
+    menu_proc: Option<Proc>,
+    /// The socket, and the process that owned it at that moment.
+    menu_port: Option<(Port, Option<Proc>)>,
+    menu_start: Option<StartupItem>,
 }
 
 impl Default for State {
@@ -1703,6 +1772,9 @@ impl Default for State {
             qstart: String::new(),
             start_scope: ScopeFilter::All,
             start_sel: None,
+            menu_proc: None,
+            menu_port: None,
+            menu_start: None,
         };
         if let Some(name) = demo::state() {
             st.open_demo(name);
@@ -2403,7 +2475,8 @@ impl State {
             let (by, desc) = (self.psort, self.pdesc);
             let mut sort_click = None;
             let mut click: Option<u32> = None;
-            let mut menu: Option<(u32, MenuAct)> = None;
+            let mut menu: Option<MenuAct> = None;
+            let mut target = self.menu_proc.take();
             let mut fold: Option<u32> = None;
             let sel_idx = if std::mem::take(&mut self.scroll_sel) { self.sel.and_then(|pid| rows.iter().position(|x| x.pid == pid)) } else { None };
             let max_cpu_col = p.fg;
@@ -2489,9 +2562,12 @@ impl State {
                     if r.clicked() {
                         click = Some(x.pid);
                     }
+                    if r.secondary_clicked() {
+                        target = Some(x.clone());
+                    }
                     r.context_menu(|ui| {
-                        if let Some(a) = proc_menu(ui, p, x) {
-                            menu = Some((x.pid, a));
+                        if let Some(a) = target.as_ref().and_then(|x| proc_menu(ui, p, x)) {
+                            menu = Some(a);
                         }
                     });
                 });
@@ -2513,18 +2589,24 @@ impl State {
                     self.pdesc = !matches!(k, PSort::Name | PSort::Pid);
                 }
             }
-            if let Some((pid, a)) = menu {
-                self.sel = Some(pid);
-                match a {
-                    MenuAct::End => end = Some(pid),
-                    MenuAct::Ports => {
-                        self.tab = Tab::Ports;
-                        self.port_view = PortView::All;
-                        // pid: so the search is not also read as a port number.
-                        self.qport = format!("pid:{pid}");
+            if let (Some(a), Some(x)) = (menu, &target) {
+                match find_same(&s.procs, x.pid, x.created, &x.name).map(|x| x.pid) {
+                    None => kit::toast(ui.ctx(), kit::Kind::Info, t("Tiến trình không còn chạy.")),
+                    Some(pid) => {
+                        self.sel = Some(pid);
+                        match a {
+                            MenuAct::End => end = Some(pid),
+                            MenuAct::Ports => {
+                                self.tab = Tab::Ports;
+                                self.port_view = PortView::All;
+                                // pid: so the search is not also read as a port number.
+                                self.qport = format!("pid:{pid}");
+                            }
+                        }
                     }
                 }
             }
+            self.menu_proc = target;
         }
         if let Some(pid) = end {
             self.ask_end(s, pid);
@@ -2572,6 +2654,10 @@ impl State {
         });
         ui.add_space(6.0);
 
+        if let Some(e) = &s.ports_err {
+            ui.label(RichText::new(tf(format!("Không đọc được đủ bảng cổng của Windows ({e}): danh sách có thể thiếu."))).size(12.0).color(kit::bad_text(p)));
+            ui.add_space(4.0);
+        }
         let mut end: Option<u32> = None;
         // "What is using port 3000?": the answer above the table.
         if let Some(port) = exact_port(&self.qport) {
@@ -2587,10 +2673,14 @@ impl State {
                     true
                 }
             });
-            let (fill, stroke) = if users.is_empty() { (kit::GREEN.gamma_multiply(0.12), kit::GREEN) } else { (kit::accent_bg(p), p.accent) };
+            // Nobody found in a list that is not whole: not an answer.
+            let unsure = users.is_empty() && s.ports_err.is_some();
+            let (fill, stroke) = if unsure { (AMBER.gamma_multiply(0.12), AMBER) } else if users.is_empty() { (kit::GREEN.gamma_multiply(0.12), kit::GREEN) } else { (kit::accent_bg(p), p.accent) };
             egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, stroke.gamma_multiply(0.6))).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if users.is_empty() {
+                if unsure {
+                    ui.label(RichText::new(tf(format!("Chưa biết cổng {port} có trống hay không."))).family(crate::theme::semibold()));
+                } else if users.is_empty() {
                     ui.label(RichText::new(tf(format!("Cổng {port} đang trống: không có tiến trình nào đang nghe."))).family(crate::theme::semibold()));
                 } else {
                     ui.label(RichText::new(tf(format!("Cổng {port} đang được dùng bởi:"))).family(crate::theme::semibold()));
@@ -2633,14 +2723,15 @@ impl State {
         }
 
         if rows.is_empty() {
-            if exact_port(&self.qport).is_none() {
+            if exact_port(&self.qport).is_none() && s.ports_err.is_none() {
                 let (title, help) = if q.is_empty() { (t("Không có cổng nào"), t("Chưa có tiến trình nào đang nghe cổng.")) } else { (t("Không có cổng nào khớp"), t("Thử số cổng, tên tiến trình hoặc PID.")) };
                 kit::empty_state(ui, p, "search", title, help, |_| {});
             }
         } else {
             let desc = self.port_desc;
             let mut sort_click = None;
-            let mut menu: Option<(u32, MenuAct)> = None;
+            let mut menu: Option<MenuAct> = None;
+            let mut target = self.menu_port.take();
             let mut copy: Option<String> = None;
             let mut browse: Option<String> = None;
             // Narrower address columns below ~760 px so the process name keeps its room.
@@ -2730,7 +2821,12 @@ impl State {
                         let name = if x.name.is_empty() { t("(không rõ)") } else { x.name.as_str() };
                         ui.add(egui::Label::new(name).truncate().selectable(false));
                     });
-                    row.response().context_menu(|ui| {
+                    let r = row.response();
+                    if r.secondary_clicked() {
+                        target = Some((x.clone(), s.procs.iter().find(|o| o.pid == x.pid).cloned()));
+                    }
+                    r.context_menu(|ui| {
+                        let Some((x, _)) = &target else { return };
                         if ui.button(t("Sao chép địa chỉ")).clicked() {
                             copy = Some(endpoint(&x.addr, x.v6, x.port));
                             ui.close();
@@ -2752,11 +2848,11 @@ impl State {
                         }
                         ui.separator();
                         if ui.button(t("Xem tiến trình")).clicked() {
-                            menu = Some((x.pid, MenuAct::Ports));
+                            menu = Some(MenuAct::Ports);
                             ui.close();
                         }
                         if ui.button(RichText::new(t("Dừng tiến trình…")).color(kit::bad_text(p))).clicked() {
-                            menu = Some((x.pid, MenuAct::End));
+                            menu = Some(MenuAct::End);
                             ui.close();
                         }
                     });
@@ -2779,9 +2875,12 @@ impl State {
                     self.port_desc = false;
                 }
             }
-            match menu {
-                Some((pid, MenuAct::End)) => end = Some(pid),
-                Some((pid, MenuAct::Ports)) => {
+            let owner = target.as_ref().and_then(|t| t.1.as_ref()).and_then(|o| find_same(&s.procs, o.pid, o.created, &o.name)).map(|o| o.pid);
+            self.menu_port = target;
+            match (menu, owner) {
+                (Some(_), None) => kit::toast(ui.ctx(), kit::Kind::Info, t("Tiến trình không còn chạy.")),
+                (Some(MenuAct::End), Some(pid)) => end = Some(pid),
+                (Some(MenuAct::Ports), Some(pid)) => {
                     // From a port to its process.
                     self.tab = Tab::Procs;
                     self.pfilter.clear();
@@ -2789,7 +2888,7 @@ impl State {
                     self.sel = Some(pid);
                     self.scroll_sel = true;
                 }
-                None => {}
+                (None, _) => {}
             }
         }
         if let Some(pid) = end {
@@ -2935,6 +3034,7 @@ impl State {
         let mut copy: Option<(String, &'static str)> = None;
         let mut reveal: Option<String> = None;
         let start_sel = self.start_sel;
+        let mut target = self.menu_start.take();
         table_min(ui, "startup", 470.0, |ui| {
         let mut tb = TableBuilder::new(ui)
             .id_salt("sysmon-startup")
@@ -3007,7 +3107,11 @@ impl State {
                 if r.clicked() {
                     click = Some(i);
                 }
+                if r.secondary_clicked() {
+                    target = Some(x.clone());
+                }
                 r.context_menu(|ui| {
+                    let Some(x) = &target else { return };
                     if ui.button(t("Sao chép tên")).clicked() {
                         copy = Some((x.name.clone(), t("Đã sao chép tên")));
                         ui.close();
@@ -3031,6 +3135,7 @@ impl State {
             });
         });
         });
+        self.menu_start = target;
         if let Some(i) = click {
             self.start_sel = Some(i);
         }
@@ -3066,7 +3171,7 @@ impl State {
     fn confirm_ui(&mut self, ctx: &egui::Context, p: &Palette, sh: &Shared, s: &Snap) {
         let Some(c) = self.confirm.as_mut() else { return };
         // The process may be gone by itself meanwhile.
-        let alive = s.procs.iter().any(|x| x.pid == c.pid && (c.created == 0 || x.created == c.created));
+        let alive = find_same(&s.procs, c.pid, c.created, &c.name).is_some();
         let mut answer = None;
         let m = egui::Modal::new(egui::Id::NULL.with("sysmon-end")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(460.0_f32.min(ctx.content_rect().width() - 60.0));
@@ -3122,13 +3227,13 @@ impl State {
         }
         match answer {
             Some(true) => {
-                // Checked again here, against the name the process has now.
+                // `kill` first makes sure the PID is still the process this dialog names.
                 if let Some(why) = protect_reason(c.pid, &c.name, std::process::id()) {
                     c.refuse = Some(why);
                     return;
                 }
                 // Never from a screenshot run.
-                let res = if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() { Err(t("Không ghi trong chế độ chụp màn hình.").to_string()) } else { sys::kill(c.pid, c.created) };
+                let res = if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() { Err(t("Không ghi trong chế độ chụp màn hình.").to_string()) } else { sys::kill(c.pid, c.created, &c.name) };
                 match res {
                     Ok(()) => {
                         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dừng {} (PID {})", c.name, c.pid)));
@@ -3259,6 +3364,58 @@ mod tests {
         // The earliest extension wins.
         assert_eq!(split_command(r"C:\x\go.bat C:\y\other.exe"), s(r"C:\x\go.bat", r"C:\y\other.exe"));
         assert_eq!(split_command("   "), s("", ""));
+    }
+
+    #[test]
+    fn a_menu_keeps_its_process_when_the_rows_change() {
+        let mut node = pr(100, "node.exe", 1.0, 1);
+        node.created = 5;
+        let mut chrome = pr(200, "chrome.exe", 9.0, 1);
+        chrome.created = 6;
+        let procs = vec![chrome.clone(), node.clone()];
+        assert_eq!(find_same(&procs, 100, 5, "node.exe"), Some(&node));
+        // The PID was given to a new process: neither its time nor its name match.
+        let mut other = pr(100, "chrome.exe", 0.0, 1);
+        other.created = 9;
+        assert_eq!(find_same(&[other.clone()], 100, 5, "node.exe"), None);
+        assert_eq!(find_same(&[other], 100, 0, "node.exe"), None);
+        let mut newer = node.clone();
+        newer.created = 9;
+        assert_eq!(find_same(&[newer], 100, 5, "node.exe"), None);
+        assert_eq!(find_same(&[chrome], 100, 5, "node.exe"), None);
+        // Time unknown when it was picked: the name decides.
+        assert_eq!(find_same(&procs, 100, 0, "NODE.EXE"), Some(&node));
+    }
+
+    #[test]
+    fn a_process_is_checked_again_before_it_is_ended() {
+        assert!(still_same(5, "node.exe", Some(5), ""));
+        assert!(!still_same(5, "node.exe", Some(6), r"C:\n\node.exe"));
+        assert!(!still_same(5, "node.exe", None, r"C:\n\node.exe"));
+        assert!(still_same(0, "node.exe", Some(6), r"C:\n\Node.exe"));
+        assert!(!still_same(0, "node.exe", Some(6), r"C:\n\chrome.exe"));
+        assert!(!still_same(0, "node.exe", Some(6), ""));
+        assert!(!still_same(0, "", None, ""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_programs_without_a_folder() {
+        let find = |n: &str| n.eq_ignore_ascii_case("cmd").then(|| r"C:\Windows\System32\cmd.exe".to_string());
+        assert_eq!(startup_exe("cmd", find), r"C:\Windows\System32\cmd.exe");
+        assert_eq!(startup_exe("nowhere.exe", find), "", "unknown, not missing");
+        assert_eq!(startup_exe(r"bin\x.exe", find), "");
+        assert_eq!(startup_exe(r"%NOPE%\x.exe", find), "");
+        assert_eq!(startup_exe(r"C:\Gone\x.exe", find), r"C:\Gone\x.exe");
+        assert_eq!(startup_exe("", find), "");
+    }
+
+    #[test]
+    fn a_running_cmd_is_not_the_startup_item() {
+        let mut cmd = pr(10, "cmd.exe", 0.0, 1);
+        cmd.path = r"C:\Windows\System32\cmd.exe".into();
+        let it = StartupItem { name: "x".into(), command: "cmd /c start y".into(), location: String::new(), scope: StartScope::User, once: false, enabled: true, exe: cmd.path.clone(), exe_exists: true };
+        assert!(startup_running(&it, &[cmd]).is_none());
     }
 
     #[test]

@@ -307,6 +307,35 @@ pub fn expand_env(s: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
     out
 }
 
+/// Still holds a `%NAME%` after expansion: which folder it means is not known.
+pub fn has_reference(s: &str) -> bool {
+    expand_env(s, |_| Some(String::new())) != s
+}
+
+/// The value of `%name%` for a PATH entry: the user's stored variables first, then the machine's,
+/// then this process (whose own copy is as old as DevSuite's start). References inside a stored
+/// value are followed `depth` levels.
+pub fn stored_lookup(name: &str, user: &[RegVal], sys: &[RegVal], process: &dyn Fn(&str) -> Option<String>, depth: u8) -> Option<String> {
+    let hit = if MERGED_VARS.iter().any(|m| m.eq_ignore_ascii_case(name)) { None } else { user.iter().chain(sys).find(|r| r.name.eq_ignore_ascii_case(name)) };
+    match hit {
+        // A value that names itself (`TOOLS=%TOOLS%\x`) means the one from before.
+        Some(r) if r.expand && depth > 0 => Some(expand_env(&r.value, |n| if n.eq_ignore_ascii_case(name) { process(n) } else { stored_lookup(n, user, sys, process, depth - 1) })),
+        Some(r) => Some(r.value.clone()),
+        None => process(name),
+    }
+}
+/// How many levels of `%NAME%` inside stored values are followed.
+const REF_DEPTH: u8 = 4;
+
+/// The drive or server a folder is on (`c:`, `\\server`): folders there wait for the same disk.
+fn root_of(dir: &str) -> String {
+    let d = norm_dir(dir);
+    match d.strip_prefix(r"\\") {
+        Some(rest) => format!(r"\\{}", rest.split('\\').next().unwrap_or("")),
+        None => d.chars().take(2).collect(),
+    }
+}
+
 /// A shell to copy variables for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shell {
@@ -326,7 +355,8 @@ impl Shell {
 }
 
 /// The command that sets `name` to `value` in `sh`, or None when that shell cannot (a bash name
-/// with `(`, a cmd value over several lines).
+/// with `(`, a cmd value over several lines). cmd has no way to write a `"` or a `%` that is safe
+/// to paste: a quote ends the quoted part (what follows could run), `%NAME%` is expanded.
 pub fn export_line(sh: Shell, name: &str, value: &str) -> Option<String> {
     if name.is_empty() || name.contains('=') {
         return None;
@@ -343,7 +373,7 @@ pub fn export_line(sh: Shell, name: &str, value: &str) -> Option<String> {
                 None
             }
         }
-        Shell::Cmd => (!value.contains(['\n', '\r'])).then(|| format!("set \"{name}={value}\"")),
+        Shell::Cmd => (!value.contains(['\n', '\r', '"', '%']) && !name.contains(['\n', '\r', '"', '%', '&', '|', '<', '>', '^'])).then(|| format!("set \"{name}={value}\"")),
         Shell::Bash => {
             let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             ok.then(|| format!("export {name}='{}'", value.replace('\'', r"'\''")))
@@ -391,13 +421,25 @@ pub struct EditFlags {
     pub dup_of: Option<usize>,
     /// Already in the system PATH (searched before the user's, so this entry does nothing).
     pub in_system: bool,
+    /// Not known yet whether the folder exists.
+    pub unknown: bool,
+    /// Holds a `%NAME%` no variable gives a value for: not the same as a missing folder.
+    pub unresolved: bool,
 }
 
-pub fn edit_flags(entries: &[String], system: &[String], expand: impl Fn(&str) -> String, is_dir: impl Fn(&str) -> bool) -> Vec<EditFlags> {
+/// `is_dir` answers with a `bool`, or with an `Option<bool>` (None: not known yet).
+pub fn edit_flags<E: Into<Option<bool>>>(entries: &[String], system: &[String], expand: impl Fn(&str) -> String, is_dir: impl Fn(&str) -> E) -> Vec<EditFlags> {
     let sys: HashSet<String> = system.iter().map(|s| norm_dir(&expand(s))).collect();
     let dirs: Vec<String> = entries.iter().map(|e| expand(e)).collect();
     let dups = duplicates(&dirs);
-    dirs.iter().zip(dups).map(|(d, dup_of)| EditFlags { missing: !is_dir(d), dup_of, in_system: sys.contains(&norm_dir(d)) }).collect()
+    dirs.iter()
+        .zip(dups)
+        .map(|(d, dup_of)| {
+            let there: Option<bool> = is_dir(d).into();
+            let unresolved = there != Some(true) && has_reference(d);
+            EditFlags { missing: there == Some(false) && !unresolved, dup_of, in_system: sys.contains(&norm_dir(d)), unknown: there.is_none() && !unresolved, unresolved }
+        })
+        .collect()
 }
 
 /// The draft without repeated folders (the first of each kept).
@@ -510,15 +552,36 @@ pub fn to_dotenv(vars: &[(&str, &str)]) -> (String, usize) {
     (out, skipped)
 }
 
+/// A plain variable name (`[A-Za-z_][A-Za-z0-9_.-]*`).
+fn plain_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Only blanks or a comment after a closing quote.
+fn quote_ends(rest: &str) -> bool {
+    let r = rest.trim_start();
+    r.is_empty() || r.starts_with('#')
+}
+
+/// [`parse_dotenv_ex`] without the doubtful names.
+pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>) {
+    let (pairs, bad, _) = parse_dotenv_ex(text);
+    (pairs, bad)
+}
+
 /// Reads .env text: `NAME=value` or `export NAME=value`, `#` comments and blank lines skipped.
 /// Values may be bare (trimmed, a ` #` starts a comment), in single quotes (literal) or in double
-/// quotes (`\n`, `\r`, `\t`, `\"`, `\\` escapes; other backslashes kept; may span lines). Gives the
-/// pairs in file order and the lines (1-based) that could not be read.
-pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>) {
+/// quotes (`\n`, `\r`, `\t`, `\"`, `\\` escapes; other backslashes kept); both may span lines. Gives
+/// the pairs in file order, the lines (1-based) that could not be read, and the names (upper case)
+/// read after a quote that never closes: those lines may be pieces of the quoted value.
+#[allow(clippy::type_complexity)] // Three plain lists.
+pub fn parse_dotenv_ex(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>, HashSet<String>) {
     let text = text.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut bad = Vec::new();
+    let mut doubtful = HashSet::new();
+    let mut open_quote = false;
     let mut i = 0;
     while i < lines.len() {
         let no = i + 1;
@@ -533,19 +596,36 @@ pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>)
             continue;
         };
         let name = raw[..eq].trim();
-        if !dotenv_name_ok(name) {
+        if !dotenv_name_ok(name) || (open_quote && !plain_name(name)) {
             bad.push((no, raw.to_string()));
             continue;
         }
         let rest = raw[eq + 1..].trim_start();
         let value = if let Some(body) = rest.strip_prefix('\'') {
-            match body.find('\'') {
-                Some(e) => body[..e].to_string(),
-                None => {
-                    bad.push((no, raw.to_string()));
-                    continue;
+            let resume = i;
+            let mut src = body;
+            let mut val = String::new();
+            let closed = loop {
+                if let Some(e) = src.find('\'') {
+                    val.push_str(&src[..e]);
+                    // On a later line, text after the quote means it opens another value.
+                    break i == resume || quote_ends(&src[e + 1..]);
                 }
+                val.push_str(src);
+                if i >= lines.len() {
+                    break false;
+                }
+                val.push('\n');
+                src = lines[i];
+                i += 1;
+            };
+            if !closed {
+                bad.push((no, raw.to_string()));
+                open_quote = true;
+                i = resume;
+                continue;
             }
+            val
         } else if let Some(body) = rest.strip_prefix('"') {
             // Collect up to the closing quote, across lines if needed. An unclosed quote must not
             // swallow the rest of the file: the lines after it are read again as their own pairs.
@@ -553,6 +633,7 @@ pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>)
             let mut src = body.to_string();
             let mut val = String::new();
             let mut closed = false;
+            let mut stop = false;
             loop {
                 let mut chars = src.chars().peekable();
                 while let Some(c) = chars.next() {
@@ -570,13 +651,14 @@ pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>)
                             None => val.push('\\'),
                         },
                         '"' => {
-                            closed = true;
+                            closed = i == resume || quote_ends(&chars.collect::<String>());
+                            stop = true;
                             break;
                         }
                         _ => val.push(c),
                     }
                 }
-                if closed || i >= lines.len() {
+                if stop || i >= lines.len() {
                     break;
                 }
                 val.push('\n');
@@ -585,6 +667,7 @@ pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>)
             }
             if !closed {
                 bad.push((no, raw.to_string()));
+                open_quote = true;
                 i = resume;
                 continue;
             }
@@ -596,9 +679,12 @@ pub fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<(usize, String)>)
             };
             v.trim().to_string()
         };
+        if open_quote {
+            doubtful.insert(name.to_uppercase());
+        }
         out.push((name.to_string(), value));
     }
-    (out, bad)
+    (out, bad, doubtful)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -933,7 +1019,7 @@ pub fn extract_version(s: &str) -> Option<String> {
 
 /// A file (or an app execution alias such as WindowsApps\python.exe) at `p`: not a folder.
 /// `symlink_metadata` so a reparse point that cannot be followed still counts.
-fn file_exists(p: &Path) -> bool {
+pub(crate) fn file_exists(p: &Path) -> bool {
     if demo::on() {
         return demo::has_file(&p.to_string_lossy());
     }
@@ -1073,7 +1159,7 @@ fn collect_until(rx: &std::sync::mpsc::Receiver<Vec<u8>>, until: std::time::Inst
 /// The program the Tools view may run for `cmd`: the first runnable hit in an absolute PATH
 /// folder. Relative entries (".", "bin") and the current folder are never used: they resolve
 /// against DevSuite's own working folder, where anyone could have left a `git.exe`.
-fn tool_program(cmd: &str, dirs: &[String], pathext: &[String], exists: impl Fn(&Path) -> bool) -> Option<Hit> {
+pub(crate) fn tool_program(cmd: &str, dirs: &[String], pathext: &[String], exists: impl Fn(&Path) -> bool) -> Option<Hit> {
     let abs: Vec<String> = dirs.iter().filter(|d| Path::new(d.as_str()).is_absolute()).cloned().collect();
     which(cmd, &abs, pathext, exists).into_iter().find(|h| h.runnable && h.path.is_absolute())
 }
@@ -1494,8 +1580,10 @@ fn load() -> Snapshot {
         })
         .collect();
     let sys_path: Vec<String> = sys.iter().filter(|r| r.name.eq_ignore_ascii_case("PATH")).flat_map(|r| split_path(&r.value)).collect();
-    let sys_dirs: Vec<String> = sys_path.iter().map(|e| expand_env(e, lookup)).collect();
-    let sys_flags = edit_flags(&sys_path, &[], |e| expand_env(e, lookup), dir_exists);
+    // As stored now, not as DevSuite got it at its start.
+    let stored = |e: &str| expand_env(e, |n| stored_lookup(n, &[], &sys, &lookup, REF_DEPTH));
+    let sys_dirs: Vec<String> = sys_path.iter().map(|e| stored(e)).collect();
+    let sys_flags = edit_flags(&sys_path, &[], stored, dir_exists);
     let broken: HashMap<String, Vec<String>> = vars
         .iter()
         .filter_map(|r| {
@@ -1708,6 +1796,9 @@ pub struct State {
     path_view: PathView,
     export_dlg: Option<ExportDlg>,
     import_dlg: Option<ImportDlg>,
+    /// The variable that was right-clicked: egui ties an open menu to the row's place in the list,
+    /// which another read (F5) can give to another variable.
+    menu_var: Option<VarRow>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1730,6 +1821,8 @@ struct ImportDlg {
     /// Which New / Change rows to write.
     pick: Vec<bool>,
     bad: Vec<(usize, String)>,
+    /// How many writable rows were read after a quote that never closes.
+    doubtful: usize,
     reveal: bool,
     err: Option<String>,
     done: bool,
@@ -1737,13 +1830,15 @@ struct ImportDlg {
 
 impl ImportDlg {
     fn new(file: String, text: &str, damaged: bool, current: &[RegVal]) -> Self {
-        let (parsed, bad) = parse_dotenv(text);
+        let (parsed, bad, doubt) = parse_dotenv_ex(text);
         let mut rows = import_plan(current, &parsed);
         if damaged {
             skip_undecoded(&mut rows);
         }
-        let pick = rows.iter().map(import_default_pick).collect();
-        ImportDlg { file, rows, pick, bad, reveal: false, err: None, done: false }
+        let unsure = |r: &ImportRow| doubt.contains(&r.name.to_uppercase());
+        let pick = rows.iter().map(|r| import_default_pick(r) && !unsure(r)).collect();
+        let doubtful = rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && unsure(r)).count();
+        ImportDlg { file, rows, pick, bad, doubtful, reveal: false, err: None, done: false }
     }
 }
 
@@ -1759,6 +1854,14 @@ struct PathEditor {
     flags: Vec<EditFlags>,
     /// The system PATH folders (for "already in the system PATH").
     system: Vec<String>,
+    /// The stored variables, to expand `%NAME%` with.
+    user_vars: Vec<RegVal>,
+    sys_vars: Vec<RegVal>,
+    /// Whether each (expanded) folder exists, as far as the worker threads have answered: a folder
+    /// on a share that is offline takes half a minute.
+    exists: HashMap<String, bool>,
+    asking: HashSet<String>,
+    exists_ch: (mpsc::Sender<(String, bool)>, Receiver<(String, bool)>),
     add: String,
     sel: Option<usize>,
     review: bool,
@@ -1771,20 +1874,72 @@ struct PathEditor {
 /// How long the second press that throws a PATH draft away is waited for.
 const LEAVE_SECS: f64 = 4.0;
 
-/// `%NAME%` expanded with DevSuite's own environment.
-fn expand_here(s: &str) -> String {
+/// A variable of DevSuite's own environment.
+fn process_var(name: &str) -> Option<String> {
     if demo::on() {
-        let vars = demo::process_vars();
-        return expand_env(s, |n| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone()));
+        return demo::process_vars().into_iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v);
     }
-    expand_env(s, |n| std::env::var(n).ok())
+    std::env::var(name).ok()
 }
 
 impl PathEditor {
-    fn refresh(&mut self) {
-        self.flags = edit_flags(&self.entries, &self.system, expand_here, dir_exists);
+    /// `%NAME%` expanded with the stored variables, then DevSuite's own.
+    fn expand(&self, s: &str) -> String {
+        expand_env(s, |n| stored_lookup(n, &self.user_vars, &self.sys_vars, &process_var, REF_DEPTH))
+    }
+
+    /// After a change of the draft: asks about its folders again and sets the flags from what is
+    /// known so far.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        self.ask_folders(ctx);
+        self.set_flags();
         if self.sel.is_some_and(|i| i >= self.entries.len()) {
             self.sel = self.entries.len().checked_sub(1);
+        }
+    }
+
+    fn set_flags(&mut self) {
+        self.flags = edit_flags(&self.entries, &self.system, |s| self.expand(s), |d| self.exists.get(d).copied());
+    }
+
+    /// Looks for the draft's folders on worker threads, one for each drive or server, so that an
+    /// offline share holds up neither the window nor the other folders.
+    fn ask_folders(&mut self, ctx: &egui::Context) {
+        let dirs: HashSet<String> = self.entries.iter().map(|e| self.expand(e)).filter(|d| !self.asking.contains(d)).collect();
+        if demo::on() {
+            self.exists.extend(dirs.into_iter().map(|d| (d.clone(), dir_exists(&d))));
+            return;
+        }
+        let mut by_root: HashMap<String, Vec<String>> = HashMap::new();
+        for d in dirs {
+            self.asking.insert(d.clone());
+            by_root.entry(root_of(&d)).or_default().push(d);
+        }
+        for list in by_root.into_values() {
+            let (tx, ctx) = (self.exists_ch.0.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                for d in list {
+                    let there = dir_exists(&d);
+                    // The editor was closed.
+                    if tx.send((d, there)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
+    /// Takes the answers that have come in.
+    fn poll_folders(&mut self) {
+        let mut any = false;
+        while let Ok((d, there)) = self.exists_ch.1.try_recv() {
+            self.asking.remove(&d);
+            self.exists.insert(d, there);
+            any = true;
+        }
+        if any {
+            self.set_flags();
         }
     }
 
@@ -1973,7 +2128,7 @@ impl State {
                     ed.entries.remove(3);
                     ed.entries.push(r"D:\new\tools".to_string());
                     ed.sel = Some(1);
-                    ed.refresh();
+                    ed.refresh(ctx);
                     ed.review = name == "review";
                     ed.leave_at = (name == "leave").then_some(f64::INFINITY);
                 }
@@ -2411,8 +2566,12 @@ impl State {
         if resp.clicked() {
             self.open_var = if open { None } else { Some(r.name.clone()) };
         }
+        if resp.secondary_clicked() {
+            self.menu_var = Some(r.clone());
+        }
         resp.context_menu(|ui| {
-            let masked = secret && !reveal;
+            let Some(r) = &self.menu_var else { return };
+            let masked = is_secret_var(&r.name, &r.value) && !self.reveal_all && !self.revealed.contains(&r.name);
             if ui.button(t("Sao chép tên")).clicked() {
                 copy(ctx, r.name.clone(), tf(format!("Đã sao chép tên {}", r.name)));
                 ui.close();
@@ -2737,7 +2896,7 @@ impl State {
         }
         let q = self.path_q.trim().to_lowercase();
         let rows: Vec<usize> = (0..snap.sys_path.len())
-            .filter(|&i| !self.path_problems || snap.sys_flags.get(i).is_some_and(|f| f.missing || f.dup_of.is_some()))
+            .filter(|&i| !self.path_problems || snap.sys_flags.get(i).is_some_and(|f| f.missing || f.unresolved || f.dup_of.is_some()))
             .filter(|&i| q.is_empty() || snap.sys_path[i].to_lowercase().contains(&q) || snap.sys_dirs[i].to_lowercase().contains(&q))
             .collect();
         if rows.is_empty() {
@@ -2760,6 +2919,8 @@ impl State {
                 ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::RIGHT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), p.fg3);
                 let (icon, col, tip) = if f.missing {
                     ("alert", kit::bad_text(p), t("Thư mục không tồn tại"))
+                } else if f.unresolved {
+                    ("alert", kit::warn_text(p), t("Có %TÊN% không biến nào đặt giá trị: chưa biết là thư mục nào"))
                 } else if f.dup_of.is_some() {
                     ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
                 } else {
@@ -2783,7 +2944,7 @@ impl State {
                 if kit::icon_btn(&mut b, p, "copy", t("Sao chép đường dẫn")).clicked() {
                     copy(ctx, dir.clone(), t("Đã sao chép đường dẫn").to_string());
                 }
-                b.add_enabled_ui(!f.missing, |b| {
+                b.add_enabled_ui(!f.missing && !f.unresolved, |b| {
                     if kit::icon_btn(b, p, "folder", t("Mở trong Explorer")).clicked() {
                         open_folder(ctx, dir);
                     }
@@ -2917,6 +3078,9 @@ impl State {
                 }
                 ui.label(RichText::new(tf(format!("Dòng không đọc được: {lines}"))).size(12.0).color(kit::warn_text(p)));
             }
+            if dlg.doubtful > 0 {
+                ui.label(RichText::new(tf(format!("Có dấu nháy mở mà không đóng: {} biến đọc được sau đó chưa được chọn, vì có thể là một phần của giá trị trong nháy.", dlg.doubtful))).size(12.0).color(kit::warn_text(p)));
+            }
             let risky = dlg.rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && risky_var(&r.name)).count();
             if risky > 0 {
                 ui.horizontal_wrapped(|ui| {
@@ -3028,8 +3192,11 @@ impl State {
                 // The stored machine PATH, not the running one: an entry added after DevSuite
                 // started counts too.
                 let system = snap.sys_dirs.clone();
-                let mut ed = PathEditor { orig, orig_expand, orig_entries: entries.clone(), entries, undo: Vec::new(), flags: Vec::new(), system, add: String::new(), sel: None, review: false, err: None, leave_at: None };
-                ed.refresh();
+                // Read now, as PATH is: an installer may have added a variable and its entry since
+                // DevSuite started.
+                let (user_vars, sys_vars, _) = read_registry();
+                let mut ed = PathEditor { orig, orig_expand, orig_entries: entries.clone(), entries, undo: Vec::new(), flags: Vec::new(), system, user_vars, sys_vars, exists: HashMap::new(), asking: HashSet::new(), exists_ch: mpsc::channel(), add: String::new(), sel: None, review: false, err: None, leave_at: None };
+                ed.refresh(ctx);
                 self.editor = Some(ed);
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được PATH của người dùng: {e}"))),
@@ -3038,6 +3205,7 @@ impl State {
 
     fn editor_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, snap: &Snapshot) {
         let Some(ed) = self.editor.as_mut() else { return };
+        ed.poll_folders();
         let mut close = false;
         let mut edited = false;
         let before = ed.entries.clone();
@@ -3078,15 +3246,15 @@ impl State {
             }
             let new = clean_entry(&ed.add);
             if (kit::btn(ui, p, "plus", t("Thêm thư mục")).clicked() || enter) && !new.is_empty() {
-                let key = norm_dir(&expand_here(&new));
-                if let Some(i) = ed.entries.iter().position(|e| norm_dir(&expand_here(e)) == key) {
+                let key = norm_dir(&ed.expand(&new));
+                if let Some(i) = ed.entries.iter().position(|e| norm_dir(&ed.expand(e)) == key) {
                     kit::toast(ctx, kit::Kind::Info, tf(format!("Thư mục này đã có ở mục #{}", i + 1)));
                     ed.sel = Some(i);
                     follow = true;
                 } else {
                     // After the selected entry, else at the end.
                     let at = ed.sel.map_or(ed.entries.len(), |i| i + 1);
-                    if !Path::new(&expand_here(&new)).is_absolute() {
+                    if !Path::new(&ed.expand(&new)).is_absolute() {
                         kit::toast(ctx, kit::Kind::Info, t("Đường dẫn tương đối: mỗi chương trình sẽ tìm nó theo thư mục làm việc của mình. Nên dùng đường dẫn đầy đủ, vd: C:\\tools\\bin."));
                     }
                     ed.entries.insert(at, new);
@@ -3100,7 +3268,7 @@ impl State {
                 kit::tb_sep(ui, p);
             }
             if btn_on(ui, p, dups > 0, "copy", &l_dup).on_hover_text(t("Giữ lần xuất hiện đầu tiên của mỗi thư mục")).clicked() {
-                let kept = drop_duplicates(&ed.entries, expand_here);
+                let kept = drop_duplicates(&ed.entries, |s| ed.expand(s));
                 ed.replace_entries(kept);
                 edited = true;
             }
@@ -3188,10 +3356,14 @@ impl State {
                 ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::RIGHT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), p.fg3);
                 let (icon, col, tip) = if f.missing {
                     ("alert", kit::bad_text(p), t("Thư mục không tồn tại"))
+                } else if f.unresolved {
+                    ("alert", kit::warn_text(p), t("Có %TÊN% không biến nào đặt giá trị: chưa biết là thư mục nào"))
                 } else if f.dup_of.is_some() {
                     ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
                 } else if f.in_system {
                     ("info", kit::warn_text(p), t("Đã có trong PATH hệ thống (được tìm trước): mục này không có tác dụng"))
+                } else if f.unknown {
+                    ("clock", p.fg3, t("Đang kiểm tra thư mục có tồn tại không…"))
                 } else {
                     ("check", kit::ok_text(p), t("Không có vấn đề"))
                 };
@@ -3230,7 +3402,7 @@ impl State {
                     ed.sel = Some(i);
                     ctx.memory_mut(|m| m.surrender_focus(m.focused().unwrap_or(egui::Id::NULL)));
                 }
-                let raw_expanded = expand_here(&ed.entries[i]);
+                let raw_expanded = ed.expand(&ed.entries[i]);
                 if raw_expanded != ed.entries[i] {
                     resp.on_hover_text(format!("= {raw_expanded}"));
                 }
@@ -3262,7 +3434,7 @@ impl State {
             }
         }
         if edited {
-            ed.refresh();
+            ed.refresh(ctx);
             ed.leave_at = None;
         }
         if ed.review {
@@ -4023,6 +4195,72 @@ mod tests {
         }
         assert_eq!(extract_version("Python was not found; run without arguments"), None);
         assert_eq!(extract_version("build 42"), None);
+    }
+
+    #[test]
+    fn cmd_commands_never_break_out_of_their_quotes() {
+        assert_eq!(export_line(Shell::Cmd, "OPTS", r#""C:\a b" & calc & "x""#), None);
+        assert_eq!(export_line(Shell::Cmd, "A", r"%TEMP%\x"), None);
+        assert_eq!(export_line(Shell::Cmd, "A&calc", "x"), None);
+        assert_eq!(export_line(Shell::Cmd, "ProgramFiles(x86)", r"C:\P"), Some(r#"set "ProgramFiles(x86)=C:\P""#.into()));
+        assert_eq!(export_block(Shell::Cmd, &[("A", "1"), ("B", "50%")]), ("set \"A=1\"".to_string(), 1));
+    }
+
+    #[test]
+    fn a_quoted_key_over_several_lines_leaves_no_pieces() {
+        let key = "-----BEGIN PRIVATE KEY-----\nMIIEvQ\nq1Zx9w==\n-----END PRIVATE KEY-----";
+        for q in ['\'', '"'] {
+            let (v, bad, doubt) = parse_dotenv_ex(&format!("KEY={q}{key}{q} # note\nB=2\n"));
+            assert_eq!(v, vec![("KEY".to_string(), key.to_string()), ("B".to_string(), "2".to_string())], "{q}");
+            assert!(bad.is_empty() && doubt.is_empty(), "{q}");
+        }
+        // Never closed: what follows is listed, unticked, and only under plain names.
+        let dlg = ImportDlg::new("x".into(), "A=1\nKEY='begin\nq1Zx9w==\nab+/c==\nB=2\n", false, &[]);
+        let on = |n: &str| dlg.rows.iter().position(|r| r.name == n).map(|i| dlg.pick[i]);
+        assert_eq!((on("A"), on("q1Zx9w"), on("B"), on("KEY"), on("ab+/c")), (Some(true), Some(false), Some(false), None, None));
+        assert_eq!(dlg.bad.iter().map(|b| b.0).collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(dlg.doubtful, 2);
+        // The quote found further on opens another value: it does not close this one.
+        let (v, bad) = parse_dotenv("A='open\nC=3\nD='x'\n");
+        assert_eq!(v, vec![("C".to_string(), "3".to_string()), ("D".to_string(), "x".to_string())]);
+        assert_eq!(bad.iter().map(|b| b.0).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn path_entries_use_the_stored_variables_first() {
+        let user = vec![rv("NVM_HOME", r"%BASE%\nvm", true), rv("BASE", r"D:\new", false), rv("LOOP", r"%LOOP%\x", true), rv("Path", "never", true)];
+        let sys = vec![rv("BASE", r"C:\sys", false), rv("JAVA", r"C:\jdk", false)];
+        let process = |n: &str| match n.to_uppercase().as_str() {
+            "BASE" => Some(r"C:\old".to_string()),
+            "HOME" => Some(r"C:\me".to_string()),
+            "LOOP" => Some(r"C:\l".to_string()),
+            "PATH" => Some("p".to_string()),
+            _ => None,
+        };
+        let ex = |s: &str| expand_env(s, |n| stored_lookup(n, &user, &sys, &process, REF_DEPTH));
+        assert_eq!(ex("%nvm_home%"), r"D:\new\nvm", "set after DevSuite started");
+        assert_eq!(ex(r"%JAVA%\bin;%HOME%"), r"C:\jdk\bin;C:\me");
+        assert_eq!(ex("%LOOP%"), r"C:\l\x");
+        assert_eq!(ex("%PATH%"), "p");
+        assert_eq!(ex("%NOPE%"), "%NOPE%");
+        // Two that name each other end too.
+        let (a, b) = (rv("A", "%B%", true), rv("B", "%A%", true));
+        assert!(stored_lookup("A", &[a, b], &[], &|_| None, REF_DEPTH).is_some());
+    }
+
+    #[test]
+    fn unknown_and_unresolved_folders_are_not_missing() {
+        let e = s(&[r"\\server\tools", "%NOPE%", r"C:\gone", r"C:\ok"]);
+        let known = |d: &str| match d {
+            r"\\server\tools" => None,
+            r"C:\ok" => Some(true),
+            _ => Some(false),
+        };
+        let f = edit_flags(&e, &[], |x| x.to_string(), known);
+        assert_eq!(f.iter().map(|f| (f.missing, f.unknown, f.unresolved)).collect::<Vec<_>>(), vec![(false, true, false), (false, false, true), (true, false, false), (false, false, false)]);
+        assert_eq!(root_of(r"\\Server\tools\bin"), r"\\server");
+        assert_eq!(root_of(r"C:\Windows"), "c:");
+        assert_eq!(root_of(""), "");
     }
 
     #[test]

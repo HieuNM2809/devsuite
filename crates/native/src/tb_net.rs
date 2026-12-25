@@ -539,12 +539,31 @@ fn scheme_end(s: &str) -> Option<usize> {
     if s[..i].contains(['/', '?', '#', '@', '\\']) { None } else { Some(i) }
 }
 
+/// A web URL as browsers read it: (scheme as typed, what follows every "/" and "\" after the ":",
+/// how many of those there were). "https:\\evil.com", "https:/evil.com" and "https:evil.com" all
+/// open evil.com, so the "://" is not waited for. None for any other scheme.
+fn web_scheme(s: &str) -> Option<(&str, &str, usize)> {
+    let (sc, body) = s.split_once(':')?;
+    if !["http", "https", "ws", "wss", "ftp"].iter().any(|x| sc.eq_ignore_ascii_case(x)) {
+        return None;
+    }
+    let rest = body.trim_start_matches(['/', '\\']);
+    Some((sc, rest, body.len() - rest.len()))
+}
+
 /// Splits what was typed in a host field into a host and an optional port: drops a scheme, a
 /// path and user info, and reads "[v6]:port" / "host:port". A bare IPv6 address has no port.
 pub fn parse_target(s: &str) -> (String, Option<u16>) {
     let mut s = s.trim();
-    if let Some(i) = scheme_end(s) {
-        s = &s[i + 3..];
+    match web_scheme(s) {
+        // "ftp:21" in a host field: a machine named ftp, and its port.
+        Some((_, rest, 0)) if rest.starts_with(|c: char| c.is_ascii_digit()) && rest.split(['/', '?', '#', '\\']).next().is_some_and(|p| p.parse::<u16>().is_ok()) => {}
+        Some((_, rest, _)) => s = rest,
+        None => {
+            if let Some(i) = scheme_end(s) {
+                s = &s[i + 3..];
+            }
+        }
     }
     // Browsers read "\" as "/" here, as parse_url does: "good.com\@evil.com" goes to good.com.
     s = s.split(['/', '?', '#', '\\']).next().unwrap_or("");
@@ -1022,6 +1041,8 @@ pub struct UrlParts {
     /// A "\" before the query was read as "/", as browsers do for http(s), ws(s), ftp and file:
     /// "https://good.com\@evil.com" goes to good.com.
     pub backslash: bool,
+    /// A web scheme not followed by exactly "//" ("https:\\evil.com", "https:evil.com").
+    pub odd_slashes: bool,
 }
 
 /// Schemes whose "\" browsers read as "/" (WHATWG "special" schemes; "" is a URL typed without one).
@@ -1138,7 +1159,25 @@ pub fn parse_url(input: &str) -> Result<UrlParts, String> {
         }
     }
     let mut rest = s;
-    if let Some(i) = scheme_end(rest) {
+    let file = s.split_once(':').filter(|(sc, _)| sc.eq_ignore_ascii_case("file")).map(|x| x.1);
+    if let Some((sc, body, slashes)) = web_scheme(s) {
+        u.scheme = sc.to_ascii_lowercase();
+        if slashes > 2 {
+            // Not a well-formed URL, but browsers open it all the same: say where it goes.
+            let host = parse_url(&format!("{}://{body}", u.scheme))?.host;
+            return Err(tf(format!("Thừa dấu / sau \"{}:\". Trình duyệt bỏ qua các dấu thừa và tới {host}", u.scheme)));
+        }
+        u.odd_slashes = !s[sc.len() + 1..].starts_with("//");
+        rest = body;
+    } else if let Some(body) = file {
+        u.scheme = "file".into();
+        // "file:/C:/x" and "file:C:/x" name a path, not a host called "file".
+        if body.len() - body.trim_start_matches(['/', '\\']).len() < 2 {
+            u.path = body.replace('\\', "/");
+            return Ok(u);
+        }
+        rest = &body[2..];
+    } else if let Some(i) = scheme_end(rest) {
         let sc = &rest[..i];
         if sc.is_empty() || !sc.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) || !sc.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
             let sc = clip(sc, 40);
@@ -1389,6 +1428,9 @@ pub fn url_checks(u: &UrlParts) -> Vec<(Level, String)> {
         out.sort_by_key(|x| level_rank(x.0));
         return out;
     }
+    if u.odd_slashes {
+        out.push((Level::Warn, tf(format!("Sau \"{}:\" không phải đúng \"//\": trình duyệt vẫn mở {host}. Đây là cách giấu tên máy khỏi bộ lọc link.", u.scheme))));
+    }
     if u.backslash {
         out.push((Level::Warn, tf(format!("URL có dấu \\: trình duyệt đọc nó như dấu /, nên tên máy thật là {host}"))));
     }
@@ -1512,6 +1554,9 @@ struct Saved {
     recent_ports: Vec<String>,
     /// The list on the merge tab.
     merge: String,
+    /// Never written: a pasted link may hold a password or a token. (Read, so that one an older
+    /// version wrote is noticed and taken out of the file.)
+    #[serde(skip_serializing)]
     url: String,
     http_q: String,
     /// The host counts of the VLSM plan on the CIDR tab ("50, 20, 10").
@@ -1539,6 +1584,34 @@ impl Default for Saved {
             http_q: String::new(),
             vlsm: String::new(),
         }
+    }
+}
+
+/// What is kept of a host field: the host only. A pasted URL may hold a password or a token.
+fn kept_host(s: &str) -> String {
+    let h = parse_target(s).0;
+    if h.contains(':') && parse_ip(&h).is_err() {
+        // "admin:S3:cret", a URL still being typed: not an IPv6 address.
+        return h.split(':').next().unwrap_or("").to_string();
+    }
+    h
+}
+
+impl Saved {
+    /// Drops what must not be written.
+    fn scrub(&mut self) {
+        self.url.clear();
+        self.dns_host = kept_host(&self.dns_host);
+        self.port_host = kept_host(&self.port_host);
+    }
+
+    /// Runs `f` on the settings as they are written, without copying the (maybe long) lists.
+    fn as_written<R>(&mut self, f: impl FnOnce(&Saved) -> R) -> R {
+        let raw = (std::mem::take(&mut self.url), self.dns_host.clone(), self.port_host.clone());
+        self.scrub();
+        let r = f(self);
+        (self.url, self.dns_host, self.port_host) = raw;
+        r
     }
 }
 
@@ -2099,8 +2172,12 @@ type MergeCache = (String, Arc<(Vec<Net>, Vec<String>, Vec<Net>, usize, Vec<(Net
 
 impl Default for State {
     fn default() -> Self {
-        let s = load_saved();
-        let mut st = State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true, merge_undo: None, merge_cache: None };
+        let mut s = load_saved();
+        let loaded = s.clone();
+        s.scrub();
+        // An older version wrote whole URLs: the file is written again without them.
+        let dirty_since = (s != loaded).then(Instant::now);
+        let mut st = State { last_saved: s.clone(), s, dirty_since, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true, merge_undo: None, merge_cache: None };
         if let Some(name) = demo::state() {
             st.open_demo(name);
         }
@@ -2480,19 +2557,26 @@ impl State {
         // Debounced: each change restarts the clock; the write happens off the UI thread once the
         // settings have been still for SAVE_DEBOUNCE.
         let now = Instant::now();
-        if self.s != self.last_saved {
-            self.last_saved = self.s.clone();
+        if self.note_change() {
             self.dirty_since = Some(now);
         }
         if let Some(since) = self.dirty_since {
             match save_wait(since, now) {
                 None => {
                     self.dirty_since = None;
-                    save_saved(&self.s, false);
+                    save_saved(&self.last_saved, false);
                 }
                 Some(wait) => ctx.request_repaint_after(wait),
             }
         }
+    }
+
+    /// Whether what gets written changed since the last look; `last_saved` is then the new state.
+    fn note_change(&mut self) -> bool {
+        let last = &self.last_saved;
+        let Some(now) = self.s.as_written(|s| (s != last).then(|| s.clone())) else { return false };
+        self.last_saved = now;
+        true
     }
 
     fn poll(&mut self) {
@@ -3613,8 +3697,8 @@ impl Drop for State {
             j.cancel.store(true, Ordering::SeqCst);
         }
         // Flush a save still waiting out the debounce (on this thread, so it lands before exit).
-        if self.dirty_since.take().is_some() || self.s != self.last_saved {
-            save_saved(&self.s, true);
+        if self.note_change() || self.dirty_since.take().is_some() {
+            save_saved(&self.last_saved, true);
         }
     }
 }
@@ -3805,6 +3889,49 @@ mod tests {
         assert_eq!(parse_ports("1-1024").map(|v| v.len()), Ok(1024));
         assert!(parse_ports("1-1024, 2000").is_err());
         assert_eq!(service(5432), "PostgreSQL");
+    }
+
+    #[test]
+    fn odd_slashes_open_the_same_host() {
+        // As browsers do: every "/" and "\" after a web scheme is skipped.
+        for s in [r"https:\\evil.com/login", "https:/evil.com/login", "https:evil.com/login", r"HTTPS:\/evil.com\login"] {
+            let u = parse_url(s).unwrap();
+            assert_eq!((u.scheme.as_str(), u.host.as_str(), u.path.as_str(), u.port), ("https", "evil.com", "/login", None), "{s}");
+            assert!(u.odd_slashes, "{s}");
+            assert!(url_checks(&u).iter().any(|c| c.0 == Level::Warn && c.1.contains("evil.com")), "{s}");
+            assert_eq!(parse_target(s), ("evil.com".into(), None), "{s}");
+        }
+        assert!(!parse_url("https://evil.com/login").unwrap().odd_slashes);
+        // Extra slashes: refused, but the message names the host they lead to.
+        assert!(parse_url("https:///evil.com/login").unwrap_err().contains("evil.com"));
+        assert_eq!(parse_target("https:///evil.com:8443/login"), ("evil.com".into(), Some(8443)));
+        assert_eq!(parse_target(r"https:\\u:p@evil.com"), ("evil.com".into(), None));
+        // A host field may name a machine like a scheme.
+        assert_eq!(parse_target("ftp:21"), ("ftp".into(), Some(21)));
+        assert_eq!(parse_target("ftp"), ("ftp".into(), None));
+        // file: with fewer than two slashes has no host.
+        for s in ["file:/C:/x", r"file:\C:\x"] {
+            let u = parse_url(s).unwrap();
+            assert_eq!((u.scheme.as_str(), u.host.as_str(), u.path.as_str()), ("file", "", "/C:/x"), "{s}");
+        }
+        assert_eq!(parse_url(r"file:\\server\share").unwrap().host, "server");
+    }
+
+    #[test]
+    fn urls_and_passwords_are_not_saved() {
+        let link = "https://admin:S3cret@host.example:8443/?token=abc";
+        let mut s = Saved { url: link.into(), dns_host: link.into(), port_host: link.into(), ..Default::default() };
+        let text = s.as_written(|s| serde_json::to_string(s).unwrap());
+        assert!(!text.contains("S3cret") && !text.contains("token") && !text.contains("\"url\""), "{text}");
+        let back: Saved = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.url.as_str(), back.dns_host.as_str(), back.port_host.as_str()), ("", "host.example", "host.example"));
+        // The fields on screen keep what was typed.
+        assert_eq!((s.url.as_str(), s.dns_host.as_str(), s.port_host.as_str()), (link, link, link));
+        // A file of an older version is read, so its link can be taken out.
+        let old: Saved = serde_json::from_str(r#"{"url":"https://u:p@h/"}"#).unwrap();
+        assert_eq!(old.url, "https://u:p@h/");
+        assert_eq!(kept_host("https://admin:S3:cret"), "admin");
+        assert_eq!(kept_host("fe80::1"), "fe80::1");
     }
 
     #[test]
