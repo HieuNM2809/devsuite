@@ -3209,7 +3209,7 @@ mod tests {
     #[test]
     fn examples_show_what_the_engine_types() {
         let o = Opts::default();
-        assert_eq!(examples(&["hoaf", "class"], &o), "hoaf → hoà   ·   class → class");
+        assert_eq!(examples(&["hoaf", "class"], &o), "hoaf → hoà  ·  class → class");
         assert_eq!(examples(&["hoaf"], &Opts { modern: false, ..o }), "hoaf → hòa");
         assert_eq!(examples(&[], &o), "");
     }
