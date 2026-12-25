@@ -316,7 +316,7 @@ fn words_write(words: &[String]) -> bool {
         "backup", "dbcc", "deny", "disable", "enable", "reconfigure", "writetext", "updatetext",
     ];
     let Some(first) = words.first().map(String::as_str) else { return false };
-    const DML: [&str; 6] = ["insert", "update", "delete", "replace", "merge", "with"];
+    const DML: [&str; 7] = ["select", "insert", "update", "delete", "replace", "merge", "with"];
     let second = words.get(1).map_or("", String::as_str);
     // MariaDB `ANALYZE [FORMAT=JSON] DELETE …` runs the statement; ANALYZE TABLE only counts.
     if matches!(first, "analyze" | "analyse") {
@@ -324,7 +324,7 @@ fn words_write(words: &[String]) -> bool {
     }
     // START TRANSACTION and a session's RESET change no data; replication and the logs do.
     if first == "start" {
-        return matches!(second, "replica" | "slave" | "group_replication");
+        return matches!(second, "replica" | "slave" | "group_replication" | "all");
     }
     if first == "reset" {
         return matches!(second, "master" | "replica" | "slave" | "query" | "binary" | "persist");
@@ -357,7 +357,8 @@ fn words_write(words: &[String]) -> bool {
         return true;
     }
     // PostgreSQL functions that act when selected: end sessions, move sequences, files.
-    const ACTS: [&str; 20] = ["pg_terminate_backend", "pg_cancel_backend", "setval", "nextval", "pg_reload_conf", "lo_unlink", "lo_import", "lo_export", "pg_drop_replication_slot", "pg_switch_wal", "dblink_exec", "dblink", "lo_create", "lo_put", "lo_from_bytea", "pg_promote", "pg_rotate_logfile", "pg_create_restore_point", "pg_replication_slot_advance", "pg_logical_emit_message"];
+    // (`load_extension`: SQLite, runs a library's code.)
+    const ACTS: [&str; 29] = ["pg_terminate_backend", "pg_cancel_backend", "setval", "nextval", "pg_reload_conf", "lo_unlink", "lo_import", "lo_export", "pg_drop_replication_slot", "pg_switch_wal", "dblink_exec", "dblink", "lo_create", "lo_put", "lo_from_bytea", "pg_promote", "pg_rotate_logfile", "pg_create_restore_point", "pg_replication_slot_advance", "pg_logical_emit_message", "lo_truncate", "lowrite", "pg_create_physical_replication_slot", "pg_create_logical_replication_slot", "pg_logical_slot_get_changes", "pg_stat_reset", "pg_stat_statements_reset", "load_extension", "writefile"];
     if words.iter().any(|w| ACTS.contains(&w.as_str())) {
         return true;
     }
@@ -3219,7 +3220,11 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
                 let add = if matches!(engine, "mssql" | "sqlserver") { "ADD" } else { "ADD COLUMN" };
                 let src = column(t, c).cloned().unwrap_or_else(|| serde_json::json!({ "name": c, "data_type": ty }));
                 // NOT NULL without a default fails on a table with rows (MySQL fills in a zero).
-                let bare = !mysql && src["nullable"] == false && default_sql(engine, &src).is_none();
+                let bare = src["nullable"] == false && default_sql(engine, &src).is_none();
+                if mysql {
+                    out += &mysql_column_sql(&format!("ALTER TABLE {} {add}", qt(t)), engine, table(t), &src);
+                    continue;
+                }
                 let def = if bare { format!("{} {ty}", q(c)) } else { column_full(engine, &src) };
                 out += &format!("ALTER TABLE {} {add} {def};{}\n", qt(t), if bare { " -- NOT NULL in the source" } else { "" });
             }
@@ -3237,10 +3242,15 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
                 } else if mysql {
                     // MODIFY replaces the whole definition: with the type alone, NOT NULL, the
                     // default and AUTO_INCREMENT were lost.
-                    let def = column(t, c).map_or_else(|| format!("{} {ty}", q(c)), |src| column_full(engine, src));
-                    out += &format!("ALTER TABLE {} MODIFY COLUMN {def};\n", qt(t));
+                    let alter = format!("ALTER TABLE {} MODIFY COLUMN", qt(t));
+                    match column(t, c) {
+                        Some(src) => out += &mysql_column_sql(&alter, engine, table(t), src),
+                        None => out += &format!("-- {alter} {} {ty};\n", q(c)),
+                    }
                 } else if matches!(engine, "mssql" | "sqlserver") {
-                    out += &format!("ALTER TABLE {} ALTER COLUMN {} {};\n", qt(t), q(c), ty);
+                    // Without NOT NULL the column would take NULL from now on.
+                    let keep = !not_null && column(t, c).is_some_and(|x| x["nullable"] == false);
+                    out += &format!("ALTER TABLE {} ALTER COLUMN {} {ty}{};\n", qt(t), q(c), if keep { NOT_NULL } else { "" });
                 } else {
                     out += &format!("-- {t}.{c}: {ty} (SQLite cannot change a column type in place)\n");
                 }
@@ -3249,6 +3259,48 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
         }
     }
     out
+}
+
+/// A column as the source's own MySQL DDL writes it (`SHOW CREATE TABLE`: one per line), with its
+/// character set, collation and generated expression, which the column list does not have.
+fn mysql_ddl_column(table: &Value, c: &Value) -> Option<String> {
+    let name = format!("{} ", ident("mysql", c["name"].as_str()?));
+    let ty = c["data_type"].as_str().filter(|t| !t.is_empty())?;
+    table["ddl"].as_str()?.lines().skip(1).find_map(|l| {
+        let l = l.trim();
+        let l = l.strip_suffix(',').unwrap_or(l);
+        // Another engine's DDL may quote names the same way: the type must be there as listed.
+        let rest = l.strip_prefix(&name)?;
+        let same = rest.get(..ty.len()).is_some_and(|x| x.eq_ignore_ascii_case(ty)) && !rest[ty.len()..].starts_with(|x: char| x.is_alphanumeric() || x == '(');
+        same.then(|| l.to_string())
+    })
+}
+
+/// `alter` (ADD or MODIFY COLUMN) with the whole definition of a MySQL column. What cannot be
+/// written completely is commented out: run as it is, it would lose a part of the column.
+fn mysql_column_sql(alter: &str, engine: &str, table: Option<&Value>, c: &Value) -> String {
+    let ddl = table.and_then(|t| mysql_ddl_column(t, c));
+    let extra = c["extra"].as_str().unwrap_or("").to_uppercase();
+    let lost = if ddl.is_some() {
+        None
+    } else if extra.contains("GENERATED") && !extra.contains("DEFAULT_GENERATED") {
+        Some("generated in the source: add its expression")
+    } else if c["default"].as_str().is_some_and(|d| !d.is_empty()) && default_sql(engine, c).is_none() {
+        Some("the source's default does not work here")
+    } else {
+        None
+    };
+    // One line: a comment only covers its own.
+    let def = ddl.unwrap_or_else(|| column_full(engine, c));
+    if let Some(why) = lost {
+        return format!("-- {alter} {}; -- {why}\n", def.replace(['\r', '\n'], " "));
+    }
+    let up = def.to_uppercase();
+    let ty = c["data_type"].as_str().unwrap_or("").to_lowercase();
+    let text = ["char", "varchar", "tinytext", "text", "mediumtext", "longtext", "enum", "set"].contains(&ty.split(|x: char| !x.is_alphanumeric()).next().unwrap_or(""));
+    // Left out, both become the target table's default.
+    let note = if text && !up.contains("COLLATE ") && !up.contains("CHARACTER SET ") { " -- character set and collation: the table's default" } else { "" };
+    format!("{alter} {def};{note}\n")
 }
 
 // ---------- tree search ----------
@@ -3428,7 +3480,11 @@ pub fn column_def(engine: &str, c: &Value) -> String {
 /// A column's default as SQL. MySQL reports a text default without its quotes (`new` for
 /// `DEFAULT 'new'`); a PostgreSQL expression (`nextval(…)`, `'x'::text`) is left out for others.
 fn default_sql(engine: &str, c: &Value) -> Option<String> {
-    let d = c["default"].as_str().filter(|d| !d.is_empty())?;
+    let d = c["default"].as_str()?;
+    if d.is_empty() {
+        // MySQL's `DEFAULT ''`; no default is null there.
+        return matches!(engine, "mysql" | "mariadb").then(|| "''".to_string());
+    }
     if !engine.starts_with("postgres") && (d.contains("::") || d.starts_with("nextval(")) {
         return None;
     }
@@ -3439,7 +3495,10 @@ fn default_sql(engine: &str, c: &Value) -> Option<String> {
     let now = ["current_timestamp", "current_date", "current_time", "localtime", "now("].iter().any(|k| l.starts_with(k));
     // MySQL 8 marks an expression default, which must stand in parentheses.
     let expr = c["extra"].as_str().is_some_and(|e| e.to_lowercase().contains("default_generated"));
-    Some(if now || l == "null" || d.parse::<f64>().is_ok_and(f64::is_finite) || d.starts_with(['\'', '(']) || l.starts_with("b'") || l.starts_with("x'") {
+    // Digits as a number, but `007` or `1e3` of a text column would become 7 and 1000.
+    let digits = d.strip_prefix('-').unwrap_or(d);
+    let number = digits.parse::<f64>().is_ok() && digits.starts_with(|c: char| c.is_ascii_digit()) && digits.chars().all(|c| c.is_ascii_digit() || c == '.') && !(digits.len() > 1 && digits.starts_with('0') && !digits.starts_with("0."));
+    Some(if now || l == "null" || number || d.starts_with(['\'', '(']) || l.starts_with("b'") || l.starts_with("x'") {
         d.to_string()
     } else if expr {
         format!("({d})")
@@ -5123,6 +5182,9 @@ mod tests {
             ("REFRESH MATERIALIZED VIEW v", "postgres"),
             ("VACUUM", "sqlite"),
             ("with d as (delete from t returning *) select * from d", "postgres"),
+            ("START ALL SLAVES", "mariadb"),
+            ("CALL p()", "mysql"),
+            ("select load_extension('x')", "sqlite"),
             ("PRAGMA foreign_keys(0)", "sqlite"),
             ("PRAGMA main.user_version(3)", "sqlite"),
             ("PRAGMA wal_checkpoint", "sqlite"),
@@ -5133,6 +5195,7 @@ mod tests {
             ("START TRANSACTION", "mysql"),
             ("BEGIN", "postgres"),
             ("ANALYZE SELECT * FROM t", "mysql"),
+            ("ANALYZE SELECT replace(a, 'x', 'y') FROM t", "mysql"),
             ("ANALYZE TABLE t", "mysql"),
             ("RESET search_path", "postgres"),
             ("describe t", "mysql"),
@@ -5184,5 +5247,27 @@ mod tests {
         let sql = diff_sql("mysql", &a, &diff(&a, &b));
         assert!(sql.contains("MODIFY COLUMN `id` x NOT NULL AUTO_INCREMENT COMMENT 'key';"), "{sql}");
         assert!(sql.contains("MODIFY COLUMN `at` x NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;"), "{sql}");
+    }
+
+    #[test]
+    fn pass14_mysql_whole_column() {
+        let ddl = "CREATE TABLE `t` (\n  `s` varchar(9) CHARACTER SET latin1 COLLATE latin1_bin NOT NULL DEFAULT 'a',\n  `g` int GENERATED ALWAYS AS ((`a` + 1)) STORED,\n  KEY `s` (`s`)\n) ENGINE=InnoDB";
+        let s = json!({"name":"s","data_type":"varchar(9)","nullable":false,"default":"a"});
+        let g = json!({"name":"g","data_type":"int","nullable":true,"extra":"STORED GENERATED"});
+        let with = vec![json!({"table":{"name":"t"},"ddl":ddl,"columns":[s, g]})];
+        let without = vec![json!({"table":{"name":"t"},"columns":[s, g]})];
+        let old = vec![json!({"table":{"name":"t"},"columns":[{"name":"s","data_type":"varchar(5)","nullable":false}]})];
+        let sql = diff_sql("mysql", &with, &diff(&with, &old));
+        assert_eq!(sql, "ALTER TABLE `t` MODIFY COLUMN `s` varchar(9) CHARACTER SET latin1 COLLATE latin1_bin NOT NULL DEFAULT 'a';\nALTER TABLE `t` ADD COLUMN `g` int GENERATED ALWAYS AS ((`a` + 1)) STORED;\n");
+        // Without the DDL: the character set is not known, nor how the other one is computed.
+        let sql = diff_sql("mysql", &without, &diff(&without, &old));
+        assert_eq!(sql, "ALTER TABLE `t` MODIFY COLUMN `s` varchar(9) NOT NULL DEFAULT 'a'; -- character set and collation: the table's default\n-- ALTER TABLE `t` ADD COLUMN `g` int; -- generated in the source: add its expression\n");
+        let d = |v: &str| default_sql("mysql", &json!({"name":"c","default":v}));
+        assert_eq!(d("").as_deref(), Some("''"));
+        assert_eq!(d("007").as_deref(), Some("'007'"));
+        assert_eq!(d("1e3").as_deref(), Some("'1e3'"));
+        assert_eq!(d("-0.50").as_deref(), Some("-0.50"));
+        assert_eq!(default_sql("sqlite", &json!({"name":"c","default":""})), None);
+        assert!(diff_sql("mssql", &without, &diff(&without, &old)).contains("ALTER COLUMN [s] varchar(9) NOT NULL;"));
     }
 }
