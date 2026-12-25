@@ -2900,7 +2900,7 @@ impl State {
     }
 
     fn shift_cols(&mut self, at: usize, insert: bool) {
-        let had = (self.spec.sort.is_some(), self.spec.col.is_some());
+        let mut lost = false;
         let fix = |c: &mut usize| -> bool {
             if insert {
                 if *c >= at {
@@ -2920,18 +2920,20 @@ impl State {
             if let Some((c, _)) = &mut spec.sort {
                 if !fix(c) {
                     spec.sort = None;
+                    lost = true;
                 }
             }
             if let Some(c) = &mut spec.col {
                 if !fix(c) {
+                    lost = true;
                     spec.col = None;
                     spec.query.clear();
                 }
             }
         }
-        if had != (self.spec.sort.is_some(), self.spec.col.is_some()) {
-            // The filtered (or sorted) column is gone: make the view again, or its rows would stay
-            // hidden with an empty filter box.
+        if lost {
+            // The filtered (or sorted) column is gone, from the filter box or from the view still
+            // shown: make the view again, or rows would stay hidden with an empty filter box.
             self.applied = None;
         }
         if let Some((_, c)) = &mut self.sel {
@@ -3209,10 +3211,15 @@ impl State {
     }
 
     /// Copies the selected row (or the rows of the selected block) to right below it.
-    fn duplicate_rows(&mut self) {
+    fn duplicate_rows(&mut self, ctx: &egui::Context) {
         self.commit_edit();
         let Some((v0, v1, c0, c1)) = self.sel_range() else { return };
         let block = v0 != v1 || c0 != c1;
+        let cells = (self.table.rows.len() + v1 - v0 + 1).saturating_mul(self.table.cols());
+        if cells > MAX_CELLS {
+            kit::toast(ctx, kit::Kind::Error, tf(format!("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", fmt_count(cells), fmt_count(MAX_CELLS))));
+            return;
+        }
         let src: Vec<usize> = self.view[v0..=v1].iter().map(|&x| x as usize).collect();
         let at = src.iter().max().map_or(0, |r| r + 1);
         let items = src.iter().enumerate().map(|(i, &r)| (at + i, Some(v1 + 1 + i), self.table.rows[r].clone())).collect();
@@ -3696,7 +3703,7 @@ impl State {
                     self.spec_at = -1.0;
                 }
                 Act::InsRow(below) => self.insert_row(below),
-                Act::DupRow => self.duplicate_rows(),
+                Act::DupRow => self.duplicate_rows(&ctx),
                 Act::DelRow => self.delete_row(&ctx),
                 Act::InsCol(at) => self.insert_col(at),
                 Act::DelCol(c) => self.delete_col(&ctx, c),
@@ -6198,7 +6205,7 @@ mod tests {
         s.sel = Some((0, 0));
         s.anchor = Some((1, 1));
         assert_eq!(s.sel_text_headed().unwrap(), "a\tb\n1\tx\n2\ty\n");
-        s.duplicate_rows();
+        s.duplicate_rows(&ctx);
         assert_eq!(col0(&s), vec!["1", "2", "1", "2", "3"]);
         assert_eq!(*s.view, vec![0, 1, 2, 3, 4]);
         assert_eq!(s.sel_range(), Some((2, 3, 0, 1)), "the copies are selected");
@@ -6314,6 +6321,12 @@ mod tests {
         s.undo_last(&ctx);
         s.delete_col_now(&ctx, 1);
         assert!(s.spec == Spec::default() && s.applied.is_none());
+        // The filter box was just emptied and the filtered view is still shown.
+        let mut s = state_with("a,b\n1,x\n2,y\n");
+        s.applied = Some(Spec { query: "x".into(), col: Some(1), sort: None });
+        s.view = Arc::new(vec![0]);
+        s.delete_col_now(&ctx, 1);
+        assert!(s.applied.is_none());
     }
 
     #[test]
