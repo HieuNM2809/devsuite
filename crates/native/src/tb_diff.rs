@@ -854,21 +854,34 @@ pub mod engine {
 
     /// [`take_block`] as a text: `target` and `source` are the raw texts `d` compared. Lines the
     /// target keeps keep their own line ends; the ones taken over get the target's usual one (the
-    /// source's when the target has none). `nl`: whether the result ends with a line end.
+    /// source's own when the target has none). `nl`: whether the result ends with a line end.
     pub fn take_block_text(d: &Diff, block: Range<u32>, into_left: bool, target: &str, source: &str, nl: bool) -> String {
         let usual = |s: &str| {
             let all = s.bytes().filter(|&c| c == b'\n').count();
             (all > 0).then(|| if s.matches("\r\n").count() * 2 > all { "\r\n" } else { "\n" })
         };
         let eol = usual(target).or_else(|| usual(source)).unwrap_or("\n");
-        let raw: Vec<&str> = target.strip_prefix('\u{feff}').unwrap_or(target).split_inclusive('\n').collect();
+        let split = |s: &str| -> Vec<Range<usize>> {
+            let mut at = s.len() - s.strip_prefix('\u{feff}').unwrap_or(s).len();
+            let lines = s[at..].split_inclusive('\n');
+            lines
+                .map(|l| {
+                    at += l.len();
+                    at - l.len()..at
+                })
+                .collect()
+        };
+        let raw = split(target);
+        // Into a text without line ends (a new file above all): the source's, line by line.
+        let theirs = if usual(target).is_none() { split(source) } else { Vec::new() };
         let mut out: Vec<(&str, &str)> = Vec::with_capacity(raw.len() + 8);
         for (k, row) in d.rows.iter().enumerate() {
             let taken = block.contains(&(k as u32));
             let (line, lines) = if into_left != taken { (row.l, &d.left) } else { (row.r, &d.right) };
             let Some(i) = line else { continue };
             let text = lines[i as usize].as_str();
-            let end = if taken { eol } else { raw.get(i as usize).and_then(|r| r.get(text.len()..)).filter(|e| e.ends_with('\n')).unwrap_or(eol) };
+            let (ends, of) = if taken { (&theirs, source) } else { (&raw, target) };
+            let end = ends.get(i as usize).and_then(|r| of[r.clone()].get(text.len()..)).filter(|e| e.ends_with('\n')).unwrap_or(eol);
             out.push((text, end));
         }
         let last = out.len().saturating_sub(1);
@@ -958,7 +971,8 @@ pub mod folders {
         pub rows: Vec<Row>,
         /// Files that are the same in both.
         pub same: usize,
-        /// Folders and files that could not be read.
+        /// Folders and files that could not be read, links (not followed) and names that differ from
+        /// another one only in case.
         pub unread: usize,
         /// More than `MAX_FILES` files on a side: the rest was left out.
         pub cut: bool,
@@ -981,8 +995,12 @@ pub mod folders {
                 rep.unread += 1;
                 continue;
             };
-            for e in entries.flatten() {
-                let (Ok(kind), name) = (e.file_type(), e.file_name().to_string_lossy().into_owned()) else { continue };
+            for e in entries {
+                let Some((e, kind)) = e.ok().and_then(|e| e.file_type().ok().map(|k| (e, k))) else {
+                    rep.unread += 1;
+                    continue;
+                };
+                let name = e.file_name().to_string_lossy().into_owned();
                 let rel = if at.is_empty() { name.clone() } else { format!("{at}/{name}") };
                 if kind.is_dir() {
                     if !SKIP.contains(&name.to_lowercase().as_str()) {
@@ -994,7 +1012,11 @@ pub mod folders {
                         return out;
                     }
                     let len = e.metadata().map_or(0, |m| m.len());
-                    out.insert(rel.to_lowercase(), (rel, e.path(), len));
+                    if out.insert(rel.to_lowercase(), (rel, e.path(), len)).is_some() {
+                        rep.unread += 1;
+                    }
+                } else if !SKIP.contains(&name.to_lowercase().as_str()) {
+                    rep.unread += 1;
                 }
             }
         }
@@ -1021,11 +1043,18 @@ pub mod folders {
         let mut rep = Report::default();
         let a = list(left, &mut rep, stop);
         let mut b = list(right, &mut rep, stop);
+        // After an incomplete listing a file may well be there: only the disk says it is not.
+        let partial = rep.cut || rep.unread > 0;
+        let there = |root: &Path, rel: &str| partial && !matches!(root.join(rel).try_exists(), Ok(false));
         for (key, (rel, pa, la)) in a {
             if stop() {
                 return rep;
             }
             let what = match b.remove(&key) {
+                None if there(right, &rel) => {
+                    rep.unread += 1;
+                    continue;
+                }
                 None => What::OnlyLeft,
                 Some((_, pb, lb)) => {
                     // A file that cannot be read counts as different: never "the same" unseen.
@@ -1042,7 +1071,13 @@ pub mod folders {
             };
             rep.rows.push(Row { rel, what });
         }
-        rep.rows.extend(b.into_values().map(|(rel, _, _)| Row { rel, what: What::OnlyRight }));
+        for (rel, _, _) in b.into_values() {
+            if there(left, &rel) {
+                rep.unread += 1;
+            } else {
+                rep.rows.push(Row { rel, what: What::OnlyRight });
+            }
+        }
         rep.rows.sort_by_cached_key(|r| r.rel.to_lowercase());
         rep
     }
@@ -1133,6 +1168,7 @@ struct Side {
     edited: bool,
     /// How the opened file was stored.
     enc: Enc,
+    wide: Wide,
     /// Every line end is CRLF: a line typed in the editor (which adds LF) is saved the same way.
     crlf: bool,
     /// The file on disk when it was read or saved.
@@ -1162,6 +1198,7 @@ impl Side {
         self.force_edit = false;
         self.edited = false;
         self.enc = Enc::Utf8;
+        self.wide = Wide::default();
         self.stamp = None;
         self.serial = next_serial();
         self.crlf = engine::eol_of(&self.text) == engine::Eol::Crlf;
@@ -1171,11 +1208,12 @@ impl Side {
     fn open(path: PathBuf) -> Result<Side, String> {
         // Before reading: a write in between is then noticed when saving.
         let stamp = stamp(&path);
-        let (text, enc) = read_text(&path)?;
+        let (text, enc, wide) = read_text(&path)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut s = Side::default();
         s.set(text, name, Some(path));
         s.enc = enc;
+        s.wide = wide;
         s.stamp = stamp;
         Ok(s)
     }
@@ -1234,6 +1272,16 @@ fn push_hist(hist: &mut Vec<(bool, Side)>, right: bool, s: Side) {
     while hist.len() > 1 && (hist.len() > HIST_MAX || bytes > HIST_BYTES) {
         bytes -= hist.remove(0).1.text.len();
     }
+}
+
+/// Puts a replaced side in its undo step. A file as it is on disk never pushes out unsaved edits
+/// kept there: it can be opened again, they are nowhere else.
+fn keep_undo(slot: &mut Option<Side>, old: Side) {
+    let on_disk = old.path.is_some() && !old.edited;
+    if (old.text.is_empty() && !old.dirty()) || (on_disk && slot.as_ref().is_some_and(Side::dirty)) {
+        return;
+    }
+    *slot = Some(old);
 }
 
 /// Where item `i` is among the shown rows: its index, or the start of the fold hiding it.
@@ -1432,15 +1480,42 @@ fn load_saved() -> Saved {
     std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
-/// How a file's text was stored, so saving it back can say what changes.
+/// How a file's text was stored, so it is saved back the same way.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Enc {
     #[default]
     Utf8,
     Utf8Bom,
     Utf16,
-    /// Not valid UTF-8: some bytes were replaced by U+FFFD (saving would damage the file).
+    /// Not valid text: some bytes were replaced by U+FFFD (saving would damage the file).
     Lossy,
+}
+
+/// Which UTF-16 a file is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Wide {
+    big_endian: bool,
+    bom: bool,
+}
+
+/// [`decode_text`] with all that is needed to store the text again. Text that would not give the
+/// very same bytes back (half a UTF-16 character, an odd byte at the end) counts as damaged.
+fn decode_file(bytes: &[u8]) -> Option<(String, Enc, Wide)> {
+    let (text, enc) = decode_text(bytes)?;
+    let wide = Wide { big_endian: bytes.starts_with(&[0xfe, 0xff]), bom: bytes.starts_with(&[0xfe, 0xff]) || bytes.starts_with(&[0xff, 0xfe]) };
+    let enc = if encode_file(&text, enc, wide) == bytes { enc } else { Enc::Lossy };
+    Some((text, enc, wide))
+}
+
+fn encode_file(text: &str, enc: Enc, wide: Wide) -> Vec<u8> {
+    match enc {
+        Enc::Utf16 => {
+            let bom = wide.bom.then_some(0xfeff_u16);
+            bom.into_iter().chain(text.encode_utf16()).flat_map(|u| if wide.big_endian { u.to_be_bytes() } else { u.to_le_bytes() }).collect()
+        }
+        Enc::Utf8Bom => [&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat(),
+        Enc::Utf8 | Enc::Lossy => text.as_bytes().to_vec(),
+    }
 }
 
 /// Decodes a file's bytes: UTF-8 (with or without a BOM) and UTF-16 (with a BOM, or little
@@ -1479,7 +1554,7 @@ fn decode_text(bytes: &[u8]) -> Option<(String, Enc)> {
 }
 
 /// Reads a text file for comparing (binary files refused).
-fn read_text(path: &Path) -> Result<(String, Enc), String> {
+fn read_text(path: &Path) -> Result<(String, Enc, Wide), String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.is_dir() {
         return Err(t("đây là thư mục; hãy thả hoặc chọn hai thư mục cùng lúc để so sánh").to_string());
@@ -1488,7 +1563,7 @@ fn read_text(path: &Path) -> Result<(String, Enc), String> {
         return Err(t("Tệp quá lớn (tối đa 64 MB)").to_string());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    decode_text(&bytes).ok_or_else(|| t("Đây là tệp nhị phân, không so sánh được").to_string())
+    decode_file(&bytes).ok_or_else(|| t("Đây là tệp nhị phân, không so sánh được").to_string())
 }
 
 /// Builds a view's shown rows: every item, or with unchanged runs folded beyond `CTX` lines.
@@ -1775,9 +1850,7 @@ impl State {
     fn stash(&mut self, right: bool) {
         self.forget();
         let old = std::mem::take(self.side_mut(right));
-        if !old.text.is_empty() {
-            self.undo[right as usize] = Some(old);
-        }
+        keep_undo(&mut self.undo[right as usize], old);
     }
 
     /// Puts back what a side held before; what it holds now becomes the step to redo.
@@ -1785,9 +1858,7 @@ impl State {
         let Some(old) = self.undo[right as usize].take() else { return };
         self.forget();
         let now = std::mem::replace(self.side_mut(right), old);
-        if !now.text.is_empty() {
-            self.undo[right as usize] = Some(now);
-        }
+        keep_undo(&mut self.undo[right as usize], now);
         self.touch();
     }
 
@@ -1838,6 +1909,10 @@ impl State {
 
     /// Starts / collects the comparison of the two folders.
     fn poll_folders(&mut self, ctx: &egui::Context) {
+        // A question about file `n` of the list: the list stays as it is until the answer.
+        if self.ask.is_some() {
+            return;
+        }
         let Some(f) = &mut self.folders else { return };
         let got = f.rx.as_ref().map(|rx| rx.try_recv());
         match got {
@@ -1879,7 +1954,8 @@ impl State {
         // it can be saved as a new file there.
         let load = |root: &Path, there: bool| -> Result<Side, String> {
             let path = root.join(&row.rel);
-            if there {
+            // It may have been made since the folders were compared.
+            if there || path.exists() {
                 return Side::open(path);
             }
             let mut s = Side::default();
@@ -1969,6 +2045,10 @@ impl State {
     /// Files dropped on the window: two fill both sides; one goes to the editor under the
     /// pointer, else the empty side, else the right.
     fn take_drops(&mut self, ctx: &egui::Context) {
+        // A question is about the files open now: they stay until the answer.
+        if self.ask.is_some() {
+            return;
+        }
         let (files, pos) = ctx.input(|i| (i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>(), i.pointer.latest_pos()));
         if files.len() >= 2 && files[..2].iter().all(|f| f.is_dir()) {
             self.open_folders(files[0].clone(), files[1].clone());
@@ -2198,6 +2278,14 @@ impl State {
             kit::toast(ctx, kit::Kind::Info, t("Chọn một thay đổi (F7) trước"));
             return;
         };
+        // Bytes that could not be read show as U+FFFD: copied over they would be saved as that.
+        let from = if into_left { &self.right } else { &self.left };
+        let lines = if into_left { &d.right } else { &d.left };
+        if from.enc == Enc::Lossy && d.rows[block.start as usize..block.end as usize].iter().filter_map(|r| if into_left { r.r } else { r.l }).any(|i| lines[i as usize].contains(char::REPLACEMENT_CHARACTER)) {
+            kit::toast(ctx, kit::Kind::Error, t("Phần này có byte không đọc được nên không sao chép, để khỏi ghi ký tự hỏng sang bên kia"));
+            return;
+        }
+        let stored = (from.enc, from.wide);
         // The newline after the last line belongs to that line: it comes along when the
         // change reaches the end.
         let at_end = block.end as usize == d.rows.len();
@@ -2207,12 +2295,16 @@ impl State {
         let text = engine::take_block_text(&d, block, into_left, &target.text, &source.text, if at_end { other_nl } else { own_nl });
         let old = target.clone();
         // The editor's own undo button goes back to before the first copied change.
-        if !self.hist.iter().any(|h| h.0 == into_right) && !old.text.is_empty() {
-            self.undo[into_right as usize] = Some(old.clone());
+        if !self.hist.iter().any(|h| h.0 == into_right) {
+            keep_undo(&mut self.undo[into_right as usize], old.clone());
         }
         let side = self.side_mut(into_right);
-        if old.text.is_empty() {
+        if engine::eol_of(&old.text) == engine::Eol::None {
             side.crlf = engine::eol_of(&text) == engine::Eol::Crlf;
+        }
+        // An empty or new file is stored like the one its text comes from.
+        if old.text.is_empty() && old.enc == Enc::Utf8 && stored.0 != Enc::Lossy {
+            (side.enc, side.wide) = stored;
         }
         side.text = text;
         side.edited = true;
@@ -2239,14 +2331,14 @@ impl State {
         kit::toast(ctx, kit::Kind::Ok, if forward { t("Đã làm lại lần sao chép thay đổi") } else { t("Đã hoàn tác lần sao chép thay đổi") });
     }
 
-    /// Writes an opened file's edited text back over it (same encoding; UTF-16 becomes UTF-8
-    /// with a BOM). A file that was not valid UTF-8 is not written, so it cannot be damaged; one
+    /// Writes an opened file's edited text back over it, in the same encoding and with the file's
+    /// attributes and rights kept. A file that was not valid text is not written, so it cannot be damaged; one
     /// changed on disk since it was read is asked about first unless `force`.
     fn save_side(&mut self, ctx: &egui::Context, right: bool, force: bool) {
         let side = if right { &self.right } else { &self.left };
         let Some(path) = side.path.clone() else { return };
         if side.enc == Enc::Lossy {
-            kit::toast(ctx, kit::Kind::Error, t("Tệp có byte không phải UTF-8 nên không lưu đè, để khỏi làm hỏng tệp"));
+            kit::toast(ctx, kit::Kind::Error, t("Tệp có byte không đọc được thành chữ nên không lưu đè, để khỏi làm hỏng tệp"));
             return;
         }
         if !force && stamp(&path) != side.stamp {
@@ -2256,26 +2348,23 @@ impl State {
         // The editor ends the lines typed in it with LF.
         let fixed = (side.crlf && engine::eol_of(&side.text) != engine::Eol::Crlf).then(|| side.text.replace("\r\n", "\n").replace('\n', "\r\n"));
         let body = fixed.as_ref().unwrap_or(&side.text);
-        let text = if matches!(side.enc, Enc::Utf8Bom | Enc::Utf16) { format!("\u{feff}{body}") } else { body.clone() };
-        match crate::theme::write_atomic(&path, &text) {
+        match crate::code::save_file(&path, &encode_file(body, side.enc, side.wide)) {
             Ok(()) => {
                 let now = stamp(&path);
-                let was = side.enc;
+                let (enc, wide) = (side.enc, side.wide);
                 // The folder list may no longer be right.
                 if let Some(f) = &mut self.folders {
                     f.want = true;
                 }
-                let enc = if was == Enc::Utf16 { Enc::Utf8Bom } else { was };
                 // The texts kept to step back to no longer match the file: they count as edited.
                 let undo = self.undo.iter_mut().flatten();
                 for old in self.hist.iter_mut().chain(&mut self.redo).map(|h| &mut h.1).chain(undo).filter(|s| s.path.as_ref() == Some(&path)) {
                     old.edited = true;
-                    old.enc = enc;
+                    (old.enc, old.wide) = (enc, wide);
                     old.stamp = now;
                 }
                 let s = self.side_mut(right);
                 s.edited = false;
-                s.enc = enc;
                 s.stamp = now;
                 let name = s.name.clone();
                 if let Some(body) = fixed {
@@ -2283,11 +2372,7 @@ impl State {
                     s.reindex();
                     self.touch();
                 }
-                if was == Enc::Utf16 {
-                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {} (dạng UTF-8)", name)));
-                } else {
-                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", name)));
-                }
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", name)));
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
         }
@@ -3959,6 +4044,53 @@ mod tests {
         assert_eq!(decode_text(&nobom).map(|x| x.1), Some(Enc::Utf16));
         assert_eq!(decode_text(&[0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00]), None, "binary");
         assert_eq!(decode_text(&[b'a', 0xff, b'b']).map(|x| x.1), Some(Enc::Lossy));
+    }
+
+    #[test]
+    fn files_are_stored_as_they_were() {
+        use super::{decode_file, encode_file, Enc};
+        let wide = |s: &str, be: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).collect() };
+        let all: [(Vec<u8>, Enc); 7] = [
+            (b"a\r\nb".to_vec(), Enc::Utf8),
+            (Vec::new(), Enc::Utf8),
+            ("\u{feff}Việt\n".as_bytes().to_vec(), Enc::Utf8Bom),
+            (wide("\u{feff}Tiếng 😀\r\n", false), Enc::Utf16),
+            (wide("\u{feff}Tiếng 😀\r\n", true), Enc::Utf16),
+            (wide("\u{feff}", false), Enc::Utf16),
+            (wide("Name  Value\r\n", false), Enc::Utf16),
+        ];
+        for (bytes, want) in all {
+            let (text, enc, w) = decode_file(&bytes).unwrap();
+            assert_eq!(enc, want);
+            assert_eq!(encode_file(&text, enc, w), bytes);
+        }
+        // Damaged UTF-16 is never written back: an odd byte at the end, half a character.
+        assert_eq!(decode_file(&[0xff, 0xfe, b'a', 0, b'b']).map(|x| x.1), Some(Enc::Lossy));
+        assert_eq!(decode_file(&[0xff, 0xfe, 0x00, 0xd8]).map(|x| x.1), Some(Enc::Lossy));
+        assert_eq!(decode_file(&[b'a', 0xff]).map(|x| x.1), Some(Enc::Lossy));
+    }
+
+    #[test]
+    fn unsaved_edits_stay_in_the_undo_step() {
+        let side = |text: &str, file: bool, edited| super::Side { text: text.into(), path: file.then(|| "x.txt".into()), edited, ..Default::default() };
+        let mut slot = None;
+        super::keep_undo(&mut slot, side("clean", true, false));
+        assert_eq!(slot.as_ref().unwrap().text, "clean");
+        super::keep_undo(&mut slot, side("edited", true, true));
+        super::keep_undo(&mut slot, side("another file", true, false));
+        super::keep_undo(&mut slot, side("", false, false));
+        assert_eq!(slot.as_ref().unwrap().text, "edited");
+        super::keep_undo(&mut slot, side("typed", false, true));
+        assert_eq!(slot.as_ref().unwrap().text, "typed");
+        super::keep_undo(&mut slot, side("", true, true));
+        assert_eq!(slot.as_ref().unwrap().text, "", "a file emptied but not saved");
+    }
+
+    #[test]
+    fn a_text_copied_whole_keeps_its_line_ends() {
+        let src = "a\r\nb\nc\r\nd";
+        let x = d("", src);
+        assert_eq!(take_block_text(&x, 0..4, true, "", src, false), src);
     }
 
     #[test]
