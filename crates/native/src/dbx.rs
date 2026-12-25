@@ -180,6 +180,34 @@ fn dash_comment(c: &[char], i: usize, engine: &str) -> bool {
     c[i] == '-' && c.get(i + 1) == Some(&'-') && (!bs_escapes(engine) || c.get(i + 2).is_none_or(|x| x.is_whitespace() || x.is_control()))
 }
 
+/// The end (exclusive) of the `/* … */` comment at `c[i]`; `None` when it is never closed. In
+/// PostgreSQL and SQL Server comments nest; in MySQL and SQLite the first `*/` ends it.
+fn comment_end(c: &[char], i: usize, engine: &str) -> Option<usize> {
+    let nests = engine.starts_with("postgres") || matches!(engine, "mssql" | "sqlserver");
+    let (mut depth, mut j) = (1, i + 2);
+    while j + 1 < c.len() {
+        if c[j] == '*' && c[j + 1] == '/' {
+            depth -= 1;
+            j += 2;
+            if depth == 0 {
+                return Some(j);
+            }
+        } else if nests && c[j] == '/' && c[j + 1] == '*' {
+            depth += 1;
+            j += 2;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// A quoted text or name starts at `c[i]`: also `[a'b]` where the engine has such names, or the
+/// quote in it would hide the statements after it.
+fn quote_start(c: &[char], i: usize, engine: &str) -> bool {
+    matches!(c[i], '\'' | '"' | '`') || c[i] == '[' && matches!(engine, "sqlite" | "mssql" | "sqlserver")
+}
+
 /// The quote at `c[i]` opens a PostgreSQL `E'…'` string (only PostgreSQL has them: elsewhere
 /// reading `e'a\'` as one string would hide the statements after it).
 fn e_string(c: &[char], i: usize, engine: &str) -> bool {
@@ -208,6 +236,20 @@ fn e_goes_on(c: &[char], mut i: usize) -> Option<usize> {
 /// The end (exclusive) of the quoted text starting at `c[i]` (a quote); `None` when it is never
 /// closed. Backslash escapes: MySQL, and PostgreSQL `E'…'` strings.
 fn quote_end(c: &[char], i: usize, engine: &str) -> Option<usize> {
+    if c[i] == '[' {
+        // SQLite ends the name at the first `]`; SQL Server reads `]]` as one inside it.
+        let mut j = i + 1;
+        while j < c.len() {
+            if c[j] != ']' {
+                j += 1;
+            } else if engine != "sqlite" && c.get(j + 1) == Some(&']') {
+                j += 2;
+            } else {
+                return Some(j + 1);
+            }
+        }
+        return None;
+    }
     let q = c[i];
     let e_str = e_string(c, i, engine);
     let bs = q != '`' && (bs_escapes(engine) || e_str);
@@ -229,8 +271,10 @@ fn quote_end(c: &[char], i: usize, engine: &str) -> Option<usize> {
     None
 }
 
-/// The SQL without comments and string contents (for keyword checks), and whether a quote is
-/// left open (then the rest counts as a string).
+/// The SQL without comments and string contents (for keyword checks), and whether it cannot be read
+/// for sure: a quote or a comment is left open (then the rest counts as part of it), comments nest
+/// and the engine is not known, or a quote or `--` in a MySQL `/*! … */` goes on past its `*/` (an
+/// older server skips the whole comment, and runs what is after it).
 fn strip_open(sql: &str, engine: &str) -> (String, bool) {
     let mut out = String::new();
     let c: Vec<char> = sql.chars().collect();
@@ -238,11 +282,15 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
     let mut open = false;
     // Inside a MySQL executable comment `/*! … */`.
     let mut exec = false;
+    // `c[a..b]` holds a `*/`.
+    let past = |a: usize, b: usize| c[a..b.min(c.len())].windows(2).any(|w| w == ['*', '/']);
     while i < c.len() {
         if dash_comment(&c, i, engine) || hash_comment(&c, i, engine) {
+            let st = i;
             while i < c.len() && c[i] != '\n' {
                 i += 1;
             }
+            open |= exec && past(st, i);
         } else if exec && c[i] == '*' && c.get(i + 1) == Some(&'/') {
             // The end of a MySQL `/*! … */`.
             exec = false;
@@ -258,14 +306,17 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
             exec = true;
             out.push(' ');
         } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-        } else if c[i] == '\'' || c[i] == '"' || c[i] == '`' {
+            let e = comment_end(&c, i, engine);
+            open |= e.is_none() || engine.is_empty() && e != comment_end(&c, i, "postgres");
+            i = e.unwrap_or(c.len());
+            // It parts words: `DROP/**/TABLE`.
+            out.push(' ');
+        } else if quote_start(&c, i, engine) {
             match quote_end(&c, i, engine) {
-                Some(e) => i = e,
+                Some(e) => {
+                    open |= exec && past(i, e);
+                    i = e;
+                }
                 None => {
                     open = true;
                     i = c.len();
@@ -286,7 +337,7 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
             i += 1;
         }
     }
-    (out, open)
+    (out, open || exec)
 }
 
 fn strip(sql: &str, engine: &str) -> String {
@@ -313,7 +364,8 @@ pub fn is_write(sql: &str, engine: &str) -> bool {
     let c: Vec<char> = sql.chars().collect();
     open || open2
         || ranges.iter().any(|&(a, b)| {
-            strip(&c[a..b].iter().collect::<String>(), engine).split(';').any(|st| {
+            let (text, unsure) = strip_open(&c[a..b].iter().collect::<String>(), engine);
+            unsure || text.split(';').any(|st| {
                 let words: Vec<String> = st.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
                 words_write(&words) || words.first().is_some_and(|w| w == "pragma") && pragma_write(st)
             })
@@ -791,11 +843,8 @@ fn split_scan(c: &[char], from: usize, engine: &str, blocks: bool, out: &mut Vec
             continue;
         }
         if ch == '/' && c.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i < n && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
-                i += 1;
-            }
-            i += 2;
+            // Never closed: `strip_open` tells.
+            i = comment_end(c, i, engine).unwrap_or(n);
             continue;
         }
         if bs_escapes(engine) && !code && matches!(ch, 'd' | 'D') && word_at(c, i) == "delimiter" && c.get(word_end(c, i)).is_some_and(|x| *x == ' ' || *x == '\t') {
@@ -828,7 +877,7 @@ fn split_scan(c: &[char], from: usize, engine: &str, blocks: bool, out: &mut Vec
         if !ch.is_whitespace() {
             code = true;
         }
-        if ch == '\'' || ch == '"' || ch == '`' {
+        if quote_start(c, i, engine) {
             match quote_end(c, i, engine) {
                 Some(e) => i = e,
                 None => {
@@ -940,8 +989,8 @@ pub fn statement_at(sql: &str, cursor: usize, engine: &str) -> Option<(usize, us
 /// DROP, TRUNCATE, ALTER … DROP, SHUTDOWN, EXPLAIN ANALYZE of such an UPDATE / DELETE (it runs),
 /// also when it stands inside a `WITH … AS (…)`,
 /// Redis FLUSHALL / FLUSHDB (one command per line), MongoDB drops
-/// and deleteMany / updateMany with an empty filter, and a quote left open (the script cannot be
-/// split safely, so it is held). Returns (reason, statement); the reasons are Vietnamese source
+/// and deleteMany / updateMany with an empty filter, and a quote or comment whose end is not sure
+/// (the script cannot be split safely, so it is held). Returns (reason, statement); the reasons are Vietnamese source
 /// texts for `i18n::t`.
 pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
     if engine == "redis" {
@@ -964,6 +1013,9 @@ pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
         out.push(("Có dấu nháy chưa đóng: không tách được câu lệnh an toàn", sql.trim().to_string()));
     }
     let texts: Vec<String> = ranges.into_iter().map(|(a, b)| chars[a..b].iter().collect()).collect();
+    if !open && (strip_open(sql, engine).1 || texts.iter().any(|t| strip_open(t, engine).1)) {
+        out.push(("Có chú thích hay đoạn trích không rõ chỗ kết thúc: không tách được câu lệnh an toàn", sql.trim().to_string()));
+    }
     for text in texts {
         let mut why = vec![];
         risks(&strip(&text, engine), &mut why);
@@ -1966,6 +2018,33 @@ fn delimiter_line(c: &[char], i: usize) -> Option<String> {
     (!d.is_empty()).then_some(d)
 }
 
+/// The end (exclusive) of the operator that starts at `c[i]`. A space inside one breaks the query, and
+/// so does joining two.
+fn op_end(c: &[char], i: usize, pg: bool) -> usize {
+    // Not into a comment that starts right after an operator (`=--x`, `*/*`).
+    let comment = |j: usize| c[j] == '-' && c.get(j + 1) == Some(&'-') || c[j] == '/' && c.get(j + 1) == Some(&'*');
+    let run = |ok: &dyn Fn(char) -> bool| i + 1 + (i + 1..c.len()).take_while(|&j| ok(c[j]) && !comment(j)).count();
+    let set = |x: char| "+-*/<>=~!@#%^&|?".contains(x);
+    if pg && set(c[i]) {
+        // PostgreSQL's own rule (extensions add operators): as long as it goes, but one that ends
+        // with + or - must hold one of these other characters (`a=-1` is `=` and `-`).
+        let mut e = run(&set);
+        if !c[i..e].iter().any(|x| "~!@#%^&|?".contains(*x)) {
+            while e > i + 1 && matches!(c[e - 1], '+' | '-') {
+                e -= 1;
+            }
+        }
+        return e;
+    }
+    // The longest first.
+    const OPS: [&str; 25] = ["->>", "<=>", "->", "<=", ">=", "<>", "!=", "!<", "!>", "==", "<<", ">>", "||", "&&", ":=", "::", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "=>"];
+    if let Some(o) = OPS.iter().find(|o| o.chars().enumerate().all(|(k, x)| c.get(i + k) == Some(&x))) {
+        return i + o.len();
+    }
+    // `//` or `%%` as a mysql client delimiter, `??` as a placeholder.
+    if c[i] == '.' { i + 1 } else { run(&|x| x == c[i]) }
+}
+
 /// Tokens of SQL for the formatter, each with whether whitespace came before it in the source.
 /// Strings, quoted names, comments and `$tag$` bodies are kept whole and verbatim, as `engine`
 /// reads them.
@@ -1996,11 +2075,7 @@ fn tokens_gap(s: &str, engine: &str) -> Vec<(Tok, bool)> {
             push(&mut out, Tok::Comment(c[st..i].iter().collect::<String>().trim_end().to_string()), &mut gap);
         } else if ch == '/' && c.get(i + 1) == Some(&'*') {
             let st = i;
-            i += 2;
-            while i + 1 < n && !(c[i] == '*' && c[i + 1] == '/') {
-                i += 1;
-            }
-            i = (i + 2).min(n);
+            i = comment_end(&c, i, engine).unwrap_or(n);
             push(&mut out, Tok::Comment(c[st..i].iter().collect()), &mut gap);
         } else if matches!(ch, '\'' | '"' | '`' | '[') {
             let st = i;
@@ -2017,9 +2092,13 @@ fn tokens_gap(s: &str, engine: &str) -> Vec<(Tok, bool)> {
                 i += 1;
             }
             push(&mut out, Tok::Comment(c[st..i].iter().collect::<String>().trim_end().to_string()), &mut gap);
-        } else if ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '@' || ch == ':' && c.get(i + 1).is_some_and(|x| x.is_alphabetic()) {
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '@' && !pg || ch == ':' && c.get(i + 1).is_some_and(|x| x.is_alphabetic()) {
             let st = i;
             i += 1;
+            // MySQL and SQL Server `@@version`.
+            if ch == '@' && c.get(i) == Some(&'@') {
+                i += 1;
+            }
             let num = ch.is_ascii_digit();
             while i < n && (c[i].is_alphanumeric() || c[i] == '_' || c[i] == '$' || c[i] == '.' || num && matches!(c[i], '+' | '-') && matches!(c[i - 1], 'e' | 'E') && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
                 i += 1;
@@ -2041,11 +2120,7 @@ fn tokens_gap(s: &str, engine: &str) -> Vec<(Tok, bool)> {
             i += 1;
         } else {
             let st = i;
-            i += 1;
-            // Not into a comment that starts right after an operator (`=--x`, `*/*`).
-            while i < n && ("<>=!|&+-*/%:~^".contains(c[i]) || pg && c[i] == '#') && !(c[i] == '-' && c.get(i + 1) == Some(&'-')) && !(c[i] == '/' && c.get(i + 1) == Some(&'*')) && c[st] != '.' {
-                i += 1;
-            }
+            i = op_end(&c, i, pg);
             push(&mut out, Tok::Op(c[st..i].iter().collect()), &mut gap);
         }
     }
@@ -2135,7 +2210,9 @@ pub fn format_sql(sql: &str, engine: &str) -> String {
                     i += 1;
                     continue;
                 }
-                if need_space {
+                // `'u'@localhost`, `root@localhost`: one account name.
+                let account = w.starts_with('@') && !gaps[i] && i > 0 && matches!(&toks[i - 1], Tok::Str(_) | Tok::Word(_));
+                if need_space && !account {
                     out.push(' ');
                 }
                 // A table name stays as written, even one that reads like a keyword (`FROM date`):
@@ -2154,8 +2231,10 @@ pub fn format_sql(sql: &str, engine: &str) -> String {
             }
             Tok::Str(s) | Tok::Op(s) => {
                 // `a.*`, `t.\`col\`` and `arr[1]` (written without a space) stay together.
-                let glued = out.ends_with('.') || s.starts_with('[') && !gaps[i] && i > 0;
-                if need_space && !glued || would_comment(&out, s) {
+                let glued = out.ends_with('.') || !gaps[i] && i > 0 && (s.starts_with('[') || matches!(&toks[i], Tok::Str(_)) && matches!(&toks[i - 1], Tok::Word(w) if w == "@"));
+                // Two operators (`- @x`) would become another one.
+                let two = matches!(&toks[i], Tok::Op(_)) && matches!(i.checked_sub(1).map(|k| &toks[k]), Some(Tok::Op(o)) if o != "." && o != "::");
+                if (need_space || two) && !glued || would_comment(&out, s) {
                     out.push(' ');
                 }
                 out.push_str(s);
@@ -2296,12 +2375,17 @@ fn unquote(s: &str) -> String {
     c[1..c.len() - 1].iter().collect::<String>().replace(&d, &close.to_string())
 }
 
+/// How the completion reads quotes for `engine`: where it is not an SQL one (JSON in the Elasticsearch
+/// console, the MongoDB shell) or not known, a backslash is an escape, as in MySQL.
+fn text_engine(engine: &str) -> &str {
+    if engine.starts_with("postgres") || matches!(engine, "sqlite" | "mssql" | "sqlserver") { engine } else { "mysql" }
+}
+
 /// `FROM orders o` / `JOIN users AS u` / `FROM a x, b y` / `FROM "app"."Users" u`: alias → table
 /// (the last part of the name, without quotes), keys in lower case. Names inside strings and
 /// comments are not read.
-fn aliases(sql: &str) -> HashMap<String, String> {
-    // The completion does not know the engine: `\'` is read as an escape.
-    let toks: Vec<Tok> = tokens_gap(sql, "mysql").into_iter().map(|t| t.0).filter(|t| !matches!(t, Tok::Comment(_))).collect();
+fn aliases(sql: &str, engine: &str) -> HashMap<String, String> {
+    let toks: Vec<Tok> = tokens_gap(sql, text_engine(engine)).into_iter().map(|t| t.0).filter(|t| !matches!(t, Tok::Comment(_))).collect();
     let lower = |t: Option<&Tok>| match t {
         Some(Tok::Word(w)) => w.to_lowercase(),
         _ => String::new(),
@@ -2393,7 +2477,8 @@ fn owner_before(c: &[char], dot: usize) -> Option<String> {
 /// Whether char `pos` is inside a single-quoted string or a comment (`--`, `/* */`), where the
 /// editor offers no completion (Enter there must stay a new line). Double-quoted and backquoted
 /// text counts as code: they hold names (and JSON keys in the Elasticsearch console).
-fn in_text_or_comment(c: &[char], pos: usize) -> bool {
+fn in_text_or_comment(c: &[char], pos: usize, engine: &str) -> bool {
+    let engine = text_engine(engine);
     let pos = pos.min(c.len());
     let mut i = 0;
     while i < pos {
@@ -2406,18 +2491,18 @@ fn in_text_or_comment(c: &[char], pos: usize) -> bool {
             }
             i = end;
         } else if ch == '/' && c.get(i + 1) == Some(&'*') {
-            match (i + 2..c.len().saturating_sub(1)).find(|&k| c[k] == '*' && c[k + 1] == '/') {
-                Some(k) if pos >= k + 2 => i = k + 2,
+            match comment_end(c, i, engine) {
+                Some(e) if pos >= e => i = e,
                 _ => return true,
             }
         } else if ch == '\'' {
-            match quote_close(c, i, "mysql") {
+            match quote_close(c, i, engine) {
                 Some(e) if pos >= e => i = e,
                 _ => return true,
             }
         } else if ch == '"' || ch == '`' {
             // Skipped (a `'` or `--` inside is not read), but the inside counts as code.
-            match quote_close(c, i, "mysql") {
+            match quote_close(c, i, engine) {
                 Some(e) if pos >= e => i = e,
                 _ => return false,
             }
@@ -2473,20 +2558,20 @@ fn suggest_by(pool: &[(String, &'static str)], word: &str, all: bool, max: usize
 /// known table (an Elasticsearch field like `title.k`) is matched whole against `words`. Nothing
 /// inside a string or comment, nor for a number. `force` (Ctrl+Space): the list even for an
 /// empty word.
-fn completions(c: &[char], pos: usize, tables: &[Value], words: &[(String, &'static str)], force: bool) -> (usize, Vec<(String, &'static str)>) {
+fn completions(c: &[char], pos: usize, tables: &[Value], words: &[(String, &'static str)], force: bool, engine: &str) -> (usize, Vec<(String, &'static str)>) {
     let pos = pos.min(c.len());
     let mut st = pos;
     while st > 0 && (c[st - 1].is_alphanumeric() || c[st - 1] == '_') {
         st -= 1;
     }
-    if in_text_or_comment(c, st) || c.get(st).is_some_and(|x| x.is_ascii_digit()) {
+    if in_text_or_comment(c, st, engine) || c.get(st).is_some_and(|x| x.is_ascii_digit()) {
         return (st, vec![]);
     }
     let word: String = c[st..pos].iter().collect();
     if st > 0 && c[st - 1] == '.' {
         let sql: String = c.iter().collect();
         if let Some(owner) = owner_before(c, st - 1) {
-            let al = aliases(&sql);
+            let al = aliases(&sql, engine);
             let cols = columns_of(tables, al.get(&owner).map(String::as_str).unwrap_or(&owner));
             if !cols.is_empty() {
                 // Columns keep their table order when nothing is typed yet.
@@ -2507,7 +2592,7 @@ fn completions(c: &[char], pos: usize, tables: &[Value], words: &[(String, &'sta
     if word.is_empty() && !force {
         return (st, vec![]);
     }
-    match complete_context(c, st, tables) {
+    match complete_context(c, st, tables, engine) {
         Ctx::Tables => (st, suggest_by(words, &word, force, COMPLETE_MAX, &|_, k| k == "table")),
         Ctx::Columns(names) => (st, suggest_by(words, &word, force, COMPLETE_MAX, &|w, k| k == "column" && names.iter().any(|n| n.eq_ignore_ascii_case(w)))),
     }
@@ -2521,10 +2606,10 @@ enum Ctx {
     Columns(Vec<String>),
 }
 
-fn complete_context(c: &[char], st: usize, tables: &[Value]) -> Ctx {
+fn complete_context(c: &[char], st: usize, tables: &[Value], engine: &str) -> Ctx {
     // The statement around the word, so the tables of other statements do not count.
     let text: String = c.iter().collect();
-    let (a, b) = statement_at(&text, st, "").filter(|(a, _)| *a <= st).unwrap_or((0, c.len()));
+    let (a, b) = statement_at(&text, st, engine).filter(|(a, _)| *a <= st).unwrap_or((0, c.len()));
     // The word before, skipping spaces.
     let mut k = st.min(c.len());
     while k > a && c[k - 1].is_whitespace() {
@@ -2549,7 +2634,7 @@ fn complete_context(c: &[char], st: usize, tables: &[Value]) -> Ctx {
     }
     let stmt: String = c[a..b.min(c.len())].iter().collect();
     let mut names: Vec<String> = vec![];
-    for t in aliases(&stmt).into_values() {
+    for t in aliases(&stmt, engine).into_values() {
         for (n, _) in columns_of(tables, &t) {
             if !names.contains(&n) {
                 names.push(n);
@@ -2573,6 +2658,8 @@ fn kit_elide_mono(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
 
 #[derive(Default)]
 pub struct Complete {
+    /// The engine the editor's text is for (empty: not SQL), set by the caller.
+    pub engine: String,
     open: bool,
     sel: usize,
     /// Char range of the word being completed.
@@ -2663,7 +2750,7 @@ impl Complete {
         let force = std::mem::take(&mut self.force);
         if out.response.changed() || force {
             let chars: Vec<char> = sql.chars().collect();
-            let (st, items) = completions(&chars, pos, tables, words, force);
+            let (st, items) = completions(&chars, pos, tables, words, force, &self.engine);
             self.open = !items.is_empty();
             self.items = items;
             self.sel = 0;
@@ -4292,6 +4379,19 @@ mod tests {
     fn first_table(sql: &str) -> Option<String> {
         super::first_table(sql, "mysql")
     }
+
+    // The completion as for a text whose engine is not known.
+    fn aliases(sql: &str) -> HashMap<String, String> {
+        super::aliases(sql, "")
+    }
+
+    fn in_text_or_comment(c: &[char], pos: usize) -> bool {
+        super::in_text_or_comment(c, pos, "")
+    }
+
+    fn completions(c: &[char], pos: usize, tables: &[Value], words: &[(String, &'static str)], force: bool) -> (usize, Vec<(String, &'static str)>) {
+        super::completions(c, pos, tables, words, force, "")
+    }
     use serde_json::json;
 
     #[test]
@@ -5764,5 +5864,92 @@ mod tests {
             assert!(!saved_upsert(&mut l, "a", name, None, &crate::database::mask_sql_secrets("CREATE USER a IDENTIFIED BY 'real'")));
         }
         assert_eq!(l, kept);
+    }
+
+    #[test]
+    fn fix2_guard_reads_comments_as_the_engine() {
+        // The inner comment does not end the outer one: the `'` is still in it, the DROP is not.
+        let nested = "/* /* */ ' */ SELECT 1; DROP TABLE t; -- '";
+        for engine in ["postgres", "mssql"] {
+            assert!(is_write(nested, engine), "{engine}");
+            assert_eq!(dangers(nested, engine).iter().map(|d| d.0).collect::<Vec<_>>(), vec!["DROP không hoàn tác được"], "{engine}");
+        }
+        // Not sure: held, in both checks.
+        for (sql, engine) in [
+            (nested, ""),
+            ("select 1 /* /* */; drop table t", "postgres"),
+            ("select 1 /* open", "sqlite"),
+            ("/*!99999 ' */ DROP TABLE t; -- '", "mysql"),
+            ("/*!99999 ' */ DROP TABLE t /* ' */", "mysql"),
+            ("/*!99999 -- */ DROP TABLE t", "mysql"),
+        ] {
+            assert!(is_write(sql, engine), "{sql}");
+            assert!(!dangers(sql, engine).is_empty(), "{sql}");
+        }
+        // A comment parts words; a quote in a `[name]` opens nothing.
+        assert!(is_write("DROP/**/TABLE t", "mysql"));
+        assert_eq!(dangers("DROP/* a */TABLE t", "postgres").len(), 1);
+        for engine in ["sqlite", "mssql"] {
+            assert_eq!(dangers("select [a'b] from t; drop table t; select [c'd] from t", engine).len(), 1, "{engine}");
+        }
+        assert_eq!(dangers("select [a]]'b]; drop table t; select [c'd]", "mssql").len(), 1);
+        // Plain reads stay free.
+        for (sql, engine) in [
+            ("/* a /* drop table t; */ it's */ select 1", "postgres"),
+            ("/* it's */ select '/*' from t -- /* x", "postgres"),
+            ("/* a /* b */ select 1", "mysql"),
+            ("select /* it's */ 1", ""),
+            ("select /*!40001 SQL_NO_CACHE */ 'a' from t", "mysql"),
+            ("select arr[1], ARRAY['a]'] from t", "postgres"),
+        ] {
+            assert!(!is_write(sql, engine), "{sql}");
+            assert!(dangers(sql, engine).is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn fix2_operators_stay_whole() {
+        for op in [
+            "@>", "<@", "?", "?|", "?&", "#>", "#>>", "#-", "->", "->>", "||", "|/", "||/", "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "@@", "@@@", "@?", "&&", "&<", "&>", "&<|", "|&>", "<<", ">>", "<<|", "|>>", "-|-", "<->", "<#>", "<=>", "<%", "%>", "<<->", "##", "?-|", "?||", "~=", "^@", "<=", ">=", "<>", "!=", "=>", ":=", "#", "^", "%",
+        ] {
+            assert_eq!(super::format_sql(&format!("select a {op} b"), "postgres"), format!("SELECT\n  a {op} b\n"));
+            assert_eq!(super::format_sql(&format!("select a{op}'b'"), "postgres"), format!("SELECT\n  a {op} 'b'\n"));
+        }
+        for op in ["<=>", ":=", "->", "->>", "&&", "||", "<<", ">>", "!=", "<>", "<=", ">=", "^", "|", "&", "%"] {
+            assert_eq!(format_sql(&format!("select a{op}'b'")), format!("SELECT\n  a {op} 'b'\n"));
+        }
+        for op in ["+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "!<", "!>", "!=", "<>"] {
+            assert_eq!(super::format_sql(&format!("select @a{op}'b'"), "mssql"), format!("SELECT\n  @a {op} 'b'\n"));
+        }
+        let pg = |s: &str| super::format_sql(s, "postgres");
+        assert_eq!(pg("select a=-1, b->-1, c::jsonb@>d, @ -5, - @e"), "SELECT\n  a = -1,\n  b -> -1,\n  c::JSONB @> d,\n  @ -5,\n  - @ e\n");
+        assert_eq!(pg("select * from t where a=:id"), "SELECT\n  *\nFROM t\nWHERE a = :id\n");
+        // MySQL variables and accounts.
+        assert_eq!(format_sql("select @@version, @a:=@a+1"), "SELECT\n  @@version,\n  @a := @a + 1\n");
+        assert!(format_sql("grant all on t to 'u'@'h', root@localhost").ends_with("'u'@'h', root@localhost\n"));
+        // Formatting again changes nothing, and nested comments stay whole.
+        for s in ["select a @> b, - @c, d #>> '{a}'", "select 1 /* a /* b  c */ d  'e */ from t"] {
+            assert_eq!(pg(&pg(s)), pg(s));
+        }
+        assert!(pg("select 1 /* a /* b */ c  d */ from t").contains("/* a /* b */ c  d */"));
+    }
+
+    #[test]
+    fn fix2_completion_reads_strings_as_the_engine() {
+        let text = "select 'C:\\' from t where ";
+        let c: Vec<char> = text.chars().collect();
+        for engine in ["postgres", "sqlite", "mssql"] {
+            assert!(!super::in_text_or_comment(&c, c.len(), engine), "{engine}");
+        }
+        for engine in ["mysql", "", "mongodb"] {
+            assert!(super::in_text_or_comment(&c, c.len(), engine), "{engine}");
+        }
+        let e: Vec<char> = "select E'a\\'b".chars().collect();
+        assert!(super::in_text_or_comment(&e, e.len(), "postgres"));
+        assert_eq!(super::aliases("select 'C:\\' from orders o", "sqlite").get("o").map(String::as_str), Some("orders"));
+        // The columns of `o.` are offered after such a string.
+        let tables = vec![json!({"table":{"name":"orders"},"columns":[{"name":"total"}]})];
+        let c: Vec<char> = "select 'C:\\' from orders o where o.".chars().collect();
+        assert_eq!(super::completions(&c, c.len(), &tables, &[], false, "sqlite").1.first().map(|x| x.0.as_str()), Some("total"));
     }
 }
