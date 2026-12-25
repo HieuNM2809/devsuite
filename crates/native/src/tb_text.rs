@@ -2679,7 +2679,8 @@ fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
             Viet::NoAccent => ops::remove_accents(input),
             Viet::Slug => ops::slugify(input),
             Viet::Nfc => ops::to_nfc(input),
-            Viet::Nfd => ops::to_nfd(input),
+            // Every script; `ops::to_nfd` is Latin only, for removing accents.
+            Viet::Nfd => crate::tb_unicode::to_nfd_all(input),
             Viet::Tcvn3 => ops::tcvn3_to_unicode(input),
             Viet::Vni => ops::vni_to_unicode(input),
             Viet::ToneNew => ops::tone_style(input, true),
@@ -4369,6 +4370,14 @@ mod tests {
     }
 
     #[test]
+    fn nfd_takes_every_script_apart() {
+        let nfd = Opts { cat: Cat::Viet, viet: Viet::Nfd, ..Opts::default() };
+        assert_eq!(run3(&nfd, "ệ 한 が").text, "e\u{323}\u{302} \u{1112}\u{1161}\u{11AB} \u{304B}\u{3099}");
+        // Removing accents leaves Korean and kana whole.
+        assert_eq!(ops::remove_accents("ệ 한 が"), "e 한 が");
+    }
+
+    #[test]
     fn find_extracts_matches() {
         let mut o = Opts::default();
         o.cat = Cat::Find;
@@ -4476,7 +4485,7 @@ mod tests {
         let full = "ab cd ef\n".repeat(SHOW_MAX / 9 + 100);
         let key = |key: egui::Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
         let frame = |events: Vec<egui::Event>| {
-            let raw = egui::RawInput { events, modifiers: egui::Modifiers::COMMAND, ..Default::default() };
+            let raw = egui::RawInput { events, ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
                 let mut s = full.as_str();
                 editor(ui, &p, &mut s, true, true, &[], "").request_focus();
