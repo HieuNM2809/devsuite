@@ -221,6 +221,43 @@ fn py_param(src: &[char], i: usize) -> Option<usize> {
     (src.get(j) == Some(&'s') && !src.get(j + 1).is_some_and(|c| c.is_alphanumeric() || *c == '_')).then_some(j + 1)
 }
 
+/// The end of a template tag at `i`: {{ … }}, {% … %}, {# … #}, <% … %> or <? … ?>. Its text belongs to
+/// Jinja, Twig, ERB, PHP…: a space or a line break more in it can break the page.
+fn template_end(src: &[char], i: usize) -> Option<usize> {
+    let close = match (src.get(i)?, src.get(i + 1)?) {
+        ('{', '{') => ['}', '}'],
+        ('{', '%') | ('<', '%') => ['%', if src[i] == '{' { '}' } else { '>' }],
+        ('{', '#') => ['#', '}'],
+        ('<', '?') => ['?', '>'],
+        _ => return None,
+    };
+    // Far enough for any real tag; without a limit many unclosed ones took quadratic time.
+    let body = &src[i + 2..src.len().min(i + 20_000)];
+    let len = body.windows(2).position(|w| w == close)?;
+    // "{#" is also how Svelte's {#if} begins, which has no "#}" of its own.
+    (src[i + 1] != '#' || !body[..len].contains(&'\n')).then_some(i + len + 4)
+}
+
+/// The end of a placeholder at `i` that a program fills in before the server sees the SQL: ${x} and
+/// #{x} (MyBatis, shells), {x} and {} (Python), and Jinja's tags (dbt).
+fn sql_template(src: &[char], i: usize) -> Option<usize> {
+    let open = match src.get(i)? {
+        '{' => i,
+        '$' | '#' if src.get(i + 1) == Some(&'{') => i + 1,
+        _ => return None,
+    };
+    if let Some(e) = template_end(src, open).filter(|_| open == i) {
+        return Some(e);
+    }
+    let end = open + 1 + src[open + 1..].iter().position(|c| match src[i] {
+        '$' => matches!(c, '{' | '}' | '\n'),
+        '#' => !(c.is_alphanumeric() || " _.:,=[]-".contains(*c)),
+        // ODBC's {d '2020-01-01'} has a space or a quote in it.
+        _ => !(c.is_alphanumeric() || "_.:[]!".contains(*c)),
+    })?;
+    (src[end] == '}' && (open == i || end > open + 1)).then_some(end + 1)
+}
+
 /// The end of the "$(name)" at `i`, which sqlcmd and SSDT replace before SQL Server reads the text.
 fn sqlcmd_var(src: &[char], i: usize) -> Option<usize> {
     if !starts_at(src, i, "$(") {
@@ -280,9 +317,10 @@ fn sqlcmd_line(line: &str, prev: Option<&Tk>) -> bool {
 fn pg_op_len(src: &[char], i: usize) -> usize {
     let mut j = i;
     while j < src.len() && "+-*/<>=~!@#%^&|`?".contains(src[j]) {
-        if starts_at(src, j, "--") || starts_at(src, j, "/*") || (src[j] == '?' && j > i && src[i..j] != ['@']) {
+        if starts_at(src, j, "--") || starts_at(src, j, "/*") || (src[j] == '?' && j > i && src[i..j] != ['@'] && src[j - 1] != '?') || (j > i && sql_template(src, j).is_some()) {
             break;
         }
+        // JDBC writes the operators ?, ?| and @? as ??, ??| and @??.
         // "=@id" and "=%s" of a driver. "<@b" may be PostgreSQL's own: see `sql_at_host`.
         if j > i && (py_param(src, j).is_some() || (src[j] == '@' && src.get(j + 1).is_some_and(|c| c.is_alphabetic() || *c == '_'))) && PG_BEFORE_PARAM.contains(&s_of(src, i, j).as_str()) {
             break;
@@ -297,8 +335,26 @@ fn pg_op_len(src: &[char], i: usize) -> usize {
 
 /// Keywords that are just as often the name of a table or a column.
 const SQL_NAMES: &[&str] = &[
-    "column", "database", "first", "function", "index", "key", "last", "percent", "procedure", "range", "rank", "row", "rows", "serial", "timestamp", "transaction", "trigger", "uuid", "view",
+    "column", "conflict", "database", "duplicate", "end", "escape", "first", "following", "function", "identity", "index", "key", "last", "next", "nothing", "offset", "percent", "preceding", "procedure",
+    "range", "rank", "row", "rows", "serial", "ties", "timestamp", "transaction", "trigger", "uuid", "view",
 ];
+
+/// What follows the name in the definition of a column.
+const SQL_TYPES: &[&str] = &[
+    "int", "integer", "bigint", "smallint", "tinyint", "mediumint", "decimal", "numeric", "float", "real", "double", "varchar", "nvarchar", "char", "nchar", "text", "ntext", "mediumtext", "longtext", "boolean",
+    "bool", "bit", "date", "time", "datetime", "datetime2", "timestamp", "timestamptz", "json", "jsonb", "uuid", "uniqueidentifier", "varbinary", "bytea", "blob", "money", "enum",
+];
+
+/// Whether token `i` is a keyword or a function's name used for a table that a "(" follows: "CREATE TABLE
+/// count (…)". Without the space MySQL reads it as a call and refuses it.
+fn sql_table_name(toks: &[STok], i: usize) -> bool {
+    let word = |k: usize| if let Some(Tk::Word(w)) = toks.get(k).map(|t| &t.k) { w.to_lowercase() } else { String::new() };
+    let l = word(i);
+    i > 0
+        && matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Open))
+        && matches!(word(i - 1).as_str(), "into" | "table" | "exists")
+        && (SQL_NAMES.contains(&l.as_str()) || SQL_FUNCS.iter().take_while(|f| **f != "left").any(|f| *f == l))
+}
 
 /// Whether token `i`, a word, is a keyword here and may change case. A name must not: MySQL returns
 /// `select count, last` with those very labels, and its table names are case-sensitive on Linux.
@@ -318,6 +374,9 @@ fn sql_kw(toks: &[STok], i: usize) -> bool {
     if !is_kw(&l) {
         return false;
     }
+    if sql_table_name(toks, i) {
+        return false;
+    }
     // Function names count only in a call; those from "left" on are also words of their own.
     if SQL_FUNCS.iter().take_while(|f| **f != "left").any(|f| *f == l) {
         return matches!(next, Some(Tk::Open));
@@ -326,7 +385,12 @@ fn sql_kw(toks: &[STok], i: usize) -> bool {
         let table = is(prev, &["from", "join", "into", "update", "table"]);
         let label = is(prev, &["as"]) && !matches!(next, Some(Tk::Close));
         let item = (matches!(prev, Some(Tk::Comma | Tk::Open)) || is(prev, &["select", "distinct"])) && (matches!(next, None | Some(Tk::Comma | Tk::Close | Tk::Semi)) || is(next, &["from", "as"]));
-        return !(table || label || item);
+        // "(offset int, …": the name of a new column, or of a JSON key in OPENJSON … WITH.
+        let new = (matches!(prev, Some(Tk::Comma | Tk::Open)) || is(prev, &["add", "column"])) && is(next, SQL_TYPES);
+        // "select a first, b last from": a label without AS.
+        let after_value = matches!(prev, Some(Tk::Word(x)) if !is_kw(&x.to_lowercase())) || matches!(prev, Some(Tk::Lit(_)));
+        let bare = after_value && !SQL_TYPES.contains(&l.as_str()) && !matches!(l.as_str(), "end" | "serial") && (matches!(next, Some(Tk::Comma)) || is(next, &["from"]));
+        return !(table || label || item || new || bare);
     }
     true
 }
@@ -382,7 +446,9 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
     let mut nl = true;
     // What DELIMITER set, when not ";".
     let mut delim: Option<String> = None;
-    let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || (c == '#' && d == Dialect::SqlServer);
+    // Any other non-ASCII char is part of a name too: "ê" may be written as e and a combining mark.
+    let letter = |c: char| c.is_alphabetic() || c == '_' || (!c.is_ascii() && !c.is_whitespace() && c != '\u{feff}');
+    let word_char = |c: char| letter(c) || c.is_alphanumeric() || c == '$' || (c == '#' && d == Dialect::SqlServer);
     while i < n {
         let c = src[i];
         if c.is_whitespace() {
@@ -406,7 +472,7 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
         // The end of the word that goes on at `k`; for sqlcmd, "$(name)" is a part of it.
         let run = |mut k: usize| {
             while k < n && !at_delim(k) {
-                match sqlcmd_var(src, k).filter(|_| d == Dialect::SqlServer) {
+                match sql_template(src, k).or_else(|| sqlcmd_var(src, k).filter(|_| d == Dialect::SqlServer)) {
                     Some(e) => k = e,
                     None if word_char(src[k]) => k += 1,
                     None => break,
@@ -443,7 +509,10 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
         // In MySQL "--" needs a space after it to be a comment, so 5--1 is 6. Most people leave the
         // space out of comments all the same: only "--" inside an expression reads as two signs.
         let signs = d == Dialect::MySql && i > 0 && (word_char(src[i - 1]) || src[i - 1] == ')') && src.get(i + 2).is_some_and(|x| x.is_ascii_digit() || matches!(x, '(' | '@'));
-        let k = if (c == '-' && next == Some('-') && !signs) || (c == '#' && d == Dialect::MySql) {
+        let k = if sql_template(src, i).is_some() {
+            i = run(i);
+            Tk::Param(s_of(src, st, i))
+        } else if (c == '-' && next == Some('-') && !signs) || (c == '#' && d == Dialect::MySql) {
             while i < n && src[i] != '\n' {
                 i += 1;
             }
@@ -586,10 +655,18 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
         } else if c == ':' && next.is_some_and(|x| x.is_alphabetic() || x == '_') && !(i > 0 && (src[i - 1] == ':' || (d == Dialect::MySql && word_char(src[i - 1])))) {
             i = run(i + 1);
             Tk::Param(s_of(src, st, i))
-        } else if c == '?' && d != Dialect::Postgres {
+        } else if c == '?' && next.is_some_and(|x| x.is_ascii_digit()) {
+            // JPA's ?1.
             i += 1;
-            Tk::Param("?".into())
-        } else if c.is_alphabetic() || c == '_' || (c == '#' && d == Dialect::SqlServer) {
+            while i < n && src[i].is_ascii_digit() {
+                i += 1;
+            }
+            Tk::Param(s_of(src, st, i))
+        } else if c == '?' && d != Dialect::Postgres {
+            // "??" is a name for the Node.js driver of MySQL.
+            i += if next == Some('?') { 2 } else { 1 };
+            Tk::Param(s_of(src, st, i))
+        } else if letter(c) || (c == '#' && d == Dialect::SqlServer) {
             i = run(i);
             let w = s_of(src, st, i);
             // N'…', E'…', X'…', B'…': a string with a prefix.
@@ -1374,8 +1451,8 @@ fn sql_layout(src: &str, o: &SqlOpts, body: Option<bool>) -> Result<String, FmtE
                     // A slice: a[1:2].
                     w.put(":", false);
                     w.space = false;
-                } else if op == ":" && o.dialect == Dialect::MySql && st.len() == 1 {
-                    // A label: read_loop: LOOP.
+                } else if op == ":" && o.dialect != Dialect::Postgres && st.len() == 1 && matches!(prev, Some(Tk::Word(_) | Tk::Lit(_))) {
+                    // A label: read_loop: LOOP, and T-SQL's retry: for GOTO.
                     w.put(":", false);
                 } else if op == "::" {
                     w.put("::", false);
@@ -1423,7 +1500,7 @@ fn sql_layout(src: &str, o: &SqlOpts, body: Option<bool>) -> Result<String, FmtE
                         if is_kw(&lx) {
                             // MySQL's IF(a, b, c) inside an expression is a call.
                             let call = SQL_FUNCS.contains(&lx.as_str()) || (lx == "if" && o.dialect == Dialect::MySql && !clause.is_empty());
-                            !call || lx == "values" && sub
+                            !call || lx == "values" && sub || sql_table_name(&toks, i - 1)
                         } else {
                             // A function call, or a table name before its column list.
                             i >= 2 && (matches!(word(i - 2).as_str(), "into" | "table" | "exists" | "using") || (lx == "filter" && matches!(toks[i - 2].k, Tk::Close)))
@@ -1443,7 +1520,7 @@ fn sql_layout(src: &str, o: &SqlOpts, body: Option<bool>) -> Result<String, FmtE
                     // Not the calls in the body of a view or a function.
                     && clause.is_empty()
                     && matches!(prev, Some(Tk::Word(_)) | Some(Tk::Lit(_)))
-                    && !matches!(&prev, Some(Tk::Word(x)) if SQL_FUNCS.contains(&x.to_lowercase().as_str()))
+                    && (sql_table_name(&toks, i - 1) || !matches!(&prev, Some(Tk::Word(x)) if SQL_FUNCS.contains(&x.to_lowercase().as_str())))
                     // "CREATE FUNCTION f()": an empty list stays "()".
                     && !matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Close))
                 {
@@ -1562,17 +1639,19 @@ struct El {
     void: bool,
     /// The verbatim content of <script>, <style>, <pre>, <textarea>.
     raw: Option<String>,
+    /// HTML that ends before its end tag: often half a page (a header.php), so none is written.
+    open: bool,
 }
 
 const HTML_VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 const HTML_RAW: &[&str] = &["script", "style", "pre", "textarea"];
 const HTML_INLINE: &[&str] = &[
     "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "dfn", "em", "i", "img", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var",
-    "acronym", "big", "del", "font", "ins", "rp", "rt", "ruby", "slot", "strike", "tspan", "tt", "wbr",
+    "acronym", "big", "del", "font", "ins", "map", "nobr", "rp", "rt", "ruby", "slot", "strike", "tspan", "tt", "wbr",
 ];
 /// Shown in the line like a word, with a box of their own inside: space around them shows, space at
 /// their inner edges does not.
-const HTML_ATOM: &[&str] = &["audio", "button", "canvas", "embed", "iframe", "input", "meter", "object", "picture", "progress", "select", "svg", "textarea", "video"];
+const HTML_ATOM: &[&str] = &["audio", "button", "canvas", "embed", "iframe", "input", "marquee", "math", "meter", "object", "output", "picture", "progress", "select", "svg", "textarea", "video"];
 /// Take no place on the page: text on their two sides touches.
 const HTML_HIDDEN: &[&str] = &["link", "meta", "noscript", "script", "style", "template"];
 
@@ -1619,7 +1698,7 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
             Some((e, _)) => &mut e.kids,
             None => root,
         };
-        // A stray end tag or "<" between two texts leaves one text.
+        // A stray "<" between two texts leaves one text.
         if let (Some(XN::Text(a)), XN::Text(b)) = (kids.last_mut(), &node) {
             a.push_str(b);
         } else {
@@ -1627,7 +1706,13 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
         }
     }
     let same = |a: &str, b: &str| if html { a.eq_ignore_ascii_case(b) } else { a == b };
+    let tag_end = |k: usize| template_end(src, k).filter(|_| html);
     while i < n {
+        if let Some(e) = tag_end(i).filter(|_| !starts_at(src, i, "<?")) {
+            add(&mut stack, &mut root, XN::CData(s_of(src, i, e)));
+            i = e;
+            continue;
+        }
         if src[i] == '<' {
             if starts_at(src, i, "<!--") {
                 let e = find_from(src, i + 4, "-->").ok_or_else(|| FmtError::at(src, i, t("Chú thích <!-- chưa đóng")))?;
@@ -1685,7 +1770,9 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                             add(&mut stack, &mut root, XN::El(el));
                         }
                     }
-                    _ if html => {}
+                    // With nothing to close it stays: "</p>" alone makes an empty paragraph, and a footer.php
+                    // closes what another file opened.
+                    _ if html => add(&mut stack, &mut root, XN::CData(s_of(src, i, e + 1))),
                     _ => {
                         return Err(FmtError::at(
                             src,
@@ -1704,7 +1791,7 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                 let start = i;
                 let mut j = i + 1;
                 while j < n && !src[j].is_whitespace() && src[j] != '>' && !(src[j] == '/' && src.get(j + 1) == Some(&'>')) {
-                    j += 1;
+                    j = tag_end(j).unwrap_or(j + 1);
                 }
                 let name = s_of(src, i + 1, j);
                 let mut attrs = Vec::new();
@@ -1727,7 +1814,7 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                     }
                     let a = j;
                     while j < n && !src[j].is_whitespace() && src[j] != '=' && src[j] != '>' && !(src[j] == '/' && src.get(j + 1) == Some(&'>')) {
-                        j += 1;
+                        j = tag_end(j).unwrap_or(j + 1);
                     }
                     if j == a {
                         // A stray character such as a lone "/".
@@ -1746,7 +1833,12 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                         }
                         if k < n && (src[k] == '"' || src[k] == '\'') {
                             let q = src[k];
-                            let e = (k + 1..n).find(|&x| src[x] == q).ok_or_else(|| FmtError::at(src, k, t("Giá trị thuộc tính chưa đóng ngoặc")))?;
+                            // href="{% url "home" %}": the quotes inside a template tag are its own.
+                            let mut x = k + 1;
+                            while x < n && src[x] != q {
+                                x = tag_end(x).unwrap_or(x + 1);
+                            }
+                            let e = Some(x).filter(|x| *x < n).or_else(|| (k + 1..n).find(|&x| src[x] == q)).ok_or_else(|| FmtError::at(src, k, t("Giá trị thuộc tính chưa đóng ngoặc")))?;
                             attrs.push(format!("{aname}={}", s_of(src, k, e + 1)));
                             j = e + 1;
                         } else {
@@ -1754,11 +1846,14 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                                 return Err(FmtError::at(src, k, tf(format!("Giá trị của thuộc tính {aname} phải nằm trong ngoặc kép"))));
                             }
                             let v0 = k;
+                            let mut tpl = false;
                             while k < n && !src[k].is_whitespace() && src[k] != '>' {
-                                k += 1;
+                                tpl |= tag_end(k).is_some();
+                                k = tag_end(k).unwrap_or(k + 1);
                             }
                             let v = s_of(src, v0, k);
                             attrs.push(match (v.contains('"'), v.contains('\'')) {
+                                _ if tpl => format!("{aname}={v}"),
                                 (false, _) => format!("{aname}=\"{v}\""),
                                 (true, false) => format!("{aname}='{v}'"),
                                 (true, true) => format!("{aname}={v}"),
@@ -1781,7 +1876,7 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                         add(&mut stack, &mut root, XN::El(done));
                     }
                 }
-                let mut el = El { name: name.clone(), attrs, kids: Vec::new(), empty_tag, void, raw: None };
+                let mut el = El { name: name.clone(), attrs, kids: Vec::new(), empty_tag, void, raw: None, open: false };
                 if empty_tag || void {
                     add(&mut stack, &mut root, XN::El(el));
                     i = j;
@@ -1819,7 +1914,7 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
         // Text up to the next tag (a stray "<" in HTML is text).
         let a = i;
         i += 1;
-        while i < n && src[i] != '<' {
+        while i < n && src[i] != '<' && tag_end(i).is_none() {
             i += 1;
         }
         add(&mut stack, &mut root, XN::Text(s_of(src, a, i)));
@@ -1829,7 +1924,8 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
             return Err(FmtError::at(src, *pos, tf(format!("Thẻ <{}> chưa đóng", el.name))));
         }
     }
-    while let Some((el, _)) = stack.pop() {
+    while let Some((mut el, _)) = stack.pop() {
+        el.open = true;
         add(&mut stack, &mut root, XN::El(el));
     }
     Ok(root)
@@ -1893,6 +1989,7 @@ fn in_flow(nodes: &[XN], k: usize) -> bool {
     let touches = |n: Option<&XN>, before: bool| match n {
         Some(XN::Text(x)) => !(if before { x.ends_with(|c: char| c.is_ascii_whitespace()) } else { x.starts_with(|c: char| c.is_ascii_whitespace()) }),
         Some(XN::El(e)) => flow_of(e) != Flow::Block,
+        Some(XN::CData(_)) => true,
         _ => false,
     };
     match &nodes[k] {
@@ -1917,8 +2014,8 @@ fn run_str(nodes: &[XN], depth: usize, unit: &str) -> String {
         match node {
             XN::Text(x) if is_blank(x) && x.contains('\n') && k > 0 && k + 1 < nodes.len() => s.push(TEXT_NL),
             XN::Text(x) => {
-                // A line break next to a control or a comment stays one too.
-                let own = |n: Option<&XN>| matches!(n, Some(XN::Comment(_))) || matches!(n, Some(XN::El(e)) if flow_of(e) == Flow::Atom);
+                // A line break next to a control, a comment or a template tag stays one too.
+                let own = |n: Option<&XN>| matches!(n, Some(XN::Comment(_) | XN::CData(_))) || matches!(n, Some(XN::El(e)) if flow_of(e) == Flow::Atom);
                 let body = x.trim_matches(|c: char| c.is_ascii_whitespace());
                 let at = body.as_ptr() as usize - x.as_ptr() as usize;
                 let (head, tail) = (&x[..at], &x[at + body.len()..]);
@@ -1969,7 +2066,7 @@ fn html_el(e: &El, depth: usize, unit: &str) -> String {
     if let Some(l) = leaf_str(e) {
         return l;
     }
-    let (open, close) = (format!("{}>", open_tag(e)), format!("</{}>", e.name));
+    let (open, close) = (format!("{}>", open_tag(e)), if e.open { String::new() } else { format!("</{}>", e.name) });
     if e.kids.is_empty() {
         return open + &close;
     }
@@ -2135,7 +2232,11 @@ fn xml_pp(nodes: &[XN], depth: usize, unit: &str, out: &mut String) {
 fn xml_min(nodes: &[XN], out: &mut String) {
     for node in nodes {
         match node {
-            XN::Text(x) => out.push_str(collapse_ws(x).trim_matches(' ')),
+            // The line breaks of a text over several lines are data: a script, an address, a "-- note" in SQL.
+            XN::Text(x) => match x.trim_matches(|c: char| c.is_ascii_whitespace()) {
+                body if body.contains('\n') => out.push_str(body),
+                body => out.push_str(&collapse_ws(body)),
+            },
             XN::Comment(_) => {}
             XN::CData(x) | XN::Decl(x) => out.push_str(x),
             XN::El(e) => {
@@ -2195,7 +2296,9 @@ fn html_min(nodes: &[XN], edges: bool, out: &mut String) {
             }
             // Comments go, except IE conditional comments and the end of a "not IE" block, <!--<![endif]-->.
             XN::Comment(x) => {
-                if x.starts_with("<!--[if") || x.to_ascii_lowercase().contains("<![endif]") {
+                // Server-side includes and Knockout's bindings are code.
+                let code = x.starts_with("<!--#") || ["ko ", "/ko"].iter().any(|k| x[4..].trim_start().starts_with(k));
+                if code || x.starts_with("<!--[if") || x.to_ascii_lowercase().contains("<![endif]") {
                     out.push_str(x);
                 }
             }
@@ -2209,7 +2312,9 @@ fn html_min(nodes: &[XN], edges: bool, out: &mut String) {
                     out.push_str(&open_tag(e));
                     out.push('>');
                     html_min(&e.kids, flow_of(e) != Flow::Inline, out);
-                    out.push_str(&format!("</{}>", e.name));
+                    if !e.open {
+                        out.push_str(&format!("</{}>", e.name));
+                    }
                 }
             }
         }
@@ -2217,11 +2322,14 @@ fn html_min(nodes: &[XN], edges: bool, out: &mut String) {
 }
 
 pub fn markup_pretty(src: &str, html: bool, indent: Indent) -> Result<String, FmtError> {
-    let chars: Vec<char> = src.chars().collect();
+    // Space at the end would join the text of an element that is still open there.
+    let chars: Vec<char> = src.trim_end_matches(|c: char| c.is_ascii_whitespace()).chars().collect();
     let nodes = parse_markup(&chars, html)?;
     let mut out = String::new();
     if html {
         html_pp(&nodes, 0, indent.unit(), &mut out);
+        // Elements still open leave the line of their end tag empty.
+        out.truncate(out.trim_end_matches(|c: char| c.is_ascii_whitespace()).len());
     } else {
         xml_pp(&nodes, 0, indent.unit(), &mut out);
     }
@@ -2245,7 +2353,7 @@ pub fn markup_minify(src: &str, html: bool) -> Result<String, FmtError> {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Ct {
-    /// A string, a url(…) without quotes, an escape (\:) or an SCSS #{…}: copied as written.
+    /// A string, a url(…) without quotes, an escape (\:), an SCSS #{…} or a Less @{…}: copied as written.
     Str(String),
     Com(String),
     /// An SCSS / Less comment to the end of the line.
@@ -2271,6 +2379,11 @@ fn css_tokens(src: &[char]) -> Result<Vec<(Ct, usize)>, FmtError> {
             .filter(|&e| !src[i + 4..e].iter().any(|x| matches!(x, '"' | '\'' | '(' | '{' | '\\' | '\n')));
         // #{…} of SCSS, on one line.
         let interp = starts_at(src, i, "#{").then(|| (i..n).take_while(|&k| src[k] != '\n').find(|&k| src[k] == '}')).flatten();
+        // @{name} of Less.
+        let interp = interp.or_else(|| {
+            let e = if starts_at(src, i, "@{") { (i + 2..n).find(|&k| !(src[k].is_alphanumeric() || matches!(src[k], '-' | '_')))? } else { return None };
+            (e > i + 2 && src[e] == '}').then_some(e)
+        });
         if let Some(e) = url {
             i = e + 1;
             out.push((Ct::Str(format!("{}({})", s_of(src, st, st + 3), s_of(src, st + 4, e).trim())), st));
@@ -2369,7 +2482,8 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
 }
 
 fn css_decl(d: &str) -> String {
-    if d.starts_with('@') {
+    // "&:extend(.a);" and ".a:hover;" of Less are selectors: a space would change them.
+    if d.starts_with(['@', '&', '.', '#']) && !d.starts_with("#{") {
         return d.to_string();
     }
     let parts = split_top(d, ':');
@@ -2502,6 +2616,8 @@ pub fn css_minify(src: &str) -> Result<String, FmtError> {
     // No space is needed after these, nor before the first set (":" only after: "a :hover" is
     // not "a:hover").
     let tight_after = |c: Option<char>| c.is_none_or(|c| "{};,>~(:".contains(c));
+    // The output ends in a string or an escape: the ":" of ".sm\: a" is part of the name.
+    let mut lit = false;
     for (k, (tk, _)) in toks.iter().enumerate() {
         let tk = tk.clone();
         match tk {
@@ -2509,32 +2625,36 @@ pub fn css_minify(src: &str) -> Result<String, FmtError> {
             Ct::Com(c) => {
                 if c.starts_with("/*!") {
                     out.push_str(&c);
-                } else if !pending && !tight_after(out.chars().last()) && toks.get(k + 1).is_some_and(|(n, _)| !matches!(n, Ct::Ws) && !matches!(n, Ct::Ch(x) if "{};,>~)".contains(*x))) {
+                    lit = false;
+                } else if !pending && (lit || !tight_after(out.chars().last())) && toks.get(k + 1).is_some_and(|(n, _)| !matches!(n, Ct::Ws) && !matches!(n, Ct::Ch(x) if "{};,>~)".contains(*x))) {
                     // "1px/**/2px" are two values, "a/**/.b" is one selector: an empty comment is right in both.
                     out.push_str("/**/");
+                    lit = false;
                 }
             }
             Ct::Line(_) => pending = true,
             Ct::Ws => pending = true,
             Ct::Str(s) => {
-                if pending && !tight_after(out.chars().last()) {
+                if pending && (lit || !tight_after(out.chars().last())) {
                     out.push(' ');
                 }
                 pending = false;
+                lit = true;
                 out.push_str(&s);
             }
             Ct::Ch(c) => {
                 // "color : red": a space after the colon means a declaration, not "a :hover".
                 let decl_colon = c == ':' && matches!(toks.get(k + 1), Some((Ct::Ws, _)));
-                if pending && !decl_colon && !"{};,>~)".contains(c) && !tight_after(out.chars().last()) {
+                if pending && !decl_colon && !"{};,>~)".contains(c) && (lit || !tight_after(out.chars().last())) {
                     out.push(' ');
                 }
                 pending = false;
-                if c == '}' && out.ends_with(';') {
+                let lit = std::mem::take(&mut lit);
+                if c == '}' && !lit && out.ends_with(';') {
                     out.pop();
                 }
                 // An empty declaration ("a;;b", "{;") is dropped.
-                if c == ';' && (out.ends_with(';') || out.ends_with('{')) {
+                if c == ';' && !lit && (out.ends_with(';') || out.ends_with('{')) {
                     continue;
                 }
                 out.push(c);
@@ -3117,7 +3237,7 @@ fn yaml_num(s: &str) -> Option<String> {
         Some(f) => format!(".{f}"),
         None => String::new(),
     };
-    Some(format!("{sign}{int}{frac}{exp}"))
+    Some(format!("{sign}{int}{frac}{}", exp.replace('+', "")))
 }
 
 fn plain_scalar(s: &str) -> J {
@@ -3893,7 +4013,7 @@ impl Yp {
         let a = *k;
         while *k < s.len() {
             let c = s[*k];
-            if c == ',' || c == ']' || c == '}' || (c == ':' && (key || s.get(*k + 1).is_none_or(|x| *x == ' ' || *x == ',' || *x == '}' || *x == ']'))) {
+            if c == ',' || c == ']' || c == '}' || (c == ':' && s.get(*k + 1).is_none_or(|x| " ,[]{}".contains(*x))) {
                 break;
             }
             *k += 1;
@@ -3931,7 +4051,8 @@ impl Yp {
         while self.i < self.ls.len() {
             let l = &self.ls[self.i];
             if l.text.trim().is_empty() {
-                lines.push(String::new());
+                // Spaces beyond the indentation are text, even alone on a line.
+                lines.push(cind.filter(|ci| l.ind >= *ci).map_or_else(String::new, |ci| format!("{}{}", " ".repeat(l.ind - ci), l.text)));
                 self.i += 1;
                 continue;
             }
@@ -4080,21 +4201,40 @@ fn yaml_needs_quote(s: &str) -> bool {
         || s.contains(": ")
         || s.contains(" #")
         || s.ends_with(':')
-        || s.chars().any(|c| c.is_control())
+        || s.chars().any(yaml_escaped)
+}
+
+/// Chars that YAML allows only as an escape, or that a YAML 1.1 reader takes for a line break.
+fn yaml_escaped(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}')
+}
+
+/// Text in double quotes: JSON's, with those chars written as escapes too.
+fn yaml_quoted(s: &str) -> String {
+    json_str(s).chars().map(|c| if yaml_escaped(c) { format!("\\u{:04x}", c as u32) } else { c.to_string() }).collect()
+}
+
+/// A JSON number in YAML. PyYAML and other 1.1 readers take 1e3 and 1.5e3 for text: they want
+/// 1.0e+3 and 1.5e+3.
+fn yaml_number(n: &str) -> String {
+    let Some((num, exp)) = n.split_once(['e', 'E']) else { return n.to_string() };
+    let dot = if num.contains('.') { "" } else { ".0" };
+    let sign = if exp.starts_with(['+', '-']) { "" } else { "+" };
+    format!("{num}{dot}e{sign}{exp}")
 }
 
 fn yaml_scalar(v: &J, ind: usize, step: usize, out: &mut String) {
     match v {
         J::Null => out.push_str("null"),
         J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        J::Num(n) => out.push_str(n),
+        J::Num(n) => out.push_str(&yaml_number(n)),
         J::Str(s) => {
             // Multi-line text as a literal block when it reads back the same.
             let body = s.strip_suffix('\n').unwrap_or(s);
             let block = s.contains('\n')
                 && !body.ends_with('\n')
                 && !s.starts_with([' ', '\n'])
-                && !s.chars().any(|c| c.is_control() && c != '\n')
+                && !s.chars().any(|c| yaml_escaped(c) && c != '\n')
                 && body.split('\n').all(|l| l.is_empty() || !l.trim().is_empty());
             if block {
                 out.push_str(if s.ends_with('\n') { "|" } else { "|-" });
@@ -4106,7 +4246,7 @@ fn yaml_scalar(v: &J, ind: usize, step: usize, out: &mut String) {
                     }
                 }
             } else if yaml_needs_quote(s) {
-                out.push_str(&json_str(s));
+                out.push_str(&yaml_quoted(s));
             } else {
                 out.push_str(s);
             }
@@ -4129,7 +4269,7 @@ fn yaml_node(v: &J, ind: usize, step: usize, out: &mut String) {
                     out.push('\n');
                     out.push_str(&" ".repeat(ind));
                 }
-                out.push_str(&if yaml_needs_quote(key) || key.contains('\n') { json_str(key) } else { key.clone() });
+                out.push_str(&if yaml_needs_quote(key) || key.contains('\n') { yaml_quoted(key) } else { key.clone() });
                 out.push(':');
                 if is_block(x) {
                     out.push('\n');
@@ -4617,8 +4757,19 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
             continue;
         }
         let text = match &tk.k {
+            // MySQL reads "5 --1" as 5 + 1, and people write "--1. note" for a comment: such a line stays,
+            // which is right either way.
+            Tk::LineCom(c) if o.dialect == Dialect::MySql && c.strip_prefix("--").is_some_and(|x| x.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '(' | '@'))) => {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                }
+                out.push_str(c);
+                out.push('\n');
+                prev = None;
+                continue;
+            }
             Tk::LineCom(_) => continue,
-            Tk::BlockCom(c) if !(c.starts_with("/*!") || c.starts_with("/*+")) => continue,
+            Tk::BlockCom(c) if !["/*!", "/*M!", "/*+"].iter().any(|x| c.starts_with(x)) => continue,
             Tk::BlockCom(c) => c.clone(),
             Tk::Word(w) => {
                 match (sql_kw(&toks, i), o.case) {
@@ -4640,7 +4791,7 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
         } else if let Some(p) = prev {
             let tight = matches!(p, Tk::Open | Tk::Dot | Tk::Comma | Tk::Semi)
                 || matches!(tk.k, Tk::Close | Tk::Comma | Tk::Semi | Tk::Dot)
-                || (matches!(tk.k, Tk::Open) && matches!(p, Tk::Word(_) | Tk::Lit(_)))
+                || (matches!(tk.k, Tk::Open) && matches!(p, Tk::Word(_) | Tk::Lit(_)) && !(i > 0 && sql_table_name(&toks, i - 1)))
                 || cast(p)
                 || cast(&tk.k)
                 || sql_at_host(prev, tk, o.dialect)
@@ -6668,7 +6819,9 @@ impl State {
                     act = Some(what);
                 }
             }
-            if kit::icon_btn_on(ui, p, "diff", t("Xem khác biệt giữa đầu vào và kết quả (Ctrl+D)"), show_diff).clicked() {
+            // Off like the buttons beside it while there is no result; once on, it can always be left.
+            let toggle = ui.add_enabled(ok || show_diff, |ui: &mut egui::Ui| kit::icon_btn_on(ui, p, "diff", t("Xem khác biệt giữa đầu vào và kết quả (Ctrl+D)"), show_diff));
+            if toggle.on_disabled_hover_text(t("Chưa có kết quả để so sánh")).clicked() {
                 show_diff = !show_diff;
             }
             if pending {
@@ -8136,5 +8289,82 @@ a: 1"), Some("YAML → JSON"));
         let s = "<!--[if !mso]><!--><p>a</p><!--<![endif]--><p>b</p>";
         assert_eq!(markup_minify(s, true).unwrap(), s);
         assert_eq!(markup_minify("<p>a</p><!-- c --><p>b</p>", true).unwrap(), "<p>a</p><p>b</p>");
+    }
+
+    #[test]
+    fn sql_placeholders_and_names_are_not_changed() {
+        use Dialect::{MySql, Postgres, SqlServer};
+        let o = |d| SqlOpts { dialect: d, case: KwCase::Upper, indent: Indent::Two, one_col: false };
+        let f = |s: &str, d| {
+            let out = format_sql(s, &o(d)).unwrap();
+            assert_eq!(format_sql(&out, &o(d)).unwrap(), out, "{s}");
+            out
+        };
+        let m = |s: &str, d| sql_minify(s, &o(d)).unwrap();
+        for d in [MySql, Postgres, SqlServer] {
+            // MyBatis, Python and dbt.
+            assert_eq!(f("select a from t_${env} where id=#{id} and b = #{b, jdbcType=INT} and c={c} and d in ({})", d), "SELECT a\nFROM t_${env}\nWHERE id = #{id}\n  AND b = #{b, jdbcType=INT}\n  AND c = {c}\n  AND d IN ({})\n");
+            assert_eq!(f("select a from {{ ref('x  y') }} where {% if a %} b = 1 {% endif %}", d), "SELECT a\nFROM {{ ref('x  y') }}\nWHERE {% if a %} b = 1 {% endif %}\n");
+            // JPA.
+            assert_eq!(f("select a from t where b = ?1 and c=?2", d), "SELECT a\nFROM t\nWHERE b = ?1\n  AND c = ?2\n");
+        }
+        assert_eq!(m("select ?? from ?? where a = ?", MySql), "SELECT ?? FROM ?? WHERE a = ?\n");
+        assert_eq!(f("select a ??| b, c @?? d, e = ?", Postgres), "SELECT a ??| b, c @?? d, e = ?\n");
+        // "ê" as e and a combining mark.
+        assert_eq!(f("select te\u{302}n from t", Postgres), "SELECT te\u{302}n\nFROM t\n");
+        // Names that are keywords elsewhere keep their case, and a table its space before "(".
+        assert_eq!(f("select offset, id next from t", MySql), "SELECT offset, id next\nFROM t\n");
+        assert_eq!(f("create table count (offset int, end datetime)", MySql), "CREATE TABLE count (\n  offset INT,\n  end DATETIME\n)\n");
+        assert_eq!(m("insert into rank (a) values (1)", MySql), "INSERT INTO rank (a) VALUES(1)\n");
+        assert_eq!(f("select case when a then b end, c from t limit 5 offset 2", MySql), "SELECT CASE WHEN a THEN b END, c\nFROM t\nLIMIT 5\nOFFSET 2\n");
+        assert_eq!(f("retry:\nselect 1", SqlServer), "retry:\nSELECT 1\n");
+        // Maybe a comment, maybe 5 + 1: kept.
+        assert_eq!(m("select 5 --1\nfrom t -- c", MySql), "SELECT 5 --1\nFROM t\n");
+    }
+
+    #[test]
+    fn html_templates_and_halves_of_a_page_are_kept() {
+        let h = |s: &str| {
+            let out = markup_pretty(s, true, Indent::Two).unwrap();
+            assert_eq!(markup_pretty(&out, true, Indent::Two).unwrap(), out, "{s}");
+            out
+        };
+        let m = |s: &str| markup_minify(s, true).unwrap();
+        assert_eq!(h("<option {% if a == 1 %}selected{% endif %}>x</option>"), "<option {% if a == 1 %}selected{% endif %}>x</option>\n");
+        assert_eq!(h("<a href=\"{% url \"home\" %}\" class={{ c | d(\"x\") }}>y</a>"), "<a href=\"{% url \"home\" %}\" class={{ c | d(\"x\") }}>y</a>\n");
+        assert_eq!(h("<p <?php if ($a==1) echo 'x  y'; ?>>z</p>"), "<p <?php if ($a==1) echo 'x  y'; ?>>z</p>\n");
+        assert_eq!(h("<h{{ n }}>a</h{{ n }}>"), "<h{{ n }}>a</h{{ n }}>\n");
+        assert_eq!(h("{% load a %}\n{% load b %}\n<p>{{ a < b }}</p>"), "{% load a %}\n{% load b %}\n<p>{{ a < b }}</p>\n");
+        // A tag of Django may not go over two lines.
+        let long = format!("{{% if {} %}}", "a and ".repeat(40));
+        assert!(h(&format!("<p>x {long} y</p>")).contains(&long));
+        // What another file closes or opened.
+        assert_eq!(h("<body><div class=\"a\">\n"), "<body>\n  <div class=\"a\">\n");
+        assert_eq!(h("</div></body>"), "</div></body>\n");
+        assert_eq!(m("<div/>a</div> b"), "<div/>a</div> b");
+        assert_eq!(m("<div><!--#include file=\"a\" --><!-- ko if: b --><!-- c --></div>"), "<div><!--#include file=\"a\" --><!-- ko if: b --></div>");
+        // The lines of a text in XML are data.
+        assert_eq!(markup_minify("<a>\n  <q>\n select 1 -- x\n from t\n</q>\n</a>", false).unwrap(), "<a><q>select 1 -- x\n from t</q></a>");
+    }
+
+    #[test]
+    fn less_and_escapes_survive() {
+        let c = |s: &str| css_pretty(s, Indent::Two).unwrap();
+        assert_eq!(c(".a-@{n}{&:extend(.b all);.m:hover;c:@{d}}"), ".a-@{n} {\n  &:extend(.b all);\n  .m:hover;\n  c: @{d};\n}\n");
+        assert_eq!(css_minify(".a-@{n} .b { c : d }").unwrap(), ".a-@{n} .b{c:d}");
+        // The ":" of the name is no reason to drop the space after it.
+        assert_eq!(css_minify(".sm\\: .b { c : d }").unwrap(), ".sm\\: .b{c:d}");
+    }
+
+    #[test]
+    fn yaml_numbers_spaces_and_odd_chars_read_the_same_elsewhere() {
+        let y = |s: &str| to_yaml(&parse_json(s).unwrap());
+        // YAML 1.1 takes 1e3 for text.
+        assert_eq!(y(r#"{"a":1e3,"b":-1.5E-7,"c":2.5e+3,"d":10}"#), "a: 1.0e+3\nb: -1.5e-7\nc: 2.5e+3\nd: 10\n");
+        assert_eq!(y("{\"a\":\"x\u{2028}y\",\"b\":\"\u{85}\"}"), "a: \"x\\u2028y\"\nb: \"\\u0085\"\n");
+        let j = |s: &str| to_json_min(&parse_yaml_stream(s).unwrap()).trim_end().to_string();
+        assert_eq!(j("a: |\n  x\n     \n  y\n"), r#"{"a":"x\n   \ny\n"}"#);
+        // Without a space "a:1" is a key; a ":" before a bracket still ends one.
+        assert_eq!(j("[{a:1}, {b:[2]}, {\"c\":3}, {d: 4}]"), r#"[{"a:1":null},{"b":[2]},{"c":3},{"d":4}]"#);
     }
 }
