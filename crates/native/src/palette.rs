@@ -35,7 +35,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Delete", "Bỏ khỏi Gần đây (khi ô tìm trống)"),
     ("Esc", "Xoá ô tìm, rồi đóng"),
     (">", "Chỉ tìm lệnh và cài đặt"),
-    ("2*(3+4)  = sqrt(2)", "Tính nhanh, Enter để copy kết quả"),
+    ("2*(3+4) / = sqrt(2)", "Tính nhanh, Enter để copy kết quả"),
 ];
 
 /// The groups a ">" query keeps (commands and settings).
@@ -365,7 +365,8 @@ const B_CAMEL: i32 = 7;
 const B_RUN: i32 = 4;
 const NONE: i32 = i32::MIN / 4;
 /// The work is text length × word length per entry and frame: long texts are cut.
-const MAX_TEXT: usize = 200;
+/// Long enough for a toolbox page's names, description and search words together.
+const MAX_TEXT: usize = 400;
 const MAX_WORD: usize = 48;
 
 /// Lower case without Vietnamese marks ('Ở' → 'o', 'đ' → 'd'), so a query typed without marks
@@ -541,10 +542,12 @@ fn tight(p: &Prep, pos: &[usize]) -> bool {
     starts.len() == 1 || (starts.iter().all(|j| p.bonus[*j] > 0) && pos.windows(2).all(|k| !(k[0] + 1..k[1]).any(word)))
 }
 
-/// The match of a word in a title: loose letters must earn their gaps back and count half.
+/// The match of a word in a title: loose letters must earn their gaps back and count half, the
+/// initials of words three quarters.
 fn title_match(w: &[char], tp: &Prep) -> Option<(i32, Vec<usize>)> {
     let (s, pos) = match_word(w, tp).filter(|(s, _)| *s >= MATCH * w.len() as i32)?;
-    Some((if tight(tp, &pos) { s } else { s / 2 }, pos))
+    let one_run = pos.windows(2).all(|k| k[0] + 1 == k[1]);
+    Some((if one_run { s } else if tight(tp, &pos) { s * 3 / 4 } else { s / 2 }, pos))
 }
 
 /// How well an entry matches the query words: each word in the title (positions kept for the
@@ -556,6 +559,7 @@ fn score_item(words: &[Vec<char>], title: &str, others: &[&str]) -> Option<(i32,
     let ops: Vec<Prep> = others.iter().filter(|s| !s.is_empty()).map(|s| prep(s)).collect();
     let mut total = 0;
     let mut hits = vec![];
+    let mut found = false;
     for w in words {
         let t = title_match(w, &tp);
         let o = ops.iter().filter_map(|p| match_word(w, p).filter(|(_, pos)| tight(p, pos)).or_else(|| run_match(w, p))).map(|(s, _)| s / 2).max();
@@ -565,8 +569,14 @@ fn score_item(words: &[Vec<char>], title: &str, others: &[&str]) -> Option<(i32,
                 hits.extend(pos.iter().map(|j| tp.at[*j]));
             }
             (_, Some(o)) => total += o,
+            // "json to csv": a word around the subject may miss, the others must match.
+            _ if crate::toolbox::is_filler(&w.iter().collect::<String>()) => continue,
             _ => return None,
         }
+        found = true;
+    }
+    if !found && !words.is_empty() {
+        return None;
     }
     hits.sort_unstable();
     hits.dedup();
@@ -609,10 +619,38 @@ const PHRASE: i32 = 16;
 /// match at the title's start gains over one at a later word.
 const TOOL: i32 = 12;
 
+/// The lift per query word that stands as a word of its own in an entry: "md" is Markdown's search
+/// word before the initials of "Mở Database".
+const WHOLE: i32 = 32;
+/// The lift per query word typed with its marks that an entry holds with the same marks: "cổng" is
+/// the page about ports, not the group "Công cụ".
+const MARKED: i32 = 40;
+/// The lift of an entry whose whole title is among the query's words: "định dạng json" is JSON.
+const NAMED: i32 = 80;
+
+/// The lifts for whole words, marks and a whole title. `marked`: the query words that have marks,
+/// in lower case; `texts`: the entry's title, description and search words.
+fn word_lift(ws: &[Vec<char>], marked: &[String], title: &str, texts: &[&str]) -> i32 {
+    let parts = |s: &str| -> Vec<Vec<char>> { s.split(|c: char| !c.is_alphanumeric() && !is_mark(c)).flat_map(words).collect() };
+    let all: Vec<Vec<char>> = texts.iter().flat_map(|s| parts(s)).collect();
+    let whole = ws.iter().filter(|w| all.contains(w)).count() as i32;
+    let same = if marked.is_empty() {
+        0
+    } else {
+        let raw = texts.join(" ").to_lowercase();
+        marked.iter().filter(|w| raw.contains(w.as_str())).count() as i32
+    };
+    let name = parts(title);
+    let named = ws.len() > 1 && !name.is_empty() && name.iter().all(|w| ws.contains(w));
+    whole * WHOLE + same * MARKED + if named { NAMED } else { 0 }
+}
+
 /// Entries matching `q`, best first: (index in `items`, score, matched title positions).
-/// Recently run entries get a lift; ties go to the shorter title, then to the list order.
+/// Recently run entries get a lift; ties go to the tools in their own (sidebar) order, then to the
+/// shorter title, then to the list order.
 fn rank(q: &str, items: &[Item], recent: &[String]) -> Vec<(usize, i32, Vec<usize>)> {
     let ws = words(q);
+    let marked: Vec<String> = q.split_whitespace().map(str::to_lowercase).filter(|w| w.chars().any(|c| fold(c) != c)).collect();
     let mut out: Vec<(usize, i32, Vec<usize>)> = items
         .iter()
         .enumerate()
@@ -622,10 +660,12 @@ fn rank(q: &str, items: &[Item], recent: &[String]) -> Vec<(usize, i32, Vec<usiz
             let lift = recent.iter().position(|r| r == &it.id).map_or(0, |k| 2 * RECENT_MAX.saturating_sub(k) as i32);
             let tool = if it.id.starts_with("tool:") { TOOL } else { 0 };
             let phrase = if holds_phrase(&ws, &it.title) { PHRASE } else { 0 };
-            Some((i, s + lift + tool + phrase, hits))
+            let whole = word_lift(&ws, &marked, &it.title, &[it.title.as_str(), it.desc.as_str(), it.kw.as_str()]);
+            Some((i, s + lift + tool + phrase + whole, hits))
         })
         .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| items[a.0].title.chars().count().cmp(&items[b.0].title.chars().count())).then(a.0.cmp(&b.0)));
+    let len = |i: usize| if items[i].id.starts_with("tool:") { 0 } else { items[i].title.chars().count() };
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| len(a.0).cmp(&len(b.0))).then(a.0.cmp(&b.0)));
     out
 }
 
@@ -1193,6 +1233,24 @@ pub fn theme_items(current: &str) -> Vec<Item> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn marks_whole_words_and_filler_find_the_right_page() {
+        let pages: Vec<Item> = crate::toolbox::Toolbox::palette_pages().into_iter().map(|(id, icon, name, desc, kw)| Item::new(icon, name, desc, "", id).group("Tiện ích").kw(kw)).collect();
+        let mut items = vec![];
+        for tool in ["Database", "API", "Git", "Terminal"] {
+            items.push(Item::new("x", format!("Mở {tool}"), "", "", format!("tool:{tool}")).group("Công cụ"));
+        }
+        items.extend(pages);
+        let top = |q: &str| rank(q, &items, &[]).first().map(|r| items[r.0].id.clone()).unwrap_or_default();
+        for (q, id) in [("md", "markdown"), ("băm", "encode"), ("định dạng json", "json"), ("đọc file json", "json"), ("đồng hồ", "timer"), ("dong ho", "timer"), ("nén ảnh", "image"), ("git", "tool:Git")] {
+            assert_eq!(top(q), id, "{q}");
+        }
+        assert!(["net", "sysmon"].contains(&top("cổng").as_str()));
+        // Filler alone finds only what holds it, and a real word must still match.
+        assert!(rank("to zzzz", &items, &[]).is_empty());
+        assert!(rank("the", &[entry("Mở Git")], &[]).is_empty());
+    }
+
     fn entry(title: &str) -> Item {
         Item::new("x", title, "", "", title)
     }
@@ -1331,6 +1389,9 @@ mod tests {
         assert_eq!(titles("mo git", &items, &[])[0], "Mở Git");
         assert_eq!(titles("term", &items, &[])[0], "Mở Terminal");
         assert_eq!(titles("tab moi", &items, &[])[0], "Terminal: Tab mới");
+        // Equal matches keep the sidebar's order, whatever the length of the names.
+        let tools = [Item::new("x", "Mở Database", "", "", "tool:Database"), Item::new("x", "Mở API", "", "", "tool:API")];
+        assert_eq!(titles("mo", &tools, &[]), ["Mở Database", "Mở API"]);
         assert!(holds_phrase(&words("mo gi"), "Mở Git"));
         assert!(!holds_phrase(&words("git mo"), "Mở Git") && !holds_phrase(&words("git"), "Mở Git"));
     }

@@ -140,6 +140,12 @@ fn sheet_groups(tool: &str) -> Vec<&'static (&'static str, &'static [(&'static s
     out
 }
 
+/// Whether group `b` belongs with the group before it: "Code" and "Code: dòng".
+fn same_family(a: &str, b: &str) -> bool {
+    let head = |g: &str| g.split(':').next().unwrap_or("").to_string();
+    !a.is_empty() && head(a) == head(b)
+}
+
 /// Whether a shortcut row matches the filter (already folded by `fold_text`): by its keys,
 /// its text or its group, in either language, with or without Vietnamese marks.
 fn row_matches(q: &str, group: &'static str, keys: &str, what: &'static str) -> bool {
@@ -206,6 +212,8 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
             ui.spacing_mut().item_spacing = egui::vec2(36.0, 0.0);
             ui.columns(n, |cols| {
                 let mut used = [0.0f32; 2];
+                // The last group drawn and its column.
+                let mut before = ("", 0);
                 // The tool on screen, as the shell tags notes with it.
                 let tool = ctx.data(|d| d.get_temp::<String>(egui::Id::NULL.with("kit-note-src"))).unwrap_or_default();
                 for (g, list) in sheet_groups(&tool) {
@@ -213,8 +221,15 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
                     if rows.is_empty() {
                         continue;
                     }
-                    // Fill the shorter column.
-                    let c = if n == 2 && used[1] < used[0] { 1 } else { 0 };
+                    // Fill the shorter column, but keep "Database: Elasticsearch" under "Database".
+                    let c = if same_family(before.0, g) {
+                        before.1
+                    } else if n == 2 && used[1] < used[0] {
+                        1
+                    } else {
+                        0
+                    };
+                    before = (*g, c);
                     used[c] += SHEET_HEAD + rows.len() as f32 * SHEET_ROW;
                     let ui = &mut cols[c];
                     let (head, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), SHEET_HEAD), egui::Sense::hover());
@@ -899,6 +914,14 @@ mod tests {
     fn the_palette_keys_are_in_the_sheet() {
         assert!(SHORTCUTS.iter().any(|(g, l)| *g == "Bảng lệnh" && l.iter().any(|(k, _)| *k == "Ctrl+Shift+C")));
         assert!(row_matches(&fold_text("lenh"), "Bảng lệnh", ">", "Chỉ tìm lệnh và cài đặt"));
+    }
+
+    #[test]
+    fn a_tools_groups_stay_together() {
+        assert!(same_family("Code", "Code: dòng"));
+        assert!(same_family("Database", "Database: Elasticsearch"));
+        assert!(!same_family("Code: dòng", "Database"));
+        assert!(!same_family("", "Chung"));
     }
 
     #[test]

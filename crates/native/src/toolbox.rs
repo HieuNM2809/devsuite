@@ -84,7 +84,7 @@ impl Group {
             Group::Text => t("VĂN BẢN"),
             Group::System => t("HỆ THỐNG"),
             Group::Design => t("THIẾT KẾ"),
-            Group::Notes => t("GHI CHÉP"),
+            Group::Notes => t("HẰNG NGÀY"),
         }
     }
 }
@@ -121,9 +121,9 @@ pages! {
     Json,     tb_json,     "json",     "braces",   "JSON",                "Định dạng, kiểm tra, truy vấn, đổi CSV, sinh kiểu", Dev;
     Calc,     tb_calc,     "calc",     "calculator", "Máy tính lập trình", "Biểu thức, hệ cơ số, bit, dung lượng, thời gian", Dev;
     Format,   tb_format,   "format",   "brackets", "Định dạng mã",        "SQL, XML/HTML, CSS, YAML ↔ JSON, query ↔ JSON", Dev;
-    Fake,     tb_fake,     "fake",     "table",    "Dữ liệu mẫu",         "Sinh dữ liệu giả: JSON, CSV, SQL INSERT, Markdown", Dev;
+    Fake,     tb_fake,     "fake",     "new-file", "Dữ liệu mẫu",         "Sinh dữ liệu giả: JSON, CSV, SQL INSERT, Markdown", Dev;
     Encode,   tb_encode,   "encode",   "key",      "Mã hoá & Hash",       "Base64, URL, Hex, JWT, SHA, HMAC",          Dev;
-    Units,    tb_units,    "units",    "swap",     "Đổi đơn vị",          "Dung lượng, tốc độ, thời gian, độ dài, nhiệt độ, CSS…", Dev;
+    Units,    tb_units,    "units",    "swap",     "Đổi đơn vị",          "Dung lượng, tốc độ, thời gian, độ dài, nhiệt độ, CSS…", Notes;
     Time,     tb_time,     "time",     "clock",    "Thời gian & Tạo mã",  "Timestamp, khoảng thời gian, cron, UUID, mật khẩu", Dev;
     Text,     tb_text,     "text",     "text",     "Xử lý văn bản",       "Đổi chữ hoa/thường, bỏ dấu, sắp xếp dòng, tìm thay, lorem", Text;
     Unicode,  tb_unicode,  "unicode",  "hash",     "Ký tự Unicode",       "Soi từng ký tự, làm sạch ký tự lạ, NFC/NFD, tra mã", Text;
@@ -156,30 +156,30 @@ impl Page {
     /// English texts to search).
     fn kw(self) -> &'static str {
         match self {
-            Page::Json => "format beautify pretty minify validate jsonpath jq convert types typescript",
-            Page::Calc => "programmer calculator hex binary decimal octal bitwise tính toán",
-            Page::Format => "code formatter beautify pretty minify làm đẹp",
-            Page::Fake => "fake data mock sample generate faker seed",
-            Page::Encode => "encode decode encrypt decrypt giải mã sha256 sha1 md5 token",
-            Page::Units => "unit converter convert px rem byte celsius",
-            Page::Time => "unix epoch date uuid guid ulid password generator random ngẫu nhiên",
-            Page::Text => "text tools uppercase lowercase slug camelcase sort lines remove accents trim",
-            Page::Unicode => "characters emoji codepoint utf invisible normalize",
-            Page::Regex => "regular expression tester pattern",
-            Page::Diff => "compare difference text files khác nhau",
-            Page::Markdown => "md preview editor",
-            Page::Table => "excel spreadsheet tsv table editor",
-            Page::Sysmon => "system monitor process kill task manager memory ram port",
-            Page::Logview => "log viewer tail",
-            Page::Env => "environment variables",
-            Page::Net => "network subnet ping lookup port scan",
-            Page::Color => "colour picker palette contrast rgb hsl hex",
-            Page::Image => "picture photo resize crop convert png jpg webp icon",
-            Page::Qr => "qrcode barcode",
-            Page::Timer => "stopwatch countdown alarm báo thức",
-            Page::Cheat => "cheat sheet reference commands lệnh",
-            Page::Notes => "todo tasks memo checklist",
-            Page::Snippets => "code snippets commands",
+            Page::Json => "format beautify pretty minify validate jsonpath jq convert parse viewer diff comparer types typescript đọc xem làm đẹp chuyển đổi so sánh",
+            Page::Calc => "programmer calculator hex binary decimal octal bitwise base converter 16 tính toán cộng trừ nhân chia nhị phân thập phân thập lục phân",
+            Page::Format => "code formatter beautify pretty prettier minify yml querystring làm đẹp thụt lề",
+            Page::Fake => "fake data mock sample test generate faker seed random lorem dữ liệu test thử ngẫu nhiên",
+            Page::Encode => "encode decode encrypt decrypt giải mã băm sha256 sha1 md5 token urlencode checksum html entity mã hóa",
+            Page::Units => "unit converter convert length weight temperature speed area px rem byte mb gb km kg inch celsius fahrenheit cân nặng khối lượng diện tích chuyển đổi quy đổi",
+            Page::Time => "unix epoch date uuid guid ulid password generate generator random ngẫu nhiên crontab timezone calculator ngày giờ đổi giờ ngày tháng múi giờ khoảng cách",
+            Page::Text => "text tools case converter uppercase lowercase slug camelcase sort lines remove duplicate dedupe accents trim count words characters viết hoa đếm từ đếm ký tự xoá dòng trùng",
+            Page::Unicode => "characters special emoji symbols codepoint utf utf8 utf-8 zero width invisible normalize ký tự đặc biệt biểu tượng",
+            Page::Regex => "regular expression regexp tester pattern match mẫu",
+            Page::Diff => "compare difference text files json khác nhau khác biệt đối chiếu so sánh file",
+            Page::Markdown => "md readme preview editor soạn thảo",
+            Page::Table => "excel xlsx spreadsheet tsv table editor viewer bảng tính",
+            Page::Sysmon => "system monitor performance process kill task manager memory ram disk port quản lý tác vụ diệt tắt tiến trình hiệu năng ổ đĩa",
+            Page::Logview => "log viewer tail logs nhật ký đọc file theo dõi",
+            Page::Env => "environment variables which version java_home đường dẫn",
+            Page::Net => "network internet subnet ping lookup port check scan my ip address adapter địa chỉ ip",
+            Page::Color => "colour picker palette contrast rgb hsl hex gradient bảng màu mã màu",
+            Page::Image => "picture photo resize crop compress convert png jpg jpeg webp ico icon favicon base64 hình ảnh nén ảnh thu nhỏ",
+            Page::Qr => "qr code qrcode scan barcode wifi vcard quét mã vạch",
+            Page::Timer => "timer stopwatch countdown alarm clock báo thức đồng hồ nhắc nhở",
+            Page::Cheat => "cheat sheet cheatsheet reference docs commands linux status lệnh hướng dẫn tài liệu mã lỗi http",
+            Page::Notes => "todo task tasks memo sticky checklist journal công việc nhật ký sổ tay",
+            Page::Snippets => "code snippets commands template mẫu code mã mẫu lưu lệnh",
         }
     }
     fn from_id(s: &str) -> Option<Page> {
@@ -193,7 +193,7 @@ impl Page {
     }
 
     /// How well the page matches the search `q`, higher is better; `None` unless every word of
-    /// `q` is found in the name, id or description (either language, case and marks ignored).
+    /// `q` but filler (`is_filler`) is found in the texts (either language, case and marks ignored).
     /// A whole name word beats a name word's start, which beats a name substring, which beats
     /// the description, then the hidden search words (`kw`); typing the marks the name has ("hoá") adds a little.
     fn score(self, q: &str) -> Option<u32> {
@@ -201,8 +201,9 @@ impl Page {
         let names = [fold(kn), fold(self.name()), self.id().to_string()];
         let descs = [fold(kd), fold(self.desc())];
         let kws = fold(self.kw());
-        let raw = format!("{kn} {} {kd} {}", self.name(), self.desc()).to_lowercase();
+        let raw = format!("{kn} {} {kd} {} {}", self.name(), self.desc(), self.kw()).to_lowercase();
         let mut total = 0;
+        let mut found = false;
         for w in q.split_whitespace() {
             let wf = fold(w);
             if wf.is_empty() {
@@ -215,7 +216,8 @@ impl Page {
                 } else if words(n).any(|x| x.starts_with(&wf)) {
                     80
                 } else if n.contains(&wf) {
-                    50
+                    // One or two letters inside a word are chance: "ip" in "snippets".
+                    if wf.chars().count() > 2 { 50 } else { 15 }
                 } else if n.chars().filter(|c| c.is_alphanumeric()).collect::<String>().contains(&wf) {
                     // Typed without spaces: "mahoa".
                     40
@@ -225,7 +227,9 @@ impl Page {
                 best = best.max(s);
             }
             for d in &descs {
-                let s = if words(d).any(|x| x.starts_with(&wf)) {
+                let s = if words(d).any(|x| x == wf) {
+                    34
+                } else if words(d).any(|x| x.starts_with(&wf)) {
                     30
                 } else if d.contains(&wf) {
                     15
@@ -234,12 +238,20 @@ impl Page {
                 };
                 best = best.max(s);
             }
-            if best < 25 && words(&kws).any(|x| x.starts_with(&wf)) {
-                best = 25;
+            if best < 32 {
+                // The whole word beats a word's start, also one in a description: "memo" is
+                // the notes, not "memory".
+                let s = words(&kws).chain(kws.split(' ')).filter(|x| x.starts_with(&wf)).map(|x| if x == wf { 32 } else { 25 }).max();
+                best = best.max(s.unwrap_or(0));
             }
             if best == 0 {
+                // "json to csv", "đọc file json online": the words around the subject may miss.
+                if is_filler(&wf) {
+                    continue;
+                }
                 return None;
             }
+            found = true;
             let lw = w.to_lowercase();
             if lw != wf && raw.contains(&lw) {
                 best += 10;
@@ -247,12 +259,38 @@ impl Page {
             total += best;
         }
         let qf = fold(q);
-        let qf = qf.split_whitespace().collect::<Vec<_>>().join(" ");
+        let qw: Vec<&str> = qf.split_whitespace().collect();
+        // Nothing but filler, none of it here: no match (an empty search matches everything).
+        if !found && !qw.is_empty() {
+            return None;
+        }
+        let qf = qw.join(" ");
         if !qf.is_empty() && names.iter().any(|n| n.starts_with(&qf)) {
             total += 40;
         }
+        if qw.len() > 1 {
+            // The words together, as typed, in the texts: "dong ho" is a clock, not "dòng … hoa".
+            if names.iter().chain(&descs).chain([&kws]).any(|d| d.contains(&qf)) {
+                total += 15;
+                // With their marks too: "mã mẫu" is not "Mã màu".
+                let ql = q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                if ql != qf && raw.contains(&ql) {
+                    total += 20;
+                }
+            }
+            // The whole name among them: "định dạng json" is the JSON page.
+            if names.iter().any(|n| words(n).all(|x| qw.contains(&x))) {
+                total += 100;
+            }
+        }
         Some(total)
     }
+}
+
+/// Words people put around what they look for, which must not hide the page when no text has them
+/// (folded). Shared with the command palette.
+pub(crate) fn is_filler(w: &str) -> bool {
+    matches!(w, "to" | "from" | "a" | "an" | "the" | "for" | "of" | "in" | "and" | "my" | "tool" | "tools" | "online" | "app" | "file" | "sang" | "cho" | "va" | "cua" | "tu" | "2" | "tao" | "xem" | "mo" | "how")
 }
 
 /// The words of folded text: runs of letters and digits.
@@ -324,10 +362,15 @@ fn title_case(s: &str) -> String {
     }
 }
 
+/// A section heading of the list or the overview, as the command palette's.
+fn head_text(p: &Palette, text: &str) -> RichText {
+    RichText::new(text).font(egui::FontId::new(10.5, crate::theme::semibold())).color(p.fg3)
+}
+
 /// A section heading of the list (its rows are 2 px apart).
 fn list_head(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.add_space(8.0);
-    ui.label(RichText::new(text).size(10.5).strong().color(p.fg3));
+    ui.label(head_text(p, text));
     ui.add_space(2.0);
 }
 
@@ -428,6 +471,18 @@ fn toggle_pin(pinned: &mut Vec<Page>, pg: Page) -> bool {
     } else {
         pinned.push(pg);
         true
+    }
+}
+
+/// Moves a pinned page one place up (`-1`) or down (`1`); gives whether it moved.
+fn move_pin(pinned: &mut [Page], pg: Page, by: isize) -> bool {
+    let Some(i) = pinned.iter().position(|x| *x == pg) else { return false };
+    match i.checked_add_signed(by) {
+        Some(j) if j < pinned.len() && j != i => {
+            pinned.swap(i, j);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -834,11 +889,26 @@ impl Toolbox {
     fn pin_menu(&mut self, resp: &egui::Response, pg: Page) {
         let pinned = self.pinned.contains(&pg);
         let popped = self.popped.contains(&pg);
+        let place = self.pinned.iter().position(|x| *x == pg);
+        let last = self.pinned.len().saturating_sub(1);
         let (mut toggle, mut out, mut show, mut back) = (false, false, false, false);
+        let mut by = 0;
         resp.context_menu(|ui| {
             if ui.button(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked() {
                 toggle = true;
                 ui.close();
+            }
+            // The order of the pins, when there is one to change.
+            if let Some(i) = place.filter(|_| last > 0) {
+                if ui.add_enabled(i > 0, egui::Button::new(t("Chuyển lên"))).clicked() {
+                    by = -1;
+                    ui.close();
+                }
+                if ui.add_enabled(i < last, egui::Button::new(t("Chuyển xuống"))).clicked() {
+                    by = 1;
+                    ui.close();
+                }
+                ui.separator();
             }
             if popped {
                 if ui.button(t("Hiện cửa sổ")).clicked() {
@@ -856,6 +926,9 @@ impl Toolbox {
         });
         if toggle {
             self.toggle_pin(pg);
+        }
+        if by != 0 && move_pin(&mut self.pinned, pg, by) {
+            self.save();
         }
         if out {
             self.pop_out(pg);
@@ -1194,13 +1267,14 @@ impl Toolbox {
     /// search results, best first); pinned pages come first. A click opens a page.
     fn overview_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut open = None;
+        // Asked for outside the scroll area, where the height is endless.
+        let view_h = ui.available_height();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut hi = None;
             // Narrow windows keep more room for the cards.
             let side = if ui.available_width() < 420.0 { 12 } else { 24 };
-            egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 20, bottom: 24 }).show(ui, |ui| {
-                ui.label(RichText::new(t("Tất cả tiện ích")).font(egui::FontId::new(18.0, crate::theme::bold())).color(p.fg));
-                ui.add_space(2.0);
+            egui::Frame::new().inner_margin(egui::Margin { left: side, right: side, top: 14, bottom: 24 }).show(ui, |ui| {
+                // No title: the header above already says "All tools".
                 ui.add(egui::Label::new(RichText::new(t("Chọn một tiện ích để bắt đầu. Chuột phải để ghim; Ctrl+Shift+F để tìm.")).size(12.5).color(p.fg2)).wrap());
                 ui.add_space(10.0);
                 if self.list_icons {
@@ -1229,36 +1303,38 @@ impl Toolbox {
                 let in_group = |pg: &Page| self.group.is_none_or(|g| pg.group() == g);
                 if searching {
                     let hits: Vec<Page> = shown.iter().copied().filter(in_group).collect();
+                    if hits.is_empty() {
+                        // Matches the group chip hides are offered; else only clearing helps.
+                        let elsewhere = !shown.is_empty();
+                        ui.allocate_ui(Vec2::new(ui.available_width(), (view_h - 180.0).clamp(160.0, 420.0)), |ui| {
+                            kit::empty_state(ui, p, "search", t("Không có tiện ích nào khớp"), t("Thử từ khác hoặc ngắn hơn. Gõ không dấu cũng được."), |ui| {
+                                if elsewhere {
+                                    if kit::btn(ui, p, "list", t("Mọi nhóm")).clicked() {
+                                        self.set_group(None);
+                                    }
+                                } else if kit::btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
+                                    self.filter.clear();
+                                    self.cursor = 0;
+                                    // Back to the overview's own box when it shows one.
+                                    self.focus_filter = self.list_icons;
+                                }
+                            });
+                        });
+                        return;
+                    }
                     ui.add_space(16.0);
                     // A pasted paragraph would otherwise fill the heading.
                     let q = clip_chars(self.filter.trim(), 40);
                     let n = hits.len();
-                    ui.label(RichText::new(crate::i18n::tf(format!("KẾT QUẢ CHO “{q}” · {n}"))).size(10.5).strong().color(p.fg3));
+                    ui.label(head_text(p, &crate::i18n::tf(format!("KẾT QUẢ CHO “{q}” · {n}"))));
                     ui.add_space(6.0);
-                    if hits.is_empty() {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(t("Không có tiện ích nào khớp")).color(p.fg2));
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if kit::btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
-                                self.filter.clear();
-                                self.cursor = 0;
-                                // Back to the overview's own box when it shows one.
-                                self.focus_filter = self.list_icons;
-                            }
-                            if self.group.is_some() && kit::btn(ui, p, "list", t("Mọi nhóm")).clicked() {
-                                self.set_group(None);
-                            }
-                        });
-                    } else {
-                        self.cards(ui, p, &hits, "hit", hi, &mut open);
-                    }
+                    self.cards(ui, p, &hits, "hit", hi, &mut open);
                     return;
                 }
                 let pinned: Vec<Page> = self.pinned.iter().copied().filter(in_group).collect();
                 if !pinned.is_empty() {
                     ui.add_space(16.0);
-                    ui.label(RichText::new(t("GHIM")).size(10.5).strong().color(p.fg3));
+                    ui.label(head_text(p, t("GHIM")));
                     ui.add_space(6.0);
                     self.cards(ui, p, &pinned, "pin", None, &mut open);
                 }
@@ -1271,7 +1347,7 @@ impl Toolbox {
                         continue;
                     }
                     ui.add_space(16.0);
-                    ui.label(RichText::new(g.name()).size(10.5).strong().color(p.fg3));
+                    ui.label(head_text(p, g.name()));
                     ui.add_space(6.0);
                     self.cards(ui, p, &pages, "all", None, &mut open);
                 }
@@ -1478,6 +1554,42 @@ mod tests {
     }
 
     #[test]
+    fn everyday_words_find_the_right_page() {
+        for (q, pg) in [
+            ("định dạng json", Page::Json),
+            ("json to csv", Page::Json),
+            ("đọc file json", Page::Json),
+            ("nhị phân", Page::Calc),
+            ("băm", Page::Encode),
+            ("cân nặng", Page::Units),
+            ("múi giờ", Page::Time),
+            ("dem tu", Page::Text),
+            ("utf-8", Page::Unicode),
+            ("md", Page::Markdown),
+            ("nhat ky", Page::Logview),
+            ("ip", Page::Net),
+            ("hình ảnh", Page::Image),
+            ("wifi", Page::Qr),
+            ("đồng hồ", Page::Timer),
+            ("dong ho", Page::Timer),
+            ("memo", Page::Notes),
+            // Two subjects in one search: the page that does both (JSON has a compare tab).
+            ("so sánh json", Page::Json),
+            ("json diff", Page::Json),
+            ("so sánh", Page::Diff),
+            ("diff", Page::Diff),
+            ("ảnh base64", Page::Image),
+            ("base64", Page::Encode),
+            ("generate password", Page::Time),
+        ] {
+            assert_eq!(search(q, &[]).first(), Some(&pg), "{q}");
+        }
+        // Filler never matches on its own, nor hides that a real word is unknown.
+        assert!(search("json zzzz", &[]).is_empty());
+        assert!(!Page::Json.matches("my"));
+    }
+
+    #[test]
     fn the_palette_opens_a_page_with_its_row_in_view() {
         let mut tb = tb();
         tb.reveal = false;
@@ -1577,6 +1689,20 @@ mod tests {
         assert_eq!(v, vec![Page::Qr, Page::Json]);
         assert!(!toggle_pin(&mut v, Page::Qr));
         assert_eq!(v, vec![Page::Json]);
+    }
+
+    #[test]
+    fn pins_move_within_the_list() {
+        let mut v = vec![Page::Qr, Page::Json, Page::Time];
+        assert!(move_pin(&mut v, Page::Time, -1));
+        assert_eq!(v, vec![Page::Qr, Page::Time, Page::Json]);
+        assert!(move_pin(&mut v, Page::Qr, 1));
+        assert_eq!(v, vec![Page::Time, Page::Qr, Page::Json]);
+        // At the ends, or not pinned: nothing moves.
+        assert!(!move_pin(&mut v, Page::Time, -1));
+        assert!(!move_pin(&mut v, Page::Json, 1));
+        assert!(!move_pin(&mut v, Page::Color, 1));
+        assert_eq!(v, vec![Page::Time, Page::Qr, Page::Json]);
     }
 
     #[test]
