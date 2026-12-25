@@ -8697,6 +8697,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã hoàn tác bản {} ({})", "Undid backup {} ({})"),
             ("Đã khôi phục bản {} ({})", "Restored backup {} ({})"),
             ("không đọc được", "unreadable"),
+            ("Hình quá lớn để xem ở đây", "The picture is too large to show here"),
+            ("Con trỏ Git LFS: hình chưa được tải về máy này", "Git LFS pointer: the picture has not been downloaded to this machine"),
+            ("Lọc branch, tag…", "Filter branches, tags…"),
+            ("Đã sao chép SHA", "SHA copied"),
+            ("Hình cũ", "Before"),
+            ("Hình mới", "After"),
+            ("Còn {conflicts} file xung đột. Stage tất cả sẽ đánh dấu chúng là đã giải quyết, kể cả khi còn dấu <<<<<<< trong file. Vẫn stage?", "{conflicts} files are still in conflict. Staging everything marks them as resolved, even with <<<<<<< markers left in them. Stage anyway?"),
         ])
     })
 }
