@@ -87,6 +87,8 @@ struct Saved {
     clocks: Vec<String>,
     /// Working days also skip Vietnamese public holidays.
     vn_holidays: bool,
+    /// Working days between two times count the later day too.
+    incl_end: bool,
     /// How many cron runs to list.
     cron_n: usize,
     /// The meeting planner's cities (ids from `CITIES`, at most 4).
@@ -119,6 +121,7 @@ impl Default for Saved {
             rand_max: 100,
             clocks: ["hanoi", "tokyo", "london", "newyork"].map(String::from).to_vec(),
             vn_holidays: true,
+            incl_end: false,
             cron_n: 10,
             meet: ["hanoi", "london", "newyork"].map(String::from).to_vec(),
             work_from: 9,
@@ -350,8 +353,9 @@ fn kv_rows(ui: &mut egui::Ui, p: &Palette, rows: &[(String, String)]) {
 }
 
 /// One span of the meeting planner: how long or how far off, then its time in every city. The
-/// times go on their own lines under it when they do not fit: cut, the last city was lost.
-fn hours_row(ui: &mut egui::Ui, p: &Palette, lead: &str, color: Color32, text: &str) {
+/// times go on their own lines under it when they do not fit: cut, the last city was lost. What
+/// is copied starts with the day: an invitation without its date is no use.
+fn hours_row(ui: &mut egui::Ui, p: &Palette, lead: &str, color: Color32, text: &str, day: &str) {
     const LEAD_W: f32 = 84.0;
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, p.fg).size().x);
@@ -361,7 +365,7 @@ fn hours_row(ui: &mut egui::Ui, p: &Palette, lead: &str, color: Color32, text: &
         cell(ui, LEAD_W, RichText::new(lead).family(crate::theme::semibold()).color(color));
         let w = (ui.available_width() - 32.0).max(40.0);
         cell(ui, w, RichText::new(if fits { text } else { "" }).monospace().color(p.fg));
-        copy_btn(ui, p, text);
+        copy_btn(ui, p, &format!("{day}: {text}"));
     });
     if !fits {
         ui.add(egui::Label::new(RichText::new(text).monospace().color(p.fg)).wrap());
@@ -544,6 +548,15 @@ impl State {
                     Ok("format") => self.diff_mode = DiffMode::Format,
                     _ => {}
                 }
+                if let Ok(a) = std::env::var("DEVSUITE_NATIVE_TIME_A") {
+                    self.diff_a = a.clone();
+                    self.add_base = a;
+                }
+                if let Ok(b) = std::env::var("DEVSUITE_NATIVE_TIME_B") {
+                    self.diff_b = b.clone();
+                    self.add_dur = b.clone();
+                    self.fmt_in = b;
+                }
             }
         }
         let en = crate::i18n::english();
@@ -555,7 +568,9 @@ impl State {
             ui.spacing_mut().item_spacing.y = gap;
             ui.horizontal_wrapped(|ui| {
                 kit::seg(ui, p, &mut self.s.page, &[(Page::Stamp, t("Dấu thời gian")), (Page::Diff, t("Khoảng thời gian")), (Page::Cron, "Cron"), (Page::Meet, t("Lịch họp")), (Page::Gen, t("Bộ tạo"))]);
-                if !matches!(self.s.page, Page::Gen | Page::Meet) {
+                // The duration formatter knows no zone either.
+                let format = self.s.page == Page::Diff && self.diff_mode == DiffMode::Format;
+                if !matches!(self.s.page, Page::Gen | Page::Meet) && !format {
                     // The icon goes to the next line together with its list, not alone at the end of this one.
                     if ui.available_size_before_wrap().x < 6.0 + 14.0 + ZONE_W + 3.0 * ui.spacing().item_spacing.x {
                         ui.end_row();
@@ -667,7 +682,7 @@ impl State {
                 self.unit = None;
                 ui.label(RichText::new(t("Ví dụ (bấm để thử):")).size(12.0).color(p.fg3));
                 ui.horizontal_wrapped(|ui| {
-                    for ex in ["1700000000", "1700000000123", "2024-05-01T10:00:00Z", "Wed, 01 May 2024 10:00:00 +0700", "2024-05-01 10:00", "1 May 2024 10:00", "3 days ago", "hôm qua", "+2h 30m", "14:30", "01ARYZ6S41TSV4RRFFQ69G5FAV"] {
+                    for ex in ["1700000000", "1700000000123", "2024-05-01T10:00:00Z", "Wed, 01 May 2024 10:00:00 +0700", "2024-05-01 10:00", "1 May 2024 10:00", "3 days ago", if en { "yesterday" } else { "hôm qua" }, "+2h 30m", "14:30", "01ARYZ6S41TSV4RRFFQ69G5FAV"] {
                         if kit::btn(ui, p, "", ex).clicked() {
                             self.input = ex.into();
                         }
@@ -825,7 +840,9 @@ impl State {
     // ---- differences and durations ----
 
     fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool) {
+        // Whole seconds: "now" gave results such as 20:14:04.358456400.
         let now = Utc::now();
+        let now = now.with_nanosecond(0).unwrap_or(now);
         let zone = self.s.zone;
         let now_text = in_zone(now, zone).format("%Y-%m-%d %H:%M:%S").to_string();
         ui.horizontal_wrapped(|ui| {
@@ -860,12 +877,14 @@ impl State {
                         ui.add_space(8.0);
                         ui.checkbox(&mut self.s.vn_holidays, t("Trừ ngày lễ Việt Nam"))
                             .on_hover_text(t("Tết Dương lịch, Tết Nguyên đán (5 ngày), Giỗ Tổ 10/3 âm lịch, 30/4, 1/5, 1–2/9. Không tính ngày nghỉ bù và lịch hoán đổi hằng năm."));
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.s.incl_end, t("Tính cả ngày cuối")).on_hover_text(t("Số ngày làm việc gồm cả ngày của mốc sau: từ thứ Hai đến thứ Sáu là 5 ngày thay vì 4."));
                     });
                 });
                 let [Some(a), Some(b)] = parsed else { return };
-                let vn = self.s.vn_holidays;
+                let (vn, incl) = (self.s.vn_holidays, self.s.incl_end);
                 card(ui, p, |ui| {
-                    let rows = diff_rows(a, b, zone, en, vn);
+                    let rows = diff_rows(a, b, zone, en, vn, incl);
                     head(ui, p, t("Chênh lệch"), |ui| {
                         if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
                             copy(ui.ctx(), &rows.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"));
@@ -874,7 +893,8 @@ impl State {
                     kv_rows(ui, p, &rows);
                 });
                 if vn {
-                    holiday_card(ui, p, en, in_zone(a, zone).date_naive(), in_zone(b, zone).date_naive());
+                    let (from, to) = day_span(in_zone(a, zone).date_naive(), in_zone(b, zone).date_naive(), incl);
+                    holiday_card(ui, p, en, from, to);
                 }
             }
             DiffMode::Add => {
@@ -959,7 +979,7 @@ impl State {
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(t("Ví dụ:")).size(12.0).color(p.fg3));
-                for ex in ["3600", "1.5", "1:30:00", "1d 2h 3m 4s", "90 phút", "PT1H30M", "P2W", "-45m"] {
+                for ex in ["3600", "1.5", "1:30:00", "1d 2h 3m 4s", if en { "90 min" } else { "90 phút" }, "PT1H30M", "P2W", "-45m"] {
                     if kit::btn(ui, p, "", ex).clicked() {
                         self.fmt_in = ex.into();
                     }
@@ -1001,6 +1021,7 @@ impl State {
         }
         self.meet_day = self.meet_day.clamp(-3650, 3650);
         let day = today.checked_add_signed(TimeDelta::days(self.meet_day)).unwrap_or(today);
+        let day_text = format!("{}, {}", weekday_name(day.weekday(), en), if en { day.format("%Y-%m-%d") } else { day.format("%d/%m/%Y") });
         card(ui, p, |ui| {
             head(ui, p, t("Lên lịch họp"), |ui| {
                 let mut add = None;
@@ -1033,8 +1054,7 @@ impl State {
                 if kit::icon_btn(ui, p, "chevron-left", t("Ngày trước (Alt+←)")).clicked() {
                     self.meet_day -= 1;
                 }
-                let date = if en { day.format("%Y-%m-%d").to_string() } else { day.format("%d/%m/%Y").to_string() };
-                ui.label(RichText::new(format!("{}, {date}", weekday_name(day.weekday(), en))).family(crate::theme::semibold()).color(p.fg))
+                ui.label(RichText::new(&day_text).family(crate::theme::semibold()).color(p.fg))
                     .on_hover_text(t("Phím tắt: Alt+← ngày trước, Alt+→ ngày sau"));
                 if kit::icon_btn(ui, p, "chevron-right", t("Ngày sau (Alt+→)")).clicked() {
                     self.meet_day += 1;
@@ -1075,7 +1095,7 @@ impl State {
             let lines: Vec<String> = runs.iter().map(|&(a, b)| run_text(&cities, &slots, a, b, en)).collect();
             head(ui, p, &tf(format!("Khung giờ chung ({})", runs.len())), |ui| {
                 if !lines.is_empty() && kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
-                    copy(ui.ctx(), &lines.join("\n"));
+                    copy(ui.ctx(), &format!("{day_text}\n{}", lines.join("\n")));
                 }
             });
             if lines.is_empty() {
@@ -1088,12 +1108,12 @@ impl State {
                 }
                 for (h, off) in near {
                     let lead = tf(format!("lệch {} giờ", trim_float(f64::from(off) / 60.0, 2)));
-                    hours_row(ui, p, &lead, kit::warn_text(p), &run_text(&cities, &slots, h, h + 1, en));
+                    hours_row(ui, p, &lead, kit::warn_text(p), &run_text(&cities, &slots, h, h + 1, en), &day_text);
                 }
             }
             for (i, l) in lines.iter().enumerate() {
                 let (a, b) = runs[i];
-                hours_row(ui, p, &tf(format!("{} giờ", b - a)), kit::ok_text(p), l);
+                hours_row(ui, p, &tf(format!("{} giờ", b - a)), kit::ok_text(p), l, &day_text);
             }
         });
         // The "now" marker moves.
@@ -1146,6 +1166,7 @@ impl State {
             Ok(c) => c,
             Err(e) => {
                 card(ui, p, |ui| status(ui, "alert", kit::bad_text(p), &e.text(en)));
+                cron_help(ui, p);
                 return;
             }
         };
@@ -1162,25 +1183,11 @@ impl State {
                 });
                 copy_btn(ui, p, &words);
             });
-        });
-        card(ui, p, |ui| {
-            head(ui, p, t("Các trường"), |_| {});
-            let mut kinds = vec![];
-            if c.has_seconds {
-                kinds.push((FieldKind::Second, &c.sec));
-            }
-            kinds.extend([(FieldKind::Minute, &c.min), (FieldKind::Hour, &c.hour), (FieldKind::Dom, &c.dom), (FieldKind::Month, &c.mon), (FieldKind::Dow, &c.dow)]);
-            let w = ui.available_width();
-            let (w1, w2) = ((w * 0.3).clamp(90.0, 160.0), (w * 0.22).clamp(60.0, 140.0));
-            for (k, f) in kinds {
-                row(ui, p, 26.0, |ui| {
-                    cell(ui, w1, RichText::new(k.name(en)).color(p.fg2));
-                    cell(ui, w2, RichText::new(&f.src).monospace().color(p.accent));
-                    let rest = ui.available_width().max(40.0);
-                    cell(ui, rest, RichText::new(values_text(f, k, en)).color(p.fg));
-                });
+            if !c.command.is_empty() {
+                kv(ui, p, t("Lệnh"), &c.command);
             }
         });
+        // The runs come before the field table: they were below the fold in a small window.
         card(ui, p, |ui| {
             let lines: Vec<String> = runs.iter().map(|r| r.to_rfc3339_opts(SecondsFormat::Secs, false)).collect();
             head(ui, p, &tf(format!("{} lần chạy tiếp theo", runs.len())), |ui| {
@@ -1217,31 +1224,26 @@ impl State {
                 });
             }
         });
-        self.s.cron_n = new_count;
         card(ui, p, |ui| {
-            let (open, _) = kit::section(ui, p, "tb-time-cron-help", t("Cú pháp"), 0, false, None);
-            if open {
-                let rows: [(&str, &str); 8] = [
-                    ("*", t("mọi giá trị")),
-                    ("5", t("đúng giá trị 5")),
-                    ("1,15", t("danh sách giá trị")),
-                    ("1-5", t("khoảng giá trị")),
-                    ("*/10", t("mỗi 10 đơn vị")),
-                    ("0-30/5", t("mỗi 5 đơn vị trong khoảng")),
-                    ("JAN-DEC · SUN-SAT", t("tên tháng, tên thứ (0 và 7 đều là Chủ Nhật)")),
-                    ("@hourly @daily @weekly @monthly @yearly", t("viết tắt")),
-                ];
-                ui.label(RichText::new(t("5 trường: phút giờ ngày tháng thứ. 6 trường: thêm giây ở đầu.")).color(p.fg2));
-                ui.label(RichText::new(t("Khi cả ngày trong tháng và thứ đều bị giới hạn, chỉ cần khớp một trong hai.")).color(p.fg2));
-                ui.add_space(4.0);
-                for (a, b) in rows {
-                    ui.horizontal(|ui| {
-                        cell(ui, 150.0, RichText::new(a).monospace().color(p.accent));
-                        ui.label(RichText::new(b).color(p.fg));
-                    });
-                }
+            head(ui, p, t("Các trường"), |_| {});
+            let mut kinds = vec![];
+            if c.has_seconds {
+                kinds.push((FieldKind::Second, &c.sec));
+            }
+            kinds.extend([(FieldKind::Minute, &c.min), (FieldKind::Hour, &c.hour), (FieldKind::Dom, &c.dom), (FieldKind::Month, &c.mon), (FieldKind::Dow, &c.dow)]);
+            let w = ui.available_width();
+            let (w1, w2) = ((w * 0.3).clamp(90.0, 160.0), (w * 0.22).clamp(60.0, 140.0));
+            for (k, f) in kinds {
+                row(ui, p, 26.0, |ui| {
+                    cell(ui, w1, RichText::new(k.name(en)).color(p.fg2));
+                    cell(ui, w2, RichText::new(&f.src).monospace().color(p.accent));
+                    let rest = ui.available_width().max(40.0);
+                    cell(ui, rest, RichText::new(values_text(f, k, en)).color(p.fg));
+                });
             }
         });
+        self.s.cron_n = new_count;
+        cron_help(ui, p);
         // The relative times and the first run move with the clock: every second while one of
         // them counts seconds, else at the next whole minute.
         let first = runs.first().map(|r| r.with_timezone(&Utc));
@@ -1440,6 +1442,35 @@ impl State {
     }
 }
 
+/// The syntax help of the cron page; also under an error, when it is needed most.
+fn cron_help(ui: &mut egui::Ui, p: &Palette) {
+    card(ui, p, |ui| {
+        let (open, _) = kit::section(ui, p, "tb-time-cron-help", t("Cú pháp"), 0, false, None);
+        if open {
+            let rows: [(&str, &str); 8] = [
+                ("*", t("mọi giá trị")),
+                ("5", t("đúng giá trị 5")),
+                ("1,15", t("danh sách giá trị")),
+                ("1-5", t("khoảng giá trị")),
+                ("*/10", t("mỗi 10 đơn vị")),
+                ("0-30/5", t("mỗi 5 đơn vị trong khoảng")),
+                ("JAN-DEC · SUN-SAT", t("tên tháng, tên thứ (0 và 7 đều là Chủ Nhật)")),
+                ("@hourly @daily @weekly @monthly @yearly", t("viết tắt")),
+            ];
+            ui.label(RichText::new(t("5 trường: phút giờ ngày tháng thứ. 6 trường: thêm giây ở đầu.")).color(p.fg2));
+            let w = if ui.available_width() >= 560.0 { 290.0 } else { 150.0 };
+            ui.label(RichText::new(t("Khi cả ngày trong tháng và thứ đều bị giới hạn, chỉ cần khớp một trong hai.")).color(p.fg2));
+            ui.add_space(4.0);
+            for (a, b) in rows {
+                ui.horizontal(|ui| {
+                    cell(ui, w, RichText::new(a).monospace().color(p.accent));
+                    ui.label(RichText::new(b).color(p.fg));
+                });
+            }
+        }
+    });
+}
+
 /// A five-step strength meter with the entropy in bits.
 fn strength_bar(ui: &mut egui::Ui, p: &Palette, bits: f64, pool: usize, en: bool) {
     let level = strength(bits);
@@ -1559,7 +1590,7 @@ fn stamp_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> Ve
     if zone != Zone::Utc {
         rows.push((t("Giờ UTC").to_string(), human(&dt.fixed_offset(), en)));
     }
-    rows.push((t("Tương đối").to_string(), relative((dt - now).num_seconds(), en)));
+    rows.push((t("Tương đối").to_string(), relative_fine((dt - now).num_seconds(), en)));
     rows.push((t("Ngày trong năm · tuần ISO").to_string(), format!("{} · W{:02}", z.ordinal(), z.iso_week().week())));
     let (excel, ticks, filetime) = (excel_serial(dt), dotnet_ticks(dt), windows_filetime(dt));
     rows.push((t("Excel / OLE (số ngày)").to_string(), trim_float(excel, 6)));
@@ -1595,7 +1626,7 @@ fn result_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> V
         ("ISO 8601 (UTC)".to_string(), dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
         (t("Unix (giây)").to_string(), dt.timestamp().to_string()),
         (t("Unix (mili giây)").to_string(), dt.timestamp_millis().to_string()),
-        (t("Tương đối").to_string(), relative((dt - now).num_seconds(), en)),
+        (t("Tương đối").to_string(), relative_fine((dt - now).num_seconds(), en)),
     ]
 }
 
@@ -1603,7 +1634,9 @@ fn result_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> V
 /// is shorter), in a collapsible list.
 fn holiday_card(ui: &mut egui::Ui, p: &Palette, en: bool, a: NaiveDate, b: NaiveDate) {
     let (a, b) = if a <= b { (a, b) } else { (b, a) };
-    let (from, to) = if b.year() - a.year() > 3 { (b.year(), b.year()) } else { (a.year(), b.year()) };
+    // `b` is the day after the last one counted: 1 January does not bring in its year.
+    let last = b.pred_opt().unwrap_or(b).max(a).year();
+    let (from, to) = if last - a.year() > 3 { (last, last) } else { (a.year(), last) };
     let days: Vec<(NaiveDate, &str, &str)> = (from..=to).flat_map(vn_holidays).collect();
     card(ui, p, |ui| {
         let title = if from == to { tf(format!("Ngày lễ Việt Nam năm {from}")) } else { tf(format!("Ngày lễ Việt Nam {from}–{to}")) };
@@ -1628,8 +1661,9 @@ fn holiday_card(ui: &mut egui::Ui, p: &Palette, en: bool, a: NaiveDate, b: Naive
 }
 
 /// The rows for the difference between two moments.
-fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool, vn: bool) -> Vec<(String, String)> {
+fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool, vn: bool, incl: bool) -> Vec<(String, String)> {
     let (za, zb) = (in_zone(a, zone).naive_local(), in_zone(b, zone).naive_local());
+    let (from, to) = day_span(za.date(), zb.date(), incl);
     let d = b - a;
     let ms = d.num_milliseconds();
     let secs = ms as f64 / 1000.0;
@@ -1637,7 +1671,7 @@ fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool, vn: bool)
     let (y, m, rest) = calendar_diff(za, zb);
     let mut rows = vec![
         (t("Theo lịch").to_string(), format!("{sign}{}", calendar_words(za, zb, en))),
-        (t("Thời lượng").to_string(), span_words(d.num_seconds(), en)),
+        (t("Thời lượng").to_string(), span_words_ms(ms, en)),
         ("ISO 8601".to_string(), format!("{}{}", if ms < 0 { "-" } else { "" }, iso_duration(y, m, rest))),
         (t("Tổng số tuần").to_string(), trim_float(secs / 604_800.0, 4)),
         (t("Tổng số ngày").to_string(), trim_float(secs / 86_400.0, 4)),
@@ -1645,10 +1679,10 @@ fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool, vn: bool)
         (t("Tổng số phút").to_string(), trim_float(secs / 60.0, 3)),
         (t("Tổng số giây").to_string(), trim_float(secs, 3)),
         (t("Tổng số mili giây").to_string(), ms.to_string()),
-        (t("Ngày làm việc (thứ Hai–Sáu)").to_string(), business_days(za.date(), zb.date()).to_string()),
+        (t("Ngày làm việc (thứ Hai–Sáu)").to_string(), business_days(from, to).to_string()),
     ];
     if vn {
-        if let Some((n, skipped)) = vn_business_days(za.date(), zb.date()) {
+        if let Some((n, skipped)) = vn_business_days(from, to) {
             rows.push((t("Ngày làm việc (trừ lễ Việt Nam)").to_string(), tf(format!("{n} (bỏ {skipped} ngày lễ rơi vào thứ Hai–Sáu)"))));
         }
     }
@@ -1660,7 +1694,7 @@ fn span_rows(ms: i64, en: bool) -> Vec<(String, String)> {
     let secs = ms as f64 / 1000.0;
     vec![
         (t("Viết gọn").to_string(), compact_span(ms)),
-        (t("Bằng chữ").to_string(), span_words(ms / 1000, en)),
+        (t("Bằng chữ").to_string(), span_words_ms(ms, en)),
         (t("Đồng hồ (giờ:phút:giây)").to_string(), clock_span(ms)),
         ("ISO 8601".to_string(), iso_span(ms)),
         (t("Tổng số giây").to_string(), trim_float(secs, 3)),
@@ -2098,13 +2132,13 @@ fn compact_date(s: &str) -> Option<NaiveDate> {
 
 /// Whether the input is a bare number, which can be read in a chosen Unix unit.
 pub fn is_bare_number(s: &str) -> bool {
-    parse_unix(s.trim()).is_some()
+    parse_unix(unquote(s).trim_end_matches(',')).is_some()
 }
 
 /// A bare number read in each Unix unit: the moment it names, or None when that is out of range.
 /// Empty when the input is not a bare number.
 pub fn unit_readings(s: &str) -> Vec<(Unit, Option<DateTime<Utc>>)> {
-    let s = s.trim();
+    let s = unquote(s).trim_end_matches(',');
     if parse_unix(s).is_none() {
         return Vec::new();
     }
@@ -2117,6 +2151,19 @@ pub fn unit_readings(s: &str) -> Vec<(Unit, Option<DateTime<Utc>>)> {
 const NAIVE_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S%.f", "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M:%S%.f", "%d/%m/%Y %H:%M"];
 const DATE_FORMATS: [&str; 4] = ["%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%Y%m%d"];
 const OFFSET_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M%:z", "%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f %:z", "%Y-%m-%dT%H:%M%:z", "%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f %z", "%d/%b/%Y:%H:%M:%S %z"];
+
+/// The text without the quotes or brackets around it, as pasted from JSON, code or a log:
+/// `"2024-05-01T10:00:00Z",`, `'…'`, `[01/May/2024:10:00:00 +0700]`.
+pub fn unquote(s: &str) -> &str {
+    let s = s.trim();
+    let b = s.trim_end_matches([',', ';']).trim_end();
+    for (open, close) in [('"', '"'), ('\'', '\''), ('`', '`'), ('[', ']')] {
+        if let Some(x) = b.strip_prefix(open).and_then(|x| x.strip_suffix(close)) {
+            return x.trim();
+        }
+    }
+    s
+}
 
 /// Reads a timestamp in any of the supported forms. Naive date / times are read in `zone`.
 pub fn parse_instant(input: &str, now: DateTime<Utc>, zone: Zone) -> Result<(DateTime<Utc>, Source), &'static str> {
@@ -2138,7 +2185,8 @@ pub fn in_range(d: DateTime<Utc>) -> bool {
 
 /// `parse_instant` without the year range check.
 fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<Unit>) -> Result<(DateTime<Utc>, Source), &'static str> {
-    let s = input.trim();
+    // "1700000000," is a line of JSON.
+    let s = unquote(input).trim_end_matches(',').trim_end();
     if s.is_empty() {
         return Err("empty");
     }
@@ -2202,6 +2250,10 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
     }
     if let Some(d) = parse_relative(s, now, zone) {
         return Ok((d, Source::Relative));
+    }
+    // A bare time that today's clock change skips.
+    if bare_time(&low).is_some() {
+        return Err("gap");
     }
     // JavaScript's Date.toString(), with or without the zone name in brackets.
     let js = match s.rfind(" (") {
@@ -2372,6 +2424,18 @@ pub fn span_words(secs: i64, en: bool) -> String {
     if secs < 0 { format!("−{s}") } else { s }
 }
 
+/// [`span_words`] of milliseconds: "1 second 500 ms" (whole seconds said "0 seconds" for 0.5 s).
+pub fn span_words_ms(ms: i64, en: bool) -> String {
+    let frac = ms.unsigned_abs() % 1000;
+    if frac == 0 {
+        return span_words(ms / 1000, en);
+    }
+    if ms.unsigned_abs() < 1000 {
+        return format!("{}{frac} ms", if ms < 0 { "−" } else { "" });
+    }
+    format!("{} {frac} ms", span_words(ms / 1000, en))
+}
+
 /// The calendar difference between two wall-clock times (a ≤ b): whole months, then the rest.
 pub fn calendar_diff(a: NaiveDateTime, b: NaiveDateTime) -> (i64, i64, TimeDelta) {
     let (a, b) = if a <= b { (a, b) } else { (b, a) };
@@ -2413,6 +2477,12 @@ pub fn business_days(a: NaiveDate, b: NaiveDate) -> i64 {
     n
 }
 
+/// Two dates in order as a half-open span for counting days; `incl` takes the later day in.
+pub fn day_span(a: NaiveDate, b: NaiveDate, incl: bool) -> (NaiveDate, NaiveDate) {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    (a, if incl { b.succ_opt().unwrap_or(b) } else { b })
+}
+
 /// One term of a duration: an amount of a unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurUnit {
@@ -2440,7 +2510,32 @@ fn dur_unit(name: &str) -> Option<DurUnit> {
     })
 }
 
-/// Reads "1y 2mo 3w 4d 5h 6m 7s 8ms", "-90m", "2 ngày 3 giờ" or ISO 8601 "P1Y2M3DT4H5M6S" / "PT90M" / "P2W".
+/// Adds one read term: `int` of `u`, and a decimal part ("1.5h") as exact milliseconds. None for a
+/// decimal year or month, which has no exact length.
+fn push_term(out: &mut Vec<(i64, DurUnit)>, int: &str, frac: Option<&str>, u: DurUnit, sign: i64) -> Option<()> {
+    let n: i64 = int.parse().ok()?;
+    out.push((n * sign, u));
+    let Some(f) = frac else { return Some(()) };
+    let k: i64 = match u {
+        DurUnit::Year | DurUnit::Month => return None,
+        DurUnit::Week => 604_800_000,
+        DurUnit::Day => 86_400_000,
+        DurUnit::Hour => 3_600_000,
+        DurUnit::Minute => 60_000,
+        DurUnit::Second => 1000,
+        DurUnit::Milli => 1,
+    };
+    // Nine digits are far below a millisecond even of a week.
+    let f = &f[..f.len().min(9)];
+    let (v, scale) = (f.parse::<i64>().ok()?, 10i64.pow(f.len() as u32));
+    let ms = (v * k + scale / 2) / scale;
+    if ms > 0 {
+        out.push((ms * sign, DurUnit::Milli));
+    }
+    Some(())
+}
+
+/// Reads "1.5h", "PT1.5S", "1y 2mo 3w 4d 5h 6m 7s 8ms", "-90m", "2 ngày 3 giờ" or ISO 8601 "P1Y2M3DT4H5M6S" / "PT90M" / "P2W".
 pub fn parse_duration(s: &str) -> Option<Vec<(i64, DurUnit)>> {
     let s = s.trim();
     let (neg, body) = match s.strip_prefix('-') {
@@ -2452,14 +2547,15 @@ pub fn parse_duration(s: &str) -> Option<Vec<(i64, DurUnit)>> {
     if up.starts_with('P') && up.len() > 1 && up.is_ascii() {
         let mut out = Vec::new();
         let mut num = String::new();
+        // The digits after a decimal point (ISO 8601 allows a comma too).
+        let mut frac: Option<String> = None;
         let mut time = false;
         for c in up[1..].chars() {
             match c {
                 'T' if num.is_empty() => time = true,
-                '0'..='9' => num.push(c),
+                '0'..='9' => frac.as_mut().unwrap_or(&mut num).push(c),
+                '.' | ',' if frac.is_none() && !num.is_empty() => frac = Some(String::new()),
                 _ => {
-                    let n: i64 = num.parse().ok()?;
-                    num.clear();
                     let u = match (c, time) {
                         ('Y', false) => DurUnit::Year,
                         ('M', false) => DurUnit::Month,
@@ -2470,7 +2566,8 @@ pub fn parse_duration(s: &str) -> Option<Vec<(i64, DurUnit)>> {
                         ('S', true) => DurUnit::Second,
                         _ => return None,
                     };
-                    out.push((n * sign, u));
+                    push_term(&mut out, &num, frac.take().as_deref(), u, sign)?;
+                    num.clear();
                 }
             }
         }
@@ -2498,7 +2595,16 @@ pub fn parse_duration(s: &str) -> Option<Vec<(i64, DurUnit)>> {
         if st == i {
             return None;
         }
-        let n: i64 = chars[st..i].iter().collect::<String>().parse().ok()?;
+        let int: String = chars[st..i].iter().collect();
+        let mut frac = None;
+        if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+            let fs = i + 1;
+            i = fs;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            frac = Some(chars[fs..i].iter().collect::<String>());
+        }
         while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
@@ -2507,7 +2613,7 @@ pub fn parse_duration(s: &str) -> Option<Vec<(i64, DurUnit)>> {
             i += 1;
         }
         let u = dur_unit(&chars[us..i].iter().collect::<String>())?;
-        out.push((n * term_sign, u));
+        push_term(&mut out, &int, frac.as_deref(), u, term_sign)?;
     }
     (!out.is_empty()).then_some(out)
 }
@@ -2553,6 +2659,11 @@ fn day_start(now: DateTime<Utc>, zone: Zone, days: i64) -> Option<DateTime<Utc>>
     from_naive(d.and_time(NaiveTime::MIN), zone).or_else(|| from_naive(d.and_hms_opt(1, 0, 0)?, zone))
 }
 
+/// "14:30", "14:30:15", "2:30 pm".
+fn bare_time(s: &str) -> Option<NaiveTime> {
+    ["%H:%M:%S", "%H:%M", "%I:%M:%S %p", "%I:%M %p"].iter().find_map(|f| NaiveTime::parse_from_str(s, f).ok())
+}
+
 /// "today", "yesterday", "tomorrow" (and the Vietnamese words), "3 days ago", "2 giờ trước",
 /// "in 2h", "1 tuần nữa", "sau 3 ngày", "+1d", "-90m", "now + 2h", "now-1w"; also a bare time
 /// "14:30" or "14:30:15" (today, in `zone`).
@@ -2567,10 +2678,8 @@ pub fn parse_relative(s: &str, now: DateTime<Utc>, zone: Zone) -> Option<DateTim
         "hôm kia" | "hom kia" => return day_start(now, zone, -2),
         _ => {}
     }
-    for f in ["%H:%M:%S", "%H:%M"] {
-        if let Ok(tm) = NaiveTime::parse_from_str(low, f) {
-            return from_naive(in_zone(now, zone).date_naive().and_time(tm), zone);
-        }
+    if let Some(tm) = bare_time(low) {
+        return from_naive(in_zone(now, zone).date_naive().and_time(tm), zone);
     }
     let (body, back) = if let Some(b) = low.strip_suffix(" ago") {
         (b, true)
@@ -2597,7 +2706,7 @@ pub fn parse_relative(s: &str, now: DateTime<Utc>, zone: Zone) -> Option<DateTim
 
 /// More written-out date forms, tried after the ISO ones: "1 May 2024", "May 1, 2024 10:00",
 /// "01.05.2024", "01-05-2024 10:00:00".
-const WORD_FORMATS: [&str; 11] = ["%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%b %d, %Y %H:%M:%S", "%b %d, %Y %H:%M", "%b %d %Y %H:%M:%S", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d %B %Y %H:%M", "%B %d, %Y %H:%M"];
+const WORD_FORMATS: [&str; 15] = ["%Y-%m-%d %I:%M:%S %p", "%Y-%m-%d %I:%M %p", "%b %d, %Y %I:%M:%S %p", "%b %d, %Y %I:%M %p", "%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%b %d, %Y %H:%M:%S", "%b %d, %Y %H:%M", "%b %d %Y %H:%M:%S", "%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d %B %Y %H:%M", "%B %d, %Y %H:%M"];
 const WORD_DATES: [&str; 7] = ["%d %b %Y", "%b %d, %Y", "%b %d %Y", "%d %B %Y", "%B %d, %Y", "%d.%m.%Y", "%d-%m-%Y"];
 
 // ---------- world clock ----------
@@ -3031,6 +3140,21 @@ impl CronError {
                 }
             }
             CronError::Reboot => if en { "@reboot runs at start-up, not on a schedule." } else { "@reboot chạy khi khởi động, không theo lịch." }.into(),
+            CronError::Bad(k, t) if backwards(t, *k).is_some() => {
+                let fix = backwards(t, *k).unwrap_or_default();
+                if en {
+                    format!("Field {}: the range \"{t}\" runs backwards. Write {fix} instead.", k.name(true))
+                } else {
+                    format!("Trường {}: khoảng \"{t}\" bị ngược. Hãy viết {fix}.", k.name(false))
+                }
+            }
+            CronError::Unsupported(FieldKind::Dom, t) if t.eq_ignore_ascii_case("L") => {
+                if en {
+                    "Field day of month: \"L\" (last day) is not standard cron. Use 28-31 and let the command check that tomorrow is the 1st: [ \"$(date -d tomorrow +\\%d)\" = 01 ] && …".into()
+                } else {
+                    "Trường ngày trong tháng: \"L\" (ngày cuối tháng) không có trong cron chuẩn. Dùng 28-31 và để lệnh kiểm tra ngày mai là mùng 1: [ \"$(date -d tomorrow +\\%d)\" = 01 ] && …".into()
+                }
+            }
             CronError::Bad(k, t) => {
                 if en {
                     format!("Field {}: \"{t}\" is not valid.", k.name(true))
@@ -3073,6 +3197,8 @@ pub struct Cron {
     pub dom: Field,
     pub mon: Field,
     pub dow: Field,
+    /// What follows the schedule in a pasted crontab line ("" for a bare expression).
+    pub command: String,
 }
 
 fn cron_value(tok: &str, kind: FieldKind) -> Result<u32, CronError> {
@@ -3089,6 +3215,19 @@ fn cron_value(tok: &str, kind: FieldKind) -> Result<u32, CronError> {
         return Err(CronError::Range(kind, v));
     }
     Ok(v)
+}
+
+/// The two ranges that a backwards one stands for: "22-5" hours is "22-23,0-5", "FRI-SUN" is
+/// "5-6,0". None when `part` is not a backwards range.
+fn backwards(part: &str, kind: FieldKind) -> Option<String> {
+    let (a, b) = part.split_once('-')?;
+    let (a, b) = (cron_value(a, kind).ok()?, cron_value(b, kind).ok()?);
+    if a <= b {
+        return None;
+    }
+    let (lo, hi) = (kind.bounds().0, if kind == FieldKind::Dow { 6 } else { kind.bounds().1 });
+    let run = |x: u32, y: u32| if x >= y { x.to_string() } else { format!("{x}-{y}") };
+    Some(format!("{},{}", run(a, hi), run(lo, b)))
 }
 
 fn parse_field(src: &str, kind: FieldKind) -> Result<Field, CronError> {
@@ -3153,10 +3292,37 @@ fn parse_field(src: &str, kind: FieldKind) -> Result<Field, CronError> {
     Ok(Field { src: src.into(), items, bits, star })
 }
 
+/// Splits a pasted crontab line into its schedule and its command ("" when there is none). Only
+/// what cannot be meant as a sixth field is a command, so a mistyped field is still reported.
+fn split_command(line: &str) -> (&str, &str) {
+    let mut starts = Vec::new();
+    let mut prev_space = true;
+    for (i, c) in line.char_indices() {
+        if prev_space && !c.is_whitespace() {
+            starts.push(i);
+        }
+        prev_space = c.is_whitespace();
+    }
+    let n = if line.starts_with('@') { 1 } else { 5 };
+    let Some(&at) = starts.get(n) else { return (line, "") };
+    let word = line[at..].split_whitespace().next().unwrap_or("");
+    let letters = word.chars().any(char::is_alphabetic);
+    // A path, a file name, a variable…; or a word followed by more words ("root /usr/bin/x").
+    let path = letters && (word.contains(['.', '~', '$', '=', '_', '\\', ':']) || word.starts_with('/'));
+    let day = |w: &str| {
+        let up = w.to_ascii_uppercase();
+        WEEKDAYS_EN.iter().any(|d| *d == w || d.to_ascii_uppercase().starts_with(&up) && up.len() >= 3)
+    };
+    let plain = word.len() > 1 && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && word.starts_with(|c: char| c.is_ascii_alphabetic());
+    let words = starts.len() > n + 1 && plain && !word.split('-').all(day);
+    if n == 1 || path || words { (line[..at].trim_end(), &line[at..]) } else { (line, "") }
+}
+
 /// Reads a 5-field (minute hour day month weekday) or 6-field (second first) expression, or a
 /// macro (@hourly, @daily, @weekly, @monthly, @yearly).
 pub fn parse_cron(expr: &str) -> Result<Cron, CronError> {
-    let e = expr.trim();
+    let e = unquote(expr);
+    let (e, command) = split_command(e);
     let e = match e.to_ascii_lowercase().as_str() {
         "" => return Err(CronError::Empty),
         "@yearly" | "@annually" => "0 0 1 1 *",
@@ -3182,6 +3348,7 @@ pub fn parse_cron(expr: &str) -> Result<Cron, CronError> {
         dom: parse_field(rest[2], FieldKind::Dom)?,
         mon: parse_field(rest[3], FieldKind::Month)?,
         dow: parse_field(rest[4], FieldKind::Dow)?,
+        command: command.into(),
     })
 }
 
@@ -3999,7 +4166,8 @@ pub fn nearest_hours(slots: &[MeetSlot], from: u32, to: u32, n: usize) -> Vec<(u
     v.into_iter().take(n).map(|(worst, _, i)| (i, worst as u32)).collect()
 }
 
-/// A run of shared hours in every city: "Hà Nội 14:00–16:00 · London 08:00–10:00".
+/// A run of shared hours in every city: "Hà Nội 14:00–16:00 · London 08:00–10:00"; a city that is
+/// on another date than the first says so ("New York 21:00–22:00 (−1 ngày)").
 pub fn run_text(cities: &[&City], slots: &[MeetSlot], a: usize, b: usize, en: bool) -> String {
     if a >= b || b > slots.len() {
         return String::new();
@@ -4010,7 +4178,11 @@ pub fn run_text(cities: &[&City], slots: &[MeetSlot], a: usize, b: usize, en: bo
         .map(|(i, c)| {
             let s = slots[a].cells[i].local;
             let e = slots[b - 1].cells[i].local + TimeDelta::hours(1);
-            format!("{} {}–{}", if en { c.en } else { c.vi }, s.format("%H:%M"), e.format("%H:%M"))
+            let day = match day_shift(slots[a].cells[0].local.date(), s.date()) {
+                0 => String::new(),
+                n => format!(" ({}{} {})", if n < 0 { '−' } else { '+' }, n.abs(), if en { "day" } else { "ngày" }),
+            };
+            format!("{} {}–{}{day}", if en { c.en } else { c.vi }, s.format("%H:%M"), e.format("%H:%M"))
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -4841,5 +5013,94 @@ mod tests {
         assert_eq!(r[3].1, Some(utc(2023, 11, 14, 22, 13, 20)));
         // Not a bare number: nothing to show.
         assert!(unit_readings("2024-05-01").is_empty() && unit_readings("").is_empty());
+    }
+
+    #[test]
+    fn durations_take_decimals() {
+        assert_eq!(parse_duration("1.5h"), Some(vec![(1, DurUnit::Hour), (1_800_000, DurUnit::Milli)]));
+        assert_eq!(parse_duration("-0.5d"), Some(vec![(0, DurUnit::Day), (-43_200_000, DurUnit::Milli)]));
+        assert_eq!(parse_duration("2.0d"), Some(vec![(2, DurUnit::Day)]));
+        for (s, ms) in [("PT1.5S", 1500), ("PT0,25S", 250), ("P1DT2H3M4.5S", 93_784_500), ("1.5 giờ", 5_400_000), ("0.5w", 302_400_000), ("1.25s 10ms", 1260)] {
+            assert_eq!(parse_span_ms(s), Some((ms, false)), "{s}");
+        }
+        for bad in ["1.5y", "P1.5M", "1.h", "PT.5S", "PT1.2.3S", "PT1.S", "1..5h"] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+        assert_eq!(parse_span_ms(&iso_span(-10_250)), Some((-10_250, false)));
+        assert_eq!(span_words_ms(1500, true), "1 second 500 ms");
+        assert_eq!(span_words_ms(-500, false), "−500 ms");
+        assert_eq!(span_words_ms(60_000, true), "1 minute");
+    }
+
+    #[test]
+    fn pasted_text_loses_its_quotes() {
+        let n = now();
+        let at = utc(2024, 5, 1, 10, 0, 0);
+        for s in ["\"2024-05-01T10:00:00Z\",", "'2024-05-01 10:00'", "[01/May/2024:10:00:00 +0000]", "1714557600,", "\"1714557600\"", "2024-05-01 10:00 AM", "May 1, 2024 10:00 am"] {
+            assert_eq!(parse_instant(s, n, Zone::Utc).map(|x| x.0), Ok(at), "{s}");
+        }
+        assert!(is_bare_number("\"1714557600\",") && unit_readings("1714557600,").len() == 4);
+        assert_eq!(unquote("\""), "\"");
+        assert_eq!(parse_instant("2:30 pm", n, Zone::Utc).map(|x| x.0), Ok(utc(2026, 12, 12, 14, 30, 0)));
+        // 02:30 on the day New York's clocks go forward does not exist.
+        assert_eq!(parse_instant("02:30", utc(2026, 3, 8, 12, 0, 0), ny()), Err("gap"));
+    }
+
+    #[test]
+    fn crontab_lines_keep_their_command() {
+        let cmd = |e: &str| parse_cron(e).map(|c| (c.has_seconds, c.command));
+        assert_eq!(cmd("0 5 * * * /usr/bin/backup.sh --all"), Ok((false, "/usr/bin/backup.sh --all".into())));
+        assert_eq!(cmd("0 5 * * *\troot  /usr/bin/x"), Ok((false, "root  /usr/bin/x".into())));
+        assert_eq!(cmd("*/5 * * * * php artisan schedule:run"), Ok((false, "php artisan schedule:run".into())));
+        assert_eq!(cmd("@daily /opt/x.sh"), Ok((false, "/opt/x.sh".into())));
+        assert_eq!(cmd("\"0 5 * * 1\""), Ok((false, String::new())));
+        assert_eq!(cmd("0 0 12 * * MON-FRI"), Ok((true, String::new())));
+        // A mistyped sixth field is an error, not a command.
+        assert!(matches!(parse_cron("0 0 9 * * MONDAY"), Err(CronError::Bad(FieldKind::Dow, _))));
+        assert_eq!(parse_cron("0 0 9 ? * MON-FRI 2026"), Err(CronError::FieldCount(7)));
+        assert_eq!(parse_cron("0 0 9 * * 8"), Err(CronError::Range(FieldKind::Dow, 8)));
+        assert!(parse_cron("0 5 * * * đi /ở").is_err());
+    }
+
+    #[test]
+    fn backwards_ranges_are_explained() {
+        assert_eq!(backwards("22-5", FieldKind::Hour).as_deref(), Some("22-23,0-5"));
+        assert_eq!(backwards("FRI-SUN", FieldKind::Dow).as_deref(), Some("5-6,0"));
+        assert_eq!(backwards("12-2", FieldKind::Month).as_deref(), Some("12,1-2"));
+        assert_eq!(backwards("1-5", FieldKind::Dow), None);
+        assert_eq!(backwards("x-5", FieldKind::Hour), None);
+        assert!(parse_cron("0 22-5 * * *").unwrap_err().text(true).contains("22-23,0-5"));
+        assert!(parse_cron("0 0 L * *").unwrap_err().text(true).contains("28-31"));
+    }
+
+    #[test]
+    fn cron_at_month_ends_and_leap_years() {
+        // The 31st skips the shorter months.
+        assert_eq!(runs("0 0 31 * *", utc(2027, 1, 31, 0, 0, 0), 3), ["2027-03-31 00:00:00", "2027-05-31 00:00:00", "2027-07-31 00:00:00"]);
+        // 2100 is not a leap year: eight years between two runs.
+        assert_eq!(runs("0 0 29 2 *", utc(2096, 1, 1, 0, 0, 0), 2), ["2096-02-29 00:00:00", "2104-02-29 00:00:00"]);
+        assert_eq!(runs("59 23 28-31 2 *", utc(2028, 2, 1, 0, 0, 0), 3), ["2028-02-28 23:59:00", "2028-02-29 23:59:00", "2029-02-28 23:59:00"]);
+        assert_eq!(runs("* * * * *", utc(2026, 12, 31, 23, 59, 0), 1), ["2027-01-01 00:00:00"]);
+    }
+
+    #[test]
+    fn the_last_day_can_count_as_a_working_day() {
+        let d = |dd| NaiveDate::from_ymd_opt(2026, 12, dd).unwrap();
+        let count = |a, b, incl| {
+            let (a, b) = day_span(a, b, incl);
+            business_days(a, b)
+        };
+        // Monday 14 to Friday 18 December 2026.
+        assert_eq!((count(d(14), d(18), false), count(d(14), d(18), true)), (4, 5));
+        assert_eq!(count(d(18), d(14), true), 5);
+        assert_eq!((count(d(14), d(14), true), count(d(12), d(12), true)), (1, 0));
+    }
+
+    #[test]
+    fn meeting_text_marks_another_day() {
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let c = cities(&["hanoi", "newyork"]);
+        // 09:00 on Monday in Hanoi is 21:00 on Sunday in New York.
+        assert_eq!(run_text(&c, &meeting_slots(&c, mon, 9, 18), 9, 10, true), "Hanoi / Ho Chi Minh City 09:00–10:00 · New York 21:00–22:00 (−1 day)");
     }
 }
