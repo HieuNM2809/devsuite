@@ -1564,7 +1564,54 @@ pub fn snippets(engine: &str) -> Vec<(&'static str, String)> {
     if let Some(s) = sizes {
         v.push(("Kích thước các bảng", s.into()));
     }
+    // Cancelling here only stops waiting: this is how to stop a query on the server. The
+    // placeholders are names, so that sent as they are they stop nothing.
+    let running = match engine {
+        "mysql" | "mariadb" => Some(("SELECT id, user, host, db, command, time AS seconds, state, info\nFROM information_schema.processlist\nWHERE command <> 'Sleep'\nORDER BY time DESC;", "KILL QUERY process_id;")),
+        "postgres" => Some(("SELECT pid, usename, datname, state,\n  EXTRACT(EPOCH FROM now() - query_start)::int AS seconds, query\nFROM pg_stat_activity\nWHERE state <> 'idle' AND pid <> pg_backend_pid()\nORDER BY query_start;", "SELECT pg_cancel_backend(process_id);")),
+        _ => None,
+    };
+    if let Some((list, stop)) = running {
+        v.push(("Truy vấn đang chạy", list.into()));
+        v.push(("Dừng một truy vấn", stop.into()));
+    }
     v
+}
+
+/// Where `needle` is in `text` (char indexes of the starts), left to right without overlaps, for
+/// find and replace in the editor. Every match is as many chars long as `needle`.
+pub fn text_hits(text: &str, needle: &str, case: bool) -> Vec<usize> {
+    let (hay, needle): (Vec<char>, Vec<char>) = (text.chars().collect(), needle.chars().collect());
+    let all = if !case {
+        find_ci(&hay, &needle, false)
+    } else if needle.is_empty() {
+        vec![]
+    } else {
+        hay.windows(needle.len()).enumerate().filter(|(_, w)| *w == needle.as_slice()).map(|(i, _)| i).collect()
+    };
+    let mut end = 0;
+    all.into_iter()
+        .filter(|&i| {
+            let free = i >= end;
+            if free {
+                end = i + needle.len();
+            }
+            free
+        })
+        .collect()
+}
+
+/// `text` with `to` in place of the `len` chars at each of `hits` (as `text_hits` gives them).
+pub fn replace_hits(text: &str, hits: &[usize], len: usize, to: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let (mut out, mut at) = (String::with_capacity(text.len()), 0);
+    for &h in hits.iter().filter(|h| **h + len <= c.len()) {
+        out.extend(&c[at..h]);
+        out.push_str(to);
+        at = h + len;
+    }
+    out.extend(&c[at..]);
+    out
 }
 
 /// Puts `snippet` into `text` at char `at` (replacing chars `at..to`, the selection), on lines
@@ -3811,6 +3858,64 @@ pub fn script_delete(engine: &str, schema: Option<&str>, name: &str, pk: &[Strin
     format!("DELETE FROM {}\n{}\n", qualified(engine, schema, name), key_where(engine, pk))
 }
 
+/// `name` with `suffix`, cut so that it stays within the 63 bytes PostgreSQL keeps of a name (it
+/// would drop the suffix without a word).
+fn name_with(name: &str, suffix: &str) -> String {
+    let mut n = name.to_string();
+    while n.len() + suffix.len() > 63 {
+        n.pop();
+    }
+    n + suffix
+}
+
+/// Copies a table with its rows to `<name>_copy`: `cols` are its columns as (name, extra) of
+/// `/describe`, to leave out those the server computes. Says in a comment what is not copied.
+pub fn script_copy(engine: &str, schema: Option<&str>, name: &str, cols: &[(String, String)]) -> String {
+    let from = qualified(engine, schema, name);
+    let to = qualified(engine, schema, &name_with(name, "_copy"));
+    let has = |extra: &str, words: &[&str]| extra.to_uppercase().split_whitespace().any(|w| words.contains(&w));
+    if engine.starts_with("postgres") {
+        let note = crate::i18n::t("Không sao chép khoá ngoại và trigger. Cột serial dùng chung bộ đếm với bảng gốc, cột identity đếm lại từ đầu");
+        let over = if cols.iter().any(|c| has(&c.1, &["ALWAYS"])) { " OVERRIDING SYSTEM VALUE" } else { "" };
+        format!("-- {note}\nCREATE TABLE {to} (LIKE {from} INCLUDING ALL);\nINSERT INTO {to}{over}\nSELECT * FROM {from};\n")
+    } else if bs_escapes(engine) {
+        let note = crate::i18n::t("Không sao chép khoá ngoại và trigger");
+        // MySQL refuses values for its generated columns ("DEFAULT_GENERATED" is only a default).
+        let computed = |c: &&(String, String)| has(&c.1, &["VIRTUAL", "STORED", "PERSISTENT"]);
+        let (names, list) = if cols.iter().any(|c| computed(&c)) {
+            let l = cols.iter().filter(|c| !computed(c)).map(|c| ident(engine, &c.0)).collect::<Vec<_>>().join(", ");
+            (format!(" ({l})"), l)
+        } else {
+            (String::new(), "*".to_string())
+        };
+        format!("-- {note}\nCREATE TABLE {to} LIKE {from};\nINSERT INTO {to}{names}\nSELECT {list} FROM {from};\n")
+    } else {
+        let note = crate::i18n::t("Chỉ sao chép cột và dữ liệu: không có khoá, index, giá trị mặc định và trigger");
+        format!("-- {note}\nCREATE TABLE {to} AS\nSELECT * FROM {from};\n")
+    }
+}
+
+/// Renames a table to `<name>_new` (to be changed in the editor).
+pub fn script_rename(engine: &str, schema: Option<&str>, name: &str) -> String {
+    let (from, to) = (qualified(engine, schema, name), name_with(name, "_new"));
+    if bs_escapes(engine) {
+        format!("RENAME TABLE {from} TO {};\n", qualified(engine, schema, &to))
+    } else {
+        // The new name takes no schema here: the table stays in its own.
+        format!("ALTER TABLE {from} RENAME TO {};\n", ident(engine, &to))
+    }
+}
+
+/// Removes every row of a table (SQLite has no TRUNCATE).
+pub fn script_empty(engine: &str, schema: Option<&str>, name: &str) -> String {
+    let t = qualified(engine, schema, name);
+    if engine == "sqlite" { format!("DELETE FROM {t};\n") } else { format!("TRUNCATE TABLE {t};\n") }
+}
+
+pub fn script_drop(engine: &str, schema: Option<&str>, name: &str) -> String {
+    format!("DROP TABLE {};\n", qualified(engine, schema, name))
+}
+
 /// `CREATE [UNIQUE] INDEX` for an index of Strata's `/describe` (`{name, columns, unique,
 /// primary, definition}`); a primary key as `ALTER TABLE … ADD PRIMARY KEY`. PostgreSQL's own
 /// definition is used when Strata has it.
@@ -4993,6 +5098,60 @@ mod tests {
         assert_eq!(script_insert("mysql", None, "t", &[]), "INSERT INTO `t`\nVALUES ();\n");
         assert_eq!(script_ddl("  CREATE TABLE t (a int);; \n"), "CREATE TABLE t (a int);\n");
         assert_eq!(script_ddl("  "), "");
+    }
+
+    #[test]
+    fn table_scripts() {
+        let plain = vec![("id".to_string(), "auto_increment".to_string()), ("at".to_string(), "DEFAULT_GENERATED".to_string())];
+        let s = script_copy("mysql", None, "kh", &plain);
+        assert!(s.ends_with("\nCREATE TABLE `kh_copy` LIKE `kh`;\nINSERT INTO `kh_copy`\nSELECT * FROM `kh`;\n"), "{s}");
+        assert!(s.starts_with("-- "));
+        assert_eq!(statements(&s, "mysql").len(), 2);
+        assert!(is_write(&s, "mysql") && dangers(&s, "mysql").is_empty());
+        let s = script_copy("mysql", None, "kh", &[("id".into(), String::new()), ("sum".into(), "STORED GENERATED".into())]);
+        assert!(s.ends_with("INSERT INTO `kh_copy` (`id`)\nSELECT `id` FROM `kh`;\n"), "{s}");
+        let s = script_copy("postgres", Some("app"), "kh", &[("id".into(), "GENERATED ALWAYS AS IDENTITY".into())]);
+        assert!(s.ends_with("CREATE TABLE \"app\".\"kh_copy\" (LIKE \"app\".\"kh\" INCLUDING ALL);\nINSERT INTO \"app\".\"kh_copy\" OVERRIDING SYSTEM VALUE\nSELECT * FROM \"app\".\"kh\";\n"), "{s}");
+        assert!(script_copy("sqlite", None, "kh", &[]).ends_with("CREATE TABLE \"kh_copy\" AS\nSELECT * FROM \"kh\";\n"));
+        assert_eq!(script_rename("mysql", None, "kh"), "RENAME TABLE `kh` TO `kh_new`;\n");
+        assert_eq!(script_rename("postgres", Some("app"), "kh"), "ALTER TABLE \"app\".\"kh\" RENAME TO \"kh_new\";\n");
+        assert_eq!(script_empty("postgres", None, "kh"), "TRUNCATE TABLE \"kh\";\n");
+        // Running any of them asks first.
+        for e in ["mysql", "postgres", "sqlite"] {
+            assert!(is_write(&script_rename(e, None, "a`\"b"), e), "{e}");
+            assert_eq!(dangers(&script_empty(e, None, "a`\"b"), e).len(), 1, "{e}");
+            assert_eq!(dangers(&script_drop(e, None, "a`\"b"), e).len(), 1, "{e}");
+        }
+        // A long name keeps its suffix and is cut between characters.
+        let long = name_with(&"ế".repeat(30), "_copy");
+        assert!(long.ends_with("ế_copy") && long.len() <= 63);
+    }
+
+    #[test]
+    fn running_query_snippets() {
+        for e in ["mysql", "postgres"] {
+            let v = snippets(e);
+            let of = |label: &str| v.iter().find(|s| s.0 == label).map(|s| s.1.clone()).unwrap();
+            assert!(!is_write(&of("Truy vấn đang chạy"), e), "{e}");
+            // Stopping one is held on production.
+            assert!(is_write(&of("Dừng một truy vấn"), e), "{e}");
+        }
+        assert!(snippets("sqlite").iter().all(|s| s.0 != "Dừng một truy vấn"));
+    }
+
+    #[test]
+    fn find_and_replace() {
+        assert_eq!(text_hits("SELECT Tên, tên FROM t", "TÊN", false), vec![7, 12]);
+        assert_eq!(text_hits("SELECT Tên, tên FROM t", "tên", true), vec![12]);
+        // No overlaps, and nothing for an empty search.
+        assert_eq!(text_hits("aaaaa", "aa", false), vec![0, 2]);
+        assert_eq!(text_hits("aaaaa", "aa", true), vec![0, 2]);
+        assert!(text_hits("abc", "", true).is_empty() && text_hits("abc", "", false).is_empty());
+        assert!(text_hits("a", "abc", true).is_empty());
+        assert_eq!(replace_hits("ế x ế", &[0, 4], 1, "yy"), "yy x yy");
+        assert_eq!(replace_hits("abcabc", &[3], 3, ""), "abc");
+        // A stale position past the end is left out.
+        assert_eq!(replace_hits("ab", &[1], 5, "x"), "ab");
     }
 
     #[test]
