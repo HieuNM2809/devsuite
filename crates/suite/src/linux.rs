@@ -152,6 +152,17 @@ struct SaveReq {
     group: String,
 }
 
+/// Sets the login kind. The stored secret belongs to the old kind and is dropped when that
+/// changes: a key's passphrase must never go to the server as the login password.
+fn set_auth(h: &mut Host, auth: &str) {
+    // Like `connect`, anything but "key" (an old file without the field) is a password login.
+    let kind = |a: &str| if a == "key" { "key" } else { "password" };
+    if kind(&h.auth) != kind(auth) {
+        h.secret.clear();
+    }
+    h.auth = kind(auth).into();
+}
+
 async fn save_host(State(st): State<AppState>, Json(r): Json<SaveReq>) -> Response {
     if r.host.trim().is_empty() || r.user.trim().is_empty() {
         return err(StatusCode::BAD_REQUEST, "host and user are required");
@@ -172,7 +183,7 @@ async fn save_host(State(st): State<AppState>, Json(r): Json<SaveReq>) -> Respon
     h.host = r.host.trim().into();
     h.port = r.port;
     h.user = r.user.trim().into();
-    h.auth = if r.auth == "key" { "key".into() } else { "password".into() };
+    set_auth(&mut h, &r.auth);
     h.key_path = r.key_path.trim().into();
     h.group = r.group.trim().into();
     if let Some(s) = r.secret {
@@ -392,10 +403,17 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
     Ok(Arc::new(session))
 }
 
-/// A key path as users type it: `~/.ssh/id_ed25519` (or `~\.ssh\…`) is under the home folder.
+/// A key path as users type it: `~/.ssh/id_ed25519` (or `~\.ssh\…`, or `%USERPROFILE%\.ssh\…` as
+/// the form suggests) is under the home folder.
 fn expand_home(p: &str) -> PathBuf {
     let p = p.trim().trim_matches('"');
-    let rest = if p == "~" { Some("") } else { p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) };
+    const PROFILE: &str = "%USERPROFILE%";
+    let after = match p.get(..PROFILE.len()) {
+        Some(v) if v.eq_ignore_ascii_case(PROFILE) => Some(&p[PROFILE.len()..]),
+        _ => p.strip_prefix('~'),
+    };
+    // Only a whole first component: "~user/k" is another folder.
+    let rest = after.and_then(|r| if r.is_empty() { Some(r) } else { r.strip_prefix(['/', '\\']) });
     match (rest, dirs::home_dir()) {
         (Some(r), Some(h)) if r.is_empty() => h,
         (Some(r), Some(h)) => h.join(r),
@@ -479,7 +497,8 @@ pub struct ExecOut {
     code: Option<u32>,
     stdout: String,
     stderr: String,
-    /// The output passed [`MAX_STDOUT`] and was cut there.
+    /// The output is not complete: it passed [`MAX_STDOUT`], or was still coming
+    /// [`AFTER_EXIT_TOTAL`] after the command exited.
     truncated: bool,
 }
 
@@ -498,52 +517,120 @@ async fn run(mut ch: russh::Channel<russh::client::Msg>, cmd: &str, stdin: Optio
     // Always end stdin: a command that reads it (`cat`, a prompt) gets EOF instead of hanging
     // until the timeout.
     ch.eof().await.map_err(|e| e.to_string())?;
-    let (mut out, mut errb, mut code, mut truncated) = (Vec::new(), Vec::new(), None, false);
-    let (mut ended, mut rejected) = (false, false);
-    let read = async {
-        while let Some(msg) = ch.wait().await {
-            match msg {
-                russh::ChannelMsg::Data { data } => {
-                    if !push_capped(&mut out, &data, MAX_STDOUT) {
-                        truncated = true;
-                        break;
-                    }
-                }
-                russh::ChannelMsg::ExtendedData { data, .. } => {
-                    push_capped(&mut errb, &data, MAX_STDERR);
-                }
-                russh::ChannelMsg::ExitStatus { exit_status } => {
-                    code = Some(exit_status);
-                    ended = true;
-                }
-                russh::ChannelMsg::ExitSignal { .. } | russh::ChannelMsg::Eof | russh::ChannelMsg::Close => ended = true,
-                // The server refuses to run commands (SFTP-only account…) and may keep the
-                // channel open: waiting would only end at the timeout.
-                russh::ChannelMsg::Failure => {
-                    rejected = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
-    };
-    let timed_out = tokio::time::timeout(timeout, read).await.is_err();
-    if timed_out || truncated || rejected {
+    let got = collect(&mut ch, timeout, AFTER_EXIT_IDLE, AFTER_EXIT_TOTAL).await;
+    if got.end != End::Closed {
         // The command may still be running and writing: close its channel instead of leaving it
         // open (and stalled) on the shared connection.
         let _ = ch.close().await;
     }
-    if timed_out {
-        return Err(format!("Lệnh chạy quá {} giây", timeout.as_secs()));
-    }
-    if rejected {
-        return Err("Server từ chối chạy lệnh".into());
-    }
-    if !ended && !truncated {
+    match got.end {
+        End::TimedOut => return Err(format!("Lệnh chạy quá {} giây", timeout.as_secs())),
+        End::Rejected => return Err("Server từ chối chạy lệnh".into()),
         // The connection dropped: partial output must not pass for the command's full result.
-        return Err("Mất kết nối SSH khi lệnh đang chạy: không rõ lệnh đã chạy xong hay chưa".into());
+        End::Closed if !got.ended => return Err("Mất kết nối SSH khi lệnh đang chạy: không rõ lệnh đã chạy xong hay chưa".into()),
+        _ => {}
     }
-    Ok(ExecOut { code, stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&errb).into_owned(), truncated })
+    Ok(ExecOut {
+        code: got.code,
+        stdout: String::from_utf8_lossy(&got.out).into_owned(),
+        stderr: String::from_utf8_lossy(&got.err).into_owned(),
+        truncated: got.truncated,
+    })
+}
+
+/// Once the command has exited, its channel is read on until it stays quiet this long…
+const AFTER_EXIT_IDLE: Duration = Duration::from_secs(2);
+/// …and at most this long: a background job may hold the output open, or write to it, for ever.
+const AFTER_EXIT_TOTAL: Duration = Duration::from_secs(10);
+
+/// Where [`collect`] reads from: an SSH channel, or a queue in the tests.
+trait Messages: Send {
+    fn next(&mut self) -> impl std::future::Future<Output = Option<russh::ChannelMsg>> + Send;
+}
+impl Messages for russh::Channel<russh::client::Msg> {
+    fn next(&mut self) -> impl std::future::Future<Output = Option<russh::ChannelMsg>> + Send {
+        self.wait()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum End {
+    /// The channel has no more messages.
+    Closed,
+    /// The command exited, but something it started still holds the channel open.
+    LeftOpen,
+    /// The output passed [`MAX_STDOUT`].
+    Full,
+    /// The command did not exit in time.
+    TimedOut,
+    /// The server refuses to run commands.
+    Rejected,
+}
+
+struct Collected {
+    out: Vec<u8>,
+    err: Vec<u8>,
+    code: Option<u32>,
+    /// Some sign that the command ended was seen (exit status or signal, EOF, close).
+    ended: bool,
+    truncated: bool,
+    end: End,
+}
+
+/// Reads a command's output until its channel closes. `timeout` is for the command itself: after
+/// its exit only a background job (`nohup ./app &`) can still hold the channel open, and waiting
+/// for that job used to end as "timed out", without the exit code and the output.
+async fn collect<M: Messages>(src: &mut M, timeout: Duration, idle: Duration, total: Duration) -> Collected {
+    use tokio::time::Instant;
+    let mut c = Collected { out: Vec::new(), err: Vec::new(), code: None, ended: false, truncated: false, end: End::Closed };
+    let mut limit = Instant::now() + timeout;
+    // When reading ends for good, once the command has exited.
+    let mut last_call: Option<Instant> = None;
+    loop {
+        let msg = match tokio::time::timeout_at(limit, src.next()).await {
+            Ok(Some(m)) => m,
+            Ok(None) => break,
+            Err(_) => {
+                c.end = if last_call.is_some() { End::LeftOpen } else { End::TimedOut };
+                // Output was still coming when reading stopped: say that it is not all.
+                c.truncated |= last_call.is_some_and(|t| limit >= t);
+                break;
+            }
+        };
+        match msg {
+            russh::ChannelMsg::Data { data } => {
+                if !push_capped(&mut c.out, &data, MAX_STDOUT) {
+                    c.truncated = true;
+                    c.end = End::Full;
+                    break;
+                }
+            }
+            russh::ChannelMsg::ExtendedData { data, .. } => {
+                push_capped(&mut c.err, &data, MAX_STDERR);
+            }
+            russh::ChannelMsg::ExitStatus { exit_status } => {
+                c.code = Some(exit_status);
+                c.ended = true;
+                last_call.get_or_insert(Instant::now() + total);
+            }
+            russh::ChannelMsg::ExitSignal { .. } => {
+                c.ended = true;
+                last_call.get_or_insert(Instant::now() + total);
+            }
+            russh::ChannelMsg::Eof | russh::ChannelMsg::Close => c.ended = true,
+            // The server refuses to run commands (SFTP-only account…) and may keep the
+            // channel open: waiting would only end at the timeout.
+            russh::ChannelMsg::Failure => {
+                c.end = End::Rejected;
+                break;
+            }
+            _ => {}
+        }
+        if let Some(t) = last_call {
+            limit = t.min(Instant::now() + idle);
+        }
+    }
+    c
 }
 
 /// The command line run for `/linux/exec`. With sudo the command runs in `sh -c`, its stdin
@@ -604,6 +691,8 @@ async fn test_host(State(st): State<AppState>, Json(r): Json<IdReq>) -> Response
 // ================================================================== overview
 
 /// One round trip: every section is printed between markers and parsed here.
+/// df: tried again without -x (BusyBox) only when it printed nothing. It also exits 1 after a full
+/// table when a single mount cannot be read, and a second table would list every disk twice.
 const OVERVIEW_SCRIPT: &str = r#"export LC_ALL=C
 s() { echo "@@@$1"; }
 s host; hostname
@@ -617,7 +706,7 @@ s stat1; head -1 /proc/stat
 sleep 0.4
 s stat2; head -1 /proc/stat
 s mem; cat /proc/meminfo
-s df; { df -PTk -x tmpfs -x devtmpfs -x squashfs 2>/dev/null || df -PTk 2>/dev/null; } | awk 'NR==1 || ($2!="tmpfs" && $2!="devtmpfs" && $2!="squashfs" && $7 !~ /^\/etc\//)'
+s df; d=$(df -PTk -x tmpfs -x devtmpfs -x squashfs 2>/dev/null); [ -n "$d" ] || d=$(df -PTk 2>/dev/null); printf '%s\n' "$d" | awk 'NR==1 || ($2!="tmpfs" && $2!="devtmpfs" && $2!="squashfs" && $7 !~ /^\/etc\//)'
 s ps; { ps -eo pid,user,pcpu,pmem,rss,etime,comm --sort=-pcpu 2>/dev/null || ps 2>/dev/null; } | head -n 31
 s svc; systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null
 s net; ip -brief addr 2>/dev/null || ip -o -4 addr 2>/dev/null | awk '{print $2, "UP", $4}'
@@ -1100,6 +1189,89 @@ mod tests {
         // Only a leading "~/" is the home folder.
         assert_eq!(super::expand_home("/opt/~/k"), std::path::PathBuf::from("/opt/~/k"));
         assert_eq!(super::expand_home("~user/k"), std::path::PathBuf::from("~user/k"));
+        // The path the form suggests.
+        assert_eq!(super::expand_home("%USERPROFILE%\\.ssh\\id_ed25519"), home.join(".ssh\\id_ed25519"));
+        assert_eq!(super::expand_home("%UserProfile%/.ssh/k"), home.join(".ssh/k"));
+        assert_eq!(super::expand_home("%userprofile%"), home);
+        assert_eq!(super::expand_home("%USERPROFILE%x\\k"), std::path::PathBuf::from("%USERPROFILE%x\\k"));
+        // Not cut inside a character.
+        assert_eq!(super::expand_home("%USERPROFILEế"), std::path::PathBuf::from("%USERPROFILEế"));
+    }
+
+    #[test]
+    fn a_secret_is_never_kept_for_another_login_kind() {
+        let host = |auth: &str| super::Host { auth: auth.into(), secret: "00".into(), ..Default::default() };
+        let after = |from: &str, to: &str| {
+            let mut h = host(from);
+            super::set_auth(&mut h, to);
+            (h.auth, h.secret)
+        };
+        // A passphrase would be sent to the server as the password.
+        assert_eq!(after("key", "password"), ("password".into(), String::new()));
+        assert_eq!(after("key", ""), ("password".into(), String::new()));
+        assert_eq!(after("password", "key"), ("key".into(), String::new()));
+        assert_eq!(after("", "key"), ("key".into(), String::new()));
+        // Same kind: an empty secret field means "keep".
+        assert_eq!(after("key", "key"), ("key".into(), "00".into()));
+        assert_eq!(after("password", "password"), ("password".into(), "00".into()));
+        assert_eq!(after("", "password"), ("password".into(), "00".into()));
+    }
+
+    type Queue = tokio::sync::mpsc::UnboundedReceiver<russh::ChannelMsg>;
+    impl super::Messages for Queue {
+        fn next(&mut self) -> impl std::future::Future<Output = Option<russh::ChannelMsg>> + Send {
+            self.recv()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_background_job_does_not_hide_the_result() {
+        use super::{collect, End};
+        use russh::ChannelMsg as M;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let data = |t: &str| M::Data { data: t.as_bytes().to_vec().into() };
+
+        // `nohup ./app & echo started`: exit status, late output, and the channel stays open.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for m in [data("star"), M::ExitStatus { exit_status: 3 }, data("ted\n")] {
+            tx.send(m).unwrap();
+        }
+        let c = collect(&mut rx, Duration::from_secs(600), ms(50), Duration::from_secs(60)).await;
+        assert_eq!((c.end, c.code, c.out.as_slice(), c.truncated), (End::LeftOpen, Some(3), &b"started\n"[..], false));
+
+        // The job goes on writing: reading stops at the total limit and the output is marked cut.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(M::ExitStatus { exit_status: 0 }).unwrap();
+        let job = tokio::spawn(async move {
+            while tx.send(M::Data { data: b"x".to_vec().into() }).is_ok() {
+                tokio::time::sleep(ms(5)).await;
+            }
+        });
+        let c = collect(&mut rx, Duration::from_secs(600), Duration::from_secs(30), ms(100)).await;
+        assert_eq!((c.end, c.code, c.truncated), (End::LeftOpen, Some(0), true));
+        assert!(!c.out.is_empty());
+        drop(rx);
+        job.await.unwrap();
+
+        // No exit: the command itself is too slow.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(data("a")).unwrap();
+        assert_eq!(collect(&mut rx, ms(50), ms(10), ms(20)).await.end, End::TimedOut);
+
+        // An ordinary end, and a connection lost half way.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for m in [data("a"), M::Eof, M::ExitStatus { exit_status: 0 }, M::Close] {
+            tx.send(m).unwrap();
+        }
+        drop(tx);
+        let c = collect(&mut rx, Duration::from_secs(60), Duration::from_secs(60), Duration::from_secs(60)).await;
+        assert_eq!((c.end, c.ended, c.code, c.truncated), (End::Closed, true, Some(0), false));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(data("a")).unwrap();
+        drop(tx);
+        let c = collect(&mut rx, Duration::from_secs(60), Duration::from_secs(60), Duration::from_secs(60)).await;
+        assert_eq!((c.end, c.ended), (End::Closed, false));
     }
 
     #[test]

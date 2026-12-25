@@ -93,12 +93,12 @@ mod imp {
         }
     }
 
-    /// Forgets an Arke window the user closed (its close button) or that crashed.
+    /// Forgets an Arke window the user closed (its close button) or that crashed. The process is
+    /// left alone: it may still be finishing a copy, saving its settings or showing another
+    /// window. One that stays behind without a window is dealt with by the next start.
     fn forget_dead(g: &mut Option<Docked>) {
         if g.as_ref().is_some_and(|d| unsafe { IsWindow(d.hwnd as HWND) } == 0) {
-            if let Some(mut c) = g.take().and_then(|d| d.child) {
-                let _ = c.kill();
-            }
+            *g = None;
         }
     }
     /// Arke pop-ups (dialogs, update notices) already brought over the docked area: moved once, so
@@ -276,11 +276,14 @@ mod imp {
                 PostMessageW(h, WM_CLOSE, 0, 0);
             }
         }
-        if !keep_open {
-            if let Some(mut c) = d.child {
-                std::thread::sleep(Duration::from_millis(400));
-                if matches!(c.try_wait(), Ok(None)) {
-                    let _ = c.kill();
+        if !keep_open && d.child.is_some() {
+            // Never ended by force: Arke may be finishing a copy, or asking the user something
+            // before it closes. When its window is still there, show it so that can be answered.
+            std::thread::sleep(Duration::from_millis(400));
+            unsafe {
+                let h = d.hwnd as HWND;
+                if IsWindow(h) != 0 {
+                    ShowWindowAsync(h, SW_SHOW);
                 }
             }
         }
