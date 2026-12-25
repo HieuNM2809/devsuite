@@ -82,6 +82,9 @@ enum ResTab {
     Diff,
 }
 
+/// Bulk edit while it is open: (table id, text, the rows when it was opened).
+type Bulk = Option<(String, String, Vec<Value>)>;
+
 /// One assertion result: (label, passed, actual value).
 type TestResult = (String, bool, String);
 
@@ -102,10 +105,13 @@ struct Tab {
     /// The Import cURL dialog text while it is open.
     curl_paste: Option<String>,
     /// Bulk edit open for this key/value table ("params", "headers", …).
-    bulk: Option<(String, String)>,
+    bulk: Bulk,
     /// Share of the height given to the request editor.
     split: f32,
     token_req: Option<Pending>,
+    /// The request as it was when sent: its answer, tests and history belong to it, not to what
+    /// has been typed since.
+    sent: Option<Value>,
     /// The request as built when last sent, for the console.
     spec: Option<Value>,
     /// The response before the current one, for the diff.
@@ -171,6 +177,7 @@ impl Tab {
             bulk: None,
             split: 0.42,
             token_req: None,
+            sent: None,
             spec: None,
             prev: None,
             diff_with: 0,
@@ -209,6 +216,7 @@ impl Tab {
         }
         self.sending = None;
         self.sent_at = None;
+        self.sent = None;
         self.spec = None;
     }
 }
@@ -260,6 +268,11 @@ struct Runner {
 impl Runner {
     fn new(title: String, queue: Vec<(Option<String>, Value)>, delay: u64) -> Self {
         Self { title, queue, next: 0, pending: None, rows: vec![], stop: false, started: std::time::Instant::now(), elapsed: 0, delay, wait_until: None }
+    }
+
+    /// Requests are left to send, or one is on its way.
+    fn unfinished(&self) -> bool {
+        self.busy() || (!self.stop && self.next < self.queue.len())
     }
 
     /// A request on its way or a pause before the next one: the run is still going.
@@ -337,6 +350,8 @@ pub struct Api {
     run_failed_only: bool,
     /// Why the workspace could not be loaded (shown with Retry instead of a spinner).
     load_err: Option<String>,
+    /// The status line about it.
+    load_msg: Option<String>,
     /// A save asked for while another was on its way: sent once that one is back, so two
     /// writes of the whole workspace never race (an older one landing last would undo the newer).
     save_again: bool,
@@ -358,8 +373,21 @@ pub struct Api {
     save_quiet: bool,
     /// The status line a failed save left, taken away by the next save that works.
     save_msg: Option<String>,
+    /// Requests put into the workspace here by the save on its way: taken out again when it fails,
+    /// so a later save does not write edits discarded meanwhile.
+    flight: Vec<NodeWrite>,
+    /// The same for the save waiting behind it (`save_again`).
+    queued: Vec<NodeWrite>,
+    /// What "Try again" writes after a failed save: (tab uid, folder of a new request).
+    retry: Vec<(u64, Option<String>)>,
+    /// The save on its way carries edits of the environment editor.
+    env_writing: bool,
+    /// "Save" in the close question: these tabs close when the save has worked.
+    close_saved: Vec<u64>,
+    /// The last save failed and can be tried again (not a read-only workspace).
+    save_retry: bool,
     /// Bulk edit of the environment editor: (table id, text), as `Tab::bulk`.
-    env_bulk: Option<(String, String)>,
+    env_bulk: Bulk,
     /// Open tabs kept for the next start.
     keep: KeepTabs,
     /// In a pane too narrow for both (see SPLIT_MIN): the collection list is on screen, not the content.
@@ -377,6 +405,9 @@ struct KeepTabs {
     ready: bool,
     checked: Option<std::time::Instant>,
     written: String,
+    /// Saved requests that were open but cannot be shown while the workspace is not loaded: they
+    /// stay in the file and open once it is.
+    waiting: Vec<Value>,
 }
 
 
@@ -481,6 +512,7 @@ impl Api {
             hist_days: HistDays::default(),
             run_failed_only: false,
             load_err: None,
+            load_msg: None,
             save_again: false,
             modal_tab: None,
             focus_popup: None,
@@ -490,6 +522,12 @@ impl Api {
             captured: false,
             save_quiet: false,
             save_msg: None,
+            flight: vec![],
+            queued: vec![],
+            retry: vec![],
+            env_writing: false,
+            close_saved: vec![],
+            save_retry: false,
             env_bulk: None,
             keep: KeepTabs::default(),
             list_open: false,
@@ -505,17 +543,19 @@ impl Api {
 
     /// Shows an environment ("" = globals) in the editor.
     fn edit_env(&mut self, id: String) {
+        self.env_bulk = None;
         self.env_edit = Some(id);
         self.list_open = false;
     }
 
     /// Brings back the tabs open when DevSuite was last closed, before any tab opened since.
     fn restore_tabs(&mut self, ctx: &egui::Context) {
+        let cols = self.state.as_ref().map(|s| s["collections"].clone()).unwrap_or(Value::Null);
         if std::mem::replace(&mut self.keep.ready, true) {
+            self.join_workspace(cols.as_array().map(Vec::as_slice).unwrap_or(&[]));
             return;
         }
         let kept = crate::apix::load_tabs();
-        let cols = self.state.as_ref().map(|s| s["collections"].clone()).unwrap_or(Value::Null);
         let (back, active) = tabs_from_kept(&kept, cols.as_array().map(Vec::as_slice).unwrap_or(&[]));
         if back.is_empty() {
             return;
@@ -533,11 +573,60 @@ impl Api {
         ctx.request_repaint();
     }
 
+    /// The workspace did not load: requests with edits still come back (they are whole in the
+    /// file); the others wait for a Retry that works.
+    fn restore_drafts(&mut self) {
+        if std::mem::replace(&mut self.keep.ready, true) {
+            return;
+        }
+        let (drafts, active, waiting) = drafts_from_kept(&crate::apix::load_tabs());
+        self.keep.waiting = waiting;
+        if drafts.is_empty() {
+            return;
+        }
+        let fresh = std::mem::take(&mut self.tabs);
+        self.active = if fresh.is_empty() { active } else { drafts.len() + self.active.min(fresh.len() - 1) };
+        self.tabs = drafts.into_iter().map(|(id, req, dirty)| {
+            let mut t = Tab::new(id, req);
+            t.dirty = dirty;
+            t
+        }).collect();
+        self.tabs.extend(fresh);
+    }
+
+    /// The workspace loaded after drafts were already back: they meet their saved requests again,
+    /// and the tabs that waited for it open behind them.
+    fn join_workspace(&mut self, cols: &[Value]) {
+        for t in self.tabs.iter_mut().filter(|t| t.id.is_some()) {
+            match t.id.as_deref().and_then(|id| find_node(cols, id)) {
+                Some(n) => refill_masked(&mut t.req, n),
+                None => {
+                    t.id = None;
+                    t.dirty = true;
+                    if let Some(o) = t.req.as_object_mut() {
+                        o.remove("id");
+                    }
+                }
+            }
+        }
+        let waiting = std::mem::take(&mut self.keep.waiting);
+        let (back, _) = tabs_from_kept(&json!({ "tabs": waiting }), cols);
+        for (id, req, dirty) in back {
+            if self.tabs.iter().any(|t| t.id == id) {
+                continue;
+            }
+            let mut t = Tab::new(id, req);
+            t.dirty = dirty;
+            self.tabs.push(t);
+        }
+    }
+
     /// Writes the open tabs when they changed, at most about once a second (there is no hook for
     /// the app closing). Secrets are masked, as in the history.
     fn keep_tabs(&mut self, ctx: &egui::Context) {
         const EVERY: std::time::Duration = std::time::Duration::from_millis(1200);
-        if !self.keep.ready || self.no_save {
+        // While a save is on its way its tabs look saved: the file keeps their edits until it is.
+        if !self.keep.ready || self.no_save || self.save.is_some() {
             return;
         }
         // Something is being typed or clicked in this very frame: look again a little later.
@@ -549,11 +638,21 @@ impl Api {
             return;
         }
         self.keep.checked = Some(now);
-        let text = tabs_to_keep(&self.tabs, self.active).to_string();
+        let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
+        if let Some(a) = keep["tabs"].as_array_mut() {
+            a.extend(self.keep.waiting.iter().cloned());
+        }
+        let text = keep.to_string();
         if text != self.keep.written {
             crate::apix::save_tabs(&text);
             self.keep.written = text;
         }
+    }
+
+    /// Something is on its way that only `poll` moves on.
+    fn work_pending(&self) -> bool {
+        self.save.is_some() || self.captured || self.runner.as_ref().is_some_and(Runner::unfinished) || self.tabs.iter().any(|t| t.sending.is_some() || t.token_req.is_some())
     }
 
     /// Asks Relay for the workspace again after a failed load.
@@ -573,14 +672,19 @@ impl Api {
                 }
                 Err(e) => {
                     self.load_err = Some(e.clone());
+                    self.restore_drafts();
                     let e = relay_problem(&e).0;
-                    self.status = Some((tf(format!("Không tải được workspace Relay: {e}")), true));
+                    let m = tf(format!("Không tải được workspace Relay: {e}"));
+                    self.load_msg = Some(m.clone());
+                    self.status = Some((m, true));
                 }
             }
         }
         if let Some(r) = self.save.as_ref().and_then(Pending::poll) {
             self.save = None;
             let quiet = std::mem::take(&mut self.save_quiet);
+            self.save_retry = r.is_err();
+            let saved = r.as_ref().is_ok_and(|v| v["readOnly"].as_bool() != Some(true));
             let failed = match r {
                 Ok(v) if v["readOnly"].as_bool() == Some(true) => Some(tr("Workspace Relay của bạn chỉ đọc: chưa lưu").to_string()).filter(|_| !quiet),
                 Ok(_) => {
@@ -603,6 +707,41 @@ impl Api {
                 self.save_msg = Some(m.clone());
                 self.status = Some((m, true));
             }
+            if saved {
+                self.flight.clear();
+                self.retry.clear();
+                if !self.save_again {
+                    self.env_writing = false;
+                }
+                // Tabs saved again meanwhile wait for that save.
+                let (tabs, queued) = (&self.tabs, &self.queued);
+                let (wait, done): (Vec<u64>, Vec<u64>) = std::mem::take(&mut self.close_saved).into_iter().partition(|u| queued.iter().any(|w| w.uid == *u));
+                let close: Vec<u64> = done.into_iter().filter(|u| tabs.iter().any(|t| t.uid == *u && !t.dirty)).collect();
+                self.close_saved = wait;
+                self.close_tabs(&close);
+            } else if !self.save_again {
+                // Not written: these edits exist only in their tabs, which stay open. (With a save
+                // waiting, that one carries them and decides.)
+                self.close_saved.clear();
+                self.state_dirty |= std::mem::take(&mut self.env_writing);
+                let undone = std::mem::take(&mut self.flight);
+                if let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) {
+                    undo_writes(cols, &undone);
+                }
+                for w in undone {
+                    for t in self.tabs.iter_mut().filter(|t| t.id.as_deref() == Some(w.id.as_str())) {
+                        t.dirty = true;
+                        if w.before.is_none() {
+                            t.id = None;
+                            if let Some(o) = t.req.as_object_mut() {
+                                o.remove("id");
+                            }
+                        }
+                    }
+                    self.retry.retain(|x| x.0 != w.uid);
+                    self.retry.push((w.uid, w.parent));
+                }
+            }
             // Changes made while that save was on its way: write the workspace as it is now.
             if std::mem::take(&mut self.save_again) {
                 self.save_state(ctx);
@@ -613,11 +752,12 @@ impl Api {
                 t.sending = None;
                 t.sent_at = None;
                 t.stop = None;
+                let sent = t.sent.take().unwrap_or_else(|| t.req.clone());
                 let (st, ms) = match &r {
                     Ok(v) => (v["status"].to_string(), v["ms"].as_u64().unwrap_or(0)),
                     Err(_) => ("Error".to_string(), 0),
                 };
-                crate::apix::push_history(&mut self.history, crate::apix::Hist { at: crate::apix::now_ms(), req: t.req.clone(), status: st, ms, resp: r.as_ref().ok().map(crate::apix::keep_response) });
+                crate::apix::push_history(&mut self.history, crate::apix::Hist { at: crate::apix::now_ms(), req: sent.clone(), status: st, ms, resp: r.as_ref().ok().map(crate::apix::keep_response) });
                 if !self.no_save {
                     crate::apix::save_history(&self.history);
                 }
@@ -629,9 +769,9 @@ impl Api {
                 }
                 match r {
                     Ok(v) => {
-                        t.tests = run_tests(&t.req, &v);
+                        t.tests = run_tests(&sent, &v);
                         if let Some(state) = self.state.as_mut() {
-                            let set = apply_captures(state, &t.req, &v);
+                            let set = apply_captures(state, &sent, &v);
                             if !set.is_empty() {
                                 self.captured = true;
                                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã đặt biến: {}", set.join(", "))));
@@ -817,11 +957,14 @@ impl Api {
     fn save_state(&mut self, ctx: &egui::Context) {
         if self.no_save {
             self.state_dirty = false;
+            self.queued.clear();
+            let close = std::mem::take(&mut self.close_saved);
+            self.close_tabs(&close);
             self.status = Some((tr("Chế độ thử: thay đổi không được lưu vào Relay").into(), false));
             return;
         }
         let Some(state) = self.state.as_ref() else { return };
-        self.state_dirty = false;
+        self.env_writing |= std::mem::take(&mut self.state_dirty);
         self.captured = false;
         self.save_quiet = false;
         if self.save.is_some() {
@@ -829,8 +972,51 @@ impl Api {
             self.save_again = true;
             return;
         }
+        for w in std::mem::take(&mut self.queued) {
+            note_write(&mut self.flight, w);
+        }
         // The status bar says "Đang lưu…" meanwhile.
         self.save = Some(backend::spawn(ctx, relay_call(reqwest::Method::PUT, "/api/state", Some(json!({ "state": state })))));
+    }
+
+    /// "Try again" after a failed save: the requests it carried go back into the workspace as they
+    /// are now (a tab closed since was discarded), then the save is sent.
+    fn retry_save(&mut self, ctx: &egui::Context) {
+        let mut problem = None;
+        for (uid, parent) in std::mem::take(&mut self.retry) {
+            let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) else { break };
+            let Some(t) = self.tabs.iter_mut().find(|t| t.uid == uid && t.dirty) else { continue };
+            if let Some((tab, place)) = masked_anywhere(&t.req) {
+                t.req_tab = tab;
+                problem = Some(masked_save_text(&place));
+                continue;
+            }
+            match (t.id.clone(), parent) {
+                (Some(id), _) => {
+                    if put_node(cols, uid, &id, &t.req, &mut self.queued) {
+                        t.dirty = false;
+                    } else {
+                        problem = Some(tr("Request này không còn trong Relay").into());
+                    }
+                }
+                (None, Some(parent)) => {
+                    let mut req = t.req.clone();
+                    req["id"] = json!(new_id());
+                    if add_node(cols, uid, &parent, &req, &mut self.queued) {
+                        t.id = req["id"].as_str().map(str::to_string);
+                        t.req = req;
+                        t.dirty = false;
+                    } else {
+                        problem = Some(tr("Thư mục đã chọn không còn trong Relay: chưa lưu").into());
+                    }
+                }
+                (None, None) => problem = Some(tr("Request này không còn trong Relay").into()),
+            }
+        }
+        self.save_state(ctx);
+        if let Some(m) = problem {
+            self.status = Some((m, true));
+        }
     }
 
     /// Writes the tab's request into the workspace and saves; a new request asks where to go.
@@ -841,9 +1027,14 @@ impl Api {
             return;
         };
         let t = &mut self.tabs[i];
+        if let Some((tab, place)) = masked_anywhere(&t.req) {
+            t.req_tab = tab;
+            self.status = Some((masked_save_text(&place), true));
+            return;
+        }
         match &t.id {
             Some(id) => {
-                if !replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
+                if !put_node(state.get_mut("collections").unwrap_or(&mut Value::Null), t.uid, id, &t.req, &mut self.queued) {
                     // Deleted elsewhere: it is a new request now, so Save can ask where to put it
                     // (it used to stop here, with no way to save the edits).
                     t.id = None;
@@ -870,29 +1061,39 @@ impl Api {
         let i = self.modal_index();
         let Some(state) = self.state.as_mut() else { return };
         let Some(t) = self.tabs.get_mut(i) else { return };
+        if let Some((tab, place)) = masked_anywhere(&t.req) {
+            t.req_tab = tab;
+            self.status = Some((masked_save_text(&place), true));
+            return;
+        }
+        let id = new_id();
+        let mut req = t.req.clone();
+        req["id"] = json!(id);
+        req["name"] = json!(name);
         // The folder may have gone (deleted meanwhile): say so, and leave the tab as it was.
-        let Some(parent) = find_node_mut(&mut state["collections"], target) else {
+        if !add_node(&mut state["collections"], t.uid, target, &req, &mut self.queued) {
             self.status = Some((tr("Thư mục đã chọn không còn trong Relay: chưa lưu").into(), true));
             return;
-        };
-        let id = new_id();
-        t.req["id"] = json!(id);
-        t.req["name"] = json!(name);
-        if !parent["items"].is_array() {
-            parent["items"] = json!([]);
         }
-        parent["items"].as_array_mut().unwrap().push(t.req.clone());
+        t.req = req;
         t.id = Some(id);
         t.dirty = false;
         let uid = t.uid;
-        self.save_state(ctx);
         if close {
-            self.close_tabs(&[uid]);
+            self.close_saved.push(uid);
         }
+        self.save_state(ctx);
     }
 
     /// Closes tabs; when some have unsaved changes, asks first (Save / Don't save / Cancel).
-    fn request_close(&mut self, uids: Vec<u64>) {
+    fn request_close(&mut self, mut uids: Vec<u64>) {
+        if self.save.is_some() {
+            // Saved a moment ago and not confirmed by Relay yet: these close when it is.
+            let (flight, queued, tabs) = (&self.flight, &self.queued, &self.tabs);
+            let (wait, now): (Vec<u64>, Vec<u64>) = uids.into_iter().partition(|u| flight.iter().chain(queued).any(|w| w.uid == *u) && tabs.iter().any(|t| t.uid == *u && !t.dirty));
+            self.close_saved.extend(wait);
+            uids = now;
+        }
         if self.tabs.iter().any(|t| t.dirty && uids.contains(&t.uid)) {
             // One tab: the question shows where that tab is (its own window or the main one).
             self.modal_tab = if let [one] = uids.as_slice() { Some(*one) } else { None };
@@ -964,16 +1165,25 @@ impl Api {
         };
         let mut close = vec![];
         let mut new_ones = vec![];
+        let mut hidden: Option<String> = None;
         let mut wrote = false;
         let mut lost = vec![];
         for t in self.tabs.iter_mut().filter(|t| uids.contains(&t.uid)) {
             match (&t.id, t.dirty) {
                 (_, false) => close.push(t.uid),
+                // Stays open: saving would write "••••" over the real secret.
+                (Some(_), true) if masked_anywhere(&t.req).is_some() => {
+                    if let Some((tab, place)) = masked_anywhere(&t.req) {
+                        t.req_tab = tab;
+                        hidden = Some(masked_save_text(&format!("\"{}\" · {place}", short(t.req["name"].as_str().unwrap_or(""), 40))));
+                    }
+                }
                 (Some(id), true) => {
-                    if replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
+                    if put_node(state.get_mut("collections").unwrap_or(&mut Value::Null), t.uid, id, &t.req, &mut self.queued) {
                         t.dirty = false;
                         wrote = true;
-                        close.push(t.uid);
+                        // Closes once Relay has it (see poll): a failed save lost the edits.
+                        self.close_saved.push(t.uid);
                     } else {
                         lost.push(t.req["name"].as_str().unwrap_or("").to_string());
                     }
@@ -985,6 +1195,9 @@ impl Api {
             self.save_state(ctx);
         }
         self.close_tabs(&close);
+        if hidden.is_some() {
+            self.status = hidden.map(|m| (m, true));
+        }
         if !lost.is_empty() {
             self.status = Some((tf(format!("Không còn trong Relay, vẫn để mở: {}", lost.join(", "))), true));
         }
@@ -1017,7 +1230,7 @@ impl Api {
         if let Some((tab, place)) = masked_part(&t.req, &own) {
             // Secrets are not kept on disk: "••••" would go out and come back as a puzzling 401.
             t.req_tab = tab;
-            kit::toast(ctx, kit::Kind::Error, tf(format!("Chưa gửi: {place} còn giá trị đã ẩn (••••). DevSuite không lưu giá trị bí mật; hãy nhập lại.")));
+            kit::toast(ctx, kit::Kind::Error, masked_send_text(place));
             return;
         }
         // Without the Relay workspace (it failed to load) the request still goes, without
@@ -1030,6 +1243,7 @@ impl Api {
         // A request still on its way (Enter pressed again) is stopped, not left running.
         t.cancel_send();
         t.error = None;
+        t.sent = Some(t.req.clone());
         t.spec = Some(spec.clone());
         let stop = std::sync::Arc::new(tokio::sync::Notify::new());
         t.stop = Some(stop.clone());
@@ -1335,7 +1549,11 @@ impl Api {
                 if !narrow {
                 let (lead, w) = header_search(ui.available_width(), env_w);
                 ui.add_space(lead);
-                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("Tìm request…")).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                let sr = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("Tìm request…")).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if sr.changed() && self.nav == 1 {
+                    // The environments are not searched: typing here did nothing one could see.
+                    self.nav = 0;
+                }
                 }
                 let env_w = (ui.available_width() - 54.0).clamp(110.0, 190.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1410,19 +1628,19 @@ impl Api {
         let list_only = narrow && self.list_open;
         if list_only {
             egui::CentralPanel::default().frame(side).show(ui, |ui| {
-                self.status_row(ui, p);
+                self.status_row(ui, p, self.nav != 2);
                 self.side_ui(ui, p, &ctx, &mut ops);
             });
         } else if !narrow {
             // The content keeps 400 px, also when the list was dragged wide in a bigger window.
-            egui::Panel::left("api-tree").resizable(true).default_size(280.0).max_size(pane_w - 400.0).frame(side.stroke(Stroke::new(1.0, p.border))).show(ui, |ui| self.side_ui(ui, p, &ctx, &mut ops));
+            egui::Panel::left("api-tree").resizable(true).default_size(280.0).max_size(pane_w - 400.0).frame(side).show(ui, |ui| self.side_ui(ui, p, &ctx, &mut ops));
         }
         for op in ops {
             self.tree_op(&ctx, op);
         }
         if !list_only {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
-            self.status_row(ui, p);
+            self.status_row(ui, p, !narrow && self.nav != 2);
             if self.env_edit.is_some() {
                 self.env_editor(ui, p, &ctx);
                 return;
@@ -1471,19 +1689,35 @@ impl Api {
     }
 
     /// The status line (saved, errors…) above the request, with a button to dismiss it.
-    fn status_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn status_row(&mut self, ui: &mut egui::Ui, p: &Palette, list_shown: bool) {
+        // The list beside it says why the workspace is not there, with Retry.
+        if list_shown && self.load_err.is_some() && self.state.is_none() && self.status.as_ref().map(|s| &s.0) == self.load_msg.as_ref() {
+            return;
+        }
         if let Some((m, e)) = self.status.clone() {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // A long message (a whole network error) is cut so the close button stays in view.
-                    let w = (ui.available_width() - 40.0).max(60.0);
-                    ui.scope(|ui| {
-                        ui.set_max_width(w);
-                        ui.add(egui::Label::new(RichText::new(&m).size(12.0).color(if e { kit::bad_text(p) } else { p.fg2 })).truncate()).on_hover_text(&m);
-                    });
+                // The buttons first, at the right; a long message (a whole network error) is cut
+                // before them.
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::icon_btn(ui, p, "x", tr("Ẩn thông báo")).clicked() {
                         self.status = None;
                     }
+                    let load = self.load_err.is_some() && self.state.is_none() && self.load.is_none();
+                    let save = self.save_retry && self.save.is_none() && self.save_msg.as_deref() == Some(m.as_str());
+                    if (load || save) && kit::btn(ui, p, "refresh", tr("Thử lại")).clicked() {
+                        let ctx = ui.ctx().clone();
+                        if load {
+                            self.retry_load(&ctx);
+                        } else {
+                            self.retry_save(&ctx);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if e {
+                            crate::icons::show(ui, "alert", 14.0, kit::bad_text(p));
+                        }
+                        ui.add(egui::Label::new(RichText::new(&m).size(12.0).color(if e { kit::bad_text(p) } else { p.fg2 })).truncate()).on_hover_text(&m);
+                    });
                 });
             });
         }
@@ -1587,6 +1821,10 @@ impl Api {
         let uids: Vec<u64> = self.tabs.iter().filter(|t| t.popped).map(|t| t.uid).collect();
         if uids.is_empty() {
             self.focus_popup = None;
+            // Another tool is on screen: a run, a request or a save on its way still goes on.
+            if self.work_pending() {
+                self.poll(ctx);
+            }
             return;
         }
         let rp = crate::theme::relay(p);
@@ -1620,7 +1858,7 @@ impl Api {
                     let there = self.modal_tab.filter(|u| self.tabs.iter().any(|t| t.uid == *u && t.popped)).map_or(egui::ViewportId::ROOT, popup_viewport);
                     pctx.send_viewport_cmd_to(there, egui::ViewportCommand::Focus);
                 }
-                self.status_row(ui, p);
+                self.status_row(ui, p, false);
                 self.tab_view(ui, p, &pctx, i);
                 // Each window reads only its own keys, so Ctrl+W here closes this tab only.
                 if self.modal.is_none() && ui.input(|x| x.modifiers.command && !x.modifiers.alt && !x.modifiers.shift && x.key_pressed(egui::Key::W)) {
@@ -1713,7 +1951,10 @@ impl Api {
         let mut new_col = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(tr("Collection")).family(crate::theme::bold()).size(14.0));
-            crate::kit::badge(ui, p, &n_col.to_string()).on_hover_text(tf(format!("{n_col} collection · {n_req} request")));
+            // Not loaded: no count, "0" reads as an empty workspace.
+            if self.state.is_some() {
+                crate::kit::badge(ui, p, &n_col.to_string()).on_hover_text(tf(format!("{n_col} collection · {n_req} request")));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let b = kit::icon_btn(ui, p, "plus", tr("Tạo mới…"));
                 egui::Popup::menu(&b).show(|ui| {
@@ -1725,7 +1966,7 @@ impl Api {
                         self.new_live();
                         ui.close();
                     }
-                    if ui.button(tr("Collection mới")).clicked() {
+                    if ui.add_enabled(self.state.is_some(), egui::Button::new(tr("Collection mới"))).on_disabled_hover_text(tr("Workspace Relay chưa tải xong")).clicked() {
                         new_col = true;
                         ui.close();
                     }
@@ -2102,7 +2343,7 @@ impl Api {
                         // As wide as the name, up to the buttons: a long one was cut at 320 px with
                         // free space beside it.
                         let tw = ui.fonts_mut(|f| f.layout_no_wrap(name.clone(), egui::FontId::new(18.0, crate::theme::bold()), p.fg).size().x);
-                        let taken = if compact { 250.0 } else if active { 340.0 } else { 420.0 };
+                        let taken = if compact { if active { 255.0 } else { 215.0 } } else if active { 340.0 } else { 420.0 };
                         (tw + 12.0).clamp(80.0, (ui.available_width() - taken).max(80.0))
                     };
                     let te = egui::TextEdit::singleline(&mut name).font(egui::FontId::new(18.0, crate::theme::bold())).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).desired_width(te_w);
@@ -2129,12 +2370,14 @@ impl Api {
             ui.label(RichText::new(if id.is_empty() { tr("Các biến dùng được trong mọi request, dù đang dùng môi trường nào.") } else { tr("Các biến dùng dạng {{tên}} trong URL, header, body và auth khi môi trường này đang được dùng.") }).size(12.0).color(p.fg3));
             ui.add_space(10.0);
             let rows = if id.is_empty() { target } else { &mut target["values"] };
+            let hidden = self.env_mask;
             env_toolbar(ui, p, rows, &mut self.env_mask);
+            // Bulk text shows every value as it is: it closes when hiding is turned on, not when
+            // a name typed in it ("token:") happens to look secret.
+            if self.env_mask && !hidden {
+                self.env_bulk = None;
+            }
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                // Bulk text shows every value as it is: not while secrets are hidden.
-                if self.env_mask && rows.as_array().is_some_and(|a| a.iter().any(secret_row)) {
-                    self.env_bulk = None;
-                }
                 // The table's id carries the environment: another one opens as a table.
                 if kv_table_ex(ui, p, rows, &format!("env-vars:{id}"), false, &mut self.env_bulk, (tr("Biến"), tr("Giá trị")), None, self.env_mask) {
                     changed = true;
@@ -2156,6 +2399,7 @@ impl Api {
         }
         if close {
             self.env_edit = None;
+            self.env_bulk = None;
         }
     }
 
@@ -2354,15 +2598,22 @@ impl Api {
         // still has are filled in again.
         let saved = req["id"].as_str().and_then(|id| self.state.as_ref().and_then(|s| s["collections"].as_array()).and_then(|c| find_node(c, id))).cloned();
         self.new_request();
+        let mut refilled = false;
         if let Some(t) = self.tabs.last_mut() {
             t.req = req;
             if let Some(s) = saved {
+                let hidden = t.req.clone();
                 refill_masked(&mut t.req, &s);
+                refilled = t.req != hidden;
             }
             if let Some(obj) = t.req.as_object_mut() {
                 obj.remove("id");
             }
             t.response = resp;
+        }
+        if refilled {
+            // The one sent then may have been another.
+            self.status = Some((tr("Lịch sử không giữ giá trị bí mật: đã dùng giá trị trong request đã lưu, có thể khác lúc gửi.").into(), false));
         }
     }
 
@@ -2592,6 +2843,8 @@ impl Api {
                                 });
                             });
                         });
+                        ui.spacing_mut().interact_size.y = 20.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         for t in &r.tests {
                             ui.horizontal(|ui| {
                                 ui.add_space(30.0);
@@ -3625,6 +3878,64 @@ fn replace_node(items: &mut Value, id: &str, new: &Value) -> bool {
     false
 }
 
+/// A tab's request put into the workspace here by a save Relay has not confirmed.
+#[derive(Clone, Debug, PartialEq)]
+struct NodeWrite {
+    uid: u64,
+    id: String,
+    /// The request as it was (None: a new one, put into `parent`).
+    before: Option<Value>,
+    wrote: Value,
+    parent: Option<String>,
+}
+
+/// Adds a write; of a request already listed the first state stays the one to go back to.
+fn note_write(list: &mut Vec<NodeWrite>, w: NodeWrite) {
+    match list.iter_mut().find(|x| x.id == w.id) {
+        Some(x) => (x.uid, x.wrote) = (w.uid, w.wrote),
+        None => list.push(w),
+    }
+}
+
+/// Puts an edited request in the place of the saved one; false when that is gone.
+fn put_node(cols: &mut Value, uid: u64, id: &str, req: &Value, list: &mut Vec<NodeWrite>) -> bool {
+    let before = cols.as_array().and_then(|c| find_node(c, id)).cloned();
+    if before.is_none() || !replace_node(cols, id, req) {
+        return false;
+    }
+    note_write(list, NodeWrite { uid, id: id.to_string(), before, wrote: req.clone(), parent: None });
+    true
+}
+
+/// Puts a new request (with its id) at the end of a folder; false when the folder is gone.
+fn add_node(cols: &mut Value, uid: u64, parent: &str, req: &Value, list: &mut Vec<NodeWrite>) -> bool {
+    let Some(p) = find_node_mut(cols, parent) else { return false };
+    if !p["items"].is_array() {
+        p["items"] = json!([]);
+    }
+    p["items"].as_array_mut().unwrap().push(req.clone());
+    note_write(list, NodeWrite { uid, id: req["id"].as_str().unwrap_or("").to_string(), before: None, wrote: req.clone(), parent: Some(parent.to_string()) });
+    true
+}
+
+/// Takes the writes of a failed save out of the workspace: edited requests as they were, new ones
+/// gone. A request deleted since stays deleted, one renamed in the tree since keeps that name.
+fn undo_writes(cols: &mut Value, list: &[NodeWrite]) {
+    for w in list {
+        let Some(b) = &w.before else {
+            remove_node(cols, &w.id);
+            continue;
+        };
+        if let Some(n) = find_node_mut(cols, &w.id) {
+            let renamed = Some(n["name"].clone()).filter(|x| *x != w.wrote["name"]);
+            *n = b.clone();
+            if let Some(name) = renamed {
+                n["name"] = name;
+            }
+        }
+    }
+}
+
 /// Path of nodes from a collection down to the request with this id.
 fn path_to<'a>(items: &'a [Value], id: &str, acc: &mut Vec<&'a Value>) -> bool {
     for it in items {
@@ -4222,18 +4533,48 @@ fn cut_tip(r: egui::Response, text: &str, font: egui::FontId) -> egui::Response 
     if w > r.rect.width() { r.on_hover_text(text) } else { r }
 }
 
-/// kit::tabs, on two rows when one does not hold them (the last tabs were out of a narrow pane).
-fn tabs_fit<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)]) {
+/// How many leading tabs of these widths fit in `avail` px beside a 36 px "…" button (at least one),
+/// or all of them when they fit without it.
+fn tabs_shown(widths: &[f32], avail: f32) -> usize {
+    if widths.iter().sum::<f32>() + 6.0 <= avail {
+        return widths.len();
+    }
+    let mut left = avail - 6.0 - 36.0;
+    widths.iter().take_while(|w| { left -= **w; left >= 0.0 }).count().max(1).min(widths.len())
+}
+
+/// kit::tabs in `avail` px: the tabs that do not fit are in a "…" menu, and the picked one always
+/// shows. (A second row of tabs left a split pane no height for the response.)
+fn tabs_fit<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str)], avail: f32) {
     let font = egui::FontId::new(13.0, crate::theme::semibold());
-    let w: f32 = items.iter().map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), p.fg).size().x) + 26.0).sum::<f32>() + 6.0;
-    if w <= ui.available_width() {
+    let widths: Vec<f32> = items.iter().map(|(_, l)| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), p.fg).size().x) + 26.0).collect();
+    let mut n = tabs_shown(&widths, avail);
+    if n == items.len() {
         kit::tabs(ui, p, value, items);
         return;
     }
-    ui.vertical(|ui| {
-        for part in items.chunks(items.len().div_ceil(2)) {
-            kit::tabs(ui, p, value, part);
+    let on = items.iter().position(|x| x.0 == *value).unwrap_or(0);
+    // The picked tab takes the place of the last ones that fit.
+    let mut shown: Vec<usize> = (0..n).collect();
+    if on >= n {
+        while n > 0 && widths[..n].iter().sum::<f32>() + widths[on] + 42.0 > avail {
+            n -= 1;
         }
+        shown.truncate(n);
+        shown.push(on);
+    }
+    ui.allocate_ui_with_layout(egui::vec2(avail, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let part: Vec<(T, &str)> = shown.iter().map(|&i| items[i]).collect();
+        kit::tabs(ui, p, value, &part);
+        let more = kit::icon_btn(ui, p, "more", tr("Các tab khác"));
+        egui::Popup::menu(&more).show(|ui| {
+            for (i, (v, l)) in items.iter().enumerate() {
+                if !shown.contains(&i) && ui.button(*l).clicked() {
+                    *value = *v;
+                    ui.close();
+                }
+            }
+        });
     });
 }
 
@@ -4247,7 +4588,8 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
     // Title row: breadcrumb and name, then Save / code / cURL.
     row30(ui, |ui| {
         crumbs_ui(ui, p, crumbs);
-        if crumbs.is_empty() && t.id.is_none() {
+        // "Save ●" says it too: a split pane keeps the room for the name.
+        if crumbs.is_empty() && t.id.is_none() && ui.available_width() >= 440.0 {
             ui.label(RichText::new(tr("Chưa lưu")).size(13.0).color(p.fg3));
             ui.label(RichText::new("/").size(13.0).color(p.fg3));
         }
@@ -4295,18 +4637,27 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
     ui.add_space(6.0);
     // URL bar: method and URL in one box, then Send.
     ui.horizontal(|ui| {
-        let send_w = 104.0;
+        let send_w = if ui.available_width() < 440.0 { 76.0 } else { 104.0 };
         let bar_w = ui.available_width() - send_w - ui.spacing().item_spacing.x;
         egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, crate::theme::border2(p))).corner_radius(8).inner_margin(egui::Margin::symmetric(4, 1)).show(ui, |ui| {
             ui.set_width(bar_w - 10.0);
             ui.horizontal(|ui| {
                 let m = t.req["method"].as_str().unwrap_or("GET").to_string();
-                egui::ComboBox::from_id_salt("method").selected_text(RichText::new(&m).family(crate::theme::bold()).color(method_color(&m, p))).width(92.0).show_ui(ui, |ui| {
-                    for x in METHODS {
-                        if ui.selectable_label(m == x, RichText::new(x).family(crate::theme::semibold()).color(method_color(x, p))).clicked() {
-                            t.req["method"] = json!(x);
-                        }
+                ui.scope(|ui| {
+                    // No box of its own inside the bar's box; a shade on hover.
+                    let w = &mut ui.visuals_mut().widgets;
+                    for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                        v.bg_stroke = Stroke::NONE;
                     }
+                    w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    w.inactive.bg_fill = Color32::TRANSPARENT;
+                    egui::ComboBox::from_id_salt("method").selected_text(RichText::new(&m).family(crate::theme::bold()).color(method_color(&m, p))).width(92.0).show_ui(ui, |ui| {
+                        for x in METHODS {
+                            if ui.selectable_label(m == x, RichText::new(x).family(crate::theme::semibold()).color(method_color(x, p))).clicked() {
+                                t.req["method"] = json!(x);
+                            }
+                        }
+                    });
                 });
                 let (sep, _) = ui.allocate_exact_size(egui::vec2(9.0, 24.0), egui::Sense::hover());
                 ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, p.border));
@@ -4395,7 +4746,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         tr("Cài đặt").to_string(),
     ];
     ui.push_id("req-tabs", |ui| {
-        tabs_fit(ui, p, &mut t.req_tab, &[(ReqTab::Params, &labels[0]), (ReqTab::Auth, &labels[1]), (ReqTab::Headers, &labels[2]), (ReqTab::Body, &labels[3]), (ReqTab::Tests, &labels[4]), (ReqTab::Vars, &labels[5]), (ReqTab::Settings, &labels[6])]);
+        tabs_fit(ui, p, &mut t.req_tab, &[(ReqTab::Params, &labels[0]), (ReqTab::Auth, &labels[1]), (ReqTab::Headers, &labels[2]), (ReqTab::Body, &labels[3]), (ReqTab::Tests, &labels[4]), (ReqTab::Vars, &labels[5]), (ReqTab::Settings, &labels[6])], ui.available_width());
     });
     let line_y = ui.cursor().top();
     ui.painter().hline(ui.max_rect().x_range(), line_y, Stroke::new(1.0, p.border));
@@ -4629,19 +4980,19 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
     let b64 = r["bodyB64"].as_str();
     let ct = r["headers"].as_array().and_then(|a| a.iter().find(|h| h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("content-type")))).and_then(|h| h[1].as_str()).unwrap_or("").to_string();
     let (st_text, ms_text, size_text) = (format!("{status} {}", r["reason"].as_str().unwrap_or("")).trim_end().to_string(), format!("{} ms", r["ms"]), crate::onedrive::fmt_size(r["size"].as_u64().unwrap_or(0)));
-    // The status, time and size go on a line of their own when the tabs leave no room for them
-    // (they were painted over the last tabs in a narrow window).
-    let one_row = {
+    // The status, time and size keep their room; the tabs get what is left.
+    let tabs_w = {
         let semi = egui::FontId::new(13.0, crate::theme::semibold());
         let body = egui::FontId::proportional(12.5);
         let tw = |s: &str, f: &egui::FontId| ui.fonts_mut(|x| x.layout_no_wrap(s.to_string(), f.clone(), p.fg).size().x);
-        let tabs: f32 = labels.iter().map(|l| tw(l, &semi) + 26.0).sum::<f32>() + 6.0;
         let meta = tw(&st_text, &semi) + 12.0 + tw(&ms_text, &body) + tw(&size_text, &body) + 2.0 * 24.0 + 6.0 + 7.0 * 6.0;
-        tabs + meta <= ui.available_width()
+        ui.available_width() - meta - 6.0
     };
+    let one_row = tabs_w >= 130.0;
+    let tabs_w = if one_row { tabs_w } else { ui.available_width() };
     let mut tabs = |ui: &mut egui::Ui| {
         ui.push_id("res-tabs", |ui| {
-            tabs_fit(ui, p, &mut t.res_tab, &[(ResTab::Body, &labels[0]), (ResTab::Cookies, &labels[1]), (ResTab::Headers, &labels[2]), (ResTab::Tests, &labels[3]), (ResTab::Timing, &labels[4]), (ResTab::Diff, &labels[5])]);
+            tabs_fit(ui, p, &mut t.res_tab, &[(ResTab::Body, &labels[0]), (ResTab::Cookies, &labels[1]), (ResTab::Headers, &labels[2]), (ResTab::Tests, &labels[3]), (ResTab::Timing, &labels[4]), (ResTab::Diff, &labels[5])], tabs_w);
         });
     };
     if !one_row {
@@ -4807,7 +5158,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 }
                 if is_json {
                     // The funnel goes to the next line with its box, not alone at the end of this one.
-                    if ui.available_width() < path_w + 40.0 {
+                    if ui.available_size_before_wrap().x < path_w + 40.0 {
                         ui.end_row();
                     } else {
                         ui.add_space(8.0);
@@ -4831,10 +5182,16 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                     }
                 }
                 // Left out when the row has no room left for more than "…".
-                if !ct.is_empty() && ui.available_width() > 150.0 {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&ct).size(11.5).color(p.fg3)).truncate()).on_hover_text(&ct);
-                    });
+                // Painted: a right-aligned layout inside a wrapping row ran past the pane and took
+                // the body and the Save button with it.
+                let room = ui.available_rect_before_wrap();
+                if !ct.is_empty() && room.width() > 150.0 {
+                    let shown = kit::elide(ui, &ct, room.width() - 16.0, 11.5);
+                    let y = room.top() + 15.0;
+                    let at = ui.painter().text(egui::pos2(room.right(), y), egui::Align2::RIGHT_CENTER, &shown, egui::FontId::proportional(11.5), p.fg3);
+                    if shown != ct {
+                        ui.interact(at, ui.scope_id().with("res-ct"), egui::Sense::hover()).on_hover_text(&ct);
+                    }
                 }
             });
             if let Some(v) = pick {
@@ -5019,6 +5376,7 @@ fn response_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[c
                 return;
             }
             egui::ScrollArea::vertical().id_salt("res-tests").auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 22.0;
                 for (label, ok, actual) in &t.tests {
                     ui.horizontal_wrapped(|ui| {
                         // One width for both words, so the names after them line up.
@@ -5380,10 +5738,13 @@ fn bulk_text(rows: &[Value]) -> String {
 }
 
 /// Bulk text back to rows. What the text does not show (description, the secret mark, a file) stays
-/// with the row of the same name; before, one key typed here lost them all.
+/// with the row of the same name, else, with as many lines as rows, the one at the same place (a
+/// key being renamed). `old` is the rows as bulk edit was opened, not as of the last key typed.
 fn bulk_rows(text: &str, old: &[Value]) -> Vec<Value> {
-    let mut used = vec![false; old.len()];
-    text.lines()
+    // As bulk_text shows them.
+    let old: Vec<&Value> = old.iter().filter(|r| r["key"].as_str().is_some_and(|k| !k.trim().is_empty())).collect();
+    let lines: Vec<(bool, &str, &str)> = text
+        .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(|l| {
@@ -5392,12 +5753,31 @@ fn bulk_rows(text: &str, old: &[Value]) -> Vec<Value> {
                 None => (false, l),
             };
             let (k, v) = l.split_once(':').unwrap_or((l, ""));
-            let (k, v) = (k.trim(), v.trim());
-            let mut r = match (0..old.len()).find(|&i| !used[i] && old[i]["key"].as_str().map(str::trim) == Some(k)) {
-                Some(i) => {
-                    used[i] = true;
-                    old[i].clone()
-                }
+            (off, k.trim(), v.trim())
+        })
+        .collect();
+    let mut used = vec![false; old.len()];
+    let mut from: Vec<Option<usize>> = lines
+        .iter()
+        .map(|(_, k, _)| {
+            let i = (0..old.len()).find(|&i| !used[i] && old[i]["key"].as_str().map(str::trim) == Some(*k))?;
+            used[i] = true;
+            Some(i)
+        })
+        .collect();
+    if lines.len() == old.len() {
+        for (i, f) in from.iter_mut().enumerate() {
+            if f.is_none() && !used[i] {
+                *f = Some(i);
+            }
+        }
+    }
+    lines
+        .into_iter()
+        .zip(from)
+        .map(|((off, k, v), from)| {
+            let mut r = match from {
+                Some(i) => old[i].clone(),
                 None => json!({ "key": k, "value": "", "description": "" }),
             };
             r["key"] = json!(k);
@@ -5478,14 +5858,230 @@ fn masked_part(req: &Value, auth: &Value) -> Option<(ReqTab, &'static str)> {
     in_body.then_some((ReqTab::Body, "Body"))
 }
 
+/// Where a request holds a masked secret at all (rows that are off, body modes and auth types not
+/// in use, a message), and what to call the place: saved, "••••" would replace the real one.
+fn masked_anywhere(req: &Value) -> Option<(ReqTab, String)> {
+    fn has(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains(crate::apix::MASK),
+            Value::Array(a) => a.iter().any(has),
+            Value::Object(o) => o.iter().any(|(k, x)| k != "description" && k != "name" && has(x)),
+            _ => false,
+        }
+    }
+    if ["url", "params", "pathVars"].iter().any(|k| has(&req[*k])) {
+        return Some((ReqTab::Params, "URL".into()));
+    }
+    if has(&req["headers"]) {
+        return Some((ReqTab::Headers, "Header".into()));
+    }
+    for (kind, v) in req["auth"].as_object().into_iter().flatten() {
+        if has(v) {
+            let label = AUTH_TYPES.iter().find(|x| x.0 == kind.as_str()).map_or(kind.as_str(), |x| x.1);
+            return Some((ReqTab::Auth, format!("Authorization ({label})")));
+        }
+    }
+    for (mode, v) in req["body"].as_object().into_iter().flatten() {
+        if has(v) {
+            let label = match mode.as_str() {
+                "formdata" => "form-data",
+                "urlencoded" => "x-www-form-urlencoded",
+                "graphql" => "GraphQL",
+                m => m,
+            };
+            return Some((ReqTab::Body, format!("Body ({label})")));
+        }
+    }
+    if ["message", "protocols"].iter().any(|k| has(&req[*k])) {
+        return Some((ReqTab::Body, tr("Tin nhắn").into()));
+    }
+    None
+}
+
+/// Why a request with a masked secret is not sent.
+fn masked_send_text(place: &str) -> String {
+    tf(format!("Chưa gửi: {place} còn giá trị đã ẩn (••••). DevSuite không lưu giá trị bí mật; hãy nhập lại."))
+}
+
+/// Why a WebSocket message is not sent: it still holds a masked secret, which would go out as "••••".
+fn masked_message(text: &str) -> Option<String> {
+    text.contains(crate::apix::MASK).then(|| masked_send_text(tr("Tin nhắn")))
+}
+
+/// Why a request with a masked secret is not saved.
+fn masked_save_text(place: &str) -> String {
+    tf(format!("Chưa lưu: {place} còn giá trị đã ẩn (••••), lưu sẽ ghi đè giá trị thật trong Relay. Hãy nhập lại giá trị đó rồi lưu."))
+}
+
+/// Stands in the kept tabs for a secret edited and not saved. It holds the mask, so Send and Save
+/// stop on it, but never equals a masked value, so the saved secret is not put in its place.
+const MASK_EDITED: &str = "••••*";
+
+/// Marks, in a masked copy `hidden` of `plain`, the secrets that `refill_masked` would not bring
+/// back as they are (`saved` None: the workspace is not loaded, nothing to compare with).
+fn mark_edited(hidden: &mut Value, plain: &Value, saved: Option<&Value>) {
+    fn walk(h: &mut Value, plain: &Value, back: &Value) {
+        match h {
+            Value::String(s) => {
+                if s.contains(crate::apix::MASK) {
+                    let (p, b) = (row_text(plain), row_text(back));
+                    if p.contains(MASK_EDITED) || !same_text(&p, &b) {
+                        // One already marked is not marked twice.
+                        *s = s.replace(MASK_EDITED, crate::apix::MASK).replace(crate::apix::MASK, MASK_EDITED);
+                    }
+                }
+            }
+            Value::Object(o) => {
+                for (k, x) in o {
+                    walk(x, &plain[k.as_str()], &back[k.as_str()]);
+                }
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter_mut().enumerate() {
+                    walk(x, &plain[i], &back[i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut back = hidden.clone();
+    if let Some(s) = saved {
+        refill_masked(&mut back, s);
+    }
+    walk(hidden, plain, &back);
+}
+
+/// The same text but for the layout that masking changes (JSON indents, "; " between cookies).
+fn same_text(a: &str, b: &str) -> bool {
+    if a.trim() == b.trim() {
+        return true;
+    }
+    if let (Ok(x), Ok(y)) = (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)) {
+        return x == y;
+    }
+    let norm = |s: &str| regex::Regex::new(r#""\s*:\s*""#).map(|re| re.replace_all(s.trim(), "\":\"").replace("; ", ";")).unwrap_or_default();
+    let (x, y) = (norm(a), norm(b));
+    !x.is_empty() && x == y
+}
+
+/// Puts the saved secrets back in the parts of an edited text that still hold their mask: query or
+/// form fields and cookies by name, JSON values by path. None when nothing could be put back. A
+/// URL whose address was edited stays masked: the secret may not be meant for the new one.
+fn refill_text(cur: &str, masked: &str, plain: &str) -> Option<String> {
+    let out = if cur.trim_start().starts_with(['{', '[']) {
+        match (serde_json::from_str::<Value>(cur), serde_json::from_str::<Value>(masked), serde_json::from_str::<Value>(plain)) {
+            (Ok(mut c), Ok(m), Ok(p)) => {
+                let before = c.clone();
+                refill_json(&mut c, &m, &p);
+                if c == before {
+                    return None;
+                }
+                serde_json::to_string_pretty(&c).ok()?
+            }
+            _ => refill_json_like(cur, plain),
+        }
+    } else if cur.contains('?') || cur.contains("://") {
+        let cut = |s: &str| -> Option<(String, String, String)> {
+            let (s, frag) = s.split_once('#').map_or((s, String::new()), |(a, f)| (a, format!("#{f}")));
+            let (base, q) = s.split_once('?')?;
+            Some((base.to_string(), q.to_string(), frag))
+        };
+        let ((cb, cq, frag), (mb, mq, _), (pb, pq, _)) = (cut(cur)?, cut(masked)?, cut(plain)?);
+        if cb != mb {
+            return None;
+        }
+        format!("{pb}?{}{frag}", refill_pairs(&cq, &mq, &pq, "&"))
+    } else if cur.contains('=') {
+        refill_pairs(cur, masked, plain, if cur.contains(';') || plain.contains(';') { ";" } else { "&" })
+    } else {
+        return None;
+    };
+    (out != cur).then_some(out)
+}
+
+/// `a=1&b=2` (or cookies, split at ";"): masked fields filled from the saved field of that name.
+fn refill_pairs(cur: &str, masked: &str, plain: &str, sep: &str) -> String {
+    let split = |s: &str| -> Vec<String> { s.split(sep).map(|x| if sep == ";" { x.trim() } else { x }).filter(|x| sep != ";" || !x.is_empty()).map(str::to_string).collect() };
+    let (c, m, p) = (split(cur), split(masked), split(plain));
+    if m.len() != p.len() {
+        return cur.to_string();
+    }
+    let name = |x: &str| x.split('=').next().unwrap_or("").to_string();
+    let out: Vec<String> = c
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            // The same turn among fields of one name ("token=a&token=b").
+            let turn = c[..i].iter().filter(|y| name(y) == name(x)).count();
+            match (0..m.len()).filter(|&j| name(&m[j]) == name(x)).nth(turn) {
+                Some(j) if x.contains(crate::apix::MASK) && m[j] == *x => p[j].clone(),
+                _ => x.clone(),
+            }
+        })
+        .collect();
+    out.join(if sep == ";" { "; " } else { sep })
+}
+
+/// JSON values that are still the mask of the saved one get it back; an array only when it has as
+/// many items as before (its items have no names to match by).
+fn refill_json(c: &mut Value, masked: &Value, plain: &Value) {
+    match c {
+        Value::String(s) => {
+            if s.contains(crate::apix::MASK) && masked.as_str() == Some(s.as_str()) {
+                *c = plain.clone();
+            }
+        }
+        Value::Object(o) => {
+            for (k, x) in o {
+                refill_json(x, &masked[k.as_str()], &plain[k.as_str()]);
+            }
+        }
+        Value::Array(a) => {
+            if masked.as_array().map(Vec::len) == Some(a.len()) {
+                for (i, x) in a.iter_mut().enumerate() {
+                    refill_json(x, &masked[i], &plain[i]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The same for text that is not valid JSON ({{variables}} without quotes): `"name": "••••"` takes
+/// the saved value of that name, when both texts have the name as many times.
+fn refill_json_like(cur: &str, plain: &str) -> String {
+    let Ok(re) = regex::Regex::new(r#""((?:[^"\\]|\\.)*)"\s*:\s*"((?:[^"\\]|\\.)*)""#) else { return cur.to_string() };
+    let saved: Vec<(&str, &str)> = re.captures_iter(plain).filter_map(|c| Some((c.get(1)?.as_str(), c.get(2)?.as_str()))).collect();
+    let here: Vec<(&str, std::ops::Range<usize>)> = re.captures_iter(cur).filter_map(|c| Some((c.get(1)?.as_str(), c.get(2)?.range()))).collect();
+    let mut out = String::with_capacity(cur.len());
+    let mut at = 0;
+    for (i, (key, span)) in here.iter().enumerate() {
+        let olds: Vec<&str> = saved.iter().filter(|x| x.0 == *key).map(|x| x.1).collect();
+        let turn = here[..i].iter().filter(|x| x.0 == *key).count();
+        if &cur[span.clone()] == crate::apix::MASK && olds.len() == here.iter().filter(|x| x.0 == *key).count() {
+            out.push_str(&cur[at..span.start]);
+            out.push_str(olds[turn]);
+            at = span.end;
+        }
+    }
+    out.push_str(&cur[at..]);
+    out
+}
+
 /// Puts back the secrets the history file hides, from the saved request: only where the saved
 /// value masks to exactly what is there, so an edited value is never replaced.
 fn refill_masked(req: &mut Value, saved: &Value) {
     fn walk(v: &mut Value, masked: &Value, plain: &Value) {
         match v {
             Value::String(s) => {
-                if s.contains(crate::apix::MASK) && masked.as_str() == Some(s.as_str()) {
-                    *v = plain.clone();
+                if s.contains(crate::apix::MASK) {
+                    if masked.as_str() == Some(s.as_str()) {
+                        *v = plain.clone();
+                    } else if let (Some(m), Some(p)) = (masked.as_str(), plain.as_str()) {
+                        if let Some(x) = refill_text(s, m, p) {
+                            *v = json!(x);
+                        }
+                    }
                 }
             }
             Value::Object(o) => {
@@ -5511,7 +6107,9 @@ fn refill_masked(req: &mut Value, saved: &Value) {
 
 /// The open tabs as written to native-api-tabs.json: a saved request without edits as its id
 /// only; edits and new requests whole, secrets masked. A very big one keeps its id alone.
-fn tabs_to_keep(tabs: &[Tab], active: usize) -> Value {
+/// `cols`: the workspace's collections (None: not loaded), to tell a secret edited here from the
+/// saved one: both would be written as "••••", and the old one came back in its place.
+fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
     const MAX: usize = 512 * 1024;
     let mut out = vec![];
     let mut on = 0;
@@ -5521,7 +6119,10 @@ fn tabs_to_keep(tabs: &[Tab], active: usize) -> Value {
         }
         let mut e = json!({ "id": t.id });
         if t.dirty || t.id.is_none() {
-            let (req, _) = crate::apix::redact_entry(&t.req, None);
+            let (mut req, _) = crate::apix::redact_entry(&t.req, None);
+            if let Some(id) = t.id.as_deref() {
+                mark_edited(&mut req, &t.req, cols.and_then(|c| find_node(c, id)));
+            }
             if req.to_string().len() <= MAX {
                 e["req"] = req;
                 e["dirty"] = json!(t.dirty);
@@ -5570,17 +6171,40 @@ fn tabs_from_kept(kept: &Value, cols: &[Value]) -> (Vec<(Option<String>, Value, 
     (out, on)
 }
 
+/// What comes back while the workspace is not loaded: the kept requests with their content (id,
+/// request, has edits), the one to show, and the entries that wait for the workspace.
+#[allow(clippy::type_complexity)]
+fn drafts_from_kept(kept: &Value) -> (Vec<(Option<String>, Value, bool)>, usize, Vec<Value>) {
+    let want = kept["active"].as_u64().unwrap_or(0) as usize;
+    let (mut out, mut waiting, mut on) = (vec![], vec![], 0);
+    for (i, e) in kept["tabs"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().enumerate() {
+        if !e["req"].is_object() {
+            if e["id"].is_string() {
+                waiting.push(e.clone());
+            }
+            continue;
+        }
+        if i <= want {
+            on = out.len();
+        }
+        let id = e["id"].as_str().map(str::to_string);
+        let dirty = id.is_some() || e["dirty"] == true;
+        out.push((id, e["req"].clone(), dirty));
+    }
+    (out, on, waiting)
+}
+
 /// Postman's key/value table: enable box, key, value, description; typing in the last empty row
 /// adds a row; "Bulk Edit" switches to `key:value` lines. With `vars`, {{variables}} in keys
 /// and values are colored and show their value on hover. Returns true if changed.
 #[allow(clippy::too_many_arguments)]
-fn kv_table(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files: bool, bulk: &mut Option<(String, String)>, heads: (&str, &str), vars: Option<&HashMap<String, String>>) -> bool {
+fn kv_table(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files: bool, bulk: &mut Bulk, heads: (&str, &str), vars: Option<&HashMap<String, String>>) -> bool {
     kv_table_ex(ui, p, rows, id, files, bulk, heads, vars, false)
 }
 
 /// The key/value table; with `mask`, values whose key looks secret (token, password…) show as dots.
 #[allow(clippy::too_many_arguments)]
-fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files: bool, bulk: &mut Option<(String, String)>, heads: (&str, &str), vars: Option<&HashMap<String, String>>, mask: bool) -> bool {
+fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files: bool, bulk: &mut Bulk, heads: (&str, &str), vars: Option<&HashMap<String, String>>, mask: bool) -> bool {
     if !rows.is_array() {
         *rows = json!([]);
     }
@@ -5589,11 +6213,12 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
     let mut changed = false;
     let in_bulk = bulk.as_ref().is_some_and(|b| b.0 == id);
     if in_bulk {
-        if let Some((_, text)) = bulk.as_mut() {
+        if let Some((_, text, from)) = bulk.as_mut() {
             // The rows changed elsewhere (the URL box, a cURL import): the text follows.
             let list = rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if bulk_text(&bulk_rows(text, list)) != bulk_text(list) {
+            if bulk_text(&bulk_rows(text, from)) != bulk_text(list) {
                 *text = bulk_text(list);
+                *from = list.to_vec();
             }
         }
         ui.horizontal(|ui| {
@@ -5604,10 +6229,9 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
                 }
             });
         });
-        if let Some((_, text)) = bulk.as_mut() {
+        if let Some((_, text, from)) = bulk.as_mut() {
             if ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(8).desired_width(f32::INFINITY).code_editor()).changed() {
-                let parsed = bulk_rows(text, rows.as_array().map(Vec::as_slice).unwrap_or(&[]));
-                *rows = json!(parsed);
+                *rows = json!(bulk_rows(text, from));
                 changed = true;
             }
         }
@@ -5636,7 +6260,7 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
         if hidden {
             br.on_hover_text(tr("Chữ ở đây hiện mọi giá trị: bấm con mắt để hiện giá trị bí mật trước"));
         } else if br.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            *bulk = Some((id.to_string(), bulk_text(arr)));
+            *bulk = Some((id.to_string(), bulk_text(arr), arr.clone()));
         }
         ui.painter().text(bulk_r.right_center() - egui::vec2(6.0, 0.0), egui::Align2::RIGHT_CENTER, tr("Sửa hàng loạt"), egui::FontId::proportional(11.5), if hidden { kit::disabled_fg(p) } else { p.accent });
     }
@@ -5695,13 +6319,18 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
                     }
                     continue;
                 }
-                let mut s = r[key].as_str().unwrap_or("").to_string();
+                // A number or true / false (imported files have them) shows as text: the box was empty.
+                let mut s = row_text(&r[key]);
                 let font = if k == 3 { egui::TextStyle::Body } else { egui::TextStyle::Monospace };
                 let hide = mask && k == 2 && secret_row(r);
                 let has_var = k != 3 && !hide && vars.is_some() && s.contains("{{");
                 let font_id = font.resolve(ui.style());
                 let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| ui.fonts_mut(|f| f.layout_job(var_job(buf.as_str(), vm, p, font_id.clone())));
-                let mut te = egui::TextEdit::singleline(&mut s).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).font(font).hint_text(RichText::new(hint).color(p.fg3.gamma_multiply(0.7)));
+                let mut te = egui::TextEdit::singleline(&mut s).frame(egui::Frame::NONE).align(egui::Align2::LEFT_CENTER).font(font);
+                // Only the empty last row says what goes where: "Description" on every row read as text.
+                if phantom {
+                    te = te.hint_text(RichText::new(hint).color(p.fg3.gamma_multiply(0.7)));
+                }
                 if has_var {
                     te = te.layouter(&mut lay);
                 }
@@ -5745,7 +6374,7 @@ fn kv_table_ex(ui: &mut egui::Ui, p: &Palette, rows: &mut Value, id: &str, files
     changed
 }
 
-fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(String, String)>, vars: &HashMap<String, String>) {
+fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Bulk, vars: &HashMap<String, String>) {
     if !b.is_object() {
         *b = json!({ "mode": "none", "raw": "", "rawLang": "json", "urlencoded": [], "formdata": [], "graphql": { "query": "", "variables": "" } });
     }
@@ -5841,8 +6470,13 @@ fn body_ui(ui: &mut egui::Ui, p: &Palette, b: &mut Value, bulk: &mut Option<(Str
                     ui.label(RichText::new(tr("Nội dung tệp được gửi làm body.")).color(p.fg3));
                 } else {
                     let size = std::fs::metadata(&path).map(|m| crate::onedrive::fmt_size(m.len())).unwrap_or_else(|_| tr("không tìm thấy").into());
-                    ui.label(RichText::new(&path).monospace());
-                    ui.label(RichText::new(size).color(p.fg3));
+                    // The size first, at the right: a long path pushed it out of the pane.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(size).color(p.fg3));
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&path).monospace()).truncate()).on_hover_text(&path);
+                        });
+                    });
                 }
             });
         }
@@ -5986,6 +6620,14 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                         if ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", if busy { tr("Đang lấy token…") } else { tr("Lấy access token mới") })).clicked() {
                             let o = &a["oauth2"];
                             let r = |k: &str| resolve(o[k].as_str().unwrap_or(""), vars);
+                            let mut used = vec!["accessTokenUrl", "clientId", "clientSecret", "scope"];
+                            if o["grant"] == "password" {
+                                used.extend(["username", "password"]);
+                            }
+                            if used.iter().any(|k| r(k).contains(crate::apix::MASK)) {
+                                kit::toast(ui.ctx(), kit::Kind::Error, masked_send_text("OAuth 2.0"));
+                                return;
+                            }
                             let mut form = vec![("grant_type".to_string(), if o["grant"] == "password" { "password".to_string() } else { "client_credentials".to_string() })];
                             if !r("scope").is_empty() {
                                 form.push(("scope".into(), r("scope")));
@@ -6260,6 +6902,12 @@ fn json_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// A table row's field as text: empty for null (an imported file may hold numbers).
+fn row_text(v: &Value) -> String {
+    if v.is_null() { String::new() } else { value_text(v) }
+}
+
+/// A JSON value as plain text (a string without its quotes).
 fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -6384,7 +7032,11 @@ const LANGS: [&str; 9] =["cURL", "JavaScript – fetch", "Node.js – axios", "P
 /// A code snippet that sends the built request.
 fn gen_code(spec: &Value, lang: &str) -> String {
     let method = spec["method"].as_str().unwrap_or("GET");
+    // An address starting with "-" would be read as an option of curl or HTTPie.
     let url = spec["url"].as_str().unwrap_or("");
+    let url = &if url.starts_with('-') { format!("http://{url}") } else { url.to_string() };
+    // An imported collection may hold any text here: bare in a command only when it is a word.
+    let plain_method = !method.is_empty() && method.chars().all(|c| c.is_ascii_alphabetic());
     let headers: Vec<(String, String)> = spec["headers"].as_array().map(|a| a.iter().map(|h| (h[0].as_str().unwrap_or("").to_string(), h[1].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default();
     let multipart = spec["multipart"].as_array().cloned().unwrap_or_default();
     let body = spec["body"].as_str().unwrap_or("");
@@ -6396,7 +7048,7 @@ fn gen_code(spec: &Value, lang: &str) -> String {
     let basic: Option<String> = spec["basic"].as_array().map(|b| format!("{}:{}", b[0].as_str().unwrap_or(""), b[1].as_str().unwrap_or("")));
     match lang {
         "cURL" => {
-            let mut o = format!("curl --location --request {method} {}", sq(url));
+            let mut o = format!("curl --location --request {} {}", if plain_method { method.to_string() } else { sq(method) }, sq(url));
             for (k, v) in &headers_nomp {
                 o.push_str(&format!(" \\\n  --header {}", sq(&format!("{k}: {v}"))));
             }
@@ -6406,8 +7058,12 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             for m in &multipart {
                 let k = m["key"].as_str().unwrap_or("");
                 match m["file"].as_str() {
-                    Some(f) => o.push_str(&format!(" \\\n  --form {}", sq(&format!("{k}=@\"{f}\"")))),
-                    None => o.push_str(&format!(" \\\n  --form {}", sq(&format!("{k}={}", m["value"].as_str().unwrap_or(""))))),
+                    Some(f) => o.push_str(&format!(" \\\n  --form {}", sq(&format!("{k}=@\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\""))))),
+                    None => {
+                        // With --form a value starting with @ or < would send a local file.
+                        let v = m["value"].as_str().unwrap_or("");
+                        o.push_str(&format!(" \\\n  {} {}", if v.starts_with(['@', '<']) { "--form-string" } else { "--form" }, sq(&format!("{k}={v}"))));
+                    }
                 }
             }
             if !file.is_empty() {
@@ -6518,7 +7174,19 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             o
         }
         "PowerShell" => {
-            let psq = |s: &str| format!("'{}'", s.replace('\'', "''"));
+            // PowerShell ends a '…' string at curly quotes too; any of them doubled is one of it.
+            let psq = |s: &str| {
+                let mut o = String::from("'");
+                for c in s.chars() {
+                    if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+                        o.push(c);
+                    }
+                    o.push(c);
+                }
+                o.push('\'');
+                o
+            };
+            let method = if plain_method { method.to_string() } else { psq(method) };
             let mut o = String::from("$headers = @{\n");
             for (k, v) in headers_nomp.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("content-type")) {
                 o.push_str(&format!("    {} = {}\n", psq(k), psq(v)));
@@ -6542,7 +7210,8 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             } else if !file.is_empty() {
                 args.push_str(&format!(" -InFile {}", psq(file)));
             } else if !body.is_empty() {
-                o.push_str(&format!("$body = @'\n{body}\n'@\n"));
+                // Not a here-string: a body line starting with '@ would end it and run what follows.
+                o.push_str(&format!("$body = {}\n", psq(body)));
                 args.push_str(" -Body $body");
             }
             if let (Some(ct), true) = (ct, multipart.is_empty()) {
@@ -6552,18 +7221,23 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             o
         }
         "HTTPie" => {
+            // HTTPie reads "name:=…", "name=@file"… as other kinds of item: such characters in a
+            // name, or first in a value, are escaped.
+            let key = |s: &str| s.chars().flat_map(|c| if ":=@;".contains(c) { vec!['\\', c] } else { vec![c] }).collect::<String>();
+            let val = |s: &str| if s.starts_with([':', '=', '@', ';']) { format!("\\{s}") } else { s.to_string() };
+            let method = if plain_method { method.to_string() } else { sq(method) };
             let mut o = String::new();
             if !body.is_empty() && multipart.is_empty() && file.is_empty() {
                 o.push_str(&format!("printf %s {} | ", sq(body)));
             }
             o.push_str(&format!("http {}{}{method} {}", basic.as_ref().map(|b| format!("--auth {} ", sq(b))).unwrap_or_default(), if multipart.is_empty() { "" } else { "--form " }, sq(url)));
             for (k, v) in &headers_nomp {
-                o.push_str(&format!(" \\\n  {}", sq(&format!("{k}:{v}"))));
+                o.push_str(&format!(" \\\n  {}", sq(&format!("{}:{}", key(k), val(v)))));
             }
             for m in &multipart {
                 match m["file"].as_str() {
-                    Some(f) => o.push_str(&format!(" \\\n  {}", sq(&format!("{}@{f}", m["key"].as_str().unwrap_or(""))))),
-                    None => o.push_str(&format!(" \\\n  {}", sq(&format!("{}={}", m["key"].as_str().unwrap_or(""), m["value"].as_str().unwrap_or(""))))),
+                    Some(f) => o.push_str(&format!(" \\\n  {}", sq(&format!("{}@{f}", key(m["key"].as_str().unwrap_or("")))))),
+                    None => o.push_str(&format!(" \\\n  {}", sq(&format!("{}={}", key(m["key"].as_str().unwrap_or("")), val(m["value"].as_str().unwrap_or("")))))),
                 }
             }
             if !file.is_empty() {
@@ -6637,14 +7311,14 @@ fn build_with(req: &Value, vars: &HashMap<String, String>, auth: &Value, templat
     let enc = |s: &str| if template { enc_keep_vars(s) } else { enc(s) };
     let mut basic = None;
     let mut url = r(req["url"].as_str().unwrap_or(""));
-    let vals: Vec<(&str, String)> = req["pathVars"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter_map(|pv| Some((pv["key"].as_str()?, r(pv["value"].as_str().unwrap_or(""))))).collect();
+    let vals: Vec<(&str, String)> = req["pathVars"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter_map(|pv| Some((pv["key"].as_str()?, r(&row_text(&pv["value"]))))).collect();
     url = fill_path(&url, &vals);
     if !url.contains("://") && !url.is_empty() && !(template && url.starts_with("{{")) {
         url = format!("http://{url}");
     }
     let mut headers: Vec<(String, String)> = req["headers"]
         .as_array()
-        .map(|a| a.iter().filter(|h| h["enabled"].as_bool() != Some(false) && h["key"].as_str().is_some_and(|k| !k.trim().is_empty())).map(|h| (r(h["key"].as_str().unwrap()).trim().to_string(), r(h["value"].as_str().unwrap_or("")))).collect())
+        .map(|a| a.iter().filter(|h| h["enabled"].as_bool() != Some(false) && h["key"].as_str().is_some_and(|k| !k.trim().is_empty())).map(|h| (r(h["key"].as_str().unwrap()).trim().to_string(), r(&row_text(&h["value"])))).collect())
         .unwrap_or_default();
     let has = |hs: &Vec<(String, String)>, k: &str| hs.iter().any(|(x, _)| x.eq_ignore_ascii_case(k));
     match auth["type"].as_str().unwrap_or("none") {
@@ -6698,7 +7372,7 @@ fn build_with(req: &Value, vars: &HashMap<String, String>, auth: &Value, templat
         "urlencoded" => {
             body = b["urlencoded"]
                 .as_array()
-                .map(|a| a.iter().filter(|x| x["enabled"].as_bool() != Some(false) && x["key"].as_str().is_some_and(|k| !k.is_empty())).map(|x| format!("{}={}", enc(&r(x["key"].as_str().unwrap())), enc(&r(x["value"].as_str().unwrap_or(""))))).collect::<Vec<_>>().join("&"))
+                .map(|a| a.iter().filter(|x| x["enabled"].as_bool() != Some(false) && x["key"].as_str().is_some_and(|k| !k.is_empty())).map(|x| format!("{}={}", enc(&r(x["key"].as_str().unwrap())), enc(&r(&row_text(&x["value"]))))).collect::<Vec<_>>().join("&"))
                 .unwrap_or_default();
             if !has(&headers, "content-type") {
                 headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
@@ -6717,7 +7391,7 @@ fn build_with(req: &Value, vars: &HashMap<String, String>, auth: &Value, templat
                             parts.push(json!({ "key": r(k), "file": src }));
                         }
                     } else {
-                        parts.push(json!({ "key": r(k), "value": r(x["value"].as_str().unwrap_or("")) }));
+                        parts.push(json!({ "key": r(k), "value": r(&row_text(&x["value"])) }));
                     }
                 }
             }
@@ -7543,7 +8217,7 @@ mod curl_tests {
         let ps = copy_as(&r2, &auth, "PowerShell");
         assert!(ps.contains("    'X-Trace' = 'it''s {{$guid}}'\n"), "{ps}");
         assert!(ps.contains("Invoke-RestMethod -Uri 'https://shop.test/items' -Method POST -Headers $headers -Body $body -ContentType 'application/json'"), "{ps}");
-        assert!(ps.contains("$body = @'\n{\"name\":\"{{item}}\"}\n'@"));
+        assert!(ps.contains("$body = '{\"name\":\"{{item}}\"}'\n"), "{ps}");
         // Basic auth stays a user and password, encoded by the snippet.
         let basic = json!({ "type": "basic", "basic": { "username": "{{user}}", "password": "p:w" } });
         assert!(copy_as(&r2, &basic, "cURL").contains("--user '{{user}}:p:w'"));
@@ -7844,6 +8518,9 @@ impl Api {
                 let w = ui.available_width().min(940.0);
                 ui.set_max_width(w);
                 // Banner
+                // A split pane: no picture, so the text starts at the edge and has the whole width.
+                let slim = w < 480.0;
+                let text_x = if slim { 18.0 } else { 112.0 };
                 let (r, _) = ui.allocate_exact_size(egui::vec2(w, 150.0), egui::Sense::hover());
                 let (c1, c2) = (Color32::from_rgb(0x7c, 0x5c, 0xff), Color32::from_rgb(0xe8, 0x5d, 0xa8));
                 // The anti-aliased rounded rect underneath, the gradient as a fan over the same
@@ -7852,20 +8529,26 @@ impl Api {
                 ui.painter().add(egui::Shape::mesh(rounded_gradient(r.shrink(0.5), 13.5, c1, c2)));
                 // The decorative disc, clipped to the banner (it sits clear of the round corners).
                 ui.painter().with_clip_rect(r).circle_filled(egui::pos2(r.right() - 120.0, r.top() + 40.0), 110.0, Color32::from_white_alpha(18));
-                let icon = egui::Rect::from_min_size(r.left_top() + egui::vec2(28.0, 44.0), egui::vec2(62.0, 62.0));
-                ui.painter().rect_filled(icon, 12.0, Color32::from_white_alpha(45));
-                crate::icons::paint(ui, icon, "push", 30.0, Color32::WHITE);
+                if !slim {
+                    let icon = egui::Rect::from_min_size(r.left_top() + egui::vec2(28.0, 44.0), egui::vec2(62.0, 62.0));
+                    ui.painter().rect_filled(icon, 12.0, Color32::from_white_alpha(45));
+                    crate::icons::paint(ui, icon, "push", 30.0, Color32::WHITE);
+                }
                 let hour = chrono::Local::now().format("%H").to_string().parse::<u32>().unwrap_or(12);
                 let greet = if hour < 12 { tr("Chào buổi sáng") } else if hour < 18 { tr("Chào buổi chiều") } else { tr("Chào buổi tối") };
                 // In a narrow window the lines are cut at the banner's edge (with "…"), not
                 // painted past it onto the page.
-                let text_w = (r.width() - 112.0 - 16.0).max(40.0);
-                let title = kit::elide(ui, &format!("{greet}, DevSuite"), text_w, 24.0);
-                let tagline = kit::elide(ui, tr("Gửi request HTTP, WebSocket và SSE; nhập Postman, OpenAPI hoặc cURL."), text_w, 13.0);
+                let text_w = (r.width() - text_x - 16.0).max(40.0);
+                let title_f = egui::FontId::new(if slim { 20.0 } else { 24.0 }, crate::theme::bold());
+                let title = kit::elide_with(&format!("{greet}, DevSuite"), text_w, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), title_f.clone(), Color32::WHITE).size().x));
+                // The slim banner has room for the line on two rows.
+                let mut job = egui::text::LayoutJob::simple(tr("Gửi request HTTP, WebSocket và SSE; nhập Postman, OpenAPI hoặc cURL.").to_string(), egui::FontId::proportional(13.0), Color32::WHITE, text_w);
+                job.wrap.max_rows = if slim { 2 } else { 1 };
+                let tagline = ui.fonts_mut(|f| f.layout_job(job));
                 let banner = ui.painter().with_clip_rect(r);
-                banner.text(r.left_top() + egui::vec2(112.0, 46.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(24.0, crate::theme::bold()), Color32::WHITE);
-                banner.text(r.left_top() + egui::vec2(112.0, 74.0), egui::Align2::LEFT_CENTER, tagline, egui::FontId::proportional(13.0), Color32::WHITE);
-                let mut b = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(r.left_top() + egui::vec2(112.0, 94.0), egui::vec2(400.0, 32.0))));
+                banner.text(r.left_top() + egui::vec2(text_x, if slim { 30.0 } else { 46.0 }), egui::Align2::LEFT_CENTER, title, title_f, Color32::WHITE);
+                banner.galley(r.left_top() + egui::vec2(text_x, if slim { 67.0 } else { 74.0 } - tagline.size().y / 2.0), tagline, Color32::WHITE);
+                let mut b = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(r.left_top() + egui::vec2(text_x, if slim { 100.0 } else { 94.0 }), egui::vec2(text_w, 32.0))));
                 b.horizontal(|ui| {
                     new = ui.add(egui::Button::new(RichText::new(tr("+  Request mới")).family(crate::theme::semibold()).color(c1)).fill(Color32::WHITE).min_size(egui::vec2(0.0, 30.0))).clicked();
                     // Outlined in white on a darker veil, readable on both ends of the gradient.
@@ -8104,7 +8787,11 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
         let url = resolve(t.req["url"].as_str().unwrap_or("").trim(), vars);
         let headers: Vec<(String, String)> = t.req["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|h| h["enabled"].as_bool() != Some(false) && h["key"].as_str().is_some_and(|k| !k.is_empty())).map(|h| (resolve(h["key"].as_str().unwrap_or(""), vars), resolve(h["value"].as_str().unwrap_or(""), vars))).collect();
         let protocols = resolve(t.req["protocols"].as_str().unwrap_or(""), vars);
-        t.live = Some(crate::apix::Live::connect(ui.ctx(), &url, headers, &protocols));
+        let place = if url.contains(crate::apix::MASK) { Some("URL") } else if headers.iter().any(|(_, v)| v.contains(crate::apix::MASK)) { Some("Header") } else if protocols.contains(crate::apix::MASK) { Some("Subprotocols") } else { None };
+        match place {
+            Some(w) => kit::toast(ui.ctx(), kit::Kind::Error, masked_send_text(w)),
+            None => t.live = Some(crate::apix::Live::connect(ui.ctx(), &url, headers, &protocols)),
+        }
     }
     ui.add_space(4.0);
     // Status line.
@@ -8160,6 +8847,8 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
             let w = ui.available_width() - 130.0;
             egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(6).show(ui, |ui| {
                 ui.set_width(w);
+                // As tall as the three controls beside it.
+                ui.set_min_height(80.0);
                 egui::ScrollArea::vertical().id_salt("live-msg").max_height(130.0).show(ui, |ui| {
                     let is_json = fmt == "json";
                     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
@@ -8198,7 +8887,9 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
         }
         if send {
             let text = resolve(&msg, vars);
-            if fmt == "json" && serde_json::from_str::<Value>(&text).is_err() {
+            if let Some(why) = masked_message(&text) {
+                kit::toast(ui.ctx(), kit::Kind::Error, why);
+            } else if fmt == "json" && serde_json::from_str::<Value>(&text).is_err() {
                 kit::toast(ui.ctx(), kit::Kind::Error, tr("Tin nhắn không phải JSON hợp lệ (đổi định dạng sang Chữ để gửi nguyên văn)"));
             } else if let Some(l) = t.live.as_mut() {
                 if !l.send(&text) {
@@ -8290,6 +8981,11 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
     }
 }
 
+/// A label of the time axis: one decimal on a short axis (1 ms read "1, 0, 0").
+fn axis_label(v: f32, max: f32) -> String {
+    if max < 10.0 && v.fract() != 0.0 { format!("{v:.1}") } else { format!("{v:.0}") }
+}
+
 /// How long each part of the request took, and this request's times across the history.
 fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::apix::Hist]) {
     let tm = &r["timing"];
@@ -8366,7 +9062,7 @@ fn timing_ui(ui: &mut egui::Ui, p: &Palette, t: &Tab, r: &Value, hist: &[crate::
         for frac in [0.0f32, 0.5, 1.0] {
             let y = plot.bottom() - frac * h;
             painter.hline(plot.x_range(), y, Stroke::new(1.0, p.border.gamma_multiply(0.6)));
-            painter.text(egui::pos2(plot.left() - 6.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}", max * frac), egui::FontId::proportional(10.0), p.fg3);
+            painter.text(egui::pos2(plot.left() - 6.0, y), egui::Align2::RIGHT_CENTER, axis_label(max * frac, max), egui::FontId::proportional(10.0), p.fg3);
         }
         let avg_y = plot.bottom() - avg as f32 / max * h;
         painter.hline(plot.x_range(), avg_y, Stroke::new(1.0, p.accent.gamma_multiply(0.7)));
@@ -8421,7 +9117,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
     t.diff_with = t.diff_with.min(choices.len() - 1);
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr("So với")).color(p.fg2));
-        egui::ComboBox::from_id_salt("diff-with").width(360.0).truncate().selected_text(&choices[t.diff_with].0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("diff-with").width(ui.available_width().clamp(120.0, 360.0)).truncate().selected_text(&choices[t.diff_with].0).show_ui(ui, |ui| {
             for (k, (label, _)) in choices.iter().enumerate() {
                 if ui.selectable_label(t.diff_with == k, label).clicked() {
                     t.diff_with = k;
@@ -8440,16 +9136,20 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
     use crate::apix::Op;
     let adds = lines.iter().filter(|x| x.0 == Op::Add).count();
     let dels = lines.iter().filter(|x| x.0 == Op::Del).count();
+    if adds + dels == 0 {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            crate::icons::show(ui, "check", 14.0, kit::ok_text(p));
+            ui.label(RichText::new(tr("Hai phản hồi giống nhau.")).color(p.fg2));
+        });
+        return;
+    }
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("+{adds}")).family(crate::theme::semibold()).color(kit::ok_text(p)));
         ui.label(RichText::new(format!("−{dels}")).family(crate::theme::semibold()).color(kit::bad_text(p)));
         ui.label(RichText::new(tr("dòng · khoá JSON được sắp xếp trước, nên chỉ hiện thay đổi thật")).size(11.5).color(p.fg3));
     });
     ui.add_space(4.0);
-    if adds + dels == 0 {
-        ui.label(RichText::new(tr("Hai phản hồi giống nhau.")).color(p.fg2));
-        return;
-    }
     // Changed lines with 3 lines of context; long unchanged runs fold.
     let near: Vec<bool> = {
         let mut v = vec![false; lines.len()];
@@ -8980,7 +9680,7 @@ mod pass13_tests {
         let empty = Tab::new(None, blank_request("x"));
         let mut gone = Tab::new(Some("zz".into()), json!({ "id": "zz", "url": "https://h/z" }));
         gone.dirty = true;
-        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2);
+        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols));
         assert_eq!(kept["tabs"].as_array().unwrap().len(), 3, "an untouched empty tab is not kept");
         assert!(!kept.to_string().contains("s3cret"));
         assert_eq!(kept["tabs"][0], json!({ "id": "b" }));
@@ -8991,6 +9691,159 @@ mod pass13_tests {
         assert_eq!((&back[1].1["url"], &back[1].1["auth"]["bearer"]["token"], back[1].2), (&json!("https://h/a2"), &json!("s3cret"), true));
         assert!(back[2].0.is_none() && back[2].2 && back[2].1.get("id").is_none());
         assert_eq!(tabs_from_kept(&Value::Null, cols).0.len(), 0);
+    }
+
+    #[test]
+    fn saved_secrets_return_part_by_part() {
+        let (m, e) = (crate::apix::MASK, MASK_EDITED);
+        // One field of the query edited: the others get their secret back.
+        assert_eq!(refill_text(&format!("https://h/a?token={m}&page=2"), &format!("https://h/a?token={m}&page=1"), "https://h/a?token=T0K&page=1").as_deref(), Some("https://h/a?token=T0K&page=2"));
+        assert_eq!(refill_text(&format!("https://h/b?token={m}"), &format!("https://h/a?token={m}"), "https://h/a?token=T0K"), None);
+        assert_eq!(refill_text(&format!("https://h/a?token={e}"), &format!("https://h/a?token={m}"), "https://h/a?token=T0K"), None);
+        assert_eq!(refill_text(&format!("a={m}; b=2"), &format!("a={m}; b={m}"), "a=1;b=9").as_deref(), Some("a=1; b=2"));
+        // JSON by path, also a body whose {{variable}} has no quotes.
+        let got = refill_text(&format!("{{\"n\":2,\"password\":\"{m}\"}}"), &format!("{{\"n\":1,\"password\":\"{m}\"}}"), "{\"n\":1,\"password\":\"p\"}").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), json!({ "n": 2, "password": "p" }));
+        assert_eq!(refill_text(&format!("{{\"n\": {{{{x}}}}, \"password\": \"{m}\"}}"), "{", "{\"n\": {{y}}, \"password\":\"p\"}").as_deref(), Some("{\"n\": {{x}}, \"password\": \"p\"}"));
+    }
+
+    #[test]
+    fn an_edited_secret_is_not_replaced_by_the_saved_one() {
+        let saved = json!({ "type": "request", "id": "a", "url": "https://h/a?token=A&page=1", "auth": { "type": "bearer", "bearer": { "token": "A" } } });
+        let cols = [saved.clone()];
+        let keep = |change: &dyn Fn(&mut Value), cols: Option<&[Value]>| {
+            let mut t = Tab::new(Some("a".into()), saved.clone());
+            change(&mut t.req);
+            t.dirty = true;
+            let kept = tabs_to_keep(&[t], 0, cols);
+            tabs_from_kept(&kept, &[saved.clone()]).0.remove(0).1
+        };
+        // Only the page changed: everything comes back, ready to save.
+        let page = keep(&|r| r["url"] = json!("https://h/a?token=A&page=2"), Some(&cols));
+        assert_eq!((&page["url"], &page["auth"]["bearer"]["token"]), (&json!("https://h/a?token=A&page=2"), &json!("A")));
+        assert!(masked_anywhere(&page).is_none());
+        // The token itself changed to B: neither A nor B, and Save stops.
+        let tok = keep(&|r| r["auth"]["bearer"]["token"] = json!("B"), Some(&cols));
+        assert_eq!((&tok["auth"]["bearer"]["token"], &tok["url"]), (&json!(MASK_EDITED), &saved["url"]));
+        assert!(masked_anywhere(&tok).is_some_and(|x| x.1.starts_with("Authorization")));
+        // Kept once more, the mark stays.
+        let again = keep(&|r| r["auth"]["bearer"]["token"] = json!(MASK_EDITED), Some(&cols));
+        assert_eq!(again["auth"]["bearer"]["token"], MASK_EDITED);
+        // Without the workspace there is nothing to compare with.
+        let blind = keep(&|r| r["auth"]["bearer"]["token"] = json!("B"), None);
+        assert_eq!(blind["auth"]["bearer"]["token"], MASK_EDITED);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_workspace_as_it_was() {
+        let a = |url: &str| json!({ "type": "request", "id": "a", "name": "A", "url": url });
+        let start = json!([{ "type": "collection", "id": "c", "name": "C", "items": [a("1")] }]);
+        let new = json!({ "type": "request", "id": "n", "name": "N", "url": "n" });
+        // An edit and a new request, then the save fails.
+        let (mut cols, mut flight) = (start.clone(), vec![]);
+        assert!(put_node(&mut cols, 1, "a", &a("2"), &mut flight) && add_node(&mut cols, 2, "c", &new, &mut flight));
+        assert_eq!(cols[0]["items"], json!([a("2"), new]));
+        // One saved again behind it: a success of the first leaves the second's own way back.
+        let mut queued = vec![];
+        assert!(put_node(&mut cols, 1, "a", &a("3"), &mut queued));
+        let mut second = cols.clone();
+        undo_writes(&mut second, &queued);
+        assert_eq!(second[0]["items"], json!([a("2"), new]));
+        // Both failed: back to the start, the new one is gone.
+        for w in queued {
+            note_write(&mut flight, w);
+        }
+        assert_eq!(flight.len(), 2);
+        let mut renamed = cols.clone();
+        undo_writes(&mut cols, &flight);
+        assert_eq!(cols, start);
+        // Renamed in the tree meanwhile: that name stays; deleted: it stays deleted.
+        find_node_mut(&mut renamed, "a").unwrap()["name"] = json!("Z");
+        undo_writes(&mut renamed, &flight);
+        assert_eq!(renamed[0]["items"], json!([{ "type": "request", "id": "a", "name": "Z", "url": "1" }]));
+        let mut empty = json!([]);
+        undo_writes(&mut empty, &flight);
+        assert_eq!(empty, json!([]));
+        assert!(!put_node(&mut empty, 1, "a", &a("2"), &mut flight) && !add_node(&mut empty, 2, "c", &new, &mut flight));
+        assert_eq!(flight.len(), 2);
+    }
+
+    #[test]
+    fn an_edited_secret_is_marked_once() {
+        // However many restarts it goes through.
+        let plain = json!({ "note": MASK_EDITED });
+        let mut hidden = plain.clone();
+        mark_edited(&mut hidden, &plain, None);
+        assert_eq!(hidden, plain);
+    }
+
+    #[test]
+    fn save_stops_on_any_masked_part() {
+        let m = crate::apix::MASK;
+        let place = |v: Value| masked_anywhere(&v).map(|x| x.1);
+        assert_eq!(place(json!({ "url": "u", "headers": [{ "key": "Cookie", "value": m, "enabled": false }] })).as_deref(), Some("Header"));
+        assert_eq!(place(json!({ "auth": { "type": "none", "oauth2": { "clientSecret": m } } })).as_deref(), Some("Authorization (OAuth 2.0)"));
+        assert_eq!(place(json!({ "body": { "mode": "none", "formdata": [{ "key": "pw", "value": m }] } })).as_deref(), Some("Body (form-data)"));
+        assert!(place(json!({ "message": format!("a {m}") })).is_some());
+        // Nor is such a WebSocket message sent, also with the mark of an edited secret.
+        assert!(masked_message(&format!("{{\"token\":\"{m}\"}}")).is_some() && masked_message(MASK_EDITED).is_some());
+        assert_eq!(masked_message("{\"token\":\"abc\"} •••"), None);
+        assert_eq!(place(json!({ "url": "u", "name": m, "params": [{ "key": "a", "value": "b", "description": m }] })), None);
+    }
+
+    #[test]
+    fn renaming_a_key_in_bulk_keeps_its_row() {
+        let old = json!([{ "key": "", "value": "" }, { "key": "tok", "value": "1", "type": "secret", "description": "d" }, { "key": "pic", "type": "file", "src": "C:/a.png" }]);
+        let old = old.as_array().unwrap();
+        let got = bulk_rows("token:1\nphoto:@C:/a.png", old);
+        assert_eq!((&got[0]["key"], &got[0]["type"], &got[0]["description"]), (&json!("token"), &json!("secret"), &json!("d")));
+        assert_eq!((&got[1]["key"], &got[1]["type"], &got[1]["src"]), (&json!("photo"), &json!("file"), &json!("C:/a.png")));
+        // Lines swapped: by name first.
+        assert_eq!(bulk_rows("pic:@C:/a.png\ntok:1", old)[1]["type"], "secret");
+    }
+
+    #[test]
+    fn snippets_cannot_run_what_an_import_holds() {
+        let spec = json!({ "method": "GET; calc", "url": "-Kx://h", "headers": [["X", "@/etc/passwd"]], "body": "a\n'@\ncalc\n’;calc" });
+        let ps = gen_code(&spec, "PowerShell");
+        assert!(ps.contains("$body = 'a\n''@\ncalc\n’’;calc'\n"), "{ps}");
+        assert!(ps.contains("-Uri 'http://-Kx://h' -Method 'GET; calc' "), "{ps}");
+        assert!(gen_code(&spec, "cURL").starts_with("curl --location --request 'GET; calc' 'http://-Kx://h'"));
+        let h = gen_code(&spec, "HTTPie");
+        assert!(h.contains("http 'GET; calc' 'http://-Kx://h'") && h.contains("'X:\\@/etc/passwd'"), "{h}");
+        let form = json!({ "method": "POST", "url": "http://h", "headers": [], "multipart": [{ "key": "a", "value": "@/etc/passwd" }, { "key": "b", "value": "1" }] });
+        let c = gen_code(&form, "cURL");
+        assert!(c.contains("--form-string 'a=@/etc/passwd'") && c.contains("--form 'b=1'"), "{c}");
+    }
+
+    #[test]
+    fn tabs_that_do_not_fit_and_axis_labels() {
+        assert_eq!(tabs_shown(&[50.0, 50.0, 50.0], 156.0), 3);
+        assert_eq!(tabs_shown(&[50.0, 50.0, 50.0], 155.0), 2);
+        assert_eq!(tabs_shown(&[50.0, 50.0, 50.0], 40.0), 1);
+        assert_eq!(tabs_shown(&[], 40.0), 0);
+        assert_eq!((axis_label(0.5, 1.0), axis_label(1.0, 1.0), axis_label(12.4, 24.8)), ("0.5".to_string(), "1".to_string(), "12".to_string()));
+    }
+
+    #[test]
+    fn imported_numbers_are_sent_as_text() {
+        let mut req = blank_request("x");
+        req["url"] = json!("http://h/:id");
+        req["pathVars"] = json!([{ "key": "id", "value": 7 }]);
+        req["headers"] = json!([{ "key": "X-Page", "value": 2 }, { "key": "X-None", "value": null }]);
+        let spec = build(&req, &HashMap::new(), &json!({ "type": "none" }));
+        assert_eq!(spec["url"], "http://h/7");
+        assert_eq!(spec["headers"], json!([["X-Page", "2"], ["X-None", ""]]));
+    }
+
+    #[test]
+    fn drafts_come_back_without_the_workspace() {
+        let kept = json!({ "active": 2, "tabs": [{ "id": "b" }, { "id": "a", "req": { "url": "https://h/a2" }, "dirty": true }, { "id": null, "req": { "url": "https://h/n" }, "dirty": false }, { "id": null }] });
+        let (drafts, on, waiting) = drafts_from_kept(&kept);
+        assert_eq!(drafts, vec![(Some("a".to_string()), json!({ "url": "https://h/a2" }), true), (None, json!({ "url": "https://h/n" }), false)]);
+        assert_eq!(on, 1);
+        assert_eq!(waiting, vec![json!({ "id": "b" })], "a saved request waits for the workspace");
+        assert_eq!(drafts_from_kept(&Value::Null), (vec![], 0, vec![]));
     }
 
     #[test]
