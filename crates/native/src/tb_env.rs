@@ -896,6 +896,9 @@ pub fn extract_version(s: &str) -> Option<String> {
 /// A file (or an app execution alias such as WindowsApps\python.exe) at `p`: not a folder.
 /// `symlink_metadata` so a reparse point that cannot be followed still counts.
 fn file_exists(p: &Path) -> bool {
+    if demo::on() {
+        return demo::has_file(&p.to_string_lossy());
+    }
     std::fs::symlink_metadata(p).map(|m| !m.is_dir()).unwrap_or(false)
 }
 
@@ -1016,7 +1019,8 @@ fn probe(tool: &ToolSpec, dirs: &[String], pathext: &[String]) -> ToolStatus {
     let Some(hit) = tool_program(tool.cmd, dirs, pathext, file_exists) else {
         return ToolStatus::NotFound;
     };
-    match run_with_timeout(&hit.path, tool.args, TOOL_TIMEOUT) {
+    let ran = if demo::on() { demo::tool_output(tool.cmd) } else { run_with_timeout(&hit.path, tool.args, TOOL_TIMEOUT) };
+    match ran {
         Err(err) => ToolStatus::Failed { path: hit.path, err },
         Ok(None) => ToolStatus::Timeout { path: hit.path },
         Ok(Some((code, out, err))) => {
@@ -1153,6 +1157,9 @@ const SYSTEM_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Envi
 
 /// (user values, system values, errors) from the two Environment keys.
 fn read_registry() -> (Vec<RegVal>, Vec<RegVal>, Vec<String>) {
+    if demo::on() {
+        return (demo::regs(demo::USER), demo::regs(demo::SYSTEM), Vec::new());
+    }
     #[cfg(windows)]
     {
         let mut errs = Vec::new();
@@ -1177,7 +1184,7 @@ fn read_registry() -> (Vec<RegVal>, Vec<RegVal>, Vec<String>) {
 fn read_user_path() -> Result<(String, bool), String> {
     #[cfg(windows)]
     {
-        let vals = reg::read(reg::HKCU, USER_KEY)?;
+        let vals = read_user_vars()?;
         Ok(vals.into_iter().find(|v| v.name.eq_ignore_ascii_case("PATH")).map_or((String::new(), true), |v| (v.value, v.expand)))
     }
     #[cfg(not(windows))]
@@ -1217,6 +1224,9 @@ fn apply_user_path(expected: &str, value: &str, expand: bool) -> Result<PathBuf,
 
 /// The user's variables as stored in HKCU\Environment.
 fn read_user_vars() -> Result<Vec<RegVal>, String> {
+    if demo::on() {
+        return Ok(demo::regs(demo::USER));
+    }
     #[cfg(windows)]
     {
         reg::read(reg::HKCU, USER_KEY)
@@ -1306,7 +1316,7 @@ fn same_value(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase() {
         return true;
     }
-    if !local_path_like(a) || !local_path_like(b) {
+    if demo::on() || !local_path_like(a) || !local_path_like(b) {
         return false;
     }
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -1353,9 +1363,32 @@ impl Snapshot {
     }
 }
 
+/// Whether a folder exists (in the made-up machine during a demo run).
+fn dir_exists(d: &str) -> bool {
+    if demo::on() { demo::has_dir(d) } else { Path::new(d).is_dir() }
+}
+
+/// The names of the files in a folder; empty when it cannot be read.
+fn dir_files(d: &str) -> Vec<String> {
+    if demo::on() {
+        return demo::files(d);
+    }
+    std::fs::read_dir(d)
+        .map(|rd| rd.flatten().filter(|e| e.file_type().map(|t| !t.is_dir()).unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
+}
+
+/// The variables of this process (the made-up ones during a demo run).
+fn process_vars() -> Vec<(String, String)> {
+    if demo::on() {
+        return demo::process_vars();
+    }
+    std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect()
+}
+
 fn load() -> Snapshot {
     let t0 = std::time::Instant::now();
-    let proc_vars: Vec<(String, String)> = std::env::vars_os().map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned())).collect();
+    let proc_vars = process_vars();
     let env: HashMap<String, String> = proc_vars.iter().map(|(k, v)| (k.to_uppercase(), v.clone())).collect();
     let lookup = |n: &str| env.get(&n.to_uppercase()).cloned();
     let (user, sys, errors) = read_registry();
@@ -1374,14 +1407,12 @@ fn load() -> Snapshot {
         .iter()
         .zip(&dups)
         .map(|(d, dup)| {
-            let is_dir = Path::new(d).is_dir();
+            let is_dir = dir_exists(d);
             exists.push(is_dir);
             if dup.is_some() || !is_dir {
                 return Vec::new();
             }
-            std::fs::read_dir(d)
-                .map(|rd| rd.flatten().filter(|e| e.file_type().map(|t| !t.is_dir()).unwrap_or(false)).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-                .unwrap_or_default()
+            dir_files(d)
         })
         .collect();
     let shadow = shadowed(&listing, &dups, &pathext);
@@ -1400,22 +1431,155 @@ fn load() -> Snapshot {
         .collect();
     let sys_path: Vec<String> = sys.iter().filter(|r| r.name.eq_ignore_ascii_case("PATH")).flat_map(|r| split_path(&r.value)).collect();
     let sys_dirs: Vec<String> = sys_path.iter().map(|e| expand_env(e, lookup)).collect();
-    let sys_flags = edit_flags(&sys_path, &[], |e| expand_env(e, lookup), |d| Path::new(d).is_dir());
+    let sys_flags = edit_flags(&sys_path, &[], |e| expand_env(e, lookup), dir_exists);
     let broken: HashMap<String, Vec<String>> = vars
         .iter()
         .filter_map(|r| {
-            let m = missing_paths(&r.value, |p| Path::new(p).exists());
+            let m = missing_paths(&r.value, |p| if demo::on() { demo::has_dir(p) || demo::has_file(p) } else { Path::new(p).exists() });
             (!m.is_empty()).then(|| (r.name.clone(), m))
         })
         .collect();
     Snapshot { vars, path, pathext, errors, sys_path, sys_flags, sys_dirs, broken, at: chrono::Local::now().format("%H:%M:%S").to_string(), took_ms: t0.elapsed().as_millis() }
 }
 
+/// A made-up machine for screenshots: `DEVSUITE_NATIVE_ENV_DEMO=<state>`, honoured only together
+/// with DEVSUITE_NATIVE_SHOT. While it is on, nothing is read from this PC (no environment,
+/// registry, folder or program); the state names what the page opens on (see `State::open_demo`).
+mod demo {
+    use super::{expand_env, norm_dir, RegVal};
+    use std::sync::OnceLock;
+
+    pub fn state() -> Option<&'static str> {
+        static STATE: OnceLock<Option<String>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                std::env::var_os("DEVSUITE_NATIVE_SHOT")?;
+                std::env::var("DEVSUITE_NATIVE_ENV_DEMO").ok()
+            })
+            .as_deref()
+    }
+
+    pub fn on() -> bool {
+        state().is_some()
+    }
+
+    /// (name, value, REG_EXPAND_SZ)
+    type Reg = (&'static str, &'static str, bool);
+
+    pub const USER: &[Reg] = &[
+        ("ANDROID_HOME", r"C:\Android\Sdk", false),
+        ("DATABASE_URL", "postgres://app:not-a-real-password@db.example.com:5432/shop", false),
+        ("DEMO_API_TOKEN", "made-up-value-for-a-screenshot", false),
+        ("JAVA_HOME", r"C:\Java\jdk-21", false),
+        ("JAVA_TOOL_OPTIONS", "-Xms256m -Xmx4g -Dfile.encoding=UTF-8 -Duser.timezone=Asia/Ho_Chi_Minh -XX:+UseG1GC -Djava.net.preferIPv4Stack=true", false),
+        ("MOTD", "first line\nsecond line", false),
+        ("NEW_FLAG", "1", false),
+        ("NODE_OPTIONS", "--max-old-space-size=4096", false),
+        ("Path", r"%USERPROFILE%\.cargo\bin;C:\Python312\;C:\Python312\Scripts\;%APPDATA%\npm;C:\Program Files\Git\cmd;C:\Gone\bin;C:\python312;%USERPROFILE%\AppData\Local\Programs\A tool with a rather long folder name\resources\app\bin", true),
+        ("TEMP", r"%USERPROFILE%\AppData\Local\Temp", true),
+    ];
+
+    pub const SYSTEM: &[Reg] = &[
+        ("ComSpec", r"%SystemRoot%\system32\cmd.exe", true),
+        ("NUMBER_OF_PROCESSORS", "16", false),
+        ("OS", "Windows_NT", false),
+        ("Path", r"%SystemRoot%\system32;%SystemRoot%;C:\Program Files\Git\cmd;C:\Program Files\nodejs\;C:\Program Files\dotnet\;C:\Program Files\Docker\Docker\resources\bin;C:\OldTools\bin;c:\program files\git\cmd\", true),
+        ("PATHEXT", ".COM;.EXE;.BAT;.CMD;.PS1", false),
+        ("TEMP", r"%SystemRoot%\TEMP", true),
+    ];
+
+    /// Set by Windows for the session, or different from the registry.
+    const PROCESS: &[(&str, &str)] = &[
+        ("APPDATA", r"C:\Users\demo\AppData\Roaming"),
+        ("COMPUTERNAME", "DEMO-PC"),
+        ("JAVA_HOME", r"C:\Java\jdk-17"),
+        ("SESSIONNAME", "Console"),
+        ("SystemRoot", r"C:\Windows"),
+        ("USERNAME", "demo"),
+        ("USERPROFILE", r"C:\Users\demo"),
+    ];
+
+    /// Every folder that exists, with its files.
+    const DIRS: &[(&str, &[&str])] = &[
+        (r"C:\Windows", &["explorer.exe", "notepad.exe"]),
+        (r"C:\Windows\system32", &["cmd.exe", "curl.exe", "notepad.exe", "where.exe", "wsl.exe"]),
+        (r"C:\Program Files\Git\cmd", &["git.exe", "git-gui.exe", "gitk.exe"]),
+        (r"C:\Program Files\nodejs", &["node.exe", "npm", "npm.cmd", "npx", "npx.cmd"]),
+        (r"C:\Program Files\dotnet", &["dotnet.exe"]),
+        (r"C:\Program Files\Docker\Docker\resources\bin", &["docker.exe", "docker-compose.exe"]),
+        (r"C:\Users\demo", &[]),
+        (r"C:\Users\demo\.cargo\bin", &["cargo.exe", "rustc.exe", "rustup.exe"]),
+        (r"C:\Users\demo\AppData\Local\Temp", &[]),
+        (r"C:\Users\demo\AppData\Local\Programs\A tool with a rather long folder name\resources\app\bin", &["tool.cmd"]),
+        (r"C:\Users\demo\AppData\Roaming", &[]),
+        (r"C:\Users\demo\AppData\Roaming\npm", &["npm", "npm.cmd", "pnpm", "pnpm.cmd", "yarn.cmd"]),
+        (r"C:\Python312", &["python.exe", "pythonw.exe"]),
+        (r"C:\Python312\Scripts", &["pip.exe"]),
+        (r"C:\Java\jdk-17", &[]),
+        (r"C:\Java\jdk-21", &[]),
+    ];
+
+    pub const DOTENV: &str = "API_BASE=https://api.example.com\nDEMO_API_TOKEN=another-made-up-value\nJAVA_HOME=C:\\Java\\jdk-21\nNODE_OPTIONS=--inspect\nPATH=C:\\x\nthis line is not a variable\n";
+
+    pub fn regs(list: &[Reg]) -> Vec<RegVal> {
+        list.iter().map(|(n, v, expand)| RegVal { name: n.to_string(), value: v.to_string(), expand: *expand }).collect()
+    }
+
+    /// What Windows would give the process: the machine's values, the user's over them, PATH joined,
+    /// then the session's own. NEW_FLAG is left out: it was "added after DevSuite started".
+    pub fn process_vars() -> Vec<(String, String)> {
+        let session = |n: &str| PROCESS.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.to_string());
+        let mut out: Vec<(String, String)> = PROCESS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for (name, value, expand) in USER.iter().chain(SYSTEM) {
+            if *name == "NEW_FLAG" || *name == "Path" || out.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            out.push((name.to_string(), if *expand { expand_env(value, session) } else { value.to_string() }));
+        }
+        let path: Vec<String> = SYSTEM.iter().chain(USER).filter(|r| r.0 == "Path").map(|r| expand_env(r.1, session)).collect();
+        out.push(("Path".to_string(), path.join(";")));
+        out
+    }
+
+    pub fn files(dir: &str) -> Vec<String> {
+        let key = norm_dir(dir);
+        DIRS.iter().find(|(d, _)| norm_dir(d) == key).map(|(_, f)| f.iter().map(|x| x.to_string()).collect()).unwrap_or_default()
+    }
+
+    pub fn has_dir(dir: &str) -> bool {
+        let key = norm_dir(dir);
+        DIRS.iter().any(|(d, _)| norm_dir(d) == key)
+    }
+
+    pub fn has_file(path: &str) -> bool {
+        path.rsplit_once('\\').is_some_and(|(dir, name)| files(dir).iter().any(|f| f.eq_ignore_ascii_case(name)))
+    }
+
+    /// What a tool's version command printed: an answer, an error, a failure and a timeout.
+    #[allow(clippy::type_complexity)] // The type of run_with_timeout.
+    pub fn tool_output(cmd: &str) -> Result<Option<(Option<i32>, Vec<u8>, Vec<u8>)>, String> {
+        let (code, text) = match cmd {
+            "git" => (0, "git version 2.47.1.windows.1"),
+            "node" => (0, "v22.12.0"),
+            "npm" => (0, "10.9.0"),
+            "python" => (0, "Python 3.12.8"),
+            "pip" => (0, "pip 24.3.1 from C:\\Python312\\Lib\\site-packages\\pip (python 3.12)"),
+            "rustc" => (0, "rustc 1.83.0 (90b35a623 2024-11-26)"),
+            "cargo" => (0, "cargo 1.83.0 (5ffbef321 2024-10-29)"),
+            "docker" => (1, "error during connect: the Docker daemon is not running on this made-up machine"),
+            "yarn" => return Err("made-up error".to_string()),
+            "pnpm" => return Ok(None),
+            _ => (0, "1.0.0"),
+        };
+        Ok(Some((Some(code), text.as_bytes().to_vec(), Vec::new())))
+    }
+}
+
 // ============================== UI ==============================
 
 use crate::i18n::{t, tf};
 use crate::kit;
-use crate::tb_net::{bar_row, btn_on, slot, trailing};
+use crate::tb_net::{bar_row, btn_on, btn_w, slot, trailing};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -1507,6 +1671,15 @@ struct ImportDlg {
     done: bool,
 }
 
+impl ImportDlg {
+    fn new(file: String, text: &str, current: &[RegVal]) -> Self {
+        let (parsed, bad) = parse_dotenv(text);
+        let rows = import_plan(current, &parsed);
+        let pick = rows.iter().map(import_default_pick).collect();
+        ImportDlg { file, rows, pick, bad, reveal: false, err: None, done: false }
+    }
+}
+
 /// A draft of the user's PATH. Nothing is written until the reviewed diff is confirmed.
 struct PathEditor {
     /// The stored value when the editor opened (checked again before writing).
@@ -1521,16 +1694,26 @@ struct PathEditor {
     sel: Option<usize>,
     review: bool,
     err: Option<String>,
+    /// "Close" was pressed on a changed draft: until this time (egui seconds) a second press
+    /// throws the draft away.
+    leave_at: Option<f64>,
 }
+
+/// How long the second press that throws a PATH draft away is waited for.
+const LEAVE_SECS: f64 = 4.0;
 
 /// `%NAME%` expanded with DevSuite's own environment.
 fn expand_here(s: &str) -> String {
+    if demo::on() {
+        let vars = demo::process_vars();
+        return expand_env(s, |n| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone()));
+    }
     expand_env(s, |n| std::env::var(n).ok())
 }
 
 impl PathEditor {
     fn refresh(&mut self) {
-        self.flags = edit_flags(&self.entries, &self.system, expand_here, |d| Path::new(d).is_dir());
+        self.flags = edit_flags(&self.entries, &self.system, expand_here, dir_exists);
         if self.sel.is_some_and(|i| i >= self.entries.len()) {
             self.sel = self.entries.len().checked_sub(1);
         }
@@ -1548,6 +1731,11 @@ impl PathEditor {
 fn copy(ctx: &egui::Context, text: impl Into<String>, what: String) {
     ctx.copy_text(text.into());
     kit::toast(ctx, kit::Kind::Ok, what);
+}
+
+/// The toast after copying a value: says so when the value is one the page hides.
+fn copied_value(name: &str, masked: bool) -> String {
+    if masked { tf(format!("Đã sao chép giá trị thật (đang ẩn) của {name}")) } else { tf(format!("Đã sao chép giá trị của {name}")) }
 }
 
 fn origin_label(o: Origin) -> &'static str {
@@ -1673,6 +1861,47 @@ fn open_env_dialog(ctx: &egui::Context) {
 }
 
 impl State {
+    /// Opens the made-up machine on the state a screenshot asked for: vars, open, stale, path,
+    /// syspath, edit, leave, review, which, tools, export or import.
+    fn open_demo(&mut self, ctx: &egui::Context, name: &str) {
+        // A fixed time: two shots of the same state are the same picture.
+        let snap = Arc::new(Snapshot { at: "09:41:00".to_string(), took_ms: 12, ..load() });
+        self.snap = Some(snap.clone());
+        match name {
+            "open" => self.open_var = Some("ANDROID_HOME".to_string()),
+            "stale" => self.open_var = Some("JAVA_HOME".to_string()),
+            "path" => {
+                self.tab = Tab::Path;
+                self.open_path = Some(11);
+            }
+            "syspath" => {
+                self.tab = Tab::Path;
+                self.path_view = PathView::System;
+            }
+            "edit" | "leave" | "review" => {
+                self.tab = Tab::Path;
+                self.open_editor(ctx, &snap);
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.entries.swap(0, 1);
+                    ed.entries.remove(3);
+                    ed.entries.push(r"D:\new\tools".to_string());
+                    ed.sel = Some(1);
+                    ed.refresh();
+                    ed.review = name == "review";
+                    ed.leave_at = (name == "leave").then_some(f64::INFINITY);
+                }
+            }
+            "which" => {
+                self.tab = Tab::Which;
+                self.which_q = "npm".to_string();
+            }
+            "tools" => self.tab = Tab::Tools,
+            "export" => self.export_dlg = read_user_vars().ok().map(|vars| ExportDlg { vars, secrets: false }),
+            "import" => self.import_dlg = read_user_vars().ok().map(|cur| ImportDlg::new(r"C:\Users\demo\project\.env".to_string(), demo::DOTENV, &cur)),
+            _ => {}
+        }
+    }
+
     fn reload(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -1782,7 +2011,10 @@ impl State {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         if self.snap.is_none() && self.load_rx.is_none() {
-            self.reload(&ctx);
+            match demo::state() {
+                Some(name) => self.open_demo(&ctx, name),
+                None => self.reload(&ctx),
+            }
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             if self.tab == Tab::Tools || (self.tab == Tab::Path && self.editor.is_some()) {
@@ -1802,7 +2034,7 @@ impl State {
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for e in &snap.errors {
-                ui.label(RichText::new(tf(format!("Không đọc được registry: {e}"))).size(12.0).color(kit::RED));
+                ui.label(RichText::new(tf(format!("Không đọc được registry: {e}"))).size(12.0).color(kit::bad_text(p)));
             }
             match self.tab {
                 Tab::Vars => self.vars_ui(ui, p, &ctx, &snap),
@@ -2043,8 +2275,7 @@ impl State {
         }
         let mut b = row_buttons(ui, rect, btn_w);
         if kit::icon_btn(&mut b, p, "copy", t("Sao chép giá trị")).clicked() {
-            let msg = if secret && !reveal { tf(format!("Đã sao chép giá trị thật (đang ẩn) của {}", r.name)) } else { tf(format!("Đã sao chép giá trị của {}", r.name)) };
-            copy(ctx, r.value.clone(), msg);
+            copy(ctx, r.value.clone(), copied_value(&r.name, secret && !reveal));
         }
         if kit::icon_btn(&mut b, p, "type", t("Sao chép tên")).clicked() {
             copy(ctx, r.name.clone(), tf(format!("Đã sao chép tên {}", r.name)));
@@ -2071,6 +2302,21 @@ impl State {
         if resp.clicked() {
             self.open_var = if open { None } else { Some(r.name.clone()) };
         }
+        resp.context_menu(|ui| {
+            let masked = secret && !reveal;
+            if ui.button(t("Sao chép tên")).clicked() {
+                copy(ctx, r.name.clone(), tf(format!("Đã sao chép tên {}", r.name)));
+                ui.close();
+            }
+            if ui.button(t("Sao chép giá trị")).clicked() {
+                copy(ctx, r.value.clone(), copied_value(&r.name, masked));
+                ui.close();
+            }
+            if ui.button(t("Sao chép TÊN=giá trị")).clicked() {
+                copy(ctx, format!("{}={}", r.name, r.value), copied_value(&r.name, masked));
+                ui.close();
+            }
+        });
         // The full name when the row had to cut it.
         let resp = if name_cut { resp.on_hover_text(RichText::new(&r.name).monospace()) } else { resp };
         let resp = match &r.sync {
@@ -2203,7 +2449,7 @@ impl State {
                 ui.label(RichText::new(label).size(12.0).color(c));
             };
             ui.label(RichText::new(tf(format!("{} mục", snap.path.len()))).size(12.0).color(p.fg2));
-            chip(ui, missing, tf(format!("{missing} thư mục không tồn tại")), kit::RED);
+            chip(ui, missing, tf(format!("{missing} thư mục không tồn tại")), kit::bad_text(p));
             chip(ui, dups, tf(format!("{dups} mục trùng")), kit::warn_text(p));
             chip(ui, shadow, tf(format!("{shadow} mục có lệnh bị che")), kit::warn_text(p));
         });
@@ -2249,13 +2495,13 @@ impl State {
         let mono = egui::FontId::monospace(12.5);
         ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::RIGHT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), p.fg3);
         let (icon, col, tip) = if !e.exists {
-            ("alert", kit::RED, t("Thư mục không tồn tại"))
+            ("alert", kit::bad_text(p), t("Thư mục không tồn tại"))
         } else if e.dup_of.is_some() {
             ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
         } else if !e.shadowed.is_empty() {
             ("eye-off", kit::warn_text(p), t("Có lệnh bị mục phía trước che"))
         } else {
-            ("check", kit::GREEN, t("Không có vấn đề"))
+            ("check", kit::ok_text(p), t("Không có vấn đề"))
         };
         let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 46.0, cy), Vec2::splat(14.0));
         crate::icons::paint(ui, ir, icon, 14.0, col);
@@ -2277,7 +2523,7 @@ impl State {
         let pw = (rect.right() - btn_w - bw - fw - px - 6.0).max(0.0);
         let text = if e.raw != e.dir { &e.raw } else { &e.dir };
         let shown = elide_font(ui, text, pw, &mono);
-        let tc = if !e.exists { kit::RED } else if e.dup_of.is_some() { p.fg3 } else { p.fg };
+        let tc = if !e.exists { kit::bad_text(p) } else if e.dup_of.is_some() { p.fg3 } else { p.fg };
         ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, shown, mono, tc);
         if fw > 0.0 {
             ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &flag_text, egui::FontId::proportional(11.5), kit::warn_text(p));
@@ -2311,7 +2557,7 @@ impl State {
                 }
                 ui.label(RichText::new(tf(format!("Nguồn: {}", source_label(e.source)))).size(12.0).color(p.fg2));
                 if !e.exists {
-                    ui.label(RichText::new(t("Thư mục không tồn tại: Windows bỏ qua mục này.")).size(12.0).color(kit::RED));
+                    ui.label(RichText::new(t("Thư mục không tồn tại: Windows bỏ qua mục này.")).size(12.0).color(kit::bad_text(p)));
                 }
                 if let Some(j) = e.dup_of {
                     ui.label(RichText::new(tf(format!("Trùng với mục #{}: lần xuất hiện này không có tác dụng.", j + 1))).size(12.0).color(kit::warn_text(p)));
@@ -2353,7 +2599,7 @@ impl State {
             }
             ui.add_space(6.0);
             ui.label(RichText::new(tf(format!("{} mục", snap.sys_path.len()))).size(12.0).color(p.fg2));
-            ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::RED } else { p.fg3 }));
+            ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::bad_text(p) } else { p.fg3 }));
             ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { kit::warn_text(p) } else { p.fg3 }));
         });
         ui.add_space(4.0);
@@ -2376,7 +2622,11 @@ impl State {
             .collect();
         if rows.is_empty() {
             let (title, help) = if q.is_empty() { (t("PATH không có vấn đề"), t("Mọi thư mục đều tồn tại và không trùng.")) } else { (t("Không có thư mục nào khớp"), t("Thử một phần khác của đường dẫn.")) };
-            kit::empty_state(ui, p, if q.is_empty() { "ok" } else { "search" }, RichText::new(title).size(15.0).color(p.fg), help, |_| {});
+            kit::empty_state(ui, p, if q.is_empty() { "ok" } else { "search" }, RichText::new(title).size(15.0).color(p.fg), help, |ui| {
+                if !q.is_empty() && kit::btn(ui, p, "close", t("Xoá bộ lọc")).clicked() {
+                    self.path_q.clear();
+                }
+            });
             return;
         }
         egui::ScrollArea::vertical().id_salt("env-sys-path").auto_shrink([false; 2]).show(ui, |ui| {
@@ -2389,11 +2639,11 @@ impl State {
                 let cy = rect.center().y;
                 ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::RIGHT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), p.fg3);
                 let (icon, col, tip) = if f.missing {
-                    ("alert", kit::RED, t("Thư mục không tồn tại"))
+                    ("alert", kit::bad_text(p), t("Thư mục không tồn tại"))
                 } else if f.dup_of.is_some() {
                     ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
                 } else {
-                    ("check", kit::GREEN, t("Không có vấn đề"))
+                    ("check", kit::ok_text(p), t("Không có vấn đề"))
                 };
                 let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 46.0, cy), Vec2::splat(14.0));
                 crate::icons::paint(ui, ir, icon, 14.0, col);
@@ -2404,7 +2654,7 @@ impl State {
                 let mono = egui::FontId::monospace(12.5);
                 let px = rect.left() + 60.0;
                 let pw = (rect.right() - btn_w - nw - px - 6.0).max(0.0);
-                let tc = if f.missing { kit::RED } else if f.dup_of.is_some() { p.fg3 } else { p.fg };
+                let tc = if f.missing { kit::bad_text(p) } else if f.dup_of.is_some() { p.fg3 } else { p.fg };
                 ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, elide_font(ui, raw, pw, &mono), mono, tc);
                 if nw > 0.0 {
                     ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(11.5), kit::warn_text(p));
@@ -2516,10 +2766,7 @@ impl State {
                 return;
             }
         };
-        let (parsed, bad) = parse_dotenv(&text);
-        let rows = import_plan(&current, &parsed);
-        let pick = rows.iter().map(import_default_pick).collect();
-        self.import_dlg = Some(ImportDlg { file: path.display().to_string(), rows, pick, bad, reveal: false, err: None, done: false });
+        self.import_dlg = Some(ImportDlg::new(path.display().to_string(), &text, &current));
     }
 
     /// The review of an import: every row with its change; only the ticked ones are written, and
@@ -2568,7 +2815,7 @@ impl State {
                             let writable = matches!(r.kind, ImportKind::New | ImportKind::Change(_));
                             ui.add_enabled_ui(writable, |ui| ui.checkbox(&mut dlg.pick[i], ""));
                             let (mark, col) = match &r.kind {
-                                ImportKind::New => ("+", kit::GREEN),
+                                ImportKind::New => ("+", kit::ok_text(p)),
                                 ImportKind::Change(_) => ("~", kit::warn_text(p)),
                                 ImportKind::Same => ("=", p.fg3),
                                 ImportKind::Skip(_) => ("×", p.fg3),
@@ -2593,7 +2840,7 @@ impl State {
             ui.label(RichText::new(t("Không biến nào bị xoá: chỉ thêm hoặc đổi các dòng được chọn. Giá trị cũ của các dòng đó được lưu ra một file sao lưu .env trước khi ghi (giữ 5 bản mới nhất). Chương trình đang chạy (cả DevSuite) giữ giá trị cũ cho tới khi mở lại.")).size(12.0).color(p.fg2));
             if let Some(e) = &dlg.err {
                 ui.add_space(4.0);
-                ui.label(RichText::new(e).color(kit::RED));
+                ui.label(RichText::new(e).color(kit::bad_text(p)));
             }
             ui.add_space(12.0);
             let count = dlg.pick.iter().zip(&dlg.rows).filter(|(on, r)| **on && matches!(r.kind, ImportKind::New | ImportKind::Change(_))).count();
@@ -2643,8 +2890,10 @@ impl State {
         match read_user_path() {
             Ok((orig, orig_expand)) => {
                 let entries = split_path(&orig);
-                let system = snap.path.iter().filter(|e| e.source == Source::System).map(|e| e.dir.clone()).collect();
-                let mut ed = PathEditor { orig, orig_expand, orig_entries: entries.clone(), entries, flags: Vec::new(), system, add: String::new(), sel: None, review: false, err: None };
+                // The stored machine PATH, not the running one: an entry added after DevSuite
+                // started counts too.
+                let system = snap.sys_dirs.clone();
+                let mut ed = PathEditor { orig, orig_expand, orig_entries: entries.clone(), entries, flags: Vec::new(), system, add: String::new(), sel: None, review: false, err: None, leave_at: None };
                 ed.refresh();
                 self.editor = Some(ed);
             }
@@ -2656,6 +2905,12 @@ impl State {
         let Some(ed) = self.editor.as_mut() else { return };
         let mut close = false;
         let mut edited = false;
+        // The selection moved without a click: bring its row into view.
+        let mut follow = false;
+        let now = ctx.input(|i| i.time);
+        if ed.leave_at.is_some_and(|t| now >= t) || !ed.changed() {
+            ed.leave_at = None;
+        }
         egui::Frame::new().fill(kit::accent_bg(p)).stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.5))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
@@ -2683,6 +2938,7 @@ impl State {
                 if let Some(i) = ed.entries.iter().position(|e| norm_dir(&expand_here(e)) == key) {
                     kit::toast(ctx, kit::Kind::Info, tf(format!("Thư mục này đã có ở mục #{}", i + 1)));
                     ed.sel = Some(i);
+                    follow = true;
                 } else {
                     // After the selected entry, else at the end.
                     let at = ed.sel.map_or(ed.entries.len(), |i| i + 1);
@@ -2691,6 +2947,7 @@ impl State {
                     }
                     ed.entries.insert(at, new);
                     ed.sel = Some(at);
+                    follow = true;
                     ed.add.clear();
                     edited = true;
                 }
@@ -2709,7 +2966,10 @@ impl State {
                 ed.entries = ed.orig_entries.clone();
                 edited = true;
             }
-            trailing(ui, 300.0, |ui| {
+            let sure = ed.leave_at.is_some();
+            let close_label = if sure { t("Bỏ bản nháp?") } else { t("Đóng trình sửa") };
+            let need = btn_w(ui, t("Xem thay đổi…")) + btn_w(ui, close_label) + 12.0;
+            trailing(ui, need, |ui| {
                 let can = ed.changed();
                 ui.add_enabled_ui(can, |ui| {
                     if ui.add(kit::primary(t("Xem thay đổi…"), p).min_size(Vec2::new(0.0, 30.0))).on_hover_text(t("Xem khác biệt trước khi ghi")).on_disabled_hover_text(t("Chưa có thay đổi nào")).clicked() {
@@ -2717,8 +2977,15 @@ impl State {
                         ed.err = None;
                     }
                 });
-                if kit::btn(ui, p, "close", t("Đóng trình sửa")).on_hover_text(t("Bỏ bản nháp, không ghi gì")).clicked() {
-                    close = true;
+                // A changed draft is thrown away only on a second press.
+                let r = if sure { kit::danger_btn(ui, p, "close", close_label) } else { kit::btn(ui, p, "close", close_label) };
+                if r.on_hover_text(if sure { t("Bấm lần nữa để bỏ các thay đổi chưa ghi") } else { t("Bỏ bản nháp, không ghi gì") }).clicked() {
+                    if sure || !can {
+                        close = true;
+                    } else {
+                        ed.leave_at = Some(now + LEAVE_SECS);
+                        ctx.request_repaint_after(Duration::from_secs_f64(LEAVE_SECS + 0.05));
+                    }
                 }
             });
         });
@@ -2726,7 +2993,7 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             ui.label(RichText::new(tf(format!("{} mục", ed.entries.len()))).size(12.0).color(p.fg2));
-            ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::RED } else { p.fg3 }));
+            ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::bad_text(p) } else { p.fg3 }));
             ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { kit::warn_text(p) } else { p.fg3 }));
             ui.label(RichText::new(tf(format!("{in_sys} mục đã có trong PATH hệ thống"))).size(12.0).color(if in_sys > 0 { kit::warn_text(p) } else { p.fg3 }));
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt khi đã chọn một dòng:\nAlt+↑ / Alt+↓  chuyển lên / xuống\nDelete  bỏ mục\n↑ / ↓  chọn dòng trên / dưới"));
@@ -2756,6 +3023,7 @@ impl State {
                 ed.entries.remove(i);
                 edited = true;
             }
+            follow |= alt_up || alt_down || up || down;
         }
 
         if ed.entries.is_empty() {
@@ -2768,17 +3036,20 @@ impl State {
                 let w = ui.available_width();
                 let open = ed.sel == Some(i);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
+                if open && follow {
+                    ui.scroll_to_rect(rect, None);
+                }
                 row_bg(ui, p, rect, &resp, open);
                 let cy = rect.center().y;
                 ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::RIGHT_CENTER, format!("{}", i + 1), egui::FontId::monospace(11.5), p.fg3);
                 let (icon, col, tip) = if f.missing {
-                    ("alert", kit::RED, t("Thư mục không tồn tại"))
+                    ("alert", kit::bad_text(p), t("Thư mục không tồn tại"))
                 } else if f.dup_of.is_some() {
                     ("copy", kit::warn_text(p), t("Trùng với một mục phía trước"))
                 } else if f.in_system {
                     ("info", kit::warn_text(p), t("Đã có trong PATH hệ thống (được tìm trước): mục này không có tác dụng"))
                 } else {
-                    ("check", kit::GREEN, t("Không có vấn đề"))
+                    ("check", kit::ok_text(p), t("Không có vấn đề"))
                 };
                 let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 46.0, cy), Vec2::splat(14.0));
                 crate::icons::paint(ui, ir, icon, 14.0, col);
@@ -2792,7 +3063,7 @@ impl State {
                 let nw = if note.is_empty() { 0.0 } else { ui.fonts_mut(|fo| fo.layout_no_wrap(note.clone(), egui::FontId::proportional(11.5), p.fg3).size().x) + 12.0 };
                 let px = rect.left() + 60.0;
                 let pw = (rect.right() - btn_w - nw - px - 6.0).max(0.0);
-                let tc = if f.missing { kit::RED } else if f.dup_of.is_some() { p.fg3 } else { p.fg };
+                let tc = if f.missing { kit::bad_text(p) } else if f.dup_of.is_some() { p.fg3 } else { p.fg };
                 ui.painter().text(egui::pos2(px, cy), egui::Align2::LEFT_CENTER, elide_font(ui, &ed.entries[i], pw, &mono), mono, tc);
                 if nw > 0.0 {
                     ui.painter().text(egui::pos2(px + pw + 6.0, cy), egui::Align2::LEFT_CENTER, &note, egui::FontId::proportional(11.5), kit::warn_text(p));
@@ -2836,6 +3107,7 @@ impl State {
         }
         if edited {
             ed.refresh();
+            ed.leave_at = None;
         }
         if ed.review {
             Self::review_ui(ed, ctx, p);
@@ -2871,8 +3143,8 @@ impl State {
                     for (k, s) in &diff {
                         let (mark, col) = match k {
                             DiffKind::Same => ("  ", p.fg3),
-                            DiffKind::Added => ("+ ", kit::GREEN),
-                            DiffKind::Removed => ("− ", kit::RED),
+                            DiffKind::Added => ("+ ", kit::ok_text(p)),
+                            DiffKind::Removed => ("− ", kit::bad_text(p)),
                             DiffKind::Moved => ("↕ ", kit::warn_text(p)),
                         };
                         let mut text = RichText::new(format!("{mark}{s}")).monospace().size(12.0).color(col);
@@ -2885,7 +3157,7 @@ impl State {
             });
             ui.add_space(8.0);
             if ed.entries.is_empty() {
-                ui.label(RichText::new(t("PATH của người dùng sẽ trống: các lệnh cài cho riêng bạn (npm, pip, cargo…) sẽ không chạy được theo tên.")).size(12.0).color(kit::RED));
+                ui.label(RichText::new(t("PATH của người dùng sẽ trống: các lệnh cài cho riêng bạn (npm, pip, cargo…) sẽ không chạy được theo tên.")).size(12.0).color(kit::bad_text(p)));
             }
             if value.chars().count() > 2047 {
                 ui.label(RichText::new(t("PATH dài hơn 2047 ký tự: một số chương trình cũ có thể cắt bớt.")).size(12.0).color(kit::warn_text(p)));
@@ -2893,7 +3165,7 @@ impl State {
             ui.label(RichText::new(t("Giá trị cũ được lưu vào một file sao lưu trước khi ghi. Chương trình đang chạy (cả DevSuite) giữ PATH cũ cho tới khi mở lại.")).size(12.0).color(p.fg2));
             if let Some(e) = ed.err.as_deref().filter(|e| !e.is_empty()) {
                 ui.add_space(4.0);
-                ui.label(RichText::new(e).color(kit::RED));
+                ui.label(RichText::new(e).color(kit::bad_text(p)));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -2971,6 +3243,9 @@ impl State {
         ui.label(RichText::new(tf(format!("{count} kết quả cho \"{q}\""))).size(12.0).color(p.fg2));
         ui.add_space(4.0);
         let hits = hits.clone();
+        // One width for the badge column, so the paths line up whatever the language.
+        let label_of = |k: usize, h: &Hit| if Some(k) == winner { t("Được dùng") } else if !h.runnable { t("Không chạy trực tiếp") } else { t("Bị che") };
+        let badge_w = hits.iter().enumerate().map(|(k, h)| badge_width(ui, label_of(k, h))).fold(0.0f32, f32::max);
         let mut jump: Option<usize> = None;
         egui::ScrollArea::vertical().id_salt("env-which").auto_shrink([false; 2]).show(ui, |ui| {
             for (k, h) in hits.iter().enumerate() {
@@ -2978,15 +3253,15 @@ impl State {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::hover());
                 row_bg(ui, p, rect, &resp, false);
                 let cy = rect.center().y;
-                let (label, col) = if Some(k) == winner {
-                    (t("Được dùng"), kit::GREEN)
+                let col = if Some(k) == winner {
+                    kit::ok_text(p)
                 } else if !h.runnable {
-                    (t("Không chạy trực tiếp"), kit::warn_text(p))
+                    kit::warn_text(p)
                 } else {
-                    (t("Bị che"), p.fg3)
+                    p.fg3
                 };
-                let lw = paint_badge(ui, p, egui::pos2(rect.left() + 6.0, cy), label, col);
-                let bx = rect.left() + 6.0 + lw.max(if w > 460.0 { 112.0 } else { 0.0 }) + 8.0;
+                let lw = paint_badge(ui, p, egui::pos2(rect.left() + 6.0, cy), label_of(k, h), col);
+                let bx = rect.left() + 6.0 + if w > 460.0 { badge_w } else { lw } + 8.0;
                 let idx = h.dir_index.map(|i| format!("#{}", i + 1)).unwrap_or_default();
                 let mono = egui::FontId::monospace(12.5);
                 let btn_w = 56.0;
@@ -3030,7 +3305,8 @@ impl State {
         if self.tools.is_empty() && self.load_rx.is_none() {
             self.start_tools(ctx);
         }
-        let running = self.tools.iter().filter(|s| **s == ToolStatus::Running).count();
+        // No list yet: PATH is being read again, and every tool is checked after it.
+        let running = if self.tools.is_empty() { TOOLS.len() } else { self.tools.iter().filter(|s| **s == ToolStatus::Running).count() };
         let found = self.tools.iter().filter(|s| matches!(s, ToolStatus::Done { .. } | ToolStatus::Timeout { .. } | ToolStatus::Failed { .. })).count();
         bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
@@ -3068,13 +3344,13 @@ impl State {
                 let (dot, ver, ver_col, sub) = match &st {
                     ToolStatus::Running => (p.fg3, t("Đang kiểm tra…").to_string(), p.fg3, cmd_line.clone()),
                     ToolStatus::NotFound => (p.fg3, t("Không có trong PATH").to_string(), p.fg3, cmd_line.clone()),
-                    ToolStatus::Done { path, version: Some(v), .. } => (kit::GREEN, v.clone(), p.fg, path.display().to_string()),
+                    ToolStatus::Done { path, version: Some(v), .. } => (kit::ok_text(p), v.clone(), p.fg, path.display().to_string()),
                     ToolStatus::Done { path, version: None, line, code } => {
                         let msg = if line.is_empty() { tf(format!("Lỗi (mã {})", code.map_or("?".to_string(), |c| c.to_string()))) } else { line.clone() };
                         (kit::warn_text(p), msg, kit::warn_text(p), path.display().to_string())
                     }
                     ToolStatus::Timeout { path } => (kit::warn_text(p), tf(format!("Quá {} giây, đã dừng", TOOL_TIMEOUT.as_secs())), kit::warn_text(p), path.display().to_string()),
-                    ToolStatus::Failed { path, err } => (kit::RED, tf(format!("Không chạy được: {err}")), kit::RED, path.display().to_string()),
+                    ToolStatus::Failed { path, err } => (kit::bad_text(p), tf(format!("Không chạy được: {err}")), kit::bad_text(p), path.display().to_string()),
                 };
                 ui.painter().circle_filled(egui::pos2(x + 4.0, top), 4.0, dot);
                 let name_font = egui::FontId::new(13.5, crate::theme::semibold());
@@ -3123,6 +3399,32 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_machine_is_off_by_default_and_consistent() {
+        // The tests never set the switch: every reader goes to its normal path.
+        assert!(!demo::on());
+        let vars = demo::process_vars();
+        let get = |n: &str| vars.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("TEMP"), Some(r"C:\Users\demo\AppData\Local\Temp"));
+        assert_eq!(get("NEW_FLAG"), None);
+        // PATH: the machine's 8 entries, then the user's 8, all expanded.
+        let path = split_path(get("Path").unwrap());
+        assert_eq!(path.len(), 16);
+        assert!(path.iter().all(|e| !e.contains('%')));
+        let rows = classify(&vars, &demo::regs(demo::USER), &demo::regs(demo::SYSTEM), |a, b| a == b);
+        let row = |n: &str| rows.iter().find(|r| r.name == n).unwrap();
+        assert_eq!(row("JAVA_HOME").sync, SyncState::Changed(r"C:\Java\jdk-21".to_string()));
+        assert_eq!(row("NEW_FLAG").sync, SyncState::NotLoaded);
+        assert_eq!(row("TEMP").origin, Origin::UserOverSystem);
+        assert_eq!(row("Path").origin, Origin::Merged);
+        assert!(demo::has_dir(r"c:\program files\nodejs\") && !demo::has_dir(r"C:\Gone\bin"));
+        assert!(demo::has_file(r"C:\Python312\PYTHON.exe") && !demo::has_file(r"C:\Python312\pip.exe"));
+        // The command searched for in the demo has a winner, a hidden copy and a script.
+        let hits = which("npm", &path, &parse_pathext(get("PATHEXT")), |p| demo::has_file(&p.to_string_lossy()));
+        assert_eq!(hits.iter().filter(|h| h.runnable).count(), 2);
+        assert_eq!(hits.iter().filter(|h| !h.runnable).count(), 2);
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

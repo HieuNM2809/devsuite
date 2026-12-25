@@ -13,6 +13,153 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+/// A screenshot run: nothing is renamed, moved, deleted, pasted, pinned or created from it.
+fn shot_run() -> bool {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()
+}
+
+// What the page asks the disk goes through these, so a demo run never reaches it.
+
+fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    if demo::on() { demo::list(dir) } else { od::list_dir(dir) }
+}
+
+/// Whether the item at `path` is a folder; None when nothing is there (links are not followed).
+fn item_kind(path: &Path) -> Option<bool> {
+    if demo::on() {
+        return demo::find(path).map(|e| e.dir);
+    }
+    path.symlink_metadata().ok().map(|m| m.is_dir())
+}
+
+fn dir_exists(path: &Path) -> bool {
+    if demo::on() { item_kind(path) == Some(true) } else { path.is_dir() }
+}
+
+fn has_git(dir: &Path) -> bool {
+    !demo::on() && dir.join(".git").exists()
+}
+
+fn shell_open(path: &Path, reveal: bool) -> std::io::Result<()> {
+    if demo::on() {
+        return Err(std::io::Error::other("demo"));
+    }
+    od::open_in_shell(path, reveal)
+}
+
+/// `DEVSUITE_NATIVE_ONEDRIVE_DEMO=<state>`, honoured only together with DEVSUITE_NATIVE_SHOT,
+/// shows made-up OneDrive folders. While it is on nothing is read from this PC: no folder, file,
+/// drive or saved setting. The state names what the tab opens on (see `OneDrive::open_demo`).
+mod demo {
+    use super::*;
+    use std::sync::OnceLock;
+
+    pub fn state() -> Option<&'static str> {
+        static STATE: OnceLock<Option<String>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                std::env::var_os("DEVSUITE_NATIVE_SHOT")?;
+                std::env::var("DEVSUITE_NATIVE_ONEDRIVE_DEMO").ok()
+            })
+            .as_deref()
+    }
+
+    pub fn on() -> bool {
+        state().is_some()
+    }
+
+    pub const ROOT: &str = r"C:\Demo\OneDrive - Contoso Vietnam Trading";
+    const ROOT2: &str = r"C:\Demo\OneDrive";
+    /// 1 June 2025, 08:00 UTC: the items' dates count back from it.
+    const DAY0: u64 = 1_748_764_800;
+
+    /// (path under ROOT, folder, bytes, days before DAY0, state)
+    const ITEMS: &[(&str, bool, u64, u64, &str)] = &[
+        ("Archive 2023", true, 0, 520, "cloud"),
+        ("Báo cáo", true, 0, 3, "local"),
+        ("Empty folder", true, 0, 9, "local"),
+        ("Photos", true, 0, 40, "local"),
+        ("Projects", true, 0, 1, "pinned"),
+        ("Báo cáo tổng hợp.docx", false, 482_113, 2, "local"),
+        ("Budget 2025.xlsx", false, 91_402, 12, "cloud"),
+        ("Demo recording.mp4", false, 734_003_200, 31, "cloud"),
+        ("notes.md", false, 2_318, 0, "pinned"),
+        ("Presentation with a very long file name that does not fit in a narrow column (final version 3).pptx", false, 18_874_368, 6, "local"),
+        ("sunset.png", false, 3_460_301, 40, "local"),
+        ("backup.zip", false, 209_715_200, 77, "local"),
+        ("flow.mmd", false, 1_204, 5, "local"),
+        (r"Báo cáo\Báo cáo tháng 5.docx", false, 301_220, 3, "local"),
+        (r"Báo cáo\Báo cáo tháng 4.docx", false, 298_004, 33, "cloud"),
+        (r"Báo cáo\Số liệu", true, 0, 33, "local"),
+        (r"Báo cáo\Số liệu\bao cao quy 1.csv", false, 45_870, 60, "local"),
+        (r"Photos\beach.jpg", false, 5_242_880, 41, "local"),
+        (r"Photos\beach copy.jpg", false, 5_242_880, 41, "local"),
+        (r"Photos\team.jpg", false, 4_194_304, 44, "cloud"),
+        (r"Projects\backup.zip", false, 209_715_200, 77, "pinned"),
+        (r"Projects\main.rs", false, 6_120, 1, "pinned"),
+        (r"Projects\notes.md", false, 1_020, 8, "pinned"),
+    ];
+
+    pub fn roots() -> Vec<(String, PathBuf)> {
+        [ROOT, ROOT2].iter().map(|r| (name_of(Path::new(r)), PathBuf::from(r))).collect()
+    }
+
+    pub fn at(rel: &str) -> PathBuf {
+        Path::new(ROOT).join(rel)
+    }
+
+    fn all() -> Vec<Entry> {
+        let mut v: Vec<Entry> = ITEMS
+            .iter()
+            .map(|&(rel, dir, size, days, state)| {
+                let path = at(rel);
+                Entry { name: name_of(&path), path, dir, size, mtime: DAY0 - days * 86_400 - days * 613, state }
+            })
+            .collect();
+        v.extend(roots().into_iter().map(|(name, path)| Entry { name, path, dir: true, size: 0, mtime: DAY0, state: "local" }));
+        v
+    }
+
+    pub fn find(path: &Path) -> Option<Entry> {
+        all().into_iter().find(|e| eq_ci(&e.path, path))
+    }
+
+    pub fn list(dir: &Path) -> std::io::Result<Vec<Entry>> {
+        if !find(dir).is_some_and(|e| e.dir) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let mut v: Vec<Entry> = all().into_iter().filter(|e| inside(&e.path, Path::new(ROOT)) && e.path.parent().is_some_and(|d| eq_ci(d, dir))).collect();
+        v.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        Ok(v)
+    }
+
+    pub fn saved() -> Saved {
+        Saved { favs: vec![at("Projects"), at(r"Báo cáo\Số liệu"), at("No longer there")], recent: vec![at("notes.md"), at(r"Projects\main.rs"), at("Budget 2025.xlsx")], ..Saved::default() }
+    }
+
+    /// A made-up picture: a sky over a sea.
+    pub fn picture(px: u32) -> egui::ColorImage {
+        let (w, h) = (px as usize, px as usize * 2 / 3);
+        let pixels = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let f = (y * 255 / h.max(1)) as u8;
+                let (dx, dy) = (x as f32 - w as f32 * 0.7, y as f32 - h as f32 * 0.4);
+                if dx.hypot(dy) < h as f32 * 0.14 {
+                    Color32::from_rgb(255, 236, 170)
+                } else if y > h * 2 / 3 {
+                    Color32::from_rgb(20, 70 + f / 5, 110 + f / 5)
+                } else {
+                    Color32::from_rgb(235, 120 + f / 3, 90 + f / 4)
+                }
+            })
+            .collect();
+        egui::ColorImage::new([w, h], pixels)
+    }
+
+    pub const TEXT: &str = "# Notes\n\n- a made-up file for a screenshot\n- a line that is longer than the details panel is wide, so it has to scroll sideways\n\n1. first\n2. second\n";
+}
+
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 enum SortKey {
     Name,
@@ -480,15 +627,17 @@ pub struct OneDrive {
     /// "Đi tới đường dẫn" (Ctrl+L): the text typed, and whether to select it all on opening.
     goto_input: Option<String>,
     goto_sel: bool,
+    /// The demo state still to be opened, on the first frame.
+    demo_todo: Option<&'static str>,
 }
 
 impl OneDrive {
     pub fn new(saved: Option<PathBuf>) -> Self {
-        let roots = od::list_roots();
+        let roots = if demo::on() { demo::roots() } else { od::list_roots() };
         let cwd = saved
-            .filter(|p| p.is_dir() && root_for(&roots, p).is_some())
+            .filter(|p| dir_exists(p) && root_for(&roots, p).is_some())
             .or_else(|| roots.first().map(|(_, p)| p.clone()));
-        let LoadedSaved { saved, note, writable } = load_saved_from(&saved_path(), std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
+        let LoadedSaved { saved, note, writable } = if demo::on() { LoadedSaved { saved: demo::saved(), note: None, writable: false } } else { load_saved_from(&saved_path(), !shot_run()) };
         let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
         let mut me = Self {
             roots,
@@ -540,6 +689,7 @@ impl OneDrive {
             report: None,
             goto_input: None,
             goto_sel: false,
+            demo_todo: demo::state(),
         };
         if let Some(c) = cwd {
             me.go(c);
@@ -549,6 +699,59 @@ impl OneDrive {
             me.message = Some((n, true));
         }
         me
+    }
+
+    /// The state a screenshot asked for: list, grid, details, folder, many, sizes, side, search,
+    /// nofind, empty, deep, message, delete, delete1, rename, ext, newfolder, goto, gotoerr, paste,
+    /// pasting, large or dupes.
+    fn open_demo(&mut self, ctx: &egui::Context, name: &str) {
+        let long = self.items.iter().map(|e| e.path.clone()).max_by_key(|p| p.as_os_str().len()).unwrap_or_default();
+        let several = vec![demo::at("Báo cáo"), demo::at("Budget 2025.xlsx"), long.clone()];
+        match name {
+            "grid" => self.view = View::Grid,
+            "details" => {
+                self.details = true;
+                self.select_one(demo::at("notes.md"));
+            }
+            "folder" => self.details = true,
+            "many" => {
+                self.details = true;
+                self.selected = several.into_iter().collect();
+            }
+            "sizes" => self.start_sizes(ctx, self.items.iter().filter(|e| e.dir).map(|e| e.path.clone()).collect()),
+            "side" => self.sidebar = true,
+            "search" | "nofind" => {
+                self.filter = if name == "search" { "bao cao" } else { "zzz" }.into();
+                self.start_search(ctx);
+            }
+            "empty" => self.go(demo::at("Empty folder")),
+            "deep" => self.go(demo::at(r"Báo cáo\Số liệu")),
+            "message" => self.message = Some((format!("{}: made-up error", long.display()), true)),
+            "delete" => self.ask_delete(several),
+            "delete1" => self.ask_delete(vec![long]),
+            "rename" | "ext" => {
+                self.start_rename(demo::at("notes.md"), if name == "ext" { "notes.txt" } else { "notes.md" }.into());
+                self.rename_ext_ok = (name == "ext").then(|| "notes.txt".into());
+            }
+            "newfolder" => self.start_new_folder(),
+            "goto" => self.start_goto(),
+            "gotoerr" => {
+                self.start_goto();
+                if let Err(e) = self.goto_path(r"C:\Windows") {
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("od-goto-err"), e));
+                }
+            }
+            "paste" => {
+                self.clip = Some(Clip { paths: vec![demo::at(r"Projects\notes.md"), demo::at(r"Projects\backup.zip"), demo::at(r"Projects\main.rs")], cut: true });
+                self.paste(ctx, PathBuf::from(demo::ROOT), None);
+            }
+            "pasting" => {
+                let prog = PasteProg { total: 734_003_200, done: 251_658_240, items: 3, items_done: 1, current: name_of(&long), ..Default::default() };
+                self.pasting = Some(PasteJob { cancel: Arc::new(AtomicBool::new(false)), shared: Arc::new(Mutex::new(prog)), cut: false, started: std::time::Instant::now() });
+            }
+            "large" | "dupes" => self.start_report(ctx, if name == "large" { ReportKind::Large } else { ReportKind::Dupes }, PathBuf::from(demo::ROOT)),
+            _ => {}
+        }
     }
 
     pub fn cwd(&self) -> Option<&Path> {
@@ -564,7 +767,7 @@ impl OneDrive {
         self.text_cache = None;
         self.created_cache = None;
         if self.load(c.clone()) {
-            let gone = |p: &PathBuf| p.symlink_metadata().is_err();
+            let gone = |p: &PathBuf| item_kind(p).is_none();
             self.selected.retain(|p| !gone(p));
             if let Some(s) = self.search.as_mut() {
                 s.found.retain(|e| !gone(&e.path));
@@ -572,9 +775,9 @@ impl OneDrive {
             if self.focus.as_ref().is_some_and(gone) {
                 self.focus = None;
             }
-        } else if !c.is_dir() {
+        } else if !dir_exists(&c) {
             // Deleted or renamed elsewhere: the stale list would act on paths that are gone.
-            let up = self.root_of(&c).and_then(|(_, r)| nearest_existing(&c, r, &|d: &Path| d.is_dir()));
+            let up = self.root_of(&c).and_then(|(_, r)| nearest_existing(&c, r, &dir_exists));
             if let Some(up) = up {
                 if self.enter(up) {
                     self.message = Some((crate::i18n::tf(format!("Thư mục “{}” không còn: đã mở thư mục cha", name_of(&c))), true));
@@ -585,7 +788,7 @@ impl OneDrive {
 
     /// Reads folder `path` into the list; false (with the error shown) when it cannot be read.
     fn load(&mut self, path: PathBuf) -> bool {
-        match od::list_dir(&path) {
+        match list_dir(&path) {
             Ok(items) => {
                 self.items = items;
                 self.cwd = Some(path);
@@ -689,12 +892,16 @@ impl OneDrive {
             actions.push(Action::OpenInMermaid(e.path.clone()));
         } else if is_text_file(&e.path, &ext, e.size) {
             actions.push(Action::OpenInCode(e.path.clone()));
-        } else if let Err(err) = od::open_in_shell(&e.path, false) {
+        } else if let Err(err) = shell_open(&e.path, false) {
             self.message = Some((err.to_string(), true));
         }
     }
 
     fn pin(&mut self, paths: Vec<PathBuf>, keep: bool) {
+        if shot_run() {
+            self.message = Some((crate::i18n::t("Không ghi trong chế độ chụp màn hình.").into(), true));
+            return;
+        }
         let errors = od::set_pinned(&paths, keep);
         self.message = Some(if errors.is_empty() {
             (if keep { crate::i18n::t("Luôn giữ trên máy này: OneDrive đang tải về").into() } else { crate::i18n::t("Đã giải phóng dung lượng (chỉ giữ trên mạng)").into() }, false)
@@ -728,7 +935,7 @@ impl OneDrive {
 
     /// Opens the rename dialog for `path`, the name without its extension selected (as Explorer).
     fn start_rename(&mut self, path: PathBuf, name: String) {
-        let dir = path.is_dir();
+        let dir = dir_exists(&path);
         self.naming_sel = Some(stem_chars(&name, dir));
         self.rename_ext_ok = None;
         self.naming = Some((Some(path), name));
@@ -738,7 +945,7 @@ impl OneDrive {
     fn start_new_folder(&mut self) {
         // A name not taken yet ("Thư mục mới (2)"…), as Explorer suggests.
         let cwd = self.cwd.clone();
-        let name = free_name(crate::i18n::t("Thư mục mới"), &|n| cwd.as_ref().is_some_and(|c| c.join(n).symlink_metadata().is_ok()));
+        let name = free_name(crate::i18n::t("Thư mục mới"), &|n| cwd.as_ref().is_some_and(|c| item_kind(&c.join(n)).is_some()));
         self.naming_sel = Some(name.chars().count());
         self.rename_ext_ok = None;
         self.naming = Some((None, name));
@@ -757,6 +964,9 @@ impl OneDrive {
             return;
         }
         let ctx = ui.ctx().clone();
+        if let Some(name) = self.demo_todo.take() {
+            self.open_demo(&ctx, name);
+        }
         // Keys pressed while a dialog was open belong to the dialog, even in the frame it closes.
         let modal_before = self.modal_open();
         let cwd_before = self.cwd.clone();
@@ -804,13 +1014,15 @@ impl OneDrive {
                 // Cut, not wrapped: in a wrapping toolbar a long account name ("OneDrive - Company")
                 // broke onto a second line and made the box taller than the buttons.
                 let root_tip = cur_root.clone();
-                let cr = egui::ComboBox::from_id_salt("od-root").selected_text(cur_root).width(if roomy { 190.0 } else { 140.0 }).truncate().show_ui(ui, |ui| {
+                let rw = if roomy { 190.0 } else { 140.0 };
+                // In a slot, as the kind filter below: it moves to the next line as a whole.
+                let cr = crate::tb_net::slot(ui, rw, egui::Layout::left_to_right(egui::Align::Center), |ui| egui::ComboBox::from_id_salt("od-root").selected_text(cur_root).width(rw).truncate().show_ui(ui, |ui| {
                     for (name, path) in &self.roots {
                         if ui.selectable_label(false, name).clicked() {
                             pick = Some(path.clone());
                         }
                     }
-                });
+                }));
                 cr.response.on_hover_text(root_tip);
                 if let Some(pth) = pick {
                     self.go(pth);
@@ -822,7 +1034,8 @@ impl OneDrive {
                 if ui.add_enabled(can_fwd, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("Tiến tới (Alt+→)"))).clicked() {
                     self.history(true);
                 }
-                if crate::kit::btn(ui, p, "push", "").on_hover_text(crate::i18n::t("Lên thư mục cha (Backspace)")).clicked() {
+                let can_up = self.cwd.as_deref().is_some_and(|c| self.root_of(c).is_some_and(|(_, r)| !eq_ci(r, c)));
+                if ui.add_enabled(can_up, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "push", "")).on_hover_text(crate::i18n::t("Lên thư mục cha (Backspace)")).clicked() {
                     self.up();
                 }
                 if crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() {
@@ -1016,7 +1229,7 @@ impl OneDrive {
         if let Some((m, is_err)) = &self.message {
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.add(egui::Label::new(RichText::new(m).color(if *is_err { crate::kit::RED } else { ok_green(p) })).wrap());
+                ui.add(egui::Label::new(RichText::new(m).color(if *is_err { crate::kit::bad_text(p) } else { ok_green(p) })).wrap());
             });
         }
         ui.add_space(4.0);
@@ -1100,7 +1313,7 @@ impl OneDrive {
                 .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Ctrl+L đi tới đường dẫn · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
         });
         if let Some(path) = rq.goto.take() {
-            let ok = path.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r));
+            let ok = dir_exists(&path) && self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r));
             if ok {
                 self.go(path);
             } else {
@@ -1198,7 +1411,7 @@ impl OneDrive {
             self.start_search(&ctx);
         }
         // Keyboard
-        if ui.input(|i| i.key_pressed(egui::Key::F5)) {
+        if !self.modal_open() && ui.input(|i| i.key_pressed(egui::Key::F5)) {
             self.reload();
         }
         let free = !modal_before && !self.modal_open() && self.cwd == cwd_before && !ctx.egui_wants_keyboard_input() && !ctx.any_popup_open();
@@ -1222,7 +1435,7 @@ impl OneDrive {
             ("terminal", "Terminal", t("Mở Terminal tại đây"), 2),
             ("code", "Code", t("Mở thư mục này trong Code"), 3),
         ];
-        if c.join(".git").exists() {
+        if has_git(&c) {
             items.push(("git", "Git", t("Mở kho này trong Git"), 4));
         }
         items.push(("external", t("OneDrive trên web"), t("OneDrive trên web"), 5));
@@ -1240,7 +1453,7 @@ impl OneDrive {
             if r.clicked() {
                 match k {
                     0 => {
-                        let _ = od::open_in_shell(&c, false);
+                        let _ = shell_open(&c, false);
                     }
                     1 => actions.push(Action::OpenInArke(c.clone())),
                     2 => actions.push(Action::OpenTerminal(c.clone())),
@@ -1341,7 +1554,7 @@ impl OneDrive {
     /// read once while the dropdown is open. Names and attributes only, nothing is downloaded.
     fn crumb_children(&mut self, dir: &Path) -> (Vec<(String, PathBuf)>, usize) {
         if self.crumb_menu.as_ref().is_none_or(|(d, _)| !eq_ci(d, dir)) {
-            let kids = od::list_dir(dir).map(|v| subfolders(&v)).unwrap_or_default();
+            let kids = list_dir(dir).map(|v| subfolders(&v)).unwrap_or_default();
             self.crumb_menu = Some((dir.to_path_buf(), kids));
         }
         let all = self.crumb_menu.as_ref().map(|(_, k)| k.as_slice()).unwrap_or_default();
@@ -1449,7 +1662,7 @@ impl OneDrive {
         let c = self.cwd.clone()?;
         let fresh = self.disk_cache.as_ref().is_some_and(|(d, at, _)| eq_ci(d, &c) && at.elapsed() < std::time::Duration::from_secs(10));
         if !fresh {
-            self.disk_cache = Some((c.clone(), std::time::Instant::now(), disk_free(&c)));
+            self.disk_cache = Some((c.clone(), std::time::Instant::now(), if demo::on() { Some((31 << 30, 476 << 30)) } else { disk_free(&c) }));
         }
         self.disk_cache.as_ref().and_then(|(_, _, v)| *v)
     }
@@ -1610,7 +1823,7 @@ impl OneDrive {
                     if resp.double_clicked() {
                         rq.open = Some(e.clone());
                     }
-                    resp.context_menu(|ui| self.item_menu(ui, e, shown, searching, actions, rq));
+                    resp.context_menu(|ui| self.item_menu(ui, p, e, shown, searching, actions, rq));
                 });
             });
     }
@@ -1618,8 +1831,9 @@ impl OneDrive {
     /// The grid view: tiles with an icon, or a thumbnail for pictures on this device.
     #[allow(clippy::too_many_arguments)]
     fn grid_ui(&mut self, ui: &mut egui::Ui, p: &Palette, shown: &[Entry], sizes: &HashMap<PathBuf, SizeSum>, avail: f32, actions: &mut Vec<Action>, rq: &mut Reqs) {
-        // Sorting, as the list's column headers do.
-        ui.horizontal(|ui| {
+        // Sorting, as the list's column headers do. Between the two side panels the row wraps.
+        let top = ui.cursor().top();
+        ui.horizontal_wrapped(|ui| {
             ui.add_space(6.0);
             ui.label(RichText::new(crate::i18n::t("Sắp xếp")).size(12.0).color(p.fg3));
             let mut k = self.sort.0;
@@ -1644,7 +1858,7 @@ impl OneDrive {
         let cols = grid_cols(ui.available_width() - 16.0, GRID_GAP);
         self.cols = cols;
         let stride = TILE_H + GRID_GAP;
-        let h = (avail - 34.0).max(120.0);
+        let h = (avail - (ui.cursor().top() - top).max(34.0)).max(120.0);
         self.page = ((h / stride).floor() as usize).max(1);
         let focus_idx = self.focus.as_ref().and_then(|f| shown.iter().position(|e| &e.path == f));
         let searching = self.search.is_some();
@@ -1676,7 +1890,7 @@ impl OneDrive {
                                 if resp.double_clicked() {
                                     rq.open = Some(e.clone());
                                 }
-                                resp.context_menu(|ui| self.item_menu(ui, e, shown, searching, actions, rq));
+                                resp.context_menu(|ui| self.item_menu(ui, p, e, shown, searching, actions, rq));
                             }
                         });
                     }
@@ -1740,7 +1954,8 @@ impl OneDrive {
     }
 
     /// The right-click menu of an item (the selection, when the item is in it).
-    fn item_menu(&mut self, ui: &mut egui::Ui, e: &Entry, shown: &[Entry], searching: bool, actions: &mut Vec<Action>, rq: &mut Reqs) {
+    #[allow(clippy::too_many_arguments)]
+    fn item_menu(&mut self, ui: &mut egui::Ui, p: &Palette, e: &Entry, shown: &[Entry], searching: bool, actions: &mut Vec<Action>, rq: &mut Reqs) {
         if !self.selected.contains(&e.path) {
             self.selected = HashSet::from([e.path.clone()]);
             self.anchor = Some(e.path.clone());
@@ -1765,7 +1980,7 @@ impl OneDrive {
             actions.push(Action::OpenInArke(e.path.clone()));
             ui.close();
         }
-        if e.dir && e.path.join(".git").exists() && ui.button(crate::i18n::t("Mở trong Git")).clicked() {
+        if e.dir && has_git(&e.path) && ui.button(crate::i18n::t("Mở trong Git")).clicked() {
             actions.push(Action::OpenInGit(e.path.clone()));
             ui.close();
         }
@@ -1783,7 +1998,7 @@ impl OneDrive {
             ui.close();
         }
         if ui.button(crate::i18n::t("Hiện trong Explorer")).clicked() {
-            let _ = od::open_in_shell(&e.path, true);
+            let _ = shell_open(&e.path, true);
             ui.close();
         }
         // Folder size, for the selected folders.
@@ -1814,10 +2029,12 @@ impl OneDrive {
         ui.separator();
         if ui.button(crate::i18n::t("Sao chép đường dẫn")).clicked() {
             ui.ctx().copy_text(sel.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
+            crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", sel.len())));
             ui.close();
         }
         if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
             ui.ctx().copy_text(sel.iter().map(|x| name_of(x)).collect::<Vec<_>>().join("\r\n"));
+            crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::t("Đã sao chép"));
             ui.close();
         }
         ui.separator();
@@ -1862,7 +2079,7 @@ impl OneDrive {
             ui.close();
         }
         ui.separator();
-        if ui.button(RichText::new(crate::i18n::tf(format!("Chuyển vào Thùng rác{n}…    Del"))).color(crate::kit::RED)).clicked() {
+        if ui.button(RichText::new(crate::i18n::tf(format!("Chuyển vào Thùng rác{n}…    Del"))).color(crate::kit::bad_text(p))).clicked() {
             rq.del = Some(sel.clone());
             ui.close();
         }
@@ -1994,7 +2211,7 @@ impl OneDrive {
                     crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", 1)));
                 }
                 if crate::kit::btn(ui, p, "folder", t("Hiện trong Explorer")).clicked() {
-                    let _ = od::open_in_shell(&e.path, true);
+                    let _ = shell_open(&e.path, true);
                 }
             });
         });
@@ -2260,7 +2477,7 @@ impl OneDrive {
             .show(ctx, |ui| {
                 ui.set_width(modal_w(ctx, 420.0));
                 ui.horizontal(|ui| {
-                    crate::icons::show(ui, "trash", 18.0, crate::kit::RED);
+                    crate::icons::show(ui, "trash", 18.0, crate::kit::bad_text(p));
                     let title = match paths.as_slice() {
                         [one] => crate::i18n::tf(format!("Chuyển “{}” vào Thùng rác?", name_of(one))),
                         many => crate::i18n::tf(format!("Chuyển {} mục vào Thùng rác?", many.len())),
@@ -2270,7 +2487,7 @@ impl OneDrive {
                 if paths.len() > 1 {
                     ui.add_space(6.0);
                     for q in paths.iter().take(6) {
-                        ui.label(RichText::new(format!("•  {}", name_of(q))).color(p.fg2));
+                        ui.add(egui::Label::new(RichText::new(format!("•  {}", name_of(q))).color(p.fg2)).truncate());
                     }
                     if paths.len() > 6 {
                         ui.label(RichText::new(crate::i18n::tf(format!("… và {} mục khác", paths.len() - 6))).color(p.fg3));
@@ -2302,7 +2519,7 @@ impl OneDrive {
             let cx = ctx.clone();
             // The shell blocks while it works (and may show its progress or a warning).
             std::thread::spawn(move || {
-                let r = recycle(&paths);
+                let r = if shot_run() { Err(crate::i18n::t("Không ghi trong chế độ chụp màn hình.").to_string()) } else { recycle(&paths) };
                 let _ = tx.send((paths.len(), r));
                 cx.request_repaint();
             });
@@ -2488,6 +2705,9 @@ fn attrs_on_device(attrs: u32) -> bool {
 
 /// The file's contents are on this device, checked again just before reading them.
 fn on_device(path: &Path) -> bool {
+    if demo::on() {
+        return demo::find(path).is_some_and(|e| !e.dir && e.state != "cloud");
+    }
     let Ok(m) = path.symlink_metadata() else { return false };
     #[cfg(windows)]
     {
@@ -2505,6 +2725,9 @@ fn decode_thumb(path: &Path, px: u32) -> Option<egui::ColorImage> {
     if !on_device(path) {
         return None;
     }
+    if demo::on() {
+        return Some(demo::picture(px));
+    }
     let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let t = img.thumbnail(px, px).to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw()))
@@ -2516,6 +2739,9 @@ fn read_head(path: &Path, n: usize) -> Option<String> {
     use std::io::Read;
     if !on_device(path) {
         return None;
+    }
+    if demo::on() {
+        return Some(demo::TEXT.to_string());
     }
     let mut buf = Vec::with_capacity(n);
     std::fs::File::open(path).ok()?.take(n as u64).read_to_end(&mut buf).ok()?;
@@ -2593,7 +2819,7 @@ fn sum_tree(start: Node, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<Node
 /// A folder's items for the size walk: names and attributes only. Links and junctions are not
 /// followed (they list as files of size 0).
 fn list_nodes(dir: &Path) -> std::io::Result<Vec<Node>> {
-    Ok(od::list_dir(dir)?
+    Ok(list_dir(dir)?
         .into_iter()
         .map(|e| Node { unpopulated: e.dir && unpopulated(&e.path), cloud: e.state == "cloud", dir: e.dir, size: e.size, path: e.path })
         .collect())
@@ -2798,6 +3024,9 @@ fn is_heavy(name: &str) -> bool {
 
 /// A folder whose contents are not on this device yet: listing it would fetch it from the cloud.
 fn unpopulated(path: &Path) -> bool {
+    if demo::on() {
+        return demo::find(path).is_some_and(|e| e.dir && e.state == "cloud");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -2823,7 +3052,7 @@ fn walk(root: PathBuf, words: &[String], cancel: &AtomicBool, out: &Mutex<Found>
             }
             break;
         }
-        let Ok(list) = od::list_dir(&dir) else { continue };
+        let Ok(list) = list_dir(&dir) else { continue };
         let mut hits = Vec::new();
         let mut skipped = 0;
         for e in list {
@@ -3114,7 +3343,7 @@ impl OneDrive {
     /// When `path` was created (from its attributes), read once per item.
     fn created_of(&mut self, path: &Path) -> Option<u64> {
         if self.created_cache.as_ref().map(|(p, _)| p.as_path()) != Some(path) {
-            let c = path.symlink_metadata().and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            let c = if demo::on() { demo::find(path).map(|e| e.mtime - 3_600) } else { path.symlink_metadata().and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()) };
             self.created_cache = Some((path.to_path_buf(), c));
         }
         self.created_cache.as_ref().and_then(|(_, c)| *c)
@@ -3151,7 +3380,7 @@ impl OneDrive {
                 let trimmed = name.trim();
                 if let Some(problem) = name_problem(trimmed) {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(problem).size(12.0).color(crate::kit::RED)).wrap());
+                    ui.add(egui::Label::new(RichText::new(problem).size(12.0).color(crate::kit::bad_text(p))).wrap());
                 } else if warned.as_deref() == Some(trimmed) {
                     let old = target.as_deref().map(name_of).unwrap_or_default();
                     ui.add_space(4.0);
@@ -3190,7 +3419,7 @@ impl OneDrive {
                 return;
             }
             // A file whose extension changes: asked once in the dialog, renamed on the second try.
-            if ext_changed(&old_name, &name, old.is_dir()) && self.rename_ext_ok.as_deref() != Some(name.as_str()) {
+            if ext_changed(&old_name, &name, dir_exists(old)) && self.rename_ext_ok.as_deref() != Some(name.as_str()) {
                 self.rename_ext_ok = Some(name.clone());
                 self.naming = Some((target, name));
                 return;
@@ -3199,6 +3428,7 @@ impl OneDrive {
         self.rename_ext_ok = None;
         let Some(cwd) = self.cwd.clone() else { return };
         let result = match &target {
+            _ if shot_run() => Err(crate::i18n::t("Không ghi trong chế độ chụp màn hình.").to_string()),
             Some(old) => {
                 let new = old.with_file_name(&name);
                 // A change of case only ("bao cao" to "Bao cao", "đ" to "Đ") is the same item.
@@ -3226,7 +3456,16 @@ impl OneDrive {
                     }
                     self.reload();
                 } else {
-                    self.go(cwd.clone());
+                    // The filter stays (renaming several filtered files one after the other),
+                    // unless it would hide the item just named.
+                    self.search = None;
+                    self.message = None;
+                    self.reload();
+                    if !self.sorted_filtered().iter().any(|e| eq_ci(&e.path, &new_path)) {
+                        self.filter.clear();
+                        self.kind = Kind::All;
+                        self.sync = SyncFilter::All;
+                    }
                 }
                 self.select_one(new_path);
             }
@@ -3295,10 +3534,10 @@ impl OneDrive {
         if !self.roots.iter().any(|(_, r)| eq_ci(r, &path) || inside(&path, r)) {
             return Err(t("Chỉ đi tới được thư mục hoặc file trong OneDrive.").into());
         }
-        let Ok(m) = path.symlink_metadata() else {
+        let Some(dir) = item_kind(&path) else {
             return Err(crate::i18n::tf(format!("Không tìm thấy {}", path.display())));
         };
-        if m.is_dir() {
+        if dir {
             self.go(path);
         } else if let Some(dir) = path.parent() {
             self.go(dir.to_path_buf());
@@ -3339,7 +3578,7 @@ impl OneDrive {
                 ui.add_space(4.0);
                 match &err {
                     Some(e) => {
-                        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(crate::kit::RED)).wrap());
+                        ui.add(egui::Label::new(RichText::new(e).size(12.0).color(crate::kit::bad_text(p))).wrap());
                     }
                     None => {
                         ui.add(egui::Label::new(RichText::new(crate::i18n::t("Thư mục: mở ra. File: mở thư mục chứa và chọn file đó. Tên không có ổ đĩa được tìm trong thư mục đang xem.")).size(12.0).color(p.fg3)).wrap());
@@ -3424,7 +3663,7 @@ impl OneDrive {
                     hint(ui, t("Bấm + hoặc chuột phải một thư mục để ghim vào đây."));
                 }
                 for f in &self.favs {
-                    let there = f.is_dir();
+                    let there = dir_exists(f);
                     let label = crate::kit::elide(ui, &name_of(f), w, 13.0);
                     let extra = if there { "" } else { t("(không còn)") };
                     let r = crate::kit::tree_row(ui, p, "star", &label, extra, false, is_cwd(f)).on_hover_text(f.display().to_string());
@@ -3466,6 +3705,7 @@ impl OneDrive {
                         }
                         if ui.button(t("Sao chép đường dẫn")).clicked() {
                             ui.ctx().copy_text(f.display().to_string());
+                            crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", 1)));
                             ui.close();
                         }
                         ui.separator();
@@ -3509,16 +3749,15 @@ impl OneDrive {
             crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Chưa có gì để dán: chọn mục rồi Ctrl+C hoặc Ctrl+X."));
             return;
         };
-        let dest_ok = dest.is_dir() && self.roots.iter().any(|(_, r)| eq_ci(r, &dest) || inside(&dest, r));
+        let dest_ok = dir_exists(&dest) && self.roots.iter().any(|(_, r)| eq_ci(r, &dest) || inside(&dest, r));
         if !dest_ok {
             return err(crate::i18n::t("Chỉ dán được vào một thư mục OneDrive.").into());
         }
-        let srcs: Vec<PathBuf> = srcs.into_iter().filter(|s| self.in_onedrive(s) && s.symlink_metadata().is_ok()).collect();
+        let srcs: Vec<PathBuf> = srcs.into_iter().filter(|s| self.in_onedrive(s) && item_kind(s).is_some()).collect();
         if srcs.is_empty() {
             return err(crate::i18n::t("Các mục đã sao chép không còn, hoặc không nằm trong OneDrive.").into());
         }
-        let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
-        match plan_paste(&srcs, &dest, cut, &probe) {
+        match plan_paste(&srcs, &dest, cut, &item_kind) {
             Err(e) => err(e),
             Ok(items) if items.is_empty() => crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Không có gì để chuyển: các mục đã ở thư mục này.")),
             Ok(items) if items.iter().any(|i| i.conflict) => self.paste_confirm = Some(PastePending { items, cut }),
@@ -3529,6 +3768,9 @@ impl OneDrive {
     /// Runs a paste on its own thread (`overwrite`: replace files and merge folders of the same
     /// name; otherwise those are skipped).
     fn start_paste(&mut self, ctx: &egui::Context, items: Vec<PasteItem>, cut: bool, overwrite: bool) {
+        if shot_run() {
+            return crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t("Không ghi trong chế độ chụp màn hình."));
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(PasteProg::default()));
         let (c, s, cx) = (cancel.clone(), shared.clone(), ctx.clone());
@@ -3641,7 +3883,7 @@ impl OneDrive {
                 if conflicts.len() > 1 {
                     ui.add_space(6.0);
                     for c in conflicts.iter().take(6) {
-                        ui.label(RichText::new(format!("•  {}", name_of(&c.dst))).color(p.fg2));
+                        ui.add(egui::Label::new(RichText::new(format!("•  {}", name_of(&c.dst))).color(p.fg2)).truncate());
                     }
                     if conflicts.len() > 6 {
                         ui.label(RichText::new(crate::i18n::tf(format!("… và {} mục khác", conflicts.len() - 6))).color(p.fg3));
@@ -3687,7 +3929,7 @@ impl OneDrive {
         let shared = Arc::new(Mutex::new(ReportState::default()));
         let (c, s, cx, r) = (cancel.clone(), shared.clone(), ctx.clone(), root.clone());
         std::thread::spawn(move || {
-            let mut list = |d: &Path| od::list_dir(d);
+            let mut list = list_dir;
             let unpop = |e: &Entry| unpopulated(&e.path);
             let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
                 ReportKind::Large => large_report(&r, &mut list, &unpop, &c, &s),
@@ -3738,7 +3980,9 @@ impl OneDrive {
                     crate::icons::show(ui, if kind == ReportKind::Large { "database" } else { "copy" }, 18.0, p.accent);
                     let title = if kind == ReportKind::Large { t("File lớn nhất") } else { t("File trùng nhau") };
                     ui.label(RichText::new(title).family(crate::theme::semibold()).size(15.0));
-                    ui.label(RichText::new(format!("· {}", name_of(&base))).color(p.fg2));
+                    // Cut before the close button, which a long folder name pushed out of the window.
+                    let room = (ui.available_width() - 44.0).max(40.0);
+                    ui.label(RichText::new(crate::kit::elide(ui, &format!("· {}", name_of(&base)), room, 14.0)).size(14.0).color(p.fg2));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::kit::icon_btn(ui, p, "x", t("Đóng (Esc)")).clicked() {
                             close = true;
@@ -3819,6 +4063,7 @@ impl OneDrive {
                                 }
                                 if ui.button(t("Sao chép đường dẫn")).clicked() {
                                     ui.ctx().copy_text(e.path.display().to_string());
+                                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã sao chép {} đường dẫn", 1)));
                                     ui.close();
                                 }
                             });
@@ -4008,6 +4253,9 @@ fn parse_goto(input: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 
 /// An item as listed, from its attributes (nothing is read or downloaded).
 fn entry_at(path: &Path) -> Option<Entry> {
+    if demo::on() {
+        return demo::find(path);
+    }
     let m = path.metadata().ok()?;
     let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     Some(Entry { name: name_of(path), path: path.to_path_buf(), dir: m.is_dir(), size: m.len(), mtime, state: "local" })
@@ -4383,6 +4631,10 @@ fn dup_wasted(g: &DupGroup) -> u64 {
 
 /// The SHA-256 of a file (`None`: unreadable, or stopped).
 fn hash_file(path: &Path, cancel: &AtomicBool) -> Option<[u8; 32]> {
+    if demo::on() {
+        // Made-up files of one size are copies of each other.
+        return Some([1; 32]);
+    }
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
@@ -4819,6 +5071,24 @@ fn is_text_file(path: &std::path::Path, ext: &str, size: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_folders_hold_together() {
+        assert!(!demo::on());
+        let root = Path::new(demo::ROOT);
+        let top = demo::list(root).unwrap();
+        // Folders first, then by name; nothing from the second OneDrive folder.
+        assert_eq!(top.iter().filter(|e| e.dir).count(), 5);
+        assert!(top[..5].iter().all(|e| e.dir) && top[5..].iter().all(|e| !e.dir));
+        assert!(demo::list(&demo::at("Empty folder")).unwrap().is_empty());
+        assert!(demo::list(&demo::at("notes.md")).is_err() && demo::list(Path::new(r"C:\Windows")).is_err());
+        assert_eq!(demo::find(&demo::at(r"projects\MAIN.rs")).map(|e| e.dir), Some(false));
+        // The paste shown asks about two items and has one new one.
+        let srcs = [demo::at(r"Projects\notes.md"), demo::at(r"Projects\backup.zip"), demo::at(r"Projects\main.rs")];
+        let plan = plan_paste(&srcs, root, true, &|p: &Path| demo::find(p).map(|e| e.dir)).unwrap();
+        assert_eq!(plan.iter().map(|i| i.conflict).collect::<Vec<_>>(), [true, true, false]);
+        assert_eq!(demo::picture(30).resolution(), [30, 20]);
+    }
 
     #[test]
     fn fold_drops_marks_and_case() {
