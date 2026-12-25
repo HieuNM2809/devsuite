@@ -9461,6 +9461,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chọn dòng ======= ngăn cách hai bên của khối này trước", "First choose the ======= line that separates the two sides of this block"),
             ("Khối này có nhiều dòng ======= và git không cho biết dòng nào ngăn cách hai bên. Chọn dòng đó, hoặc sửa tay ở tab Kết quả.", "This block has several ======= lines and git does not tell which one separates the two sides. Choose it, or edit by hand on the Result tab."),
             ("Tách ở dòng {line}", "Split at line {line}"),
+            ("Nhắc việc đến hạn mỗi ngày", "Tell me each day what is due"),
+            ("Lần đầu dùng DevSuite trong ngày: báo số việc đến hạn trong Ghi chú và ngày đã lưu sắp tới trong Lịch", "The first time you use DevSuite each day: how many tasks in Notes are due, and the saved dates coming up in Calendar"),
+            ("{today} việc hạn hôm nay", "{today} tasks due today"),
+            ("{name}: hôm nay", "{name}: today"),
+            ("{name}: ngày mai", "{name}: tomorrow"),
+            ("{name}: còn {n} ngày", "{name}: in {n} days"),
+            ("Git: Lịch sử của file hiện tại", "Git: History of the current file"),
+            ("Git: Ai sửa từng dòng của file hiện tại (blame)", "Git: Who changed each line of the current file (blame)"),
+            ("Blame (ai sửa từng dòng)", "Blame (who changed each line)"),
+            ("{name} không nằm trong git repository nào", "{name} is not in any git repository"),
+            ("{name} chưa được git theo dõi nên chưa có lịch sử", "{name} is not tracked by git yet, so it has no history"),
+            ("Chưa có kết quả để so sánh", "No result to compare yet"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())
