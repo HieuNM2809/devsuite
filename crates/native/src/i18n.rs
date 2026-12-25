@@ -8599,6 +8599,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mở liên kết", "Open link"),
             ("Xem mã trước", "Previous code"),
             ("Xem mã kế tiếp", "Next code"),
+            ("Đóng phần còn mở; bản cũ nằm trong Lịch sử", "Close what is still open; the old version is in History"),
+            ("Thêm {add} còn thiếu", "Add missing {add}"),
+            ("Dòng {l}, cột {c}: {open} mở ở đây chưa có {close} đóng lại", "Line {l}, column {c}: {open} opened here has no closing {close}"),
+            ("Dòng {}: không đọc được \"{line}\", cần dạng A->>B: nội dung", "Line {}: cannot read \"{line}\", expected A->>B: text"),
+            ("Dòng {n}: khối {word} mở ở đây chưa có end đóng lại", "Line {n}: the {word} block opened here has no closing end"),
+            ("Dòng {line}, cột {col}: thừa end, không có khối nào đang mở", "Line {line}, column {col}: extra end, no block is open"),
+            ("Dòng {line}, cột {col}: thiếu dấu ngoặc kép đóng", "Line {line}, column {col}: missing closing quote"),
+            ("Dòng {line}, cột {col}: thiếu nút đứng trước mũi tên {found}", "Line {line}, column {col}: missing node before the arrow {found}"),
+            ("Dòng {line}, cột {col}: chỉ thị init không đọc được ({reason})", "Line {line}, column {col}: cannot read the init directive ({reason})"),
+            ("Dòng {}: mũi tên thiếu nút ở một đầu: {frag}", "Line {}: the arrow lacks a node at one end: {frag}"),
         ])
     })
 }
