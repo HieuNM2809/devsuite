@@ -51,6 +51,8 @@ use std::sync::Arc;
 
 /// Seconds of quiet after the last change before the draft is written.
 const SAVE_DELAY: f64 = 1.0;
+/// Seconds before a draft that could not be written is tried again.
+const SAVE_RETRY: f64 = 5.0;
 /// Below this width only one pane (editor or preview) is shown.
 const NARROW: f32 = 640.0;
 /// Below this width the contents panel is hidden: the contents button opens a menu instead.
@@ -587,13 +589,38 @@ fn html_body_with(text: &str, print: bool, change: impl for<'a> Fn(Vec<Event<'a>
 /// Images above this size stay links in an export instead of going into the page.
 const EMBED_MAX: u64 = 20 * 1024 * 1024;
 
+/// Room for all the pictures of one export together: the page is built in memory.
+const EMBED_TOTAL: u64 = 200 * 1024 * 1024;
+
+/// What an export can still take in, and the pictures left out because they are too big for it.
+struct Room {
+    left: std::cell::Cell<u64>,
+    skipped: std::cell::Cell<usize>,
+}
+
+impl Room {
+    fn new(bytes: u64) -> Self {
+        Room { left: bytes.into(), skipped: 0.into() }
+    }
+
+    /// Whether `n` more bytes fit; they are taken then.
+    fn take(&self, n: u64) -> bool {
+        if n > EMBED_MAX || n > self.left.get() {
+            self.skipped.set(self.skipped.get() + 1);
+            return false;
+        }
+        self.left.set(self.left.get() - n);
+        true
+    }
+}
+
 fn data_uri(mime: &str, bytes: &[u8]) -> String {
     use base64::Engine;
     format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// The local image `url` points at (found as the preview finds it) as a `data:` URL.
-fn embed_image(dir: Option<&Path>, url: &str) -> Option<String> {
+fn embed_image(dir: Option<&Path>, url: &str, room: &Room) -> Option<String> {
     let path = crate::preview::link_file(dir, url)?;
     let mime = match path.extension()?.to_string_lossy().to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -606,10 +633,73 @@ fn embed_image(dir: Option<&Path>, url: &str) -> Option<String> {
         _ => return None,
     };
     let m = std::fs::metadata(&path).ok()?;
-    if !m.is_file() || m.len() > EMBED_MAX {
+    if !m.is_file() || !room.take(m.len()) {
         return None;
     }
     Some(data_uri(mime, &std::fs::read(&path).ok()?))
+}
+
+/// Raw HTML with the `src` of its `<img>` tags replaced by what `embed` gives for it.
+fn embed_img_tags(s: &str, embed: impl Fn(&str) -> Option<String>) -> String {
+    let (low, b) = (s.to_ascii_lowercase(), s.as_bytes());
+    let mut out = String::with_capacity(s.len());
+    let (mut last, mut at) = (0, 0);
+    while let Some(k) = low[at..].find("<img") {
+        let mut i = at + k + 4;
+        at = i;
+        if !b.get(i).is_some_and(|c| c.is_ascii_whitespace() || *c == b'/') {
+            continue;
+        }
+        // Where the value is written (quotes included), and the value.
+        let mut src: Option<(std::ops::Range<usize>, &str)> = None;
+        let skip = |mut i: usize, f: &dyn Fn(u8) -> bool| {
+            while i < b.len() && f(b[i]) {
+                i += 1;
+            }
+            i
+        };
+        loop {
+            i = skip(i, &|c| c.is_ascii_whitespace() || c == b'/');
+            if i >= b.len() || b[i] == b'>' {
+                break;
+            }
+            let st = i;
+            // At least one byte, so a stray `=` does not stop it here.
+            i = skip(i + 1, &|c| !c.is_ascii_whitespace() && !matches!(c, b'=' | b'>' | b'/'));
+            let name = st..i;
+            let eq = skip(i, &|c| c.is_ascii_whitespace());
+            if b.get(eq) != Some(&b'=') {
+                continue;
+            }
+            let v = skip(eq + 1, &|c| c.is_ascii_whitespace());
+            let (whole, value) = match b.get(v) {
+                Some(&q @ (b'"' | b'\'')) => {
+                    let end = skip(v + 1, &|c| c != q);
+                    (v..(end + 1).min(b.len()), v + 1..end)
+                }
+                _ => {
+                    let end = skip(v, &|c| !c.is_ascii_whitespace() && c != b'>');
+                    (v..end, v..end)
+                }
+            };
+            i = whole.end;
+            if src.is_none() && low.get(name) == Some("src") {
+                src = Some((whole, &s[value]));
+            }
+        }
+        // A tag that never ends is no tag.
+        if i >= b.len() {
+            break;
+        }
+        at = i;
+        if let Some((span, uri)) = src.and_then(|(span, v)| embed(&crate::preview::decode_entities(v)).map(|u| (span, u))) {
+            out.push_str(&s[last..span.start]);
+            out.push_str(&format!("\"{uri}\""));
+            last = span.end;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 /// A Mermaid diagram as a PNG on white, at twice its size, and the width to show it at. None when
@@ -626,14 +716,23 @@ fn mermaid_png(code: &str) -> Option<(String, u32)> {
 
 /// Puts what an exported page would need from outside into it: local images, and Mermaid
 /// diagrams as pictures (the source stays as code when `diagram` cannot draw it).
-fn embed_events<'a>(evs: Vec<Event<'a>>, dir: Option<&Path>, diagram: impl Fn(&str) -> Option<(String, u32)>) -> Vec<Event<'a>> {
+fn embed_events<'a>(evs: Vec<Event<'a>>, dir: Option<&Path>, diagram: impl Fn(&str) -> Option<(String, u32)>, room: &Room) -> Vec<Event<'a>> {
     use pulldown_cmark::CodeBlockKind;
     let mut out = Vec::with_capacity(evs.len());
-    let mut it = evs.into_iter();
+    let mut it = evs.into_iter().peekable();
     while let Some(ev) = it.next() {
         match ev {
+            Event::Html(s) => {
+                // One event per line, and a tag may go over several.
+                let mut s = s.to_string();
+                while let Some(Event::Html(more)) = it.next_if(|e| matches!(e, Event::Html(_))) {
+                    s.push_str(&more);
+                }
+                out.push(Event::Html(embed_img_tags(&s, |u| embed_image(dir, u, room)).into()));
+            }
+            Event::InlineHtml(s) => out.push(Event::InlineHtml(embed_img_tags(&s, |u| embed_image(dir, u, room)).into())),
             Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
-                let dest_url = embed_image(dir, &dest_url).map_or(dest_url, Into::into);
+                let dest_url = embed_image(dir, &dest_url, room).map_or(dest_url, Into::into);
                 out.push(Event::Start(Tag::Image { link_type, dest_url, title, id }));
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if lang.split_whitespace().next().is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) => {
@@ -645,7 +744,7 @@ fn embed_events<'a>(evs: Vec<Event<'a>>, dir: Option<&Path>, diagram: impl Fn(&s
                         _ => {}
                     }
                 }
-                match diagram(&code) {
+                match diagram(&code).filter(|(src, _)| room.take(src.len() as u64)) {
                     Some((src, w)) => out.push(Event::Html(format!("<p class=\"diagram\"><img src=\"{src}\" width=\"{w}\" alt=\"Mermaid\"></p>\n").into())),
                     None => out.extend([Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))), Event::Text(code.into()), Event::End(TagEnd::CodeBlock)]),
                 }
@@ -785,14 +884,18 @@ pub fn html_page(text: &str, title: &str, print: bool) -> String {
 }
 
 /// `html_page` that needs no other file: the images next to the document (in `dir`) and the
-/// diagrams are in it. Reads files: for a worker thread.
-fn html_page_embedded(text: &str, title: &str, print: bool, dir: Option<&Path>) -> String {
-    page_of(&html_body_with(text, print, |evs| embed_events(evs, dir, mermaid_png)), title, print)
+/// diagrams are in it, and how many were left out for their size. Reads files: for a worker thread.
+fn html_page_embedded(text: &str, title: &str, print: bool, dir: Option<&Path>) -> (String, usize) {
+    let room = Room::new(EMBED_TOTAL);
+    let page = page_of(&html_body_with(text, print, |evs| embed_events(evs, dir, mermaid_png, &room)), title, print);
+    (page, room.skipped.get())
 }
 
+/// Scripts in the document's raw HTML do nothing in the preview; the policy keeps them (and
+/// `onerror=`, `javascript:` links) from running in a browser too.
 fn page_of(body: &str, title: &str, print: bool) -> String {
     format!(
-        "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>\n{}\n</style>\n</head>\n<body>\n<article class=\"markdown-body\">\n{}</article>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>\n{}\n</style>\n</head>\n<body>\n<article class=\"markdown-body\">\n{}</article>\n</body>\n</html>\n",
         html_escape(title),
         if print { PRINT_CSS } else { HTML_CSS },
         body
@@ -1646,8 +1749,11 @@ fn fit_items(widths: &[f32], prio: &[u8], gap: f32, room: f32) -> Vec<bool> {
 /// is written back the way it came: a Windows file does not end up with mixed line ends after
 /// Enter, a moved line or a tidied table.
 pub fn split_eol(s: String) -> (String, bool) {
-    if s.contains("\r\n") {
-        (s.replace("\r\n", "\n"), true)
+    let crlf = s.matches("\r\n").count();
+    if crlf > 0 {
+        // Mixed: the more frequent one is for new lines; `keep_eol` leaves the others as they are.
+        let most = crlf * 2 >= s.matches('\n').count();
+        (s.replace("\r\n", "\n"), most)
     } else {
         (s, false)
     }
@@ -1660,6 +1766,33 @@ pub fn join_eol(s: &str, crlf: bool) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// `join_eol` for a file that holds `old` now: when that has both kinds of line ends, the lines not
+/// edited keep theirs, so a one-letter edit does not change the whole file.
+fn keep_eol(s: &str, old: Option<&str>, crlf: bool) -> String {
+    use crate::tb_diff::engine;
+    let Some(old) = old.filter(|o| engine::eol_of(o) == engine::Eol::Mixed) else { return join_eol(s, crlf) };
+    let from: Vec<bool> = old.split_inclusive('\n').map(|l| l.ends_with("\r\n")).collect();
+    let mut ends = vec![crlf; s.split_inclusive('\n').count()];
+    for r in engine::diff_texts(old, s, engine::Opts::default()).rows {
+        if let (Some(l), Some(n)) = (r.l, r.r) {
+            if let (Some(e), Some(c)) = (ends.get_mut(n as usize), from.get(l as usize)) {
+                *e = *c;
+            }
+        }
+    }
+    let mut out = String::with_capacity(s.len() + ends.len());
+    for (line, crlf) in s.split_inclusive('\n').zip(ends) {
+        match line.strip_suffix('\n') {
+            Some(l) if crlf => {
+                out.push_str(l);
+                out.push_str("\r\n");
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ link check
@@ -1876,6 +2009,33 @@ fn open_msg(path: PathBuf) -> Msg {
     }
 }
 
+/// The document to write, for a worker thread.
+struct Doc {
+    text: String,
+    crlf: bool,
+    /// Hash of `text`.
+    hash: u64,
+    /// The file's stamp and the hash of its text when last read or written here. After a restart
+    /// only the hash is known.
+    stamp: Option<Stamp>,
+    clean: Option<u64>,
+}
+
+/// Saves `d` to its own file. Unless `force`, a file that holds something else than what was last
+/// read or written here (or cannot be read as text to tell) is left alone: `Conflict`.
+fn write_doc(path: PathBuf, d: &Doc, force: bool) -> Msg {
+    let now = stamp_of(&path);
+    let old = read_utf8(&path).ok();
+    if !force && now.is_some() && now != d.stamp {
+        let disk = old.as_ref().map(|s| hash_of(&split_eol(s.clone()).0));
+        if disk.is_none() || (disk != d.clean && disk != Some(d.hash)) {
+            return Msg::Conflict;
+        }
+    }
+    let r = crate::theme::write_atomic(&path, &keep_eol(&d.text, old.as_deref(), d.crlf)).map(|_| stamp_of(&path));
+    Msg::Saved(path, d.hash, r)
+}
+
 /// A file read from disk, as it is there (line ends not changed yet).
 struct Incoming {
     path: PathBuf,
@@ -1890,7 +2050,8 @@ enum Msg {
     Saved(PathBuf, u64, Result<Option<Stamp>, String>),
     /// Not saved: the file changed on disk since it was opened or last saved here.
     Conflict,
-    Exported(PathBuf, Result<(), String>),
+    /// The page written, and how many pictures were too big to go into it.
+    Exported(PathBuf, Result<usize, String>),
     /// Images to insert at the cursor: picked in the dialog, or one just pasted and saved.
     Images(Vec<PathBuf>),
     /// The pasted picture could not be saved.
@@ -2051,7 +2212,9 @@ pub struct State {
     note: Option<String>,
     /// The autosave writer still running, joined before the next write and on drop so an older
     /// draft never lands after a newer one.
-    saver: Option<std::thread::JoinHandle<()>>,
+    saver: Option<std::thread::JoinHandle<bool>>,
+    /// The last draft write failed: said once, until one works again.
+    save_failed: bool,
     /// Test switch DEVSUITE_NATIVE_MD_OPEN (screenshots only): the menu to open.
     demo: Option<String>,
 }
@@ -2162,6 +2325,7 @@ impl State {
             store_ok: true,
             note: None,
             saver: None,
+            save_failed: false,
             demo: None,
         }
     }
@@ -2220,6 +2384,17 @@ impl State {
 
     /// Writes the draft on a worker thread once the edits have paused.
     fn autosave(&mut self, ctx: &egui::Context, now: f64) {
+        if self.saver.as_ref().is_some_and(|h| h.is_finished()) {
+            let ok = self.saver.take().is_some_and(|h| h.join().unwrap_or(false));
+            if !ok {
+                // Still to be written: again a little later, or with the next edit.
+                self.dirty_at.get_or_insert(now + SAVE_RETRY);
+                if !self.save_failed {
+                    kit::toast(ctx, kit::Kind::Error, t("Không lưu được bản nháp Markdown; sẽ tự thử lại"));
+                }
+            }
+            self.save_failed = !ok;
+        }
         let Some(at) = self.dirty_at else { return };
         if now - at < SAVE_DELAY {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(SAVE_DELAY - (now - at) + 0.05));
@@ -2237,8 +2412,14 @@ impl State {
         self.dirty_at = None;
         if let Ok(json) = serde_json::to_string(&self.snapshot()) {
             let path = self.store.clone();
+            let ctx = ctx.clone();
             self.saver = Some(std::thread::spawn(move || {
-                let _ = crate::theme::write_atomic(&path, &json);
+                let ok = crate::theme::write_atomic(&path, &json).is_ok();
+                if !ok {
+                    // For the next look at how it went.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                ok
             }));
         }
     }
@@ -2247,7 +2428,9 @@ impl State {
     /// away: closing the app, or edits made less than a second before leaving the page for good).
     fn flush(&mut self) {
         if let Some(h) = self.saver.take() {
-            let _ = h.join();
+            if !h.join().unwrap_or(false) {
+                self.dirty_at.get_or_insert(0.0);
+            }
         }
         if self.dirty_at.is_none() || !self.store_ok || shot_mode() {
             return;
@@ -2455,23 +2638,15 @@ impl State {
         if self.busy {
             return;
         }
-        let text = join_eol(&self.text, self.crlf);
-        let h = self.hash();
+        let hash = self.hash();
+        let doc = Doc { text: self.text.clone(), crlf: self.crlf, hash, stamp: self.stamp, clean: self.clean };
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         match self.path.clone().filter(|_| !save_as) {
             Some(path) => {
                 self.busy = true;
-                let expect = if force { None } else { self.stamp };
                 std::thread::spawn(move || {
-                    let now = stamp_of(&path);
-                    let msg = if expect.is_some() && now.is_some() && now != expect {
-                        Msg::Conflict
-                    } else {
-                        let r = crate::theme::write_atomic(&path, &text).map(|_| stamp_of(&path));
-                        Msg::Saved(path, h, r)
-                    };
-                    let _ = tx.send(msg);
+                    let _ = tx.send(write_doc(path, &doc, force));
                     ctx2.request_repaint();
                 });
             }
@@ -2481,6 +2656,7 @@ impl State {
                 let name = format!("{}.md", file_stem_for(&self.text, self.path.as_deref()));
                 let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
                 let title = t("Lưu tệp Markdown").to_string();
+                let from = self.path.clone();
                 std::thread::spawn(move || {
                     let mut d = rfd::FileDialog::new().set_title(title).add_filter("Markdown", &["md", "markdown"]).set_file_name(name);
                     if let Some(dir) = dir {
@@ -2488,8 +2664,9 @@ impl State {
                     }
                     let msg = match d.save_file() {
                         Some(path) => {
-                            let r = crate::theme::write_atomic(&path, &text).map(|_| stamp_of(&path));
-                            Msg::Saved(path, h, r)
+                            let old = from.and_then(|f| read_utf8(&f).ok());
+                            let r = crate::theme::write_atomic(&path, &keep_eol(&doc.text, old.as_deref(), doc.crlf)).map(|_| stamp_of(&path));
+                            Msg::Saved(path, doc.hash, r)
                         }
                         None => Msg::Cancelled,
                     };
@@ -2526,8 +2703,8 @@ impl State {
             }
             let msg = match d.save_file() {
                 Some(path) => {
-                    let html = html_page_embedded(&text, &heading, print, base.as_deref());
-                    let r = crate::theme::write_atomic(&path, &html);
+                    let (html, left_out) = html_page_embedded(&text, &heading, print, base.as_deref());
+                    let r = crate::theme::write_atomic(&path, &html).map(|_| left_out);
                     Msg::Exported(path, r)
                 }
                 None => Msg::Cancelled,
@@ -2667,7 +2844,8 @@ impl State {
                 Msg::PasteFailed(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ảnh dán: {e}"))),
                 Msg::Conflict => self.confirm = Some(Pending::Overwrite),
                 Msg::Disk(path, st, text) => self.disk_seen(ctx, path, st, text, now),
-                Msg::Exported(path, Ok(())) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất HTML: {}", file_name(&path)))),
+                Msg::Exported(path, Ok(n)) if n > 0 => kit::toast(ctx, kit::Kind::Info, tf(format!("Đã xuất HTML: {}. Không nhúng {n} ảnh vì quá lớn; cần giữ các tệp ảnh đi kèm", file_name(&path)))),
+                Msg::Exported(path, Ok(_)) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất HTML: {}", file_name(&path)))),
                 Msg::Exported(path, Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không xuất được {}: {e}", file_name(&path)))),
             }
         }
@@ -4971,11 +5149,104 @@ mod tests {
     }
 
     #[test]
+    fn export_carries_img_tags_within_its_limit() {
+        let dir = temp_dir("imgtag");
+        std::fs::write(dir.join("a b.png"), b"hi").unwrap();
+        let body = |s: &str, room: &Room| html_body_with(s, false, |evs| embed_events(evs, Some(&dir), |_| None, room));
+        let uri = "\"data:image/png;base64,aGk=\"";
+        // A block over two lines, and a tag in a line of text.
+        let room = Room::new(5);
+        assert_eq!(body("<p><IMG width=30\n src='a%20b.png' alt=x></p>\n", &room), format!("<p><IMG width=30\n src={uri} alt=x></p>\n"));
+        assert_eq!(body("Xem <img src=\"a%20b.png\"/>!", &room), format!("<p>Xem <img src={uri}/>!</p>\n"));
+        // Four of five bytes are taken: the third stays a link, and is counted.
+        assert!(body("![A](a%20b.png)", &room).contains("src=\"a%20b.png\""));
+        assert_eq!((room.left.get(), room.skipped.get()), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+        let up = |s: &str| embed_img_tags(s, |u| Some(u.to_uppercase()));
+        assert_eq!(up("<img src=a.png><img data-src='b' src = 'c&amp;d'>ệ"), "<img src=\"A.PNG\"><img data-src='b' src = \"C&D\">ệ");
+        for same in ["<img src='a", "<img src=", "<img", "<image src='a'>", "<img = alt='src=x'>", "<b src='a'>"] {
+            assert_eq!(up(same), same);
+        }
+    }
+
+    #[test]
+    fn exported_pages_run_no_scripts() {
+        for print in [false, true] {
+            let d = html_page("<script>x()</script>\n", "T", print);
+            let policy = d.find("<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">").unwrap();
+            assert!(policy < d.find("<title>").unwrap());
+        }
+    }
+
+    #[test]
+    fn saving_asks_when_the_file_is_not_the_one_known() {
+        let dir = temp_dir("conflict");
+        let path = dir.join("a.md");
+        // After a restart: no stamp, only the hash of what was read.
+        let doc = Doc { text: "mine\n".into(), crlf: false, hash: hash_of("mine\n"), stamp: None, clean: Some(hash_of("old\n")) };
+        let saved = |m: Msg| matches!(m, Msg::Saved(_, _, Ok(_)));
+        let on_disk = || std::fs::read(&path).unwrap();
+        for other in [&b"theirs\n"[..], b"\xff\xfe"] {
+            std::fs::write(&path, other).unwrap();
+            assert!(matches!(write_doc(path.clone(), &doc, false), Msg::Conflict));
+            assert_eq!(on_disk(), other);
+        }
+        assert!(saved(write_doc(path.clone(), &doc, true)));
+        assert_eq!(on_disk(), b"mine\n");
+        // Unchanged since it was read, already the same text, or gone: written.
+        std::fs::write(&path, "old\n").unwrap();
+        assert!(saved(write_doc(path.clone(), &doc, false)));
+        assert!(saved(write_doc(path.clone(), &doc, false)));
+        std::fs::remove_file(&path).unwrap();
+        assert!(saved(write_doc(path.clone(), &doc, false)));
+        assert_eq!(on_disk(), b"mine\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_draft_write_is_tried_again() {
+        let dir = temp_dir("retry");
+        let ctx = egui::Context::default();
+        // A file where the draft's folder should be: writing fails.
+        std::fs::write(dir.join("f"), "x").unwrap();
+        let mut st = State::from_saved(Saved { text: "chữ".into(), ..Default::default() }, dir.join("f").join("draft.json"));
+        st.changed(0.0);
+        st.autosave(&ctx, 10.0);
+        assert!(st.dirty_at.is_none() && st.saver.is_some());
+        while !st.saver.as_ref().unwrap().is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        st.autosave(&ctx, 11.0);
+        assert!(st.dirty_at == Some(11.0 + SAVE_RETRY) && st.save_failed);
+        // It fails again while the page goes away: written on the way out.
+        st.autosave(&ctx, 60.0);
+        assert!(st.dirty_at.is_none());
+        st.store = dir.join("draft.json");
+        st.flush();
+        assert_eq!(load_saved(&st.store).saved.text, "chữ");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_line_ends_stay_on_lines_not_edited() {
+        let raw = "a\nb\r\nc\nd\n";
+        let (s, crlf) = split_eol(raw.to_string());
+        assert_eq!((s.as_str(), crlf), ("a\nb\nc\nd\n", false));
+        assert_eq!(keep_eol(&s, Some(raw), crlf), raw);
+        assert_eq!(keep_eol("a\nb\nc\nd\nmới\n", Some(raw), crlf), "a\nb\r\nc\nd\nmới\n");
+        assert!(split_eol("a\r\nb\r\nc\n".to_string()).1);
+        // One kind only, or no file: all lines alike.
+        assert_eq!(keep_eol("a\nb\n", Some("a\r\n"), true), "a\r\nb\r\n");
+        assert_eq!(keep_eol("a\nb", None, false), "a\nb");
+    }
+
+    #[test]
     fn export_carries_its_images_and_diagrams() {
         let dir = temp_dir("embed");
         std::fs::create_dir_all(dir.join("images")).unwrap();
         std::fs::write(dir.join("images").join("a.png"), b"hi").unwrap();
-        let body = |s: &str| html_body_with(s, false, |evs| embed_events(evs, Some(&dir), |c| c.contains("graph").then(|| ("data:x".to_string(), 80))));
+        let body = |s: &str| html_body_with(s, false, |evs| embed_events(evs, Some(&dir), |c| c.contains("graph").then(|| ("data:x".to_string(), 80)), &Room::new(EMBED_TOTAL)));
         assert_eq!(body("![A](images/a.png)"), "<p><img src=\"data:image/png;base64,aGk=\" alt=\"A\" /></p>\n");
         // Missing files and web images stay as written.
         assert!(body("![A](images/b.png)").contains("src=\"images/b.png\""));

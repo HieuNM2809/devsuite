@@ -31,6 +31,9 @@ pub struct Images {
     used: HashMap<u64, u64>,
 }
 
+/// `trim` calls a picture is kept for after it was last asked for.
+const TRIM_AGE: u64 = 16;
+
 impl Images {
     /// The texture for `key`, decoding it with `make` on a worker thread the first time.
     /// `None` while it is being decoded.
@@ -76,11 +79,20 @@ impl Images {
     pub fn trim(&mut self) {
         let now = self.tick;
         self.tick += 1;
-        if self.done.len() <= 64 {
+        // Several panes sharing one `Images` each call this, so "still wanted" is a few calls long:
+        // else each pane would drop, and start again, what the other is waiting for.
+        let (keep, used) = (&self.keep, &self.used);
+        let wanted = |k: &u64| used.get(k).is_some_and(|at| now - at < TRIM_AGE);
+        // A decode nobody waits for any more (a diagram whose source changed since) would keep its
+        // finished picture for good.
+        let before = self.pending.len();
+        self.pending.retain(|k, _| keep.contains(k) || wanted(k));
+        if self.done.len() <= 64 && self.pending.len() == before {
             return;
         }
-        let (keep, used) = (&self.keep, &self.used);
-        self.done.retain(|k, v| (keep.contains(k) && v.is_ok()) || used.get(k) == Some(&now));
+        if self.done.len() > 64 {
+            self.done.retain(|k, v| (keep.contains(k) && v.is_ok()) || wanted(k));
+        }
         let (done, pending) = (&self.done, &self.pending);
         self.used.retain(|k, _| done.contains_key(k) || pending.contains_key(k));
     }
@@ -422,9 +434,18 @@ impl Parse {
     fn slug(&mut self, runs: &[Run]) -> String {
         let text: String = runs.iter().filter(|r| r.image.is_none()).map(|r| r.text.as_str()).collect();
         let base: String = text.trim().to_lowercase().chars().filter_map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { Some(c) } else if c.is_whitespace() { Some('-') } else { None }).collect();
-        let n = self.slugs.entry(base.clone()).or_insert(0);
-        let slug = if *n == 0 { base } else { format!("{base}-{n}") };
-        *n += 1;
+        let Some(&last) = self.slugs.get(&base) else {
+            self.slugs.insert(base.clone(), 0);
+            return base;
+        };
+        // "Step", "Step", "Step 1": the second one took `step-1`, so the third is `step-1-1`.
+        let mut n = last + 1;
+        while self.slugs.contains_key(&format!("{base}-{n}")) {
+            n += 1;
+        }
+        let slug = format!("{base}-{n}");
+        self.slugs.insert(base, n);
+        self.slugs.insert(slug.clone(), 0);
         slug
     }
 
@@ -1674,7 +1695,7 @@ fn attr(s: &str, key: &str) -> Option<String> {
     attrs(s).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-fn decode_entities(s: &str) -> String {
+pub fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -1775,6 +1796,52 @@ struct Doc {
     geom: [f32; 2],
     /// Room left above the first block for the floating buttons (0 when they have their own).
     pad: f32,
+    long: Rc<LongMap>,
+}
+
+/// Tables and lists with this many rows skip the ones out of view.
+const LONG_ROWS: usize = 40;
+
+/// What a long table or list measured when it was drawn: its columns (a table's natural widths, a
+/// list's number column) and the height of each row (0: not drawn yet), and what they hold for.
+#[derive(Default)]
+struct Long {
+    cols: Vec<f32>,
+    cols_for: Vec<f32>,
+    rows: Vec<f32>,
+    rows_for: Vec<f32>,
+}
+
+/// By the address of the rows, which stay where they are as long as the document's blocks live.
+type LongMap = RefCell<HashMap<usize, Long>>;
+
+/// The measures of the long table or list `rows` of the document being drawn; put back with
+/// `long_put`. None for a short one.
+fn long_take<T>(rows: &[T]) -> Option<Long> {
+    if rows.len() < LONG_ROWS {
+        return None;
+    }
+    LONG.with_borrow(|m| m.as_ref().map(|m| m.borrow_mut().remove(&(rows.as_ptr() as usize)).unwrap_or_default()))
+}
+
+fn long_put<T>(rows: &[T], l: Option<Long>) {
+    let Some(l) = l else { return };
+    LONG.with_borrow(|m| m.as_ref().map(|m| m.borrow_mut().insert(rows.as_ptr() as usize, l)));
+}
+
+impl Long {
+    /// Forgets the row heights when they were measured for something else; one per row after this.
+    fn rows_for(&mut self, what: &[f32], n: usize) {
+        if self.rows_for != what || self.rows.len() != n {
+            self.rows_for = what.to_vec();
+            self.rows = vec![0.0; n];
+        }
+    }
+}
+
+/// Text size and the width of a sample at it: another one once the fonts or the zoom change.
+fn text_scale(ui: &egui::Ui, size: f32) -> [f32; 2] {
+    [size, ui.fonts_mut(|f| f.layout_no_wrap("Ag漢ệ→".to_string(), egui::FontId::proportional(size), Color32::WHITE).size().x)]
 }
 
 thread_local! {
@@ -1782,6 +1849,8 @@ thread_local! {
     static DOCS: RefCell<Vec<Doc>> = const { RefCell::new(Vec::new()) };
     // Highlighted code blocks, by text, language, theme and size.
     static CODE_JOBS: RefCell<HashMap<u64, Arc<LayoutJob>>> = RefCell::new(HashMap::new());
+    // The long tables and lists of the document being drawn.
+    static LONG: RefCell<Option<Rc<LongMap>>> = const { RefCell::new(None) };
 }
 
 thread_local! {
@@ -1813,7 +1882,7 @@ fn draw(ui: &mut egui::Ui, text: &str, env: &mut Env, toc: bool) {
     let w = (r - l - 48.0).min((size * 62.0).round()).max(160.0).round();
     let left = ((l + r - w) / 2.0).round();
     let geom = [w, size];
-    let (blocks, outline, mut heights) = DOCS.with_borrow_mut(|docs| {
+    let (blocks, outline, mut heights, long) = DOCS.with_borrow_mut(|docs| {
         let mut doc = match docs.iter().position(|d| d.key == key) {
             Some(i) => docs.remove(i),
             None => {
@@ -1823,16 +1892,16 @@ fn draw(ui: &mut egui::Ui, text: &str, env: &mut Env, toc: bool) {
                 // heights the last document drawn at this size gave them, so the next frame
                 // still skips what is off screen instead of laying out the whole text again.
                 let heights = docs.last().filter(|d| d.geom == geom).map_or_else(Vec::new, |d| carry_heights(&d.blocks, &d.heights, &blocks));
-                Doc { key, blocks: Rc::new(blocks), outline, heights, geom, pad: 0.0 }
+                Doc { key, blocks: Rc::new(blocks), outline, heights, geom, pad: 0.0, long: Default::default() }
             }
         };
         let heights = if doc.geom == geom { std::mem::take(&mut doc.heights) } else { vec![] };
-        let (blocks, outline) = (doc.blocks.clone(), doc.outline.clone());
+        let (blocks, outline, long) = (doc.blocks.clone(), doc.outline.clone(), doc.long.clone());
         docs.push(doc);
         if docs.len() > 8 {
             docs.remove(0);
         }
-        (blocks, outline, heights)
+        (blocks, outline, heights, long)
     });
     heights.resize(blocks.len(), 0.0);
     // When the column reaches under the floating buttons, the text starts below them.
@@ -1846,7 +1915,9 @@ fn draw(ui: &mut egui::Ui, text: &str, env: &mut Env, toc: bool) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
         let cx = Cx { fg: env.p.fg, size, depth: 0, center: false, tight: false };
+        LONG.set(Some(long));
         blocks_ui(ui, &blocks, env, cx, Some(&mut heights));
+        LONG.set(None);
     });
     DOCS.with_borrow_mut(|docs| {
         if let Some(d) = docs.iter_mut().find(|d| d.key == key) {
@@ -2733,21 +2804,37 @@ fn list_ui(ui: &mut egui::Ui, start: Option<u64>, loose: bool, items: &[Item], e
     let size = cx.size;
     let lh = (size * 1.5).round();
     let font = egui::FontId::proportional(size);
-    let marks: Vec<String> = match start {
-        Some(n) => (0..items.len()).map(|k| format!("{}.", ordinal(n + k as u64, cx.depth))).collect(),
-        None => vec![],
-    };
+    let mark = |k: usize| start.map(|n| format!("{}.", ordinal(n + k as u64, cx.depth)));
+    let mut long = long_take(items);
+    let scale = text_scale(ui, size);
     // Numbers are right-aligned in a column wide enough for the longest one.
-    let widest = marks.iter().map(|m| ui.fonts_mut(|f| f.layout_no_wrap(m.clone(), font.clone(), p.fg).size().x)).fold(0.0, f32::max);
+    let widest = match &long {
+        Some(l) if l.cols_for == scale => l.cols[0],
+        _ => (0..items.len()).filter_map(mark).map(|m| ui.fonts_mut(|f| f.layout_no_wrap(m, font.clone(), p.fg).size().x)).fold(0.0, f32::max),
+    };
+    if let Some(l) = &mut long {
+        (l.cols, l.cols_for) = (vec![widest], scale.to_vec());
+        l.rows_for(&[scale[0], scale[1], ui.available_width()], items.len());
+    }
+    // As in `blocks_ui`: what is out of view is a space of its height.
+    let cull = pending_anchor(ui.ctx()).is_none();
+    let view = ui.clip_rect().expand2(egui::vec2(0.0, 300.0));
     let col = (size * 1.6).max(widest + size * 0.5).round();
     let inner = Cx { depth: cx.depth + 1, tight: !loose, center: false, ..cx };
     for (k, it) in items.iter().enumerate() {
         if k > 0 {
             ui.add_space(if loose { size.round() } else { (size * 0.25).round() });
         }
+        let top = ui.cursor().top();
+        let h = long.as_ref().map_or(0.0, |l| l.rows[k]);
+        if cull && h > 0.0 && (top > view.bottom() || top + h < view.top()) {
+            ui.add_space(h);
+            ui.skip_ahead_auto_ids(1);
+            continue;
+        }
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(col, lh), egui::Sense::hover());
-            match (it.task, marks.get(k)) {
+            match (it.task, mark(k)) {
                 (Some(done), _) => {
                     checkbox(ui, r, done, size, p);
                     if TASK_CLICKS.with(|c| c.get()) {
@@ -2769,7 +2856,11 @@ fn list_ui(ui: &mut egui::Ui, start: Option<u64>, loose: bool, items: &[Item], e
             }
             ui.vertical(|ui| blocks_ui(ui, &it.blocks, env, inner, None));
         });
+        if let Some(l) = &mut long {
+            l.rows[k] = ui.cursor().top() - top;
+        }
     }
+    long_put(items, long);
 }
 
 /// Disc, circle, then square, by nesting.
@@ -2867,15 +2958,33 @@ fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[V
     }
     let (px, py) = ((cx.size * 0.85).round(), (cx.size * 0.4).round());
     let all: Vec<&[Vec<Run>]> = std::iter::once(head).chain(rows.iter().map(Vec::as_slice)).collect();
-    let mut natural = vec![0.0f32; cols];
-    for (r, row) in all.iter().enumerate() {
-        for (c, cell) in row.iter().enumerate() {
-            natural[c] = natural[c].max(runs_width(ui, cell, env, cx, lh, r == 0).ceil());
+    let mut long = long_take(rows);
+    let scale = text_scale(ui, cx.size);
+    let natural = match &long {
+        Some(l) if l.cols_for == scale => l.cols.clone(),
+        _ => {
+            let mut natural = vec![0.0f32; cols];
+            for (r, row) in all.iter().enumerate() {
+                for (c, cell) in row.iter().enumerate() {
+                    natural[c] = natural[c].max(runs_width(ui, cell, env, cx, lh, r == 0).ceil());
+                }
+            }
+            natural
         }
-    }
+    };
     let chrome = cols as f32 * (2.0 * px + 1.0) + 1.0;
     let widths = fit_columns(&natural, ui.available_width() - chrome, (cx.size * 5.0).round());
     let total = widths.iter().sum::<f32>() + chrome;
+    if let Some(l) = &mut long {
+        // Pictures get their width only once decoded: a table with some is measured every time.
+        if l.cols_for != scale && !all.iter().flat_map(|row| row.iter()).flatten().any(|r| r.image.is_some()) {
+            (l.cols, l.cols_for) = (natural, scale.to_vec());
+        }
+        l.rows_for(&[&scale[..], &widths[..]].concat(), all.len());
+    }
+    // As in `blocks_ui`: rows out of view only take their height.
+    let cull = pending_anchor(ui.ctx()).is_none();
+    let view = ui.clip_rect().expand2(egui::vec2(0.0, 300.0));
     let stripe = crate::theme::mix(p.bg, p.bg2, 0.75);
     let head_fill = crate::theme::mix(p.bg2, p.border, if p.dark { 0.3 } else { 0.25 });
     let stroke = egui::Stroke::new(1.0, p.border);
@@ -2887,6 +2996,12 @@ fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[V
         let mut lines = vec![o.y];
         let mut y = o.y + 1.0;
         for (r, row) in all.iter().enumerate() {
+            let known = long.as_ref().map_or(0.0, |l| l.rows[r]);
+            if cull && known > 0.0 && (y > view.bottom() || y + known < view.top()) {
+                y += known + 1.0;
+                ui.skip_ahead_auto_ids(row.len());
+                continue;
+            }
             let mut h = lh;
             let mut x = o.x + 1.0;
             for (c, w) in widths.iter().enumerate() {
@@ -2912,6 +3027,9 @@ fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[V
             if let Some(c) = fill {
                 fills.push(egui::Shape::rect_filled(egui::Rect::from_min_size(egui::pos2(o.x, y), egui::vec2(total, rh)), 0.0, c));
             }
+            if let Some(l) = &mut long {
+                l.rows[r] = rh;
+            }
             y += rh + 1.0;
             lines.push(y - 1.0);
         }
@@ -2928,6 +3046,7 @@ fn table_ui(ui: &mut egui::Ui, align: &[Alignment], head: &[Vec<Run>], rows: &[V
         }
         ui.allocate_rect(egui::Rect::from_min_max(o, egui::pos2(right, y)), egui::Sense::hover());
     });
+    long_put(rows, long);
 }
 
 /// The caption of a paragraph that is one Markdown image and nothing else (not a link): its
@@ -3337,10 +3456,9 @@ fn image_ui(ui: &mut egui::Ui, url: &str, r: &Run, env: &mut Env, cx: Cx) {
         }
         Source::Web(fetch) => {
             let key = web_key(&fetch);
+            // From the start: a download scrolled out of view goes on.
+            env.images.keep.insert(key);
             let res = env.images.get(&ctx, key, move || fetch_image(&fetch));
-            if matches!(res, Some(Ok(_))) {
-                env.images.keep.insert(key);
-            }
             (key, res)
         }
         Source::Text { missing: true, .. } if r.link.is_none() => {
@@ -3541,6 +3659,71 @@ mod tests {
         );
         let b = parse("- a\n\n- b\n");
         assert!(matches!(&b[0], Block::List { loose: true, items, .. } if items.len() == 2));
+    }
+
+    #[test]
+    fn heading_slugs_are_unique() {
+        let slugs = |s: &str| headings(s).into_iter().map(|h| h.slug).collect::<Vec<_>>();
+        assert_eq!(slugs("# Step\n\n# Step\n\n# Step 1\n\n# Step\n"), ["step", "step-1", "step-1-1", "step-2"]);
+        assert_eq!(slugs("# Step 1\n\n# Step\n\n# Step\n"), ["step-1", "step", "step-2"]);
+    }
+
+    /// Unfinished decodes nobody asks for are let go; one another pane still waits for is not.
+    #[test]
+    fn trim_drops_decodes_nobody_waits_for() {
+        let mut im = Images::default();
+        let mut tx = vec![];
+        for k in 0..3u64 {
+            let (t, rx) = channel();
+            tx.push(t);
+            im.pending.insert(k, rx);
+            im.used.insert(k, 0);
+        }
+        // 2: a download the user asked for.
+        im.keep.insert(2);
+        for _ in 0..TRIM_AGE + 4 {
+            // Two panes, a trim each; only the first shows picture 1.
+            im.used.insert(1, im.tick);
+            im.trim();
+            im.trim();
+        }
+        let mut left: Vec<u64> = im.pending.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, [1, 2]);
+        assert!(!im.used.contains_key(&0));
+        // The worker of a dropped one just fails to send.
+        assert!(tx[0].send(Err("x".into())).is_err());
+    }
+
+    /// The second frame of a long table or list draws what is in view, at the same height.
+    #[test]
+    fn long_tables_and_lists_draw_only_what_is_in_view() {
+        let p = crate::theme::PRESETS[0];
+        let table = format!("| A | B |\n|---|---|\n{}", (0..1000).map(|i| format!("| hàng {i} | x |\n")).collect::<String>());
+        let list = (0..1000).map(|i| format!("1. mục {i}\n")).collect::<String>();
+        for text in [table, list] {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut images = Images::default();
+            let mut frame = || {
+                let mut h = 0.0;
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut env = Env { p: &p, base: None, images: &mut images, click: None, size: 14.0 };
+                    h = egui::ScrollArea::vertical().show(ui, |ui| markdown(ui, &text, &mut env)).content_size.y;
+                });
+                out.textures_delta.clear();
+                let words = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Text(_))).count();
+                (h, words)
+            };
+            let first = frame();
+            let mut last = first;
+            for _ in 0..3 {
+                last = frame();
+            }
+            assert!(first.0 > 10_000.0 && (first.0 - last.0).abs() < 1.0, "{first:?} {last:?}");
+            assert!(last.1 > 10 && last.1 < 400, "{first:?} {last:?}");
+        }
     }
 
     #[test]
