@@ -39,6 +39,11 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Shift+V", "Xem trước Markdown"),
             ("Alt+Z", "Bật/tắt Word Wrap"),
             ("Ctrl+= / Ctrl+-", "Cỡ chữ"),
+            ("Ctrl+Shift+T", "Mở lại tab vừa đóng"),
+            ("Ctrl+Shift+O", "Đi tới symbol"),
+            ("Alt+← / Alt+→", "Lùi / Tiến"),
+            ("Ctrl+\\", "Tách editor sang phải"),
+            ("Ctrl+Alt+Z", "Bật/tắt Zen mode"),
         ],
     ),
     (
@@ -51,6 +56,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+] / Ctrl+[", "Thụt lề / giảm thụt lề dòng"),
             ("Ctrl+J", "Nối dòng"),
             ("Ctrl+/", "Bật/tắt comment dòng"),
+            ("Ctrl+D / Ctrl+Shift+L", "Chọn thêm chỗ giống tiếp theo / mọi chỗ giống"),
         ],
     ),
     (
@@ -64,6 +70,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+R", "Áp dụng bộ lọc"),
             ("Ctrl+S", "Lưu thay đổi trong lưới"),
             ("F5", "Tải lại dữ liệu"),
+            ("Ctrl+T", "Tab truy vấn mới"),
+            ("Ctrl+W", "Đóng tab"),
+            ("Ctrl+Shift+T", "Mở lại tab vừa đóng"),
+            ("Ctrl+Tab / Ctrl+Shift+Tab", "Tab sau / tab trước"),
+            ("Ctrl+P", "Tìm trong cây"),
+            ("Ctrl+B", "Bật/tắt sidebar"),
         ],
     ),
     ("Database: Elasticsearch", &[("Ctrl+Enter", "Gửi request (Console)"), ("Ctrl+B", "Bật/tắt bộ dựng truy vấn (Discover)"), ("F5", "Tải lại")]),
@@ -77,10 +89,46 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+L", "Tới ô URL"),
             ("Ctrl+Tab / Ctrl+Shift+Tab", "Tab sau / tab trước"),
             ("Ctrl+D", "Nhân bản tab"),
+            ("Ctrl+Shift+T", "Mở lại tab vừa đóng"),
+            ("Esc", "Huỷ request đang gửi"),
+            ("F3 / Shift+F3", "Tìm trong response: kết quả kế / trước"),
         ],
     ),
-    ("Git", &[("Ctrl+Enter", "Commit (trong ô message)"), ("F5", "Làm mới")]),
-    ("Terminal", &[("Ctrl+Shift+T", "Tab mới"), ("Ctrl+Shift+W", "Đóng tab"), ("Ctrl+= / Ctrl+-", "Cỡ chữ"), ("Ctrl+Shift+F", "Tìm trong output")]),
+    (
+        // As git.rs `shortcut_help`.
+        "Git",
+        &[
+            ("Ctrl+Enter", "Commit (trong ô message)"),
+            ("Ctrl+Shift+Enter", "Commit & Push (khi đang gõ message)"),
+            ("F5", "Làm mới"),
+            ("Ctrl+Shift+F", "Fetch"),
+            ("Ctrl+Shift+L", "Pull (chỉ fast-forward)"),
+            ("Ctrl+Shift+P", "Push (hỏi trước)"),
+            ("Ctrl+Shift+S", "Stash"),
+            ("Ctrl+B", "Branch mới tại HEAD"),
+            ("Ctrl+Shift+T", "Tag mới tại HEAD"),
+            ("Ctrl+F", "Tìm commit (author:, path: để lọc theo tác giả, đường dẫn)"),
+            ("↑ ↓ / PgUp PgDn / Home End", "Chọn commit trong đồ thị"),
+            ("Ctrl+Click", "So sánh commit được nhấp với commit đang chọn"),
+            ("Ctrl+Shift+U", "Thay đổi chưa commit"),
+            ("Ctrl+Shift+H", "Đến commit HEAD"),
+        ],
+    ),
+    (
+        // As terminal.rs `KEYS`.
+        "Terminal",
+        &[
+            ("Ctrl+Shift+T", "Tab mới"),
+            ("Ctrl+Shift+W", "Đóng tab"),
+            ("Ctrl+Tab / Ctrl+Shift+Tab", "Tab sau / tab trước"),
+            ("Ctrl+Alt+1…8 / 9", "Tới tab đó · tab cuối"),
+            ("Alt+Shift+D", "Chia màn hình"),
+            ("Alt+← → ↑ ↓", "Sang khung kia khi chia"),
+            ("Ctrl+Shift+F", "Tìm trong output"),
+            ("Ctrl+Shift+P", "Đoạn lệnh đã lưu"),
+            ("Ctrl+= / Ctrl+- / Ctrl+0", "Chữ to hơn · nhỏ hơn · mặc định"),
+        ],
+    ),
     (
         "OneDrive",
         &[
@@ -94,10 +142,12 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+A", "Chọn tất cả"),
             ("Ctrl+Shift+C", "Copy đường dẫn"),
             ("Ctrl+F", "Tìm"),
+            ("Ctrl+L", "Đi tới đường dẫn"),
+            ("Ctrl+Shift+N", "Thư mục mới"),
             ("Esc", "Bỏ chọn"),
         ],
     ),
-    ("Linux", &[("F5", "Làm mới"), ("Ctrl+F", "Tìm / lọc"), ("F8", "Tạm dừng / tiếp tục log"), ("Ctrl+S", "Lưu log đang xem")]),
+    ("Linux", &[("Ctrl+1…6", "Chuyển thẻ"), ("F5", "Làm mới"), ("Ctrl+F", "Tìm / lọc"), ("F8", "Tạm dừng / tiếp tục log"), ("Ctrl+S", "Lưu log đang xem")]),
     (
         "Lịch",
         &[
@@ -114,9 +164,11 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+Enter", "Vẽ lại"),
             ("Ctrl+S", "Lưu file"),
             ("Ctrl+/", "Bật/tắt comment %%"),
+            ("Ctrl+F / Ctrl+H", "Tìm / Thay thế"),
+            ("Ctrl+Shift+E", "Xuất PNG…"),
             ("Ctrl+lăn chuột", "Phóng to / thu nhỏ"),
             ("Nhấp đúp", "Vừa khung"),
-            ("Esc", "Thoát toàn màn"),
+            ("F11", "Toàn màn hình (Esc để thoát)"),
         ],
     ),
     ("Tiện ích", &[("Ctrl+Shift+F", "Tìm tiện ích"), ("Ctrl+PageUp / Ctrl+PageDown", "Tiện ích trước / sau")]),
@@ -411,14 +463,15 @@ fn sample_notes(ctx: &egui::Context) {
 }
 
 /// The notification centre: a panel next to the sidebar listing every message of this session,
-/// filterable by kind and text.
-pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
+/// filterable by kind and text. Returns the tool to go to, when a note's was clicked.
+pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) -> Option<crate::Tool> {
+    let mut go = None;
     let vid = egui::Id::NULL.with("notes-view");
     // Before anything is drawn: Esc then closes the note's menu, not the panel under it.
     let popup_open = egui::Popup::is_any_open(ctx);
     if !*open {
         ctx.data_mut(|d| d.remove::<NotesView>(vid));
-        return;
+        return None;
     }
     let mut view = ctx.data(|d| d.get_temp::<NotesView>(vid)).unwrap_or_default();
     let now_t = ctx.input(|i| i.time);
@@ -552,12 +605,28 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                             let galley = ui.fonts_mut(|f| f.layout_job(job));
                             let long = whole || more || galley.elided;
                             ui.add(egui::Label::new(galley).show_tooltip_when_elided(false));
-                            let meta = format!("{} · {}", if n.tool.is_empty() { "DevSuite" } else { &n.tool }, ago_at(n.at, now));
-                            if times > 1 {
-                                ui.label(RichText::new(format!("{meta} · ×{times}")).size(11.0).color(p.fg3)).on_hover_text(crate::i18n::tf(format!("Lặp lại {times} lần liên tiếp")));
-                            } else {
-                                ui.label(RichText::new(meta).size(11.0).color(p.fg3));
-                            }
+                            ui.scope(|ui| {
+                                // As high as its text: a row is a button high otherwise.
+                                ui.spacing_mut().interact_size.y = 0.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if let Some(tool) = note_tool(n) {
+                                        let name = RichText::new(tool.display()).size(11.0).color(theme::readable(p.accent, p.bg2, p.fg, 4.5));
+                                        let r = ui.add(egui::Label::new(name).selectable(false).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if r.on_hover_text(crate::i18n::tf(format!("Đi tới {}", tool.display()))).clicked() {
+                                            go = Some(tool);
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("DevSuite").size(11.0).color(p.fg3));
+                                    }
+                                    let when = format!("· {}", ago_at(n.at, now));
+                                    if times > 1 {
+                                        ui.label(RichText::new(format!("{when} · ×{times}")).size(11.0).color(p.fg3)).on_hover_text(crate::i18n::tf(format!("Lặp lại {times} lần liên tiếp")));
+                                    } else {
+                                        ui.label(RichText::new(when).size(11.0).color(p.fg3));
+                                    }
+                                });
+                            });
                             if long {
                                 let more = RichText::new(if whole { t("Thu gọn") } else { t("Hiện toàn bộ") }).size(12.0).color(theme::readable(p.accent, p.bg2, p.fg, 4.5));
                                 if ui.add(egui::Label::new(more).selectable(false).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -591,12 +660,21 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
                                 ui.ctx().copy_text(n.text.clone());
                                 ui.close();
                             }
+                            if let Some(tool) = note_tool(n) {
+                                if ui.button(crate::i18n::tf(format!("Đi tới {}", tool.display()))).clicked() {
+                                    go = Some(tool);
+                                    ui.close();
+                                }
+                            }
                         });
                         ui.add_space(4.0);
                     }
                 });
             });
     });
+    if go.is_some() {
+        *open = false;
+    }
     // Not while a dialog (the shortcut sheet) is over it.
     let free = ctx.memory(|m| m.top_modal_layer().is_none());
     // Click outside closes; not a click in a popup above it (a note's right-click menu), which
@@ -620,6 +698,12 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
     } else {
         ctx.data_mut(|d| d.remove::<NotesView>(vid));
     }
+    go
+}
+
+/// The tool a note came from (it holds the tool's label); None: DevSuite itself.
+fn note_tool(n: &kit::Note) -> Option<crate::Tool> {
+    crate::Tool::ALL.into_iter().find(|x| x.label() == n.tool)
 }
 
 #[cfg(windows)]
@@ -945,5 +1029,8 @@ mod tests {
         assert!(has("Database", "Ctrl+Shift+Enter"));
         assert!(has("Git", "Ctrl+Enter"));
         assert!(has("OneDrive", "F2"));
+        assert!(has("Git", "Ctrl+Shift+P"));
+        assert!(has("Terminal", "Ctrl+Shift+P"));
+        assert!(has("Linux", "Ctrl+1…6"));
     }
 }

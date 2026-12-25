@@ -636,6 +636,20 @@ fn notes_id() -> egui::Id {
     egui::Id::NULL.with("kit-notes")
 }
 
+/// Where the mouse is in this window, also while another app drags files over it (egui gets no
+/// pointer events then). None when it cannot be told.
+pub fn drag_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
+    #[cfg(windows)]
+    if let Some(win) = ctx.input(|i| i.viewport().inner_rect) {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+            let ppp = ctx.pixels_per_point();
+            return Some((egui::pos2(pt.x as f32 / ppp, pt.y as f32 / ppp) - win.min).to_pos2());
+        }
+    }
+    ctx.input(|i| i.pointer.latest_pos())
+}
+
 /// The tool name new notes are tagged with (set by the shell each frame).
 pub fn set_note_source(ctx: &egui::Context, tool: &str) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("kit-note-src"), tool.to_string()));

@@ -15,8 +15,9 @@
 //!   (`OneDrive\DevSuite Backup\<computer>\<date>`), where OneDrive syncs them to other PCs; the
 //!   20 newest of each computer are kept. Secrets never go along: DB connections lose their
 //!   passwords, Linux hosts their DPAPI-encrypted secrets (bound to this PC, useless elsewhere),
-//!   and the commands run on servers, recorded by themselves, stay out. A restore leaves this PC's
-//!   lock settings alone.
+//!   and the commands run on servers, recorded by themselves, stay out, and so do unsaved texts
+//!   (Code's drafts, commit messages). A restore, and undoing one, leaves this PC's lock settings
+//!   and those texts alone (`own_fields`). Another folder can be chosen instead of OneDrive.
 //!   A backup counts only once its manifest is written, last and atomically. A restore is checked
 //!   before anything is touched and compared with this PC part by part (each part can be left
 //!   out, a damaged one always is), applied on the next start, keeps the current files in
@@ -695,9 +696,14 @@ const MANIFEST: &str = "devsuite-backup.json";
 const TERMINAL: &str = "native-terminal.json";
 /// Fields that belong to one PC: a backup leaves them out where they can hold a secret (`fill`),
 /// and a restore keeps this PC's own (`keep_own`). The lock settings, since a PC without Windows
-/// Hello could never be unlocked again with another's "lock on start"; and the history of commands
-/// run on servers, recorded by itself, passwords typed in a command included.
-const OWN_LOCK: [&str; 2] = ["lock_on_start", "lock_idle"];
+/// Hello could never be unlocked again with another's "lock on start", the backup folder and the
+/// window's place; the history of commands run on servers, recorded by itself, passwords typed in a
+/// command included; and unsaved texts, which can be a file with passwords (`.env`) and exist
+/// nowhere else.
+const OWN_PC: [&str; 6] = ["lock_on_start", "lock_idle", "backup_dir", "main_rect", "main_max", "welcome_due"];
+const CODE: &str = "native-code.json";
+const GIT: &str = "native-git.json";
+const OWN_DRAFTS: [&str; 1] = ["drafts"];
 const LINUX_CMDS: &str = "native-linux-snippets.json";
 const OWN_CMDS: [&str; 1] = ["history"];
 /// What a left-out variable's line becomes in a backup: `# NAME=<not backed up>`. A comment, so
@@ -722,12 +728,44 @@ fn strata_file() -> PathBuf {
     std::env::var_os("DEVSUITE_NATIVE_STRATA_DIR").map(PathBuf::from).unwrap_or_else(|| dirs::config_dir().unwrap_or_default().join("strata")).join("connections.json")
 }
 
-/// `<OneDrive>\DevSuite Backup`, when OneDrive is set up.
+const FOLDER: &str = "DevSuite Backup";
+
+/// The folder chosen for backups instead of OneDrive (native.json's `backup_dir`).
+static CHOSEN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_backup_dir(dir: Option<&str>) {
+    *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = dir.filter(|d| !d.trim().is_empty()).map(PathBuf::from);
+}
+
+/// Backups go into a folder of their own in `dir`, unless it is that folder already.
+fn folder_in(dir: &Path) -> PathBuf {
+    if dir.file_name().is_some_and(|n| n == FOLDER) {
+        dir.to_path_buf()
+    } else {
+        dir.join(FOLDER)
+    }
+}
+
+fn onedrive_dirs() -> impl Iterator<Item = PathBuf> {
+    ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].into_iter().filter_map(std::env::var_os).filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
+pub fn has_onedrive() -> bool {
+    onedrive_dirs().any(|p| p.is_dir())
+}
+
+/// OneDrive syncs this folder (and keeps what is deleted from it for a while).
+pub fn in_onedrive(dir: &Path) -> bool {
+    onedrive_dirs().any(|d| dir.starts_with(d))
+}
+
+/// `DevSuite Backup` in the chosen folder, else in OneDrive when that is set up.
 pub fn backup_root() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("DEVSUITE_NATIVE_BACKUP_DIR") {
         return Some(PathBuf::from(d));
     }
-    ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(std::env::var_os).map(PathBuf::from).find(|p| p.is_dir()).map(|p| p.join("DevSuite Backup"))
+    let chosen = CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    chosen.or_else(|| onedrive_dirs().find(|p| p.is_dir())).map(|d| folder_in(&d))
 }
 
 /// This computer's folder name (only safe characters).
@@ -1081,6 +1119,49 @@ fn keep_own(theirs: &mut Value, ours: Option<&Value>, keys: &[&str]) {
     }
 }
 
+/// The fields of settings file `f` that belong to this PC.
+fn own_fields(f: &str) -> &'static [&'static str] {
+    match f {
+        "native.json" => &OWN_PC,
+        LINUX_CMDS => &OWN_CMDS,
+        CODE | GIT => &OWN_DRAFTS,
+        _ => &[],
+    }
+}
+
+/// Puts this PC's own fields into another version of settings file `f`; true when that changed it.
+fn keep_fields(f: &str, theirs: &mut Value, ours: Option<&Value>) -> bool {
+    let before = theirs.clone();
+    keep_own(theirs, ours, own_fields(f));
+    // Code opens the draft of a file only when that file is among its tabs.
+    if f == CODE && ours.is_some_and(|o| o.get("tabs").is_some()) {
+        keep_own(theirs, ours, &["tabs"]);
+    }
+    *theirs != before
+}
+
+/// Of settings file `f` only what belongs to this PC, when that holds anything: it stays when
+/// undoing a restore takes away a file this PC did not have before.
+fn own_part(f: &str, ours: Option<&Value>) -> Option<Value> {
+    let o = ours?.as_object()?;
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(m) => m.is_empty(),
+    };
+    let mut out: serde_json::Map<String, Value> = own_fields(f).iter().filter_map(|k| Some((k.to_string(), o.get(*k).filter(|v| !empty(v))?.clone()))).collect();
+    if out.is_empty() {
+        return None;
+    }
+    if let Some(tabs) = o.get("tabs").filter(|_| f == CODE) {
+        out.insert("tabs".into(), tabs.clone());
+    }
+    Some(Value::Object(out))
+}
+
 /// What a file of a backup is called on screen.
 fn label(name: &str) -> &'static str {
     match name {
@@ -1309,8 +1390,8 @@ fn fill(dir: &Path, data: &Path, strata: &Path, machine: &str, at: &str) -> Resu
                 scrub_terminal(&mut v);
                 put(&mut files, name, &pretty(&v))?;
             }
-            Ok(mut v) if name == LINUX_CMDS => {
-                keep_own(&mut v, None, &OWN_CMDS);
+            Ok(mut v) if matches!(name, LINUX_CMDS | CODE | GIT) => {
+                keep_own(&mut v, None, own_fields(name));
                 put(&mut files, name, &pretty(&v))?;
             }
             Ok(_) => put(&mut files, name, &raw)?,
@@ -1748,13 +1829,7 @@ fn file_item(src: &Path, data: &Path, f: &str) -> Result<Option<Write>, String> 
     if f == TERMINAL && unscrub_terminal(&mut v, ours.as_ref()) {
         raw = pretty(&v);
     }
-    let own: &[&str] = match f {
-        "native.json" => &OWN_LOCK,
-        LINUX_CMDS => &OWN_CMDS,
-        _ => &[],
-    };
-    if !own.is_empty() {
-        keep_own(&mut v, ours.as_ref(), own);
+    if keep_fields(f, &mut v, ours.as_ref()) {
         raw = pretty(&v);
     }
     if ours.as_ref() == Some(&v) {
@@ -1799,16 +1874,25 @@ fn merge_item(path: &Path, file: &str, name: &str, target: &Path) -> Result<Opti
 fn undo_item(src: &Path, rec: &Record, name: &str, target: &Path) -> Result<Option<Write>, String> {
     let write = |bytes, added, removed, note| Ok(Some(Write { to: target.to_path_buf(), bytes, name: name.to_string(), added, removed, note }));
     if FILES.contains(&name) {
+        let ours = read_current(target).ok().flatten();
         if !rec.replaced.iter().any(|n| n == name) {
-            return if target.is_file() { write(None, vec![], vec![], t("gỡ bỏ, trước đó chưa có").to_string()) } else { Ok(None) };
+            let own = own_part(name, ours.as_ref());
+            if !target.is_file() || own.is_some() && own == ours {
+                return Ok(None);
+            }
+            return write(own.as_ref().map(pretty), vec![], vec![], t("gỡ bỏ, trước đó chưa có").to_string());
         }
-        // As it was, even if it was broken.
-        let old = std::fs::read(src.join(name)).map_err(|e| tf(format!("Không đọc được {name}: {e}")))?;
+        // As it was, even if it was broken; but the lock settings and unsaved texts of now stay.
+        let mut old = std::fs::read(src.join(name)).map_err(|e| tf(format!("Không đọc được {name}: {e}")))?;
         if std::fs::read(target).is_ok_and(|now| now == old) {
             return Ok(None);
         }
-        let v = serde_json::from_slice::<Value>(&old).ok();
-        let ours = read_current(target).ok().flatten();
+        let mut v = serde_json::from_slice::<Value>(&old).ok();
+        if let (Some(v), Some(o)) = (&mut v, &ours) {
+            if keep_fields(name, v, Some(o)) {
+                old = pretty(v);
+            }
+        }
         if v.is_some() && v == ours {
             return Ok(None);
         }
@@ -2207,7 +2291,7 @@ impl BackupPanel {
             return;
         }
         let Some(root) = backup_root() else {
-            kit::toast(ctx, kit::Kind::Error, t("Không thấy thư mục OneDrive trên máy này."));
+            kit::toast(ctx, kit::Kind::Error, t("Chưa có thư mục sao lưu: chọn trong Cài đặt, thẻ Sao lưu."));
             return;
         };
         let rx = spawn(ctx, move || make(&root).map(|d| made_note(&d)));
@@ -2392,9 +2476,15 @@ impl BackupPanel {
         now && self.job.is_none()
     }
 
+    /// The restore confirmation is open: `dialog` wants to know what closing DevSuite would lose.
+    pub fn restoring(&self) -> bool {
+        matches!(self.confirm, Some(Confirm::Restore(..)))
+    }
+
     /// The restore / delete confirmation, and the background work's results. Runs every frame.
-    /// True when a restore was staged: the app then closes and starts again.
-    pub fn dialog(&mut self, ctx: &egui::Context, p: &Palette) -> bool {
+    /// True when a restore was staged: the app then closes and starts again, without asking about
+    /// `losses` (running work and unsaved changes) any more: they are said here, before that.
+    pub fn dialog(&mut self, ctx: &egui::Context, p: &Palette, losses: &[String]) -> bool {
         if self.poll(ctx) {
             return true;
         }
@@ -2412,6 +2502,7 @@ impl BackupPanel {
             Confirm::Restore(b, _) if undone == Some(false) => (b, t("Hoàn tác lần khôi phục?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt trước lần khôi phục đó. Máy Linux và kết nối DB được thêm khi đó sẽ bị gỡ. Cài đặt hiện tại vẫn được giữ, nên có thể khôi phục lại."), false),
             Confirm::Restore(b, _) if undone == Some(true) => (b, t("Khôi phục lại bản vừa hoàn tác?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt trước khi hoàn tác. Cài đặt hiện tại được giữ trong thư mục before-restore."), false),
             Confirm::Restore(b, _) => (b, t("Khôi phục bản sao lưu?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt của bản này. Cài đặt hiện tại được giữ trong thư mục before-restore. Máy Linux và kết nối DB chỉ được thêm nếu máy này chưa có, không kèm mật khẩu."), false),
+            Confirm::Delete(b) if !in_onedrive(&b.dir) => (b, t("Xoá bản sao lưu?"), t("Thư mục của bản này bị xoá hẳn, không vào Thùng rác."), true),
             Confirm::Delete(b) => (b, t("Xoá bản sao lưu?"), t("Thư mục của bản này bị xoá khỏi OneDrive. OneDrive còn giữ nó trong Thùng rác một thời gian."), true),
         };
         // Why there is nothing to restore: DevSuite would only close and open again as it was.
@@ -2421,6 +2512,7 @@ impl BackupPanel {
         };
         let some = nothing.is_none();
         let ok = can_confirm(&c, self.job.is_some()) && some;
+        let lost = self.restoring() && !losses.is_empty();
         let mut act = 0u8;
         let r = egui::Modal::new(egui::Id::NULL.with("backup-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             // Narrower than the window, frame and margins included.
@@ -2455,7 +2547,7 @@ impl BackupPanel {
                         ui.add_space(4.0);
                         all_row(ui, p, &mut self.changes);
                         // What is left of a short window beside the texts and buttons.
-                        let h = (ui.ctx().content_rect().height() - 384.0).clamp(84.0, 392.0);
+                        let h = (ui.ctx().content_rect().height() - if losses.is_empty() { 384.0 } else { 500.0 }).clamp(84.0, 392.0);
                         egui::ScrollArea::vertical().id_salt("backup-changes").min_scrolled_height(h).max_height(h).show(ui, |ui| {
                             for c in &mut self.changes {
                                 change_row(ui, p, c);
@@ -2469,12 +2561,31 @@ impl BackupPanel {
                 }
                 _ => {}
             }
+            if ok && lost {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(t("Đóng bây giờ sẽ dừng việc đang chạy và bỏ thay đổi chưa lưu ở đây:")).size(12.5).color(kit::warn_text(p))).wrap());
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("backup-losses").max_height(64.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for l in losses {
+                        ui.add(egui::Label::new(RichText::new(l).size(12.5).color(p.fg)).wrap());
+                    }
+                });
+            }
             ui.add_space(12.0);
             // A row of a set height: `with_layout` alone takes all the height the dialog had, and
             // centred the buttons in it with a gap above.
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut go = ui
-                    .add_enabled_ui(ok, |ui| if danger { kit::danger_btn(ui, p, "trash", t("Xoá")) } else { kit::primary_btn(ui, p, "history", if undone == Some(false) { t("Hoàn tác và mở lại") } else { t("Khôi phục và mở lại") }) })
+                    .add_enabled_ui(ok, |ui| {
+                        let restore = if undone == Some(false) { t("Hoàn tác và mở lại") } else { t("Khôi phục và mở lại") };
+                        if danger {
+                            kit::danger_btn(ui, p, "trash", t("Xoá"))
+                        } else if lost {
+                            kit::danger_btn(ui, p, "history", restore)
+                        } else {
+                            kit::primary_btn(ui, p, "history", restore)
+                        }
+                    })
                     .inner;
                 if self.job.as_ref().is_some_and(|j| j.0 == Job::Make) {
                     go = go.on_disabled_hover_text(t("Đang sao lưu…"));
@@ -2853,6 +2964,76 @@ mod tests {
         std::fs::write(data.join("native.json"), r#"{"preset":"dark","lock_on_start":false}"#).unwrap();
         assert!(check(&dir, &data, &strata).1.is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unsaved_texts_stay_on_this_pc() {
+        let base = base("drafts");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata.json"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (code, git) = (data.join(CODE), data.join(GIT));
+        std::fs::write(&code, r#"{"font":12,"tabs":["a"],"drafts":[{"path":"a","text":"PASS=S3cret"}]}"#).unwrap();
+        std::fs::write(&git, r#"{"recent":["r"],"drafts":{"r":{"summary":"S3cret"}}}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        for f in [CODE, GIT] {
+            let text = std::fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!text.contains("S3cret") && !text.contains("drafts"), "{text}");
+        }
+        // Leaving them out is no difference.
+        assert!(check(&dir, &data, &strata).1.is_empty());
+        // Typed since: kept by a restore, with the tabs they belong to, also from an older backup
+        // that still holds drafts.
+        std::fs::write(dir.join(CODE), r#"{"font":12,"tabs":["a"],"drafts":[{"text":"old"}]}"#).unwrap();
+        std::fs::write(&code, r#"{"font":14,"tabs":["b"],"drafts":[{"path":"b","text":"new"}]}"#).unwrap();
+        std::fs::write(&git, r#"{"recent":[],"drafts":{"r":{"summary":"now"}}}"#).unwrap();
+        restore(&dir, &data, &strata).unwrap();
+        assert_eq!(json_of(&code), json!({ "font": 12, "tabs": ["b"], "drafts": [{ "path": "b", "text": "new" }] }));
+        assert_eq!(json_of(&git), json!({ "recent": ["r"], "drafts": { "r": { "summary": "now" } } }));
+        // And by undoing it.
+        std::fs::write(&code, r#"{"font":12,"tabs":["c"],"drafts":[{"path":"c","text":"newest"}]}"#).unwrap();
+        let (last, _) = last_restore(&data, chrono::Local::now().naive_local()).unwrap();
+        restore(&last.dir, &data, &strata).unwrap();
+        assert_eq!(json_of(&code), json!({ "font": 14, "tabs": ["c"], "drafts": [{ "path": "c", "text": "newest" }] }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn undoing_a_restore_leaves_the_lock_on() {
+        let base = base("undo-lock");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata.json"));
+        std::fs::create_dir_all(&data).unwrap();
+        let (file, cmds) = (data.join("native.json"), data.join(LINUX_CMDS));
+        std::fs::write(&file, r#"{"preset":"dark"}"#).unwrap();
+        std::fs::write(&cmds, r#"{"snippets":[1]}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        std::fs::write(&file, r#"{"preset":"white","lock_on_start":false,"lock_idle":0}"#).unwrap();
+        // This one was not here before the restore.
+        std::fs::remove_file(&cmds).unwrap();
+        restore(&dir, &data, &strata).unwrap();
+        assert_eq!(json_of(&file), json!({ "preset": "dark", "lock_on_start": false, "lock_idle": 0 }));
+        std::fs::write(&file, r#"{"preset":"dark","lock_on_start":true,"lock_idle":5}"#).unwrap();
+        std::fs::write(&cmds, r#"{"snippets":[1],"history":{"h":["df"]}}"#).unwrap();
+        let (last, _) = last_restore(&data, chrono::Local::now().naive_local()).unwrap();
+        restore(&last.dir, &data, &strata).unwrap();
+        assert_eq!(json_of(&file), json!({ "preset": "white", "lock_on_start": true, "lock_idle": 5 }));
+        assert_eq!(json_of(&cmds), json!({ "history": { "h": ["df"] } }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_own_fields_with_something_in_them_outlive_their_file() {
+        assert_eq!(own_part("native.json", Some(&json!({ "preset": "dark", "lock_on_start": false, "lock_idle": 0 }))), None);
+        assert_eq!(own_part("native.json", Some(&json!({ "preset": "dark", "lock_idle": 5 }))), Some(json!({ "lock_idle": 5 })));
+        assert_eq!(own_part(CODE, Some(&json!({ "tabs": ["a"], "drafts": [] }))), None);
+        assert_eq!(own_part(CODE, Some(&json!({ "tabs": ["a"], "drafts": [1], "font": 12 }))), Some(json!({ "tabs": ["a"], "drafts": [1] })));
+        assert_eq!(own_part("native-tb-notes.json", Some(&json!({ "notes": [1] }))), None);
+        assert_eq!(own_part(CODE, None), None);
+    }
+
+    #[test]
+    fn a_chosen_folder_gets_one_backup_folder() {
+        assert_eq!(folder_in(Path::new("usb")), Path::new("usb").join(FOLDER));
+        assert_eq!(folder_in(&Path::new("usb").join(FOLDER)), Path::new("usb").join(FOLDER));
     }
 
     #[test]
