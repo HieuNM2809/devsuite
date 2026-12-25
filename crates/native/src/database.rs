@@ -4677,6 +4677,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     {
         let QueryX { complete, schema, words, .. } = &mut **x;
         let tables: &[Value] = schema.as_ref().map(|(_, t)| t.as_slice()).unwrap_or(&[]);
+        complete.engine.clone_from(&engine);
         complete.after(ui, p, &out, te_id, sql, tables, words);
     }
     if te.has_focus() && ui.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) && is_sql(&engine) {
@@ -4932,7 +4933,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             ui.label(RichText::new(crate::i18n::tf(format!("{a} dòng bị ảnh hưởng"))).color(p.fg2));
         }
         if !cols.is_empty() {
-            let n = if shown_n == total { crate::i18n::tf(format!("{total} dòng")) } else { crate::i18n::tf(format!("{shown_n} / {total} dòng")) };
+            let n = if shown_n == total { crate::i18n::tf(format!("{total} dòng")) } else { crate::i18n::tf(format!("{shown_n} / {total} bản ghi")) };
             ui.label(RichText::new(n).color(p.fg2));
         }
         // Not every answer has a time (a script's sets, some engines): no "null ms".
@@ -6254,7 +6255,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             ui.set_width(modal_w(ui.ctx(), 720.0));
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&cols[c]).family(crate::theme::semibold()).size(15.0));
-                let what = if ty.is_empty() { crate::i18n::tf(format!("dòng {}", r + 1)) } else { format!("{ty} · {}", crate::i18n::tf(format!("dòng {}", r + 1))) };
+                let what = if ty.is_empty() { crate::i18n::tf(format!("bản ghi số {}", r + 1)) } else { format!("{ty} · {}", crate::i18n::tf(format!("bản ghi số {}", r + 1))) };
                 ui.label(RichText::new(what).size(12.0).color(p.fg3));
                 if is_null {
                     ui.label(RichText::new("NULL").italics().color(p.fg3));
@@ -7983,6 +7984,16 @@ mod tests {
         for (kind, asks) in [("save", true), ("export", true), ("preview", false)] {
             t.job = Some((kind, backend::spawn(&egui::Context::default(), async { Ok(Value::Null) })));
             assert_eq!(keeps_open(&t), asks, "{kind}");
+        }
+    }
+
+    #[test]
+    fn fix2_records_read_right_in_english() {
+        // The texts of the result count and the cell viewer have entries of their own (`dòng` is
+        // also a line of text).
+        let src = include_str!("database.rs");
+        for text in ["{shown_n} / {total} bản ghi", "bản ghi số {}"] {
+            assert!(src.contains(&format!("tf(format!(\"{text}\"")), "{text}");
         }
     }
 }
