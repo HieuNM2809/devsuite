@@ -795,6 +795,29 @@ fn brace_end(b: &[u8], from: usize, multiline: bool) -> Option<usize> {
 /// line or file full of unclosed `${` / `{` took seconds (each one scanned to the end).
 const MAX_GROUP: usize = 4096;
 
+/// `useState<boolean>(`: type arguments between a name ending at `j` and its `(`, on one line.
+fn generic_call(lang: Lang, b: &[u8], j: usize) -> bool {
+    if b.get(j) != Some(&b'<') || !matches!(lang, Lang::TypeScript | Lang::CSharp | Lang::Java | Lang::Kotlin | Lang::Swift | Lang::Dart | Lang::Cpp) {
+        return false;
+    }
+    let mut depth = 0;
+    // Looked for nearby only: a long line of `a<a<a<` is not scanned from each.
+    for (k, &x) in b[j..].iter().take(80).enumerate() {
+        match x {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return b.get(j + k + 1) == Some(&b'(');
+                }
+            }
+            _ if ident_byte(x) || b" ,.[]|?'\"".contains(&x) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// The `close` byte ending a group whose inside starts at `from` (nested groups, strings and
 /// `/* */` comments in `{…}` skipped), within `MAX_GROUP` bytes.
 fn group_end(b: &[u8], from: usize, multiline: bool, open: u8, close: u8) -> Option<usize> {
@@ -1748,7 +1771,7 @@ fn code_body(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
                 c.kw
             } else if word_kw && is(s.ctl) && !label() {
                 c.ctl
-            } else if def || next == b'(' || (next == b'!' && matches!(after, b'(' | b'[' | b'{')) {
+            } else if def || next == b'(' || (next == b'!' && matches!(after, b'(' | b'[' | b'{')) || (word.as_bytes()[0].is_ascii_lowercase() && generic_call(s.lang, b, j)) {
                 c.func
             } else if s.types && word.as_bytes()[0].is_ascii_uppercase() {
                 c.typ
@@ -4096,6 +4119,9 @@ mod tests {
     fn function_names_after_def_keywords() {
         let c = cs();
         assert_eq!(color("fn parse<T>(x: T) {}", Lang::Rust, "parse"), c.func);
+        // A call with type arguments, not a comparison.
+        assert_eq!(color("const s = useState<Map<string, T[]>>(x);", Lang::TypeScript, "useState"), c.func);
+        assert_eq!(color("const s = less<b && c>(d);", Lang::TypeScript, "less"), c.plain);
         assert_eq!(color("fn parse<T>(x: T) {}", Lang::Rust, "T>"), c.typ);
         assert_eq!(color("func (r *R) Name() {}", Lang::Go, "R)"), c.typ);
         assert_eq!(color("function\n  go2() {}", Lang::JavaScript, "go2"), c.func);
