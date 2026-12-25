@@ -583,6 +583,8 @@ pub struct OneDrive {
     confirm_delete: Option<Vec<PathBuf>>,
     /// The Recycle Bin move running on its own thread: (items, result).
     deleting: Option<std::sync::mpsc::Receiver<(usize, Result<(), String>)>>,
+    /// "Keep on this device" / "Free up space" at work: whether it keeps, then what failed.
+    pinning: Option<(bool, std::sync::mpsc::Receiver<Vec<String>>)>,
     /// The search in subfolders for the text of the filter box (Enter).
     search: Option<Search>,
     /// List or grid, and the details panel (saved).
@@ -662,6 +664,7 @@ impl OneDrive {
             fwd: vec![],
             confirm_delete: None,
             deleting: None,
+            pinning: None,
             search: None,
             view: saved.view,
             details: saved.details,
@@ -899,18 +902,48 @@ impl OneDrive {
         }
     }
 
-    fn pin(&mut self, paths: Vec<PathBuf>, keep: bool) {
+    /// Keeps `paths` on this device or frees up their space, on its own thread: a big folder
+    /// takes a while and the window froze meanwhile. One at a time.
+    fn pin(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, keep: bool) {
         if shot_run() {
             self.message = Some((crate::i18n::t("Không ghi trong chế độ chụp màn hình.").into(), true));
             return;
         }
-        let errors = od::set_pinned(&paths, keep);
+        if self.pinning.is_some() {
+            crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Đang đổi trạng thái đồng bộ: chờ xong lần trước đã."));
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(od::set_pinned(&paths, keep));
+            cx.request_repaint();
+        });
+        self.pinning = Some((keep, rx));
+    }
+
+    /// Picks up the result of `pin`.
+    fn poll_pin(&mut self, ctx: &egui::Context) {
+        let Some((keep, rx)) = self.pinning.as_ref() else { return };
+        let keep = *keep;
+        let errors = match rx.try_recv() {
+            Ok(e) => e,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => vec![crate::i18n::t("Không đổi được trạng thái đồng bộ.").to_string()],
+        };
+        self.pinning = None;
+        // Read again first: it may have to leave a folder that is gone, which clears the message.
+        self.reload();
         self.message = Some(if errors.is_empty() {
             (if keep { crate::i18n::t("Luôn giữ trên máy này: OneDrive đang tải về").into() } else { crate::i18n::t("Đã giải phóng dung lượng (chỉ giữ trên mạng)").into() }, false)
         } else {
-            (errors.join("\n"), true)
+            // A few are enough: hundreds would push the list out of the window.
+            let more = if errors.len() > 5 { format!("\n{}", crate::i18n::tf(format!("… và {} mục khác", errors.len() - 5))) } else { String::new() };
+            (errors[..errors.len().min(5)].join("\n") + &more, true)
         });
-        self.reload();
     }
 
     /// A click on row `i`: selects it alone; Ctrl toggles it; Shift selects the range from the
@@ -973,12 +1006,14 @@ impl OneDrive {
         let modal_before = self.modal_open();
         let cwd_before = self.cwd.clone();
         self.poll_delete(&ctx);
+        self.poll_pin(&ctx);
         self.poll_paste(&ctx);
         self.poll_search(&ctx);
         self.poll_thumbs(&ctx);
         self.poll_sizes(&ctx);
-        // Mouse side buttons: Back / Forward.
-        if ui.rect_contains_pointer(ui.max_rect()) {
+        // Mouse side buttons: Back / Forward. Not under a dialog: "New folder" would then be made
+        // in another folder than the one it was asked for.
+        if !modal_before && ui.rect_contains_pointer(ui.max_rect()) {
             let (b, f) = ui.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1), i.pointer.button_pressed(egui::PointerButton::Extra2)));
             if b {
                 self.history(false);
@@ -999,6 +1034,8 @@ impl OneDrive {
         // the other.
         let (can_side, can_details) = (width >= LIST_MIN_W + 180.0, width >= LIST_MIN_W + 240.0);
         let one_panel = width < LIST_MIN_W + 440.0;
+        // What is really on screen, for the sidebar button.
+        let side_on = self.sidebar && can_side && !(one_panel && self.details && can_details);
         let too_narrow = crate::i18n::t("Tab quá hẹp để hiện bảng này");
         // Toolbar
         let bar = egui::Frame::new().fill(card_bg).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
@@ -1010,11 +1047,11 @@ impl OneDrive {
             let mut row = |ui: &mut egui::Ui, nav: bool, tools: bool| {
                 if nav {
                     let r = ui.add_enabled(can_side, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "menu", "").on_hover_text(crate::i18n::t("Thanh bên: Truy cập nhanh, Mở gần đây")).on_disabled_hover_text(too_narrow));
-                    if self.sidebar && can_side {
+                    if side_on {
                         ui.painter().rect_stroke(r.rect, 7.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
                     }
                     if r.clicked() {
-                        self.sidebar = !self.sidebar;
+                        self.sidebar = !side_on;
                         if self.sidebar && one_panel {
                             self.details = false;
                         }
@@ -1191,18 +1228,22 @@ impl OneDrive {
         }
         let sizes = self.size_snapshot();
         let mut rq = Reqs::default();
-        // Details side panel (hidden while the tab is too narrow for it).
+        // Read again: the toolbar's buttons may just have changed them.
+        let side_on = self.sidebar && can_side && !(one_panel && self.details && can_details);
+        // Details side panel (hidden while the tab is too narrow for it). It leaves room for the
+        // sidebar too, however wide it was dragged.
+        let details_max = width - LIST_MIN_W - if side_on { 180.0 } else { 0.0 };
         if self.details && can_details {
             egui::Panel::right("od-details")
                 .resizable(true)
                 .default_size(300.0)
-                .size_range(240.0..=(width - LIST_MIN_W).clamp(240.0, 520.0))
+                .size_range(240.0..=details_max.clamp(240.0, 520.0))
                 .frame(egui::Frame::new().fill(card_bg).stroke(egui::Stroke::new(1.0, p.border)).inner_margin(14))
                 .show(ui, |ui| self.details_ui(ui, p, &shown, &sizes, &mut rq));
         }
         // Quick access sidebar (hidden while the tab is too narrow for it).
         let left = ui.available_width();
-        if self.sidebar && left >= LIST_MIN_W + 180.0 {
+        if side_on {
             egui::Panel::left("od-side")
                 .resizable(true)
                 .default_size(220.0)
@@ -1254,6 +1295,10 @@ impl OneDrive {
                 }
                 if self.deleting.is_some() {
                     ui.label(small(crate::i18n::t("Đang chuyển vào Thùng rác…").into(), p.fg2));
+                    ui.add(egui::Spinner::new().size(12.0).color(p.accent));
+                }
+                if self.pinning.is_some() {
+                    ui.label(small(crate::i18n::t("Đang đổi trạng thái đồng bộ…").into(), p.fg2));
                     ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1472,7 +1517,7 @@ impl OneDrive {
             }
         }
         if let Some((paths, keep)) = rq.pin.take() {
-            self.pin(paths, keep);
+            self.pin(&ctx, paths, keep);
         }
         if let Some(paths) = rq.del.take() {
             self.ask_delete(paths);
@@ -2547,6 +2592,9 @@ impl OneDrive {
             return;
         }
         let paths: Vec<PathBuf> = paths.into_iter().filter(|p| self.roots.iter().any(|(_, r)| inside(p, r))).collect();
+        // From search results: an item goes with its folder (on its own Windows would no longer
+        // find it, and stop there).
+        let paths = outermost(paths);
         if !paths.is_empty() {
             self.confirm_delete = Some(paths);
         }
@@ -3075,6 +3123,13 @@ fn inside(p: &Path, root: &Path) -> bool {
     let r = root.to_string_lossy().to_lowercase().replace('/', "\\");
     let r = r.trim_end_matches('\\');
     !r.is_empty() && p.len() > r.len() + 1 && p.starts_with(r) && p[r.len()..].starts_with('\\')
+}
+
+/// `paths` without those inside another of them.
+fn outermost(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let key = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string();
+    let all: HashSet<String> = paths.iter().map(|p| key(p)).collect();
+    paths.into_iter().filter(|p| !p.ancestors().skip(1).any(|a| all.contains(&key(a)))).collect()
 }
 
 /// The folder to show once `cwd` is gone: its nearest parent still there (`is_dir`), never above
@@ -3876,9 +3931,13 @@ impl OneDrive {
     /// Ctrl+C / Ctrl+X: keeps the items (inside a OneDrive folder) for Ctrl+V, and puts their
     /// paths on the system clipboard (so Ctrl+V arrives, and other apps get the paths).
     fn set_clip(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, cut: bool) {
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| self.in_onedrive(p)).collect();
+        let mut paths: Vec<PathBuf> = paths.into_iter().filter(|p| self.in_onedrive(p)).collect();
         if paths.is_empty() {
             return;
+        }
+        if cut {
+            // An item cut with its folder moves inside it, not out of it.
+            paths = outermost(paths);
         }
         ctx.copy_text(paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
         let n = paths.len();
@@ -4571,6 +4630,10 @@ fn copy_file(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBoo
         if let Some(t) = mtime {
             let _ = w.set_modified(t);
         }
+        if dst.exists() {
+            // On the disk before the old file goes: a power cut must not leave neither.
+            w.sync_all()?;
+        }
         drop(w);
         std::fs::rename(&part, dst)
     })();
@@ -4642,6 +4705,14 @@ fn run_paste(items: &[PasteItem], cut: bool, overwrite: bool, prog: &Mutex<Paste
         }
         if let Ok(mut g) = prog.lock() {
             g.current = name_of(&it.src);
+        }
+        // Something of that name came in since the paste was planned (OneDrive synced it): left
+        // alone, nobody agreed to replace it.
+        if !overwrite && it.dst.symlink_metadata().is_ok() {
+            if let Ok(mut g) = prog.lock() {
+                g.skipped += 1;
+            }
+            continue;
         }
         let r = if same_or_inside(&it.src, &it.dst) {
             Err(std::io::Error::other(crate::i18n::t("không dán được vào chính nó")))
@@ -5336,6 +5407,37 @@ mod tests {
         }
         // One bad path refuses the whole list.
         assert!(shell_list(&[PathBuf::from(r"C:\a\ok.txt"), PathBuf::from("rel.txt")]).is_err());
+    }
+
+    #[test]
+    fn nested_selections_keep_the_outer_item() {
+        let v = |l: &[&str]| l.iter().map(PathBuf::from).collect::<Vec<_>>();
+        if cfg!(windows) {
+            assert_eq!(outermost(v(&[r"C:\OD\a\x.txt", r"C:\OD\A", r"C:\OD\ab.txt", r"C:\OD\a\b\y"])), v(&[r"C:\OD\A", r"C:\OD\ab.txt"]));
+        }
+        assert_eq!(outermost(v(&["od/a", "od/ab", "od/b/c"])), v(&["od/a", "od/ab", "od/b/c"]));
+        assert!(outermost(vec![]).is_empty());
+    }
+
+    #[test]
+    fn paste_leaves_a_file_that_came_in_after_the_question() {
+        let d = temp_dir("late");
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        for cut in [false, true] {
+            std::fs::write(d.join("a.txt"), "mine").unwrap();
+            let _ = std::fs::remove_file(d.join("dst").join("a.txt"));
+            let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
+            let items = plan_paste(&[d.join("a.txt")], &d.join("dst"), cut, &probe).unwrap();
+            assert!(!items[0].conflict);
+            std::fs::write(d.join("dst").join("a.txt"), "synced").unwrap();
+            let prog = Mutex::new(PasteProg::default());
+            run_paste(&items, cut, false, &prog, &AtomicBool::new(false));
+            let g = prog.lock().unwrap().clone();
+            assert_eq!((g.items_done, g.skipped, g.errors.len(), g.finished), (0, 1, 0, true));
+            assert_eq!(std::fs::read_to_string(d.join("dst").join("a.txt")).unwrap(), "synced");
+            assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "mine");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
