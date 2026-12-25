@@ -9039,6 +9039,15 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("sau {} năm", "in {} years"),
             ("{} năm trước", "{} years ago"),
             ("Header không ghi alg: không biết token được ký bằng gì.", "The header names no alg: there is no telling how the token was signed."),
+            ("Không có ảnh nào trong thư mục này", "There are no images in this folder"),
+            ("Giữ chuột để xem ảnh lúc mới mở", "Hold the mouse button to see the image as it was opened"),
+            ("Ảnh đã được xoay / lật theo thẻ EXIF khi mở", "The image was turned / flipped by its EXIF tag when it was opened"),
+            ("Tự do", "Free"),
+            ("Kéo cạnh nào đổi cạnh đó", "Each edge you drag moves on its own"),
+            ("Vùng lớn nhất theo tỉ lệ này; kéo cạnh vẫn giữ tỉ lệ", "The largest area with this ratio; dragging an edge keeps the ratio"),
+            ("Nhận data URI, base64 thuần, url(\"…\") của CSS hoặc thẻ <img>.", "Takes a data URI, plain base64, a CSS url(\"…\") or an <img> tag."),
+            ("Ảnh {} × {} px quá lớn để tạo: cần hơn {} bộ nhớ", "An image of {} × {} px is too large to make: it needs more than {} of memory"),
+            ("Nếu GIF gốc là ảnh động, chỉ khung hình đầu được giữ.", "If the original GIF is animated, only its first frame is kept."),
         ])
     })
 }
