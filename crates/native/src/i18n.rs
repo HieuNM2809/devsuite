@@ -8414,6 +8414,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Loại trừ “{short}”", "Exclude “{short}”"),
             ("Tô màu “{short}”", "Highlight “{short}”"),
             ("Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nKéo trong một dòng, hoặc bấm đúp một từ  chọn chữ\nCtrl+C  sao chép phần đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Esc  bỏ chọn\nCtrl+Home  đầu file · Ctrl+End  cuối file và theo dõi\nCtrl+Shift+S  xuất các dòng đang hiện", "Shortcuts:\nCtrl+O  open file · Ctrl+W  close tab\nCtrl+Tab / Ctrl+Shift+Tab  switch tab\nCtrl+F  filter · F3 / Shift+F3  next / previous result\nCtrl+G  go to line\nCtrl+F2  bookmark line · F2 / Shift+F2  next / previous bookmark\nDrag inside a line, or double-click a word  select text\nCtrl+C  copy the selection · Ctrl+A  select all\nEnter  expand / collapse JSON · Esc  clear selection\nCtrl+Home  start of file · Ctrl+End  end of file and follow\nCtrl+Shift+S  export the shown lines"),
+            ("Xem dạng:", "View as:"),
+            ("Chép hex", "Copy hex"),
+            ("Chưa nhập khoá: kết quả dưới đây dùng khoá rỗng.", "No key entered: the results below use an empty key."),
+            ("Đọc theo UTF-16 (như powershell -EncodedCommand)", "Read as UTF-16 (like powershell -EncodedCommand)"),
+            ("Dữ liệu giải mã ({}) có byte 0: có thể đây là tệp nhị phân, hãy chép dạng hex hoặc lưu thành tệp.", "The decoded data ({}) contains zero bytes: it may be a binary file, copy it as hex or save it to a file."),
+            ("Header ghi alg {}, nhưng ở đây chỉ ký được bằng HMAC: token sẽ mang alg {}.", "The header says alg {}, but only HMAC signing is available here: the token will carry alg {}."),
         ])
     })
 }
