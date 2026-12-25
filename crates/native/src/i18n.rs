@@ -9206,6 +9206,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bỏ tên cột đã đặt?", "Drop the column names you gave?"),
             ("Lấy dòng đầu làm tiêu đề sẽ thay các tên cột bạn đã đặt. Không hoàn tác được.", "Using the first row as the header replaces the column names you gave. This cannot be undone."),
             ("Dùng dòng đầu", "Use the first row"),
+            ("Có chú thích hay đoạn trích không rõ chỗ kết thúc: không tách được câu lệnh an toàn", "It is not clear where a comment or a quote ends: the statements cannot be split safely"),
+            ("{shown_n} / {total} bản ghi", "{shown_n} / {total} records"),
+            ("bản ghi số {}", "record {}"),
         ])
     })
 }
