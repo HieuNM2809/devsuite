@@ -1203,6 +1203,9 @@ pub struct State {
     crop_drag: bool,
     /// Where the crop drag started (screen position).
     crop_anchor: Option<Pos2>,
+    /// The crop being moved or resized by its edges: which edges, the crop at the start, and where
+    /// the button went down.
+    crop_grab: Option<(CropEdges, (u32, u32, u32, u32), Pos2)>,
     // export
     fmt: OutFmt,
     quality: u8,
@@ -1277,6 +1280,7 @@ impl Default for State {
             crop: (0, 0, 0, 0),
             crop_drag: false,
             crop_anchor: None,
+            crop_grab: None,
             fmt: saved.as_ref().map_or(OutFmt::Png, |s| s.fmt),
             quality: saved.as_ref().map_or(85, |s| s.quality.clamp(1, 100)),
             max_kb: 500,
@@ -1345,6 +1349,70 @@ fn tex_opts() -> egui::TextureOptions {
     egui::TextureOptions { magnification: egui::TextureFilter::Nearest, minification: egui::TextureFilter::Linear, wrap_mode: egui::TextureWrapMode::ClampToEdge, mipmap_mode: Some(egui::TextureFilter::Linear) }
 }
 
+/// The sides of the crop a drag moves: left, top, right, bottom. None of them: the whole crop.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct CropEdges {
+    l: bool,
+    t: bool,
+    r: bool,
+    b: bool,
+}
+
+impl CropEdges {
+    fn cursor(self) -> egui::CursorIcon {
+        use egui::CursorIcon as C;
+        match (self.l || self.r, self.t || self.b) {
+            (false, false) => C::Move,
+            (true, false) => C::ResizeHorizontal,
+            (false, true) => C::ResizeVertical,
+            (true, true) if self.l == self.t => C::ResizeNwSe,
+            _ => C::ResizeNeSw,
+        }
+    }
+}
+
+/// What a press at `pos` takes of the crop drawn at `rect`: the edges within `reach` of it, the
+/// whole crop when it is well inside, None outside.
+fn crop_edges(pos: Pos2, rect: Rect, reach: f32) -> Option<CropEdges> {
+    if !rect.expand(reach).contains(pos) {
+        return None;
+    }
+    // On a tiny crop both sides are in reach: the nearer one counts.
+    let side = |a: f32, b: f32| {
+        let (da, db) = (a.abs(), b.abs());
+        (da <= reach && da <= db, db <= reach && db < da)
+    };
+    let (l, r) = side(pos.x - rect.left(), pos.x - rect.right());
+    let (t, b) = side(pos.y - rect.top(), pos.y - rect.bottom());
+    Some(CropEdges { l, t, r, b })
+}
+
+/// The crop `from` after its `edges` moved by (dx, dy) image pixels, kept inside a `w`×`h` image
+/// and at least one pixel a side.
+fn crop_dragged(edges: CropEdges, from: (u32, u32, u32, u32), dx: i64, dy: i64, w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let axis = |start: u32, len: u32, d: i64, first: bool, last: bool, max: u32| {
+        let (mut a, mut b, max) = (start as i64, start as i64 + len as i64, max as i64);
+        if first {
+            a = (a + d).clamp(0, b - 1);
+        } else if last {
+            b = (b + d).clamp(a + 1, max.max(a + 1));
+        } else {
+            a = (a + d).clamp(0, (max - len as i64).max(0));
+            b = a + len as i64;
+        }
+        (a as u32, (b - a) as u32)
+    };
+    let whole = edges == CropEdges::default();
+    let (x, cw) = if whole || edges.l || edges.r { axis(from.0, from.2, dx, edges.l, edges.r, w) } else { (from.0, from.2) };
+    let (y, ch) = if whole || edges.t || edges.b { axis(from.1, from.3, dy, edges.t, edges.b, h) } else { (from.1, from.3) };
+    (x, y, cw, ch)
+}
+
+/// The crop (image pixels) as drawn on an image shown at `img` with zoom `z`.
+fn crop_screen(c: (u32, u32, u32, u32), img: Rect, z: f32) -> Rect {
+    Rect::from_min_size(img.min + Vec2::new(c.0 as f32 * z, c.1 as f32 * z), Vec2::new(c.2 as f32 * z, c.3 as f32 * z))
+}
+
 fn heading(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.add_space(6.0);
     ui.label(RichText::new(text).size(12.0).font(egui::FontId::new(12.0, crate::theme::semibold())).color(p.fg));
@@ -1357,7 +1425,13 @@ fn note(ui: &mut egui::Ui, p: &Palette, text: &str) {
 
 /// A label and a u32 field.
 fn num(ui: &mut egui::Ui, label: &str, v: &mut u32, range: std::ops::RangeInclusive<u32>) -> bool {
-    ui.label(label);
+    if label.len() == 1 {
+        // X over W: letters of different widths, but their boxes line up.
+        let (r, _) = ui.allocate_exact_size(Vec2::new(12.0, CTRL_H), Sense::hover());
+        ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), ui.visuals().text_color());
+    } else {
+        ui.label(label);
+    }
     ui.add_sized([72.0, CTRL_H], egui::DragValue::new(v).range(range).speed(1.0)).changed()
 }
 
@@ -1653,6 +1727,10 @@ impl State {
                     if let Some(d) = &mut self.doc {
                         d.dirty = false;
                     }
+                    // "Save, then open": the image that waited comes in now.
+                    if let Some(o) = self.pending_open.take() {
+                        self.install(ctx, *o);
+                    }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {name} ({})", human_size(n))));
                 }
@@ -1706,7 +1784,20 @@ impl State {
         // A question about the image just replaced must not write this one over its file.
         self.confirm_over = None;
         self.fav_confirm = None;
+        self.crop_grab = None;
         self.set_dims_fields();
+        // Screenshot runs: DEVSUITE_NATIVE_IMAGE_CROP=x,y,w,h selects a crop on the opened image.
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            let v: Vec<u32> = std::env::var("DEVSUITE_NATIVE_IMAGE_CROP").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            if let [x, y, w, h] = v[..] {
+                self.crop = (x, y, w, h);
+            }
+        }
+    }
+
+    /// The crop selected on a `w`×`h` image; None when it is the whole image.
+    fn crop_of(&self, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+        clamp_crop(self.crop.0, self.crop.1, self.crop.2, self.crop.3, w, h).filter(|c| *c != (0, 0, w, h))
     }
 
     /// Looks for a QR code in the current image on the worker (Info tab).
@@ -1719,7 +1810,12 @@ impl State {
     /// Asks before an image opened by a drop, paste or dialog replaces unsaved edits.
     fn replace_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(name) = self.pending_open.as_ref().map(|o| o.info.name.clone()) else { return };
+        if self.busy.is_some() || self.confirm_over.is_some() {
+            // "Save, then open" is at work: this question comes back only if the save fails.
+            return;
+        }
         let mut answer = None;
+        let mut save = false;
         egui::Modal::new(egui::Id::NULL.with("tb-image-replace"))
             .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
@@ -1732,9 +1828,12 @@ impl State {
                 }
                 ui.label(RichText::new(t("Ảnh hiện tại đã được sửa nhưng chưa lưu. Mở ảnh mới sẽ bỏ các chỉnh sửa và lịch sử hoàn tác.")).color(p.fg2));
                 ui.add_space(12.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if kit::danger_btn(ui, p, "folder", t("Mở ảnh mới")).clicked() {
                         answer = Some(true);
+                    }
+                    if kit::btn(ui, p, "save", t("Lưu rồi mở…")).on_hover_text(t("Lưu ảnh đang sửa ra file, xong thì mở ảnh mới")).clicked() {
+                        save = true;
                     }
                     if kit::btn(ui, p, "", t("Giữ ảnh đang sửa")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         answer = Some(false);
@@ -1749,6 +1848,9 @@ impl State {
             }
             Some(false) => self.pending_open = None,
             None => {}
+        }
+        if save {
+            self.save_dialog(ctx);
         }
     }
 
@@ -1833,6 +1935,22 @@ impl State {
         });
         if self.doc.is_some() && (rot_l || rot_r) {
             self.edit(ctx, if rot_l { Op::RotL } else { Op::RotR });
+        }
+        // On the Edit tab Enter cuts the selected crop and Esc drops it; Esc also ends the colour
+        // picker. Enter on a focused button belongs to that button.
+        let crop = self.doc.as_ref().map(|d| d.img.dimensions()).filter(|_| self.tab == Tab::Edit).and_then(|(w, h)| self.crop_of(w, h));
+        if self.picking && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.picking = false;
+        } else if let Some((x, y, w, h)) = crop {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.crop_grab = None;
+                self.crop_anchor = None;
+                if let Some(d) = &self.doc {
+                    self.crop = (0, 0, d.img.width(), d.img.height());
+                }
+            } else if ctx.memory(|m| m.focused().is_none()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                self.edit(ctx, Op::Crop(x, y, w, h));
+            }
         }
         if fit {
             self.zoom = None;
@@ -2009,7 +2127,7 @@ impl State {
                 self.picking = !self.picking;
             }
             // The page's keyboard shortcuts.
-            crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nR / Shift+R  xoay phải, xoay trái\nAlt+1 … Alt+6  đổi tab công cụ"));
+            crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt\nCtrl+O  mở ảnh · Ctrl+V  dán ảnh, data URI hoặc SVG\nCtrl+S  lưu thành… · Ctrl+Shift+C  sao chép ảnh\nCtrl+Z  hoàn tác · Ctrl+Y / Ctrl+Shift+Z  làm lại\n0  vừa khung · 1  100% · + / −  phóng to, thu nhỏ\nR / Shift+R  xoay phải, xoay trái\nEnter  cắt vùng đang chọn (tab Sửa) · Esc  bỏ vùng cắt, tắt chọn màu\nAlt+1 … Alt+6  đổi tab công cụ"));
         });
     }
 
@@ -2084,8 +2202,27 @@ impl State {
                 self.zoom_by(f, hp);
             }
         }
-        let crop_mode = self.tab == Tab::Edit && !self.picking && (self.crop_drag || ui.input(|i| i.modifiers.shift) || self.crop_anchor.is_some());
-        if resp.dragged() && (!(self.picking || crop_mode) || resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary)) {
+        // A drag that starts on the selected crop moves it, or its edge; Shift always draws a new one.
+        let shift = ui.input(|i| i.modifiers.shift);
+        let grabbable = if self.tab == Tab::Edit && !self.picking && !shift && self.crop_anchor.is_none() { self.crop_of(w, h) } else { None };
+        if let (Some(c), true) = (grabbable, resp.drag_started_by(egui::PointerButton::Primary)) {
+            let z = self.cur_zoom();
+            let img = Rect::from_center_size(area.center() + self.pan, Vec2::new(w as f32 * z, h as f32 * z));
+            self.crop_grab = ui.input(|i| i.pointer.press_origin()).and_then(|at| crop_edges(at, crop_screen(c, img, z), CROP_REACH).map(|e| (e, c, at)));
+        }
+        if let Some((edges, from, at)) = self.crop_grab {
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let d = (pos - at) / self.cur_zoom();
+                    self.crop = crop_dragged(edges, from, d.x.round() as i64, d.y.round() as i64, w, h);
+                }
+            } else {
+                self.crop_grab = None;
+            }
+        }
+        let grabbed = self.crop_grab;
+        let crop_mode = self.tab == Tab::Edit && !self.picking && grabbed.is_none() && (self.crop_drag || shift || self.crop_anchor.is_some());
+        if resp.dragged() && grabbed.is_none() && (!(self.picking || crop_mode) || resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary)) {
             self.pan += resp.drag_delta();
         }
         if resp.double_clicked() {
@@ -2128,25 +2265,38 @@ impl State {
         }
         // The crop rectangle, while the Edit tab is open.
         if self.tab == Tab::Edit {
-            if let Some((cx, cy, cw, ch)) = clamp_crop(self.crop.0, self.crop.1, self.crop.2, self.crop.3, w, h) {
-                if (cx, cy, cw, ch) != (0, 0, w, h) {
-                    let r = Rect::from_min_size(img_rect.min + Vec2::new(cx as f32 * z, cy as f32 * z), Vec2::new(cw as f32 * z, ch as f32 * z));
-                    let shade = Color32::from_black_alpha(110);
-                    for s in [
-                        Rect::from_min_max(img_rect.min, Pos2::new(img_rect.right(), r.top())),
-                        Rect::from_min_max(Pos2::new(img_rect.left(), r.bottom()), img_rect.max),
-                        Rect::from_min_max(Pos2::new(img_rect.left(), r.top()), Pos2::new(r.left(), r.bottom())),
-                        Rect::from_min_max(Pos2::new(r.right(), r.top()), Pos2::new(img_rect.right(), r.bottom())),
-                    ] {
-                        painter.rect_filled(s, 0.0, shade);
-                    }
-                    painter.rect_stroke(r, 0.0, Stroke::new(1.5, p.accent), egui::StrokeKind::Outside);
+            if let Some(c) = self.crop_of(w, h) {
+                let r = crop_screen(c, img_rect, z);
+                let shade = Color32::from_black_alpha(110);
+                for s in [
+                    Rect::from_min_max(img_rect.min, Pos2::new(img_rect.right(), r.top())),
+                    Rect::from_min_max(Pos2::new(img_rect.left(), r.bottom()), img_rect.max),
+                    Rect::from_min_max(Pos2::new(img_rect.left(), r.top()), Pos2::new(r.left(), r.bottom())),
+                    Rect::from_min_max(Pos2::new(r.right(), r.top()), Pos2::new(img_rect.right(), r.bottom())),
+                ] {
+                    painter.rect_filled(s, 0.0, shade);
+                }
+                painter.rect_stroke(r, 0.0, Stroke::new(1.5, p.accent), egui::StrokeKind::Outside);
+                // Handles on the corners and, when there is room, in the middle of the sides.
+                let m = r.center();
+                let mut at = vec![r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()];
+                if r.width() >= 40.0 {
+                    at.extend([Pos2::new(m.x, r.top()), Pos2::new(m.x, r.bottom())]);
+                }
+                if r.height() >= 40.0 {
+                    at.extend([Pos2::new(r.left(), m.y), Pos2::new(r.right(), m.y)]);
+                }
+                for q in at {
+                    painter.rect(Rect::from_center_size(q, Vec2::splat(8.0)), 2.0, Color32::WHITE, Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
                 }
             }
         }
         // The pixel under the pointer, and the picker.
         self.hover = resp.hover_pos().and_then(|pos| screen_to_px(pos, img_rect, w, h)).map(|(x, y)| (x, y, doc_img.get_pixel(x, y).0));
-        if (self.picking || crop_mode) && resp.hovered() {
+        let over_crop = grabbed.map(|g| g.0).or_else(|| resp.hover_pos().zip(grabbable).and_then(|(q, c)| crop_edges(q, crop_screen(c, img_rect, z), CROP_REACH)));
+        if let Some(e) = over_crop {
+            ctx.set_cursor_icon(e.cursor());
+        } else if (self.picking || crop_mode) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         } else if resp.dragged() {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -2197,7 +2347,7 @@ impl State {
         egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             let mut tab = self.tab;
-            // Six tabs do not fit 310 px as words: icons with a tooltip, words when there is room.
+            // Six named tabs do not fit 310 px in one row: they take two rows of three there.
             let items = [
                 (Tab::Info, "info", t("Thông tin")),
                 (Tab::Edit, "sliders", t("Sửa")),
@@ -2253,7 +2403,7 @@ impl State {
         let mut apply_orient = None;
         // What the label column leaves for a value.
         let val_w = (ui.available_width() - 98.0).max(80.0);
-        egui::Grid::new("tb-image-info").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+        egui::Grid::new("tb-image-info").num_columns(2).min_row_height(20.0).spacing([12.0, 8.0]).show(ui, |ui| {
             let row = |ui: &mut egui::Ui, k: &str, v: String| {
                 ui.label(RichText::new(k).color(p.fg2));
                 // A long file name is cut to the panel, in full on hover.
@@ -2310,7 +2460,7 @@ impl State {
         if info.meta.is_empty() {
             note(ui, p, t("Ảnh không có EXIF (máy ảnh, ngày chụp, GPS…)."));
         } else {
-            egui::Grid::new("tb-image-exif").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("tb-image-exif").num_columns(2).min_row_height(20.0).spacing([12.0, 6.0]).show(ui, |ui| {
                 for (k, v) in &info.meta {
                     ui.label(RichText::new(*k).color(p.fg2));
                     // A grid cell never wraps: a long value (a lens name) ran past the panel.
@@ -2448,13 +2598,19 @@ impl State {
         });
         ui.add_space(4.0);
         let changed = (self.rw, self.rh) != (w, h);
-        if ui.add_enabled(idle && changed, kit::primary(tf(format!("Đổi thành {} × {}", self.rw, self.rh)), p).min_size(Vec2::new(0.0, CTRL_H))).clicked() {
+        if ui.add_enabled(idle && changed, kit::primary(tf(format!("Đổi thành {} × {}", self.rw, self.rh)), p).min_size(Vec2::new(0.0, CTRL_H))).on_disabled_hover_text(if idle { t("Nhập kích thước khác với ảnh hiện tại") } else { t("Đang bận — đợi việc hiện tại xong") }).clicked() {
             self.edit(&ctx, Op::Resize(self.rw, self.rh, self.hq));
         }
 
         ui.add_space(8.0);
         ui.separator();
         heading(ui, p, t("Cắt ảnh"));
+        let was = self.crop_drag;
+        kit::seg(ui, p, &mut self.crop_drag, &[(false, t("Kéo để dời ảnh")), (true, t("Kéo để chọn vùng"))]);
+        if self.crop_drag && !was {
+            self.picking = false;
+        }
+        ui.add_space(2.0);
         let (mut x, mut y, mut cw, mut ch) = self.crop;
         x = x.min(w - 1);
         y = y.min(h - 1);
@@ -2483,21 +2639,14 @@ impl State {
                     }
                 }
             });
-            let r = kit::icon_btn_on(ui, p, "edit", t("Kéo trên ảnh để chọn vùng cắt (hoặc giữ Shift khi kéo)"), self.crop_drag);
-            if r.clicked() {
-                self.crop_drag = !self.crop_drag;
-                if self.crop_drag {
-                    self.picking = false;
-                }
-            }
         });
         ui.add_space(4.0);
         let cropping = self.crop != (0, 0, w, h);
-        if ui.add_enabled(idle && cropping, kit::primary(tf(format!("Cắt {} × {}", self.crop.2, self.crop.3)), p).min_size(Vec2::new(0.0, CTRL_H))).clicked() {
+        if ui.add_enabled(idle && cropping, kit::primary(tf(format!("Cắt {} × {}", self.crop.2, self.crop.3)), p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text("Enter").on_disabled_hover_text(if idle { t("Chọn một vùng nhỏ hơn ảnh trước") } else { t("Đang bận — đợi việc hiện tại xong") }).clicked() {
             let (x, y, cw, ch) = self.crop;
             self.edit(&ctx, Op::Crop(x, y, cw, ch));
         }
-        note(ui, p, t("Vùng cắt hiện trên ảnh xem trước; Shift + kéo trên ảnh để chọn vùng."));
+        note(ui, p, t("Kéo trong vùng để dời, kéo cạnh hoặc góc để đổi cỡ; Shift + kéo để vẽ vùng mới. Enter để cắt, Esc để bỏ vùng."));
 
         ui.add_space(8.0);
         ui.separator();
@@ -2792,7 +2941,10 @@ impl State {
         ui.add_space(8.0);
         ui.separator();
         heading(ui, p, t("Data URI → ảnh"));
-        ui.add(egui::TextEdit::multiline(&mut self.uri_in).font(egui::TextStyle::Monospace).desired_rows(5).desired_width(f32::INFINITY).hint_text("data:image/png;base64,iVBORw0KGgo…"));
+        // A pasted URI is thousands of lines long: it scrolls, so the button under it stays in view.
+        egui::ScrollArea::vertical().id_salt("tb-image-uri-in").max_height(150.0).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut self.uri_in).font(egui::TextStyle::Monospace).desired_rows(5).desired_width(f32::INFINITY).hint_text("data:image/png;base64,iVBORw0KGgo…"));
+        });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let ok = self.busy.is_none() && !self.uri_in.trim().is_empty();
@@ -3047,7 +3199,9 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 num(ui, t("Cạnh dài tối đa"), &mut self.batch_max, 0..=MAX_DIM);
                 ui.label(RichText::new("px").color(p.fg3));
-                for m in [0u32, 1024, 1920] {
+            });
+            ui.horizontal_wrapped(|ui| {
+                for m in [0u32, 1024, 1920, 2560] {
                     let label = if m == 0 { t("Giữ nguyên").to_string() } else { format!("{m}") };
                     if kit::btn(ui, p, "", &label).clicked() {
                         self.batch_max = m;
@@ -3138,36 +3292,54 @@ impl State {
     }
 }
 
+/// How near an edge of the crop a press takes that edge, in points.
+const CROP_REACH: f32 = 7.0;
+
 /// The tool tabs, in order (Alt+1 … Alt+6).
 const TAB_ORDER: [Tab; 6] = [Tab::Info, Tab::Edit, Tab::Export, Tab::Base64, Tab::Svg, Tab::Batch];
 
 /// Whether a row of `n` equal cells `w` wide has room for an icon and the widest word.
 pub fn tab_words_fit(w: f32, n: usize, widest_word: f32) -> bool {
     let cell = (w - 6.0) / n.max(1) as f32;
-    widest_word + 15.0 + 6.0 + 16.0 <= cell
+    widest_word + 15.0 + 6.0 + 8.0 <= cell
 }
 
-/// A row of equal tabs across the width, styled like kit's segmented control: icon and word when
-/// every word fits, icons only otherwise (the word, and its Alt+number, show on hover). Returns
-/// whether the words are shown.
+/// How `n` tabs sit in `w`: (rows, whether the words show). One row when every word fits, else two
+/// rows, and icons alone only when even half as many do not fit.
+fn tab_layout(w: f32, n: usize, widest_word: f32) -> (usize, bool) {
+    if tab_words_fit(w, n, widest_word) {
+        (1, true)
+    } else if tab_words_fit(w, n.div_ceil(2), widest_word) {
+        (2, true)
+    } else {
+        (1, false)
+    }
+}
+
+/// Equal tabs across the width, styled like kit's segmented control: an icon and a word each, in
+/// one row or two (icons only when not even two rows have room; the word, and its Alt+number,
+/// show on hover). Returns whether the words are shown.
 fn icon_tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T, items: &[(T, &str, &str)]) -> bool {
     let w = ui.available_width();
     let (h, inset) = (CTRL_H, 3.0);
-    let cell_w = (w - inset * 2.0) / items.len().max(1) as f32;
     let font = egui::FontId::new(12.5, crate::theme::semibold());
     let measure = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x);
     let widths: Vec<f32> = items.iter().map(|i| measure(i.2)).collect();
-    let words = tab_words_fit(w, items.len(), widths.iter().copied().fold(0.0, f32::max));
-    let (track, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let (rows, words) = tab_layout(w, items.len(), widths.iter().copied().fold(0.0, f32::max));
+    let per_row = items.len().div_ceil(rows).max(1);
+    let cell_w = (w - inset * 2.0) / per_row as f32;
+    let cell_h = h - inset * 2.0;
+    let (track, _) = ui.allocate_exact_size(Vec2::new(w, cell_h * rows as f32 + inset * 2.0), Sense::hover());
     let track_fill = if p.dark { p.bg3 } else { kit::mix(p.bg3, Color32::from_rgb(0xe6, 0xe8, 0xec), 0.6) };
     ui.painter().rect_filled(track, 9.0, track_fill);
-    let cell = |i: usize| Rect::from_min_size(Pos2::new(track.left() + inset + cell_w * i as f32, track.top() + inset), Vec2::new(cell_w, h - inset * 2.0));
+    let cell = |i: usize| Rect::from_min_size(Pos2::new(track.left() + inset + cell_w * (i % per_row) as f32, track.top() + inset + cell_h * (i / per_row) as f32), Vec2::new(cell_w, cell_h));
     let sel = items.iter().position(|i| i.0 == *value);
     let id = ui.scope_id().with("tb-image-tabs");
     if let Some(s) = sel {
         let r = cell(s);
         let l = ui.ctx().animate_value_with_time(id.with("l"), r.left(), 0.2);
-        let pill = Rect::from_min_size(Pos2::new(l, r.top()), r.size());
+        let y = ui.ctx().animate_value_with_time(id.with("y"), r.top() - track.top(), 0.2);
+        let pill = Rect::from_min_size(Pos2::new(l, track.top() + y), r.size());
         ui.painter().rect_filled(pill.translate(Vec2::new(0.0, 1.0)), 7.0, Color32::from_black_alpha(if p.dark { 60 } else { 18 }));
         ui.painter().rect_filled(pill, 7.0, if p.dark { crate::theme::bg4(p) } else { Color32::WHITE });
     }
@@ -3564,6 +3736,37 @@ mod tests {
         assert!(!tab_words_fit(288.0, 6, 60.0));
         assert!(tab_words_fit(700.0, 6, 60.0));
         assert_eq!(TAB_ORDER.len(), 6);
+        // In the side panel the names stay, in two rows of three.
+        assert_eq!(tab_layout(288.0, 6, 60.0), (2, true));
+        assert_eq!(tab_layout(700.0, 6, 60.0), (1, true));
+        assert_eq!(tab_layout(120.0, 6, 60.0), (1, false));
+    }
+
+    #[test]
+    fn a_press_takes_the_crop_or_its_edge() {
+        let r = Rect::from_min_size(Pos2::new(100.0, 100.0), Vec2::new(200.0, 100.0));
+        let e = |l, t, r, b| Some(CropEdges { l, t, r, b });
+        assert_eq!(crop_edges(Pos2::new(200.0, 150.0), r, 7.0), e(false, false, false, false));
+        assert_eq!(crop_edges(Pos2::new(97.0, 150.0), r, 7.0), e(true, false, false, false));
+        assert_eq!(crop_edges(Pos2::new(302.0, 198.0), r, 7.0), e(false, false, true, true));
+        assert_eq!(crop_edges(Pos2::new(80.0, 150.0), r, 7.0), None);
+        // Both sides in reach on a tiny crop: only the nearer one.
+        let tiny = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(4.0, 4.0));
+        assert_eq!(crop_edges(Pos2::new(3.0, 1.0), tiny, 7.0), e(false, true, true, false));
+    }
+
+    #[test]
+    fn a_dragged_crop_stays_in_the_image() {
+        let from = (10, 20, 30, 40);
+        let all = CropEdges::default();
+        assert_eq!(crop_dragged(all, from, 5, -5, 100, 100), (15, 15, 30, 40));
+        assert_eq!(crop_dragged(all, from, -500, 500, 100, 100), (0, 60, 30, 40));
+        let left = CropEdges { l: true, ..all };
+        assert_eq!(crop_dragged(left, from, -4, 99, 100, 100), (6, 20, 34, 40));
+        // An edge never crosses the one facing it, nor leaves the image.
+        assert_eq!(crop_dragged(left, from, 500, 0, 100, 100), (39, 20, 1, 40));
+        let corner = CropEdges { r: true, b: true, ..all };
+        assert_eq!(crop_dragged(corner, from, 500, -500, 100, 100), (10, 20, 90, 1));
     }
 
     #[test]
