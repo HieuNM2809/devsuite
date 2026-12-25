@@ -199,9 +199,9 @@ fn templates() -> &'static Vec<(regex::Regex, Vec<String>, &'static str)> {
 }
 
 fn dict() -> &'static HashMap<&'static str, &'static str> {
-    static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    D.get_or_init(|| {
-        HashMap::from([
+    // A constant slice stays in the program's read-only data. An array built here would first lie
+    // on the stack (some 300 KB, several times over without optimisation) and overflow it.
+    const TABLE: &[(&str, &str)] = &[
             ("Chưa cài Arke. Hãy tải Arke ở tab Arke của bản WebView.", "Arke is not installed. Use the Arke tab of the WebView app to download it."),
             ("Đang mở Arke…", "Starting Arke…"),
             ("Arke đã đóng.", "Arke was closed."),
@@ -9276,8 +9276,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không đọc được thư mục", "Can't read the folder"),
             ("Dung lượng tệp", "File size"),
             ("{changed} file vừa được chương trình khác sửa nên chưa thay. Xem lại kết quả tìm rồi thay lần nữa.", "{changed} files were just changed by another program, so nothing was replaced in them. Check the search results and replace again."),
-        ])
-    })
+        ];
+    static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    D.get_or_init(|| TABLE.iter().copied().collect())
 }
 
 #[cfg(test)]
@@ -9505,9 +9506,10 @@ mod tests {
 
     #[test]
     fn table_has_no_duplicate_keys() {
-        // HashMap::from keeps the last of two equal keys and says nothing, so the keys are read from the source.
+        // A map keeps the last of two equal keys and says nothing, so the keys are read from the source.
         let toks = lex(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/i18n.rs")).unwrap());
-        let mut i = toks.windows(3).position(|w| w[0] == Tok::Id("from".into()) && w[1] == Tok::P('(') && w[2] == Tok::P('[')).expect("the table") + 3;
+        let table = toks.windows(2).position(|w| w[0] == Tok::Id("const".into()) && w[1] == Tok::Id("TABLE".into())).expect("the table");
+        let mut i = table + toks[table..].windows(3).position(|w| w[0] == Tok::P('=') && w[1] == Tok::P('&') && w[2] == Tok::P('[')).expect("its rows") + 3;
         let (mut seen, mut twice) = (std::collections::HashSet::new(), Vec::new());
         while let (Some(Tok::P('(')), Some(Tok::Str(k)), Some(Tok::P(',')), Some(Tok::Str(_)), Some(Tok::P(')'))) = (toks.get(i), toks.get(i + 1), toks.get(i + 2), toks.get(i + 3), toks.get(i + 4)) {
             if !seen.insert(k.as_str()) {
