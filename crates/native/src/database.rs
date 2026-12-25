@@ -6296,34 +6296,78 @@ pub(crate) const SECRET_MASK: &str = "***hidden***";
 /// `sql` with the quoted passwords of account statements masked, for the files the history and the
 /// open tabs are kept in: `IDENTIFIED [WITH plugin] BY '…'` (also AS, REPLACE), `PASSWORD '…'`,
 /// `PASSWORD = '…'`, `PASSWORD('…')`, `SET PASSWORD FOR 'u'@'h' = '…'`, `MASTER_PASSWORD='…'`.
-/// Masking twice changes nothing more.
+/// In comments too. Masking twice changes nothing more.
 pub(crate) fn mask_sql_secrets(sql: &str) -> String {
+    // Most texts name no password: a quick look, as the open tabs are read every 1.5 s.
+    let has = |k: &str| sql.as_bytes().windows(k.len()).any(|w| w.eq_ignore_ascii_case(k.as_bytes()));
+    if !["passw", "identified", "requirepass"].iter().any(|k| has(k)) {
+        return sql.to_string();
+    }
     let c: Vec<char> = sql.chars().collect();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // Which engine it is for is not known here, and MySQL reads a backslash and a # its own way,
+    // which moves where texts start and end: read both ways, and mask what either finds.
+    let mut found = vec![];
+    secret_ranges(&c, (0, c.len()), true, 0, &mut found);
+    secret_ranges(&c, (0, c.len()), false, 0, &mut found);
+    found.sort_unstable();
     let mut out = String::with_capacity(sql.len());
+    let (mut at, mut k) = (0, 0);
+    while k < found.len() {
+        let (a, mut b) = found[k];
+        k += 1;
+        while k < found.len() && found[k].0 < b {
+            b = b.max(found[k].1);
+            k += 1;
+        }
+        out.extend(&c[at..=a]);
+        out.push_str(SECRET_MASK);
+        if c[b - 1] == c[a] {
+            out.push(c[a]);
+        }
+        at = b;
+    }
+    out.extend(&c[at..]);
+    out
+}
+
+/// The quoted passwords of `c[from..end]`, with their quotes (see `mask_sql_secrets`). `mysql`: a
+/// backslash is an escape and # starts a comment. `depth`: comments within comments.
+fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8, found: &mut Vec<(usize, usize)>) {
+    let c = &c[..end];
+    let word = |c: char| c.is_alphanumeric() || c == '_';
     // The next quoted text is a password; IDENTIFIED was seen in this statement; after SET PASSWORD
-    // FOR, the password comes after the account and `=`.
+    // FOR, the password comes after the account and =.
     let (mut armed, mut identified, mut after_eq) = (false, false, false);
-    let mut i = 0;
-    while i < c.len() {
-        let from = i;
-        if c[i] == '-' && c.get(i + 1) == Some(&'-') {
-            while i < c.len() && c[i] != '\n' {
-                i += 1;
+    let mut i = from;
+    while i < end {
+        let start = i;
+        let dash = c[i] == '-' && c.get(i + 1) == Some(&'-');
+        if dash || mysql && c[i] == '#' || c[i] == '/' && c.get(i + 1) == Some(&'*') && c.get(i + 2) != Some(&'!') {
+            // A whole line of dashes is one comment, not comments within comments.
+            i += if dash { c[i..].iter().take_while(|x| **x == '-').count() } else if c[i] == '#' { 1 } else { 2 };
+            let body = i;
+            if c[start] == '/' {
+                while i < end && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                    i += 1;
+                }
+            } else {
+                while i < end && c[i] != '\n' {
+                    i += 1;
+                }
             }
-        } else if c[i] == '/' && c.get(i + 1) == Some(&'*') && c.get(i + 2) != Some(&'!') {
-            i += 2;
-            while i < c.len() && !(c[i - 1] == '*' && c[i] == '/' && i > from + 2) {
-                i += 1;
+            // On its own: an apostrophe in a comment opens no text after it.
+            if depth < 4 {
+                secret_ranges(c, (body, i), mysql, depth + 1, found);
             }
-            i = (i + 1).min(c.len());
+            if c[start] == '/' {
+                i = (i + 2).min(end);
+            }
         } else if c[i] == '\'' || c[i] == '"' {
             let q = c[i];
             i += 1;
-            while i < c.len() {
-                // A backslash is an escape on MySQL only: taken as one when the text goes on to
-                // another quote, so a password is masked too far rather than not whole.
-                if c[i] == '\\' && c.get(i + 1).is_some_and(|x| *x == q || *x == '\\') && (c[i + 1] != q || c[i + 2..].contains(&q)) {
+            while i < end {
+                // Not an escape when no quote comes after it: the text would never end.
+                if mysql && c[i] == '\\' && c.get(i + 1).is_some_and(|x| *x != q || c[i + 2..].contains(&q)) {
                     i += 2;
                 } else if c[i] == q && c.get(i + 1) == Some(&q) {
                     i += 2;
@@ -6333,22 +6377,16 @@ pub(crate) fn mask_sql_secrets(sql: &str) -> String {
                     i += 1;
                 }
             }
-            let closed = i < c.len();
-            i = (i + 1).min(c.len());
+            i = (i + 1).min(end);
             // '' sets no password: nothing to hide.
-            if std::mem::take(&mut armed) && i > from + 2 {
-                out.push(q);
-                out.push_str(SECRET_MASK);
-                if closed {
-                    out.push(q);
-                }
-                continue;
+            if std::mem::take(&mut armed) && i > start + 2 {
+                found.push((start, i));
             }
         } else if word(c[i]) {
-            while i < c.len() && word(c[i]) {
+            while i < end && word(c[i]) {
                 i += 1;
             }
-            let w: String = c[from..i].iter().collect::<String>().to_lowercase();
+            let w: String = c[start..i].iter().collect::<String>().to_lowercase();
             if w == "password" || w == "passwd" || w == "requirepass" || w.ends_with("_password") {
                 armed = true;
             } else if w == "identified" {
@@ -6371,9 +6409,7 @@ pub(crate) fn mask_sql_secrets(sql: &str) -> String {
             }
             i += 1;
         }
-        out.extend(&c[from..i]);
     }
-    out
 }
 
 /// The longest statement kept in the history: the file is written whole at every run.
@@ -7466,6 +7502,12 @@ mod tests {
         assert_eq!(m("SET PASSWORD = PASSWORD('p')"), "SET PASSWORD = PASSWORD('***hidden***')");
         assert_eq!(m("CREATE LOGIN a WITH PASSWORD = N'p'"), "CREATE LOGIN a WITH PASSWORD = N'***hidden***'");
         assert_eq!(m("IDENTIFIED BY 'a\\'b' x"), "IDENTIFIED BY '***hidden***' x");
+        // A text ending with a backslash (not an escape outside MySQL), and an apostrophe in a MySQL comment.
+        assert_eq!(m("select 'C:\\'; alter role a password 'p'; select 'x'"), "select 'C:\\'; alter role a password '***hidden***'; select 'x'");
+        assert_eq!(m("# don't\ncreate user a identified by 'p'"), "# don't\ncreate user a identified by '***hidden***'");
+        // A statement left in a comment.
+        assert_eq!(m("-- alter role a password 'p'\nselect 'it''s' /* passwd='q' */"), "-- alter role a password '***hidden***'\nselect 'it''s' /* passwd='***hidden***' */");
+        assert_eq!(m(&format!("{}password 'p'", "--".repeat(50_000))).len(), 100_023);
         // Never closed: masked to the end.
         assert_eq!(m("PASSWORD 'abc"), "PASSWORD '***hidden***");
         // Everything else stays as it is, and masking again changes nothing.
