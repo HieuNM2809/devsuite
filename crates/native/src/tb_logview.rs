@@ -2840,7 +2840,8 @@ impl State {
         }
         // The lines not found yet would be missing from the new file, without a word.
         if !d.settled() {
-            if let Some(e) = d.job.as_ref().and_then(|j| j.out.lock().unwrap().error.clone()) {
+            let gone = d.shared.index.read().unwrap().error.clone();
+            if let Some(e) = gone.or_else(|| d.job.as_ref().and_then(|j| j.out.lock().unwrap().error.clone())) {
                 kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}")));
                 return;
             }
