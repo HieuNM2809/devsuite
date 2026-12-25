@@ -595,6 +595,12 @@ fn stepped(c: &Column, lo: i64, hi: i64, dec: Option<u8>) -> Result<Gen, String>
         Some(d) => parse_scaled(&c.step, d),
     };
     let step = step.filter(|s| *s > 0).ok_or_else(|| t("Bội số phải lớn hơn 0").to_string())?;
+    // "0.015" with 2 decimals would quietly become 0.02.
+    if let (Some(d), Some(fine)) = (dec, parse_scaled(&c.step, 6)) {
+        if step.checked_mul(10i64.pow(6 - u32::from(d.min(6)))) != Some(fine) {
+            return Err(t("Bội số có nhiều chữ số thập phân hơn cột").to_string());
+        }
+    }
     let (lo, hi) = multiples(lo, hi, step).ok_or_else(|| tf(format!("Không có bội số nào của {} trong khoảng này", c.step.trim())))?;
     Ok(Gen::Multiple { lo, hi, step, dec })
 }
@@ -1276,15 +1282,13 @@ pub fn csv_field(s: &str, delim: char, out: &mut String) {
     }
 }
 
-/// An identifier quoted for the dialect; "schema.table" quotes each part.
+/// A table name quoted for the dialect; "schema.table" quotes each part. With an empty part
+/// ("users." or ".") it is one name: an empty identifier is an error in every dialect.
 pub fn sql_ident(name: &str, d: Dialect) -> String {
-    name.split('.')
-        .map(|part| match d {
-            Dialect::MySql => format!("`{}`", part.replace('`', "``")),
-            _ => format!("\"{}\"", part.replace('"', "\"\"")),
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+    if name.split('.').any(|part| part.trim().is_empty()) {
+        return sql_col(name, d);
+    }
+    name.split('.').map(|part| sql_col(part.trim(), d)).collect::<Vec<_>>().join(".")
 }
 
 /// A column name quoted for the dialect, as one identifier: a dot is part of the name
@@ -1362,7 +1366,7 @@ fn create_table(spec: &Spec, o: &OutOpts, out: &mut String) {
 }
 
 fn md_cell(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('|', "\\|").replace(['\n', '\r'], " ")
+    s.replace('\\', "\\\\").replace('|', "\\|").replace("\r\n", " ").replace(['\n', '\r'], " ")
 }
 
 /// Rows shown in the preview table.
@@ -4622,9 +4626,11 @@ mod tests {
         let o = OutOpts { format: Format::Sql, create_table: true, ..OutOpts::default() };
         assert!(run(&cols, 1, 1, &o).text.contains("`p` DECIMAL(20,2) NOT NULL"));
         // Zero, negative, not a number, or no multiple in the range.
-        for bad in ["0", "-5", "x", "9000000"] {
+        // Or finer than the column's two decimals.
+        for bad in ["0", "-5", "x", "9000000", "0.015"] {
             assert!(compile_kind(&price.clone().with(|c| c.step = bad.into())).is_err(), "{bad}");
         }
+        assert!(compile_kind(&price.clone().with(|c| c.step = "0.25".into())).is_ok());
         // A file from before the step reads as "any number".
         let old: Column = serde_json::from_str("{\"name\":\"a\",\"kind\":\"int\",\"min\":\"1\",\"max\":\"9\"}").unwrap();
         assert_eq!(compile_kind(&old).unwrap(), Gen::Int(1, 9));
@@ -4638,6 +4644,26 @@ mod tests {
             assert_eq!(s.matches('.').count(), n as usize, "{s}");
             assert!(s.ends_with('.') && s.chars().next().unwrap().is_uppercase(), "{s}");
         }
+    }
+
+    #[test]
+    fn quotes_and_backslashes_survive_every_format() {
+        // One value with everything that needs escaping, as a cell and as a column name.
+        let bad = "a\"b'c\\d|e;f";
+        let cols = [Column::new(bad, Kind::Enum).with(|c| c.list = bad.into())];
+        let v: serde_json::Value = serde_json::from_str(&run(&cols, 2, 1, &opts(Format::Json)).text).unwrap();
+        assert_eq!(v[1][bad], bad);
+        let nd = run(&cols, 2, 1, &opts(Format::Ndjson)).text;
+        assert!(nd.lines().all(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()[bad] == bad));
+        let csv = "\"a\"\"b'c\\d|e;f\"\r\n";
+        assert_eq!(run(&cols, 1, 1, &opts(Format::Csv)).text, csv.repeat(2));
+        let sql = |d| run(&cols, 1, 1, &OutOpts { dialect: d, table: "t".into(), ..opts(Format::Sql) }).text;
+        assert_eq!(sql(Dialect::MySql), "INSERT INTO `t` (`a\"b'c\\d|e;f`) VALUES\n  ('a\"b''c\\\\d|e;f');\n");
+        assert_eq!(sql(Dialect::Postgres), "INSERT INTO \"t\" (\"a\"\"b'c\\d|e;f\") VALUES\n  ('a\"b''c\\d|e;f');\n");
+        assert_eq!(md_cell("a|b\\c\r\nd"), "a\\|b\\\\c d");
+        // No empty identifiers from a stray dot.
+        assert_eq!(sql_ident("users.", Dialect::Postgres), "\"users.\"");
+        assert_eq!(sql_ident("app . users", Dialect::MySql), "`app`.`users`");
     }
 
     #[test]
