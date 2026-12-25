@@ -2,6 +2,72 @@
 
 [Tiếng Việt](CHANGELOG.vi.md)
 
+## Unreleased: pass 12
+
+Changes from pass 12 of the native app, mostly layout and readability in wide and narrow windows. The version number has not been raised yet.
+
+### Native app: shell
+- **New:** the command palette finds Toolbox pages. Settings open beside the sidebar and with Ctrl+,. Search boxes have a button that clears the text.
+- **Fixed:** a short sidebar scrolls by whole tools, with arrows and a count for the hidden ones; split panes keep 320 px when the window has room for two. The strip of page colour under headers is gone, disabled buttons are readable, monospace text sits level with its neighbours, and symbols missing from the monospace font are drawn. The shortcut sheet uses the window's height, and the theme editor fits small windows.
+- **Notifications, lock and backup:** long notifications are cut to 6 lines with "show all", and copying one no longer adds another. On the lock screen, Enter on another button no longer asks for Windows Hello. The backup list keeps its height inside Settings.
+
+### Native app: Toolbox
+- **Fixed:** the list button works in a narrow window; the list scrolls to the open page; cards are evenly spaced.
+
+### Native app: Database and Elasticsearch
+- **Database, new:** a list of databases beside the Database boxes, copy DDL or open it in a query, a file picker for SQLite, a **+** in the tab strip.
+- **Database, fixed:** rows are editable only when the page shows every primary key column. The connection form is not replaced while it holds typed changes. Toolbars wrap instead of widening the view, and the welcome page fits 900x600.
+- **Elasticsearch, new:** console and JSON answers in colours; frequent values of a field, with a filter for or against each.
+- **Elasticsearch, fixed (data loss):** editing or deleting a document uses the index it was found in, not the index box as edited since. **Fixed:** every column and action fits the window, a closed index shows "—" instead of 0, and F5 keeps the time field and sort.
+
+### Native app: API
+- **New:** Ctrl+Shift+T reopens the last closed tabs with their edits.
+- **Fixed:** pointing at a row of the key / value table no longer crashes the app. Wrap works in Pretty and Raw. Save works again for a request deleted elsewhere. Every request and response pane fits a narrow window.
+
+### Native app: Code and Git
+- **Code, new:** files and folders dropped on the window open.
+- **Code, fixed (data loss):** saving, auto save and commit stop when another program changed the file, and ask whether to overwrite it or use the file on disk; unsaved drafts are kept when their file cannot be read. **Fixed:** the search row no longer widens the sidebar over the editor, line numbers are level with the code, and the find bar and start page fit narrow panes.
+- **Git, new:** the changed part of an edited line is highlighted; a folder picker for open and clone; a stage / unstage button on each file row.
+- **Git, fixed:** the commit box is always in view; panes no longer push over each other; blame shows every row.
+- **Merge editor and Text compare, fixed:** side by side blocks keep the first line's indentation, unchanged runs open with a click, and Text compare no longer stretches past the window.
+
+### Native app: Terminal and Linux
+- **Terminal, new:** a close button on the ended notice, and a setting that closes a tab when its shell exits cleanly.
+- **Terminal, fixed:** a shell that ended is now noticed on Windows, so its exit code, Enter to restart and the command timer work. Box drawing, blocks and Powerline symbols fill their cells without gaps; Chinese, Japanese and Korean text and bold are drawn; text keeps at least 3:1 contrast with its cell.
+- **Linux, new:** a line wrap switch for logs and command output; a file picker for the key file.
+- **Linux, fixed:** a service status no longer drops the output of a running command. Overview cards and chips fit the pane, services and Docker use icon buttons, and disk names line up.
+
+### Native app: OneDrive, Mermaid, Calendar
+- **OneDrive, fixed:** the filter box and the toolbar buttons wrap whole in a narrow pane.
+- **Mermaid, new:** right-click the diagram to turn a flowchart across or down.
+- **Mermaid, fixed:** lines meet shapes squarely and carry their labels; ER crow's feet point at their boxes; spacing and colours are tidied in the other diagram types.
+- **Calendar, new:** click the month title to jump to any month; a dot on the date button when a saved lunar date is due within 3 days.
+- **Calendar, fixed:** the part under the lunar grid uses the window's height, and a saved date opens on its next year.
+
+### Native app: Gõ Việt
+- **New:** `đc`, `đt`, `đk`, `ĐHQG` and names such as Đắk Lắk and Krông are typed with their marks; abbreviations can hold several lines.
+- **Fixed:** status chips no longer break letter by letter, the abbreviation list keeps its height, converter Undo no longer drops edits, and settings that could not be read are copied aside before the first save.
+
+### Native app: Toolbox pages
+- **JSON:** drop a JSON or CSV file on the page to open it. Fixed: toolbar buttons no longer stack into a column, and actions stay in view in low panes.
+- **CSV table:** move a column left or right from the header menu, with undo. Fixed: opening or closing with a cell still in edit asks first; a locked or offline file stays in the recent list.
+- **Code formatter:** previous / next change (F7 / Shift+F7). Fixed: in SQL two minus signs never join into a comment; Undo after swap or open restores the mode; files with Windows line ends are saved with them.
+- **Fake data:** click a preview header to go to its column. Fixed: nested templates are limited in length, a dead run is not restarted forever, and the preview header stays in place.
+- **Log viewer:** a horizontal scroll bar, match marks on the scroll bar and a clear-filters button. Fixed: colour codes are dropped, so levels are found in console logs; a line taller than the view scrolls to its end; a new filter keeps the place.
+- **Regex:** undo for a deleted saved pattern, match position k / n, and a notice when a copy holds only the first results. Fixed: Replace and Split output is a tab in a narrow window, where three panels drew over each other.
+- **Time:** UUID v1 / v6 / v7, ULID and ObjectId are read as times; cron weekdays by name; the nearest meeting hours when none are shared. Fixed: the last rows of generated lists are no longer cut.
+- **Timers and Cheat sheets:** the stopwatch and its laps survive a restart, and resetting one with laps takes a second click. Fixed: the running Pomodoro chip is no longer hidden under the sound list.
+- **Colours, Images, QR codes:** find the highest JPEG quality under a size limit. Fixed: an overwrite question is dropped when another image opens; an SVG that fails to open keeps the typed source; a narrow window shows the QR form first.
+- **Encoding and hashes:** offers Decode for encoded input and the JWT reader for a token. Fixed: options move to the next line together with their labels.
+- **Text tools and Unicode:** open a text file and save the result; characters no font can draw show their code. Fixed: Unicode chips no longer wrap to one letter per line.
+- **Calculator and Unit converter:** fixed: a comma that cannot group thousands (`0,125`) is read as a decimal comma instead of being dropped; the selected category no longer runs behind the content.
+- **Markdown:** a contents menu in narrow windows; the panes scroll together by heading. Fixed: Ctrl+Z after opening a file no longer brings the previous document back into it.
+- **Notes and Snippets:** notes show checklist progress. **Fixed (data loss):** Ctrl+Z no longer brings another item's text into the open one.
+- **Environment variables, System monitor, Network:** copy the shown variables as a JSON object. Fixed: cards and buttons no longer run past the right edge; Esc clears the variable and startup search boxes.
+
+### What was checked
+Every change was compiled, and new logic has unit tests. Not every UI change in this section has been tried in the running app; the System monitor, Network, Environment variables and OneDrive pages were changed by reading the code.
+
 ## Unreleased: pass 11 and the rest of pass 10
 
 Changes from pass 11, plus the pass 10 changes not in the next section. The version number has not been raised yet.

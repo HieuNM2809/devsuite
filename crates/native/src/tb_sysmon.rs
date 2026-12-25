@@ -787,6 +787,9 @@ mod startreg {
 
 /// Reads the Run / RunOnce keys, the two Startup folders and their StartupApproved state.
 fn read_startup() -> StartupSnap {
+    if demo::on() {
+        return demo::startup();
+    }
     let at = chrono::Local::now().format("%H:%M:%S").to_string();
     #[cfg(windows)]
     {
@@ -1323,6 +1326,151 @@ mod sys {
     }
 }
 
+// ---------- made-up numbers for screenshots ----------
+
+/// `DEVSUITE_NATIVE_SYSMON_DEMO=<state>`, honoured only together with DEVSUITE_NATIVE_SHOT, fills
+/// the page with a made-up machine. While it is on nothing is read from this PC (no process,
+/// socket, disk or registry key) and no process can be ended.
+mod demo {
+    use super::*;
+    use std::sync::OnceLock;
+
+    pub fn state() -> Option<&'static str> {
+        static STATE: OnceLock<Option<String>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                std::env::var_os("DEVSUITE_NATIVE_SHOT")?;
+                std::env::var("DEVSUITE_NATIVE_SYSMON_DEMO").ok()
+            })
+            .as_deref()
+    }
+
+    pub fn on() -> bool {
+        state().is_some()
+    }
+
+    /// One snapshot for the whole run, so a process keeps its creation time.
+    pub fn snap() -> Arc<Snap> {
+        static SNAP: OnceLock<Arc<Snap>> = OnceLock::new();
+        SNAP.get_or_init(|| Arc::new(build(filetime_now()))).clone()
+    }
+
+    /// (pid, parent, name, folder, threads, CPU %, MB, minutes since it started)
+    type Row = (u32, u32, &'static str, &'static str, u32, f32, u64, u64);
+
+    const PROCS: &[Row] = &[
+        (0, 0, "System Idle Process", "", 16, 0.0, 0, 4000),
+        (4, 0, "System", "", 212, 0.4, 1, 4000),
+        (812, 4, "services.exe", r"C:\Windows\System32", 9, 0.0, 11, 4000),
+        (1204, 812, "svchost.exe", r"C:\Windows\System32", 22, 0.1, 38, 4000),
+        (1388, 812, "svchost.exe", r"C:\Windows\System32", 14, 0.0, 24, 4000),
+        (2960, 812, "postgres.exe", r"C:\Program Files\PostgreSQL\17\bin", 6, 0.3, 96, 3100),
+        (3012, 2960, "postgres.exe", r"C:\Program Files\PostgreSQL\17\bin", 4, 0.0, 21, 3100),
+        (4100, 1, "explorer.exe", r"C:\Windows", 88, 0.6, 214, 3990),
+        (5120, 4100, "chrome.exe", r"C:\Program Files\Google\Chrome\Application", 41, 2.1, 388, 610),
+        (5204, 5120, "chrome.exe", r"C:\Program Files\Google\Chrome\Application", 19, 17.4, 742, 610),
+        (5288, 5120, "chrome.exe", r"C:\Program Files\Google\Chrome\Application", 17, 0.2, 265, 95),
+        (5316, 5120, "chrome.exe", r"C:\Program Files\Google\Chrome\Application", 16, 0.0, 131, 40),
+        (6400, 4100, "Code.exe", r"C:\Users\demo\AppData\Local\Programs\Microsoft VS Code", 36, 1.3, 312, 480),
+        (6512, 6400, "Code.exe", r"C:\Users\demo\AppData\Local\Programs\Microsoft VS Code", 23, 0.8, 655, 480),
+        (7040, 6512, "pwsh.exe", r"C:\Program Files\PowerShell\7", 27, 0.0, 88, 300),
+        (7312, 7040, "node.exe", r"C:\Program Files\nodejs", 12, 52.8, 431, 55),
+        (7388, 7312, "node.exe", r"C:\Program Files\nodejs", 11, 0.1, 97, 55),
+        (8080, 4100, "a-program-with-a-very-long-executable-name-for-narrow-windows.exe", r"D:\Tools\A folder with a long name\bin", 5, 0.0, 33, 12),
+        (8844, 4100, "python.exe", r"C:\Python312", 3, 0.0, 58, 7),
+        (9900, 4100, "OneDrive.exe", r"C:\Program Files\Microsoft OneDrive", 30, 0.0, 121, 3980),
+    ];
+
+    /// (TCP, IPv6, address, port, remote end, state, pid)
+    type Sock = (bool, bool, &'static str, u16, Option<(&'static str, u16)>, u32, u32);
+
+    const SOCKS: &[Sock] = &[
+        (true, false, "0.0.0.0", 135, None, 2, 1204),
+        (true, true, "::", 135, None, 2, 1204),
+        (true, false, "0.0.0.0", 445, None, 2, 4),
+        (true, false, "127.0.0.1", 3000, None, 2, 7312),
+        (true, true, "::1", 3000, None, 2, 7312),
+        (true, false, "127.0.0.1", 5432, None, 2, 2960),
+        (true, true, "::1", 5432, None, 2, 2960),
+        (true, false, "192.168.1.24", 8000, None, 2, 8844),
+        (true, false, "0.0.0.0", 9229, None, 2, 7388),
+        (true, false, "127.0.0.1", 3000, Some(("127.0.0.1", 52144)), 5, 7312),
+        (true, false, "192.168.1.24", 52201, Some(("203.0.113.40", 443)), 5, 5204),
+        (true, false, "192.168.1.24", 52207, Some(("198.51.100.7", 443)), 8, 5204),
+        (true, true, "2001:db8:1::24", 52310, Some(("2001:db8:85a3::8a2e:370:7334", 443)), 5, 5120),
+        (true, false, "192.168.1.24", 52330, Some(("203.0.113.9", 443)), 11, 0),
+        (false, false, "0.0.0.0", 5353, None, 0, 5120),
+        (false, true, "::", 5353, None, 0, 5120),
+        (false, false, "192.168.1.24", 137, None, 0, 4),
+    ];
+
+    /// A smooth made-up history between `low` and `high`.
+    fn wave(low: f32, high: f32, turns: f32) -> Vec<f32> {
+        (0..HIST).map(|i| low + (high - low) * (0.5 + 0.5 * (i as f32 / HIST as f32 * turns * std::f32::consts::TAU).sin())).collect()
+    }
+
+    pub fn build(now: u64) -> Snap {
+        const MB: u64 = 1 << 20;
+        const GB: u64 = 1 << 30;
+        // 100 ns units, as FILETIME.
+        const MINUTE: u64 = 600_000_000;
+        let procs: Vec<Proc> = PROCS
+            .iter()
+            .map(|&(pid, ppid, name, dir, threads, cpu, mb, age)| Proc { pid, ppid, name: name.to_string(), path: if dir.is_empty() { String::new() } else { format!("{dir}\\{name}") }, threads, cpu, mem: mb * MB, created: now.saturating_sub(age * MINUTE) })
+            .collect();
+        let ports = SOCKS
+            .iter()
+            .map(|&(tcp, v6, addr, port, remote, state, pid)| Port {
+                proto: if tcp { Proto::Tcp } else { Proto::Udp },
+                v6,
+                addr: addr.to_string(),
+                port,
+                remote: remote.map(|(a, n)| (a.to_string(), n)),
+                state,
+                pid,
+                // A socket whose process is gone has no name.
+                name: PROCS.iter().find(|x| x.0 == pid && pid != 0).map(|x| x.2.to_string()).unwrap_or_default(),
+            })
+            .collect();
+        let disk = |root: &str, label: &str, fs: &str, removable: bool, total: u64, free: u64| Disk { root: root.to_string(), label: label.to_string(), fs: fs.to_string(), removable, total: total * GB, free: free * GB };
+        Snap {
+            cpu: 78.0,
+            cores: 16,
+            cpu_hist: wave(12.0, 84.0, 3.0),
+            core_cpu: (0..16).map(|i| ((i * 37 + 11) % 101) as f32).collect(),
+            net: Some(Rates { a: wave(20_000.0, 6_400_000.0, 2.0), b: wave(4_000.0, 900_000.0, 4.0) }),
+            disk_io: Some(Rates { a: wave(0.0, 48_000_000.0, 1.5), b: wave(100_000.0, 21_000_000.0, 2.5) }),
+            mem_total: 32 * GB,
+            mem_avail: 9 * GB,
+            mem_hist: wave(61.0, 72.0, 1.0),
+            commit_total: 48 * GB,
+            commit_avail: 14 * GB,
+            uptime_ms: 4000 * 60_000,
+            procs,
+            ports,
+            disks: vec![disk("C:\\", "Windows", "NTFS", false, 476, 31), disk("D:\\", "A data disk with a long label", "NTFS", false, 1863, 402), disk("E:\\", "", "exFAT", true, 58, 44)],
+            took_ms: 14,
+            err: None,
+        }
+    }
+
+    pub fn startup() -> StartupSnap {
+        let item = |name: &str, command: &str, exe: &str, location: &str, scope: StartScope, once: bool, enabled: bool, exe_exists: bool| StartupItem { name: name.to_string(), command: command.to_string(), location: location.to_string(), scope, once, enabled, exe: exe.to_string(), exe_exists };
+        let (run_u, run_m) = (r"HKCU\…\CurrentVersion\Run", r"HKLM\…\CurrentVersion\Run");
+        StartupSnap {
+            items: vec![
+                item("Chrome helper", r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --no-startup-window"#, r"C:\Program Files\Google\Chrome\Application\chrome.exe", run_u, StartScope::User, false, true, true),
+                item("Cleanup after update", r"C:\Windows\System32\cmd.exe /c del C:\Temp\old.tmp", r"C:\Windows\System32\cmd.exe", r"HKCU\…\CurrentVersion\RunOnce", StartScope::User, true, true, true),
+                item("Old tray tool", r"C:\OldTools\tray.exe -silent", r"C:\OldTools\tray.exe", run_m, StartScope::Machine, false, true, false),
+                item("OneDrive", r#""C:\Program Files\Microsoft OneDrive\OneDrive.exe" /background"#, r"C:\Program Files\Microsoft OneDrive\OneDrive.exe", run_u, StartScope::User, false, false, true),
+                item("Python notes server", r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\notes.lnk", r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\notes.lnk", r"C:\Users\demo\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup", StartScope::User, false, true, true),
+            ],
+            errors: Vec::new(),
+            at: "09:41:00".to_string(),
+        }
+    }
+}
+
 // ---------- worker ----------
 
 struct Shared {
@@ -1354,7 +1502,12 @@ impl Shared {
 const IDLE_EXIT: Duration = Duration::from_secs(30);
 
 fn start(ctx: &egui::Context, last: Option<Arc<Snap>>) -> Arc<Shared> {
+    // A demo run shows its made-up numbers and starts no worker: nothing is sampled.
+    let last = if demo::on() { Some(demo::snap()) } else { last };
     let sh = Arc::new(Shared { snap: Mutex::new(last), seen: Mutex::new(Instant::now()), force: AtomicBool::new(false), paused: AtomicBool::new(false), focused: AtomicBool::new(true), stop: AtomicBool::new(false), alive: AtomicBool::new(true), thread: Mutex::new(None) });
+    if demo::on() {
+        return sh;
+    }
     let (s2, ctx) = (sh.clone(), ctx.clone());
     match std::thread::Builder::new().name("tb-sysmon".into()).spawn(move || worker(s2, ctx)) {
         Ok(h) => {
@@ -1453,6 +1606,9 @@ fn parse_saved(text: &str) -> Saved {
 }
 
 fn load_saved() -> Saved {
+    if demo::on() {
+        return Saved::default();
+    }
     std::fs::read_to_string(saved_path()).map(|t| parse_saved(&t)).unwrap_or_default()
 }
 
@@ -1522,7 +1678,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         let sv = load_saved();
-        State {
+        let mut st = State {
             tab: sv.tab,
             shared: None,
             paused: false,
@@ -1546,7 +1702,11 @@ impl Default for State {
             qstart: String::new(),
             start_scope: ScopeFilter::All,
             start_sel: None,
+        };
+        if let Some(name) = demo::state() {
+            st.open_demo(name);
         }
+        st
     }
 }
 
@@ -1739,6 +1899,44 @@ fn right_label(ui: &mut egui::Ui, text: RichText) {
 }
 
 impl State {
+    /// The state a screenshot asked for: overview, procs, tree, filter, ports, conns, port, free,
+    /// startup, end or refuse.
+    fn open_demo(&mut self, name: &str) {
+        match name {
+            "procs" => {
+                self.tab = Tab::Procs;
+                self.sel = Some(5204);
+            }
+            "tree" => {
+                self.tab = Tab::Procs;
+                self.tree = true;
+                self.sel = Some(7312);
+            }
+            "filter" => {
+                self.tab = Tab::Procs;
+                self.pfilter = "no such process".to_string();
+            }
+            "ports" => self.tab = Tab::Ports,
+            "conns" => {
+                self.tab = Tab::Ports;
+                self.port_view = PortView::All;
+            }
+            "port" | "free" => {
+                self.tab = Tab::Ports;
+                self.qport = if name == "port" { "3000" } else { "4000" }.to_string();
+            }
+            "startup" => {
+                self.tab = Tab::Startup;
+                self.start_sel = Some(1);
+            }
+            "end" | "refuse" => {
+                self.tab = Tab::Procs;
+                self.ask_end(&demo::snap(), if name == "end" { 8080 } else { 1204 });
+            }
+            _ => {}
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         // The worker ends after the page was hidden a while: start it again, keeping the numbers.
@@ -1763,6 +1961,11 @@ impl State {
                 self.tab = Tab::Procs;
             }
             self.focus_search = true;
+        }
+
+        // F5 measures now on every tab, also while paused; the Startup tab reads its list again too.
+        if self.confirm.is_none() && ui.input(|i| i.key_pressed(egui::Key::F5)) {
+            sh.force.store(true, Ordering::Relaxed);
         }
 
         self.toolbar(ui, p, &sh, snap.as_deref());
@@ -1827,7 +2030,7 @@ impl State {
                 ui.set_min_height(34.0);
                 kit::tabs(ui, p, &mut self.tab, &[(Tab::Overview, l0.as_str()), (Tab::Procs, l1.as_str()), (Tab::Ports, l2.as_str()), (Tab::Startup, l3.as_str())]);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if kit::btn(ui, p, "refresh", "").on_hover_text(t("Làm mới ngay")).clicked() {
+                    if kit::btn(ui, p, "refresh", "").on_hover_text(t("Làm mới (F5)")).clicked() {
                         sh.force.store(true, Ordering::Relaxed);
                     }
                     if narrow {
@@ -2455,15 +2658,17 @@ impl State {
                         });
                     }
                     row.col(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&x.addr).monospace().size(12.5)).truncate().selectable(false));
-                        match bind_scope(&x.addr) {
-                            Scope::Any => {
-                                ui.label(RichText::new(t("mọi giao diện")).size(11.0).color(p.fg3));
-                            }
-                            Scope::Loopback => {
-                                ui.label(RichText::new(t("chỉ máy này")).size(11.0).color(p.fg3));
-                            }
-                            Scope::Specific => {}
+                        let r = ui.add(egui::Label::new(RichText::new(&x.addr).monospace().size(12.5)).truncate().selectable(false));
+                        let scope = match bind_scope(&x.addr) {
+                            Scope::Any => t("mọi giao diện"),
+                            Scope::Loopback => t("chỉ máy này"),
+                            Scope::Specific => "",
+                        };
+                        // The narrow column has no room for it: it was cut in the middle of a word.
+                        if wide && !scope.is_empty() {
+                            ui.label(RichText::new(scope).size(11.0).color(p.fg3));
+                        } else if !scope.is_empty() {
+                            r.on_hover_text(format!("{} · {scope}", x.addr));
                         }
                     });
                     row.col(|ui| right_label(ui, RichText::new(x.port.to_string()).monospace().family(crate::theme::semibold())));
@@ -2600,6 +2805,7 @@ impl State {
                     .collect()
             })
             .unwrap_or_default();
+        let shown_by = (self.qstart.clone(), self.start_scope);
         bar_row(ui, true, |ui| {
             let w = (ui.available_width() - 460.0).clamp(160.0, 300.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.qstart).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Tên, lệnh hoặc nơi đăng ký… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
@@ -2638,6 +2844,11 @@ impl State {
                 }
             });
         });
+        // The selection is a row number: under another filter it would be another program, and
+        // Ctrl+C would copy that one's command.
+        if shown_by != (self.qstart.clone(), self.start_scope) {
+            self.start_sel = None;
+        }
         ui.add_space(6.0);
         let Some(sn) = snap.as_ref() else {
             kit::loading(ui, p, t("Đang đọc danh sách khởi động…"));
@@ -2822,7 +3033,8 @@ impl State {
             ui.add_space(8.0);
             egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(10).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                // Wrapped: a long name pushed the PID out of the dialog.
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&c.name).family(crate::theme::semibold()).size(14.0));
                     ui.label(RichText::new(format!("PID {}", c.pid)).monospace().color(p.fg2));
                 });
@@ -2874,7 +3086,9 @@ impl State {
                     c.refuse = Some(why);
                     return;
                 }
-                match sys::kill(c.pid, c.created) {
+                // Never from a screenshot run.
+                let res = if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() { Err(t("Không ghi trong chế độ chụp màn hình.").to_string()) } else { sys::kill(c.pid, c.created) };
+                match res {
                     Ok(()) => {
                         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã dừng {} (PID {})", c.name, c.pid)));
                         if self.sel == Some(c.pid) {
@@ -2918,15 +3132,18 @@ fn proc_menu(ui: &mut egui::Ui, p: &Palette, x: &Proc) -> Option<MenuAct> {
     let mut act = None;
     if ui.button(t("Sao chép tên")).clicked() {
         ui.ctx().copy_text(x.name.clone());
+        kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép tên"));
         ui.close();
     }
     if ui.button(t("Sao chép PID")).clicked() {
         ui.ctx().copy_text(x.pid.to_string());
+        kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép PID"));
         ui.close();
     }
     if !x.path.is_empty() {
         if ui.button(t("Sao chép đường dẫn")).clicked() {
             ui.ctx().copy_text(x.path.clone());
+            kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép đường dẫn"));
             ui.close();
         }
         #[cfg(windows)]
@@ -2953,6 +3170,24 @@ mod tests {
 
     fn pr(pid: u32, name: &str, cpu: f32, mem: u64) -> Proc {
         Proc { pid, name: name.into(), path: format!("C:\\bin\\{name}"), cpu, mem, threads: pid % 7, ..Default::default() }
+    }
+
+    #[test]
+    fn demo_numbers_hold_together() {
+        assert!(!demo::on());
+        let s = demo::build(filetime_from_unix_ms(1_700_000_000_000));
+        let pids: HashSet<u32> = s.procs.iter().map(|x| x.pid).collect();
+        assert_eq!(pids.len(), s.procs.len());
+        assert!(s.ports.iter().all(|x| pids.contains(&x.pid)));
+        assert!(s.disks.iter().all(|d| d.free < d.total));
+        assert_eq!(s.cpu_hist.len(), HIST);
+        // The states open on what they promise: a used port, a free one, an end that is allowed
+        // and one that is refused.
+        assert!(s.ports.iter().any(|x| x.port == 3000 && x.listening()) && !s.ports.iter().any(|x| x.port == 4000));
+        let name = |pid: u32| s.procs.iter().find(|x| x.pid == pid).map(|x| x.name.clone()).unwrap();
+        assert_eq!(protect_reason(8080, &name(8080), 1), None);
+        assert!(protect_reason(1204, &name(1204), 1).is_some());
+        assert_eq!(demo::startup().items.iter().filter(|x| !x.enabled).count(), 1);
     }
 
     fn po(proto: Proto, port: u16, pid: u32, name: &str, state: u32) -> Port {

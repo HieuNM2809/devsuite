@@ -2,6 +2,72 @@
 
 [English](CHANGELOG.md)
 
+## Chưa phát hành: đợt 12
+
+Các thay đổi trong đợt 12 của bản native, phần lớn về bố cục và độ dễ đọc khi cửa sổ rộng và hẹp. Số phiên bản chưa được nâng.
+
+### Bản native: khung ứng dụng
+- **Mới:** command palette tìm được các trang Tiện ích. Cài đặt mở cạnh thanh bên và bằng Ctrl+,. Ô tìm có nút xoá chữ.
+- **Sửa:** thanh bên thấp cuộn theo từng công cụ trọn vẹn, có mũi tên và số công cụ đang ẩn; hai khung chia đôi giữ 320 px khi cửa sổ đủ chỗ. Không còn dải màu nền dưới header, nút bị tắt đọc được, chữ monospace ngang hàng với chữ bên cạnh, và ký hiệu mà font monospace thiếu vẫn hiện. Bảng phím tắt dùng hết chiều cao cửa sổ, trình sửa giao diện vừa cửa sổ nhỏ.
+- **Thông báo, khoá và sao lưu:** thông báo dài được cắt còn 6 dòng kèm "hiện hết", chép thông báo không còn tạo thêm thông báo mới. Ở màn hình khoá, Enter trên nút khác không còn gọi Windows Hello. Danh sách sao lưu giữ chiều cao trong Cài đặt.
+
+### Bản native: Tiện ích
+- **Sửa:** nút danh sách dùng được khi cửa sổ hẹp; danh sách cuộn tới trang đang mở; các thẻ cách đều nhau.
+
+### Bản native: Database và Elasticsearch
+- **Database, mới:** danh sách database cạnh ô Database, chép DDL hoặc mở trong truy vấn, nút chọn file SQLite, nút **+** trên thanh tab.
+- **Database, sửa:** chỉ sửa được dòng khi trang hiện đủ các cột khoá chính. Form kết nối không bị thay khi còn nội dung đang gõ. Thanh công cụ xuống dòng thay vì kéo rộng trang, trang chào vừa 900x600.
+- **Elasticsearch, mới:** kết quả console và JSON có màu; các giá trị thường gặp của một trường, kèm nút lọc lấy hoặc loại.
+- **Elasticsearch, sửa (mất dữ liệu):** sửa hoặc xoá document dùng đúng index đã tìm thấy nó, không dùng ô index đã sửa sau đó. **Sửa:** mọi cột và thao tác vừa cửa sổ, index đang đóng hiện "—" thay vì 0, F5 giữ trường thời gian và cách sắp xếp.
+
+### Bản native: API
+- **Mới:** Ctrl+Shift+T mở lại các tab vừa đóng cùng phần đang sửa.
+- **Sửa:** rê chuột lên dòng của bảng khoá / giá trị không còn làm ứng dụng dừng đột ngột. Ngắt dòng chạy đúng trong Pretty và Raw. Lưu được request đã bị xoá ở nơi khác. Mọi khung request và response vừa cửa sổ hẹp.
+
+### Bản native: Code và Git
+- **Code, mới:** thả file và thư mục vào cửa sổ để mở.
+- **Code, sửa (mất dữ liệu):** lưu, tự lưu và commit dừng lại khi chương trình khác đã đổi file, và hỏi ghi đè hay dùng file trên đĩa; bản nháp chưa lưu được giữ khi không đọc được file. **Sửa:** hàng tìm kiếm không còn kéo thanh bên rộng ra che trình soạn thảo, số dòng ngang hàng với mã, thanh tìm và trang bắt đầu vừa khung hẹp.
+- **Git, mới:** tô phần thay đổi trong dòng đã sửa; nút chọn thư mục khi mở và clone; nút stage / unstage trên từng dòng file.
+- **Git, sửa:** ô commit luôn trong tầm nhìn; các khung không còn đè nhau; blame hiện đủ dòng.
+- **Trình gộp và So sánh văn bản, sửa:** khối hai bên giữ thụt đầu dòng đầu tiên, đoạn không đổi mở bằng một lần bấm, So sánh văn bản không còn tràn khỏi cửa sổ.
+
+### Bản native: Terminal và Linux
+- **Terminal, mới:** nút đóng trên thông báo shell đã kết thúc, và tuỳ chọn đóng tab khi shell thoát bình thường.
+- **Terminal, sửa:** shell đã kết thúc nay được nhận ra trên Windows, nên mã thoát, Enter để chạy lại và đồng hồ của lệnh hoạt động. Ký tự kẻ khung, khối và Powerline lấp đầy ô, không còn khe hở; chữ Trung, Nhật, Hàn và chữ đậm hiện được; chữ giữ độ tương phản tối thiểu 3:1 với nền ô.
+- **Linux, mới:** nút ngắt dòng cho log và output của lệnh; nút chọn file khoá.
+- **Linux, sửa:** trạng thái dịch vụ không còn làm mất output của lệnh đang chạy. Thẻ và chip tổng quan vừa khung, dịch vụ và Docker dùng nút biểu tượng, tên ổ đĩa thẳng hàng.
+
+### Bản native: OneDrive, Mermaid, Lịch
+- **OneDrive, sửa:** ô lọc và các nút trên thanh công cụ xuống dòng trọn vẹn khi khung hẹp.
+- **Mermaid, mới:** chuột phải vào sơ đồ để xoay flowchart ngang hoặc dọc.
+- **Mermaid, sửa:** đường nối chạm hình ngay ngắn và mang nhãn của nó; ký hiệu chân chim của ER hướng đúng vào hộp; khoảng cách và màu của các loại sơ đồ khác được chỉnh lại.
+- **Lịch, mới:** bấm tiêu đề tháng để tới tháng bất kỳ; nút ngày có dấu chấm khi ngày âm lịch đã lưu sẽ tới trong 3 ngày.
+- **Lịch, sửa:** phần dưới lưới âm lịch dùng hết chiều cao cửa sổ, ngày đã lưu mở ở năm tới gần nhất.
+
+### Bản native: Gõ Việt
+- **Mới:** gõ được `đc`, `đt`, `đk`, `ĐHQG` và các tên như Đắk Lắk, Krông có đủ dấu; từ tắt chứa được nhiều dòng.
+- **Sửa:** chip trạng thái không còn vỡ thành từng chữ, danh sách từ tắt giữ chiều cao, Hoàn tác của phần chuyển mã không còn làm mất phần đã sửa, cài đặt không đọc được sẽ được chép riêng trước lần lưu đầu tiên.
+
+### Bản native: các trang Tiện ích
+- **JSON:** thả file JSON hoặc CSV vào trang để mở. Sửa: nút thanh công cụ không còn xếp thành cột, các thao tác luôn trong tầm nhìn khi khung thấp.
+- **Bảng CSV:** chuyển cột sang trái hoặc phải từ menu tiêu đề, hoàn tác được. Sửa: mở hoặc đóng khi còn ô đang sửa sẽ hỏi trước; file bị khoá hoặc ngoại tuyến vẫn ở lại danh sách gần đây.
+- **Định dạng mã:** tới thay đổi trước / sau (F7 / Shift+F7). Sửa: trong SQL hai dấu trừ không bao giờ dính thành chú thích; Hoàn tác sau khi đổi chỗ hoặc mở file trả lại cả chế độ; file xuống dòng kiểu Windows được lưu đúng kiểu đó.
+- **Dữ liệu mẫu:** bấm tiêu đề trong bảng xem trước để tới cột đó. Sửa: mẫu lồng nhau có giới hạn độ dài, lượt chạy đã chết không bị chạy lại mãi, tiêu đề bảng xem trước đứng yên.
+- **Xem file log:** thanh cuộn ngang, dấu chỗ khớp trên thanh cuộn và nút xoá bộ lọc. Sửa: mã màu bị bỏ nên nhận ra mức log trong log console; dòng cao hơn khung cuộn được tới cuối; đổi bộ lọc vẫn giữ vị trí.
+- **Regex:** hoàn tác khi xoá mẫu đã lưu, vị trí khớp k / n, và thông báo khi bản chép chỉ có các kết quả đầu. Sửa: kết quả Thay thế và Tách là một tab khi cửa sổ hẹp, nơi ba khung từng vẽ đè lên nhau.
+- **Thời gian:** đọc UUID v1 / v6 / v7, ULID và ObjectId thành thời gian; cron nhận thứ trong tuần theo tên; gợi ý giờ họp gần nhất khi không có giờ chung. Sửa: các dòng cuối của danh sách sinh ra không còn bị cắt.
+- **Hẹn giờ và Tra cứu nhanh:** đồng hồ bấm giờ và các vòng được giữ qua lần khởi động lại, đặt lại khi đã có vòng phải bấm hai lần. Sửa: chip Pomodoro đang chạy không còn bị danh sách âm thanh che.
+- **Màu sắc, Ảnh, Mã QR:** tìm chất lượng JPEG cao nhất dưới một giới hạn dung lượng. Sửa: câu hỏi ghi đè được bỏ khi mở ảnh khác; mở SVG lỗi vẫn giữ mã nguồn đã gõ; cửa sổ hẹp hiện phần nhập QR trước.
+- **Mã hoá & Hash:** gợi ý Giải mã khi đầu vào đã mã hoá và trình đọc JWT khi là token. Sửa: tuỳ chọn xuống dòng cùng với nhãn của nó.
+- **Xử lý văn bản và Ký tự Unicode:** mở file văn bản và lưu kết quả; ký tự không font nào vẽ được hiện mã của nó. Sửa: chip Unicode không còn xuống dòng từng chữ một.
+- **Máy tính lập trình và Đổi đơn vị:** sửa: dấu phẩy không thể là dấu nhóm hàng nghìn (`0,125`) được đọc là dấu thập phân thay vì bị bỏ; dải chọn loại đơn vị không còn chạy ra sau phần nội dung.
+- **Markdown:** menu mục lục khi cửa sổ hẹp; hai khung cuộn cùng nhau theo tiêu đề. Sửa: Ctrl+Z sau khi mở file không còn đưa tài liệu trước vào file đó.
+- **Ghi chú và Đoạn mã:** ghi chú hiện tiến độ danh sách việc. **Sửa (mất dữ liệu):** Ctrl+Z không còn đưa chữ của mục khác vào mục đang mở.
+- **Biến môi trường, Giám sát hệ thống, Mạng:** chép các biến đang hiện thành một đối tượng JSON. Sửa: thẻ và nút không còn tràn qua mép phải; Esc xoá ô tìm biến và ô tìm khởi động.
+
+### Đã kiểm tra những gì
+Mọi thay đổi đều được biên dịch thử, và logic mới có unit test. Chưa phải mọi thay đổi giao diện trong mục này đều đã được thử trên ứng dụng đang chạy; các trang Giám sát hệ thống, Mạng, Biến môi trường và OneDrive được sửa bằng cách đọc mã.
+
 ## Chưa phát hành: đợt 11 và phần còn lại của đợt 10
 
 Các thay đổi của đợt 11, cùng các thay đổi của đợt 10 chưa có ở mục kế tiếp. Số phiên bản chưa được nâng.

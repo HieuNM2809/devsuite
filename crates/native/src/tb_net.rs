@@ -1709,6 +1709,8 @@ struct PortJob {
     shared: Arc<Mutex<PortShared>>,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    /// The wait per port this check ran with (the switch above may have been changed since).
+    timeout: Duration,
 }
 
 #[derive(Clone, Default)]
@@ -1732,6 +1734,9 @@ struct LocalInfo {
 
 /// Resolves `host` through the system resolver (A and AAAA records), timed.
 fn resolve(host: &str) -> DnsResult {
+    if demo::on() {
+        return demo::dns(host);
+    }
     let start = Instant::now();
     let r = (host, 0u16).to_socket_addrs();
     let ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1772,6 +1777,9 @@ fn probe(addr: SocketAddr, timeout: Duration) -> (PortState, u32, String) {
 
 /// Starts a port check on worker threads: resolve, then `CONCURRENCY` workers share the list.
 fn start_ports(ctx: &egui::Context, host: String, ports: Vec<u16>, timeout: Duration) -> PortJob {
+    if demo::on() {
+        return demo::ports(host, &ports, timeout);
+    }
     let shared = Arc::new(Mutex::new(PortShared {
         rows: ports.iter().map(|&port| PortRow { port, state: None, ms: 0, err: String::new() }).collect(),
         ..Default::default()
@@ -1845,7 +1853,7 @@ fn start_ports(ctx: &egui::Context, host: String, ports: Vec<u16>, timeout: Dura
         }
         finish(&sh);
     });
-    PortJob { host, shared, cancel, started }
+    PortJob { host, shared, cancel, started, timeout }
 }
 
 /// The IP this PC uses to reach the Internet: a UDP "connect" only asks the routing table, it
@@ -1857,6 +1865,9 @@ fn outbound(target: &str, bind: &str) -> Option<IpAddr> {
 }
 
 fn local_info() -> LocalInfo {
+    if demo::on() {
+        return demo::local();
+    }
     LocalInfo {
         hostname: std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default(),
         out_v4: outbound("8.8.8.8:53", "0.0.0.0:0"),
@@ -1949,6 +1960,116 @@ fn adapters() -> Result<Vec<Adapter>, String> {
     Err(t("Chỉ có trên Windows").to_string())
 }
 
+/// An adapter's address as CIDR ("192.168.1.24/24"), or the bare address when the mask is odd.
+fn adapter_cidr(ip: &str, mask: &str) -> String {
+    match mask.parse::<Ipv4Addr>().ok().and_then(|m| mask_to_prefix(m).ok()) {
+        Some(pfx) => format!("{ip}/{pfx}"),
+        None => ip.to_string(),
+    }
+}
+
+/// The "this PC" tab as plain text, for a ticket or a chat: the addresses used to go out, then a
+/// block per adapter. Adapters without an address are left out.
+fn local_report(info: &LocalInfo) -> String {
+    let mut out = Vec::new();
+    let mut line = |label: &str, value: &str| {
+        if !value.is_empty() {
+            out.push(format!("{label}: {value}"));
+        }
+    };
+    line(t("Tên máy"), &info.hostname);
+    line(t("IPv4 ra Internet"), &info.out_v4.map(|a| a.to_string()).unwrap_or_default());
+    line(t("IPv6 ra Internet"), &info.out_v6.map(|a| a.to_string()).unwrap_or_default());
+    let mut text = out.join("\n");
+    for a in info.adapters.as_deref().unwrap_or(&[]).iter().filter(|a| !a.ips.is_empty()) {
+        text.push_str(&format!("\n\n{}", a.name));
+        if !a.kind.is_empty() {
+            text.push_str(&format!(" ({})", a.kind));
+        }
+        for (ip, mask) in &a.ips {
+            text.push_str(&format!("\nIPv4: {}", adapter_cidr(ip, mask)));
+        }
+        let dhcp = if a.dhcp { a.dhcp_server.as_str() } else { "" };
+        for (label, value) in [(t("Cổng mặc định"), a.gateways.join(", ")), (t("Máy chủ DHCP"), dhcp.to_string()), (t("Địa chỉ MAC"), a.mac.clone())] {
+            if !value.is_empty() {
+                text.push_str(&format!("\n{label}: {value}"));
+            }
+        }
+    }
+    text.trim_start().to_string()
+}
+
+/// Windows tries a refused connection again for about 2 s before it says "refused": with a shorter
+/// wait a closed port ends as a timeout, like a filtered one.
+fn short_wait(timeout: Duration) -> bool {
+    timeout < Duration::from_millis(2500)
+}
+
+// ---------- made-up answers for screenshots ----------
+
+/// `DEVSUITE_NATIVE_NET_DEMO=<state>`, honoured only together with DEVSUITE_NATIVE_SHOT, fills the
+/// page with made-up answers. While it is on nothing is looked up, connected to or read from this
+/// PC. The addresses are the ones reserved for documentation (RFC 5737, RFC 3849) and private ones.
+mod demo {
+    use super::*;
+    use std::sync::OnceLock;
+
+    pub fn state() -> Option<&'static str> {
+        static STATE: OnceLock<Option<String>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                std::env::var_os("DEVSUITE_NATIVE_SHOT")?;
+                std::env::var("DEVSUITE_NATIVE_NET_DEMO").ok()
+            })
+            .as_deref()
+    }
+
+    pub fn on() -> bool {
+        state().is_some()
+    }
+
+    pub fn dns(host: &str) -> DnsResult {
+        if host.ends_with(".invalid") {
+            return DnsResult { host: host.to_string(), addrs: Vec::new(), ms: 31.4, err: Some("No such host is known. (os error 11001)".to_string()) };
+        }
+        let addrs = ["192.0.2.10", "198.51.100.24", "2001:db8:85a3::8a2e:370:7334"].iter().filter_map(|a| a.parse().ok()).collect();
+        DnsResult { host: host.to_string(), addrs, ms: 18.2, err: None }
+    }
+
+    /// A finished check: every state a row can have.
+    pub fn ports(host: String, ports: &[u16], timeout: Duration) -> PortJob {
+        let rows: Vec<PortRow> = ports
+            .iter()
+            .map(|&port| {
+                let (state, ms, err) = match port {
+                    22 | 80 | 443 | 5432 => (PortState::Open, 14 + port as u32 % 9, ""),
+                    25 | 445 | 3389 => (PortState::Timeout, timeout.as_millis() as u32, ""),
+                    53 => (PortState::Error, 3, "A socket operation was attempted to an unreachable network. (os error 10051)"),
+                    _ => (PortState::Closed, 21, ""),
+                };
+                PortRow { port, state: Some(state), ms, err: err.to_string() }
+            })
+            .collect();
+        let shared = PortShared { ip: "192.0.2.10".parse().ok(), error: None, done: rows.len(), rows, finished: true, elapsed: Duration::from_millis(1240) };
+        PortJob { host, shared: Arc::new(Mutex::new(shared)), cancel: Arc::new(AtomicBool::new(false)), started: Instant::now(), timeout }
+    }
+
+    pub fn local() -> LocalInfo {
+        let s = |x: &str| x.to_string();
+        let adapter = |name: &str, kind: &'static str, mac: &str| Adapter { name: s(name), id: s("{00000000-0000-0000-0000-000000000000}"), kind, mac: s(mac), ..Default::default() };
+        LocalInfo {
+            hostname: s("DEMO-PC"),
+            out_v4: "192.168.1.24".parse().ok(),
+            out_v6: "2001:db8:1::24".parse().ok(),
+            adapters: Ok(vec![
+                Adapter { dhcp: true, dhcp_server: s("192.168.1.1"), gateways: vec![s("192.168.1.1")], ips: vec![(s("192.168.1.24"), s("255.255.255.0"))], ..adapter("Demo Wi-Fi 6E 160MHz Wireless Network Adapter with a long name", "Wi-Fi", "02-00-00-00-00-01") },
+                Adapter { ips: vec![(s("172.20.0.1"), s("255.255.240.0")), (s("10.8.0.6"), s("255.255.255.252"))], ..adapter("Demo Virtual Ethernet Adapter", "Ethernet", "02-00-00-00-00-02") },
+                Adapter { dhcp: true, ..adapter("Demo Ethernet Controller", "Ethernet", "02-00-00-00-00-03") },
+            ]),
+        }
+    }
+}
+
 // ---------- page ----------
 
 pub struct State {
@@ -1976,7 +2097,11 @@ type MergeCache = (String, Arc<(Vec<Net>, Vec<String>, Vec<Net>, usize, Vec<(Net
 impl Default for State {
     fn default() -> Self {
         let s = load_saved();
-        State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true, merge_undo: None, merge_cache: None }
+        let mut st = State { last_saved: s.clone(), s, dirty_since: None, dns_rx: None, dns: None, port: None, port_err: None, local_rx: None, local: None, focus_once: true, merge_undo: None, merge_cache: None };
+        if let Some(name) = demo::state() {
+            st.open_demo(name);
+        }
+        st
     }
 }
 
@@ -2177,15 +2302,15 @@ fn table_scroll(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::ScrollArea::horizontal().id_salt(("tb-net-table", id)).show(ui, add);
 }
 
-/// "Gần đây:" and a chip per recent value; returns the one clicked.
-fn recent_chips(ui: &mut egui::Ui, p: &Palette, list: &[String]) -> Option<String> {
+/// `label` ("Gần đây:") and a chip per recent value; returns the one clicked.
+fn recent_chips(ui: &mut egui::Ui, p: &Palette, label: &str, list: &[String]) -> Option<String> {
     if list.is_empty() {
         return None;
     }
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        ui.label(RichText::new(t("Gần đây:")).size(12.0).color(p.fg3));
+        ui.label(RichText::new(label).size(12.0).color(p.fg3));
         for v in list {
             let short = kit::elide(ui, v, 220.0, 12.0);
             let b = egui::Button::new(RichText::new(short).size(12.0).monospace().color(p.fg2)).fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10);
@@ -2229,6 +2354,56 @@ fn bits_view(ui: &mut egui::Ui, p: &Palette, ip: IpAddr, prefix: u8) {
 }
 
 impl State {
+    /// The state a screenshot asked for: cidr, range, cidrerr, merge, excluded, dns, dnserr, port,
+    /// url, http or local.
+    fn open_demo(&mut self, name: &str) {
+        match name {
+            "range" => self.s.cidr = "192.168.1.10 - 192.168.1.77".into(),
+            "cidrerr" => self.s.cidr = "192.168.1.300/24".into(),
+            "merge" => {
+                self.s.tab = Tab::Merge;
+                self.s.merge = format!("{MERGE_SAMPLE}\nnot a network");
+            }
+            "excluded" => {
+                self.s.tab = Tab::Merge;
+                self.s.merge = "10.0.0.0/24\n!10.0.0.0/8".into();
+            }
+            "dns" | "dnserr" => {
+                self.s.tab = Tab::Dns;
+                self.s.dns_host = if name == "dns" { "example.com" } else { "no-such-name.invalid" }.into();
+                self.s.recent_dns = vec!["example.com".into(), "api.example.org".into()];
+                self.dns = Some(demo::dns(&self.s.dns_host));
+            }
+            "port" => {
+                self.s.tab = Tab::Port;
+                self.s.port_host = "example.com".into();
+                self.s.ports = COMMON_PORTS.into();
+                self.s.recent_port_hosts = vec!["example.com".into(), "192.0.2.10".into()];
+                self.s.recent_ports = vec!["80, 443".into(), "8000-8010".into()];
+                self.s.timeout_ms = 1000;
+                if let Ok(list) = parse_ports(COMMON_PORTS) {
+                    self.port = Some(demo::ports("example.com".into(), &list, Duration::from_secs(1)));
+                }
+            }
+            "url" => {
+                self.s.tab = Tab::Url;
+                self.s.url = "https://bank.example.com@203.0.113.9:8443/login?next=%2Fhome&utm_source=mail&id=42#top".into();
+            }
+            "http" => self.s.tab = Tab::Http,
+            "local" => {
+                self.s.tab = Tab::Local;
+                self.local = Some(demo::local());
+            }
+            _ => {
+                self.s.cidr = "192.168.1.77/26".into();
+                self.s.recent_cidr = vec!["192.168.1.77/26".into(), "2001:db8::/48".into()];
+                self.s.contains = "192.168.1.0/24".into();
+                self.s.split = "4".into();
+                self.s.vlsm = "20, 10, 2".into();
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut eframe::egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         show_load_problems(&ctx);
@@ -2351,7 +2526,7 @@ impl State {
             if r.lost_focus() && (parse_net(&self.s.cidr).is_ok() || matches!(parse_range(&self.s.cidr), Some(Ok(_)))) {
                 push_recent(&mut self.s.recent_cidr, &self.s.cidr.clone());
             }
-            if let Some(v) = recent_chips(ui, p, &self.s.recent_cidr) {
+            if let Some(v) = recent_chips(ui, p, t("Gần đây:"), &self.s.recent_cidr) {
                 self.s.cidr = v;
             }
         });
@@ -2364,9 +2539,8 @@ impl State {
                 } else if let Some(r) = parse_range(&self.s.cidr) {
                     self.range_ui(ui, p, ctx, r);
                 } else {
-                    ui.horizontal(|ui| {
-                        crate::icons::paint(ui, egui::Rect::from_min_size(ui.cursor().min, egui::vec2(16.0, 16.0)), "alert", 16.0, red(p));
-                        ui.add_space(22.0);
+                    ui.horizontal_wrapped(|ui| {
+                        crate::icons::show(ui, "alert", 16.0, red(p));
                         ui.label(RichText::new(e).color(red(p)));
                     });
                 }
@@ -2482,7 +2656,7 @@ impl State {
 
         // Split.
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 title(ui, t("Chia mạng con"));
                 ui.label(RichText::new(t("số mạng con (4) hoặc tiền tố mới (/26)")).size(11.5).color(p.fg3));
             });
@@ -2703,7 +2877,7 @@ impl State {
                     }
                 }
             });
-            if let Some(v) = recent_chips(ui, p, &self.s.recent_dns) {
+            if let Some(v) = recent_chips(ui, p, t("Gần đây:"), &self.s.recent_dns) {
                 self.s.dns_host = v;
                 if !busy {
                     self.start_dns(ctx);
@@ -2853,10 +3027,11 @@ impl State {
                     }
                 }
             });
-            if let Some(v) = recent_chips(ui, p, &self.s.recent_port_hosts) {
+            // Two rows of chips, two fields: each row says which one it fills.
+            if let Some(v) = recent_chips(ui, p, t("Máy chủ gần đây:"), &self.s.recent_port_hosts) {
                 self.s.port_host = v;
             }
-            if let Some(v) = recent_chips(ui, p, &self.s.recent_ports) {
+            if let Some(v) = recent_chips(ui, p, t("Cổng gần đây:"), &self.s.recent_ports) {
                 self.s.ports = v;
             }
             if let Some(e) = &self.port_err {
@@ -2908,6 +3083,9 @@ impl State {
             } else {
                 let what = if cancelled { t("Đã dừng") } else { t("Xong") };
                 ui.label(RichText::new(tf(format!("{what}: {done} / {} cổng trong {:.1} s", rows.len(), elapsed.as_secs_f32()))).size(12.0).color(p.fg3));
+            }
+            if cfg!(windows) && tout > 0 && short_wait(job.timeout) {
+                hint(ui, p, t("Windows cần khoảng 2 giây mới báo một cổng bị từ chối: với thời gian chờ ngắn, cổng đóng cũng hiện \"hết giờ\". Chọn 3 s để phân biệt cổng đóng với cổng bị lọc."));
             }
             bar_row(ui, true, |ui| {
                 ui.checkbox(&mut self.s.open_only, t("Chỉ hiện cổng mở"));
@@ -3085,6 +3263,10 @@ impl State {
                 hint(ui, p, t("Không còn địa chỉ nào sau khi loại trừ."));
             }
         });
+        // Everything was excluded: there is no network to name, only an empty card.
+        if merged.is_empty() {
+            return;
+        }
         card(ui, p, |ui| {
             title(ui, t("Mạng nhỏ nhất chứa tất cả"));
             for v6 in [false, true] {
@@ -3298,11 +3480,23 @@ impl State {
         if self.local.is_none() && self.local_rx.is_none() {
             self.load_local(ctx);
         }
-        bar_row(ui, false, |ui| {
+        let busy = self.local_rx.is_some();
+        let f5 = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
+        bar_row(ui, true, |ui| {
             title(ui, t("Card mạng của máy này"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(self.local_rx.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", t("Làm mới"))).clicked() && self.local_rx.is_none() {
+            let need = btn_w(ui, t("Làm mới")) + btn_w(ui, t("Sao chép tất cả")) + 14.0 + 24.0;
+            trailing(ui, need, |ui| {
+                let r = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", t("Làm mới"))).on_hover_text(t("Làm mới (F5)"));
+                if (r.clicked() || f5) && !busy {
                     self.load_local(ctx);
+                }
+                if let Some(info) = &self.local {
+                    if kit::btn(ui, p, "copy", t("Sao chép tất cả")).on_hover_text(t("Tên máy và địa chỉ của mọi card mạng dạng văn bản, để dán vào phiếu hỗ trợ")).clicked() {
+                        copy(ctx, local_report(info));
+                    }
+                }
+                if busy && self.local.is_some() {
+                    ui.add(egui::Spinner::new().size(14.0).color(p.accent));
                 }
             });
         });
@@ -3346,10 +3540,7 @@ impl State {
                             kit::badge(ui, p, if a.dhcp { "DHCP" } else { t("IP tĩnh") });
                         });
                         for (ip, mask) in &a.ips {
-                            let cidr = match mask.parse::<Ipv4Addr>().ok().and_then(|m| mask_to_prefix(m).ok()) {
-                                Some(pfx) => format!("{ip}/{pfx}"),
-                                None => ip.clone(),
-                            };
+                            let cidr = adapter_cidr(ip, mask);
                             ui.horizontal_wrapped(|ui| {
                                 ui.set_min_height(26.0);
                                 let lw = (ui.available_width() * 0.34).clamp(88.0, 170.0);
@@ -3418,6 +3609,28 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn local_report_lists_connected_adapters() {
+        assert!(!demo::on());
+        let text = local_report(&demo::local());
+        assert!(text.contains("DEMO-PC"));
+        // Masks become prefixes; an adapter without an address is left out.
+        for want in ["IPv4: 192.168.1.24/24", "IPv4: 172.20.0.1/20", "IPv4: 10.8.0.6/30", "02-00-00-00-00-01", "(Wi-Fi)"] {
+            assert!(text.contains(want), "{want}");
+        }
+        assert!(!text.contains("Demo Ethernet Controller"));
+        assert_eq!(adapter_cidr("10.0.0.1", "255.0.255.0"), "10.0.0.1");
+        // Nothing readable: no stray blank lines.
+        let none = LocalInfo { hostname: String::new(), out_v4: None, out_v6: None, adapters: Err("x".into()) };
+        assert_eq!(local_report(&none), "");
+    }
+
+    #[test]
+    fn short_waits_are_the_ones_below_windows_retry_time() {
+        assert!(short_wait(Duration::from_millis(300)) && short_wait(Duration::from_millis(1000)));
+        assert!(!short_wait(Duration::from_millis(3000)));
     }
 
     #[test]
