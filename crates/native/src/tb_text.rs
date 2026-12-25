@@ -2894,6 +2894,100 @@ const SHOW_MAX: usize = 512 * 1024;
 /// Files bigger than this are not loaded into the input.
 const MAX_FILE: u64 = 20 * 1024 * 1024;
 
+/// The start of a text file, for a page that puts it in an editor (Regex, Unicode).
+pub(crate) struct TextHead {
+    pub name: String,
+    pub text: String,
+    /// Places that could not be decoded, shown as U+FFFD.
+    pub bad: usize,
+    /// The file starts with a UTF-8 byte order mark (not in `text`).
+    pub bom: bool,
+    /// The file is longer than what was read: its size.
+    pub cut: Option<u64>,
+}
+
+/// Reads at most `max` bytes of the text file at `path`.
+pub(crate) fn read_text_head(path: &std::path::Path, max: usize) -> Result<TextHead, String> {
+    use std::io::Read;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let fail = |e: std::io::Error| tf(format!("Không đọc được {name}: {e}"));
+    let meta = std::fs::metadata(path).map_err(fail)?;
+    if !meta.is_file() {
+        return Err(t("Hãy chọn một tệp, không phải thư mục").to_string());
+    }
+    let mut b = Vec::new();
+    std::fs::File::open(path).and_then(|f| f.take(max as u64 + 1).read_to_end(&mut b)).map_err(fail)?;
+    let cut = (b.len() > max).then(|| meta.len().max(b.len() as u64));
+    let (text, bad, bom) = text_head(&b, max);
+    Ok(TextHead { name, text, bad, bom, cut })
+}
+
+/// The first `max` bytes of `b` as text (UTF-8, or UTF-16 with a byte order mark), the places that
+/// could not be decoded, and whether a UTF-8 byte order mark was dropped. What is cut ends with a
+/// whole line, or between two characters when the last line is a very long one.
+fn text_head(b: &[u8], max: usize) -> (String, usize, bool) {
+    let cut = b.len() > max;
+    let b = &b[..b.len().min(max)];
+    let utf16 = |rest: &[u8], le: bool| {
+        let mut u: Vec<u16> = rest.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        let odd = rest.len() % 2 == 1 && !cut;
+        if cut {
+            let line = u.iter().rposition(|&x| x == 10).filter(|i| *i >= u.len() / 2);
+            match line {
+                Some(i) => u.truncate(i + 1),
+                None if u.last().is_some_and(|x| (0xD800..0xDC00).contains(x)) => drop(u.pop()),
+                None => {}
+            }
+        }
+        let mut bad = usize::from(odd);
+        let mut s: String = char::decode_utf16(u)
+            .map(|r| {
+                r.unwrap_or_else(|_| {
+                    bad += 1;
+                    '\u{FFFD}'
+                })
+            })
+            .collect();
+        if odd {
+            s.push('\u{FFFD}');
+        }
+        (s, bad, false)
+    };
+    match b {
+        [0xFF, 0xFE, rest @ ..] => return utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => return utf16(rest, false),
+        _ => {}
+    }
+    let (mut b, bom) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).map_or((b, false), |r| (r, true));
+    if cut {
+        if let Some(i) = b.iter().rposition(|&c| c == b'\n').filter(|i| *i >= b.len() / 2) {
+            b = &b[..=i];
+        } else if let Some(i) = b.iter().rposition(|c| c & 0xC0 != 0x80) {
+            // The last character may have lost its end.
+            if std::str::from_utf8(&b[i..]).is_err_and(|e| e.error_len().is_none()) {
+                b = &b[..i];
+            }
+        }
+    }
+    let bad = b.utf8_chunks().filter(|c| !c.invalid().is_empty()).count();
+    (String::from_utf8_lossy(b).into_owned(), bad, bom)
+}
+
+/// A file dragged over the page `area`: `hint` is painted while it hovers; the file once dropped.
+pub(crate) fn dropped_text_file(ui: &egui::Ui, p: &Palette, area: egui::Rect, hint: &str) -> Option<std::path::PathBuf> {
+    let (hovering, dropped, pos) = ui.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.first().map(|f| f.path().to_path_buf()), i.pointer.latest_pos()));
+    if !pos.is_none_or(|q| area.contains(q)) {
+        return None;
+    }
+    if hovering {
+        let r = area.shrink(6.0);
+        ui.painter().rect_filled(r, 10.0, p.bg.gamma_multiply(0.92));
+        ui.painter().rect(r, 10.0, kit::accent_bg(p), Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, hint, egui::FontId::proportional(15.0), p.accent);
+    }
+    dropped.filter(|f| !f.as_os_str().is_empty())
+}
+
 /// The counts the Stats tab adds to `ops::Stats`.
 #[derive(Clone, Default)]
 struct Extra {
@@ -3046,8 +3140,23 @@ impl State {
         self.open_file(ctx, &path);
     }
 
+    fn pick_file(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().set_title(t("Mở tệp văn bản")).pick_file() {
+            self.open_file(ctx, &path);
+        }
+    }
+
     /// Writes the output to a file picked in a dialog.
-    fn save_output(&self, ctx: &egui::Context) {
+    fn save_output(&mut self, ctx: &egui::Context) {
+        // As in `copy_output`: never the output of the text before.
+        self.refresh(ctx);
+        if self.job.is_some() {
+            return kit::toast(ctx, kit::Kind::Info, t("Đang xử lý, chưa lưu được: thử lại khi xong"));
+        }
+        let nothing = if self.opts.cat == Cat::Stats { self.input.is_empty() } else { self.out.text.is_empty() };
+        if nothing {
+            return kit::toast(ctx, kit::Kind::Info, t("Không có gì để lưu"));
+        }
         let Some(path) = rfd::FileDialog::new().set_title(t("Lưu kết quả ra tệp")).set_file_name("result.txt").save_file() else { return };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         match crate::theme::write_atomic(&path, &self.output_text()) {
@@ -3218,6 +3327,13 @@ impl State {
         }
         if ctx.input_mut(|i| i.consume_shortcut(&swap)) {
             self.swap();
+        }
+        // After the ones with Shift, which these would match too.
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O))) {
+            self.pick_file(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S))) {
+            self.save_output(ctx);
         }
     }
 
@@ -3656,7 +3772,11 @@ impl State {
                 self.file_name = None;
                 self.gen += 1;
             }
-            if editor(ui, p, &mut self.list_b, true, true, &[], t("Mỗi dòng một mục…")).changed() {
+            let id = egui::Id::NULL.with("tb-text-edit-b");
+            if big_paste(ui.ctx(), id, &mut self.list_b) {
+                self.gen += 1;
+            }
+            if editor(ui, p, &mut self.list_b, Some(id), true, &[], t("Mỗi dòng một mục…")).changed() {
                 self.gen += 1;
                 ui.ctx().request_repaint();
             }
@@ -3679,7 +3799,7 @@ impl State {
             pane_head(ui, p, if compare { t("Danh sách A") } else { t("Đầu vào") }, &info, n_btn, |ui| {
                 clear = ui.add_enabled(!self.input.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "trash", t("Xoá đầu vào (có thể hoàn tác)"))).clicked();
                 sample = kit::icon_btn(ui, p, "text", t("Chèn văn bản mẫu")).clicked();
-                open = kit::icon_btn(ui, p, "folder", t("Mở tệp văn bản")).clicked();
+                open = kit::icon_btn(ui, p, "folder", t("Mở tệp văn bản (Ctrl+O)")).clicked();
                 if self.undo.is_some() {
                     undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại văn bản trước lần xoá, chèn mẫu, mở tệp hoặc dùng kết quả gần nhất (bấm lần nữa để làm lại)")).clicked();
                 }
@@ -3695,13 +3815,15 @@ impl State {
                 self.undo();
             }
             if open {
-                if let Some(path) = rfd::FileDialog::new().set_title(t("Mở tệp văn bản")).pick_file() {
-                    self.open_file(&ui.ctx().clone(), &path);
-                }
+                self.pick_file(ui.ctx());
             }
             let fresh = self.opts.cat == Cat::Find && self.done.as_ref().is_some_and(|d| d.0 == self.gen && d.1.cat == Cat::Find);
             let marks = if fresh { &self.out.marks[..] } else { &[] };
-            let resp = editor(ui, p, &mut self.input, true, true, marks, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
+            let id = egui::Id::NULL.with("tb-text-edit-a");
+            if big_paste(ui.ctx(), id, &mut self.input) {
+                self.gen += 1;
+            }
+            let resp = editor(ui, p, &mut self.input, Some(id), true, marks, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
             if resp.changed() {
                 self.gen += 1;
                 ui.ctx().request_repaint();
@@ -3720,10 +3842,10 @@ impl State {
             let mut save = false;
             let can_copy = if stats { !self.input.is_empty() } else { !self.out.text.is_empty() };
             pane_head(ui, p, title, &info, if stats { 3 } else { 4 }, |ui| {
-                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào"));
+                kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+O  mở tệp văn bản\nCtrl+S  lưu kết quả ra tệp\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào"));
                 // Disabled with the reason on hover while there is no result.
                 copy = ui.add_enabled(can_copy && self.job.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", if can_copy { t("Sao chép kết quả (Ctrl+Shift+C)") } else { t("Không có gì để sao chép") })).clicked();
-                save = ui.add_enabled(can_copy && self.job.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "save", if can_copy { t("Lưu kết quả ra tệp") } else { t("Không có gì để lưu") })).clicked();
+                save = ui.add_enabled(can_copy && self.job.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "save", if can_copy { t("Lưu kết quả ra tệp (Ctrl+S)") } else { t("Không có gì để lưu") })).clicked();
                 if !stats {
                     swap = ui.add_enabled(can_swap, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "swap", t("Dùng kết quả làm đầu vào (Ctrl+Shift+S)"))).clicked();
                 }
@@ -3773,7 +3895,7 @@ impl State {
                 // A table's lines are not wrapped: the columns lined up by the tool fell apart. Not
                 // for a huge one, which would be laid out twice.
                 let wrap = self.opts.cat != Cat::Columns || self.opts.col_mode != ops::ColMode::Convert || s.len() > BIG;
-                editor(ui, p, &mut s, false, wrap, &[], "");
+                editor(ui, p, &mut s, None, wrap, &[], "");
             }
         });
     }
@@ -3979,15 +4101,21 @@ fn pane_head(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, n_btn: usi
 /// `wrap`), with a tint behind the byte ranges in `marks`.
 ///
 /// Of a text over `SHOW_MAX` only the start is shown, read-only, with a line saying so.
-fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, wrap: bool, marks: &[std::ops::Range<usize>], hint: &str) -> egui::Response {
+fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, id: Option<egui::Id>, wrap: bool, marks: &[std::ops::Range<usize>], hint: &str) -> egui::Response {
     if text.as_str().len() > SHOW_MAX {
         ui.label(RichText::new(t("Văn bản lớn: chỉ hiện phần đầu, không sửa được. Công cụ, sao chép và lưu vẫn dùng toàn bộ.")).size(12.0).color(p.fg2));
         let mut head = shown_part(text.as_str());
-        let resp = editor_box(ui, p, &mut head, interactive, true, &[], hint);
+        let resp = editor_box(ui, p, &mut head, id, true, &[], hint);
         copy_whole(ui.ctx(), head, text.as_str());
         return resp;
     }
-    editor_box(ui, p, text, interactive, wrap, marks, hint)
+    editor_box(ui, p, text, id, wrap, marks, hint)
+}
+
+/// A paste too long for the input editor `id` goes straight into `text`: the editor would lay all
+/// of it out first, which froze the page. Not into a text shown in part, which is read-only.
+fn big_paste(ctx: &egui::Context, id: egui::Id, text: &mut String) -> bool {
+    text.len() <= SHOW_MAX && crate::tb_encode::take_big_paste(ctx, id, text)
 }
 
 /// Select all and copy in a partly shown text (`head` of `full`) copies the full text: the editor
@@ -4013,15 +4141,18 @@ fn shown_part(s: &str) -> &str {
     &s[..n]
 }
 
-fn editor_box(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, wrap: bool, marks: &[std::ops::Range<usize>], hint: &str) -> egui::Response {
+fn editor_box(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, id: Option<egui::Id>, wrap: bool, marks: &[std::ops::Range<usize>], hint: &str) -> egui::Response {
     let h = ui.available_height();
     let mut resp = None;
     // As wide as its longest line, the box has nothing to wrap.
     let wide = if wrap { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(text.as_str().to_string(), egui::FontId::monospace(13.0), p.fg).size().x) + 2.0 };
     let area = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
-    area.id_salt(("tb-text-scroll", interactive)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+    area.id_salt(("tb-text-scroll", id.is_some())).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
         let rows = ((h - 8.0) / 18.0).floor().max(3.0) as usize;
         let mut te = egui::TextEdit::multiline(text).desired_width(f32::INFINITY).min_size(egui::vec2(wide, 0.0)).desired_rows(rows).frame(egui::Frame::NONE).text_color(p.fg).font(egui::FontId::monospace(13.0));
+        if let Some(id) = id {
+            te = te.id(id);
+        }
         if !hint.is_empty() {
             te = te.hint_text(RichText::new(hint).color(p.fg3));
         }
@@ -4488,7 +4619,7 @@ mod tests {
             let raw = egui::RawInput { events, ..Default::default() };
             let mut out = ctx.run_ui(raw, |ui| {
                 let mut s = full.as_str();
-                editor(ui, &p, &mut s, true, true, &[], "").request_focus();
+                editor(ui, &p, &mut s, Some(egui::Id::NULL.with("test")), true, &[], "").request_focus();
             });
             out.textures_delta.clear();
             copied(&out.platform_output)
@@ -4532,6 +4663,24 @@ mod tests {
             assert_eq!(marked_job(text, &[0..3, 6..9, 40..50], c, c).text, text);
         }
         assert_eq!(marked_job("đa x đa", &[0..3, 6..9], c, egui::Color32::RED).sections.len(), 3);
+    }
+
+    #[test]
+    fn the_start_of_a_file_is_read() {
+        assert_eq!(text_head(b"abc", 10), ("abc".into(), 0, false));
+        assert_eq!(text_head(b"\xEF\xBB\xBFabc", 10), ("abc".into(), 0, true));
+        assert_eq!(text_head(b"a\xFFb\xFFc", 10), ("a\u{FFFD}b\u{FFFD}c".into(), 2, false));
+        // Cut: at the last whole line, or before a character that lost its end ("ộ" is 3 bytes).
+        assert_eq!(text_head(b"ab\ncd\nef", 7), ("ab\ncd\n".into(), 0, false));
+        assert_eq!(text_head("aaộ".as_bytes(), 4), ("aa".into(), 0, false));
+        assert_eq!(text_head("aaộb".as_bytes(), 5), ("aaộ".into(), 0, false));
+        // A line break near the start does not throw the long line after it away.
+        assert_eq!(text_head(b"a\nbbbbbbbb", 8), ("a\nbbbbbb".into(), 0, false));
+        let le = |s: &str| [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>();
+        assert_eq!(text_head(&le("Việt"), 100), ("Việt".into(), 0, false));
+        // 2 + 2 bytes and half of the emoji's pair.
+        assert_eq!(text_head(&le("a😀"), 6), ("a".into(), 0, false));
+        assert_eq!(text_head(&[0xFF, 0xFE, b'a', 0, b'b'], 100), ("a\u{FFFD}".into(), 1, false));
     }
 
     #[test]

@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8e, 0x1c);
 /// Inputs larger than this (bytes) are analysed on a worker thread.
 const BIG: usize = 256 * 1024;
+/// The most of a file read into the input, which stays editable up to this size.
+const MAX_OPEN: usize = 1 << 20;
 /// The marked-up preview shows at most this many chars.
 const PREVIEW_CHARS: usize = 20_000;
 /// The lookup shows at most this many chars one by one.
@@ -2734,6 +2736,9 @@ pub struct State {
     view_h: f32,
     /// The text before the last clean or "use output", for undo.
     undo: Option<String>,
+    /// What to know about the text just opened from a file (bytes that were not text, a part left
+    /// out), while the input is still that text (its generation).
+    file_note: Option<(u64, String)>,
     clean_cache: Option<(u64, CleanOpts, Arc<(String, usize)>)>,
     vn_cache: Option<(u64, VnOut, bool, Arc<String>)>,
     lookup: String,
@@ -2799,6 +2804,7 @@ impl Default for State {
             scroll_y: 0.0,
             view_h: 0.0,
             undo: None,
+            file_note: None,
             clean_cache: None,
             vn_cache: None,
             lookup,
@@ -2852,6 +2858,43 @@ impl State {
         self.set_input(u);
     }
 
+    /// Puts the text file at `path` in the input, exactly as it is: with its byte order mark and
+    /// its CR characters, which may be what one is looking for.
+    fn open_file(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let f = match crate::tb_text::read_text_head(path, MAX_OPEN) {
+            Ok(f) => f,
+            Err(e) => return kit::toast(ctx, kit::Kind::Error, e),
+        };
+        let name = f.name;
+        // A stray NUL is worth finding; many are a binary file (or UTF-16 without its mark).
+        if f.text.bytes().filter(|&b| b == 0).count() * 20 > f.text.len() {
+            return kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp {name} không phải văn bản")));
+        }
+        let old = std::mem::take(&mut self.input);
+        if !old.is_empty() {
+            self.undo = Some(old);
+        }
+        self.set_input(if f.bom { format!("\u{FEFF}{}", f.text) } else { f.text });
+        let mut notes = Vec::new();
+        if f.bad > 0 {
+            notes.push(tf(format!("{} chỗ trong tệp không giải mã được nên hiện là � (U+FFFD): ký tự này không có sẵn trong tệp.", f.bad)));
+        }
+        if let Some(size) = f.cut {
+            notes.push(tf(format!("Tệp lớn ({:.1} MB): chỉ nạp và soi 1 MB đầu.", size as f64 / 1_048_576.0)));
+        }
+        self.file_note = (!notes.is_empty()).then(|| (self.gen, notes.join("\n")));
+        if self.o.tab == Tab::Lookup {
+            self.o.tab = Tab::Chars;
+        }
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {name}")));
+    }
+
+    fn pick_file(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().set_title(t("Mở tệp văn bản")).pick_file() {
+            self.open_file(ctx, &path);
+        }
+    }
+
     fn busy(&self) -> bool {
         self.an_gen != self.gen && self.job.running()
     }
@@ -2894,6 +2937,10 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         show_load_problems(&ctx);
+        let page = ui.available_rect_before_wrap();
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O))) {
+            self.pick_file(&ctx);
+        }
         self.refresh(&ctx);
 
         let bar = kit::toolbar_frame(p).show(ui, |ui| {
@@ -2912,12 +2959,15 @@ impl State {
                     // Icons only when the labels do not fit: the last button dropped to a row of
                     // its own, and the page jumped when it came and went.
                     let w = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
-                    let need = 13.0 + 8.0 + w(one("Ví dụ", "Example")) + 8.0 + 30.0 + 8.0 + w(t("Hoàn tác"));
+                    let need = 13.0 + 8.0 + 30.0 + 8.0 + w(one("Ví dụ", "Example")) + 8.0 + 30.0 + 8.0 + w(t("Hoàn tác"));
                     let compact = ui.available_size_before_wrap().x < need;
                     let label = |s: &'static str| if compact { "" } else { s };
                     // Not at the start of a second row, where it separates nothing.
                     if ui.available_size_before_wrap().x >= 21.0 + 30.0 {
                         kit::tb_sep(ui, p);
+                    }
+                    if kit::btn(ui, p, "folder", "").on_hover_text(t("Mở tệp văn bản (Ctrl+O, hoặc kéo thả)")).clicked() {
+                        self.pick_file(&ctx);
                     }
                     if kit::btn(ui, p, "note", label(one("Ví dụ", "Example"))).on_hover_text(t("Điền một đoạn mẫu có ký tự vô hình, NFD và chữ giả Latin")).clicked() {
                         // Nothing to undo when the box was empty (the button would bring back nothing).
@@ -2952,6 +3002,10 @@ impl State {
                 let input_h = input_height(lines, chars, ((ui.available_width() - 16.0) / 7.5).max(1.0) as usize, cap);
                 self.input_ui(ui, p, input_h);
                 ui.add_space(6.0);
+                if let Some((_, n)) = self.file_note.as_ref().filter(|n| n.0 == self.gen) {
+                    notice(ui, p, "info", n, AMBER);
+                    ui.add_space(6.0);
+                }
                 self.stats_ui(ui, p);
                 ui.add_space(8.0);
                 let pasted_big = self.busy() && self.an.as_ref().is_some_and(|a| a.chars.is_empty());
@@ -2975,6 +3029,10 @@ impl State {
             }
         });
 
+        if let Some(path) = crate::tb_text::dropped_text_file(ui, p, page, t("Thả tệp văn bản để soi từng ký tự")) {
+            self.open_file(&ctx, &path);
+        }
+
         // Debounced: each change restarts the clock; written once the options have been still.
         let now = std::time::Instant::now();
         if self.o != self.saved_o {
@@ -2996,9 +3054,17 @@ impl State {
         egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt("tb-uni-input").max_height(h).min_scrolled_height(h).show(ui, |ui| {
+                // Laying out many MB froze the page.
+                let id = egui::Id::NULL.with("tb-uni-input-edit");
+                if crate::tb_encode::take_big_paste(ui.ctx(), id, &mut self.input) {
+                    self.changed();
+                }
+                if crate::tb_encode::too_long_to_edit(&self.input) {
+                    return crate::tb_encode::long_text(ui, p, &self.input, h);
+                }
                 let r = ui.add(
                     egui::TextEdit::multiline(&mut self.input)
-                        .id_salt("tb-uni-input-edit")
+                        .id(id)
                         .font(egui::TextStyle::Monospace)
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
@@ -4972,6 +5038,27 @@ mod tests {
         s.input.clear();
         s.undo();
         assert_eq!((s.input.as_str(), s.undo.as_deref()), ("old", None));
+    }
+
+    #[test]
+    fn a_file_is_shown_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("devsuite-uni-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.conf");
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        s.set_input("typed".into());
+        s.o.tab = Tab::Lookup;
+        std::fs::write(&path, b"\xEF\xBB\xBFkey=1\r\n\xFF").unwrap();
+        s.open_file(&ctx, &path);
+        assert_eq!(s.input, "\u{FEFF}key=1\r\n\u{FFFD}");
+        assert!(s.o.tab == Tab::Chars && s.undo.as_deref() == Some("typed"));
+        // Said once a byte was replaced, until the text changes.
+        assert!(s.file_note.as_ref().is_some_and(|n| n.0 == s.gen));
+        std::fs::write(&path, [0u8; 40]).unwrap();
+        s.open_file(&ctx, &path);
+        assert!(s.input.starts_with('\u{FEFF}'));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

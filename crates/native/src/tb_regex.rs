@@ -1671,6 +1671,9 @@ enum LineShow {
 /// Lines kept for the line-by-line list.
 const MAX_LINES: usize = 20_000;
 
+/// The most of a file read into the test text: the editor lays all of it out on the UI thread.
+const MAX_OPEN: usize = 1 << 20;
+
 /// Tokens (or groups) drawn in the Explain tab; that list is not virtualised.
 const MAX_EXPLAIN: usize = 1_500;
 
@@ -1818,7 +1821,10 @@ pub struct State {
     /// (version, characters, lines) of the test text.
     counts: (u64, usize, usize),
     /// The test text before it was cleared or replaced (one step of undo).
-    text_undo: Option<String>,
+    /// (with whether it came from a file).
+    text_undo: Option<(String, bool)>,
+    /// The test text was opened from a file: it is then not kept with a saved pattern either.
+    text_file: bool,
     /// The coloured layouts of the test text and of the Replace output, kept while nothing they
     /// show changes: ((results version, selection, dark), wrap width, layout).
     /// The jobs, not the finished galleys: those point into the glyph atlas, which is rebuilt when
@@ -1887,6 +1893,10 @@ static LOAD_PROBLEMS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec:
 /// Loads `path` with [`crate::theme::load_or_keep`]; `keep` is set while the file must not be
 /// written. No copy is made in tests or screenshot runs.
 fn load_kept<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, keep: &std::sync::atomic::AtomicBool) -> T {
+    // A test starts empty, not from the user's patterns.
+    if cfg!(test) {
+        return T::default();
+    }
     let k = crate::theme::load_or_keep::<T>(path, !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
     keep.store(k.blocked, std::sync::atomic::Ordering::Relaxed);
     if let Some(m) = k.problem {
@@ -1984,6 +1994,7 @@ impl Default for State {
             hide_groups: false,
             counts: (u64::MAX, 0, 1),
             text_undo: None,
+            text_file: false,
             text_job: None,
             rep_job: None,
             case_job: None,
@@ -2421,6 +2432,7 @@ impl State {
         self.set_pattern(pat, fl);
         if self.text.trim().is_empty() {
             self.text = sample.to_string();
+            self.text_file = false;
         }
         self.keep_replaced(old, text);
     }
@@ -2576,6 +2588,54 @@ impl State {
         self.mark();
     }
 
+    /// Puts the text file at `path` in the test text; what was there can be brought back.
+    fn open_file(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let f = match crate::tb_text::read_text_head(path, MAX_OPEN) {
+            Ok(f) => f,
+            Err(e) => return kit::toast(ctx, kit::Kind::Error, e),
+        };
+        let name = f.name;
+        if f.text.contains('\0') {
+            return kit::toast(ctx, kit::Kind::Error, tf(format!("Tệp {name} không phải văn bản")));
+        }
+        // As a paste does: with CRLF a "$" would never match at the end of a line.
+        self.set_file_text(f.text.replace("\r\n", "\n"));
+        if let Some(size) = f.cut {
+            kit::toast(ctx, kit::Kind::Info, tf(format!("Đã mở {name}: tệp lớn ({:.1} MB) nên chỉ nạp 1 MB đầu", size as f64 / 1_048_576.0)));
+        } else if f.bad > 0 {
+            kit::toast(ctx, kit::Kind::Info, tf(format!("Đã mở {name}; một số byte không phải UTF-8 đã được thay bằng �")));
+        } else {
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã mở {name}")));
+        }
+    }
+
+    fn set_file_text(&mut self, s: String) {
+        let old = (std::mem::replace(&mut self.text, s), std::mem::replace(&mut self.text_file, true));
+        if !old.0.is_empty() {
+            self.text_undo = Some(old);
+        }
+        self.sel = None;
+        self.mark();
+    }
+
+    /// Brings back the test text kept for undo; the current one takes its place, so what was typed
+    /// since is not lost and a second click redoes.
+    fn undo_text(&mut self) {
+        let Some((s, file)) = self.text_undo.take() else { return };
+        let now = (std::mem::replace(&mut self.text, s), std::mem::replace(&mut self.text_file, file));
+        if !now.0.is_empty() {
+            self.text_undo = Some(now);
+        }
+        self.sel = None;
+        self.mark();
+    }
+
+    fn pick_file(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().set_title(t("Mở tệp văn bản")).pick_file() {
+            self.open_file(ctx, &path);
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         show_load_problems(&ctx);
@@ -2587,6 +2647,7 @@ impl State {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
 
+        let page = ui.available_rect_before_wrap();
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.set_width(ui.available_width());
@@ -2601,9 +2662,15 @@ impl State {
             ui.add_space(2.0);
             self.body(ui, p);
         });
+        if let Some(path) = crate::tb_text::dropped_text_file(ui, p, page, t("Thả tệp văn bản để dùng làm văn bản thử")) {
+            self.open_file(&ctx, &path);
+        }
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O))) {
+            self.pick_file(ctx);
+        }
         let (next, prev, flags) = ctx.input_mut(|i| {
             let prev = i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3);
             let next = i.consume_key(egui::Modifiers::NONE, egui::Key::F3);
@@ -2682,7 +2749,7 @@ impl State {
                         });
                         ui.add_space(6.0);
                     }
-                    ui.label(RichText::new(t("Phím tắt: F3 / Shift+F3 kết quả tiếp / trước; Alt+I, M, S, X, U bật tắt cờ.")).size(11.5).color(p.fg3));
+                    ui.label(RichText::new(t("Phím tắt: F3 / Shift+F3 kết quả tiếp / trước; Alt+I, M, S, X, U bật tắt cờ; Ctrl+O mở tệp làm văn bản thử.")).size(11.5).color(p.fg3));
                 });
             });
             match ins {
@@ -2768,7 +2835,8 @@ impl State {
                     }
                 });
             });
-            ui.label(RichText::new(t("Lưu cả cờ, chuỗi thay thế, ca kiểm thử và văn bản thử (20 KB đầu); trùng tên thì ghi đè.")).size(11.5).color(p.fg3));
+            let what = if self.text_file { t("Lưu cả cờ, chuỗi thay thế và ca kiểm thử, không lưu văn bản mở từ tệp; trùng tên thì ghi đè.") } else { t("Lưu cả cờ, chuỗi thay thế, ca kiểm thử và văn bản thử (20 KB đầu); trùng tên thì ghi đè.") };
+            ui.label(RichText::new(what).size(11.5).color(p.fg3));
             ui.add_space(6.0);
             if let Some((_, g)) = &self.saved_gone {
                 ui.horizontal(|ui| {
@@ -2800,7 +2868,14 @@ impl State {
             });
         });
         if save {
-            let sp = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone(), tests: self.cases.clone(), tests_whole: self.cases_whole, text: sample_of(&self.text) };
+            // A file's text (a log with tokens in it…) stays off the disk: the entry keeps its own.
+            let text = if self.text_file {
+                let name = if self.save_name.trim().is_empty() { default_name(&self.pattern) } else { self.save_name.trim().to_string() }.to_lowercase();
+                self.saved.patterns.iter().find(|x| x.name.to_lowercase() == name).map(|x| x.text.clone()).unwrap_or_default()
+            } else {
+                sample_of(&self.text)
+            };
+            let sp = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone(), tests: self.cases.clone(), tests_whole: self.cases_whole, text };
             let replaced = upsert(&mut self.saved.patterns, sp);
             self.save_name.clear();
             store_saved(&self.saved);
@@ -2815,6 +2890,7 @@ impl State {
             // Like the library: a text being worked on is never replaced.
             if self.text.trim().is_empty() && !sp.text.is_empty() {
                 self.text = sp.text;
+                self.text_file = false;
             }
             if !sp.tpl.is_empty() {
                 self.tpl = sp.tpl;
@@ -3235,10 +3311,15 @@ impl State {
         ui.horizontal(|ui| {
             ui.set_min_height(30.0);
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(13.0));
-            if !extra.is_empty() {
-                ui.label(RichText::new(extra).size(11.5).color(p.fg3));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add);
+            // The buttons first: the counts get what is left, and may be cut short.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                add(ui);
+                if !extra.is_empty() && ui.available_width() > 24.0 {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(extra).size(11.5).color(p.fg3)).truncate());
+                    });
+                }
+            });
         });
     }
 
@@ -3255,6 +3336,7 @@ impl State {
             let mut clear = false;
             let mut copy = false;
             let mut undo = false;
+            let mut open = false;
             let can_undo = self.text_undo.is_some();
             // The selected part of the test text (char range), for "insert as a literal".
             let text_sel = egui::TextEdit::load_state(ui.ctx(), wid("tbre-text")).and_then(|st| st.cursor.char_range()).map(|r| {
@@ -3272,6 +3354,9 @@ impl State {
                 }
                 if ui.add_enabled(n > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", t("Sao chép văn bản"))).clicked() {
                     copy = true;
+                }
+                if kit::icon_btn(ui, p, "folder", t("Mở tệp văn bản (Ctrl+O)")).clicked() {
+                    open = true;
                 }
                 let r = ui.add_enabled_ui(text_sel.is_some(), |ui| kit::icon_btn(ui, p, "regex", t("Chèn đoạn đang bôi đen vào mẫu, các ký tự đặc biệt đã được thoát")));
                 if r.inner.on_disabled_hover_text(t("Bôi đen một đoạn trong văn bản thử để chèn nó vào mẫu")).clicked() {
@@ -3291,16 +3376,15 @@ impl State {
                 }
             });
             if clear && !self.text.is_empty() {
-                self.text_undo = Some(std::mem::take(&mut self.text));
+                self.text_undo = Some((std::mem::take(&mut self.text), std::mem::take(&mut self.text_file)));
                 self.sel = None;
                 self.mark();
             }
             if undo {
-                if let Some(u) = self.text_undo.take() {
-                    self.text = u;
-                    self.sel = None;
-                    self.mark();
-                }
+                self.undo_text();
+            }
+            if open {
+                self.pick_file(ui.ctx());
             }
             if copy {
                 ui.ctx().copy_text(self.text.clone());
@@ -3453,7 +3537,7 @@ impl State {
             ui.label(RichText::new(t("Mỗi kết quả một dòng theo chuỗi thay thế (để trống = cả kết quả); phần còn lại của văn bản bị bỏ.")).size(11.5).color(p.fg3));
         }
         if let (true, false, Some(r)) = (apply, cut, &rep) {
-            self.text_undo = Some(std::mem::replace(&mut self.text, r.0.clone()));
+            self.text_undo = Some((std::mem::replace(&mut self.text, r.0.clone()), self.text_file));
             self.sel = None;
             self.mark();
             let msg = if self.list_out { tf(format!("Văn bản thử giờ là danh sách {} kết quả", r.2)) } else { tf(format!("Đã thay {} chỗ trong văn bản thử", r.2)) };
@@ -5341,6 +5425,20 @@ mod tests {
         assert_eq!((s.work.pattern.as_str(), s.work.flags.as_str(), s.work.tpl.as_str(), s.mode.as_str()), ("a+", "i", "$0", "split"));
         assert!(!serde_json::to_string(&s).unwrap().contains("SECRET"));
         assert_eq!(s.clone().clean(), s);
+    }
+
+    #[test]
+    fn a_file_in_the_test_text_can_be_undone_and_is_not_kept() {
+        let mut s = super::State::default();
+        s.text = "typed".into();
+        s.set_file_text("SECRET log".into());
+        assert!(s.text_file);
+        assert!(!serde_json::to_string(&s.session_now()).unwrap().contains("SECRET"));
+        s.undo_text();
+        assert_eq!((s.text.as_str(), s.text_file), ("typed", false));
+        // Again: forward, and the text is still known to be a file's.
+        s.undo_text();
+        assert_eq!((s.text.as_str(), s.text_file), ("SECRET log", true));
     }
 
     #[test]
