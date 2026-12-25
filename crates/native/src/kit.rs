@@ -798,7 +798,7 @@ pub fn loading(ui: &mut egui::Ui, p: &Palette, text: &str) {
 
 /// Shows a toast in the bottom-right corner for a few seconds (errors stay longer).
 pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
-    let text = text.into();
+    let text = crate::i18n::os_text(text.into());
     log(ctx, kind, text.clone());
     ctx.data_mut(|d| {
         push_toast(d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id()), Toast { kind, text, born: clock() });

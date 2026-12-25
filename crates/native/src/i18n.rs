@@ -27,9 +27,36 @@ pub fn t(s: &'static str) -> &'static str {
 /// Translates a formatted text (matched against the templates).
 pub fn tf(s: String) -> String {
     if !english() {
-        return s;
+        return os_vi(s);
     }
     english_of(s)
+}
+
+/// The messages of Windows for the usual file errors, which Rust gives in the language of
+/// Windows, in Vietnamese; the "(os error N)" behind them stays, to look them up.
+const OS_VI: &[(&str, &str)] = &[
+    ("The system cannot find the file specified. (os error 2)", "Không tìm thấy tệp (os error 2)"),
+    ("The system cannot find the path specified. (os error 3)", "Không tìm thấy đường dẫn (os error 3)"),
+    ("Access is denied. (os error 5)", "Không có quyền truy cập (os error 5)"),
+    ("The process cannot access the file because it is being used by another process. (os error 32)", "Tệp đang được chương trình khác dùng (os error 32)"),
+    ("There is not enough space on the disk. (os error 112)", "Ổ đĩa đã đầy (os error 112)"),
+    ("The directory name is invalid. (os error 267)", "Đây không phải thư mục (os error 267)"),
+];
+
+fn os_vi(mut s: String) -> String {
+    if s.contains("(os error ") {
+        for (en, vi) in OS_VI {
+            if s.contains(en) {
+                s = s.replace(en, vi);
+            }
+        }
+    }
+    s
+}
+
+/// A message to show as it is, but for the errors of Windows in it (Vietnamese UI).
+pub fn os_text(s: String) -> String {
+    if english() { s } else { os_vi(s) }
 }
 
 /// Nouns that follow a count in the English texts.
@@ -9246,6 +9273,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hồ sơ màu (ICC) của ảnh không giữ được ở định dạng này: màu có thể khác ảnh gốc.", "This format cannot keep the image's colour profile (ICC): colours may differ from the original."),
             ("BMP, GIF và ICO không giữ hồ sơ màu (ICC): ảnh Display P3 hoặc Adobe RGB sẽ lệch màu.", "BMP, GIF and ICO do not keep the colour profile (ICC): Display P3 and Adobe RGB images will look different."),
             ("Đang xử lý, chưa sao chép được: thử lại khi xong", "Still processing, nothing copied: try again when it is done"),
+            ("Không đọc được thư mục", "Can't read the folder"),
         ])
     })
 }
@@ -9516,6 +9544,12 @@ mod tests {
         assert_eq!(english_of("12 kết quả trong 3 file (đã giới hạn)".into()), "12 results in 3 files (limit reached)");
         assert_eq!(english_of("Rebase main lên topic? Các commit của main sẽ được viết lại.".into()), "Rebase main onto topic? The commits of main will be rewritten.");
         assert_eq!(english_of("SSH connection lost".into()), "SSH connection lost");
+    }
+
+    #[test]
+    fn file_errors_of_windows_are_vietnamese() {
+        assert_eq!(os_vi("x.txt: The system cannot find the file specified. (os error 2)".into()), "x.txt: Không tìm thấy tệp (os error 2)");
+        assert_eq!(os_vi("refused (os error 10061)".into()), "refused (os error 10061)");
     }
 
     #[test]

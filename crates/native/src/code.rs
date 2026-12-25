@@ -987,6 +987,8 @@ pub struct Code {
     expanded: HashSet<PathBuf>,
     /// Folders read so far. Shared: the tree is walked every frame, and copying thousands of names is slow.
     dirs: HashMap<PathBuf, Arc<Vec<Arc<Entry>>>>,
+    /// Folders of `dirs` that could not be read, and why: they are not empty folders.
+    dir_errs: HashMap<PathBuf, String>,
     sel: Option<PathBuf>,
     docs: Vec<Doc>,
     active: Option<u64>,
@@ -2418,6 +2420,7 @@ impl Code {
             root: None,
             expanded: HashSet::new(),
             dirs: HashMap::new(),
+            dir_errs: HashMap::new(),
             sel: None,
             docs: vec![],
             active: None,
@@ -2703,7 +2706,12 @@ impl Code {
         if let Some(v) = self.dirs.get(dir) {
             return v.clone();
         }
-        let mut v: Vec<Arc<Entry>> = std::fs::read_dir(dir)
+        let read = std::fs::read_dir(dir);
+        match &read {
+            Ok(_) => self.dir_errs.remove(dir),
+            Err(e) => self.dir_errs.insert(dir.to_path_buf(), e.to_string()),
+        };
+        let mut v: Vec<Arc<Entry>> = read
             .map(|rd| {
                 rd.flatten()
                     // Git's own data, not the project's (VS Code hides it too).
@@ -4991,7 +4999,13 @@ impl Code {
                 }
             }
         });
-        if rows.is_empty() {
+        if let Some(why) = self.dir_errs.get(&root).cloned() {
+            side_empty(ui, p, "folder", crate::i18n::t("Không đọc được thư mục"), &crate::i18n::tf(why), |ui| {
+                if crate::kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked() {
+                    self.refresh_tree();
+                }
+            });
+        } else if rows.is_empty() {
             side_empty(ui, p, "folder", crate::i18n::t("Thư mục trống"), "", |ui| {
                 if crate::kit::btn(ui, p, "new-file", crate::i18n::t("File mới…")).clicked() {
                     self.modal = Some(Modal::Create { dir: root.clone(), is_dir: false, name: String::new() });
