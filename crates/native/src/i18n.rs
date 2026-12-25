@@ -9223,6 +9223,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bản gốc giữ nguyên chỗ cũ", "The originals stay where they are"),
             ("Không sao chép được “{}”: chỉ nhận file và thư mục còn trên máy.", "Cannot copy “{}”: only files and folders that are still on this PC."),
             ("Đã dừng trước khi tìm thấy gì.", "Stopped before anything was found."),
+            ("Có mã \\uD800–\\uDFFF đứng lẻ (nửa ký tự): kết quả thay nó bằng ký tự “\u{fffd}”.", "It has a lone \\uD800–\\uDFFF escape (half a character): the result has “\u{fffd}” in its place."),
+            ("Bấm Hoàn tác để lấy lại bản cũ.", "Use Undo to get the old text back."),
+            ("Bấm để tới chỗ đó.", "Click to go there."),
+            ("Còn việc đang chạy hoặc thay đổi chưa lưu; đóng sẽ mất. Mở khoá để xem.", "Work is still running or changes are not saved; closing loses them. Unlock to see them."),
+            ("Có hẹn giờ đã hết trong lúc DevSuite bị khoá hoặc thu nhỏ: xem trong Thông báo", "A timer ended while DevSuite was locked or minimised: see Notifications"),
+            ("Có hẹn giờ đã hết. Mở khoá để xem.", "A timer ended. Unlock to see it."),
+            ("Đóng DevSuite?", "Close DevSuite?"),
+            ("Đóng bây giờ sẽ dừng việc đang chạy và bỏ thay đổi chưa lưu ở đây:", "Closing now stops the running work and drops the unsaved changes here:"),
+            ("Đóng luôn", "Close anyway"),
+            ("Ở lại", "Stay"),
         ])
     })
 }
