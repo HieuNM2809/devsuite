@@ -1966,16 +1966,7 @@ impl State {
                             r.scroll_to_me(None);
                         }
                         // Enter goes to the next field, and copies from the last one.
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if k + 1 == n {
-                                copy = true;
-                            } else {
-                                // The next field is drawn later in this pass: seeing the same Enter it
-                                // would give the focus away again.
-                                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                                ui.memory_mut(|m| m.request_focus(field_id(k + 1)));
-                            }
-                        }
+                        copy |= enter_moves_on(ui, &r, (k + 1 < n).then(|| field_id(k + 1)));
                         ui.end_row();
                     }
                 });
@@ -2142,6 +2133,19 @@ fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool, dot:
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Enter in the field `r` goes to the field `next`. Returns true when there is none: the form is done.
+fn enter_moves_on(ui: &egui::Ui, r: &egui::Response, next: Option<egui::Id>) -> bool {
+    if !r.lost_focus() || !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        return false;
+    }
+    let Some(next) = next else { return true };
+    // The next field is drawn later in this pass: seeing the same Enter it would give the focus
+    // away again.
+    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    ui.memory_mut(|m| m.request_focus(next));
+    false
+}
+
 /// The "Yêu thích" chip. Returns whether it was clicked.
 fn star_chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool) -> bool {
     chip(ui, p, text, count, on, None).on_hover_text(t("Chỉ hiện đoạn mã đã gắn sao")).clicked()
@@ -2264,6 +2268,35 @@ mod tests {
         assert_eq!(remember_key(1, &ph("base")), remember_key(2, &ph("base")));
         assert_ne!(remember_key(1, &ph("1")), remember_key(2, &ph("1")));
         assert_eq!(remember_key(7, &ph("1")), "7:1");
+    }
+
+    #[test]
+    fn enter_walks_the_fill_fields_and_ends_at_the_last() {
+        let ctx = egui::Context::default();
+        let ids = [egui::Id::NULL.with("f0"), egui::Id::NULL.with("f1")];
+        let mut vals = [String::new(), String::new()];
+        let mut frame = |events: Vec<egui::Event>, focus: bool| {
+            let mut done = false;
+            let raw = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                for k in 0..2 {
+                    let r = ui.add(egui::TextEdit::singleline(&mut vals[k]).id(ids[k]));
+                    if focus && k == 0 {
+                        r.request_focus();
+                    }
+                    done |= enter_moves_on(ui, &r, ids.get(k + 1).copied());
+                }
+            });
+            out.textures_delta.clear();
+            (done, ctx.memory(|m| m.focused()))
+        };
+        let enter = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        frame(vec![], true);
+        assert_eq!(frame(vec![egui::Event::Text("a".into())], false), (false, Some(ids[0])));
+        assert_eq!(frame(enter(), false), (false, Some(ids[1])));
+        assert_eq!(frame(vec![egui::Event::Text("b".into())], false), (false, Some(ids[1])));
+        assert!(frame(enter(), false).0, "Enter in the last field copies");
+        assert_eq!(vals, ["a", "b"]);
     }
 
     #[test]
