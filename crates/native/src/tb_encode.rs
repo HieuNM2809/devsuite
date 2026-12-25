@@ -178,12 +178,16 @@ fn saved_path() -> PathBuf {
 }
 
 fn load_opts() -> Opts {
+    // A test starts from the defaults, not from the user's settings.
+    if cfg!(test) {
+        return Opts::default();
+    }
     std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str::<Opts>(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
 fn save_opts(o: &Opts) {
-    // A screenshot run never writes the user's settings.
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+    // A screenshot run or a test never writes the user's settings.
+    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
         return;
     }
     if let Ok(t) = serde_json::to_string(o) {
@@ -1998,6 +2002,8 @@ pub struct State {
     /// The JWT secret: kept in memory only, never saved.
     jwt_secret: String,
     show_jwt_secret: bool,
+    /// The verdict on the token's signature, and the key it was checked with.
+    sig: Option<(Vec<u8>, SigCheck)>,
     /// The preview of decoded bytes that are an image: texture, size in pixels, kind.
     img: Option<Result<(egui::TextureHandle, [usize; 2], &'static str), String>>,
     /// The parts of the URL in the input (URL mode).
@@ -2045,6 +2051,7 @@ impl Default for State {
             mac_expected: String::new(),
             jwt_secret: demo("DEVSUITE_NATIVE_ENC_KEY"),
             show_jwt_secret: false,
+            sig: None,
             img: None,
             url: None,
             note: None,
@@ -2240,6 +2247,11 @@ impl State {
         self.note = None;
         match o.mode {
             m if m.is_codec() => {
+                if self.file_mode() && self.file.as_ref().is_some_and(|f| f.bytes.is_none()) {
+                    // Still being read: the result of the text typed before is not the file's.
+                    self.out = Out::Empty;
+                    return;
+                }
                 let file_bytes = if self.file_mode() { self.file.as_ref().and_then(|f| f.bytes.clone()) } else { None };
                 if file_bytes.is_none() && self.input.is_empty() {
                     self.out = Out::Empty;
@@ -2283,7 +2295,16 @@ impl State {
                     self.url = url_parts(&self.input).or_else(|| if let Out::Text(t) = &self.out { url_parts(t) } else { None });
                 }
             }
-            Mode::Jwt => self.jwt = if self.input.trim().is_empty() { None } else { Some(jwt_decode(&self.input)) },
+            Mode::Jwt => {
+                self.sig = None;
+                self.jwt = if self.input.trim().is_empty() {
+                    None
+                } else if too_long_to_edit(&self.input) {
+                    Some(Err(tf(format!("Token quá dài ({}): chỉ đọc được token tối đa 1 MB.", human_size(self.input.len() as u64)))))
+                } else {
+                    Some(jwt_decode(&self.input))
+                };
+            }
             Mode::Hash => {
                 if !o.hash_file {
                     self.hashes = Some(Ok(hash_all(apply_eol(&self.input, o.eol).as_bytes())));
@@ -2453,10 +2474,11 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
-        let (copy_key, open_key) = ctx.input_mut(|i| {
+        let (copy_key, open_key, save_key) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)),
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O)),
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S)),
             )
         });
         if copy_key {
@@ -2546,6 +2568,14 @@ impl State {
         }
         if self.dirty {
             self.refresh();
+        }
+        // The modes with a "Save file" button; the others have nothing to put in a file.
+        if save_key && self.o.mode.is_codec() {
+            if self.decoded.is_some() || matches!(self.out, Out::Text(_)) {
+                self.save_decoded(&ctx);
+            } else {
+                kit::toast(&ctx, kit::Kind::Info, t("Không có gì để lưu"));
+            }
         }
 
         egui::Frame::new().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
@@ -2944,7 +2974,7 @@ impl State {
                 if can_hex && kit::btn(ui, p, "copy", t("Chép hex")).on_hover_text("Ctrl+Shift+C").clicked() {
                     copy_hex = true;
                 }
-                if can_save && kit::btn(ui, p, "save", t("Lưu tệp…")).clicked() {
+                if can_save && kit::btn(ui, p, "save", t("Lưu tệp…")).on_hover_text("Ctrl+S").clicked() {
                     save = true;
                 }
                 if text.is_some() && can_swap && kit::btn(ui, p, "swap", "").on_hover_text(t("Đổi chỗ: đưa kết quả lên đầu vào và đảo chiều")).clicked() {
@@ -3089,7 +3119,9 @@ impl State {
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 30.0).max(80.0);
             let hint = if self.o.jwt_key_b64 { t("Khoá bí mật dạng Base64…") } else { t("Khoá bí mật dùng để ký token…") };
-            ui.add(egui::TextEdit::singleline(&mut self.jwt_secret).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_jwt_secret).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint));
+            let id = egui::Id::NULL.with("tb-enc-jwt-secret");
+            refuse_big_paste(ui.ctx(), id, &self.jwt_secret);
+            ui.add(egui::TextEdit::singleline(&mut self.jwt_secret).id(id).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_jwt_secret).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint));
             if kit::icon_btn_on(ui, p, "eye", if self.show_jwt_secret { t("Ẩn khoá") } else { t("Hiện khoá") }, self.show_jwt_secret).clicked() {
                 self.show_jwt_secret = !self.show_jwt_secret;
             }
@@ -3107,7 +3139,9 @@ impl State {
             let header_pane = |ui: &mut egui::Ui, text: &mut String| {
                 Self::pane(ui, p, "Header", "", 190.0, |_| {}, |ui, bh| {
                     egui::ScrollArea::vertical().id_salt("tb-enc-jwt-bh").max_height(bh).show(ui, |ui| {
-                        ui.add(egui::TextEdit::multiline(text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
+                        let id = egui::Id::NULL.with("tb-enc-jwt-bh-edit");
+                        refuse_big_paste(ui.ctx(), id, text);
+                        ui.add(egui::TextEdit::multiline(text).id(id).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
                     });
                 });
             };
@@ -3131,7 +3165,9 @@ impl State {
                     },
                     |ui, bh| {
                         egui::ScrollArea::vertical().id_salt("tb-enc-jwt-bp").max_height(bh).show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
+                            let id = egui::Id::NULL.with("tb-enc-jwt-bp-edit");
+                            refuse_big_paste(ui.ctx(), id, text);
+                            ui.add(egui::TextEdit::multiline(text).id(id).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
                         });
                     },
                 );
@@ -3258,7 +3294,8 @@ impl State {
                             self.dirty = true;
                         }
                         if too_long_to_edit(&self.input) {
-                            return long_text(ui, p, &self.input, bh);
+                            // Refused below the pane.
+                            return long_head(ui, &self.input, bh);
                         }
                         if ui.add(egui::TextEdit::multiline(&mut self.input).id(id).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(t("Dán JWT (eyJhbGciOi…), có thể kèm \"Bearer \"…")).layouter(&mut lay)).changed() {
                             self.dirty = true;
@@ -3381,12 +3418,18 @@ impl State {
             }
             self.jwt_secret_field(ui, p);
             ui.add_space(4.0);
+            // Checked once per token and key, not on every frame: the token can be 1 MB.
             let key = self.jwt_secret_bytes();
-            match key.map(|k| jwt_verify(&self.input, &k)) {
+            if let Ok(k) = &key {
+                if self.sig.as_ref().is_none_or(|s| s.0 != *k) {
+                    self.sig = Some((k.clone(), jwt_verify(&self.input, k)));
+                }
+            }
+            match key.map(|_| self.sig.as_ref().map_or(&SigCheck::NoSecret, |s| &s.1)) {
                 Err(e) => notice(ui, p, "alert", &e, kit::RED),
                 Ok(SigCheck::Valid) => notice(ui, p, "ok", &tf(format!("Chữ ký {alg} hợp lệ với khoá này")), kit::GREEN),
                 Ok(SigCheck::Invalid) => notice(ui, p, "alert", t("Chữ ký không khớp: sai khoá, hoặc token đã bị sửa"), kit::RED),
-                Ok(SigCheck::Malformed(e)) => notice(ui, p, "alert", &e, kit::RED),
+                Ok(SigCheck::Malformed(e)) => notice(ui, p, "alert", e, kit::RED),
                 Ok(SigCheck::NoSecret | SigCheck::Unsupported(_)) => {
                     ui.label(RichText::new(t("Nhập khoá bí mật để kiểm tra chữ ký.")).size(12.0).color(p.fg3));
                 }
@@ -3512,7 +3555,9 @@ impl State {
                 ui.label(RichText::new(t("Khoá bí mật")).color(p.fg2));
                 let hint = if self.o.hmac_key_b64 { t("Khoá bí mật dạng Base64…") } else if self.o.hmac_key_hex { t("Khoá dạng hex, ví dụ 0b0b0b…") } else { t("Khoá dạng văn bản") };
                 let w = (ui.available_width() - 30.0).max(80.0);
-                if ui.add(egui::TextEdit::singleline(&mut self.key).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_key).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint)).changed() {
+                let id = egui::Id::NULL.with("tb-enc-hmac-key");
+                refuse_big_paste(ui.ctx(), id, &self.key);
+                if ui.add(egui::TextEdit::singleline(&mut self.key).id(id).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).password(!self.show_key).desired_width(w).min_size(egui::vec2(0.0, 30.0)).hint_text(hint)).changed() {
                     self.dirty = true;
                 }
                 if kit::icon_btn_on(ui, p, "eye", if self.show_key { t("Ẩn khoá") } else { t("Hiện khoá") }, self.show_key).clicked() {
@@ -3669,6 +3714,7 @@ fn shortcuts_card(ui: &mut egui::Ui, p: &Palette) {
         for (k, d) in [
             ("Ctrl+Shift+C", t("Sao chép kết quả chính")),
             ("Ctrl+O", t("Mở tệp: dữ liệu (Base64 / Hex mã hoá, Hash) hoặc văn bản (các chế độ khác)")),
+            ("Ctrl+S", t("Lưu kết quả ra tệp")),
             ("sha384-…", t("Dán giá trị SRI vào ô so sánh để kiểm tra")),
             (t("Kéo thả"), t("Thả một tệp vào cửa sổ để dùng làm đầu vào")),
         ] {
@@ -3867,8 +3913,44 @@ pub(crate) fn take_big_paste(ctx: &egui::Context, id: egui::Id, text: &mut Strin
 pub(crate) fn long_text(ui: &mut egui::Ui, p: &Palette, text: &str, h: f32) {
     let size = human_size(text.len() as u64);
     ui.label(RichText::new(tf(format!("Văn bản dài ({}): chỉ hiện phần đầu và không sửa được ở đây; toàn bộ vẫn được dùng.", size))).size(11.5).color(kit::warn_text(p)));
+    long_head(ui, text, h);
+}
+
+/// The start of a long text, read only.
+fn long_head(ui: &mut egui::Ui, text: &str, h: f32) {
     let mut ro = head_of(text, LONG_HEAD);
     ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, h)));
+}
+
+/// The most a key, or the header or payload of a token to sign, may hold: it is read and signed
+/// again on every frame.
+const SMALL_MAX: usize = 64 * 1024;
+
+/// Whether `pasted` bytes in place of `selected` characters make a text of `len` bytes too long.
+fn over_small(len: usize, selected: usize, pasted: usize) -> bool {
+    len.saturating_sub(selected).saturating_add(pasted) > SMALL_MAX
+}
+
+/// Drops a paste that would make `text`, in the focused editor `id`, longer than `SMALL_MAX`, and
+/// says so.
+fn refuse_big_paste(ctx: &egui::Context, id: egui::Id, text: &str) {
+    if !ctx.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    let sel = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()).map_or(0, |r| {
+        let [a, b] = r.sorted_cursors();
+        b.index.0.saturating_sub(a.index.0)
+    });
+    let refused = ctx.input_mut(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::Paste(s) if over_small(text.len(), sel, s.len())))?;
+        match i.events.remove(at) {
+            egui::Event::Paste(s) => Some(s.len()),
+            _ => None,
+        }
+    });
+    if let Some(n) = refused {
+        kit::toast(ctx, kit::Kind::Error, tf(format!("Nội dung dán quá dài ({}): ô này nhận tối đa 64 KB", human_size(n as u64))));
+    }
 }
 
 /// A token with header, payload and signature in three colours, as jwt.io shows it. The text is
@@ -3878,7 +3960,8 @@ fn jwt_job(tok: &str, p: &Palette, bg: Color32, font: egui::FontId, wrap: f32) -
     job.wrap.max_width = wrap;
     job.wrap.break_anywhere = true;
     let colors = [kit::RED, p.accent, kit::GREEN].map(|c| crate::theme::readable(c, bg, p.fg, 4.5));
-    for (i, part) in tok.split('.').enumerate() {
+    // The rest in one piece: a text full of dots would be a hundred thousand colours to lay out.
+    for (i, part) in tok.splitn(4, '.').enumerate() {
         if i > 0 {
             job.append(".", 0.0, egui::TextFormat::simple(font.clone(), p.fg2));
         }
@@ -4719,6 +4802,35 @@ mod tests {
         assert_eq!(utf16_text(b""), None);
         // Pasted while encoding, it is offered for decoding.
         assert_eq!(suggest(Mode::Base64, Dir::Encode, &b64_encode(&le("Get-Process"), false, true)), Some((Mode::Base64, Dir::Decode)));
+    }
+
+    #[test]
+    fn a_huge_token_is_refused_not_read() {
+        let mut s = State::default();
+        s.o.mode = Mode::Jwt;
+        s.input = format!("{}.e30.x", "A".repeat(EDIT_MAX));
+        s.refresh_result();
+        assert!(matches!(&s.jwt, Some(Err(e)) if e.contains("1 MB")));
+        s.input = SAMPLE.into();
+        s.refresh_result();
+        assert!(matches!(&s.jwt, Some(Ok(_))));
+        // A key or a payload: up to the limit, counting what the paste replaces.
+        assert!(!over_small(0, 0, SMALL_MAX));
+        assert!(over_small(1, 0, SMALL_MAX));
+        assert!(!over_small(SMALL_MAX, SMALL_MAX, SMALL_MAX));
+    }
+
+    #[test]
+    fn a_file_being_read_shows_no_result() {
+        let mut s = State::default();
+        (s.o.mode, s.o.dir) = (Mode::Base64, Dir::Encode);
+        s.input = "typed".into();
+        s.file = Some(FileSrc { path: PathBuf::new(), name: "a.bin".into(), size: 3, bytes: None });
+        s.refresh_result();
+        assert!(matches!(s.out, Out::Empty));
+        s.file.as_mut().unwrap().bytes = Some(Arc::new(b"abc".to_vec()));
+        s.refresh_result();
+        assert!(matches!(&s.out, Out::Text(t) if t.trim_end() == "YWJj" || t.starts_with("data:")));
     }
 
     #[test]
