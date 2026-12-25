@@ -376,6 +376,9 @@ pub struct Api {
     /// Tabs (uid) written into the workspace by a save Relay has not confirmed: they get their
     /// unsaved mark back when it fails (an edit shown as saved was gone after a restart).
     writing: Vec<u64>,
+    /// Those of them that were in Relay already, as Relay still has them (uid, request): the
+    /// workspace here holds the edits before Relay does.
+    before: Vec<(u64, Value)>,
     /// The save on its way carries edits of the environment editor.
     env_writing: bool,
     /// "Save" in the close question: these tabs close when the save has worked.
@@ -519,6 +522,7 @@ impl Api {
             save_quiet: false,
             save_msg: None,
             writing: vec![],
+            before: vec![],
             env_writing: false,
             close_saved: vec![],
             save_retry: false,
@@ -633,7 +637,7 @@ impl Api {
         }
         self.keep.checked = Some(now);
         let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
+        let mut keep = tabs_to_keep(&self.tabs, self.active, cols, &self.before);
         if let Some(a) = keep["tabs"].as_array_mut() {
             a.extend(self.keep.waiting.iter().cloned());
         }
@@ -719,6 +723,7 @@ impl Api {
                     }
                 }
                 self.writing.clear();
+                self.before.clear();
                 self.env_writing = false;
                 let close: Vec<u64> = std::mem::take(&mut self.close_saved).into_iter().filter(|u| self.tabs.iter().any(|t| t.uid == *u && !t.dirty)).collect();
                 self.close_tabs(&close);
@@ -971,6 +976,7 @@ impl Api {
         }
         match &t.id {
             Some(id) => {
+                note_before(&mut self.before, t.uid, state["collections"].as_array().and_then(|c| find_node(c, id)));
                 if !replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
                     // Deleted elsewhere: it is a new request now, so Save can ask where to put it
                     // (it used to stop here, with no way to save the edits).
@@ -1120,6 +1126,7 @@ impl Api {
                     }
                 }
                 (Some(id), true) => {
+                    note_before(&mut self.before, t.uid, state["collections"].as_array().and_then(|c| find_node(c, id)));
                     if replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
                         t.dirty = false;
                         wrote = true;
@@ -5805,7 +5812,8 @@ fn mark_edited(hidden: &mut Value, plain: &Value, saved: Option<&Value>) {
                 if s.contains(crate::apix::MASK) {
                     let (p, b) = (row_text(plain), row_text(back));
                     if p.contains(MASK_EDITED) || !same_text(&p, &b) {
-                        *s = s.replace(crate::apix::MASK, MASK_EDITED);
+                        // One already marked is not marked twice.
+                        *s = s.replace(MASK_EDITED, crate::apix::MASK).replace(crate::apix::MASK, MASK_EDITED);
                     }
                 }
             }
@@ -5983,11 +5991,20 @@ fn refill_masked(req: &mut Value, saved: &Value) {
     walk(req, &masked, saved);
 }
 
+/// Remembers a request as Relay has it before a save puts the edited one in its place here; saved
+/// again before Relay confirmed, the first one stays.
+fn note_before(before: &mut Vec<(u64, Value)>, uid: u64, node: Option<&Value>) {
+    if let (Some(n), false) = (node, before.iter().any(|b| b.0 == uid)) {
+        before.push((uid, n.clone()));
+    }
+}
+
 /// The open tabs as written to native-api-tabs.json: a saved request without edits as its id
 /// only; edits and new requests whole, secrets masked. A very big one keeps its id alone.
 /// `cols`: the workspace's collections (None: not loaded), to tell a secret edited here from the
-/// saved one: both would be written as "••••", and the old one came back in its place.
-fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
+/// saved one: both would be written as "••••", and the old one came back in its place. After a
+/// save that failed `before` has the request as it still is in Relay.
+fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>, before: &[(u64, Value)]) -> Value {
     const MAX: usize = 512 * 1024;
     let mut out = vec![];
     let mut on = 0;
@@ -5999,7 +6016,8 @@ fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
         if t.dirty || t.id.is_none() {
             let (mut req, _) = crate::apix::redact_entry(&t.req, None);
             if let Some(id) = t.id.as_deref() {
-                mark_edited(&mut req, &t.req, cols.and_then(|c| find_node(c, id)));
+                let there = before.iter().find(|b| b.0 == t.uid).map(|b| &b.1);
+                mark_edited(&mut req, &t.req, there.or_else(|| cols.and_then(|c| find_node(c, id))));
             }
             if req.to_string().len() <= MAX {
                 e["req"] = req;
@@ -9556,7 +9574,7 @@ mod pass13_tests {
         let empty = Tab::new(None, blank_request("x"));
         let mut gone = Tab::new(Some("zz".into()), json!({ "id": "zz", "url": "https://h/z" }));
         gone.dirty = true;
-        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols));
+        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols), &[]);
         assert_eq!(kept["tabs"].as_array().unwrap().len(), 3, "an untouched empty tab is not kept");
         assert!(!kept.to_string().contains("s3cret"));
         assert_eq!(kept["tabs"][0], json!({ "id": "b" }));
@@ -9591,7 +9609,7 @@ mod pass13_tests {
             let mut t = Tab::new(Some("a".into()), saved.clone());
             change(&mut t.req);
             t.dirty = true;
-            let kept = tabs_to_keep(&[t], 0, cols);
+            let kept = tabs_to_keep(&[t], 0, cols, &[]);
             tabs_from_kept(&kept, &[saved.clone()]).0.remove(0).1
         };
         // Only the page changed: everything comes back, ready to save.
@@ -9608,6 +9626,28 @@ mod pass13_tests {
         // Without the workspace there is nothing to compare with.
         let blind = keep(&|r| r["auth"]["bearer"]["token"] = json!("B"), None);
         assert_eq!(blind["auth"]["bearer"]["token"], MASK_EDITED);
+    }
+
+    #[test]
+    fn a_failed_save_does_not_pass_for_the_saved_secret() {
+        let old = json!({ "type": "request", "id": "a", "url": "https://h/a", "auth": { "type": "bearer", "bearer": { "token": "A" } } });
+        let mut t = Tab::new(Some("a".into()), old.clone());
+        t.req["auth"]["bearer"]["token"] = json!("B");
+        t.dirty = true;
+        // The workspace here has B already, Relay still A.
+        let here = [t.req.clone()];
+        let mut before = vec![];
+        note_before(&mut before, t.uid, Some(&old));
+        note_before(&mut before, t.uid, Some(&here[0]));
+        assert_eq!(before, vec![(t.uid, old.clone())]);
+        let kept = tabs_to_keep(&[t], 0, Some(&here), &before);
+        assert_eq!(kept["tabs"][0]["req"]["auth"]["bearer"]["token"], MASK_EDITED);
+        assert_eq!(tabs_from_kept(&kept, &[old]).0[0].1["auth"]["bearer"]["token"], MASK_EDITED);
+        // Marked once, however many restarts it goes through.
+        let mut hidden = json!({ "note": MASK_EDITED });
+        let plain = hidden.clone();
+        mark_edited(&mut hidden, &plain, None);
+        assert_eq!(hidden, plain);
     }
 
     #[test]
