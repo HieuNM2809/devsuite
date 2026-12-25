@@ -111,6 +111,8 @@ struct Opts {
     hex_sep: bool,
     hex_upper: bool,
     hash_upper: bool,
+    /// Hashes shown as Base64 of their bytes (wins over `hash_upper`).
+    hash_b64: bool,
     hash_file: bool,
     hmac_key_hex: bool,
     /// The HMAC key is typed as Base64 (wins over `hmac_key_hex`).
@@ -152,6 +154,7 @@ impl Default for Opts {
             hex_sep: false,
             hex_upper: false,
             hash_upper: false,
+            hash_b64: false,
             hash_file: false,
             hmac_key_hex: false,
             hmac_key_b64: false,
@@ -1142,7 +1145,17 @@ pub fn sri(algo: usize, hex: &str) -> Option<String> {
     Some(format!("{name}-{}", b64_encode(&hex_decode(hex).ok()?, false, true)))
 }
 
-/// Every hash as an "ALGO: hex" line, under the file's name when there is one: the block a
+/// A hash (lower-case hex) as the page shows it: hex, upper-case hex, or Base64 of its bytes as in
+/// Content-MD5 and x-amz-checksum-*.
+pub fn hash_form(hex: &str, upper: bool, b64: bool) -> String {
+    match hex_decode(hex) {
+        Ok(b) if b64 => b64_encode(&b, false, true),
+        _ if upper && !b64 => hex.to_uppercase(),
+        _ => hex.to_string(),
+    }
+}
+
+/// Every hash as an "ALGO: value" line, under the file's name when there is one: the block a
 /// release note or a ticket wants.
 pub fn hashes_text(hs: &Hashes, upper: bool, name: Option<&str>) -> String {
     let mut lines: Vec<String> = name.filter(|n| !n.is_empty()).map(str::to_string).into_iter().collect();
@@ -1606,6 +1619,9 @@ pub fn rel(diff: i64) -> String {
         (60..=3599, false) => tf(format!("{} phút trước", a / 60)),
         (3600..=86399, true) => tf(format!("sau {} giờ", a / 3600)),
         (3600..=86399, false) => tf(format!("{} giờ trước", a / 3600)),
+        // Days up to two years ("exp in 90 days" is what one checks), then years: "3263 days ago" says little.
+        (63_072_000.., true) => tf(format!("sau {} năm", a / 31_536_000)),
+        (63_072_000.., false) => tf(format!("{} năm trước", a / 31_536_000)),
         (_, true) => tf(format!("sau {} ngày", a / 86400)),
         (_, false) => tf(format!("{} ngày trước", a / 86400)),
     }
@@ -1851,6 +1867,18 @@ pub fn text_from_file(b: &[u8]) -> Result<String, String> {
             std::str::from_utf8(b).map(str::to_string).map_err(|e| tf(format!("Tệp không phải văn bản UTF-8 (byte lỗi ở vị trí {}): dùng Base64 / Hex mã hoá cho tệp nhị phân", e.valid_up_to() + 1)))
         }
     }
+}
+
+/// Writes a file through a temp file beside it and a rename: a full disk or a crash must not leave
+/// half of it over the one being replaced. (`theme::write_atomic` takes text only.)
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let res = std::fs::write(&tmp, bytes).and_then(|()| crate::theme::replace_file(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 // ---------- background jobs ----------
@@ -2372,7 +2400,7 @@ impl State {
                     Cmp::Match(i) => i,
                     _ => 2,
                 };
-                if self.o.hash_upper { hs[i].to_uppercase() } else { hs[i].clone() }
+                hash_form(&hs[i], self.o.hash_upper, self.o.hash_b64)
             }),
             _ => if let Out::Text(s) = &self.out { Some(s.clone()) } else { self.binary_hex() },
         }
@@ -2431,11 +2459,26 @@ impl State {
                         (Mode::Hash, "Hash"),
                         (Mode::Hmac, "HMAC"),
                     ];
-                    if kit::seg(ui, p, &mut m, &items) {
-                        self.set_mode(m);
-                    }
-                    ui.add_space(6.0);
-                    kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| shortcuts_card(ui, p));
+                    // Split view: two rows. One row shrank to "Bas…" twice and "HM…".
+                    let labels = items.map(|(_, l)| l);
+                    let tight = seg_w(ui, &labels) - 12.0 * items.len() as f32;
+                    let two = ui.available_width() < tight + 36.0;
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let (first, second) = items.split_at(if two { 5 } else { items.len() });
+                        let mut picked = false;
+                        if two {
+                            picked |= kit::seg(ui, p, &mut m, first);
+                        }
+                        ui.horizontal(|ui| {
+                            picked |= kit::seg(ui, p, &mut m, if two { second } else { first });
+                            ui.add_space(6.0);
+                            kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| shortcuts_card(ui, p));
+                        });
+                        if picked {
+                            self.set_mode(m);
+                        }
+                    });
                 });
             });
             ui.add_space(4.0);
@@ -2498,7 +2541,8 @@ impl State {
                 let wraps = [t("Không"), "64 · PEM", "76 · MIME"];
                 group(ui, label_w(ui, t("Xuống dòng:"), 13.0) + 8.0 + seg_w(ui, &wraps));
                 ui.add_enabled_ui(plain, |ui| {
-                    ui.spacing_mut().interact_size.y = 30.0;
+                    // As tall as the other groups: at 30 px it sat 1 px lower and made the toolbar 2 px higher.
+                    ui.spacing_mut().interact_size.y = 28.0;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(t("Xuống dòng:")).color(p.fg2));
                         kit::seg(ui, p, &mut o.b64_wrap, &[(0, wraps[0]), (64, wraps[1]), (76, wraps[2])]);
@@ -2568,8 +2612,12 @@ impl State {
             Mode::Hash => {
                 let before = o.hash_file;
                 kit::seg(ui, p, &mut o.hash_file, &[(false, t("Văn bản")), (true, t("Tệp"))]);
-                group(ui, check_w(ui, t("Chữ hoa")));
-                ui.checkbox(&mut o.hash_upper, t("Chữ hoa"));
+                let mut form = if o.hash_b64 { 2u8 } else { o.hash_upper as u8 };
+                group(ui, seg_w(ui, &["hex", "HEX", "Base64"]));
+                if kit::seg(ui, p, &mut form, &[(0, "hex"), (1, "HEX"), (2, "Base64")]) {
+                    o.hash_upper = form == 1;
+                    o.hash_b64 = form == 2;
+                }
                 if !o.hash_file {
                     eol_ui(ui, p, &mut o.eol);
                 }
@@ -2648,7 +2696,7 @@ impl State {
         let full_h = ui.available_height();
         // A URL in the input gets its parts below the panes.
         let parts = if self.o.mode == Mode::Url { self.url.clone() } else { None };
-        let h = if parts.is_some() { (full_h * 0.5).max(200.0) } else { full_h };
+        let h = if parts.is_some() { (full_h * 0.36).clamp(170.0, 340.0) } else { full_h };
         let wide = w >= 720.0;
         if let Some(u) = parts {
             if wide {
@@ -2662,9 +2710,10 @@ impl State {
                 egui::ScrollArea::vertical().id_salt("tb-enc-url").show(ui, |ui| url_parts_ui(ui, p, &u));
             } else {
                 egui::ScrollArea::vertical().id_salt("tb-enc-narrow").show(ui, |ui| {
-                    self.input_pane(ui, p, ctx, 200.0);
+                    // Low panes: at 200 px the parts began below a 600 px window, unseen.
+                    self.input_pane(ui, p, ctx, 150.0);
                     ui.add_space(10.0);
-                    self.output_pane(ui, p, ctx, 200.0);
+                    self.output_pane(ui, p, ctx, 150.0);
                     ui.add_space(10.0);
                     url_parts_ui(ui, p, &u);
                 });
@@ -2697,6 +2746,7 @@ impl State {
         let mut pick = false;
         let mut pick_text = false;
         let text_busy = self.text_job.is_some();
+        let has_input = !self.input.is_empty() || self.file.is_some();
         let mut clear = false;
         Self::pane(
             ui,
@@ -2705,9 +2755,7 @@ impl State {
             &info,
             h,
             |ui| {
-                if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá đầu vào")).clicked() {
-                    clear = true;
-                }
+                clear = clear_btn(ui, p, has_input);
                 if file_mode && kit::btn(ui, p, "folder", t("Mở tệp…")).on_hover_text("Ctrl+O").clicked() {
                     pick = true;
                 }
@@ -2729,8 +2777,10 @@ impl State {
                         (Mode::Unicode, Dir::Decode) => t("Dán chuỗi có \\u00e9 \\u{1f600} …"),
                         _ => t("Gõ hoặc dán văn bản…"),
                     };
+                    let any = self.o.dir == Dir::Decode && self.o.mode != Mode::Html;
+                    let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| mono_galley(ui, buf.as_str(), wrap, any);
                     egui::ScrollArea::vertical().id_salt("tb-enc-in").max_height(bh).show(ui, |ui| {
-                        let r = ui.add(egui::TextEdit::multiline(&mut self.input).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(hint));
+                        let r = ui.add(egui::TextEdit::multiline(&mut self.input).layouter(&mut lay).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(hint));
                         if r.changed() {
                             self.dirty = true;
                         }
@@ -2815,6 +2865,7 @@ impl State {
         let can_hex = self.binary_hex_ready();
         // Hex of the bytes is another view of them, not something to encode back.
         let can_swap = !self.hex_view();
+        let encoded = self.hex_view() || (self.o.dir == Dir::Encode && self.o.mode != Mode::Html);
         let mut copy_hex = false;
         let note = self.note.clone();
         // Borrowed, not cloned: the result can be tens of MB and this runs every frame.
@@ -2895,9 +2946,11 @@ impl State {
                         ui.label(RichText::new(t("Kết quả dài: chỉ hiện một phần, nút Sao chép lấy toàn bộ.")).size(11.5).color(kit::warn_text(p)));
                     }
                     let bh = left(ui);
+                    let any = encoded;
+                    let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| mono_galley(ui, buf.as_str(), wrap, any);
                     egui::ScrollArea::vertical().id_salt("tb-enc-out").max_height(bh).show(ui, |ui| {
                         let mut ro = shown;
-                        ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
+                        ui.add(egui::TextEdit::multiline(&mut ro).layouter(&mut lay).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)));
                     });
                 }
                 Out::Bytes(msg) if matches!(self.img, Some(Ok(_))) => {
@@ -2968,7 +3021,7 @@ impl State {
             _ => return,
         };
         if let Some(path) = rfd::FileDialog::new().set_title(title).set_file_name(name).save_file() {
-            match std::fs::write(&path, bytes) {
+            match write_file(&path, bytes) {
                 Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
                 Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được tệp: {e}"))),
             }
@@ -3073,7 +3126,7 @@ impl State {
                     ui.set_min_height(30.0);
                     ui.label(RichText::new(t("Khoá bí mật")).family(crate::theme::semibold()).size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        kit::seg(ui, p, &mut self.o.jwt_key_b64, &[(true, "Base64"), (false, t("Văn bản"))]);
+                        kit::seg(ui, p, &mut self.o.jwt_key_b64, &[(false, t("Văn bản")), (true, "Base64")]);
                     });
                 });
                 self.jwt_secret_field(ui, p);
@@ -3133,6 +3186,7 @@ impl State {
         egui::ScrollArea::vertical().id_salt("tb-enc-jwt").show(ui, |ui| {
             let info = self.in_info.clone();
             let mut clear = false;
+            let has_input = !self.input.is_empty();
             let (text_busy, mut pick_text) = (self.text_job.is_some(), false);
             Self::pane(
                 ui,
@@ -3141,9 +3195,7 @@ impl State {
                 &info,
                 150.0,
                 |ui| {
-                    if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá đầu vào")).clicked() {
-                        clear = true;
-                    }
+                    clear = clear_btn(ui, p, has_input);
                     if text_file_btn(ui, p, text_busy) {
                         pick_text = true;
                     }
@@ -3222,9 +3274,22 @@ impl State {
                     ui.add_space(10.0);
                     self.jwt_verify_ui(ui, p, &v.alg);
                     ui.add_space(10.0);
-                    json_box(ui, p, "Header", &v.header, "tb-enc-jwt-h");
-                    ui.add_space(10.0);
-                    json_box(ui, p, "Payload", &v.payload, "tb-enc-jwt-p");
+                    if ui.available_width() >= 900.0 {
+                        // Side by side, equally tall unless the payload is a long one.
+                        let rows = v.payload.lines().count().max(v.header.lines().count()).min(16);
+                        let col = (ui.available_width() - 10.0) / 2.0;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            // Top-down: in the row's own layout the body would go beside the title.
+                            let down = egui::Layout::top_down(egui::Align::Min);
+                            ui.allocate_ui_with_layout(egui::vec2(col, 0.0), down, |ui| json_box(ui, p, "Header", &v.header, "tb-enc-jwt-h", rows));
+                            ui.allocate_ui_with_layout(egui::vec2(col, 0.0), down, |ui| json_box(ui, p, "Payload", &v.payload, "tb-enc-jwt-p", rows));
+                        });
+                    } else {
+                        json_box(ui, p, "Header", &v.header, "tb-enc-jwt-h", 1);
+                        ui.add_space(10.0);
+                        json_box(ui, p, "Payload", &v.payload, "tb-enc-jwt-p", 1);
+                    }
                     ui.add_space(8.0);
                     let sig = if v.sig_len == 0 { t("Không có chữ ký").to_string() } else { tf(format!("Chữ ký: {} byte", v.sig_len)) };
                     ui.label(RichText::new(sig).size(12.0).color(p.fg3));
@@ -3235,18 +3300,25 @@ impl State {
 
     /// The signature check of a decoded JWT: a secret field and the verdict.
     fn jwt_verify_ui(&mut self, ui: &mut egui::Ui, p: &Palette, alg: &str) {
+        let hmac_alg = matches!(alg, "HS256" | "HS384" | "HS512");
         egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
                 ui.label(RichText::new(t("Kiểm tra chữ ký")).family(crate::theme::semibold()).size(13.0));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    kit::seg(ui, p, &mut self.o.jwt_key_b64, &[(true, "Base64"), (false, t("Văn bản"))]);
-                });
+                // How the key is typed: only where there is a key field.
+                if hmac_alg {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        kit::seg(ui, p, &mut self.o.jwt_key_b64, &[(false, t("Văn bản")), (true, "Base64")]);
+                    });
+                }
             });
-            let hmac_alg = matches!(alg, "HS256" | "HS384" | "HS512");
             if alg.eq_ignore_ascii_case("none") {
                 ui.label(RichText::new(t("Token không ký (alg none): không có chữ ký để kiểm tra.")).size(12.0).color(p.fg3));
+                return;
+            }
+            if alg.is_empty() {
+                ui.label(RichText::new(t("Header không ghi alg: không biết token được ký bằng gì.")).size(12.0).color(p.fg3));
                 return;
             }
             if !hmac_alg {
@@ -3270,40 +3342,37 @@ impl State {
     }
 
     fn hash_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let text_h = short_pane(ui);
+        // No file, nothing to compare: the field stood right under the empty state's button.
+        if self.o.hash_file && self.file.is_none() && self.hash_job.is_none() {
+            let mut pick = false;
+            kit::empty_state(ui, p, "file", t("Chưa chọn tệp"), t("Chọn hoặc kéo thả một tệp: tính hash ngay trên máy, tệp lớn có thanh tiến độ."), |ui| {
+                pick = ui.add(kit::primary(t("Chọn tệp…"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Ctrl+O").clicked();
+            });
+            if pick {
+                self.pick_file(ctx);
+            }
+            return;
+        }
         egui::ScrollArea::vertical().id_salt("tb-enc-hash").show(ui, |ui| {
             if self.o.hash_file {
-                if self.file.is_some() || self.hash_job.is_some() {
-                    self.file_card(ui, p, 60.0);
-                    ui.add_space(4.0);
-                    if kit::btn(ui, p, "folder", t("Chọn tệp khác…")).clicked() {
-                        self.pick_file(ctx);
-                    }
-                } else {
-                    let mut pick = false;
-                    ui.allocate_ui(egui::vec2(ui.available_width(), 220.0), |ui| {
-                        kit::empty_state(ui, p, "file", t("Chưa chọn tệp"), t("Chọn hoặc kéo thả một tệp: tính hash ngay trên máy, tệp lớn có thanh tiến độ."), |ui| {
-                            if ui.add(kit::primary(t("Chọn tệp…"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
-                                pick = true;
-                            }
-                        });
-                    });
-                    if pick {
-                        self.pick_file(ctx);
-                    }
+                self.file_card(ui, p, 60.0);
+                ui.add_space(4.0);
+                if kit::btn(ui, p, "folder", t("Chọn tệp khác…")).on_hover_text("Ctrl+O").clicked() {
+                    self.pick_file(ctx);
                 }
             } else {
                 let info = self.in_info.clone();
                 let mut clear = false;
+                let has_input = !self.input.is_empty();
                 Self::pane(
                     ui,
                     p,
                     t("Văn bản (UTF-8)"),
                     &info,
-                    170.0,
+                    text_h,
                     |ui| {
-                        if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá đầu vào")).clicked() {
-                            clear = true;
-                        }
+                        clear = clear_btn(ui, p, has_input);
                     },
                     |ui, bh| {
                         egui::ScrollArea::vertical().id_salt("tb-enc-hash-in").max_height(bh).show(ui, |ui| {
@@ -3347,7 +3416,8 @@ impl State {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if kit::btn(ui, p, "copy", t("Sao chép tất cả")).on_hover_text(t("Mỗi thuật toán một dòng, kèm tên tệp nếu có. Ctrl+Shift+C chỉ chép SHA-256, hoặc hash đang khớp.")).clicked() {
                                 let name = if self.o.hash_file { self.file.as_ref().map(|f| f.name.as_str()) } else { None };
-                                ctx.copy_text(hashes_text(&hs, self.o.hash_upper, name));
+                                let shown = std::array::from_fn(|i| hash_form(&hs[i], self.o.hash_upper, self.o.hash_b64));
+                                ctx.copy_text(hashes_text(&shown, false, name));
                                 kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép"));
                             }
                         });
@@ -3355,7 +3425,7 @@ impl State {
                     ui.add_space(4.0);
                     let col = result_col(ui, ALGOS.iter().copied().chain(["SRI (sha384)"]));
                     for (i, h) in hs.iter().enumerate() {
-                        let v = if self.o.hash_upper { h.to_uppercase() } else { h.clone() };
+                        let v = hash_form(h, self.o.hash_upper, self.o.hash_b64);
                         result_row(ui, p, ALGOS[i], col, &v, cmp == Cmp::Match(i), ctx);
                     }
                     // The value for a <script integrity="…"> attribute.
@@ -3373,6 +3443,7 @@ impl State {
     }
 
     fn hmac_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let text_h = short_pane(ui);
         let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical().id_salt("tb-enc-hmac").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -3391,17 +3462,16 @@ impl State {
             ui.add_space(8.0);
             let info = self.in_info.clone();
             let mut clear = false;
+            let has_input = !self.input.is_empty();
             let (text_busy, mut pick_text) = (self.text_job.is_some(), false);
             Self::pane(
                 ui,
                 p,
                 t("Thông điệp (UTF-8)"),
                 &info,
-                170.0,
+                text_h,
                 |ui| {
-                    if kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá đầu vào")).clicked() {
-                        clear = true;
-                    }
+                    clear = clear_btn(ui, p, has_input);
                     if text_file_btn(ui, p, text_busy) {
                         pick_text = true;
                     }
@@ -3425,7 +3495,22 @@ impl State {
                 Some(Ok(mac)) => {
                     let mac = mac.clone();
                     let name = self.o.hmac_algo.name();
+                    // Over the results, as in Hash: the verdict stays in place whatever their height.
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
+                        ui.label(RichText::new(t("So với MAC mong đợi")).color(p.fg2));
+                        ui.add(egui::TextEdit::singleline(&mut self.mac_expected).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán MAC dạng hex hoặc Base64…")));
+                    });
+                    ui.add_space(8.0);
                     let ok = mac_matches(&self.mac_expected, &mac);
+                    match ok {
+                        Some(true) => notice(ui, p, "ok", t("Khớp với MAC đã tính"), kit::GREEN),
+                        Some(false) => notice(ui, p, "alert", t("Không khớp: sai khoá, sai thông điệp hoặc sai thuật toán"), kit::RED),
+                        None => {}
+                    }
+                    if ok.is_some() {
+                        ui.add_space(8.0);
+                    }
                     if self.key.is_empty() {
                         // A MAC is shown before a key is typed: say under what.
                         ui.label(RichText::new(t("Chưa nhập khoá: kết quả dưới đây dùng khoá rỗng.")).size(12.0).color(kit::warn_text(p)));
@@ -3435,23 +3520,17 @@ impl State {
                     result_row(ui, p, &format!("HMAC-{name} (hex)"), col, &hex_encode(&mac, false, false), ok == Some(true), &ctx);
                     result_row(ui, p, &format!("HMAC-{name} (Base64)"), col, &b64_encode(&mac, false, true), false, &ctx);
                     result_row(ui, p, &format!("HMAC-{name} (Base64URL)"), col, &b64_encode(&mac, true, false), false, &ctx);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(30.0);
-                        ui.label(RichText::new(t("So với MAC mong đợi")).color(p.fg2));
-                        ui.add(egui::TextEdit::singleline(&mut self.mac_expected).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(ui.available_width()).min_size(egui::vec2(0.0, 30.0)).hint_text(t("Dán MAC dạng hex hoặc Base64…")));
-                    });
-                    match ok {
-                        Some(true) => notice(ui, p, "ok", t("Khớp với MAC đã tính"), kit::GREEN),
-                        Some(false) => notice(ui, p, "alert", t("Không khớp: sai khoá, sai thông điệp hoặc sai thuật toán"), kit::RED),
-                        None => {}
-                    }
                 }
                 Some(Err(e)) => notice(ui, p, "alert", e, kit::RED),
                 None => {}
             }
         });
     }
+}
+
+/// The height of the text pane over the hashes: lower in a small window, so the results show too.
+fn short_pane(ui: &egui::Ui) -> f32 {
+    (ui.available_height() * 0.26).clamp(112.0, 170.0)
 }
 
 /// Starts the next group of controls in the wrapping options row: a wider gap after the group
@@ -3491,6 +3570,11 @@ fn check_w(ui: &egui::Ui, text: &str) -> f32 {
 fn hint(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
     group(ui, label_w(ui, text, 12.0));
     ui.label(RichText::new(text).size(12.0).color(p.fg3))
+}
+
+/// The button that empties the input, off while there is nothing in it; true when clicked.
+fn clear_btn(ui: &mut egui::Ui, p: &Palette, on: bool) -> bool {
+    ui.add_enabled_ui(on, |ui| kit::btn(ui, p, "trash", "")).inner.on_hover_text(t("Xoá đầu vào")).on_disabled_hover_text(t("Đầu vào đang trống")).clicked()
 }
 
 /// The "open a text file into the input" button of a pane header; true when clicked.
@@ -3653,6 +3737,16 @@ fn notice(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, color: Color32
     });
 }
 
+/// Monospace text for the panes. Encoded text (`anywhere`) fills each line: broken after its '+',
+/// '/' and '-' as prose is, Base64 came out as a ragged column.
+fn mono_galley(ui: &egui::Ui, text: &str, wrap: f32, anywhere: bool) -> Arc<egui::Galley> {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, wrap);
+    job.wrap.break_anywhere = anywhere;
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
 /// A token with header, payload and signature in three colours, as jwt.io shows it. The text is
 /// kept to the byte, so an editor can use it as its layout.
 fn jwt_job(tok: &str, p: &Palette, bg: Color32, font: egui::FontId, wrap: f32) -> egui::text::LayoutJob {
@@ -3723,8 +3817,8 @@ fn result_row(ui: &mut egui::Ui, p: &Palette, label: &str, col: f32, value: &str
     ui.add_space(6.0);
 }
 
-/// A read-only JSON block with a title and a copy button.
-fn json_box(ui: &mut egui::Ui, p: &Palette, title: &str, json: &str, id: &str) {
+/// A read-only JSON block with a title and a copy button, at least `rows` lines tall.
+fn json_box(ui: &mut egui::Ui, p: &Palette, title: &str, json: &str, id: &str, rows: usize) {
     let ctx = ui.ctx().clone();
     egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -3742,7 +3836,7 @@ fn json_box(ui: &mut egui::Ui, p: &Palette, title: &str, json: &str, id: &str) {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
                 let mut ro = json;
-                ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_rows(1).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_rows(rows).desired_width(f32::INFINITY));
             });
         });
     });
@@ -4363,6 +4457,22 @@ mod tests {
         assert!(!o.jwt_key_b64);
         let back: Opts = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
         assert_eq!(back, o);
+    }
+
+    #[test]
+    fn hash_forms() {
+        // Content-MD5 of nothing, a value seen in many S3 logs.
+        let h = "d41d8cd98f00b204e9800998ecf8427e";
+        assert_eq!(hash_form(h, false, false), h);
+        assert_eq!(hash_form(h, true, false), h.to_uppercase());
+        assert_eq!(hash_form(h, true, true), "1B2M2Y8AsgTpgAmY7PhCfg==");
+    }
+
+    #[test]
+    fn far_times_in_years() {
+        assert_eq!(rel(-3263 * 86400), "8 năm trước");
+        assert_eq!(rel(729 * 86400), "sau 729 ngày");
+        assert_eq!(rel(730 * 86400), "sau 2 năm");
     }
 
     #[test]
