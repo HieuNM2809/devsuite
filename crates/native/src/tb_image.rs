@@ -337,6 +337,12 @@ pub fn resize_img(img: &DynamicImage, w: u32, h: u32, filter: FilterType) -> Dyn
     if float || !img.color().has_alpha() {
         return img.resize_exact(w, h, filter);
     }
+    // Most screenshots are RGBA but opaque: seen without a 16-bit copy (twice the memory).
+    if let DynamicImage::ImageRgba8(b) = img {
+        if b.pixels().all(|c| c[3] == u8::MAX) {
+            return img.resize_exact(w, h, filter);
+        }
+    }
     let deep = matches!(img.color(), image::ColorType::La16 | image::ColorType::Rgba16);
     let mut px = img.to_rgba16();
     if px.pixels().all(|c| c[3] == u16::MAX) {
@@ -375,6 +381,10 @@ pub fn apply_op(img: &DynamicImage, op: Op) -> DynamicImage {
         Op::Rot180 => img.rotate180(),
         Op::FlipH => img.fliph(),
         Op::FlipV => img.flipv(),
+        // The usual ones without a second copy of a big photo.
+        Op::Orient(Orientation::Rotate90) => img.rotate90(),
+        Op::Orient(Orientation::Rotate180) => img.rotate180(),
+        Op::Orient(Orientation::Rotate270) => img.rotate270(),
         Op::Orient(o) => {
             let mut i = img.clone();
             i.apply_orientation(o);
@@ -467,6 +477,12 @@ pub fn encode_ico(img: &DynamicImage, sizes: &[u32]) -> Result<Vec<u8>, String> 
     let mut out = Vec::new();
     image::codecs::ico::IcoEncoder::new(&mut out).encode_images(&frames).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Why a picture of `w`×`h` is not made (resize, SVG), if it is not: running out of memory ends the
+/// whole app, and a file that big could not be opened here again.
+pub fn too_big_to_make(w: u32, h: u32) -> Option<String> {
+    (w as u64 * h as u64 > DECODE_MEM / 4).then(|| tf(format!("Ảnh {} × {} px quá lớn để tạo: cần hơn {} bộ nhớ", w, h, human_size(DECODE_MEM))))
 }
 
 /// Encodes the image. `quality` is JPEG's 1..=100; `ico` the ICO sizes.
@@ -726,6 +742,9 @@ pub fn rasterise_svg(data: &[u8], w: u32, h: u32, bg: Option<[u8; 4]>) -> Result
     let (w, h) = if w == 0 || h == 0 { fit_within((nw.ceil().min(1e6) as u32).max(1), (nh.ceil().min(1e6) as u32).max(1), SVG_AUTO_MAX) } else { (w, h) };
     if w > MAX_DIM || h > MAX_DIM {
         return Err(tf(format!("Kích thước quá lớn (tối đa {MAX_DIM} px)")));
+    }
+    if let Some(e) = too_big_to_make(w, h) {
+        return Err(e);
     }
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).ok_or_else(|| t("Không tạo được ảnh").to_string())?;
     if let Some([r, g, b, a]) = bg {
@@ -1107,10 +1126,11 @@ enum Msg {
     Qr(Option<String>),
 }
 
-/// The texture of an image, scaled down past the GPU limit.
+/// The texture of an image, scaled down past the GPU limit (`thumbnail`: `resize` would need a
+/// float copy of gigabytes for the pictures that get here).
 fn display_image(img: &DynamicImage) -> egui::ColorImage {
     let (w, h) = img.dimensions();
-    let rgba = if w.max(h) > MAX_TEX { img.resize(MAX_TEX, MAX_TEX, FilterType::Triangle).to_rgba8() } else { img.to_rgba8() };
+    let rgba = if w.max(h) > MAX_TEX { img.thumbnail(MAX_TEX, MAX_TEX).to_rgba8() } else { img.to_rgba8() };
     egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
 }
 
@@ -1676,6 +1696,12 @@ impl State {
         let Some(doc) = &self.doc else { return false };
         let img = doc.img.clone();
         self.spawn(ctx, t("Đang xử lý…"), move || {
+            if let Some(e) = match op {
+                Op::Resize(w, h, _) => too_big_to_make(w, h),
+                _ => None,
+            } {
+                return Msg::Edited(Err(e), true);
+            }
             let out = apply_op(&img, op);
             let color = display_image(&out);
             let proxy = adjust_proxy(&out);
@@ -1875,6 +1901,8 @@ impl State {
                     doc.edited = !Arc::ptr_eq(&doc.img, &doc.original);
                     doc.dirty = true;
                     self.qr = None;
+                    // Its key holds the image's address, which a freed image can hand on.
+                    self.estimate = None;
                     if !doc.edited {
                         doc.tex = doc.tex0.clone();
                     } else if doc.tex.id() == doc.tex0.id() {
@@ -2158,14 +2186,15 @@ impl State {
     /// Pasted text: a data URI, SVG markup or a path to an image.
     fn paste_text(&mut self, ctx: &egui::Context, s: String) {
         let s = s.trim().trim_matches('"').to_string();
-        if uri_inside(&s).starts_with("data:") {
-            self.decode_uri(ctx, s);
-        } else if s.starts_with("<svg") || (s.starts_with("<?xml") && s.contains("<svg")) {
+        // SVG first: its own text may hold a data URI (an embedded picture).
+        if looks_like_svg(s.as_bytes(), "") || (s.starts_with("<?xml") && s.contains("<svg")) {
             self.svg_text = s;
             self.tab = Tab::Svg;
             self.svg_w = 0;
             self.svg_h = 0;
             self.render_svg(ctx);
+        } else if uri_inside(&s).starts_with("data:") {
+            self.decode_uri(ctx, s);
         } else if !s.contains('\n') && Path::new(&s).is_file() {
             self.open_path(ctx, PathBuf::from(s));
         }
@@ -2855,13 +2884,15 @@ impl State {
             num(ui, "X", &mut x, 0..=w - 1);
             num(ui, "Y", &mut y, 0..=h - 1);
         });
+        // Moved against the right or bottom side the crop shrinks, and keeps its ratio.
+        let cut = cw > w - x || ch > h - y;
         cw = cw.clamp(1, w - x);
         ch = ch.clamp(1, h - y);
         ui.horizontal_wrapped(|ui| {
             let wide = num(ui, "W", &mut cw, 1..=w - x);
             let tall = num(ui, "H", &mut ch, 1..=h - y);
-            if let Some(k) = self.crop_ratio.filter(|_| wide || tall) {
-                (x, y, cw, ch) = crop_with_ratio(CropEdges { r: wide, b: !wide, ..Default::default() }, (x, y, cw, ch), k, w, h);
+            if let Some(k) = self.crop_ratio.filter(|_| wide || tall || cut) {
+                (x, y, cw, ch) = crop_with_ratio(CropEdges { r: !tall, b: tall, ..Default::default() }, (x, y, cw, ch), k, w, h);
             }
         });
         self.crop = (x, y, cw, ch);
@@ -3556,6 +3587,7 @@ impl State {
 
     fn overwrite_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(path) = self.confirm_over.clone() else { return };
+        let (gif, exif) = self.doc.as_ref().map_or((false, false), |d| (d.info.gif, !d.info.meta.is_empty()));
         let mut answer = None;
         egui::Modal::new(egui::Id::NULL.with("tb-image-overwrite"))
             .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
@@ -3566,6 +3598,13 @@ impl State {
                 ui.label(RichText::new(path.display().to_string()).size(12.0).color(p.fg2));
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("Ảnh gốc sẽ bị thay bằng ảnh đã sửa. Không thể hoàn tác.")).color(p.fg2));
+                // What the original has and the new file will not.
+                if gif {
+                    ui.label(RichText::new(t("Nếu GIF gốc là ảnh động, chỉ khung hình đầu được giữ.")).color(p.fg2));
+                }
+                if exif {
+                    ui.label(RichText::new(t("Ảnh lưu lại bằng công cụ này không giữ EXIF.")).color(p.fg2));
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if kit::danger_btn(ui, p, "save", t("Ghi đè")).clicked() {
@@ -4339,6 +4378,16 @@ mod pass10_tests {
             assert!(c[0] >= 250 && c[1] == 0 && c[2] == 0, "{c:?}");
         }
         assert_eq!(resize_img(&img, 3, 3, FilterType::Triangle).color(), image::ColorType::Rgba8);
+    }
+
+    #[test]
+    fn pictures_too_big_to_make_are_refused() {
+        // 512 MB is 134,217,728 pixels of 4 bytes: 16384 × 8192 exactly.
+        assert!(too_big_to_make(16384, 8192).is_none());
+        assert!(too_big_to_make(16384, 8193).is_some());
+        assert!(too_big_to_make(u32::MAX, u32::MAX).is_some());
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>";
+        assert!(rasterise_svg(svg, MAX_DIM, MAX_DIM, None).is_err());
     }
 
     #[test]
