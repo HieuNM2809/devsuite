@@ -81,6 +81,10 @@ pub fn apply(ctx: &egui::Context, p: &Palette) {
     apply_rest(ctx, p);
 }
 
+/// The width of a check mark and of a slider handle's outline, the same in every state so that
+/// hovering does not make the mark jump.
+const CHECK_W: f32 = 1.8;
+
 /// egui visuals for a palette: also used to give Strata and Relay their own colours inside a view.
 pub fn visuals(p: &Palette) -> Visuals {
     let mut v = if p.dark { Visuals::dark() } else { Visuals::light() };
@@ -123,23 +127,26 @@ pub fn visuals(p: &Palette) -> Visuals {
     w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
     w.noninteractive.fg_stroke = Stroke::new(1.0, p.fg);
     w.noninteractive.corner_radius = r;
-    w.inactive.bg_fill = p.bg3;
+    // Unchecked boxes, radio rings and slider rails: a step above bg3 on dark themes, where bg3 in a
+    // card (bg2) could hardly be seen.
+    w.inactive.bg_fill = if p.dark { mix(p.bg3, p.fg, 0.08) } else { p.bg3 };
     // Combo boxes and egui buttons look like `kit::btn` beside them: bg2, bg3 on hover.
     w.inactive.weak_bg_fill = p.bg2;
     w.inactive.bg_stroke = Stroke::new(1.0, border2(p));
     // Not text (that is `override_text_color`): the combo arrow, the check mark and the outline of
-    // a slider's handle, which were solid black marks on light themes.
-    w.inactive.fg_stroke = Stroke::new(1.0, p.fg2);
+    // a slider's handle. Near the text colour and 1.8 px wide: a 1 px tick in fg2 on a grey box read
+    // as a disabled checkbox.
+    w.inactive.fg_stroke = Stroke::new(CHECK_W, mix(p.fg2, p.fg, 0.75));
     w.inactive.corner_radius = r;
     w.hovered.bg_fill = bg4;
     w.hovered.weak_bg_fill = p.bg3;
     w.hovered.bg_stroke = Stroke::new(1.0, mix(border2(p), p.accent, 0.45));
-    w.hovered.fg_stroke = Stroke::new(1.0, p.fg);
+    w.hovered.fg_stroke = Stroke::new(CHECK_W, p.fg);
     w.hovered.corner_radius = r;
     w.active.bg_fill = mix(p.bg3, p.accent, if p.dark { 0.28 } else { 0.16 });
     w.active.weak_bg_fill = w.active.bg_fill;
     w.active.bg_stroke = Stroke::new(1.0, p.accent);
-    w.active.fg_stroke = Stroke::new(1.0, p.fg);
+    w.active.fg_stroke = Stroke::new(CHECK_W, p.fg);
     w.active.corner_radius = r;
     w.open.bg_fill = p.bg3;
     w.open.weak_bg_fill = p.bg3;
@@ -205,7 +212,13 @@ fn apply_rest(ctx: &egui::Context, p: &Palette) {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
         s.spacing.button_padding = egui::vec2(11.0, 4.0);
         s.spacing.interact_size.y = 26.0;
-        s.spacing.menu_margin = egui::Margin::same(4);
+        // Also the padding of tooltips and small popups: at 4 px their text touched the border.
+        s.spacing.menu_margin = egui::Margin::same(6);
+        s.spacing.window_margin = egui::Margin::same(12);
+        // Checkboxes and radio buttons: a 16 px box with air before its label (egui: 14 and 4).
+        s.spacing.icon_width = 16.0;
+        s.spacing.icon_width_inner = 9.0;
+        s.spacing.icon_spacing = 6.0;
         // 13 px UI text like the WebView app (body 13, small 11, mono 12.5).
         use egui::{FontFamily, FontId, TextStyle};
         s.text_styles = [
@@ -299,7 +312,7 @@ pub fn bg4(p: &Palette) -> Color32 {
 
 /// `--border2`: a stronger border for buttons and inputs.
 pub fn border2(p: &Palette) -> Color32 {
-    mix(p.border, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.08)
+    mix(p.border, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.14)
 }
 
 /// The preset applied last (for widgets that are not handed the palette).
@@ -365,9 +378,9 @@ pub fn strata(p: &Palette) -> Palette {
         return *p;
     }
     if !p.dark {
-        return Palette { accent: hex(0x7155e6), sel: hex(0xe4ddff), ..*p };
+        return own_colours(p, Palette { accent: hex(0x7155e6), sel: hex(0xe4ddff), ..*p });
     }
-    Palette {
+    let own = Palette {
         bg: hex(0x0b0e14),
         bg2: hex(0x10141d),
         bg3: hex(0x181e2c),
@@ -380,7 +393,33 @@ pub fn strata(p: &Palette) -> Palette {
         fg2: hex(0xa3aab8),
         fg3: hex(0x7e8697),
         ..*p
+    };
+    own_colours(p, own)
+}
+
+/// Whether `high_contrast` made this palette: its text colour is one no preset uses.
+fn is_high_contrast(p: &Palette) -> bool {
+    p.fg == if p.dark { HC_FG_DARK } else { HC_FG_LIGHT }
+}
+
+/// A product's palette (`own`, built on `p`) with contrast mode kept: the colours a product sets
+/// itself replaced the ones the mode had strengthened, so the mode did nothing in Database (dark)
+/// and lost its borders in API (light). Colours taken over from `p` are already strong.
+fn own_colours(p: &Palette, mut own: Palette) -> Palette {
+    if !is_high_contrast(p) {
+        return own;
     }
+    let strong = high_contrast(own);
+    if own.fg != p.fg {
+        own.fg = strong.fg;
+        own.fg2 = strong.fg2;
+        own.fg3 = strong.fg3;
+    }
+    if own.border != p.border {
+        own.border = strong.border;
+    }
+    own.sel = strong.sel;
+    own
 }
 
 /// Relay's own colours: violet accent, a slightly blue-grey frame around white content.
@@ -389,9 +428,9 @@ pub fn relay(p: &Palette) -> Palette {
         return *p;
     }
     if p.dark {
-        return Palette { accent: hex(0x9283ff), sel: hex(0x34305e), ..*p };
+        return own_colours(p, Palette { accent: hex(0x9283ff), sel: hex(0x34305e), ..*p });
     }
-    Palette {
+    let own = Palette {
         bg: hex(0xffffff),
         bg2: hex(0xf6f7fb),
         bg3: hex(0xeef0f6),
@@ -401,12 +440,17 @@ pub fn relay(p: &Palette) -> Palette {
         accent: hex(0x6a59df),
         sel: hex(0xe3e3f8),
         ..*p
-    }
+    };
+    own_colours(p, own)
 }
+
+/// The text of contrast mode, on dark and on light themes.
+const HC_FG_DARK: Color32 = hex(0xf6f7f9);
+const HC_FG_LIGHT: Color32 = hex(0x0b0d10);
 
 /// Stronger text and borders: secondary text close to the main text, clearer lines.
 pub fn high_contrast(mut p: Palette) -> Palette {
-    p.fg = if p.dark { Color32::from_rgb(0xf6, 0xf7, 0xf9) } else { Color32::from_rgb(0x0b, 0x0d, 0x10) };
+    p.fg = if p.dark { HC_FG_DARK } else { HC_FG_LIGHT };
     p.fg2 = mix(p.fg2, p.fg, 0.6);
     p.fg3 = mix(p.fg3, p.fg, 0.5);
     p.border = mix(p.border, p.fg, 0.35);
@@ -1374,6 +1418,8 @@ impl ThemeEditor {
     fn contrast_ui(&mut self, ui: &mut egui::Ui, p: &Palette, preview: &Palette) {
         use crate::i18n::{t, tf};
         use crate::kit;
+        // Three compact lines: at the editor's 30 px control height they stood far apart.
+        let row_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 22.0);
         let headline = [("fg-bg", t("Chữ / nền")), ("fg-panel", t("Chữ / thanh công cụ")), ("accent-bg", t("Màu nhấn / nền"))];
         for (key, name) in headline {
             let Some(c) = CHECKS.iter().find(|c| c.key == key) else { continue };
@@ -1388,6 +1434,7 @@ impl ThemeEditor {
                 });
             });
         }
+        ui.spacing_mut().interact_size.y = row_h;
         ui.add_space(4.0);
         let issues = contrast_issues(preview);
         if issues.is_empty() {
@@ -1628,9 +1675,11 @@ fn grade(r: f32, min: f32) -> &'static str {
 fn grade_chip(ui: &mut egui::Ui, p: &Palette, r: f32, min: f32) {
     let g = grade(r, min);
     let c = if r >= min { ok_color(p) } else { warn_color(p) };
-    egui::Frame::new().fill(c.gamma_multiply(if p.dark { 0.2 } else { 0.12 })).corner_radius(9).inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::t(g)).size(11.0).family(semibold()).color(c));
-    });
+    // Painted at its own size, like `kit::badge`: as a Frame it took the row's whole height.
+    let g = ui.painter().layout_no_wrap(crate::i18n::t(g).to_string(), egui::FontId::new(11.0, semibold()), c);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(g.size().x + 12.0, 18.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 9.0, c.gamma_multiply(if p.dark { 0.2 } else { 0.12 }));
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, c);
 }
 
 /// The five colours of a saved theme as small overlapping dots.
@@ -2151,6 +2200,28 @@ mod tests {
             }
         }
         assert!(fails.is_empty(), "contrast too low:\n{}", fails.join("\n"));
+    }
+
+    #[test]
+    fn contrast_mode_reaches_the_product_colours() {
+        let all = |p: &Palette| [p.bg, p.bg2, p.bg3, p.panel, p.fg, p.fg2, p.fg3, p.border, p.accent, p.sel];
+        for p in PRESETS {
+            let hc = high_contrast(*p);
+            assert!(is_high_contrast(&hc) && !is_high_contrast(p), "{}", p.id);
+            // The same as strengthening the product's own palette, each colour once.
+            assert_eq!(all(&strata(&hc)), all(&high_contrast(strata(p))), "strata {}", p.id);
+            assert_eq!(all(&relay(&hc)), all(&high_contrast(relay(p))), "relay {}", p.id);
+        }
+    }
+
+    #[test]
+    fn check_marks_look_enabled() {
+        for (name, p) in palettes() {
+            let w = visuals(&p).widgets.inactive;
+            assert!(w.fg_stroke.width > 1.5, "{name}");
+            assert!(contrast(w.fg_stroke.color, w.bg_fill) >= 6.0, "{name}: tick {:.2}", contrast(w.fg_stroke.color, w.bg_fill));
+            assert!(contrast(w.fg_stroke.color, w.bg_fill) > contrast(p.fg2, w.bg_fill), "{name}");
+        }
     }
 
     #[test]
