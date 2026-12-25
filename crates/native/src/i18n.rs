@@ -8870,6 +8870,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không có bản cũ hơn: file được tạo ở commit {}.", "There is no older version: the file was created in commit {}."),
             ("File ({})", "Files ({})"),
             ("Commit ({})", "Commits ({})"),
+            ("{} cài đặt khác", "{} other settings"),
+            ("{} mục khác với máy này. Bỏ chọn mục không muốn đổi.", "Different from this computer: {}. Untick what you do not want to change."),
+            ("Đã hoàn tác: {at}", "Undone: {at}"),
+            ("Đã khôi phục: {at}", "Restored: {at}"),
+            ("Mọi máy", "All computers"),
+            ("Chỉ máy này", "This computer only"),
         ])
     })
 }
