@@ -2,6 +2,80 @@
 
 [Tiếng Việt](CHANGELOG.vi.md)
 
+## Unreleased: pass 13
+
+Changes from pass 13 of the native app: every tool and Toolbox page was gone through for bugs, data loss, narrow windows and missing everyday features. The version number has not been raised yet.
+
+### Native app: shell
+- **New:** settings are in tabs, and the command palette has an entry for each tab. Ctrl+\ brings back the last split pair (except in Code), and the Ctrl+= / Ctrl+- zoom is kept as the text size. The palette ranks whole words over scattered letters, so `cron`, `uuid` or `git` find the right page first.
+- **Fixed:** the background and accent colour pickers no longer close the settings and themselves. The settings popup is no longer cut at 400 px. Arke steps aside while the palette, settings or a dialog lies over it. In split view, a click in a dialog over the other pane no longer takes the keyboard away from its tool.
+- **Look:** clearer check marks, radio dots, outlines and focus rings; contrast mode reaches Database and API; main buttons react to hover and focus; long toasts stay longer. In English, a count of one reads "1 file", not "1 files".
+
+### Native app: lock and backup
+- **New:** the restore dialog lists what differs in each part, and each part can be left out. The last restore can be undone for 7 days. Backups also hold calendar dates, units, timers, Database environments and Elasticsearch searches.
+- **Fixed:** a damaged part no longer blocks the rest of a restore; damaged backups are listed instead of vanishing and do not count as today's backup; an empty backup is refused, and a full disk is reported plainly.
+
+### Native app: Toolbox
+- **Changed:** the list shows one line per page, with the description as a tooltip, so nearly every page fits. Search also knows related words such as `password` or `compare`, in English and Vietnamese.
+
+### Native app: Database and Elasticsearch
+- **Database, new:** F4 or the cell menu opens the row a foreign key points to; cells copied from a spreadsheet can be pasted; NULL or an empty string can be set on every selected cell; Tab / Shift+Tab edit the next / previous cell; SQL is coloured in the editor, the DDL and the SQL preview.
+- **Database, fixed (data loss):** a cell opened and left unchanged stays as it was (NULL used to become an empty string, and `12.50` became `12.5`). Ctrl+S while typing saves that cell too, and a cell scrolled out of view keeps its text.
+- **Database, fixed:** Structure shows every column in a narrow window; the open table is marked in the tree.
+- **Elasticsearch, new:** drag or click the histogram to zoom; a local time column; a filter in the index picker and in Manage; data streams in the picker; create an alias; **Stop waiting** for a slow request.
+- **Elasticsearch, fixed:** a document, template, index or alias the cluster refuses opens again with what was typed and the reason. Answers with failed shards or failed documents are no longer reported as OK. Load errors show a retry button instead of loading for ever. Closing an edited dialog asks, and so do force merge and rollover.
+
+### Native app: API
+- **New:** open tabs come back after a restart; variables set from responses are saved; bulk edit works for environments.
+- **Fixed:** nested variables always resolve, and `:id` no longer changes `:idx`. cURL copied from a browser is read correctly. Bulk edit keeps descriptions, secret marks and files. A request sent again from the history gets its hidden secrets from the saved request, or the send stops and says why. A missing or stopped Relay service is explained, with what to do.
+- **Narrow panes:** under 680 px the pane shows either the list or the content, with a switch in the header.
+- **Changed:** the app no longer carries built-in API collections.
+
+### Native app: Code and Git
+- **Code, new:** git colours and letters in the Explorer, with arrow keys, Enter, F2 and Del; Ctrl+C / Ctrl+X without a selection take the whole line; Ctrl+Shift+F searches for the selection.
+- **Code, fixed:** in panes under 520 px the sidebar opens over the editor (Ctrl+B) instead of squeezing it. Diffs have line numbers in the git view, fit narrow panes and no longer lose removed lines that start with `-- `. The find bar no longer covers the first lines, switching tabs keeps the scroll position, and quick open no longer stays on "indexing".
+- **Git, new:** pictures are shown before and after; a filter for branches, remotes and tags in the sidebar.
+- **Git, fixed:** **Unstage all** keeps a merge in progress, and **Stage all** asks when files are in conflict. A file named `[x].t` is no longer treated as a pattern that also matches `x.t`. Renames show as renames. Picked lines and an unfinished amend survive a refresh. The commit box stays in view in a low pane.
+- **Merge editor:** changed words are marked inside edited lines, and the file can be reloaded when it changed on disk. **Fixed (data loss):** a second base marker no longer drops text of the base version.
+- **Text compare, new:** a calmer toolbar, Ctrl+F also in folded lines, Ctrl+Z / Ctrl+Y through all copied changes. **Fixed:** files that differ only in line ends are no longer called identical; saving asks when the file changed on disk and keeps its line ends.
+
+### Native app: Terminal and Linux
+- **Terminal, new:** a scroll bar with marks for failed commands and matches; the split divider can be dragged, and Alt+arrow changes pane; Shift+click extends the selection; tabs show the running command or folder.
+- **Terminal, fixed:** Alt+letter was sent twice; Enter or Esc that closes a dialog no longer reaches the shell; Alt+C / Alt+R in Find no longer type into the field; slow wheel and touchpad scrolling is no longer lost.
+- **Linux, new:** alerts on the overview open the page that explains them; a shell in a container; logs can be read again with sudo; Terminal, Edit and Delete in the server menu.
+- **Linux, fixed:** a failed login is no longer retried by itself, which could get the PC blocked by fail2ban. Unsaved changes in the server form are asked about. A command can run for 10 minutes, and **Stop waiting** ends the wait earlier.
+
+### Native app: OneDrive, Mermaid, Calendar
+- **OneDrive, fixed:** long names are cut in dialogs, renaming keeps the filter, and F5 waits for open dialogs.
+- **Mermaid, new:** an unclosed bracket, quote or block is an error with its line and column, and one click repairs it. Sequence diagrams draw `-)` and `-x` messages; git diagrams join tagged merges and cherry-picks; Gantt charts read `dateFormat`, `excludes` and `axisFormat`.
+- **Mermaid, fixed:** a new AI diagram asks before it replaces unsaved changes and no longer keeps the open file. Panes under 560 px put the editor above the diagram.
+- **Calendar, new:** a click on a day shows its almanac, with its good or bad day star; a second click opens it in Google Calendar. Saved lunar dates can be edited. The lunar popup uses two columns where there is room.
+- **Calendar, fixed:** the converter was a year off for January 1900 and the end of lunar 2100; "saved" is no longer shown when the save failed.
+
+### Native app: Gõ Việt
+- **New:** a list of words that always stay as typed, with common code words added in one press; `sđt`, `QĐ`, `HĐND` and `HĐLĐ` are typed with đ (`HDD` and `TDD` stay); Backspace after a space goes on with the word before.
+- **Fixed:** English words such as lists, tests, deeper and reference stay whole, and `tesst`, `sofft` give test, soft. Marks typed late still give the word (`dduwocwj`, `vietej`).
+
+### Native app: Toolbox pages
+- **JSON:** choose the array that becomes the CSV rows; suggestions while typing a query (Tab); up to 20 undo steps; UTF-16 files open. Fixed: Compare and Schema no longer stretch past the right edge.
+- **CSV table:** go to row (Ctrl+G), select a column or row (Ctrl+Space / Shift+Space), and labelled Insert, Delete and Clean up menus. **Fixed (data loss):** saving asks when another program changed the file. Reading the text again with another delimiter keeps the file and its encoding.
+- **Code formatter:** a two-row toolbar and a larger result pane. SQL procedures, `CASE`, `DELIMITER` and `COPY` data are laid out without losing anything. Fixed: HTML, XML and CSS output keeps its meaning; YAML to JSON reads anchors, aliases and `<<` merges.
+- **Fake data:** columns guessed from CREATE TABLE, JSON or a CSV header; wrong columns are listed, and a click goes to each.
+- **Log viewer:** select text inside a line; levels from the HTTP status of nginx / Apache lines; Unix times in JSON lines. Fixed: export refuses while the file is still being read or filtered, because the new file missed lines; F3 starts at the lines on screen.
+- **Regex:** common patterns on the first screen; a long search can be stopped; when nothing matches, the page says which flag would help; loading a pattern can be undone. Fixed: `$` matches before a Windows line end, and `\n`, `\t` work in the replacement.
+- **Time:** decimal durations (`1.5h`, `PT1.5S`), whole crontab lines, times in quotes; working days can count the last day; holidays for 2026 and 2027 updated, and Vancouver stays on daylight time from March 2026.
+- **Timers and Cheat sheets:** mean, fastest and slowest lap; Shift+Enter fills the `<blanks>` of a cheat sheet entry before copying; 35 entries added and wrong ones corrected. Fixed: changing a Pomodoro length no longer ends the running phase; a failed save is reported and tried again.
+- **Colours, Images, QR codes:** the crop area moves and resizes by its edges; **Save, then open** before unsaved edits are replaced; palettes can be renamed and changed; step through the codes of a batch; open a scanned link.
+- **Encoding and hashes:** decoded bytes as text or hex; checks webhook signatures and a whole SHA256SUMS file; the HMAC key can be Base64; UTF-16 text is read. Fixed: gzip data with several parts is read whole.
+- **Text tools and Unicode:** a sample for each text tool; each match listed once; recent characters. Fixed: sentences no longer break at the dot in `example.com` or `3.5`; Unicode undo keeps the current text.
+- **Calculator and Unit converter:** `200 + 10%` is 220, `round(x, n)`, `log(1000, 10)`; more units, such as EB, carat, chỉ and lượng. Fixed: the inHg factor was wrong; the Down key no longer wipes the typed line.
+- **Markdown:** named toolbar buttons; Insert, Export and Tools menus; a pasted screenshot is saved in `images/` next to the document; Obsidian callouts and `==highlight==`. **Fixed (data loss):** New and Open no longer drop text typed while the "save first" question is open. **Fixed (security):** an image path can no longer point at a network share.
+- **Notes and Snippets:** tables in the note view; Ctrl+Enter copies a filled snippet. **Fixed (data loss):** changes are saved at least every 3 seconds while typing, and failed saves are retried; an emptied note goes to the trash with its text; a notes file that cannot be read shows an error page instead of an empty list; task text, dates and tags still being typed are kept when you switch.
+- **Environment variables, System monitor, Network:** a right-click menu on variables; copy "This machine" as text; F5 refreshes every System monitor tab. Fixed: closing a changed PATH draft takes a second click; the port check says that a short wait can show a closed port as a timeout.
+
+### What was checked
+The app was built with all of these changes, and new logic has unit tests. Not every UI change in this section has been seen in the running app.
+
 ## Unreleased: pass 12
 
 Changes from pass 12 of the native app, mostly layout and readability in wide and narrow windows. The version number has not been raised yet.
