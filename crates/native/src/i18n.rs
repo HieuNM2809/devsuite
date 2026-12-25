@@ -8882,6 +8882,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Một index đúng các cột sắp xếp / nhóm, theo đúng thứ tự, giúp bỏ được bước này", "An index on exactly the sorted / grouped columns, in the same order, removes this step"),
             ("Dòng {}: {}", "Line {}: {}"),
             ("Dấu nháy mở ở dòng {line} không được đóng: phần còn lại của file bị đọc thành một ô", "The quote opened on line {line} is never closed: the rest of the file was read as one cell"),
+            ("Không đọc được YAML: {ye}", "Could not read the YAML: {ye}"),
+            ("Tài liệu OpenAPI không có request nào để nhập", "The OpenAPI document has no requests to import"),
+            ("Dòng {n}: cần `khoá: giá trị` (kiểm tra thụt lề và dấu nháy)", "Line {n}: expected `key: value` (check the indentation and quotes)"),
+            ("YAML dùng quá nhiều bí danh (*tên)", "The YAML uses too many aliases (*name)"),
+            ("Dòng {n}: dấu nháy chưa đóng", "Line {n}: a quote is not closed"),
+            ("Thiếu dấu ] trong YAML", "Missing ] in the YAML"),
+            ("Thiếu dấu } trong YAML", "Missing } in the YAML"),
         ])
     })
 }
