@@ -247,6 +247,15 @@ struct RunRow {
     ms: u64,
     tests: Vec<TestResult>,
     error: bool,
+    /// What was sent and answered; dropped for old rows of a long run (see `drop_old_details`).
+    detail: Option<RunDetail>,
+    open: bool,
+}
+
+/// One request of a run as sent, and its answer (or the error), both with long bodies cut.
+struct RunDetail {
+    spec: Value,
+    response: Result<Value, String>,
 }
 
 /// Collection runner: sends a folder's requests one after another.
@@ -254,7 +263,8 @@ struct Runner {
     title: String,
     queue: Vec<(Option<String>, Value)>,
     next: usize,
-    pending: Option<(Pending, Value)>,
+    /// The request on its way: its answer to come, the request, and the request as built.
+    pending: Option<(Pending, Value, Value)>,
     rows: Vec<RunRow>,
     stop: bool,
     started: std::time::Instant,
@@ -293,6 +303,34 @@ enum Modal {
     CloseTabs { uids: Vec<u64> },
     DeleteEnv { id: String, name: String },
     ClearHistory,
+    /// "Move to…": `from` is the folder it is in now.
+    MoveTo { id: String, name: String, from: String, target: String },
+    /// Closing the settings of a collection or folder with unsaved changes.
+    CloseNode { id: String, name: String },
+}
+
+/// The settings of a collection or folder while they are edited: a copy, which only Save writes
+/// into the workspace.
+struct NodeEdit {
+    id: String,
+    auth: Value,
+    vars: Value,
+    /// A new OAuth token on its way, as `Tab::token_req`.
+    token: Option<Pending>,
+    bulk: Bulk,
+    mask: bool,
+}
+
+impl NodeEdit {
+    fn new(node: &Value) -> Self {
+        let (auth, vars) = node_settings(node);
+        Self { id: node["id"].as_str().unwrap_or("").to_string(), auth, vars, token: None, bulk: None, mask: true }
+    }
+
+    /// Whether it differs from the workspace (`cols`: its collections).
+    fn dirty(&self, cols: &[Value]) -> bool {
+        find_node(cols, &self.id).is_some_and(|n| node_settings(n) != (self.auth.clone(), self.vars.clone()))
+    }
 }
 
 enum TreeOp {
@@ -305,6 +343,11 @@ enum TreeOp {
     Delete(String, String),
     /// A collection or folder written out as a Postman v2.1 file.
     Export(String),
+    /// Auth and variables of a collection or folder.
+    Settings(String),
+    MoveTo(String, String),
+    /// One place up (-1) or down (1) among its neighbours.
+    Shift(String, i32),
 }
 
 pub struct Api {
@@ -392,6 +435,15 @@ pub struct Api {
     keep: KeepTabs,
     /// In a pane too narrow for both (see SPLIT_MIN): the collection list is on screen, not the content.
     list_open: bool,
+    /// Settings of collections and folders being edited, also those not on screen.
+    node_edits: Vec<NodeEdit>,
+    /// The one on screen.
+    node_open: Option<String>,
+    /// Moves and settings written by the save on its way, the one behind it, and those "Try
+    /// again" writes: the same roles as `flight`, `queued` and `retry`.
+    tree_flight: Vec<TreeWrite>,
+    tree_queued: Vec<TreeWrite>,
+    tree_retry: Vec<TreeWrite>,
 }
 
 /// Below this pane width (a split window) the list and the content take turns: beside the 280 px
@@ -414,7 +466,9 @@ struct KeepTabs {
 async fn relay_call(method: reqwest::Method, path: &'static str, body: Option<Value>) -> Result<Value, String> {
     let (url, sid) = backend::relay_session().await?;
     let client = reqwest::Client::new();
-    let mut rq = client.request(method, format!("{}{}", url.trim_end_matches('/'), path)).header("X-Relay", "1").header("Cookie", format!("relay_sid={sid}"));
+    // Relay runs on this computer: one that does not answer is stuck, and a save waiting for it for
+    // 15 minutes held back every other save.
+    let mut rq = client.request(method, format!("{}{}", url.trim_end_matches('/'), path)).timeout(std::time::Duration::from_secs(60)).header("X-Relay", "1").header("Cookie", format!("relay_sid={sid}"));
     if let Some(b) = body {
         rq = rq.header("Content-Type", "application/json").body(b.to_string());
     }
@@ -495,11 +549,13 @@ impl Api {
 
     /// Writes what is only in memory yet, now.
     pub fn flush(&mut self) {
-        if !self.keep.ready || self.no_save || self.save.is_some() {
+        if !self.keep.ready || self.no_save {
             return;
         }
         let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
+        // While a save is on its way its tabs look saved: the file keeps their edits until it is.
+        let writing: Vec<&NodeWrite> = self.flight.iter().chain(&self.queued).collect();
+        let mut keep = tabs_to_keep(&self.tabs, self.active, cols, &writing);
         if let Some(a) = keep["tabs"].as_array_mut() {
             a.extend(self.keep.waiting.iter().cloned());
         }
@@ -561,12 +617,18 @@ impl Api {
             env_bulk: None,
             keep: KeepTabs::default(),
             list_open: false,
+            node_edits: vec![],
+            node_open: None,
+            tree_flight: vec![],
+            tree_queued: vec![],
+            tree_retry: vec![],
         }
     }
 
     /// The request tabs come forward: the environment editor closes, the runner goes on behind.
     fn show_tabs(&mut self) {
         self.env_edit = None;
+        self.node_open = None;
         self.run_view = false;
         self.list_open = false;
     }
@@ -575,7 +637,78 @@ impl Api {
     fn edit_env(&mut self, id: String) {
         self.env_bulk = None;
         self.env_edit = Some(id);
+        self.node_open = None;
         self.list_open = false;
+    }
+
+    fn cols(&self) -> &[Value] {
+        self.state.as_ref().and_then(|s| s["collections"].as_array()).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Shows the settings of a collection or folder; edits not saved yet are still there.
+    fn open_node(&mut self, id: &str) {
+        let Some(edit) = find_node(self.cols(), id).map(NodeEdit::new) else { return };
+        let keep = self.node_edits.iter().find(|e| e.id == id).is_some_and(|e| e.token.is_some() || e.dirty(self.cols()));
+        if !keep {
+            self.node_edits.retain(|e| e.id != id);
+            self.node_edits.push(edit);
+        }
+        self.node_open = Some(id.to_string());
+        self.env_edit = None;
+        self.list_open = false;
+    }
+
+    /// Writes the edited settings into the workspace and saves it.
+    fn save_node(&mut self, ctx: &egui::Context, id: &str) {
+        let Some(e) = self.node_edits.iter().find(|e| e.id == id) else { return };
+        let hidden = masked_anywhere(&json!({ "auth": e.auth })).map(|x| x.1).or_else(|| e.vars.to_string().contains(crate::apix::MASK).then(|| tr("Biến").to_string()));
+        if let Some(place) = hidden {
+            self.status = Some((masked_save_text(&place), true));
+            return;
+        }
+        let (auth, vars) = (e.auth.clone(), e.vars.clone());
+        if e.dirty(self.cols()) {
+            let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) else { return };
+            let Some(n) = cols.as_array().and_then(|c| find_node(c, id)) else { return };
+            let before = NodeState::Settings { auth: n["auth"].clone(), vars: n["variables"].clone() };
+            // A folder has no variables: what an import left there stays as it is.
+            let vars = if n["type"] == "collection" { vars } else { n["variables"].clone() };
+            let w = TreeWrite { id: id.to_string(), before, after: NodeState::Settings { auth, vars } };
+            if !w.after.apply(cols, id) {
+                return;
+            }
+            self.tree_queued.push(w);
+        }
+        self.save_state(ctx);
+    }
+
+    /// Moves a request or folder in the tree (see `move_node`, `shift_node`) and saves.
+    fn change_place(&mut self, ctx: &egui::Context, id: &str, change: impl FnOnce(&mut Value) -> bool) -> bool {
+        let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) else { return false };
+        let Some(before) = node_place(cols, id) else { return false };
+        if !change(cols) {
+            return false;
+        }
+        let Some(after) = node_place(cols, id) else { return false };
+        self.tree_queued.push(TreeWrite { id: id.to_string(), before, after });
+        self.save_state(ctx);
+        true
+    }
+
+    fn move_to(&mut self, ctx: &egui::Context, id: &str, name: &str, target: &str) {
+        if !self.change_place(ctx, id, |cols| move_node(cols, id, target)) {
+            self.status = Some((tr("Không chuyển được: thư mục đích không còn, hoặc nằm trong chính thư mục đang chuyển").into(), true));
+            return;
+        }
+        // Its new folders open, so it can be seen where it went.
+        let mut path = vec![];
+        path_to(self.cols(), id, &mut path);
+        for n in path {
+            let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ctx, tree_state_id(n["id"].as_str().unwrap_or("")), true);
+            st.set_open(true);
+            st.store(ctx);
+        }
+        kit::toast(ctx, kit::Kind::Info, tf(format!("Đã chuyển \"{}\". Auth kế thừa và biến của collection lấy theo nơi mới.", short(name, 40))));
     }
 
     /// Brings back the tabs open when DevSuite was last closed, before any tab opened since.
@@ -655,8 +788,7 @@ impl Api {
     /// the app closing). Secrets are masked, as in the history.
     fn keep_tabs(&mut self, ctx: &egui::Context) {
         const EVERY: std::time::Duration = std::time::Duration::from_millis(1200);
-        // While a save is on its way its tabs look saved: the file keeps their edits until it is.
-        if !self.keep.ready || self.no_save || self.save.is_some() {
+        if !self.keep.ready || self.no_save {
             return;
         }
         // Something is being typed or clicked in this very frame: look again a little later.
@@ -668,21 +800,12 @@ impl Api {
             return;
         }
         self.keep.checked = Some(now);
-        let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
-        if let Some(a) = keep["tabs"].as_array_mut() {
-            a.extend(self.keep.waiting.iter().cloned());
-        }
-        let text = keep.to_string();
-        if text != self.keep.written {
-            crate::apix::save_tabs(&text);
-            self.keep.written = text;
-        }
+        self.flush();
     }
 
     /// Something is on its way that only `poll` moves on.
     fn work_pending(&self) -> bool {
-        self.save.is_some() || self.captured || self.runner.as_ref().is_some_and(Runner::unfinished) || self.tabs.iter().any(|t| t.sending.is_some() || t.token_req.is_some())
+        self.save.is_some() || self.captured || self.runner.as_ref().is_some_and(Runner::unfinished) || self.tabs.iter().any(|t| t.sending.is_some() || t.token_req.is_some()) || self.node_edits.iter().any(|e| e.token.is_some())
     }
 
     /// Asks Relay for the workspace again after a failed load.
@@ -740,6 +863,12 @@ impl Api {
             if saved {
                 self.flight.clear();
                 self.retry.clear();
+                self.tree_flight.clear();
+                self.tree_retry.clear();
+                // Settings saved and no longer on screen are done with.
+                let cols = self.state.as_ref().and_then(|s| s["collections"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
+                let open = self.node_open.as_deref();
+                self.node_edits.retain(|e| open == Some(e.id.as_str()) || e.token.is_some() || e.dirty(cols));
                 if !self.save_again {
                     self.env_writing = false;
                 }
@@ -755,9 +884,15 @@ impl Api {
                 self.close_saved.clear();
                 self.state_dirty |= std::mem::take(&mut self.env_writing);
                 let undone = std::mem::take(&mut self.flight);
+                let mut moved = std::mem::take(&mut self.tree_flight);
                 if let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) {
+                    // Newest first; settings then count as edited again in their editor.
+                    for w in moved.iter().rev() {
+                        w.before.apply(cols, &w.id);
+                    }
                     undo_writes(cols, &undone);
                 }
+                self.tree_retry.append(&mut moved);
                 for w in undone {
                     for t in self.tabs.iter_mut().filter(|t| t.id.as_deref() == Some(w.id.as_str())) {
                         t.dirty = true;
@@ -829,19 +964,13 @@ impl Api {
             }
             if let Some(r) = t.token_req.as_ref().and_then(Pending::poll) {
                 t.token_req = None;
-                match r.map(|v| serde_json::from_str::<Value>(v["body"].as_str().unwrap_or("")).unwrap_or(Value::Null)) {
-                    Ok(v) if token_of(&v).is_some() => {
-                        if !t.req["auth"]["oauth2"].is_object() {
-                            t.req["auth"]["oauth2"] = json!({});
-                        }
-                        t.req["auth"]["oauth2"]["accessToken"] = json!(token_of(&v).unwrap_or_default());
-                        t.dirty = true;
-                        kit::toast(ctx, kit::Kind::Ok, tr("Đã lấy access token mới"));
-                    }
-                    // Only the answer's keys: its values may be secrets.
-                    Ok(v) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không có access_token trong phản hồi (các khóa: {})", token_answer_keys(&v)))),
-                    Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Lấy token thất bại: {e}"))),
-                }
+                t.dirty |= take_token(ctx, &mut t.req["auth"], r);
+            }
+        }
+        for e in &mut self.node_edits {
+            if let Some(r) = e.token.as_ref().and_then(Pending::poll) {
+                e.token = None;
+                take_token(ctx, &mut e.auth, r);
             }
         }
         self.runner_tick(ctx);
@@ -988,6 +1117,7 @@ impl Api {
         if self.no_save {
             self.state_dirty = false;
             self.queued.clear();
+            self.tree_queued.clear();
             let close = std::mem::take(&mut self.close_saved);
             self.close_tabs(&close);
             self.status = Some((tr("Chế độ thử: thay đổi không được lưu vào Relay").into(), false));
@@ -1005,6 +1135,7 @@ impl Api {
         for w in std::mem::take(&mut self.queued) {
             note_write(&mut self.flight, w);
         }
+        self.tree_flight.append(&mut self.tree_queued);
         // The status bar says "Đang lưu…" meanwhile.
         self.save = Some(backend::spawn(ctx, relay_call(reqwest::Method::PUT, "/api/state", Some(json!({ "state": state })))));
     }
@@ -1013,6 +1144,14 @@ impl Api {
     /// are now (a tab closed since was discarded), then the save is sent.
     fn retry_save(&mut self, ctx: &egui::Context) {
         let mut problem = None;
+        if let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) {
+            for w in std::mem::take(&mut self.tree_retry) {
+                // One deleted since stays deleted.
+                if w.after.apply(cols, &w.id) {
+                    self.tree_queued.push(w);
+                }
+            }
+        }
         for (uid, parent) in std::mem::take(&mut self.retry) {
             let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) else { break };
             let Some(t) = self.tabs.iter_mut().find(|t| t.uid == uid && t.dirty) else { continue };
@@ -1289,16 +1428,18 @@ impl Api {
         let delay = self.runner.as_ref().map_or(0, |r| r.delay);
         self.run_view = true;
         self.list_open = false;
+        self.node_open = None;
         self.runner = Some(Runner::new(node["name"].as_str().unwrap_or("").to_string(), queue.into_iter().map(|r| (r["id"].as_str().map(str::to_string), r)).collect(), delay));
     }
 
     fn runner_tick(&mut self, ctx: &egui::Context) {
         let Some(run) = self.runner.as_mut() else { return };
         let Some(state) = self.state.as_mut() else { return };
-        if let Some(r) = run.pending.as_ref().and_then(|(p, _)| p.poll()) {
-            let (_, req) = run.pending.take().unwrap();
+        if let Some(r) = run.pending.as_ref().and_then(|(p, _, _)| p.poll()) {
+            let (_, req, spec) = run.pending.take().unwrap();
             let name = req["name"].as_str().unwrap_or("").to_string();
             let method = req["method"].as_str().unwrap_or("GET").to_string();
+            let detail = Some(RunDetail { spec: cut_spec(spec), response: r.as_ref().map(crate::apix::keep_response).map_err(Clone::clone) });
             match r {
                 Ok(v) => {
                     let tests = run_tests(&req, &v);
@@ -1306,10 +1447,11 @@ impl Api {
                         self.captured = true;
                     }
                     let status = v["status"].as_u64().unwrap_or(0);
-                    run.rows.push(RunRow { name, method, url: v["url"].as_str().unwrap_or("").to_string(), status: format!("{status} {}", v["reason"].as_str().unwrap_or("")), ms: v["ms"].as_u64().unwrap_or(0), tests, error: status >= 400 });
+                    run.rows.push(RunRow { name, method, url: v["url"].as_str().unwrap_or("").to_string(), status: format!("{status} {}", v["reason"].as_str().unwrap_or("")), ms: v["ms"].as_u64().unwrap_or(0), tests, error: status >= 400, detail, open: false });
                 }
-                Err(e) => run.rows.push(RunRow { name, method, url: req["url"].as_str().unwrap_or("").to_string(), status: e, ms: 0, tests: vec![], error: true }),
+                Err(e) => run.rows.push(RunRow { name, method, url: req["url"].as_str().unwrap_or("").to_string(), status: e, ms: 0, tests: vec![], error: true, detail, open: false }),
             }
+            drop_old_details(&mut run.rows);
             if run.delay > 0 && !run.stop && run.next < run.queue.len() {
                 run.wait_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(run.delay));
             }
@@ -1327,7 +1469,7 @@ impl Api {
             let vars = variables(state, id.as_deref());
             let auth = effective_auth(state, id.as_deref(), &req["auth"]);
             let spec = build(&req, &vars, &auth);
-            run.pending = Some((backend::spawn(ctx, send_request(spec)), req));
+            run.pending = Some((backend::spawn(ctx, send_request(spec.clone())), req, spec));
         }
         if !run.busy() && (run.stop || run.next >= run.queue.len()) && run.elapsed == 0 {
             run.elapsed = run.started.elapsed().as_millis().max(1);
@@ -1365,6 +1507,16 @@ impl Api {
             TreeOp::NewFolder(parent) => self.modal = Some(Modal::NewFolder { parent, name: "New Folder".into() }),
             TreeOp::Rename(id, name) => self.modal = Some(Modal::Rename { id, name }),
             TreeOp::Delete(id, name) => self.modal = Some(Modal::Delete { id, name }),
+            TreeOp::Settings(id) => self.open_node(&id),
+            TreeOp::MoveTo(id, name) => {
+                let place = self.state.as_ref().and_then(|s| node_place(&s["collections"], &id));
+                if let Some(NodeState::Place { parent: Some(from), .. }) = place {
+                    self.modal = Some(Modal::MoveTo { id, name, target: from.clone(), from });
+                }
+            }
+            TreeOp::Shift(id, by) => {
+                self.change_place(ctx, &id, |cols| shift_node(cols, &id, by));
+            }
             TreeOp::Duplicate(id) => {
                 let Some(state) = self.state.as_mut() else { return };
                 if dup_node(&mut state["collections"], &id) {
@@ -1405,7 +1557,7 @@ impl Api {
         ui.painter().rect_filled(ui.max_rect(), 0.0, p.bg);
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
-        if self.tabs.iter().any(|t| t.sending.is_some() || t.token_req.is_some()) || self.load.is_some() || self.save.is_some() {
+        if self.tabs.iter().any(|t| t.sending.is_some() || t.token_req.is_some()) || self.node_edits.iter().any(|e| e.token.is_some()) || self.load.is_some() || self.save.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.state.is_some() {
@@ -1415,9 +1567,9 @@ impl Api {
                 t.req["url"] = json!(url);
                 t.req["name"] = json!("Test request");
                 sync_params_from_url(&mut t.req);
-                // Test switch DEVSUITE_NATIVE_API_VIEW: tests / code / console / runner.
+                // Test switch DEVSUITE_NATIVE_API_VIEW: tests / code / console / runner / runner-row.
                 let view = std::env::var("DEVSUITE_NATIVE_API_VIEW").unwrap_or_default();
-                if view == "tests" || view == "runner" {
+                if view == "tests" || view.starts_with("runner") {
                     t.req["assertions"] = json!([
                         { "enabled": true, "source": "status", "path": "", "op": "equals", "value": "200" },
                         { "enabled": true, "source": "time", "path": "", "op": "less than", "value": "1000" },
@@ -1475,7 +1627,7 @@ impl Api {
                     }
                     _ => {}
                 }
-                if view == "runner" {
+                if view.starts_with("runner") {
                     let req = self.tabs.last().unwrap().req.clone();
                     // The server of the demo request, never one found on a well-known port.
                     let base = reqwest::Url::parse(req["url"].as_str().unwrap_or("")).map(|u| u.origin().ascii_serialization()).unwrap_or_default();
@@ -1551,6 +1703,23 @@ impl Api {
             if std::env::var("DEVSUITE_NATIVE_API_VIEW").as_deref() == Ok("import") && self.modal.is_none() && self.tabs.is_empty() {
                 self.modal = Some(Modal::Import { text: String::new() });
             }
+            // Test switches: the settings of the first collection or its first folder, the Move
+            // dialog of that folder, and the first row of the demo run open.
+            if self.no_save {
+                let view = std::env::var("DEVSUITE_NATIVE_API_VIEW").unwrap_or_default();
+                let first = self.cols().first().map(|c| (c["id"].as_str().unwrap_or("").to_string(), c["items"][0]["id"].as_str().unwrap_or("").to_string(), c["items"][0]["name"].as_str().unwrap_or("").to_string()));
+                match (view.as_str(), first) {
+                    ("collection", Some((id, ..))) if self.node_open.is_none() => self.open_node(&id),
+                    ("folder", Some((_, id, _))) if self.node_open.is_none() => self.open_node(&id),
+                    ("move", Some((_, id, name))) if self.modal.is_none() => self.tree_op(&ctx, TreeOp::MoveTo(id, name)),
+                    ("runner-row", _) => {
+                        if let Some(r) = self.runner.as_mut().and_then(|r| r.rows.first_mut()) {
+                            r.open = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         // Relay's top bar and status bar.
         let mut import = false;
@@ -1595,12 +1764,12 @@ impl Api {
         egui::Panel::bottom("api-status").frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let left = vec![if self.load.is_some() { tr("Đang tải…").to_string() } else if self.state.is_none() { tr("○ Chưa tải được workspace").to_string() } else { tr("● Sẵn sàng").to_string() }];
-                let right = vec![tf(format!("{} đã gửi", self.history.len())), if self.save.is_some() { tr("Đang lưu…").into() } else if self.state_dirty { tr("Môi trường có thay đổi chưa lưu").into() } else { tr("Workspace Relay").into() }];
+                let right = vec![tf(format!("{} đã gửi", self.history.len())), if self.save.is_some() { tr("Đang lưu…").into() } else if self.state_dirty { tr("Môi trường có thay đổi chưa lưu").into() } else if let Some(n) = self.node_edits.iter().find(|e| e.dirty(self.cols())).and_then(|e| find_node(self.cols(), &e.id)) { tf(format!("Chưa lưu thiết lập của \"{}\"", short(n["name"].as_str().unwrap_or(""), 24))) } else { tr("Workspace Relay").into() }];
                 let label = format!("▤ {}{}", tr("Console"), if self.log.is_empty() { String::new() } else { format!(" ({})", self.log.len()) });
                 let font = egui::FontId::proportional(11.5);
                 let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), p.fg2).size().x);
                 // The runner behind a request or an environment: how far it is, a click brings it back.
-                let run = self.runner.as_ref().filter(|_| !self.run_view || self.env_edit.is_some()).map(|r| format!("▶ Runner {} / {}", r.rows.len(), r.queue.len()));
+                let run = self.runner.as_ref().filter(|_| !self.run_view || self.env_edit.is_some() || self.node_open.is_some()).map(|r| format!("▶ Runner {} / {}", r.rows.len(), r.queue.len()));
                 let run_w = run.as_ref().map_or(0.0, |l| ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font.clone(), p.fg2).size().x) + 16.0 + ui.spacing().item_spacing.x);
                 // Room for the button as it is: with 100+ requests its count ran off the window.
                 ui.scope(|ui| {
@@ -1615,6 +1784,7 @@ impl Api {
                     ui.painter().text(rr.center(), egui::Align2::CENTER_CENTER, l, font.clone(), p.accent);
                     if r.on_hover_text(tr("Quay lại Runner")).clicked() {
                         self.env_edit = None;
+                        self.node_open = None;
                         self.run_view = true;
                         self.list_open = false;
                     }
@@ -1673,6 +1843,10 @@ impl Api {
             self.status_row(ui, p, !narrow && self.nav != 2);
             if self.env_edit.is_some() {
                 self.env_editor(ui, p, &ctx);
+                return;
+            }
+            if self.node_open.is_some() {
+                self.node_ui(ui, p, &ctx);
                 return;
             }
             if self.runner.is_some() && self.run_view {
@@ -2026,10 +2200,10 @@ impl Api {
                 }
             }
             let f = self.filter.to_lowercase();
-            let open_id = self.tabs.get(self.active).and_then(|t| t.id.clone());
+            let open_id = self.node_open.clone().or_else(|| self.tabs.get(self.active).and_then(|t| t.id.clone()));
             if let Some(cols) = self.state.as_ref().and_then(|s| s["collections"].as_array()) {
-                for c in cols {
-                    tree(ui, p, c, &f, ops, 0, open_id.as_deref());
+                for (i, c) in cols.iter().enumerate() {
+                    tree(ui, p, c, &f, ops, 0, (i, cols.len()), open_id.as_deref());
                 }
                 if cols.is_empty() {
                     kit::empty_state(ui, p, "commits", RichText::new(tr("Chưa có collection nào")).family(crate::theme::semibold()), tr("Một collection gom các request của một dự án."), |ui| {
@@ -2265,6 +2439,7 @@ impl Api {
             let id = new_id();
             state["environments"].as_array_mut().unwrap().push(json!({ "id": id, "name": "New Environment", "values": [] }));
             self.env_edit = Some(id);
+            self.node_open = None;
             self.list_open = false;
             self.state_dirty = true;
         }
@@ -2430,6 +2605,73 @@ impl Api {
         if close {
             self.env_edit = None;
             self.env_bulk = None;
+        }
+    }
+
+    /// Edits the auth (and, of a collection, the variables) that the requests inside share.
+    fn node_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let id = self.node_open.clone().unwrap_or_default();
+        let cols = self.state.as_ref().and_then(|s| s["collections"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
+        let (Some(node), Some(k)) = (find_node(cols, &id), self.node_edits.iter().position(|e| e.id == id)) else {
+            // Deleted meanwhile.
+            self.node_edits.retain(|e| e.id != id);
+            self.node_open = None;
+            return;
+        };
+        let name = node["name"].as_str().unwrap_or("").to_string();
+        let coll = node["type"] == "collection";
+        let dirty = self.node_edits[k].dirty(cols);
+        let e = &mut self.node_edits[k];
+        let vars = self.state.as_ref().map(|s| if coll { variables_with(s, &e.vars) } else { variables(s, Some(&id)) }).unwrap_or_default();
+        let (mut close, mut save) = (false, false);
+        let compact = ui.available_width() < 560.0;
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(if compact { 12 } else { 20 }, 14)).show(ui, |ui| {
+            row30(ui, |ui| {
+                crate::icons::show(ui, if coll { "commits" } else { "folder" }, 18.0, p.accent);
+                let title = tf(format!("Thiết lập · {name}"));
+                let shown = kit::elide(ui, &title, (ui.available_width() - if compact { 150.0 } else { 200.0 }).max(80.0), 19.0);
+                let r = ui.label(RichText::new(&shown).family(crate::theme::bold()).size(18.0));
+                if shown != title {
+                    r.on_hover_text(&title);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = kit::btn(ui, p, "x", if compact { "" } else { tr("Đóng") }).on_hover_text(tr("Đóng")).clicked();
+                    save = kit::primary_btn(ui, p, "save", if dirty { tr("Lưu ●") } else { tr("Lưu") }).on_hover_text(if dirty { tr("Có thay đổi chưa lưu (Ctrl+S)") } else { "Ctrl+S" }).clicked();
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new(tr("Các request bên trong chọn \"Kế thừa auth từ thư mục cha\" dùng auth này.")).size(12.0).color(p.fg3));
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                // Another collection starts with its own fields, not the cursor of this one.
+                ui.push_id(("node", &id), |ui| {
+                    auth_ui(ui, p, &mut e.auth, &vars, &mut e.token, if coll { "collection" } else { "folder" });
+                    if !coll {
+                        return;
+                    }
+                    ui.add_space(18.0);
+                    section_label(ui, p, tr("BIẾN CỦA COLLECTION"));
+                    ui.label(RichText::new(tr("Dùng dạng {{tên}} trong mọi request của collection này. Biến cùng tên của môi trường đang dùng được ưu tiên.")).size(12.0).color(p.fg3));
+                    let hidden = e.mask;
+                    env_toolbar(ui, p, &e.vars, &mut e.mask);
+                    // As in the environment editor: bulk text shows every value.
+                    if e.mask && !hidden {
+                        e.bulk = None;
+                    }
+                    kv_table_ex(ui, p, &mut e.vars, "node-vars", false, &mut e.bulk, (tr("Biến"), tr("Giá trị")), None, e.mask);
+                });
+            });
+        });
+        if self.modal.is_none() && (save || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S))) {
+            self.save_node(ctx, &id);
+        }
+        if close {
+            if self.node_edits.iter().any(|e| e.id == id && e.dirty(self.cols())) {
+                self.modal = Some(Modal::CloseNode { id, name });
+            } else {
+                self.node_edits.retain(|e| e.id != id);
+                self.node_open = None;
+            }
         }
     }
 
@@ -2675,6 +2917,8 @@ impl Api {
             for (i, e) in self.log.iter_mut().enumerate() {
                 let m = e.spec["method"].as_str().unwrap_or("").to_string();
                 let r = ui.horizontal(|ui| {
+                    // A click on the words opens the row too, instead of selecting them.
+                    ui.style_mut().interaction.selectable_labels = false;
                     crate::icons::show(ui, if e.open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
                     ui.label(RichText::new(&e.at).monospace().size(11.5).color(p.fg3));
                     ui.label(RichText::new(&m).monospace().size(11.5).color(method_color(&m, p)));
@@ -2704,30 +2948,7 @@ impl Api {
                 if e.open {
                     egui::Frame::new().fill(p.bg).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.push_id(i, |ui| {
-                            let mut sections: Vec<(String, String)> = vec![];
-                            sections.push((tr("Header của request").into(), header_lines(&e.spec["headers"], mask)));
-                            let body = e.spec["body"].as_str().unwrap_or("");
-                            if !body.is_empty() {
-                                sections.push((tr("Body của request").into(), body.chars().take(4000).collect()));
-                            }
-                            match &e.response {
-                                Ok(v) => {
-                                    sections.push((tr("Header của phản hồi").into(), header_lines(&v["headers"], mask)));
-                                    sections.push((tr("Body của phản hồi").into(), v["body"].as_str().unwrap_or("").chars().take(4000).collect()));
-                                }
-                                Err(err) => sections.push((tr("Lỗi").into(), err.clone())),
-                            }
-                            for (k, (t, s)) in sections.into_iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(t).size(11.0).family(crate::theme::semibold()).color(p.fg3));
-                                    // Copies what shows (credentials stay hidden while masked).
-                                    if !s.is_empty() && ui.push_id(k, |ui| kit::icon_btn(ui, p, "copy", tr("Chép phần này"))).inner.clicked() {
-                                        ui.ctx().copy_text(s.clone());
-                                    }
-                                });
-                                ui.add(egui::Label::new(RichText::new(s).monospace().size(11.5)).wrap());
-                                ui.add_space(4.0);
-                            }
+                            exchange_ui(ui, p, &e.spec, e.response.as_ref().map_err(String::as_str), mask);
                         });
                     });
                 }
@@ -2739,6 +2960,7 @@ impl Api {
         let mut close = false;
         let mut rerun = false;
         let mut rerun_failed = false;
+        let mut open_req: Option<usize> = None;
         let Some(run) = self.runner.as_mut() else { return };
         let total = run.queue.len();
         let done = run.rows.len();
@@ -2844,13 +3066,16 @@ impl Api {
                 if only_failed && !run.rows.is_empty() && !run.rows.iter().any(row_failed) {
                     ui.label(RichText::new(tr("Không có request nào lỗi.")).color(kit::ok_text(p)));
                 }
-                for (i, r) in run.rows.iter().enumerate() {
+                for (i, r) in run.rows.iter_mut().enumerate() {
                     if only_failed && !row_failed(r) {
                         continue;
                     }
                     egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        let url = console_url(&r.url, self.console_mask);
+                        let head = ui.horizontal(|ui| {
+                            ui.style_mut().interaction.selectable_labels = false;
+                            crate::icons::show(ui, if r.open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
                             ui.label(RichText::new(format!("{}", i + 1)).color(p.fg3));
                             left_label(ui, RichText::new(&r.method).size(11.0).family(crate::theme::bold()).color(method_color(&r.method, p)), 52.0, 18.0);
                             let room = ui.available_width();
@@ -2869,9 +3094,19 @@ impl Api {
                                     if name != r.name {
                                         nr.on_hover_text(&r.name);
                                     }
-                                    ui.add(egui::Label::new(RichText::new(&r.url).size(12.0).color(p.fg3)).truncate()).on_hover_text(&r.url);
+                                    ui.add(egui::Label::new(RichText::new(&url).size(12.0).color(p.fg3)).truncate()).on_hover_text(&url);
                                 });
                             });
+                        });
+                        let head = head.response.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if head.clicked() {
+                            r.open = !r.open;
+                        }
+                        head.context_menu(|ui| {
+                            if ui.button(tr("Mở request")).clicked() {
+                                open_req = Some(i);
+                                ui.close();
+                            }
                         });
                         ui.spacing_mut().interact_size.y = 20.0;
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -2884,6 +3119,31 @@ impl Api {
                                 if !t.1 {
                                     ui.label(RichText::new(tf(format!("thực tế {}", t.2))).size(12.0).color(p.fg3));
                                 }
+                            });
+                        }
+                        if r.open {
+                            ui.add_space(4.0);
+                            egui::Frame::new().fill(p.bg).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.push_id(("run-row", i), |ui| {
+                                    row30(ui, |ui| {
+                                        if kit::btn(ui, p, "external", tr("Mở request")).clicked() {
+                                            open_req = Some(i);
+                                        }
+                                        let mask = self.console_mask;
+                                        let (icon, tip) = if mask { ("eye-off", tr("Đang ẩn giá trị bí mật (Authorization, cookie, khoá trong URL) · bấm để hiện")) } else { ("eye", tr("Đang hiện giá trị bí mật · bấm để ẩn")) };
+                                        if kit::icon_btn_on(ui, p, icon, tip, !mask).clicked() {
+                                            self.console_mask = !mask;
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    match &r.detail {
+                                        Some(d) => exchange_ui(ui, p, &d.spec, d.response.as_ref().map_err(String::as_str), self.console_mask),
+                                        None => {
+                                            ui.label(RichText::new(tr("Lượt chạy dài: chi tiết của các dòng cũ không được giữ lại.")).color(p.fg3));
+                                        }
+                                    }
+                                });
                             });
                         }
                     });
@@ -2903,6 +3163,7 @@ impl Api {
                 }
             });
         });
+        let picked = open_req.and_then(|i| run.queue.get(i).cloned());
         if rerun_failed {
             run.queue = failed_queue(&run.queue, &run.rows);
             rerun = true;
@@ -2921,6 +3182,18 @@ impl Api {
             self.runner = None;
             self.run_view = false;
         }
+        if let Some((id, mut req)) = picked {
+            // As it is in the workspace now; one deleted since opens as a new request.
+            match id.as_deref().and_then(|id| find_node(self.cols(), id)).cloned() {
+                Some(n) => req = n,
+                None => {
+                    if let Some(o) = req.as_object_mut() {
+                        o.remove("id");
+                    }
+                }
+            }
+            self.open(&req);
+        }
     }
 
     fn modal_ui(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -2934,6 +3207,9 @@ impl Api {
         let mut close_tabs: Option<(bool, Vec<u64>)> = None;
         let mut delete_env: Option<String> = None;
         let mut clear_history = false;
+        let mut move_to: Option<(String, String, String)> = None;
+        // Closing settings: Some(true) save, Some(false) don't save.
+        let mut close_node: Option<(bool, String)> = None;
         let i = self.modal_index();
         let tab_names: HashMap<u64, (String, bool)> = self.tabs.iter().map(|t| (t.uid, (t.req["name"].as_str().unwrap_or("").to_string(), t.dirty))).collect();
         let hist_n = self.history.len();
@@ -2946,10 +3222,14 @@ impl Api {
             (Some(s), Some(t)) => build(&t.req, &variables(s, t.id.as_deref()), &effective_auth(s, t.id.as_deref(), &t.req["auth"])),
             _ => Value::Null,
         };
+        let moving = match &m {
+            Modal::MoveTo { id, .. } => Some(id.as_str()),
+            _ => None,
+        };
         let folders: Vec<(String, String)> = self.state.as_ref().map(|s| {
             let mut out = vec![];
             for c in s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-                folder_list(c, "", &mut out);
+                folder_list(c, "", moving, &mut out);
             }
             out
         }).unwrap_or_default();
@@ -3143,6 +3423,49 @@ impl Api {
                     }
                 });
             }
+            Modal::MoveTo { id, name, from, target } => {
+                ui.set_width(460.0);
+                ui.label(RichText::new(tf(format!("Chuyển \"{}\" tới", short(name, 40)))).family(crate::theme::semibold()).size(16.0));
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (fid, path) in &folders {
+                        let here = if fid == from { format!("{path}  ·  {}", tr("đang ở đây")) } else { path.clone() };
+                        if pick_row(ui, p, &here, target == fid).clicked() {
+                            *target = fid.clone();
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                modal_buttons(ui, |ui| {
+                    let ok = target != from;
+                    if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", tr("Chuyển"))).on_disabled_hover_text(tr("Chọn một thư mục khác")).clicked() || (ok && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        move_to = Some((id.clone(), name.clone(), target.clone()));
+                        close = true;
+                    }
+                    if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
+                        close = true;
+                    }
+                });
+            }
+            Modal::CloseNode { id, name } => {
+                ui.set_width(440.0);
+                ui.label(RichText::new(tf(format!("Lưu thay đổi của \"{}\"?", short(name, 40)))).family(crate::theme::semibold()).size(16.0));
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr("Thay đổi sẽ mất nếu bạn đóng mà không lưu.")).color(p.fg2));
+                ui.add_space(12.0);
+                modal_buttons(ui, |ui| {
+                    if kit::primary_btn(ui, p, "save", tr("Lưu")).clicked() {
+                        close_node = Some((true, id.clone()));
+                    }
+                    if kit::btn(ui, p, "", tr("Không lưu")).clicked() {
+                        close_node = Some((false, id.clone()));
+                    }
+                    if kit::btn(ui, p, "", tr("Huỷ")).clicked() {
+                        close = true;
+                    }
+                });
+                close |= close_node.is_some();
+            }
             Modal::Rename { id, name } => {
                 ui.set_width(380.0);
                 ui.label(RichText::new(tr("Đổi tên")).family(crate::theme::semibold()).size(16.0));
@@ -3219,6 +3542,23 @@ impl Api {
         match close_tabs {
             Some((true, uids)) => self.close_saving(ctx, &uids),
             Some((false, uids)) => self.close_tabs(&uids),
+            None => {}
+        }
+        if let Some((id, name, target)) = move_to {
+            self.move_to(ctx, &id, &name, &target);
+        }
+        match close_node {
+            Some((true, id)) => {
+                self.save_node(ctx, &id);
+                // Still different: it was not written (the status line says why), so it stays open.
+                if !self.node_edits.iter().any(|e| e.id == id && e.dirty(self.cols())) {
+                    self.node_open = None;
+                }
+            }
+            Some((false, id)) => {
+                self.node_edits.retain(|e| e.id != id);
+                self.node_open = None;
+            }
             None => {}
         }
         if let Some(id) = delete_env {
@@ -3478,6 +3818,31 @@ fn row_failed(r: &RunRow) -> bool {
     r.error || r.tests.iter().any(|t| !t.1)
 }
 
+/// How many rows of a run keep what was sent and answered: the newest ones, and as many failed
+/// ones before them.
+const RUN_DETAILS: usize = 200;
+
+/// Lets go of the bodies of old rows, one row at a time as the run goes on.
+fn drop_old_details(rows: &mut [RunRow]) {
+    let Some(i) = rows.len().checked_sub(RUN_DETAILS + 1) else { return };
+    if !row_failed(&rows[i]) {
+        rows[i].detail = None;
+    } else if rows[..=i].iter().filter(|r| r.detail.is_some()).count() > RUN_DETAILS {
+        if let Some(r) = rows[..=i].iter_mut().find(|r| r.detail.is_some()) {
+            r.detail = None;
+        }
+    }
+}
+
+/// A request as sent, with a long body cut as `keep_response` cuts an answer's.
+fn cut_spec(mut spec: Value) -> Value {
+    const MAX: usize = 64 * 1024;
+    if let Some(b) = spec["body"].as_str().filter(|b| b.len() > MAX) {
+        spec["body"] = json!(format!("{}…", &b[..b.floor_char_boundary(MAX)]));
+    }
+    spec
+}
+
 /// The requests of a run that failed (HTTP / network error or a failing test), for "Run failed
 /// again". Rows come back in queue order, one per request sent, so row k is queue[k].
 fn failed_queue(queue: &[(Option<String>, Value)], rows: &[RunRow]) -> Vec<(Option<String>, Value)> {
@@ -3628,7 +3993,10 @@ fn active_after(len: usize, active: usize, gone: &[usize]) -> usize {
     (keep - gone.iter().filter(|g| **g < keep).count()).min(left - 1)
 }
 
-fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<TreeOp>, depth: usize, open_id: Option<&str>) {
+/// One row of the collection tree with its menu, then (when open) what is inside it.
+/// `pos`: its place among its neighbours and how many there are.
+#[allow(clippy::too_many_arguments)]
+fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<TreeOp>, depth: usize, pos: (usize, usize), open_id: Option<&str>) {
     let kind = node["type"].as_str().unwrap_or("request");
     let indent = 4.0 + depth as f32 * 14.0;
     let w = ui.available_width();
@@ -3675,6 +4043,8 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
                 ui.close();
             }
             ui.separator();
+            place_menu(ui, ops, &id, &name, pos, f.is_empty(), true);
+            ui.separator();
             if ui.button(RichText::new(tr("Xoá")).color(kit::bad_text(p))).clicked() {
                 ops.push(TreeOp::Delete(id.clone(), name.clone()));
                 ui.close();
@@ -3689,13 +4059,15 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
         return;
     }
     let child_f = if name_hit { "" } else { f };
-    let cid = egui::Id::NULL.with(("api-tree", id.as_str()));
+    let cid = tree_state_id(&id);
     let default = depth == 0 && node["open"].as_bool().unwrap_or(false);
     let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), cid, default);
     let is_open = st.is_open() || !f.is_empty();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
     let hov = resp.hovered();
-    if hov {
+    if open_id == Some(id.as_str()) {
+        ui.painter().rect_filled(r, 5.0, p.sel);
+    } else if hov {
         ui.painter().rect_filled(r, 5.0, p.bg3);
     }
     let x = r.left() + indent;
@@ -3741,6 +4113,10 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
             ui.close();
         }
         ui.separator();
+        if ui.button(tr("Thiết lập…")).on_hover_text(if kind == "collection" { tr("Auth và biến dùng chung cho mọi request bên trong") } else { tr("Auth dùng chung cho mọi request bên trong") }).clicked() {
+            ops.push(TreeOp::Settings(id.clone()));
+            ui.close();
+        }
         if ui.button(tr("Đổi tên")).clicked() {
             ops.push(TreeOp::Rename(id.clone(), name.clone()));
             ui.close();
@@ -3754,6 +4130,8 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
             ui.close();
         }
         ui.separator();
+        place_menu(ui, ops, &id, &name, pos, f.is_empty(), kind != "collection");
+        ui.separator();
         if ui.button(RichText::new(tr("Xoá")).color(kit::bad_text(p))).clicked() {
             ops.push(TreeOp::Delete(id.clone(), name.clone()));
             ui.close();
@@ -3761,8 +4139,31 @@ fn tree(ui: &mut egui::Ui, p: &Palette, node: &Value, f: &str, ops: &mut Vec<Tre
     });
     st.store(ui.ctx());
     if is_open {
-        for it in node["items"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-            tree(ui, p, it, child_f, ops, depth + 1, open_id);
+        let items = node["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        for (i, it) in items.iter().enumerate() {
+            tree(ui, p, it, child_f, ops, depth + 1, (i, items.len()), open_id);
+        }
+    }
+}
+
+/// Where a folder of the tree keeps whether it is open.
+fn tree_state_id(id: &str) -> egui::Id {
+    egui::Id::NULL.with(("api-tree", id))
+}
+
+/// "Move to…", up and down in the menu of a tree row. While searching, neighbours are hidden and a
+/// step would show nothing: up and down wait.
+fn place_menu(ui: &mut egui::Ui, ops: &mut Vec<TreeOp>, id: &str, name: &str, pos: (usize, usize), all_shown: bool, can_leave: bool) {
+    if can_leave && ui.button(tr("Chuyển tới…")).clicked() {
+        ops.push(TreeOp::MoveTo(id.to_string(), name.to_string()));
+        ui.close();
+    }
+    for (label, by, ok) in [(tr("Đưa lên"), -1, pos.0 > 0), (tr("Đưa xuống"), 1, pos.0 + 1 < pos.1)] {
+        let r = ui.add_enabled(all_shown && ok, egui::Button::new(label));
+        let r = if all_shown { r } else { r.on_disabled_hover_text(tr("Xoá tìm kiếm để đổi thứ tự")) };
+        if r.clicked() {
+            ops.push(TreeOp::Shift(id.to_string(), by));
+            ui.close();
         }
     }
 }
@@ -3814,6 +4215,127 @@ fn remove_node(items: &mut Value, id: &str) -> bool {
         return true;
     }
     arr.iter_mut().any(|it| it.get_mut("items").is_some_and(|c| remove_node(c, id)))
+}
+
+/// What a move or a settings change replaced or put there, so it can be taken back or done again.
+#[derive(Clone, Debug, PartialEq)]
+enum NodeState {
+    /// In this folder (None: among the collections), at this index.
+    Place { parent: Option<String>, index: usize },
+    /// Null: the node had no such field.
+    Settings { auth: Value, vars: Value },
+}
+
+/// A change of the tree that Relay has not confirmed.
+struct TreeWrite {
+    id: String,
+    before: NodeState,
+    after: NodeState,
+}
+
+impl NodeState {
+    /// Brings a node into this state; false (and nothing changed) when that is not possible now.
+    fn apply(&self, cols: &mut Value, id: &str) -> bool {
+        match self {
+            NodeState::Place { parent, index } => place_node(cols, id, parent.as_deref(), *index),
+            NodeState::Settings { auth, vars } => {
+                let Some(o) = find_node_mut(cols, id).and_then(Value::as_object_mut) else { return false };
+                for (k, v) in [("auth", auth), ("variables", vars)] {
+                    if v.is_null() {
+                        o.remove(k);
+                    } else {
+                        o.insert(k.into(), v.clone());
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// The settings a collection or folder has, as the editor shows them: a collection has nothing
+/// above it to inherit from, and only its variables are used.
+fn node_settings(node: &Value) -> (Value, Value) {
+    let coll = node["type"] == "collection";
+    let mut auth = Some(&node["auth"]).filter(|a| a.is_object()).cloned().unwrap_or(json!({}));
+    if !auth["type"].is_string() || (coll && auth["type"] == "inherit") {
+        auth["type"] = json!(if coll { "none" } else { "inherit" });
+    }
+    (auth, Some(&node["variables"]).filter(|v| coll && v.is_array()).cloned().unwrap_or(json!([])))
+}
+
+/// Where a node is now, as a `NodeState::Place`.
+fn node_place(cols: &Value, id: &str) -> Option<NodeState> {
+    fn walk(items: &Value, parent: Option<&str>, id: &str) -> Option<NodeState> {
+        for (index, it) in items.as_array()?.iter().enumerate() {
+            if it["id"] == id {
+                return Some(NodeState::Place { parent: parent.map(str::to_string), index });
+            }
+            if let Some(x) = walk(&it["items"], Some(it["id"].as_str().unwrap_or("")), id) {
+                return Some(x);
+            }
+        }
+        None
+    }
+    walk(cols, None, id)
+}
+
+/// Puts a node into a folder (None: among the collections) at an index counted without the node
+/// itself; one past the end is the end. Refused, with nothing changed, when a part is gone, for a
+/// collection inside another one or a request outside, and into the node itself or anything in it.
+fn place_node(cols: &mut Value, id: &str, parent: Option<&str>, index: usize) -> bool {
+    let Some(list) = cols.as_array() else { return false };
+    let Some(node) = find_node(list, id) else { return false };
+    if (node["type"] == "collection") != parent.is_none() {
+        return false;
+    }
+    if let Some(to) = parent {
+        let mut inside = HashSet::new();
+        subtree_ids(node, &mut inside);
+        if to == id || inside.contains(to) || !find_node(list, to).is_some_and(|n| n["type"] == "collection" || n["type"] == "folder") {
+            return false;
+        }
+    }
+    let node = node.clone();
+    // Built aside: the workspace changes only when every step worked.
+    let mut next = cols.clone();
+    // An id used twice (a workspace edited by hand): which one is meant is not known.
+    if !remove_node(&mut next, id) || next.as_array().is_some_and(|a| find_node(a, id).is_some()) {
+        return false;
+    }
+    let list = match parent {
+        None => Some(&mut next),
+        Some(to) => find_node_mut(&mut next, to).map(|n| &mut n["items"]),
+    };
+    let Some(list) = list else { return false };
+    if !list.is_array() {
+        *list = json!([]);
+    }
+    let Some(a) = list.as_array_mut() else { return false };
+    a.insert(index.min(a.len()), node);
+    *cols = next;
+    true
+}
+
+/// Moves a request or folder to the end of another folder; false when it is there already.
+fn move_node(cols: &mut Value, id: &str, target: &str) -> bool {
+    match node_place(cols, id) {
+        Some(NodeState::Place { parent: Some(from), .. }) if from != target => place_node(cols, id, Some(target), usize::MAX),
+        _ => false,
+    }
+}
+
+/// Moves a node past `by` neighbours, up (negative) or down; false when there are not so many.
+fn shift_node(cols: &mut Value, id: &str, by: i32) -> bool {
+    let Some(NodeState::Place { parent, index }) = node_place(cols, id) else { return false };
+    let n = match parent.as_deref() {
+        None => cols.as_array().map_or(0, Vec::len),
+        Some(f) => cols.as_array().and_then(|c| find_node(c, f)).and_then(|f| f["items"].as_array()).map_or(0, Vec::len),
+    };
+    match index.checked_add_signed(by as isize).filter(|to| by != 0 && *to < n) {
+        Some(to) => place_node(cols, id, parent.as_deref(), to),
+        None => false,
+    }
 }
 
 /// Copies an environment (new id, "<name> Copy") right after itself; returns the copy's id.
@@ -3879,16 +4401,17 @@ fn collect_requests(node: &Value, out: &mut Vec<Value>) {
     }
 }
 
-/// Collections and folders as (id, "Collection / Folder") for "Save to".
-fn folder_list(node: &Value, prefix: &str, out: &mut Vec<(String, String)>) {
+/// Collections and folders as (id, "Collection / Folder") for "Save to" and "Move to", without the
+/// folder `skip` and what is inside it.
+fn folder_list(node: &Value, prefix: &str, skip: Option<&str>, out: &mut Vec<(String, String)>) {
     let kind = node["type"].as_str().unwrap_or("request");
-    if kind != "collection" && kind != "folder" {
+    if (kind != "collection" && kind != "folder") || (skip.is_some() && node["id"].as_str() == skip) {
         return;
     }
     let path = if prefix.is_empty() { node["name"].as_str().unwrap_or("").to_string() } else { format!("{prefix} / {}", node["name"].as_str().unwrap_or("")) };
     out.push((node["id"].as_str().unwrap_or("").to_string(), path.clone()));
     for it in node["items"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        folder_list(it, &path, out);
+        folder_list(it, &path, skip, out);
     }
 }
 
@@ -4034,20 +4557,24 @@ fn uses_secret_vars(req: &Value, auth: &Value, vars: &HashMap<String, String>) -
     used_vars(&req.to_string()).iter().chain(used_vars(&auth.to_string()).iter()).any(|n| is_secret_var(vars, n))
 }
 
-/// Variables in Relay's order: environment, collection, globals.
+/// Variables for a request (or folder) of the workspace.
 fn variables(state: &Value, id: Option<&str>) -> HashMap<String, String> {
+    let mut path = vec![];
+    if let (Some(id), Some(cols)) = (id, state["collections"].as_array()) {
+        if !path_to(cols, id, &mut path) {
+            path.clear();
+        }
+    }
+    variables_with(state, path.first().map_or(&Value::Null, |c| &c["variables"]))
+}
+
+/// Variables in Relay's order: environment, collection (these rows), globals.
+fn variables_with(state: &Value, collection: &Value) -> HashMap<String, String> {
     let mut m = HashMap::new();
     if let Some(env) = state["environments"].as_array().and_then(|a| a.iter().find(|e| e["id"] == state["activeEnv"])) {
         add_kv(&mut m, &env["values"]);
     }
-    if let (Some(id), Some(cols)) = (id, state["collections"].as_array()) {
-        let mut path = vec![];
-        if path_to(cols, id, &mut path) {
-            if let Some(c) = path.first() {
-                add_kv(&mut m, &c["variables"]);
-            }
-        }
-    }
+    add_kv(&mut m, collection);
     add_kv(&mut m, &state["globals"]);
     m
 }
@@ -4387,6 +4914,34 @@ fn header_lines(headers: &Value, mask: bool) -> String {
                 .join("\n")
         })
         .unwrap_or_default()
+}
+
+/// A request as sent and its answer: headers and bodies, each with a copy button (console, runner).
+fn exchange_ui(ui: &mut egui::Ui, p: &Palette, spec: &Value, response: Result<&Value, &str>, mask: bool) {
+    let mut sections: Vec<(&str, String)> = vec![(tr("Header của request"), header_lines(&spec["headers"], mask))];
+    let start = |v: &Value| v["body"].as_str().unwrap_or("").chars().take(4000).collect::<String>();
+    let body = start(spec);
+    if !body.is_empty() {
+        sections.push((tr("Body của request"), body));
+    }
+    match response {
+        Ok(v) => {
+            sections.push((tr("Header của phản hồi"), header_lines(&v["headers"], mask)));
+            sections.push((tr("Body của phản hồi"), start(v)));
+        }
+        Err(err) => sections.push((tr("Lỗi"), err.to_string())),
+    }
+    for (k, (t, s)) in sections.into_iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t).size(11.0).family(crate::theme::semibold()).color(p.fg3));
+            // Copies what shows (credentials stay hidden while masked).
+            if !s.is_empty() && ui.push_id(k, |ui| kit::icon_btn(ui, p, "copy", tr("Chép phần này"))).inner.clicked() {
+                ui.ctx().copy_text(s.clone());
+            }
+        });
+        ui.add(egui::Label::new(RichText::new(s).monospace().size(11.5)).wrap());
+        ui.add_space(4.0);
+    }
 }
 
 /// A URL for the console; with `mask`, a password before the host and secret query values hidden.
@@ -4774,7 +5329,8 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
         if body_mode == "none" { "Body".to_string() } else { "Body ●".to_string() },
         if nt > 0 { format!("Tests ({nt})") } else { "Tests".into() },
         if nv > 0 { tf(format!("Đặt biến ({nv})")) } else { tr("Đặt biến").into() },
-        tr("Cài đặt").to_string(),
+        // The dot: there is a description to read.
+        if t.req["description"].as_str().is_some_and(|d| !d.trim().is_empty()) { format!("{} ●", tr("Cài đặt")) } else { tr("Cài đặt").to_string() },
     ];
     ui.push_id("req-tabs", |ui| {
         tabs_fit(ui, p, &mut t.req_tab, &[(ReqTab::Params, &labels[0]), (ReqTab::Auth, &labels[1]), (ReqTab::Headers, &labels[2]), (ReqTab::Body, &labels[3]), (ReqTab::Tests, &labels[4]), (ReqTab::Vars, &labels[5]), (ReqTab::Settings, &labels[6])], ui.available_width());
@@ -4831,7 +5387,7 @@ fn request_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String
                 kv_table(ui, p, &mut t.req["headers"], "headers", false, &mut t.bulk, ("Key", "Value"), Some(vars));
             }
             ReqTab::Body => body_ui(ui, p, &mut t.req["body"], &mut t.bulk, vars),
-            ReqTab::Auth => auth_ui(ui, p, &mut t.req["auth"], vars, &mut token),
+            ReqTab::Auth => auth_ui(ui, p, &mut t.req["auth"], vars, &mut token, "request"),
             ReqTab::Tests => tests_ui(ui, p, &mut t.req),
             ReqTab::Vars => captures_ui(ui, p, &mut t.req),
             ReqTab::Settings => settings_ui(ui, p, &mut t.req),
@@ -5929,6 +6485,24 @@ fn masked_anywhere(req: &Value) -> Option<(ReqTab, String)> {
     None
 }
 
+/// Puts the access token of a token answer into `auth` and says how it went; true when it did.
+fn take_token(ctx: &egui::Context, auth: &mut Value, r: Result<Value, String>) -> bool {
+    match r.map(|v| serde_json::from_str::<Value>(v["body"].as_str().unwrap_or("")).unwrap_or(Value::Null)) {
+        Ok(v) if token_of(&v).is_some() => {
+            if !auth["oauth2"].is_object() {
+                auth["oauth2"] = json!({});
+            }
+            auth["oauth2"]["accessToken"] = json!(token_of(&v).unwrap_or_default());
+            kit::toast(ctx, kit::Kind::Ok, tr("Đã lấy access token mới"));
+            return true;
+        }
+        // Only the answer's keys: its values may be secrets.
+        Ok(v) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không có access_token trong phản hồi (các khóa: {})", token_answer_keys(&v)))),
+        Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Lấy token thất bại: {e}"))),
+    }
+    false
+}
+
 /// Why a request with a masked secret is not sent.
 fn masked_send_text(place: &str) -> String {
     tf(format!("Chưa gửi: {place} còn giá trị đã ẩn (••••). DevSuite không lưu giá trị bí mật; hãy nhập lại."))
@@ -5999,7 +6573,9 @@ fn same_text(a: &str, b: &str) -> bool {
 /// form fields and cookies by name, JSON values by path. None when nothing could be put back. A
 /// URL whose address was edited stays masked: the secret may not be meant for the new one.
 fn refill_text(cur: &str, masked: &str, plain: &str) -> Option<String> {
-    let out = if cur.trim_start().starts_with(['{', '[']) {
+    let out = if cur.trim_start().starts_with('<') {
+        refill_xml(cur, plain)
+    } else if cur.trim_start().starts_with(['{', '[']) {
         match (serde_json::from_str::<Value>(cur), serde_json::from_str::<Value>(masked), serde_json::from_str::<Value>(plain)) {
             (Ok(mut c), Ok(m), Ok(p)) => {
                 let before = c.clone();
@@ -6099,6 +6675,25 @@ fn refill_json_like(cur: &str, plain: &str) -> String {
     out
 }
 
+/// The same for XML: a masked element or attribute takes the saved value of that name.
+fn refill_xml(cur: &str, plain: &str) -> String {
+    let (saved, here) = (crate::apix::xml_secrets(plain), crate::apix::xml_secrets(cur));
+    let mut out = String::with_capacity(cur.len());
+    let mut at = 0;
+    for (i, (key, span)) in here.iter().enumerate() {
+        let olds: Vec<&str> = saved.iter().filter(|x| x.0 == *key).map(|x| &plain[x.1.clone()]).collect();
+        let turn = here[..i].iter().filter(|x| x.0 == *key).count();
+        let text = &cur[span.clone()];
+        if olds.len() == here.iter().filter(|x| x.0 == *key).count() && text.contains(crate::apix::MASK) && crate::apix::mask_secret(olds[turn]) == text {
+            out.push_str(&cur[at..span.start]);
+            out.push_str(olds[turn]);
+            at = span.end;
+        }
+    }
+    out.push_str(&cur[at..]);
+    out
+}
+
 /// Puts back the secrets the history file hides, from the saved request: only where the saved
 /// value masks to exactly what is there, so an edited value is never replaced.
 fn refill_masked(req: &mut Value, saved: &Value) {
@@ -6140,7 +6735,9 @@ fn refill_masked(req: &mut Value, saved: &Value) {
 /// only; edits and new requests whole, secrets masked. A very big one keeps its id alone.
 /// `cols`: the workspace's collections (None: not loaded), to tell a secret edited here from the
 /// saved one: both would be written as "••••", and the old one came back in its place.
-fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
+/// `writing`: requests put into the workspace by a save not confirmed yet; their tabs count as
+/// edited, against the request as it was before.
+fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>, writing: &[&NodeWrite]) -> Value {
     const MAX: usize = 512 * 1024;
     let mut out = vec![];
     let mut on = 0;
@@ -6149,14 +6746,16 @@ fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
             continue;
         }
         let mut e = json!({ "id": t.id });
-        if t.dirty || t.id.is_none() {
+        let write = writing.iter().find(|w| t.id.as_deref() == Some(w.id.as_str()));
+        let dirty = t.dirty || write.is_some();
+        if dirty || t.id.is_none() {
             let (mut req, _) = crate::apix::redact_entry(&t.req, None);
             if let Some(id) = t.id.as_deref() {
-                mark_edited(&mut req, &t.req, cols.and_then(|c| find_node(c, id)));
+                mark_edited(&mut req, &t.req, write.and_then(|w| w.before.as_ref()).or_else(|| cols.and_then(|c| find_node(c, id))));
             }
             if req.to_string().len() <= MAX {
                 e["req"] = req;
-                e["dirty"] = json!(t.dirty);
+                e["dirty"] = json!(dirty);
             } else if t.id.is_none() {
                 continue;
             }
@@ -6555,7 +7154,10 @@ const AUTH_TYPES: [(&str, &str, &str); 6] = [
     ("oauth2", "OAuth 2.0", "Lấy access token từ một token URL, rồi gửi nó dạng Bearer token."),
 ];
 
-fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String, String>, token: &mut Option<Pending>) {
+/// The auth form. `of`: whose auth it is: "request", "folder" or "collection" (which has nothing
+/// to inherit from).
+fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String, String>, token: &mut Option<Pending>, of: &str) {
+    let request = of == "request";
     if !a.is_object() {
         *a = json!({ "type": "inherit" });
     }
@@ -6570,14 +7172,19 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
             section_label(ui, p, tr("KIỂU AUTH"));
             let cur = AUTH_TYPES.iter().find(|x| x.0 == ty).copied().unwrap_or(AUTH_TYPES[0]);
             egui::ComboBox::from_id_salt("auth-type").selected_text(tr(cur.1)).width(left_w - 12.0).truncate().show_ui(ui, |ui| {
-                for (k, l, _) in AUTH_TYPES {
+                for (k, l, _) in AUTH_TYPES.into_iter().filter(|x| of != "collection" || x.0 != "inherit") {
                     if ui.selectable_label(ty == k, tr(l)).clicked() {
                         a["type"] = json!(k);
                     }
                 }
             });
             ui.add_space(6.0);
-            ui.label(RichText::new(tr(cur.2)).size(12.0).color(p.fg3));
+            let help = match cur.0 {
+                "inherit" if !request => tr("Dùng auth của thư mục cha hoặc collection."),
+                "none" if !request => tr("Các request kế thừa không gửi auth nào."),
+                _ => tr(cur.2),
+            };
+            ui.label(RichText::new(help).size(12.0).color(p.fg3));
             ui.add_space(4.0);
             ui.label(RichText::new(tr("Giá trị có thể dùng {{biến}}.")).size(11.5).color(p.fg3));
         });
@@ -6599,18 +7206,13 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                 "apikey" => {
                     auth_field(ui, p, a, ["apikey", "key"], "Key", false);
                     auth_field(ui, p, a, ["apikey", "value"], "Value", true);
-                    ui.horizontal(|ui| {
-                        left_label(ui, RichText::new(tr("Thêm vào")).color(p.fg2), 120.0, 26.0);
-                        let cur = a["apikey"]["in"].as_str().unwrap_or("header").to_string();
-                        for (k, l) in [("header", "Header"), ("query", "Query Params")] {
-                            if ui.radio(cur == k, l).clicked() {
-                                if !a["apikey"].is_object() {
-                                    a["apikey"] = json!({});
-                                }
-                                a["apikey"]["in"] = json!(k);
-                            }
+                    let cur = a["apikey"]["in"].as_str().unwrap_or("header").to_string();
+                    if let Some(k) = radio_row(ui, p, tr("Thêm vào"), &cur, [("header", "Header"), ("query", "Query Params")]) {
+                        if !a["apikey"].is_object() {
+                            a["apikey"] = json!({});
                         }
-                    });
+                        a["apikey"]["in"] = json!(k);
+                    }
                 }
                 "oauth2" => {
                     if !a["oauth2"].is_object() {
@@ -6636,15 +7238,10 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                         auth_field(ui, p, a, ["oauth2", "username"], tr("Tên đăng nhập"), false);
                         auth_field(ui, p, a, ["oauth2", "password"], tr("Mật khẩu"), true);
                     }
-                    ui.horizontal(|ui| {
-                        left_label(ui, RichText::new("Client auth").color(p.fg2), 120.0, 26.0);
-                        let cur = a["oauth2"]["clientAuth"].as_str().unwrap_or("header").to_string();
-                        for (k, l) in [("header", tr("Header Basic auth")), ("body", tr("Trong body"))] {
-                            if ui.radio(cur == k, l).clicked() {
-                                a["oauth2"]["clientAuth"] = json!(k);
-                            }
-                        }
-                    });
+                    let cur = a["oauth2"]["clientAuth"].as_str().unwrap_or("header").to_string();
+                    if let Some(k) = radio_row(ui, p, "Client auth", &cur, [("header", tr("Header Basic auth")), ("body", tr("Trong body"))]) {
+                        a["oauth2"]["clientAuth"] = json!(k);
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let busy = token.is_some();
@@ -6687,7 +7284,7 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
                 }
                 "inherit" | "none" => {
                     ui.add_space(20.0);
-                    ui.label(RichText::new(if ty == "none" { tr("Request này không gửi auth nào.") } else { tr("Auth lấy từ thư mục cha hoặc collection.") }).color(p.fg3));
+                    ui.label(RichText::new(if ty == "none" && !request { tr("Chọn một kiểu auth để dùng chung cho mọi request bên trong.") } else if ty == "none" { tr("Request này không gửi auth nào.") } else { tr("Auth lấy từ thư mục cha hoặc collection.") }).color(p.fg3));
                 }
                 _ => {}
             }
@@ -6698,6 +7295,29 @@ fn auth_ui(ui: &mut egui::Ui, p: &Palette, a: &mut Value, vars: &HashMap<String,
     } else {
         ui.horizontal_top(body);
     }
+}
+
+/// Two choices behind a label, one under the other when the pane is too narrow for both (side by
+/// side they widened the whole page past its right edge). Returns the one clicked.
+fn radio_row(ui: &mut egui::Ui, p: &Palette, label: &str, cur: &str, choices: [(&'static str, &str); 2]) -> Option<&'static str> {
+    let mut picked = None;
+    ui.horizontal_top(|ui| {
+        left_label(ui, RichText::new(label).color(p.fg2), 120.0, 26.0);
+        let narrow = ui.available_width() < 270.0;
+        let mut add = |ui: &mut egui::Ui| {
+            for (k, l) in choices {
+                if ui.radio(cur == k, l).clicked() {
+                    picked = Some(k);
+                }
+            }
+        };
+        if narrow {
+            ui.vertical(|ui| add(ui));
+        } else {
+            add(ui);
+        }
+    });
+    picked
 }
 
 fn auth_field(ui: &mut egui::Ui, p: &Palette, a: &mut Value, path: [&str; 2], label: &str, secret: bool) {
@@ -6721,7 +7341,8 @@ fn settings_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
     let row = |ui: &mut egui::Ui, title: &str, help: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 180.0).max(240.0));
+                // The switches stay near their texts in a wide window.
+                ui.set_width((ui.available_width() - 180.0).clamp(240.0, 460.0));
                 ui.label(RichText::new(title).family(crate::theme::semibold()));
                 ui.label(RichText::new(help).size(12.0).color(p.fg3));
             });
@@ -6749,6 +7370,12 @@ fn settings_ui(ui: &mut egui::Ui, p: &Palette, req: &mut Value) {
     }
     if timeout != s["timeout"].as_u64().unwrap_or(0) {
         s["timeout"] = json!(timeout);
+    }
+    ui.label(RichText::new(tr("Mô tả")).family(crate::theme::semibold()));
+    let mut text = req["description"].as_str().unwrap_or("").to_string();
+    let w = ui.available_width().min(640.0);
+    if ui.add(egui::TextEdit::multiline(&mut text).hint_text(tr("Ghi chú cho request này (đi theo khi xuất ra Postman)")).desired_rows(3).desired_width(w)).changed() {
+        req["description"] = json!(text);
     }
 }
 
@@ -7310,7 +7937,7 @@ fn gen_code(spec: &Value, lang: &str) -> String {
         }
         "HTTPie" => {
             // HTTPie reads "name:=…", "name=@file"… as other kinds of item: such characters in a
-            // name, or first in a value, are escaped.
+            // name, or first in a value, are escaped. --form without a file would send urlencoded.
             let key = |s: &str| s.chars().flat_map(|c| if ":=@;".contains(c) { vec!['\\', c] } else { vec![c] }).collect::<String>();
             let val = |s: &str| if s.starts_with([':', '=', '@', ';']) { format!("\\{s}") } else { s.to_string() };
             let method = if plain_method { method.to_string() } else { sq(method) };
@@ -7318,7 +7945,7 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             if !body.is_empty() && multipart.is_empty() && file.is_empty() {
                 o.push_str(&format!("printf %s {} | ", sq(body)));
             }
-            o.push_str(&format!("http {}{}{method} {}", basic.as_ref().map(|b| format!("--auth {} ", sq(b))).unwrap_or_default(), if multipart.is_empty() { "" } else { "--form " }, sq(url)));
+            o.push_str(&format!("http {}{}{method} {}", basic.as_ref().map(|b| format!("--auth {} ", sq(b))).unwrap_or_default(), if multipart.is_empty() { "" } else { "--multipart " }, sq(url)));
             for (k, v) in &headers_nomp {
                 o.push_str(&format!(" \\\n  {}", sq(&format!("{}:{}", key(k), val(v)))));
             }
@@ -8087,6 +8714,20 @@ fn form_path(s: &str) -> String {
     out
 }
 
+/// Where `curl -T file` sends to: a URL without a file name at its end gets the name of the file.
+fn upload_url(url: &str, file: &str) -> String {
+    if url.contains(['?', '#']) {
+        return url.to_string();
+    }
+    let host = url.find("://").map_or(0, |i| i + 3);
+    let slash = match url[host..].rfind('/') {
+        Some(i) if host + i + 1 == url.len() => "",
+        Some(_) => return url.to_string(),
+        None => "/",
+    };
+    format!("{url}{slash}{}", enc(file.rsplit(['/', '\\']).next().unwrap_or(file)))
+}
+
 /// Fills a request from a `curl …` command (method, URL, headers, body, basic auth).
 fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let mut w = shell_words(cmd.trim());
@@ -8097,6 +8738,8 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     // -F fields (text, may name a file) and the files of -d @file.
     let mut form: Vec<(String, bool)> = vec![];
     let mut files: Vec<String> = vec![];
+    // -T: the file that is the whole body of a PUT.
+    let mut upload: Option<String> = None;
     let mut mixed = false;
     let mut get = false;
     let mut head = false;
@@ -8142,6 +8785,12 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
                     None => durl.push((String::new(), v)),
                 }
             }
+            "-T" | "--upload-file" => {
+                // A second one belongs to a second URL; "-" and "." read stdin.
+                mixed |= upload.is_some();
+                upload = Some(val()).filter(|f| !f.is_empty());
+                mixed |= matches!(upload.as_deref(), Some("-" | "."));
+            }
             "--url-query" => uquery.push(val()),
             "--oauth2-bearer" => bearer = Some(val()),
             "-I" | "--head" => head = true,
@@ -8158,7 +8807,7 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
             "-b" | "--cookie" => headers.push(format!("Cookie: {}", val())),
             // Options with a value this import does not use: the value is skipped, so it is not
             // taken for the URL (`curl --max-redirs 5 https://…` read "5" as the URL).
-            "-o" | "--output" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" | "--max-redirs" | "--cacert" | "--capath" | "-E" | "--cert" | "--cert-type" | "--key" | "--key-type" | "--pass" | "-c" | "--cookie-jar" | "-D" | "--dump-header" | "-T" | "--upload-file" | "--resolve" | "--connect-to" | "--interface" | "--limit-rate" | "-r" | "--range" | "--retry-delay" | "--retry-max-time" | "-U" | "--proxy-user" | "-K" | "--config" | "--trace" | "--trace-ascii" | "--stderr" | "-y" | "--speed-time" | "-Y" | "--speed-limit" | "--keepalive-time" | "--expect100-timeout" | "--happy-eyeballs-timeout-ms" | "--dns-servers" | "--noproxy" | "--proxy-header" | "--ciphers" | "--tls-max" | "--aws-sigv4" | "--unix-socket" | "--abstract-unix-socket" | "-C" | "--continue-at" | "-P" | "--ftp-port" | "-Q" | "--quote" | "-t" | "--telnet-option" | "-z" | "--time-cond" | "--proto" | "--proto-default" | "--proto-redir" | "--output-dir" | "--max-filesize" | "--netrc-file" | "--doh-url" | "--pinnedpubkey" | "--request-target" | "--etag-save" | "--etag-compare" | "--tls13-ciphers" | "--curves" | "--socks4" | "--socks4a" | "--socks5" | "--socks5-hostname" | "--preproxy" | "--crlfile" | "--local-port" => {
+            "-o" | "--output" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" | "--max-redirs" | "--cacert" | "--capath" | "-E" | "--cert" | "--cert-type" | "--key" | "--key-type" | "--pass" | "-c" | "--cookie-jar" | "-D" | "--dump-header" | "--resolve" | "--connect-to" | "--interface" | "--limit-rate" | "-r" | "--range" | "--retry-delay" | "--retry-max-time" | "-U" | "--proxy-user" | "-K" | "--config" | "--trace" | "--trace-ascii" | "--stderr" | "-y" | "--speed-time" | "-Y" | "--speed-limit" | "--keepalive-time" | "--expect100-timeout" | "--happy-eyeballs-timeout-ms" | "--dns-servers" | "--noproxy" | "--proxy-header" | "--ciphers" | "--tls-max" | "--aws-sigv4" | "--unix-socket" | "--abstract-unix-socket" | "-C" | "--continue-at" | "-P" | "--ftp-port" | "-Q" | "--quote" | "-t" | "--telnet-option" | "-z" | "--time-cond" | "--proto" | "--proto-default" | "--proto-redir" | "--output-dir" | "--max-filesize" | "--netrc-file" | "--doh-url" | "--pinnedpubkey" | "--request-target" | "--etag-save" | "--etag-compare" | "--tls13-ciphers" | "--curves" | "--socks4" | "--socks4a" | "--socks5" | "--socks5-hostname" | "--preproxy" | "--crlfile" | "--local-port" => {
                 val();
             }
             s if s.starts_with('-') => {}
@@ -8173,10 +8822,14 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let mut url = url.ok_or_else(|| tr("lệnh không có URL").to_string())?;
     // A file is a body only on its own; its text cannot be put into a form, a query or beside other data.
     let file = files.pop();
+    mixed |= upload.is_some() && (file.is_some() || !data.is_empty() || !durl.is_empty() || !form.is_empty());
     mixed |= !files.is_empty() || file.as_deref() == Some("-") || (file.is_some() && (get || !data.is_empty() || !durl.is_empty() || !form.is_empty()));
     mixed |= form.iter().any(|(f, read)| *read && f.split_once('=').is_some_and(|(_, v)| v.starts_with('<')));
     if mixed {
-        return Err(tr("chưa nhập được lệnh lấy một phần dữ liệu từ tệp hoặc stdin; chỉ nhận một tệp làm cả body (--data-binary @tệp) hoặc tệp trong form (-F tên=@tệp)").into());
+        return Err(tr("chưa nhập được lệnh lấy một phần dữ liệu từ tệp hoặc stdin; chỉ nhận một tệp làm cả body (--data-binary @tệp, -T tệp) hoặc tệp trong form (-F tên=@tệp)").into());
+    }
+    if let Some(f) = &upload {
+        url = upload_url(&url, f);
     }
     let enc_pair = |(k, v): &(String, String)| if k.is_empty() { enc(v) } else { format!("{k}={}", enc(v)) };
     if !uquery.is_empty() {
@@ -8190,6 +8843,8 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let method = method.unwrap_or_else(|| {
         if head {
             "HEAD".into()
+        } else if upload.is_some() {
+            "PUT".into()
         } else if file.is_some() || !data.is_empty() || !form.is_empty() || !durl.is_empty() {
             "POST".into()
         } else {
@@ -8226,7 +8881,7 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
                 None => json!({ "key": k, "value": v, "enabled": true }),
             })
             .collect::<Vec<_>>());
-    } else if let Some(f) = file {
+    } else if let Some(f) = upload.or(file) {
         body["mode"] = json!("binary");
         body["file"] = json!(f);
     } else if !data.is_empty() || !durl.is_empty() {
@@ -8619,7 +9274,7 @@ mod curl_tests {
         let mut none = Value::Null;
         set_header(&mut none, "A", "b");
         assert_eq!(none[0]["key"], "A");
-        let row = |name: &str, ms: u64, error: bool, tests: Vec<TestResult>| RunRow { name: name.into(), method: "GET".into(), url: "u".into(), status: if error { "Error".into() } else { "200".into() }, ms, tests, error };
+        let row = |name: &str, ms: u64, error: bool, tests: Vec<TestResult>| RunRow { name: name.into(), method: "GET".into(), url: "u".into(), status: if error { "Error".into() } else { "200".into() }, ms, tests, error, detail: None, open: false };
         let rows = vec![row("List | all", 30, false, vec![("status 200".into(), true, "200".into())]), row("Bad", 0, true, vec![]), row("Slow", 90, false, vec![("time < 50".into(), false, "90".into())])];
         assert!(!row_failed(&rows[0]) && row_failed(&rows[1]) && row_failed(&rows[2]));
         let rep = run_report("Shop", &rows, 140);
@@ -9567,7 +10222,7 @@ mod pass9_tests {
         assert_eq!(tabs_right_of(&tabs, 0), vec![11, 13]);
         assert_eq!(tabs_right_of(&tabs, 3), Vec::<u64>::new());
         assert_eq!(tabs_right_of(&tabs, 9), Vec::<u64>::new());
-        let row = |error: bool, pass: bool| RunRow { name: "n".into(), method: "GET".into(), url: "u".into(), status: "200".into(), ms: 1, tests: vec![("t".into(), pass, "x".into())], error };
+        let row = |error: bool, pass: bool| RunRow { name: "n".into(), method: "GET".into(), url: "u".into(), status: "200".into(), ms: 1, tests: vec![("t".into(), pass, "x".into())], error, detail: None, open: false };
         let queue: Vec<(Option<String>, Value)> = (0..4).map(|k| (Some(format!("r{k}")), json!({ "k": k }))).collect();
         // Stopped after three: the fourth never ran and is not "failed".
         let rows = vec![row(false, true), row(true, true), row(false, false)];
@@ -9920,7 +10575,7 @@ mod pass13_tests {
         let empty = Tab::new(None, blank_request("x"));
         let mut gone = Tab::new(Some("zz".into()), json!({ "id": "zz", "url": "https://h/z" }));
         gone.dirty = true;
-        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols));
+        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols), &[]);
         assert_eq!(kept["tabs"].as_array().unwrap().len(), 3, "an untouched empty tab is not kept");
         assert!(!kept.to_string().contains("s3cret"));
         assert_eq!(kept["tabs"][0], json!({ "id": "b" }));
@@ -9931,6 +10586,185 @@ mod pass13_tests {
         assert_eq!((&back[1].1["url"], &back[1].1["auth"]["bearer"]["token"], back[1].2), (&json!("https://h/a2"), &json!("s3cret"), true));
         assert!(back[2].0.is_none() && back[2].2 && back[2].1.get("id").is_none());
         assert_eq!(tabs_from_kept(&Value::Null, cols).0.len(), 0);
+    }
+
+    #[test]
+    fn a_save_on_its_way_keeps_the_drafts() {
+        let old = json!({ "type": "request", "id": "a", "name": "A", "url": "https://h/a", "auth": { "type": "bearer", "bearer": { "token": "OLD" } } });
+        let mut new = old.clone();
+        new["url"] = json!("https://h/a2");
+        // Saved a moment ago: the workspace holds the edit already, the tab looks clean.
+        let mut cols = json!([{ "type": "collection", "id": "c", "items": [old] }]);
+        let mut writes = vec![];
+        assert!(put_node(&mut cols, 1, "a", &new, &mut writes));
+        let keep = |req: &Value, cols: &Value, writes: &[NodeWrite]| tabs_to_keep(&[Tab::new(Some("a".into()), req.clone())], 0, cols.as_array().map(Vec::as_slice), &writes.iter().collect::<Vec<_>>());
+        let kept = keep(&new, &cols, &writes);
+        assert_eq!((&kept["tabs"][0]["dirty"], &kept["tabs"][0]["req"]["url"]), (&json!(true), &json!("https://h/a2")));
+        assert_eq!(kept["tabs"][0]["req"]["auth"]["bearer"]["token"], crate::apix::MASK);
+        assert_eq!(keep(&new, &cols, &[])["tabs"][0], json!({ "id": "a" }));
+        // A secret changed by that save does not pass for the old one.
+        new["auth"]["bearer"]["token"] = json!("NEW");
+        assert!(put_node(&mut cols, 1, "a", &new, &mut writes));
+        let kept = keep(&new, &cols, &writes);
+        assert_eq!(kept["tabs"][0]["req"]["auth"]["bearer"]["token"], MASK_EDITED);
+        assert!(!kept.to_string().contains("NEW"));
+    }
+
+    /// Collection A with folder f (r1, folder g with r2) and r3; collection B, empty.
+    fn two_collections() -> Value {
+        let rq = |id: &str| json!({ "type": "request", "id": id, "name": id });
+        json!([
+            { "type": "collection", "id": "A", "variables": [{ "key": "v", "value": "a" }], "items": [
+                { "type": "folder", "id": "f", "items": [rq("r1"), { "type": "folder", "id": "g", "items": [rq("r2")] }] }, rq("r3")] },
+            { "type": "collection", "id": "B" }])
+    }
+
+    #[test]
+    fn requests_and_folders_move() {
+        let start = two_collections();
+        let mut c = start.clone();
+        let at = |c: &Value, id: &str| match node_place(c, id) {
+            Some(NodeState::Place { parent, index }) => (parent.unwrap_or_default(), index),
+            _ => panic!("{id} is gone"),
+        };
+        assert!(move_node(&mut c, "r1", "B"));
+        assert_eq!((at(&c, "r1"), at(&c, "g")), (("B".to_string(), 0), ("f".to_string(), 0)));
+        // A folder takes everything inside with it.
+        assert!(move_node(&mut c, "f", "B"));
+        assert_eq!((at(&c, "f"), at(&c, "r2"), at(&c, "r3")), (("B".to_string(), 1), ("g".to_string(), 0), ("A".to_string(), 0)));
+        // Never into itself or a child, a request, nothing, or where it is; a collection stays out.
+        let before = c.clone();
+        for (id, to) in [("f", "f"), ("f", "g"), ("g", "r3"), ("r3", "zz"), ("zz", "A"), ("r3", "A"), ("A", "B")] {
+            assert!(!move_node(&mut c, id, to), "{id} {to}");
+        }
+        assert!(!place_node(&mut c, "r3", None, 0) && !place_node(&mut c, "A", Some("g"), 0));
+        assert_eq!(c, before);
+        let mut twice = json!([{ "type": "collection", "id": "A", "items": [{ "id": "x" }, { "id": "x", "n": 2 }] }, { "type": "collection", "id": "B", "items": [] }]);
+        assert!(!move_node(&mut twice, "x", "B"));
+    }
+
+    #[test]
+    fn nodes_shift_among_their_neighbours() {
+        let mut c = two_collections();
+        let ids = |v: &Value| v.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert!(shift_node(&mut c, "r3", -1));
+        assert_eq!(ids(&c[0]["items"]), ["r3", "f"]);
+        assert!(!shift_node(&mut c, "r3", -1) && !shift_node(&mut c, "f", 1) && !shift_node(&mut c, "r2", 1) && !shift_node(&mut c, "zz", 1) && !shift_node(&mut c, "f", 0));
+        assert!(shift_node(&mut c, "A", 1));
+        assert_eq!(ids(&c), ["B", "A"]);
+        assert!(shift_node(&mut c, "r3", 1) && shift_node(&mut c, "A", -1));
+        assert_eq!(c, two_collections());
+    }
+
+    #[test]
+    fn a_failed_save_takes_tree_changes_back() {
+        let start = two_collections();
+        let mut c = start.clone();
+        let mut writes: Vec<TreeWrite> = vec![];
+        for (id, to) in [("r1", "B"), ("f", "B"), ("r3", "g")] {
+            let before = node_place(&c, id).unwrap();
+            assert!(move_node(&mut c, id, to));
+            let after = node_place(&c, id).unwrap();
+            writes.push(TreeWrite { id: id.into(), before, after });
+        }
+        let auth = json!({ "type": "bearer", "bearer": { "token": "T" } });
+        let set = TreeWrite { id: "A".into(), before: NodeState::Settings { auth: Value::Null, vars: start[0]["variables"].clone() }, after: NodeState::Settings { auth: auth.clone(), vars: json!([]) } };
+        assert!(set.after.apply(&mut c, "A"));
+        writes.push(set);
+        assert_eq!((&c[0]["auth"], &c[0]["variables"]), (&auth, &json!([])));
+        let done = c.clone();
+        for w in writes.iter().rev() {
+            assert!(w.before.apply(&mut c, &w.id));
+        }
+        // The empty list B got stays: it means the same as none.
+        assert_eq!(c[1]["items"], json!([]));
+        c[1].as_object_mut().unwrap().remove("items");
+        assert_eq!(c, start);
+        // "Try again" does them all once more.
+        for w in &writes {
+            assert!(w.after.apply(&mut c, &w.id));
+        }
+        assert_eq!(c, done);
+    }
+
+    #[test]
+    fn settings_of_a_collection_and_a_folder() {
+        let c = two_collections();
+        let cols = c.as_array().unwrap();
+        // Shown as they work: nothing above a collection to inherit from.
+        assert_eq!(node_settings(&cols[0]), (json!({ "type": "none" }), json!([{ "key": "v", "value": "a" }])));
+        assert_eq!(node_settings(&json!({ "type": "collection", "auth": { "type": "inherit" } })).0["type"], "none");
+        assert_eq!(node_settings(&cols[0]["items"][0]), (json!({ "type": "inherit" }), json!([])));
+        let mut e = NodeEdit::new(&cols[0]);
+        assert!(!e.dirty(cols), "opening is not an edit");
+        e.vars[0]["value"] = json!("b");
+        assert!(e.dirty(cols) && !e.dirty(&[]));
+        // The variables typed there, before they are saved; the environment still wins.
+        let st = json!({ "collections": c, "environments": [{ "id": "e", "values": [{ "key": "x", "value": "env" }] }], "activeEnv": "e", "globals": [{ "key": "v", "value": "g" }] });
+        assert_eq!(variables_with(&st, &e.vars)["v"], "b");
+        assert_eq!((variables(&st, Some("r2"))["v"].as_str(), variables(&st, None)["v"].as_str()), ("a", "g"));
+    }
+
+    #[test]
+    fn the_move_list_leaves_the_folder_itself_out() {
+        let c = two_collections();
+        let list = |skip: Option<&str>| {
+            let mut out = vec![];
+            for x in c.as_array().unwrap() {
+                folder_list(x, "", skip, &mut out);
+            }
+            out.into_iter().map(|x| x.0).collect::<Vec<_>>()
+        };
+        assert_eq!(list(None), ["A", "f", "g", "B"]);
+        assert_eq!(list(Some("f")), ["A", "B"]);
+    }
+
+    #[test]
+    fn a_long_run_keeps_the_details_that_matter() {
+        let mut rows: Vec<RunRow> = vec![];
+        for i in 0..RUN_DETAILS + 10 {
+            rows.push(RunRow { name: i.to_string(), method: "GET".into(), url: "u".into(), status: "200".into(), ms: 1, tests: vec![], error: i == 3, detail: Some(RunDetail { spec: Value::Null, response: Ok(Value::Null) }), open: false });
+            drop_old_details(&mut rows);
+        }
+        let kept: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].detail.is_some()).collect();
+        assert_eq!((kept.len(), kept[0], kept[1]), (RUN_DETAILS + 1, 3, 10));
+        let long = cut_spec(json!({ "body": "é".repeat(40_000) }));
+        assert!(long["body"].as_str().unwrap().len() <= 64 * 1024 + 3);
+        assert_eq!(cut_spec(json!({ "url": "u", "body": "x" })), json!({ "url": "u", "body": "x" }));
+    }
+
+    #[test]
+    fn curl_uploads_a_file() {
+        let read = |c: &str| {
+            let mut r = blank_request("x");
+            apply_curl(&mut r, c).map(|_| r)
+        };
+        let r = read("curl -T report.csv https://x.test/up").unwrap();
+        assert_eq!((&r["method"], &r["url"], &r["body"]["mode"], &r["body"]["file"], &r["headers"]), (&json!("PUT"), &json!("https://x.test/up"), &json!("binary"), &json!("report.csv"), &json!([])));
+        // A URL that ends in "/" (or has no path) gets the file's name.
+        assert_eq!(read("curl --upload-file 'C:\\t\\my file.csv' https://x.test/up/").unwrap()["url"], "https://x.test/up/my%20file.csv");
+        assert_eq!(read("curl -X POST https://x.test -Ta/b.txt").map(|r| (r["method"].clone(), r["url"].clone())), Ok((json!("POST"), json!("https://x.test/b.txt"))));
+        assert_eq!(upload_url("https://x.test/up/?a=/", "f"), "https://x.test/up/?a=/");
+        for c in ["-T -", "-T .", "-T a -T b", "-T a -d x=1", "-T a -F b=1"] {
+            assert!(read(&format!("curl {c} https://x.test/")).is_err(), "{c}");
+        }
+    }
+
+    #[test]
+    fn xml_secrets_come_back_by_name() {
+        let m = crate::apix::MASK;
+        let plain = "<a xmlns=\"http://x?y\"><Password>p1</Password><n>1</n><Password>p2</Password></a>";
+        let cur = format!("<a xmlns=\"http://x?y\"><Password>{m}</Password><n>2</n><Password>{m}</Password></a>");
+        let masked = cur.replace("<n>2", "<n>1");
+        assert_eq!(refill_text(&cur, &masked, plain).as_deref(), Some("<a xmlns=\"http://x?y\"><Password>p1</Password><n>2</n><Password>p2</Password></a>"));
+        // One taken out: which one is not known, so both stay hidden.
+        assert_eq!(refill_text(&format!("<a><Password>{m}</Password></a>"), &masked, plain), None);
+    }
+
+    #[test]
+    fn httpie_sends_text_fields_as_multipart() {
+        let h = gen_code(&json!({ "method": "POST", "url": "http://h", "headers": [], "multipart": [{ "key": "a", "value": "1" }] }), "HTTPie");
+        assert!(h.starts_with("http --multipart POST ") && h.contains("a=1"), "{h}");
     }
 
     #[test]
@@ -9955,7 +10789,7 @@ mod pass13_tests {
             let mut t = Tab::new(Some("a".into()), saved.clone());
             change(&mut t.req);
             t.dirty = true;
-            let kept = tabs_to_keep(&[t], 0, cols);
+            let kept = tabs_to_keep(&[t], 0, cols, &[]);
             tabs_from_kept(&kept, &[saved.clone()]).0.remove(0).1
         };
         // Only the page changed: everything comes back, ready to save.

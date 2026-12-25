@@ -2772,7 +2772,143 @@ fn mask_body_text(s: &str) -> String {
         // Cut or broken JSON: mask "secret": "value" pairs found in the text.
         return mask_json_like(s);
     }
+    if t.starts_with('<') {
+        let mut out = String::with_capacity(s.len());
+        let mut at = 0;
+        for (_, span) in xml_secrets(s) {
+            out.push_str(&s[at..span.start]);
+            out.push_str(&mask_secret(&s[span.clone()]));
+            at = span.end;
+        }
+        out.push_str(&s[at..]);
+        return out;
+    }
     mask_form_text(s).unwrap_or_else(|| s.to_string())
+}
+
+/// The secret values in an XML text as (name, where), in order: the text of elements and the
+/// attributes with a secret name (`<wsse:Password>x</…>`, `token="x"`), a plain `<value>` or
+/// `<string>` inside such an element, and `name="password" value="x"`. Comments and CDATA are
+/// read too. Works on cut or broken XML; it never reads a tag that is not closed as a value.
+pub fn xml_secrets(s: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    let mut out = vec![];
+    xml_walk(s, 0, 0, &mut out);
+    out
+}
+
+/// `s` starts at `base` in the whole text; `depth`: comments and CDATA around it (a text of
+/// "<!--<!--<!--…" must not overflow the stack).
+fn xml_walk(s: &str, base: usize, depth: usize, out: &mut Vec<(String, std::ops::Range<usize>)>) {
+    // Without the spaces around it: they are layout.
+    fn put(out: &mut Vec<(String, std::ops::Range<usize>)>, name: &str, s: &str, base: usize, a: usize, b: usize) {
+        let t = s[a..b].trim();
+        if !t.is_empty() {
+            let from = base + a + (s[a..b].len() - s[a..b].trim_start().len());
+            out.push((name.to_string(), from..from + t.len()));
+        }
+    }
+    fn local(name: &str) -> &str {
+        name.rsplit(':').next().unwrap_or(name)
+    }
+    let b = s.as_bytes();
+    // Open elements: the tag's name, and the name its text is secret under.
+    let mut stack: Vec<(&str, Option<String>)> = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let lt = s[i..].find('<').map_or(b.len(), |x| i + x);
+        let secret = stack.last().and_then(|x| x.1.clone());
+        if let Some(n) = &secret {
+            put(out, n, s, base, i, lt);
+        }
+        let t = &s[lt..];
+        if let Some((open, close)) = [("<!--", "-->"), ("<![CDATA[", "]]>")].into_iter().find(|x| t.starts_with(x.0)) {
+            let from = lt + open.len();
+            let to = s[from..].find(close).map_or(b.len(), |x| from + x);
+            match &secret {
+                Some(n) => put(out, n, s, base, from, to),
+                None if depth < 4 => xml_walk(&s[from..to], base + from, depth + 1, out),
+                None => {}
+            }
+            i = (to + close.len()).min(b.len());
+            continue;
+        }
+        if t.starts_with("</") {
+            let end = t.find('>').map_or(b.len(), |x| lt + x);
+            let name = s[lt + 2..end].trim();
+            // HTML leaves some tags open: they end with the one around them.
+            if let Some(k) = stack.iter().rposition(|x| x.0 == name) {
+                stack.truncate(k);
+            }
+            i = (end + 1).min(b.len());
+            continue;
+        }
+        let word = |at: usize, stop: &[u8]| (at..b.len()).find(|&j| b[j].is_ascii_whitespace() || stop.contains(&b[j])).unwrap_or(b.len());
+        let mut j = word((lt + 1).min(b.len()), b"/><");
+        let tag = &s[(lt + 1).min(b.len())..j];
+        if !tag.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            // "<?xml …>", "<!DOCTYPE …>", or a "<" of the text itself.
+            i = (lt + 1).min(b.len());
+            continue;
+        }
+        let mut closed = false;
+        let mut called: Option<&str> = None;
+        let mut value: Option<(usize, usize)> = None;
+        while j < b.len() && b[j] != b'>' && b[j] != b'<' {
+            if b[j].is_ascii_whitespace() || b[j] == b'/' || b[j] == b'=' {
+                closed = b[j] == b'/';
+                j += 1;
+                continue;
+            }
+            closed = false;
+            let from = j;
+            j = word(j, b"=/><");
+            let name = &s[from..j];
+            let mut k = j;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if b.get(k) != Some(&b'=') {
+                continue;
+            }
+            k += 1;
+            while k < b.len() && b[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let (from, to, next) = match b.get(k) {
+                Some(&q @ (b'"' | b'\'')) => {
+                    let to = (k + 1..b.len()).find(|&x| b[x] == q).unwrap_or(b.len());
+                    (k + 1, to, (to + 1).min(b.len()))
+                }
+                _ => {
+                    let to = word(k, b"><");
+                    (k, to, to)
+                }
+            };
+            j = next;
+            let key = local(name);
+            if !name.starts_with("xmlns") && is_secret_json_key(key) {
+                put(out, key, s, base, from, to);
+            } else if key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("key") {
+                called = Some(&s[from..to]);
+            } else if key.eq_ignore_ascii_case("value") {
+                value = Some((from, to));
+            }
+        }
+        let called = called.filter(|n| is_secret_json_key(n));
+        if let (Some(n), Some((from, to))) = (called, value) {
+            put(out, n, s, base, from, to);
+        }
+        if j < b.len() && b[j] == b'>' {
+            j += 1;
+            if !closed {
+                let l = local(tag);
+                let plain = ["value", "string", "item", "text", "data"].iter().any(|x| l.eq_ignore_ascii_case(x));
+                let name = if is_secret_json_key(l) { Some(l.to_string()) } else if let Some(n) = called { Some(n.to_string()) } else { secret.filter(|_| plain) };
+                stack.push((tag, name));
+            }
+        }
+        i = j;
+    }
 }
 
 /// `"secretName": "value"` pairs in text that is not valid JSON (a body cut in the middle).
@@ -6710,6 +6846,25 @@ mod pass14_tests {
         let s2 = json!({ "swagger": "2.0", "info": {}, "consumes": ["multipart/form-data"], "paths": { "/f": { "post": { "parameters": form }, "put": { "consumes": ["application/x-www-form-urlencoded"], "parameters": form } } } });
         let c = openapi(&s2);
         assert_eq!((c["items"][0]["body"]["mode"].as_str(), c["items"][1]["body"]["mode"].as_str()), (Some("formdata"), Some("urlencoded")));
+    }
+
+    #[test]
+    fn xml_bodies_hide_their_passwords() {
+        let soap = "<?xml version=\"1.0\"?>\n<s:Envelope xmlns:auth=\"http://a\"><wsse:UsernameToken><wsse:Username>u</wsse:Username>\n  <wsse:Password Type=\"t#Text\"> S3cret é </wsse:Password></wsse:UsernameToken><n>5 &lt; 6</n></s:Envelope>";
+        assert_eq!(mask_body_text(soap), soap.replace("S3cret é", MASK));
+        let m = |s: &str| mask_body_text(s);
+        // Attributes, name/value pairs, lists, CDATA, comments.
+        assert_eq!(m("<a token='T' id=\"1\" api_key=K />"), format!("<a token='{MASK}' id=\"1\" api_key={MASK} />"));
+        assert_eq!(m("<add key=\"password\" value=\"p\"/><add key=\"n\" value=\"v\"/>"), format!("<add key=\"password\" value=\"{MASK}\"/><add key=\"n\" value=\"v\"/>"));
+        assert_eq!(m("<tokens><string>a</string><string>b</string><id>1</id></tokens>"), format!("<tokens><string>{MASK}</string><string>{MASK}</string><id>1</id></tokens>"));
+        assert_eq!(m("<p><![CDATA[<pw>x</pw>]]></p><pw><![CDATA[x<y]]></pw><!-- <pw>z</pw> -->"), format!("<p><![CDATA[<pw>{MASK}</pw>]]></p><pw><![CDATA[{MASK}]]></pw><!-- <pw>{MASK}</pw> -->"));
+        // A variable stays, a tag left open ends with the one around it, a cut text is read to its end.
+        assert_eq!(m("<pw>{{pw}}</pw>"), "<pw>{{pw}}</pw>");
+        assert_eq!(m("<div><token><br></div>free"), "<div><token><br></div>free");
+        assert_eq!(m("<pw>cut"), format!("<pw>{MASK}"));
+        for s in ["<", "</", "<a", "<a b", "<a b=", "<a b='", "<!--", "<![CDATA[", "<é>ü</é>", "<a/", "a<b"] {
+            assert_eq!(m(s), s);
+        }
     }
 
     #[test]
