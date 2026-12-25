@@ -311,7 +311,7 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
         if look.dark {
             // Gray text on gray: the main branch and the first actor.
             theme.git_colors[0] = "#4f7fc4".into();
-            theme.git_branch_label_colors[0] = "#ffffff".into();
+            theme.git_branch_label_colors.fill("#ffffff".into());
         }
     }
     for src in [&config, &front, &init] {
@@ -320,6 +320,10 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
         }
     }
     let mut layout = mermaid_rs_renderer::LayoutConfig::default();
+    if kind_of(&prepare(code)).is_some_and(|k| k.0 == "Gantt") {
+        // Task names stay on their row: a second line ran into the rows around it.
+        layout.max_label_width_chars = 60;
+    }
     if hex(&theme.background).is_some_and(|[r, g, b, _]| (r as u32 + g as u32 + b as u32) < 384) {
         // These two types have fixed light colors of their own.
         let r = &mut layout.requirement;
@@ -327,6 +331,10 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
         (r.edge_stroke, r.edge_label_color, r.edge_label_background) = (theme.line_color.clone(), theme.primary_text_color.clone(), theme.background.clone());
         layout.mindmap.root_fill = Some("#4f7fc4".into());
         layout.mindmap.root_text = Some("#ffffff".into());
+        // Its neon branches had white words on some; muted ones read and suit the page.
+        layout.mindmap.section_colors = PIE_DARK.map(str::to_string).to_vec();
+        layout.mindmap.section_line_colors = layout.mindmap.section_colors.clone();
+        layout.mindmap.section_label_colors = vec!["#ffffff".into(); PIE_DARK.len()];
     }
     for src in [&config, &front, &init] {
         for scope in [src, &src["flowchart"]] {
@@ -376,8 +384,18 @@ fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOp
     let check = if kind == Some("Class") { src.split('\n').map(|l| if stereo.is_match(l) { "" } else { l }).collect::<Vec<_>>().join("\n") } else { src.to_string() };
     match mr::validator::validate(&check) {
         Ok(()) | Err(mr::ParseError::UnknownParticipant { .. }) => {}
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(check_error(src, &e)),
     }
+    if let Some(u) = unclosed(src) {
+        let (l, c, open, close) = (u.line + 1, u.col + 1, u.open, u.close);
+        return Err(crate::i18n::tf(format!("Dòng {l}, cột {c}: {open} mở ở đây chưa có {close} đóng lại")));
+    }
+    let seq = (kind == Some("Sequence")).then(|| read_sequence(src));
+    if let Some(n) = seq.as_ref().and_then(|s| s.bad) {
+        let line: String = src.split('\n').nth(n).unwrap_or("").trim().chars().take(60).collect();
+        return Err(crate::i18n::tf(format!("Dòng {}: không đọc được \"{line}\", cần dạng A->>B: nội dung", n + 1)));
+    }
+    let src = seq.as_ref().map_or(src, |s| &s.src);
     let mut graph = mr::parse_mermaid(src).map_err(|e| parse_error(src, &e.to_string()))?.graph;
     // Drawn in its own band by `add_title` (the renderer's ran into the circle).
     graph.pie_title = None;
@@ -387,10 +405,36 @@ fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOp
             *l = l.trim().trim_matches('"').to_string();
         }
     }
+    match graph.kind {
+        mr::ir::DiagramKind::GitGraph => git_links(&mut graph, src),
+        mr::ir::DiagramKind::Class => class_extras(&mut graph, src, &opts.theme),
+        mr::ir::DiagramKind::Gantt => {
+            // Its title gets the same band as the others: it wrapped into the first row.
+            graph.gantt_title = None;
+            gantt_dates(&mut graph, src);
+        }
+        // `<<choice>>` is a bare diamond, without its id.
+        mr::ir::DiagramKind::State => graph.nodes.values_mut().filter(|n| n.shape == mr::ir::NodeShape::Diamond).for_each(|n| n.label = " ".into()),
+        _ => {}
+    }
+    if let Some(s) = &seq {
+        sequence_marks(&mut graph, s);
+    }
+    let held = hold_sources(&mut graph);
     let mut layout = mr::compute_layout(&graph, &opts.theme, &opts.layout);
+    if held > 0 && layout.edges.len() == graph.edges.len() {
+        layout.edges.truncate(graph.edges.len() - held);
+        graph.edges.truncate(graph.edges.len() - held);
+    }
     tidy(&mut layout, &graph, &opts, src.contains("UpdateRelStyle"));
-    let ends = er_ends(&mut layout, &opts.theme);
-    let svg = mr::render_svg(&layout, &opts.theme, &opts.layout);
+    let fills = seq.as_ref().map(|s| sequence_frames(&mut layout, &graph, s, &opts.theme)).unwrap_or_default();
+    gantt_axis(&mut layout, src);
+    let ends = er_ends(&mut layout, &opts.theme) + &timeline_sections(&mut layout, &graph, &opts.theme);
+    let mut svg = mr::render_svg(&layout, &opts.theme, &opts.layout);
+    // Right after the page's own ground, under everything else.
+    if let Some(i) = svg.find("<rect").and_then(|i| svg[i..].find("/>").map(|j| i + j + 2)).filter(|_| !fills.is_empty()) {
+        svg.insert_str(i, &fills);
+    }
     Ok(mend_svg(layout.kind, svg, &layout, &opts.theme, &ends))
 }
 
@@ -931,7 +975,18 @@ fn edge_path(l: &mermaid_rs_renderer::Layout, i: usize, forward: bool, flow: usi
     let ins = l.edges.iter().filter(|x| x.to == e.to).count();
     // The first bend clears the arrow head, or the small label beside that end.
     let room = [&e.start_label, &e.end_label].into_iter().flatten().fold(16.0f32, |m, t| m.max(t.height + 8.0));
-    let seen: Vec<(Seg, bool)> = segs.iter().map(|s| (*s, share_line(e, &l.edges[s.edge]))).collect();
+    // An inheritance triangle is longer: on a shorter run it was drawn under the box.
+    let triangle = [e.arrow_start_kind, e.arrow_end_kind].contains(&Some(mermaid_rs_renderer::ir::EdgeArrowhead::OpenTriangle));
+    let room = if triangle { room.max(22.0) } else { room };
+    let seen: Vec<(Seg, bool)> = segs
+        .iter()
+        .map(|s| {
+            let o = &l.edges[s.edge];
+            // Two answers of one question part right after it: on a long common line their labels would mix.
+            let apart = e.from == o.from && e.label.is_some() && o.label.is_some() && (s.a.0 - s.b.0).abs() + (s.a.1 - s.b.1).abs() > 40.0;
+            (*s, !apart && share_line(e, o))
+        })
+        .collect();
     let mut all: Vec<egui::Rect> = around.0.iter().chain(around.2).copied().collect();
     for (n, r) in [(&a, ra), (&b, rb)] {
         if n.anchor_subgraph.is_some() {
@@ -1013,7 +1068,8 @@ fn label_spot(l: &mermaid_rs_renderer::Layout, i: usize, boxes: &[egui::Rect], t
             // Off the arrow head.
             let tip = e.points[n - 1];
             let head = if j + 2 == n && r.expand(9.0).contains(egui::pos2(tip.0, tip.1)) { 25.0 } else { 0.0 };
-            let cost = label_hits(r, boxes, titles, taken) + near + head + over + (need + 16.0 - len).max(0.0) * 1.5 + (f - 0.5).abs() * 20.0 - len.min(200.0) * 0.05;
+            let others = l.edges.iter().enumerate().filter(|(k, o)| *k != i && o.arrow_end && o.points.last().is_some_and(|p| r.expand(6.0).contains(egui::pos2(p.0, p.1)))).count() as f32 * 40.0;
+            let cost = label_hits(r, boxes, titles, taken) + near + head + others + over + (need + 16.0 - len).max(0.0) * 1.5 + (f - 0.5).abs() * 20.0 - len.min(200.0) * 0.05;
             if best.as_ref().is_none_or(|b| cost < b.0) {
                 best = Some((cost, c, r));
             }
@@ -1087,6 +1143,12 @@ fn tidy(l: &mut mermaid_rs_renderer::Layout, graph: &mermaid_rs_renderer::Graph,
             }
         }
         _ => {}
+    }
+    if l.kind == K::State {
+        for n in l.nodes.values_mut().filter(|n| n.shape == mermaid_rs_renderer::ir::NodeShape::Diamond) {
+            let c = bx(n.x, n.y, n.width, n.height).center();
+            (n.x, n.y, n.width, n.height) = (c.x - 15.0, c.y - 15.0, 30.0, 30.0);
+        }
     }
     if matches!(l.kind, K::Flowchart | K::Class | K::State | K::Er | K::Requirement | K::Block) && matches!(l.diagram, Data::Graph { .. }) {
         clean_edges(l, flow);
@@ -1402,6 +1464,10 @@ fn mend_svg(kind: mermaid_rs_renderer::ir::DiagramKind, svg: String, l: &mermaid
                 // Its box text is drawn half a line too high, on the box's edges.
                 svg = drop_start_text(&svg, 11.0);
             }
+            if kind == K::Class {
+                // The line showed through the hollow diamond at its end.
+                svg = svg.replace("points=\"0,0 9,6 18,0 9,-6\" fill=\"none\"", &format!("points=\"0,0 9,6 18,0 9,-6\" fill=\"{}\"", theme.background));
+            }
             if !ends.is_empty() {
                 if let Some(i) = svg.rfind("</svg>") {
                     svg.insert_str(i, ends);
@@ -1409,6 +1475,10 @@ fn mend_svg(kind: mermaid_rs_renderer::ir::DiagramKind, svg: String, l: &mermaid
             }
             svg
         }
+        K::Timeline => match svg.rfind("</svg>") {
+            Some(i) => format!("{}{ends}{}", &svg[..i], &svg[i..]),
+            None => svg,
+        },
         // Legend text: level with its colored square.
         K::Pie => drop_start_text(&svg, theme.pie_legend_text_size * 0.35),
         K::Radar => {
@@ -1467,6 +1537,651 @@ fn sankey_labels(svg: String, l: &mermaid_rs_renderer::Layout, theme: &mermaid_r
     out.replace("mix-blend-mode: multiply;", "")
 }
 
+/// A bracket, quote or block opened and never closed: where (0-based line and char column), what
+/// opened it, what closes it, and where the closing text goes (line, char column).
+#[derive(Debug, PartialEq)]
+struct Unclosed {
+    line: usize,
+    col: usize,
+    open: String,
+    close: &'static str,
+    at: (usize, usize),
+}
+
+/// The first shape bracket, quote or `|label|` of a flowchart that is not closed on its line. The
+/// renderer drew `B{Ok?` as a box named "B{Ok?", away from the real node B; Mermaid calls it an error.
+fn flow_unclosed(src: &str) -> Option<Unclosed> {
+    // Longest opener first.
+    const SHAPES: [(&str, &str); 7] = [("(((", ")))"), ("((", "))"), ("([", "])"), ("[[", "]]"), ("{{", "}}"), ("[(", ")]"), ("[", "]")];
+    static SKIP: OnceLock<regex::Regex> = OnceLock::new();
+    static TEXT: OnceLock<regex::Regex> = OnceLock::new();
+    static NEXT: OnceLock<regex::Regex> = OnceLock::new();
+    let skip = SKIP.get_or_init(|| regex::Regex::new(r"^\s*(?:%%|style\s|classDef\s|class\s|linkStyle\s|click\s|direction\s|accTitle|accDescr|end\s*;?\s*$)").unwrap());
+    // `A -- text -->`: an opened arrow, then its words.
+    let words = TEXT.get_or_init(|| regex::Regex::new(r"(?:(?:^|[^-<ox])--|(?:^|[^=<ox])==|-\.)\s+[^\s>-]").unwrap());
+    let arrow = NEXT.get_or_init(|| regex::Regex::new(r"\s*(?:<?--|<?==|<?-\.|&|;)").unwrap());
+    let mut block = false;
+    for (n, line) in src.split('\n').enumerate() {
+        // `accDescr { … }` holds plain text over several lines.
+        if block || (line.trim_start().starts_with("accDescr") && line.contains('{')) {
+            block = !line.contains('}');
+            continue;
+        }
+        if skip.is_match(line) {
+            continue;
+        }
+        let line = line.split(" %%").next().unwrap_or(line);
+        let group = line.trim_start().starts_with("subgraph");
+        let slip = |at: usize, open: &str, close: &'static str| {
+            // The closing text goes before the next arrow, else at the end of the line.
+            let from = at + open.len();
+            let end = arrow.find(&line[from..]).map_or(line.trim_end().len(), |m| from + m.start()).max(from);
+            let chars = |b: usize| line[..b].chars().count();
+            Some(Unclosed { line: n, col: chars(at), open: open.to_string(), close, at: (n, chars(end)) })
+        };
+        let (mut i, mut last) = (0, 0);
+        while i < line.len() {
+            let rest = &line[i..];
+            let c = rest.chars().next().unwrap_or(' ');
+            let w = c.len_utf8();
+            if c == '|' {
+                match rest[1..].find('|') {
+                    Some(j) => i += j + 2,
+                    None => return slip(i, "|", "|"),
+                }
+                last = i;
+                continue;
+            }
+            let prev = line[..i].chars().next_back();
+            let after_id = prev.is_some_and(|p| p.is_alphanumeric() || p == '_') || (group && prev == Some(' '));
+            if !matches!(c, '[' | '(' | '{') || !after_id {
+                i += w;
+                continue;
+            }
+            // Brackets in the words on an arrow are only words.
+            if let Some(m) = words.find_iter(&line[last..i]).last() {
+                let t = &line[last + m.start() + 1..i];
+                if !["-->", "---", "==>", "===", ".->", ".-", "--x", "--o"].iter().any(|a| t[1.min(t.len())..].contains(a)) {
+                    i += w;
+                    continue;
+                }
+            }
+            let (open, close) = SHAPES.iter().copied().find(|s| rest.starts_with(s.0)).unwrap_or(if c == '(' { ("(", ")") } else { ("{", "}") });
+            let body = i + open.len();
+            let lead = line[body..].len() - line[body..].trim_start_matches([' ', '/', '\\']).len();
+            let quoted = body + lead;
+            let text = if line[quoted..].starts_with('"') {
+                match line[quoted + 1..].find('"') {
+                    Some(j) => quoted + 1 + j + 1,
+                    None => return slip(quoted, "\"", "\""),
+                }
+            } else {
+                body
+            };
+            let Some(j) = line[text..].find(close).map(|j| j + close.len()).or_else(|| (open == "[(").then(|| line[text..].find(']').map(|j| j + 1)).flatten()) else { return slip(i, open, close) };
+            i = text + j;
+            last = i;
+        }
+    }
+    None
+}
+
+/// A `{` that opens a class, a state, an entity… and is never closed: everything after it was
+/// silently taken as its body.
+fn brace_unclosed(src: &str) -> Option<Unclosed> {
+    let mut open: Vec<(usize, usize)> = vec![];
+    let lines: Vec<&str> = src.split('\n').collect();
+    for (n, l) in lines.iter().enumerate() {
+        let t = l.trim();
+        if t.starts_with("%%") {
+            continue;
+        }
+        if t.starts_with('}') {
+            open.pop();
+        }
+        if t.ends_with('{') {
+            open.push((n, l.trim_end().chars().count() - 1));
+        }
+    }
+    let (line, col) = open.pop()?;
+    let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    Some(Unclosed { line, col, open: "{".into(), close: "}", at: (last, lines[last].trim_end().chars().count()) })
+}
+
+/// The unclosed bracket of a prepared text, for the types that have some.
+fn unclosed(src: &str) -> Option<Unclosed> {
+    match kind_of(src).map(|k| k.0) {
+        Some("Flowchart") => flow_unclosed(src),
+        Some("Class" | "State" | "ER" | "Requirement") => brace_unclosed(src),
+        _ => None,
+    }
+}
+
+/// A one-click repair of a missing closing bracket, quote or `end`: (what is added, the text with it).
+fn quick_fix(code: &str) -> Option<(&'static str, String)> {
+    let src = prepare(code);
+    let mut lines: Vec<String> = code.split('\n').map(str::to_string).collect();
+    let cr = if lines.first().is_some_and(|l| l.ends_with('\r')) { "\r" } else { "" };
+    if let Some(u) = unclosed(&src) {
+        let l = lines.get_mut(u.at.0)?;
+        if l.chars().count() < u.at.1 {
+            return None;
+        }
+        let at = l.char_indices().nth(u.at.1).map_or(l.len(), |c| c.0);
+        // A block closes on a line of its own.
+        let block = u.at.0 != u.line || l.trim_end().ends_with('{');
+        l.insert_str(at, &if block { format!("{cr}\n}}") } else { u.close.to_string() });
+        return Some((u.close, lines.join("\n")));
+    }
+    if let Err(mermaid_rs_renderer::ParseError::UnclosedSubgraph { opened_at }) = mermaid_rs_renderer::validator::validate(&src) {
+        let open = lines.get((opened_at as usize).checked_sub(1)?)?;
+        let indent: String = open.chars().take_while(|c| c.is_whitespace() && *c != '\r').collect();
+        // Before a Markdown fence that closes the diagram, else after the last line.
+        let last = src.split('\n').collect::<Vec<_>>().iter().rposition(|l| !l.trim().is_empty())?;
+        lines.insert((last + 1).min(lines.len()), format!("{indent}end{cr}"));
+        return Some(("end", lines.join("\n")));
+    }
+    None
+}
+
+/// An error of the renderer's own checks in the user's language, starting with its place.
+fn check_error(src: &str, e: &mermaid_rs_renderer::ParseError) -> String {
+    use mermaid_rs_renderer::ParseError as P;
+    match e {
+        P::UnclosedSubgraph { opened_at: n } => {
+            let word = src.lines().nth(*n as usize - 1).and_then(|l| l.split_whitespace().next()).unwrap_or("subgraph");
+            crate::i18n::tf(format!("Dòng {n}: khối {word} mở ở đây chưa có end đóng lại"))
+        }
+        P::UnexpectedToken { line, col, found, .. } if found == "end" => crate::i18n::tf(format!("Dòng {line}, cột {col}: thừa end, không có khối nào đang mở")),
+        P::UnexpectedToken { line, col, found, .. } if found == "\"" => crate::i18n::tf(format!("Dòng {line}, cột {col}: thiếu dấu ngoặc kép đóng")),
+        P::UnexpectedToken { line, col, found, .. } => crate::i18n::tf(format!("Dòng {line}, cột {col}: thiếu nút đứng trước mũi tên {found}")),
+        P::InvalidDirective { line, col, reason, .. } => crate::i18n::tf(format!("Dòng {line}, cột {col}: chỉ thị init không đọc được ({reason})")),
+        e => e.to_string(),
+    }
+}
+
+/// An error without its "Dòng 2, cột 16: " start, for places that show the line beside it.
+fn error_text(e: &str) -> &str {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"^(?:Dòng|Line) \d+(?:, (?:cột|column) \d+)?: ").unwrap());
+    re.find(e).map_or(e, |m| &e[m.end()..])
+}
+
+/// What the renderer misreads in a sequence diagram, read from the text itself.
+#[derive(Default)]
+struct Sequence {
+    /// The text with arrows it does not know (`-)`, `-x`, `<<->>`) as plain ones; it dropped such
+    /// messages without a word.
+    src: String,
+    /// Messages (by number from 0) that end in a cross, or point both ways.
+    cross: Vec<usize>,
+    both: Vec<usize>,
+    /// In the order of the text: None for `activate X` / `deactivate X`, Some(message) for a `+` or
+    /// `-` on an arrow.
+    marks: Vec<Option<usize>>,
+    /// Notes before each block's first line and before its `end`, in the order the blocks close.
+    frames: Vec<(usize, usize)>,
+    /// The first line that is no sequence diagram line (0-based).
+    bad: Option<usize>,
+}
+
+fn read_sequence(src: &str) -> Sequence {
+    const ARROWS: [&str; 16] = ["-->>+", "->>+", "-->+", "->+", "-->>-", "->>-", "-->-", "->-", "<--+", "<-+", "<--", "<-", "-->>", "->>", "-->", "->"];
+    static ODD: OnceLock<regex::Regex> = OnceLock::new();
+    let odd = ODD.get_or_init(|| regex::Regex::new(r"^(.*?[^\s-])\s*(--?)([x)])\s*([+-]?)\s*([^\s:+-].*)$").unwrap());
+    let mut s = Sequence::default();
+    let (mut n, mut notes, mut text) = (0, 0, false);
+    // Open blocks; None is a `box`, which is no frame.
+    let mut open: Vec<Option<usize>> = vec![];
+    let mut out: Vec<String> = vec![];
+    for (i, raw) in src.split('\n').enumerate() {
+        let t = raw.trim();
+        let low = t.to_lowercase();
+        let word = low.split([' ', '\t', ':', ';', '{']).next().unwrap_or("");
+        let mut line = raw.to_string();
+        if text {
+            text = !t.contains('}');
+            line.clear();
+        } else if t.is_empty() || t.starts_with("%%") || word == "sequencediagram" {
+        } else if word == "accdescr" && t.contains('{') {
+            text = !t.contains('}');
+            line.clear();
+        } else {
+            match word {
+                "participant" | "actor" | "autonumber" | "title" | "acctitle" | "accdescr" | "link" | "links" | "properties" | "details" | "else" | "and" | "option" if !low[word.len()..].trim_start().starts_with(['-', '<']) => {}
+                // Drawn from the top on; the renderer knows neither word.
+                "create" => line = t["create".len()..].trim().to_string(),
+                "destroy" => line.clear(),
+                "note" if t.contains(':') => notes += 1,
+                "activate" | "deactivate" => s.marks.push(None),
+                "box" => open.push(None),
+                "alt" | "opt" | "loop" | "par" | "par_over" | "rect" | "critical" | "break" => open.push(Some(notes)),
+                "end" => {
+                    if let Some(Some(a)) = open.pop() {
+                        s.frames.push((a, notes));
+                    }
+                }
+                _ => {
+                    let cut = t.find(':').unwrap_or(t.len());
+                    let (head, label) = t.split_at(cut);
+                    let mut head = head.to_string();
+                    if head.contains("<<-") {
+                        head = head.replacen("<<-", "-", 1);
+                        s.both.push(n);
+                    } else if !head.contains("->") && !head.contains("<-") {
+                        if let Some(c) = odd.captures(&head).filter(|c| c[1].trim() != "") {
+                            if &c[3] == "x" {
+                                s.cross.push(n);
+                            }
+                            head = format!("{}{}>>{}{}", &c[1], &c[2], &c[4], &c[5]);
+                        }
+                    }
+                    let found = ARROWS.iter().find_map(|a| head.find(a).filter(|p| !head[..*p].trim().is_empty() && !head[p + a.len()..].trim().is_empty()).map(|_| *a));
+                    match found {
+                        Some(a) => {
+                            if a.ends_with(['+', '-']) && a != "<--" && a != "<-" {
+                                s.marks.push(Some(n));
+                            }
+                            n += 1;
+                            line = format!("{head}{label}");
+                        }
+                        None if s.bad.is_none() => s.bad = Some(i),
+                        None => {}
+                    }
+                }
+            }
+        }
+        out.push(line);
+    }
+    s.src = out.join("\n");
+    s
+}
+
+/// Before the layout: `A-->>-B` ends A's bar (the renderer ended B's), and the heads of `-x`, `<<->>`.
+fn sequence_marks(graph: &mut mermaid_rs_renderer::Graph, s: &Sequence) {
+    use mermaid_rs_renderer::ir::{EdgeDecoration, SequenceActivationKind as A};
+    if s.marks.len() == graph.sequence_activations.len() {
+        for (a, m) in graph.sequence_activations.iter_mut().zip(&s.marks) {
+            if let Some(e) = m.filter(|_| a.kind == A::Deactivate).and_then(|m| graph.edges.get(m)) {
+                a.participant = e.from.clone();
+            }
+        }
+    }
+    for i in &s.cross {
+        if let Some(e) = graph.edges.get_mut(*i) {
+            (e.arrow_end, e.end_decoration) = (false, Some(EdgeDecoration::Cross));
+        }
+    }
+    for i in &s.both {
+        if let Some(e) = graph.edges.get_mut(*i) {
+            e.arrow_start = true;
+        }
+    }
+}
+
+/// After the layout: a block starts under a note written before it (the renderer put that note
+/// inside), and is wide enough for its own title.
+fn sequence_frames(l: &mut mermaid_rs_renderer::Layout, graph: &mermaid_rs_renderer::Graph, s: &Sequence, theme: &mermaid_rs_renderer::Theme) -> String {
+    let font = theme.font_size.max(16.0);
+    // Colours picked for a white page stay under light words on a dark one.
+    let faint = if hex(&theme.background).is_some_and(|c| c[..3].iter().map(|v| *v as u32).sum::<u32>() < 384) { " fill-opacity=\"0.22\"" } else { "" };
+    let mut fills = String::new();
+    let ys: Vec<f32> = l.edges.iter().map(|e| e.points.first().map_or(0.0, |p| p.1)).collect();
+    // How far a message to oneself reaches to the right, with its words.
+    let reach: Vec<Option<f32>> = l.edges.iter().map(|e| (e.from == e.to).then(|| e.points.iter().map(|p| p.0).fold(0.0, f32::max).max(e.label_anchor.zip(e.label.as_ref()).map_or(0.0, |(a, t)| a.0 + t.width / 2.0)) + 10.0)).collect();
+    let mermaid_rs_renderer::layout::DiagramData::Sequence(q) = &mut l.diagram else { return fills };
+    if s.frames.len() != graph.sequence_frames.len() || q.notes.len() != graph.sequence_notes.len() {
+        return fills;
+    }
+    // The renderer's own order: outer blocks first; it leaves out empty ones.
+    let mut order: Vec<_> = graph.sequence_frames.iter().zip(&s.frames).collect();
+    order.sort_by(|a, b| a.0.start_idx.cmp(&b.0.start_idx).then(b.0.end_idx.cmp(&a.0.end_idx)));
+    order.retain(|(f, _)| f.start_idx < f.end_idx && f.start_idx < ys.len());
+    if order.len() != q.frames.len() {
+        return fills;
+    }
+    // `rect rgb(…)` is a coloured ground, not a titled frame.
+    let grounds: Vec<Option<String>> = order.iter().map(|(g, _)| (g.kind == mermaid_rs_renderer::ir::SequenceFrameKind::Rect).then(|| g.sections.first().and_then(|s| s.label.clone()).unwrap_or_default())).collect();
+    let (mut wide, notes, bars) = (0.0f32, &q.notes, &q.activations);
+    // Does text of this width at (x, y) lie under a participant's active bar?
+    let bar = |x: f32, y: f32, w: f32| bars.iter().find(|b| b.x < x + w / 2.0 + 2.0 && b.x + b.width > x - w / 2.0 - 2.0 && b.y < y + 8.0 && b.y + b.height > y - 8.0);
+    for (f, (g, (n0, n1))) in q.frames.iter_mut().zip(order) {
+        let (first, last) = (ys[g.start_idx], ys[(g.end_idx - 1).min(ys.len() - 1)]);
+        let own = &notes[(*n0).min(notes.len())..(*n1).min(notes.len())];
+        let above = notes[..(*n0).min(notes.len())].iter().map(|n| n.y + n.height).fold(f32::NEG_INFINITY, f32::max);
+        let (lo, hi) = own.iter().fold((first, last), |(a, b), n| (a.min(n.y), b.max(n.y + n.height)));
+        let after = notes[(*n1).min(notes.len())..].iter().map(|n| n.y - 6.0).filter(|y| *y > hi).fold(f32::INFINITY, f32::min);
+        let bottom = (hi + (font * 0.85).max(12.0)).min(f.y + f.height).min(after);
+        // The room the renderer kept above the first message, less what a note above it takes.
+        let old = notes.iter().filter(|n| n.index >= g.start_idx && n.index <= g.end_idx).map(|n| n.y).fold(first, f32::min);
+        let top = (f.y + lo - old).max((above + 8.0).min(lo - 24.0));
+        let dy = top - f.y;
+        (f.y, f.height) = (top, (bottom - top).max(24.0));
+        f.label_box.1 += dy;
+        f.label.y += dy;
+        if let Some(t) = f.section_labels.first_mut().filter(|_| g.sections.first().is_some_and(|s| s.label.is_some())) {
+            t.y += dy;
+            let need = f.label_box.2 + t.text.width + 16.0;
+            if f.width < need {
+                f.width = need;
+                t.x = f.x + f.label_box.2 + 8.0 + t.text.width / 2.0;
+            }
+        }
+        // Bars are drawn over the frames: the frame's tab and its conditions move clear of them.
+        let tab = f.label_box.2 + 4.0;
+        if f.x > tab + 8.0 && bar(f.label_box.0 + f.label_box.2 / 2.0, f.label_box.1 + 8.0, f.label_box.2).is_some() {
+            (f.x, f.width) = (f.x - tab, f.width + tab);
+            f.label_box.0 -= tab;
+            f.label.x -= tab;
+        }
+        for (k, t) in f.section_labels.iter_mut().enumerate() {
+            let w = t.text.width;
+            if let Some(b) = bar(t.x, t.y, w) {
+                let left = f.x + 8.0 + w / 2.0 + if k == 0 { f.label_box.2 } else { 0.0 };
+                t.x = if bar(left, t.y, w).is_none() { left } else { b.x + b.width + 6.0 + w / 2.0 };
+                f.width = f.width.max(t.x + w / 2.0 + 8.0 - f.x);
+            }
+        }
+        for r in reach[g.start_idx..g.end_idx.min(reach.len())].iter().flatten() {
+            f.width = f.width.max(r - f.x);
+        }
+        wide = wide.max(f.x + f.width);
+    }
+    for (f, c) in q.frames.iter().zip(&grounds) {
+        if let Some(c) = c {
+            let ok = !c.is_empty() && c.chars().all(|c| c.is_ascii_alphanumeric() || "#(),.% ".contains(c));
+            fills += &format!("<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"{}\"{faint}/>", f.x, f.y, f.width, f.height, if ok { c } else { "none" });
+        }
+    }
+    let mut keep = grounds.iter().map(Option::is_none);
+    q.frames.retain(|_| keep.next().unwrap_or(true));
+    l.width = l.width.max(wide + 8.0);
+    fills
+}
+
+/// Commits, branches and merges read again from the text: the renderer took `merge x tag: "v1"`
+/// for a branch named `x tag: "v1"` (no line drawn to it) and `branch x order: 2` alike, and
+/// skipped `cherry-pick`.
+fn git_links(graph: &mut mermaid_rs_renderer::Graph, src: &str) {
+    use mermaid_rs_renderer::ir::{GitGraphCommit, GitGraphCommitType as T};
+    static NAME: OnceLock<regex::Regex> = OnceLock::new();
+    static ID: OnceLock<regex::Regex> = OnceLock::new();
+    let name = NAME.get_or_init(|| regex::Regex::new(r#"^\S+\s+(?:"([^"]+)"|(\S+))"#).unwrap());
+    let id = ID.get_or_init(|| regex::Regex::new(r#"\bid:\s*"([^"]*)""#).unwrap());
+    let g = &mut graph.gitgraph;
+    let mut old = std::mem::take(&mut g.commits).into_iter().peekable();
+    let mut heads: std::collections::HashMap<String, Option<String>> = [(g.main_branch.clone(), None)].into();
+    let mut cur = g.main_branch.clone();
+    let mut out: Vec<GitGraphCommit> = vec![];
+    for line in src.lines().map(str::trim) {
+        let word = line.split_whitespace().next().unwrap_or("").to_lowercase();
+        let arg = || name.captures(line).and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().to_string()));
+        let head = heads.get(&cur).cloned().flatten();
+        let parents = match word.as_str() {
+            "branch" => {
+                if let Some(b) = arg() {
+                    heads.insert(b.clone(), head);
+                    cur = b;
+                }
+                continue;
+            }
+            "checkout" | "switch" => {
+                if let Some(b) = arg() {
+                    heads.entry(b.clone()).or_insert(None);
+                    cur = b;
+                }
+                continue;
+            }
+            "cherry-pick" => {
+                let Some(from) = id.captures(line).map(|c| c[1].to_string()) else { continue };
+                let new = format!("{}-{from}", out.len());
+                out.push(GitGraphCommit { id: new.clone(), message: None, seq: out.len(), commit_type: T::CherryPick, custom_type: None, tags: vec![format!("cherry-pick:{from}")], parents: head.into_iter().chain([from]).collect(), branch: cur.clone(), custom_id: false });
+                heads.insert(cur.clone(), Some(new));
+                continue;
+            }
+            "merge" if old.peek().is_some_and(|c| c.commit_type == T::Merge) => head.into_iter().chain(arg().and_then(|b| heads.get(&b).cloned().flatten())).collect(),
+            w if w.starts_with("commit") && old.peek().is_some_and(|c| c.commit_type != T::Merge) => head.into_iter().collect(),
+            _ => continue,
+        };
+        let Some(mut c) = old.next() else { continue };
+        (c.parents, c.branch, c.seq) = (parents, cur.clone(), out.len());
+        heads.insert(cur.clone(), Some(c.id.clone()));
+        out.push(c);
+    }
+    g.commits = out;
+    // `x order: 2` is branch x; the order was read right.
+    let clean = |n: &str| {
+        let line = format!("branch {n}");
+        name.captures(&line).and_then(|c| c.get(1).or(c.get(2)).map(|m| m.as_str().to_string())).unwrap_or_else(|| n.to_string())
+    };
+    let mut seen: Vec<String> = vec![];
+    g.branches.retain_mut(|b| {
+        b.name = clean(&b.name);
+        let new = !seen.contains(&b.name);
+        seen.push(b.name.clone());
+        new
+    });
+    g.branches.iter_mut().enumerate().for_each(|(i, b)| b.insertion_index = i);
+}
+
+/// The dates of a gantt worked out like Mermaid does: `dateFormat`, `after a b`, an end date instead
+/// of a length, a start at the end of the task above, `excludes` (days off make a task longer). Only
+/// for charts in whole days; the others are left to the renderer.
+fn gantt_dates(graph: &mut mermaid_rs_renderer::Graph, src: &str) {
+    use chrono::{Datelike, Days, Months, NaiveDate};
+    let setting = |k: &str| src.lines().map(str::trim).find_map(|l| l.get(..k.len()).filter(|h| h.eq_ignore_ascii_case(k)).map(|_| l[k.len()..].trim().to_string()));
+    let form = setting("dateFormat").unwrap_or_else(|| "YYYY-MM-DD".into());
+    let form = form.replace("YYYY", "%Y").replace("YY", "%y").replace("MM", "%m").replace("DD", "%d");
+    if form.replace("%Y", "").replace("%y", "").replace("%m", "").replace("%d", "").contains(|c: char| c.is_alphabetic() || c == '%') {
+        return;
+    }
+    let date = |s: &str| NaiveDate::parse_from_str(s, &form).ok();
+    let off: Vec<String> = src.lines().map(str::trim).filter(|l| l.to_lowercase().starts_with("excludes")).flat_map(|l| l["excludes".len()..].split([',', ' ']).map(|s| s.trim().to_lowercase()).collect::<Vec<_>>()).filter(|s| !s.is_empty()).collect();
+    let is_off = |d: NaiveDate| {
+        let day = d.weekday().num_days_from_monday() as usize;
+        off.iter().any(|o| (o == "weekends" && day > 4) || *o == ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][day] || date(o) == Some(d))
+    };
+    let mut ends: Vec<(String, NaiveDate, NaiveDate)> = vec![];
+    let keys = ["title", "dateformat", "axisformat", "tickinterval", "todaymarker", "excludes", "includes", "section", "gantt", "acctitle", "accdescr", "weekday", "weekend", "click"];
+    for line in src.lines().map(str::trim).filter(|l| !l.starts_with("%%") && !keys.iter().any(|k| l.to_lowercase().starts_with(k))) {
+        let Some((label, meta)) = line.split_once(':').filter(|x| !x.0.trim().is_empty()) else { continue };
+        let _ = label;
+        let mut parts: Vec<&str> = meta.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        while parts.first().is_some_and(|s| ["done", "active", "crit", "milestone", "vert"].contains(&s.to_lowercase().as_str())) {
+            parts.remove(0);
+        }
+        // id, start, length — start, length — length.
+        let Some(len) = parts.pop() else { return };
+        let start = parts.pop();
+        let id = parts.pop().unwrap_or("").to_string();
+        let Some(prev) = (match start {
+            Some(s) if s.to_lowercase().starts_with("after ") => s[6..].split_whitespace().filter_map(|a| ends.iter().rev().find(|e| e.0.eq_ignore_ascii_case(a))).map(|e| e.2).max(),
+            Some(s) => date(s),
+            None => ends.last().map(|e| e.2),
+        }) else { return };
+        let end = if let Some(d) = date(len) {
+            d
+        } else {
+            let split = len.find(|c: char| c.is_alphabetic()).unwrap_or(len.len());
+            let (Ok(n), unit) = (len[..split].trim().parse::<u32>(), &len[split..]) else { return };
+            let end = match unit {
+                _ if n > 20_000 => return,
+                "d" => prev.checked_add_days(Days::new(n as u64)),
+                "w" => prev.checked_add_days(Days::new(n as u64 * 7)),
+                "M" => prev.checked_add_months(Months::new(n)),
+                "y" => prev.checked_add_months(Months::new(n * 12)),
+                _ => return,
+            };
+            let Some(mut end) = end else { return };
+            if !off.is_empty() {
+                // Every day off inside the task moves its end one day; a calendar of only days off stops.
+                let (mut d, mut left) = (prev, 40_000);
+                while d < end && left > 0 {
+                    if is_off(d) {
+                        let Some(e) = end.succ_opt() else { return };
+                        end = e;
+                    }
+                    let Some(next) = d.succ_opt() else { return };
+                    (d, left) = (next, left - 1);
+                }
+                if left == 0 {
+                    return;
+                }
+            }
+            end
+        };
+        ends.push((id, prev, end.max(prev)));
+    }
+    if ends.len() != graph.gantt_tasks.len() {
+        return;
+    }
+    for (t, (_, a, b)) in graph.gantt_tasks.iter_mut().zip(ends) {
+        (t.start, t.duration, t.after) = (Some(a.format("%Y-%m-%d").to_string()), Some(format!("{}d", (b - a).num_days())), None);
+    }
+}
+
+/// The dates under a gantt written as its `axisFormat` says (d3's codes are strftime's).
+fn gantt_axis(l: &mut mermaid_rs_renderer::Layout, src: &str) {
+    use chrono::format::{Item, StrftimeItems};
+    let Some(form) = src.lines().find_map(|l| l.trim().strip_prefix("axisFormat")).map(str::trim).filter(|f| !f.is_empty()) else { return };
+    // An unknown code would panic when written.
+    if StrftimeItems::new(form).any(|i| matches!(i, Item::Error)) {
+        return;
+    }
+    let mermaid_rs_renderer::layout::DiagramData::Gantt(g) = &mut l.diagram else { return };
+    for t in &mut g.ticks {
+        if let Some(d) = chrono::NaiveDate::parse_from_str(&t.label, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0)) {
+            t.label = d.format(form).to_string();
+        }
+    }
+}
+
+/// Timeline sections, which the renderer leaves out: a named band above the periods of each one.
+fn timeline_sections(l: &mut mermaid_rs_renderer::Layout, graph: &mermaid_rs_renderer::Graph, theme: &mermaid_rs_renderer::Theme) -> String {
+    const BAND: f32 = 30.0;
+    let mut out = String::new();
+    let mermaid_rs_renderer::layout::DiagramData::Timeline(t) = &mut l.diagram else { return out };
+    let names: Vec<&Option<String>> = graph.timeline.events.iter().map(|e| &e.section).collect();
+    if t.direction != mermaid_rs_renderer::ir::Direction::LeftRight || names.len() != t.events.len() || names.iter().all(|n| n.is_none()) {
+        return out;
+    }
+    // Where the title ended the line began 60 px on: the bands take that space.
+    let y = t.line_y - 58.0;
+    let mut i = 0;
+    while i < names.len() {
+        let mut j = i;
+        while j + 1 < names.len() && names[j + 1] == names[i] {
+            j += 1;
+        }
+        if let Some(n) = names[i] {
+            let (x0, x1) = (t.events[i].x, t.events[j].x + t.events[j].width);
+            let size = 14.0f32.min((x1 - x0 - 12.0) / (n.chars().count().max(1) as f32 * 0.56)).max(8.0);
+            let esc = n.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            out += &format!("<rect x=\"{x0:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{BAND}\" rx=\"5\" fill=\"{}\" stroke=\"{}\"/><text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"middle\" font-family=\"Segoe UI, sans-serif\" font-size=\"{size:.1}\" font-weight=\"600\" fill=\"{}\">{esc}</text>", x1 - x0, theme.secondary_color, theme.primary_border_color, (x0 + x1) / 2.0, y + BAND / 2.0 + size * 0.35, theme.primary_text_color);
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// A node nothing points at sits right above what it feeds, as Mermaid places it: the renderer put
+/// it in the first row, which stretched its group over the whole diagram. Adds helper edges (from
+/// what comes before its target) for the layout only and returns how many.
+fn hold_sources(graph: &mut mermaid_rs_renderer::Graph) -> usize {
+    use mermaid_rs_renderer::ir::DiagramKind as K;
+    use std::collections::{HashMap, HashSet, VecDeque};
+    if !matches!(graph.kind, K::Flowchart | K::State) || graph.nodes.len() > ROUTE_MAX_NODES {
+        return 0;
+    }
+    let groups: HashSet<&str> = graph.subgraphs.iter().flat_map(|s| [s.id.as_deref().unwrap_or(""), s.label.as_str()]).collect();
+    let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut into: HashMap<&str, usize> = HashMap::new();
+    for e in graph.edges.iter().filter(|e| e.from != e.to) {
+        // A whole group at the end of an edge: its place is not one row.
+        if groups.contains(e.from.as_str()) || groups.contains(e.to.as_str()) {
+            return 0;
+        }
+        next.entry(&e.from).or_default().push(&e.to);
+        *into.entry(&e.to).or_default() += 1;
+    }
+    let walk = |from: Vec<&str>| {
+        let mut depth: HashMap<String, usize> = from.iter().map(|s| (s.to_string(), 0)).collect();
+        let mut todo: VecDeque<String> = from.iter().map(|s| s.to_string()).collect();
+        while let Some(a) = todo.pop_front() {
+            let d = depth[&a] + 1;
+            for b in next.get(a.as_str()).into_iter().flatten() {
+                if !depth.contains_key(*b) {
+                    depth.insert(b.to_string(), d);
+                    todo.push_back(b.to_string());
+                }
+            }
+        }
+        depth
+    };
+    let sources: Vec<&str> = graph.edges.iter().map(|e| e.from.as_str()).filter(|a| !into.contains_key(a)).collect::<Vec<_>>();
+    let mut firsts: Vec<&str> = vec![];
+    sources.into_iter().for_each(|s| if !firsts.contains(&s) { firsts.push(s) });
+    let mut add: Vec<(String, String)> = vec![];
+    for s in &firsts {
+        let depth = walk(firsts.iter().copied().filter(|o| o != s).collect());
+        // The row of what it feeds first, without it.
+        let Some((t, d)) = next[s].iter().map(|t| (*t, depth.get(*t).copied().unwrap_or(0))).min_by_key(|x| x.1) else { continue };
+        if d < 3 {
+            continue;
+        }
+        let below = walk(vec![t]);
+        let before = graph.edges.iter().filter(|e| e.to == t && e.from != *s && !below.contains_key(&e.from)).max_by_key(|e| depth.get(&e.from).copied().unwrap_or(0));
+        if let Some(e) = before {
+            add.push((e.from.clone(), s.to_string()));
+        }
+    }
+    let n = add.len();
+    for (from, to) in add {
+        graph.edges.push(mermaid_rs_renderer::ir::Edge { from, to, label: None, start_label: None, end_label: None, directed: false, arrow_start: false, arrow_end: false, arrow_start_kind: None, arrow_end_kind: None, start_decoration: None, end_decoration: None, style: mermaid_rs_renderer::ir::EdgeStyle::Solid });
+    }
+    n
+}
+
+/// Class diagrams: `List~T~` reads List<T>, and notes, which the renderer dropped, are boxes tied to
+/// their class by a dotted line.
+fn class_extras(graph: &mut mermaid_rs_renderer::Graph, src: &str, theme: &mermaid_rs_renderer::Theme) {
+    static GENERIC: OnceLock<regex::Regex> = OnceLock::new();
+    static NOTE: OnceLock<regex::Regex> = OnceLock::new();
+    let generic = GENERIC.get_or_init(|| regex::Regex::new(r"~([^~\n]+)~").unwrap());
+    let note = NOTE.get_or_init(|| regex::Regex::new(r#"^\s*note\s+(?:for\s+(\S+)\s+)?"([^"]+)"\s*$"#).unwrap());
+    for n in graph.nodes.values_mut().filter(|n| n.label.contains('~')) {
+        n.label = generic.replace_all(&n.label, "<$1>").into_owned();
+    }
+    for (i, c) in src.lines().filter_map(|l| note.captures(l)).enumerate() {
+        let id = format!("note-{i}");
+        graph.ensure_node(&id, Some(c[2].replace("\\n", "\n").replace("<br/>", "\n").replace("<br>", "\n")), Some(mermaid_rs_renderer::ir::NodeShape::Rectangle));
+        graph.node_styles.insert(id.clone(), mermaid_rs_renderer::ir::NodeStyle { fill: Some(theme.sequence_note_fill.clone()), stroke: Some(theme.sequence_note_border.clone()), text_color: Some(theme.primary_text_color.clone()), ..Default::default() });
+        if let Some(to) = c.get(1).map(|m| m.as_str().to_string()).filter(|t| graph.nodes.contains_key(t)) {
+            graph.edges.push(mermaid_rs_renderer::ir::Edge { from: to, to: id, label: None, start_label: None, end_label: None, directed: false, arrow_start: false, arrow_end: false, arrow_start_kind: None, arrow_end_kind: None, start_decoration: None, end_decoration: None, style: mermaid_rs_renderer::ir::EdgeStyle::Dotted });
+        }
+    }
+}
+
+/// A quoted flowchart label over several lines, as Mermaid allows, on its first line with `<br/>`;
+/// the lines it took are left blank so line numbers stay.
+fn join_labels(lines: &mut [String]) {
+    let mut i = 0;
+    while i < lines.len() {
+        let odd = |l: &str| l.matches('"').count() % 2 == 1;
+        let opens = !lines[i].trim_start().starts_with("%%") && odd(&lines[i]) && lines[i].rfind('"').is_some_and(|q| lines[i][..q].trim_end_matches([' ', '/', '\\']).ends_with(['[', '(', '{', '|']));
+        // The next line with a quote must close it, right before a bracket.
+        let end = (i + 1..lines.len().min(i + 40)).find(|&j| lines[j].contains('"')).filter(|&j| opens && lines[j].split_once('"').is_some_and(|x| x.1.trim_start().starts_with([']', ')', '}', '|', '/', '\\'])));
+        if let Some(j) = end {
+            for k in i + 1..=j {
+                let part = std::mem::take(&mut lines[k]);
+                lines[i] = format!("{}<br/>{}", lines[i].trim_end(), part.trim());
+            }
+            i = j;
+        }
+        i += 1;
+    }
+}
+
 /// A parser message the user can act on: the line it means, or what the first line should be.
 fn parse_error(src: &str, msg: &str) -> String {
     if msg.contains("unknown or missing Mermaid diagram header") {
@@ -1482,7 +2197,7 @@ fn parse_error(src: &str, msg: &str) -> String {
     }
     if let Some(frag) = msg.strip_prefix("invalid flowchart edge syntax: ").map(str::trim).filter(|f| !f.is_empty()) {
         if let Some(n) = src.lines().position(|l| l.contains(frag)) {
-            return format!("line {}: {msg}", n + 1);
+            return crate::i18n::tf(format!("Dòng {}: mũi tên thiếu nút ở một đầu: {frag}", n + 1));
         }
     }
     msg.to_string()
@@ -1640,6 +2355,7 @@ fn prepare(code: &str) -> String {
                 stack.push(width);
             }
         }
+        Some("Flowchart") => join_labels(&mut lines),
         Some("Block") => {
             for l in lines.iter_mut().filter(|l| body(l)) {
                 *l = block_line(l);
@@ -1791,7 +2507,7 @@ fn diagram_title(code: &str, kind: Option<&str>) -> Option<String> {
     if let Some(s) = front.filter(|s| !s.is_empty()) {
         return Some(s);
     }
-    if !matches!(kind, Some("Sequence" | "Radar" | "C4" | "Packet")) {
+    if !matches!(kind, Some("Sequence" | "Radar" | "C4" | "Packet" | "Gantt")) {
         return None;
     }
     let s = diagram_lines(code).into_iter().map(str::trim).find_map(|l| l.strip_prefix("title").filter(|r| r.starts_with([' ', '\t', ':'])))?;
@@ -2078,10 +2794,13 @@ fn kind_of(code: &str) -> Option<(&'static str, &'static str)> {
 /// The 1-based line an error message points at, if it names one.
 fn error_line(e: &str) -> Option<usize> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bline (\d+)|\bat (\d+):\d+|opened at line (\d+)").unwrap());
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\b(?:line|dòng) (\d+)|\bat (\d+):\d+|opened at line (\d+)").unwrap());
     let c = re.captures(e)?;
     c.iter().skip(1).flatten().next()?.as_str().parse().ok()
 }
+
+/// Panes narrower than this put the diagram under the editor.
+const STACK_BELOW: f32 = 560.0;
 
 const ZOOM_MIN: f32 = 0.1;
 const ZOOM_MAX: f32 = 4.0;
@@ -2105,7 +2824,7 @@ fn zoom_pan(pan: egui::Vec2, base: egui::Pos2, z0: f32, z1: f32, at: egui::Pos2)
 /// The (1-based) line and, when the message has one, column an error points at.
 fn error_pos(e: &str) -> Option<(usize, Option<usize>)> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bat (\d+):(\d+)|\bline (\d+)(?:,? col(?:umn)? (\d+))?").unwrap());
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bat (\d+):(\d+)|\b(?:line|dòng) (\d+)(?:,? (?:col(?:umn)?|cột) (\d+))?").unwrap());
     let c = re.captures(e)?;
     let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<usize>().ok());
     match n(1) {
@@ -2514,6 +3233,8 @@ pub struct Mermaid {
     ai_ask: String,
     /// Change the current diagram instead of starting over.
     ai_edit: bool,
+    /// The request under way changes the open diagram (the file stays open) instead of starting one.
+    ai_keep: bool,
     ai_rx: Option<Receiver<Result<String, String>>>,
     ai_at: Option<Instant>,
     /// The open completion list in the editor.
@@ -2757,6 +3478,7 @@ impl Mermaid {
             ai_open: std::env::var("DEVSUITE_NATIVE_MERMAID_AI").is_ok(),
             ai_ask: std::env::var("DEVSUITE_NATIVE_MERMAID_AI").unwrap_or_default(),
             ai_edit: false,
+            ai_keep: false,
             ai_rx: None,
             ai_at: None,
         }
@@ -2913,6 +3635,7 @@ impl Mermaid {
     }
 
     fn ai_start(&mut self, fix: bool) {
+        self.ai_keep = self.ai_edit || fix;
         let current = (self.ai_edit || fix).then(|| self.code.clone());
         let error = if fix { self.error.clone() } else { None };
         let prompt = ai_prompt(if fix { "" } else { &self.ai_ask }, current.as_deref(), error.as_deref());
@@ -3341,11 +4064,17 @@ impl Mermaid {
             match r {
                 Ok(code) => {
                     // Edits keep the file; a new diagram starts untitled. Either way the old text is in History.
-                    let keep = self.ai_edit || self.error.is_some();
-                    self.set_code(&code, !keep);
-                    self.dirty = true;
+                    // (Not by the error showing now: a new diagram must never be saved over the open file.)
+                    let keep = self.ai_keep;
                     self.ai_open = false;
-                    self.note(t("AI đã vẽ xong — bản cũ nằm trong Lịch sử"));
+                    if !keep && self.dirty && self.path.is_some() {
+                        // Unsaved changes of an open file: ask, as every other new diagram does.
+                        self.request(Pending::Code(code, true));
+                    } else {
+                        self.set_code(&code, !keep);
+                        self.dirty = true;
+                        self.note(t("AI đã vẽ xong — bản cũ nằm trong Lịch sử"));
+                    }
                 }
                 Err(e) => {
                     self.status = Some((e, true));
@@ -3464,8 +4193,10 @@ impl Mermaid {
 
         // Editor | preview
         let avail = ui.available_rect_before_wrap();
-        let ratio = if self.stacked { self.split_v } else { self.split };
-        let (ed_rect, split_rect, pv_rect) = split_rects(avail, self.stacked, ratio, self.present);
+        // Side by side in a split pane of the app, neither half could be read.
+        let stacked = self.stacked || avail.width() < STACK_BELOW;
+        let ratio = if stacked { self.split_v } else { self.split };
+        let (ed_rect, split_rect, pv_rect) = split_rects(avail, stacked, ratio, self.present);
         ui.allocate_rect(avail, egui::Sense::hover());
 
         if !self.present {
@@ -3474,16 +4205,16 @@ impl Mermaid {
             let sr = ui.interact(split_rect, ui.make_persistent_id("mm-split"), egui::Sense::drag());
             let active = sr.hovered() || sr.dragged();
             let stroke = egui::Stroke::new(if active { 2.0 } else { 1.0 }, if active { p.accent } else { p.border });
-            if self.stacked {
+            if stacked {
                 ui.painter().hline(split_rect.x_range(), split_rect.center().y, stroke);
             } else {
                 ui.painter().vline(split_rect.center().x, split_rect.y_range(), stroke);
             }
             if active {
-                ctx.set_cursor_icon(if self.stacked { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
+                ctx.set_cursor_icon(if stacked { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
             }
             if let Some(pos) = sr.interact_pointer_pos().filter(|_| sr.dragged()) {
-                if self.stacked {
+                if stacked {
                     self.split_v = ((pos.y - avail.min.y) / avail.height()).clamp(0.15, 0.85);
                 } else {
                     self.split = ((pos.x - avail.min.x) / avail.width()).clamp(0.15, 0.8);
@@ -3674,11 +4405,62 @@ impl Mermaid {
         }
     }
 
+    fn new_diagram(&mut self) {
+        self.request(Pending::Code(if crate::i18n::english() { "flowchart TD\n    A[Start] --> B[End]\n" } else { "flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n" }.to_string(), true));
+    }
+
+    fn toggle_stacked(&mut self) {
+        self.stacked = !self.stacked;
+        self.fit = true;
+        self.pan = egui::Vec2::ZERO;
+        self.persist();
+    }
+
+    fn recent_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.set_min_width(300.0);
+        let mut open_recent = None;
+        for f in &self.recent {
+            let name = f.file_name().map_or_else(|| f.display().to_string(), |s| s.to_string_lossy().into_owned());
+            let gone = !f.exists();
+            let current = self.path.as_ref() == Some(f);
+            let label = RichText::new(name).color(if gone { p.fg3 } else { p.fg });
+            let r = ui.add_enabled(!gone, egui::Button::selectable(current, label).min_size(egui::vec2(ui.available_width(), 26.0)));
+            let tip = if gone { format!("{}\n{}", f.display(), t("Không còn tồn tại")) } else { f.display().to_string() };
+            if r.on_hover_text(tip).on_disabled_hover_text(t("Không còn tồn tại")).clicked() {
+                open_recent = Some(f.clone());
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button(t("Xoá danh sách")).clicked() {
+            self.recent.clear();
+            self.persist();
+            ui.close();
+        }
+        if let Some(f) = open_recent {
+            self.open_file(f);
+        }
+    }
+
+    fn theme_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.set_min_width(170.0);
+        for (k, l) in THEMES {
+            if ui.selectable_label(self.theme == k, t(l)).clicked() {
+                self.theme = k.to_string();
+                self.persist();
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new(t("%%{init}%% trong code được ưu tiên hơn.")).size(11.5).color(p.fg3));
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Narrow: the buttons wrap onto a second row (a full row needs this much).
-            let narrow = ui.available_width() < 1250.0;
+            // Narrow: the lesser buttons go into "Thêm", so the row stays one row.
+            let wide = ui.available_width();
+            let (narrow, small) = (wide < 1250.0, wide < 1000.0);
             ui.spacing_mut().item_spacing.y = 4.0;
             // The row starts as tall as its buttons, so what comes before them is centered on them.
             let row_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 42.0);
@@ -3686,16 +4468,18 @@ impl Mermaid {
                 ui.spacing_mut().interact_size.y = row_h;
                 let title = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled.mmd".into());
                 // A long name is cut short (in full on hover); the unsaved dot stays in sight.
-                let shown = kit::elide(ui, &title, 140.0, 12.5);
+                let shown = kit::elide(ui, &title, if wide < 600.0 { 84.0 } else { 140.0 }, 12.5);
                 // Icon, name and file chip painted in one piece, on one middle line with the buttons.
                 let (name_font, file_font) = (egui::FontId::new(16.0, crate::theme::semibold()), egui::FontId::proportional(12.5));
-                let (name_w, file_w) = ui.fonts_mut(|f| (f.layout_no_wrap("Mermaid".into(), name_font.clone(), p.fg).size().x, f.layout_no_wrap(shown.clone(), file_font.clone(), p.fg2).size().x));
+                let (name_w, file_w) = ui.fonts_mut(|f| (if narrow { -10.0 } else { f.layout_no_wrap("Mermaid".into(), name_font.clone(), p.fg).size().x }, f.layout_no_wrap(shown.clone(), file_font.clone(), p.fg2).size().x));
                 let dot_w = if self.dirty { 12.0 } else { 0.0 };
                 let chip_w = file_w + dot_w + 20.0;
                 let (head, _) = ui.allocate_exact_size(egui::vec2(26.0 + name_w + 10.0 + chip_w, 42.0), egui::Sense::hover());
                 let mid = head.center().y;
                 crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(head.left() + 9.0, mid), egui::Vec2::splat(18.0)), "mermaid", 18.0, p.accent);
-                ui.painter().text(egui::pos2(head.left() + 26.0, mid), egui::Align2::LEFT_CENTER, "Mermaid", name_font, p.fg);
+                if !narrow {
+                    ui.painter().text(egui::pos2(head.left() + 26.0, mid), egui::Align2::LEFT_CENTER, "Mermaid", name_font, p.fg);
+                }
                 let chip_r = egui::Rect::from_min_size(egui::pos2(head.right() - chip_w, mid - 13.0), egui::vec2(chip_w, 26.0));
                 ui.painter().rect(chip_r, 13.0, p.bg2, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
                 if self.dirty {
@@ -3790,37 +4574,15 @@ impl Mermaid {
                     self.insert_snippet(ctx, text);
                 }
                 kit::tb_sep(ui, p);
-                if kit::tb_btn(ui, p, "new-file", t("Mới"), true).clicked() {
-                    self.request(Pending::Code(if crate::i18n::english() { "flowchart TD\n    A[Start] --> B[End]\n" } else { "flowchart TD\n    A[Bắt đầu] --> B[Kết thúc]\n" }.to_string(), true));
+                if !small && kit::tb_btn(ui, p, "new-file", t("Mới"), true).clicked() {
+                    self.new_diagram();
                 }
                 if kit::tb_btn(ui, p, "folder", t("Mở"), true).on_hover_text(t("Mở file .mmd")).clicked() {
                     self.ask("open", String::new());
                 }
-                let rec = kit::tb_btn(ui, p, "clock", t("Gần đây"), !self.recent.is_empty()).on_hover_text(if self.recent.is_empty() { t("Chưa có tệp gần đây") } else { t("Mở gần đây") });
-                let mut open_recent = None;
-                egui::Popup::menu(&rec).show(|ui| {
-                    ui.set_min_width(300.0);
-                    for f in &self.recent {
-                        let name = f.file_name().map_or_else(|| f.display().to_string(), |s| s.to_string_lossy().into_owned());
-                        let gone = !f.exists();
-                        let current = self.path.as_ref() == Some(f);
-                        let label = RichText::new(name).color(if gone { p.fg3 } else { p.fg });
-                        let r = ui.add_enabled(!gone, egui::Button::selectable(current, label).min_size(egui::vec2(ui.available_width(), 26.0)));
-                        let tip = if gone { format!("{}\n{}", f.display(), t("Không còn tồn tại")) } else { f.display().to_string() };
-                        if r.on_hover_text(tip).on_disabled_hover_text(t("Không còn tồn tại")).clicked() {
-                            open_recent = Some(f.clone());
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button(t("Xoá danh sách")).clicked() {
-                        self.recent.clear();
-                        self.persist();
-                        ui.close();
-                    }
-                });
-                if let Some(f) = open_recent {
-                    self.open_file(f);
+                if !small {
+                    let rec = kit::tb_btn(ui, p, "clock", t("Gần đây"), !self.recent.is_empty()).on_hover_text(if self.recent.is_empty() { t("Chưa có tệp gần đây") } else { t("Mở gần đây") });
+                    egui::Popup::menu(&rec).show(|ui| self.recent_menu(ui, p));
                 }
                 if kit::tb_btn(ui, p, "save", t("Lưu"), true).on_hover_text("Ctrl+S").clicked() {
                     match self.path.clone() {
@@ -3828,38 +4590,23 @@ impl Mermaid {
                         None => self.ask("save", format!("{}.mmd", self.base_name())),
                     }
                 }
-                if kit::tb_btn(ui, p, "save", t("Lưu thành"), true).clicked() {
+                if !small && kit::tb_btn(ui, p, "save", t("Lưu thành"), true).clicked() {
                     self.ask("save", format!("{}.mmd", self.base_name()));
                 }
                 kit::tb_sep(ui, p);
-                // Theme
                 let cur = THEMES.iter().find(|x| x.0 == self.theme).map_or("Theo app", |x| x.1);
-                let th = kit::tb_btn(ui, p, "sun", &format!("Theme: {}", t(cur)), true);
-                egui::Popup::menu(&th).show(|ui| {
-                    ui.set_min_width(170.0);
-                    for (k, l) in THEMES {
-                        if ui.selectable_label(self.theme == k, t(l)).clicked() {
-                            self.theme = k.to_string();
-                            self.persist();
-                            ui.close();
-                        }
+                if !narrow {
+                    let th = kit::tb_btn(ui, p, "sun", &format!("Theme: {}", t(cur)), true);
+                    egui::Popup::menu(&th).show(|ui| self.theme_menu(ui, p));
+                    // Layout: editor beside the diagram, or above it.
+                    if tb_toggle(ui, p, "split", t("Trên dưới"), self.stacked).on_hover_text(t("Xếp trình soạn thảo trên, sơ đồ dưới (bật/tắt)")).clicked() {
+                        self.toggle_stacked();
                     }
-                    ui.separator();
-                    ui.label(RichText::new(t("%%{init}%% trong code được ưu tiên hơn.")).size(11.5).color(p.fg3));
-                });
-                // Layout: editor beside the diagram, or above it.
-                if tb_toggle(ui, p, "split", t("Trên dưới"), self.stacked).on_hover_text(t("Xếp trình soạn thảo trên, sơ đồ dưới (bật/tắt)")).clicked() {
-                    self.stacked = !self.stacked;
-                    self.fit = true;
-                    self.pan = egui::Vec2::ZERO;
-                    self.persist();
-                }
-                // Auto render on/off; with it off, "Vẽ" (Ctrl+Enter) draws.
-                let auto = !self.manual;
-                let ar = tb_toggle(ui, p, "refresh", t("Tự vẽ"), auto);
-                if ar.on_hover_text(t("Tự vẽ lại khi gõ (giống Auto sync của mermaid.live)")).clicked() {
-                    self.manual = !self.manual;
-                    self.persist();
+                    // Auto render on/off; with it off, "Vẽ" (Ctrl+Enter) draws.
+                    if tb_toggle(ui, p, "refresh", t("Tự vẽ"), !self.manual).on_hover_text(t("Tự vẽ lại khi gõ (giống Auto sync của mermaid.live)")).clicked() {
+                        self.manual = !self.manual;
+                        self.persist();
+                    }
                 }
                 if self.manual {
                     let pending = self.changed_at.is_some();
@@ -3873,13 +4620,50 @@ impl Mermaid {
                 // Laid from the right edge, or after the others when the row wraps: the same order on screen.
                 let right_side = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui, u8)| {
                     if narrow {
-                        kit::tb_sep(ui, p);
-                        (0..5).rev().for_each(|n| add(ui, n));
+                        [4, 3, 1, 0].into_iter().for_each(|n| add(ui, n));
                     } else {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| (0..5).for_each(|n| add(ui, n)));
                     }
                 };
                 right_side(ui, &mut |ui: &mut egui::Ui, n: u8| match n {
+                    0 if narrow => {
+                        let more = kit::tb_btn(ui, p, "more", t("Thêm"), true);
+                        egui::Popup::menu(&more).show(|ui| {
+                            ui.set_min_width(230.0);
+                            if small {
+                                if ui.button(t("Mới")).clicked() {
+                                    self.new_diagram();
+                                    ui.close();
+                                }
+                                ui.add_enabled_ui(!self.recent.is_empty(), |ui| ui.menu_button(t("Gần đây"), |ui| self.recent_menu(ui, p)));
+                                if ui.button(t("Lưu thành")).clicked() {
+                                    self.ask("save", format!("{}.mmd", self.base_name()));
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
+                            ui.menu_button(format!("Theme: {}", t(cur)), |ui| self.theme_menu(ui, p));
+                            // A pane this narrow is always stacked.
+                            let free = wide + 26.0 >= STACK_BELOW;
+                            let mut on = self.stacked || !free;
+                            if ui.add_enabled(free, egui::Checkbox::new(&mut on, t("Trên dưới"))).on_hover_text(t("Xếp trình soạn thảo trên, sơ đồ dưới (bật/tắt)")).clicked() {
+                                self.toggle_stacked();
+                            }
+                            let mut auto = !self.manual;
+                            if ui.checkbox(&mut auto, t("Tự vẽ")).on_hover_text(t("Tự vẽ lại khi gõ (giống Auto sync của mermaid.live)")).clicked() {
+                                self.manual = !auto;
+                                self.persist();
+                            }
+                            ui.separator();
+                            if let Some((_, page)) = kind_of(&self.code) {
+                                if ui.button(t("Tài liệu")).on_hover_text(format!("mermaid.js.org/syntax/{page}")).clicked() {
+                                    ctx.open_url(egui::OpenUrl::new_tab(format!("https://mermaid.js.org/syntax/{page}.html")));
+                                    ui.close();
+                                }
+                            }
+                            ui.menu_button(t("Phím tắt"), |ui| shortcuts_ui(ui, p));
+                        });
+                    }
                     0 => {
                         kit::tb_btn(ui, p, "keyboard", t("Phím"), true).on_hover_ui(|ui| shortcuts_ui(ui, p));
                     }
@@ -4237,12 +5021,12 @@ impl Mermaid {
                         ui.painter().rect_filled(band, 0.0, red.gamma_multiply(if p.dark { 0.18 } else { 0.10 }));
                         ui.painter().rect_filled(egui::Rect::from_min_size(band.min, egui::vec2(3.0, band.height())), 0.0, red);
                         if let Some(e) = &self.error {
-                            let msg: String = e.lines().next().unwrap_or("").chars().take(120).collect();
+                            let msg: String = error_text(e).lines().next().unwrap_or("").chars().take(120).collect();
                             ui.painter().text(egui::pos2(out.galley_pos.x + row.rect().right() + 28.0, y), egui::Align2::LEFT_CENTER, format!("● {msg}"), egui::FontId::proportional(11.5), red.gamma_multiply(0.85));
                             if ui.rect_contains_pointer(band) {
                                 egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id.with("err-tip"), egui::PopupAnchor::Pointer).show(|ui| {
                                     ui.label(RichText::new(crate::i18n::tf(format!("Dòng {}", i + 1))).family(crate::theme::semibold()).color(red));
-                                    ui.label(RichText::new(e).monospace().size(12.0));
+                                    ui.label(RichText::new(error_text(e)).size(12.0));
                                 });
                             }
                         }
@@ -4908,7 +5692,7 @@ impl Mermaid {
             } else {
                 (Color32::from_rgb(0xff, 0xeb, 0xe9), Color32::from_rgb(0xf5, 0xb5, 0xb0), Color32::from_rgb(0x82, 0x07, 0x1e))
             };
-            let (mut jumped, mut copy) = (false, false);
+            let (mut jumped, mut copy, mut fixed) = (false, false, None);
             let narrow = r.width() < 420.0;
             let fr = egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut child, |ui| {
                 ui.set_width(r.width() - 24.0);
@@ -4933,11 +5717,18 @@ impl Mermaid {
                             self.ai_start(true);
                             jumped = true;
                         }
+                        // A missing bracket or `end` needs no AI.
+                        if let Some((add, code)) = Some(&self.code).filter(|c| c.len() < 50_000).and_then(|c| quick_fix(c)) {
+                            if ui.add(egui::Button::new(RichText::new(crate::i18n::tf(format!("Thêm {add} còn thiếu"))).size(12.0))).on_hover_text(t("Đóng phần còn mở; bản cũ nằm trong Lịch sử")).clicked() {
+                                fixed = Some(code);
+                                jumped = true;
+                            }
+                        }
                         // In a narrow preview the copy button moves into the opened banner.
                         if !narrow && ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
                             copy = true;
                         }
-                        ui.add(egui::Label::new(RichText::new(e.lines().next().unwrap_or(&e)).monospace().size(12.0).color(text)).truncate());
+                        ui.add(egui::Label::new(RichText::new(if self.present { &e } else { error_text(&e) }.lines().next().unwrap_or("")).size(12.5).color(text)).truncate());
                     });
                 });
                 if full {
@@ -4949,6 +5740,10 @@ impl Mermaid {
                     });
                 }
             });
+            if let Some(code) = fixed {
+                self.set_code(&code, false);
+                self.dirty = true;
+            }
             if copy {
                 ui.ctx().copy_text(e.clone());
                 self.note(t("Đã copy thông báo lỗi"));
@@ -5146,7 +5941,12 @@ fn mmd_job(s: &str, p: &Palette) -> egui::text::LayoutJob {
         let mut i = 0;
         while i < b.len() {
             let c = b[i];
-            if c == b'"' || c == b'|' {
+            // `|` starts a label only after an arrow (`-->|text|`), not in `<|--` or `||--o{`.
+            let bar = c == b'|' && {
+                let before = line[..i].trim_end();
+                before.ends_with(['>', '-', '=', '.']) || before.ends_with("-x") || before.ends_with("-o")
+            } && b.get(i + 1).is_some_and(|n| !b"|>{".contains(n)) && line[i + 1..].contains('|');
+            if c == b'"' || bar {
                 let st = i;
                 i += 1;
                 while i < b.len() && b[i] != c && b[i] != b'\n' {
@@ -5163,6 +5963,9 @@ fn mmd_job(s: &str, p: &Palette) -> egui::text::LayoutJob {
                     i += 1;
                 }
                 job.append(&line[st..i], 0.0, fmt(arrow));
+            } else if c == b'|' || (c == b'<' && b.get(i + 1) == Some(&b'|')) {
+                job.append(&line[i..i + 1], 0.0, fmt(arrow));
+                i += 1;
             } else if b"[](){}:;".contains(&c) {
                 job.append(&line[i..i + 1], 0.0, fmt(punct));
                 i += 1;
@@ -6014,6 +6817,93 @@ mod tests {
         // Line count stays, so error lines match the editor.
         let code = "---\ntitle: x\n---\n%%{\n init: {}\n}%%\nflowchart LR\n    A --> B\n";
         assert_eq!(prepare(code).lines().count(), code.lines().count());
+    }
+
+    #[test]
+    fn unclosed_brackets_are_errors() {
+        let at = |s: &str| unclosed(&prepare(s)).map(|u| (u.line, u.col, u.open, u.close));
+        assert_eq!(at("flowchart TD\n    A[Đầu] --> B{Ok?\n    B --> C\n"), Some((1, 16, "{".into(), "}")));
+        assert_eq!(at("flowchart TD\n    A([Đầu] --> B\n"), Some((1, 5, "([".into(), "])")));
+        assert_eq!(at("flowchart TD\n    A[\"Đầu] --> B\n"), Some((1, 6, "\"".into(), "\"")));
+        assert_eq!(at("flowchart TD\n    A -->|Có B\n"), Some((1, 9, "|".into(), "|")));
+        assert_eq!(at("classDiagram\n    class A {\n        +int x\n"), Some((1, 12, "{".into(), "}")));
+        for ok in [
+            "flowchart TD\n    A[a] -- xem mục 2(b --> B\n",
+            "flowchart TD\n    A[(Kho)] --> B[[x]] --> C{{y}} --> D(((z))) --> E[/t/] --> F[\\u/]\n",
+            "flowchart TD\n    A@{ shape: rect, label: \"x\" } --> B[\"a (b] c\"]\n",
+            "flowchart TD\n    %% A[\n    A --> B\n    style A fill:#fff\n    click A call f(\n",
+            "flowchart TD\n    A[\"một\n    hai\"] --> B\n",
+            "erDiagram\n    A ||--o{ B : co\n    B {\n        int id\n    }\n",
+        ] {
+            assert_eq!(at(ok), None, "{ok}");
+        }
+        let e = to_svg("flowchart TD\n    A --> B{Ok?\n", &look("auto", "")).unwrap_err();
+        assert_eq!((error_pos(&e), error_line(&e)), (Some((2, Some(12))), Some(2)));
+        assert_eq!(error_text("Dòng 2, cột 12: x"), "x");
+        assert_eq!(error_text("Line 2: x"), "x");
+    }
+
+    #[test]
+    fn quick_fix_closes_what_is_open() {
+        assert_eq!(quick_fix("flowchart TD\n    A --> B{Ok? --> C\n"), Some(("}", "flowchart TD\n    A --> B{Ok?} --> C\n".into())));
+        assert_eq!(quick_fix("flowchart TD\n    subgraph X\n    A --> B\n"), Some(("end", "flowchart TD\n    subgraph X\n    A --> B\n    end\n".into())));
+        assert_eq!(quick_fix("classDiagram\nclass A {\n+int x\n"), Some(("}", "classDiagram\nclass A {\n+int x\n}\n".into())));
+        assert_eq!(quick_fix("flowchart TD\n    A --> B\n"), None);
+    }
+
+    #[test]
+    fn sequence_reads_every_arrow() {
+        let s = read_sequence("sequenceDiagram\nA-)B: x\nA--xB: y: -) z\nNote over A: n\nloop l\nB<<->>A: z\nelse a -> b\nend\nactivate A\nA->>+B: q\nB-->>-A: r\ncreate participant C\ndestroy C\n");
+        assert_eq!(s.src, "sequenceDiagram\nA->>B: x\nA-->>B: y: -) z\nNote over A: n\nloop l\nB->>A: z\nelse a -> b\nend\nactivate A\nA->>+B: q\nB-->>-A: r\nparticipant C\n\n");
+        assert_eq!((s.cross, s.both, s.marks, s.frames, s.bad), (vec![1], vec![2], vec![None, Some(3), Some(4)], vec![(1, 1)], None));
+        assert_eq!(read_sequence("sequenceDiagram\nA->>B: x\nA B x\n").bad, Some(2));
+        let mut g = mermaid_rs_renderer::parse_mermaid("sequenceDiagram\nA->>+B: q\nB-->>-A: r\n").unwrap().graph;
+        sequence_marks(&mut g, &read_sequence("sequenceDiagram\nA->>+B: q\nB-->>-A: r\n"));
+        assert_eq!(g.sequence_activations.iter().map(|a| a.participant.as_str()).collect::<Vec<_>>(), ["B", "B"]);
+    }
+
+    #[test]
+    fn git_merges_join_their_branch() {
+        let src = "gitGraph\n    commit id: \"a\"\n    branch dev order: 2\n    commit id: \"b\"\n    checkout main\n    merge dev tag: \"v1\"\n    branch fix\n    cherry-pick id: \"b\"\n";
+        let mut g = mermaid_rs_renderer::parse_mermaid(src).unwrap().graph;
+        git_links(&mut g, src);
+        let c = &g.gitgraph.commits;
+        assert_eq!(c.iter().map(|c| c.branch.as_str()).collect::<Vec<_>>(), ["main", "dev", "main", "fix"]);
+        assert_eq!(c[2].parents, ["a", "b"]);
+        assert_eq!(c[3].parents, [c[2].id.as_str(), "b"]);
+        assert_eq!(g.gitgraph.branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["main", "dev", "fix"]);
+    }
+
+    #[test]
+    fn gantt_dates_follow_mermaid() {
+        let run = |src: &str| {
+            let mut g = mermaid_rs_renderer::parse_mermaid(src).unwrap().graph;
+            gantt_dates(&mut g, src);
+            g.gantt_tasks.iter().map(|t| format!("{} {}", t.start.clone().unwrap_or_default(), t.duration.clone().unwrap_or_default())).collect::<Vec<_>>()
+        };
+        // 2026-01-09 is a Friday: three working days end on Tuesday evening.
+        assert_eq!(run("gantt\n    dateFormat DD/MM/YYYY\n    excludes weekends\n    A :a, 09/01/2026, 3d\n    B :b, after a, 1w\n"), ["2026-01-09 5d", "2026-01-14 9d"]);
+        assert_eq!(run("gantt\n    dateFormat YYYY-MM-DD\n    A :a, 2026-01-05, 2026-01-08\n    B :2d\n    C :done, c, after a, 4d\n    D :after a c, 1d\n"), ["2026-01-05 3d", "2026-01-08 2d", "2026-01-08 4d", "2026-01-12 1d"]);
+    }
+
+    #[test]
+    fn dropped_parts_are_drawn() {
+        let svg = to_svg("timeline\n    section Khởi đầu\n    2016 : A\n    section Sau\n    2018 : B\n", &look("auto", "")).unwrap().0;
+        assert!(svg.contains(">Khởi đầu</text>") && svg.contains(">Sau</text>"));
+        let svg = to_svg("classDiagram\n    class Kho~T~ {\n        +them(T x)\n    }\n    note for Kho \"Ghi chú\"\n", &look("auto", "")).unwrap().0;
+        assert!(svg.contains("Kho&lt;T&gt;") && svg.contains("Ghi chú"));
+        let svg = to_svg("gantt\n    dateFormat YYYY-MM-DD\n    axisFormat %d/%m\n    A :a, 2026-01-05, 10d\n", &look("auto", "")).unwrap().0;
+        assert!(svg.contains("05/01") && !svg.contains("2026-01-05"));
+    }
+
+    #[test]
+    fn a_source_sits_above_what_it_feeds() {
+        let src = "flowchart TD\n    A --> B --> C --> D --> E\n    X --> E\n";
+        let mut g = mermaid_rs_renderer::parse_mermaid(src).unwrap().graph;
+        assert_eq!(hold_sources(&mut g), 1);
+        assert_eq!((g.edges.last().unwrap().from.as_str(), g.edges.last().unwrap().to.as_str()), ("D", "X"));
+        // The helper is not drawn.
+        assert!(!to_svg(src, &look("auto", "")).unwrap().0.contains("NaN"));
     }
 
     #[test]
