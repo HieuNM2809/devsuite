@@ -50,6 +50,8 @@ pub struct Config {
     pub auto_cap: bool,
     /// A word that is not Vietnamese goes back to the keys typed when it ends ("keep", not "kêp").
     pub restore: bool,
+    /// Words that always stay as typed though their keys spell a Vietnamese one ("test" → "tét").
+    pub keep: Vec<String>,
     pub app_state: HashMap<String, bool>,
 }
 
@@ -70,6 +72,7 @@ impl Default for Config {
             macro_case: false,
             auto_cap: false,
             restore: true,
+            keep: vec![],
             app_state: HashMap::new(),
         }
     }
@@ -208,6 +211,8 @@ struct Shared {
     /// The word being typed is stuck to a character before it ("hasaki.vn", "a@vn"): it is part
     /// of an address or a name, not an abbreviation.
     glued: bool,
+    /// `glued` of the word before the Space just typed (a Backspace goes on with that word).
+    glued_before: bool,
     /// The window in front is one of DevSuite's own.
     own_fg: bool,
     /// Where the caret is in a sentence (for the capital at its start); not known is `Mid`.
@@ -221,7 +226,7 @@ struct Shared {
 
 fn shared() -> &'static Mutex<Shared> {
     static S: OnceLock<Mutex<Shared>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Shared { cfg: load(), typer: Typer::default(), fg: 0, exe: String::new(), recent: vec![], glued: false, own_fg: false, sentence: vnengine::Sentence::Mid, capped: false, ctx: None, open_tab: false }))
+    S.get_or_init(|| Mutex::new(Shared { cfg: load(), typer: Typer::default(), fg: 0, exe: String::new(), recent: vec![], glued: false, glued_before: false, own_fg: false, sentence: vnengine::Sentence::Mid, capped: false, ctx: None, open_tab: false }))
 }
 
 /// The shared state. A panic that poisoned the lock must not stop typing for good (or crash the
@@ -337,6 +342,7 @@ fn merge(before: &Config, edited: &Config, current: &Config) -> Config {
         macro_case: pick!(macro_case),
         auto_cap: pick!(auto_cap),
         restore: pick!(restore),
+        keep: pick!(keep),
         app_state,
     }
 }
@@ -1158,7 +1164,10 @@ mod win {
                 s.glued = true;
                 s.sentence = vnengine::Sentence::Mid;
             }
-            s.typer.backspace(&opts);
+            if s.typer.backspace(&opts) {
+                // The Space after a word went: that word is typed on.
+                s.glued = s.glued_before;
+            }
             return false;
         }
         // End of a word: expand an abbreviation, then type the key again after it.
@@ -1178,14 +1187,21 @@ mod win {
         }
         // A word that is not Vietnamese goes back to its keys, then the key that ended it.
         if ends {
-            if let Some(e) = s.typer.finish(&opts) {
+            if let Some(e) = s.typer.finish_kept(&s.cfg.keep).or_else(|| s.typer.finish(&opts)) {
                 s.typer.reset();
                 drop(s);
                 send(&e, Some(kb));
                 return true;
             }
         }
-        s.typer.reset();
+        if vk == VK_SPACE {
+            // Only Space: Tab, Enter or a dot may take a completion the app offers, and then the
+            // word on screen is another one.
+            s.glued_before = glued;
+            s.typer.space();
+        } else {
+            s.typer.reset();
+        }
         false
     }
 
@@ -1608,6 +1624,8 @@ pub struct VietkeyTab {
     /// The converter's text before its last conversion (one step back).
     conv_undo: Option<String>,
     new_app: String,
+    /// The words typed to be kept as they are.
+    new_keep: String,
     /// The apps with a window, read when the picker is opened, and the picker's search.
     apps: Vec<String>,
     app_q: String,
@@ -1737,10 +1755,29 @@ fn examples(keys: &[&str], o: &Opts) -> String {
     keys.iter().map(|k| format!("{k} → {}", vnengine::render(&k.chars().collect::<Vec<_>>(), o))).collect::<Vec<_>>().join("   ·   ")
 }
 
+/// English and code words whose Telex keys give a syllable no one writes in Vietnamese ("test" →
+/// "tét", "err" → "er", "nginx" → "ngĩn"), offered in one press. Not those that type a common word
+/// ("this" is thí, "list" lít, "these" thế, "char" chả).
+const CODE_WORDS: &[&str] = &[
+    "arr", "axis", "boxes", "chosen", "core", "deref", "desc", "diff", "dist", "docs", "does", "err", "goes", "less", "loss", "mass", "miss", "mongo", "more", "nginx", "off", "ops", "param", "params", "pass", "perf", "pos", "post", "queue", "reset", "resp", "reuse", "sys", "term", "test", "those", "uri", "usr", "wrong",
+];
+
+/// The words to keep as typed in what the user wrote (apart by blanks or commas): letters without
+/// marks and digits only, as keys are; not those in `have`, each once.
+fn kept_words(text: &str, have: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for w in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        if !w.is_empty() && w.chars().all(|c| c.is_ascii_alphanumeric()) && !have.iter().chain(&out).any(|o| o.eq_ignore_ascii_case(w)) {
+            out.push(w.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// What the input method would type for `input` with these settings (abbreviations included).
 fn simulate_with(input: &str, c: &Config) -> String {
     let now = chrono::Local::now().naive_local();
-    vnengine::simulate(input, &c.opts(), |w| if c.macros_on { vnengine::expand_abbrev(w, &c.macros, c.macro_case).map(|t| fill_now(&t, now)) } else { None })
+    vnengine::simulate_kept(input, &c.opts(), &c.keep, |w| if c.macros_on { vnengine::expand_abbrev(w, &c.macros, c.macro_case).map(|t| fill_now(&t, now)) } else { None })
 }
 
 /// What an abbreviation text may hold to be filled in when it expands, and how.
@@ -1881,6 +1918,9 @@ impl VietkeyTab {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        if no_writes() {
+            self.shot_state();
+        }
         // Checked every few seconds: another input method running blocks the automatic start.
         let now = ui.input(|i| i.time);
         if let Some(rx) = &self.other_rx {
@@ -1982,6 +2022,7 @@ impl VietkeyTab {
                         Self::method_card(ui, p, &mut c);
                         self.try_card(ui, p, &c);
                         self.macros_card(ui, p, &mut c);
+                        self.keep_card(ui, p, &mut c);
                         self.apps_card(ui, p, &mut c);
                         self.convert_card(ui, p, &c);
                         Self::cheat_card(ui, p, c.method);
@@ -1995,6 +2036,7 @@ impl VietkeyTab {
                             l.spacing_mut().item_spacing.x = gap;
                             r.spacing_mut().item_spacing.x = gap;
                             Self::method_card(l, p, &mut c);
+                            self.keep_card(l, p, &mut c);
                             self.apps_card(l, p, &mut c);
                             Self::cheat_card(l, p, c.method);
                             self.try_card(r, p, &c);
@@ -2020,6 +2062,32 @@ impl VietkeyTab {
         if running() {
             let ms = if RAW.load(Ordering::SeqCst) { 1000 } else { 3000 };
             ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+        }
+    }
+
+    /// Screenshot runs can open a state no click leads to: DEVSUITE_NATIVE_VIETKEY_SHOW=<any of
+    /// import, texts, long, replace>.
+    fn shot_state(&mut self) {
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        let Ok(show) = std::env::var("DEVSUITE_NATIVE_VIETKEY_SHOW") else { return };
+        if ONCE.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if show.contains("import") {
+            let parsed = read_macros("vn=Việt Nam\nko=không có\nhn=Hà Nội\nhn=Hà Nội (thủ đô)\nsig=Trân trọng,\\nPhòng Kỹ thuật\nkhông phải dòng gõ tắt\n");
+            self.import = Some(ImportPreview { file: "go-tat-phong-ky-thuat-2026-ban-cuoi.txt".into(), parsed, overwrite: true });
+        }
+        if show.contains("texts") {
+            self.sim = "Hoom nay ddi hopj lucs 9h, test nginx xong guwir sddt cho anh ".into();
+            self.conv = "Hòa bình, thúy, khỏe".into();
+            self.conv_undo = Some(String::new());
+        }
+        if show.contains("long") {
+            self.edit_long = Some(5);
+        }
+        if show.contains("replace") {
+            (self.new_key, self.new_val) = ("ko".into(), "không có".into());
+            self.confirm_replace = Some(("ko".into(), 1e9));
         }
     }
 
@@ -2293,6 +2361,54 @@ impl VietkeyTab {
         });
     }
 
+    /// Words that stay as typed: English and code words that happen to spell a Vietnamese one.
+    fn keep_card(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
+        card(ui, p, "Từ luôn giữ nguyên", |ui| {
+            hint(ui, p, "Từ tiếng Anh trùng cách gõ một âm tiếng Việt (test → tét) được trả lại đúng phím đã gõ khi hết từ. Chữ hoa hay thường đều được.");
+            ui.add_space(8.0);
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                for (i, w) in c.keep.iter().enumerate() {
+                    if app_pill(ui, p, w, None, crate::i18n::t("Bỏ khỏi danh sách")) {
+                        remove = Some(i);
+                    }
+                }
+                if c.keep.is_empty() {
+                    ui.label(RichText::new(crate::i18n::t("Chưa có từ nào.")).size(12.0).color(p.fg3));
+                }
+            });
+            if let Some(i) = remove {
+                c.keep.remove(i);
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                let r = field(ui, &mut self.new_keep, 150.0, "test, nginx");
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let new = kept_words(&self.new_keep, &c.keep);
+                let add = ui.add_enabled(!new.is_empty(), |ui: &mut egui::Ui| {
+                    crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm từ")).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ một hay nhiều từ chưa có trong danh sách, không dấu, cách nhau bằng dấu cách hoặc dấu phẩy."))
+                });
+                if !new.is_empty() && (add.clicked() || enter) {
+                    c.keep.extend(new);
+                    self.new_keep.clear();
+                    if enter {
+                        r.request_focus();
+                    }
+                }
+                // Pressed again it takes the same words out: nothing the user added goes.
+                let missing = kept_words(&CODE_WORDS.join(" "), &c.keep);
+                if missing.is_empty() {
+                    if crate::kit::btn(ui, p, "x", crate::i18n::t("Bỏ các từ lập trình")).clicked() {
+                        c.keep.retain(|w| !CODE_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w)));
+                    }
+                } else if crate::kit::btn(ui, p, "code", crate::i18n::t("Thêm từ lập trình hay gặp")).on_hover_text(missing.join(", ")).clicked() {
+                    c.keep.extend(missing);
+                }
+            });
+        });
+    }
+
     fn apps_card(&mut self, ui: &mut egui::Ui, p: &Palette, c: &mut Config) {
         card(ui, p, "Loại trừ ứng dụng", |ui| {
             hint(ui, p, "Bộ gõ không can thiệp vào các ứng dụng này (game, phần mềm điều khiển từ xa…).");
@@ -2318,7 +2434,7 @@ impl VietkeyTab {
                 let r = field(ui, &mut self.new_app, 150.0, "app.exe");
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let name = app_name(&self.new_app);
-                let add = ui.add_enabled(name.is_some(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm")).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ tên tệp .exe của ứng dụng trước.")));
+                let add = ui.add_enabled(name.is_some(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm ứng dụng")).on_hover_text("Enter").on_disabled_hover_text(crate::i18n::t("Gõ tên tệp .exe của ứng dụng trước.")));
                 if let Some(a) = name.filter(|_| add.clicked() || enter) {
                     if !c.excluded.contains(&a) {
                         c.excluded.push(a);
@@ -2523,7 +2639,7 @@ impl VietkeyTab {
             // Key, text, the problem mark (18 px), the edit and the delete button (24 px each).
             let wide = (ui.available_width() - key_w - 48.0 - 18.0 - 4.0 * gap - bar).max(80.0);
             // The add row: key, text and the Add button as kit::btn draws it.
-            let add = crate::i18n::t("Thêm");
+            let add = crate::i18n::t("Thêm từ tắt");
             let add_w = btn_w(ui, add, true);
             let new_w = (ui.available_width() - key_w - add_w - 2.0 * gap - 1.0).max(80.0);
             let issues = macro_issues_in(&c.macros, c.method);
@@ -2564,6 +2680,7 @@ impl VietkeyTab {
             egui::ScrollArea::vertical().id_salt("vk-macros").max_height(300.0).min_scrolled_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                 for &i in &shown {
                     let (k, v) = &mut c.macros[i];
+                    let multi = v.contains('\n');
                     ui.horizontal(|ui| {
                         // Ids by row, not by place on screen: a row that stops matching the
                         // search while it is edited must not hand its focus to the next one.
@@ -2572,7 +2689,18 @@ impl VietkeyTab {
                             self.show_row = None;
                             kr.scroll_to_me(None);
                         }
-                        let vr = ui.add(egui::TextEdit::singleline(v).id(egui::Id::unique(("vk-macro-text", i))).desired_width(wide).min_size(egui::vec2(wide, 30.0)).align(egui::Align2::LEFT_CENTER));
+                        // A line break has no glyph (a box was drawn): shown as ⏎, one character for one, so
+                        // the caret stays right.
+                        let ink = p.fg;
+                        let mut lines = move |ui: &egui::Ui, t: &dyn egui::TextBuffer, _w: f32| {
+                            let job = egui::text::LayoutJob::simple_singleline(t.as_str().replace('\n', "⏎"), egui::TextStyle::Body.resolve(ui.style()), ink);
+                            ui.fonts_mut(|f| f.layout_job(job))
+                        };
+                        let mut te = egui::TextEdit::singleline(v).id(egui::Id::unique(("vk-macro-text", i))).desired_width(wide).min_size(egui::vec2(wide, 30.0)).align(egui::Align2::LEFT_CENTER);
+                        if multi {
+                            te = te.layouter(&mut lines);
+                        }
+                        let vr = ui.add(te);
                         // A text of several lines or longer than its box is shown whole.
                         if vr.hovered() && !vr.has_focus() && (v.contains('\n') || crate::kit::elide(ui, v, wide - 24.0, 13.0) != *v) {
                             vr.on_hover_text(v.as_str());
@@ -2636,6 +2764,7 @@ impl VietkeyTab {
             }
             let bad = issues.iter().filter(|x| x.is_some()).count();
             if bad > 0 {
+                ui.add_space(6.0);
                 ui.label(RichText::new(crate::i18n::tf(format!("{bad} dòng có vấn đề (dấu đỏ) — di chuột lên dấu để xem."))).size(11.5).color(crate::kit::bad_text(p)));
             }
             ui.add_space(6.0);
@@ -2845,7 +2974,7 @@ impl VietkeyTab {
                     let method = if c.method == Method::Telex { "Telex" } else { "VNI" };
                     let typed = crate::i18n::tf(format!("{method} → có dấu"));
                     if crate::kit::btn(ui, p, "keyboard", &typed).on_hover_text(crate::i18n::t("Đọc văn bản như phím gõ với cài đặt hiện tại (không gồm gõ tắt): Vieejt → Việt")).clicked() {
-                        out = Some(vnengine::simulate(&self.conv, &c.opts(), |_| None));
+                        out = Some(vnengine::simulate_kept(&self.conv, &c.opts(), &c.keep, |_| None));
                     }
                     if crate::kit::btn(ui, p, "swap", crate::i18n::t("VIQR → Unicode")).on_hover_text("Vie^.t Nam → Việt Nam").clicked() {
                         out = Some(vnengine::from_viqr(&self.conv));
@@ -3220,5 +3349,32 @@ mod tests {
         let mut c = Config::default();
         c.macros = pairs(&[("sw", "software"), ("đc", "địa chỉ")]);
         assert_eq!(simulate_with("sw ddc tw ", &c), "software địa chỉ tư ");
+    }
+
+    #[test]
+    fn words_to_keep_are_read_and_used() {
+        let have = vec!["test".to_string()];
+        assert_eq!(kept_words(" Test, NGINX;err  err\tkhông a-b mp3 ", &have), vec!["nginx".to_string(), "err".into(), "mp3".into()]);
+        assert!(kept_words("  ,; ", &[]).is_empty());
+        let mut c = Config::default();
+        assert_eq!(simulate_with("test vieetj ", &c), "tét việt ");
+        c.keep = have;
+        assert_eq!(simulate_with("test Test vieetj ", &c), "test Test việt ");
+        // From the tab into the settings; files from before have none.
+        assert_eq!(merge(&Config::default(), &c, &Config::default()).keep, c.keep);
+        assert!(serde_json::from_str::<Config>(r#"{"on":true}"#).unwrap().keep.is_empty());
+    }
+
+    #[test]
+    fn every_code_word_offered_needs_it_and_stays() {
+        let mut c = Config::default();
+        for w in CODE_WORDS {
+            assert_ne!(simulate_with(&format!("{w} "), &c), format!("{w} "), "{w} is typed right already");
+        }
+        c.keep = kept_words(&CODE_WORDS.join(" "), &[]);
+        assert_eq!(c.keep.len(), CODE_WORDS.len());
+        for w in CODE_WORDS {
+            assert_eq!(simulate_with(&format!("{w} "), &c), format!("{w} "));
+        }
     }
 }

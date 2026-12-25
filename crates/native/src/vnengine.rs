@@ -103,7 +103,8 @@ struct L {
     c: char,
     up: bool,
     m: Mark,
-    /// This ư was typed as a lone w (Telex).
+    /// On ư: typed as a lone w (Telex). On ơ: its horn came by itself with the letter after "ưo"
+    /// (no key was typed for it yet). On a đ inside an abbreviation: typed as "dd" (Telex).
     w: bool,
 }
 
@@ -271,7 +272,14 @@ fn place_ok(chars: &[char], tone: u8, strict: bool, whole: bool) -> bool {
 
 /// An abbreviation of consonants that starts with đ, as everyone writes in chats and notes:
 /// đc, đt, đk, đv, ĐHQG. Not before r, l, n, s, p, d…: DDR, DDL, DDNS, DDP stay as typed.
+/// Also one with a đ further on: sđt, QĐ, NĐ, HĐND, HĐLĐ. HDD, TDD, BDD (and RDD, MDD) typed in
+/// Telex are the English ones.
 fn bar_abbrev(w: &Word) -> bool {
+    if w.ls.first().is_some_and(|l| l.m != Mark::Bar) {
+        let Some(at) = w.ls.iter().position(|l| l.m == Mark::Bar) else { return false };
+        let english = at == 1 && w.ls.len() == 2 && w.ls[1].w && matches!(w.ls[0].c, 'h' | 't' | 'b' | 'r' | 'm');
+        return w.tone == 0 && w.ls.len() <= 6 && !english && w.ls.iter().all(|l| l.c.is_ascii_lowercase() && !is_vowel(l.c)) && !w.ls[at..].iter().any(|l| matches!(l.c, 'r' | 'f' | 'j' | 'w' | 'x' | 'z'));
+    }
     w.tone == 0
         && (2..=5).contains(&w.ls.len())
         && w.ls[0].c == 'd'
@@ -393,27 +401,38 @@ fn build(keys: &[char], o: &Opts) -> (String, bool) {
     let mut pending: Option<(usize, char)> = None;
     // A key was typed twice to take its mark off.
     let mut undone = false;
+    let mut last = None;
+    // An undone tone key (index in `raw`) dropped if the word is that long: "tesst" is "test".
+    let mut cut: Option<(usize, usize)> = None;
     for &k in keys {
         let lk = k.to_ascii_lowercase();
+        // The same key right after itself is an undo on purpose ("ass"); further on it may be just
+        // the next letter of an English word ("lists", "deeper", "refuses").
+        let twice = last.replace(lk) == Some(lk);
         let did = apply(&mut w, k, o, seen);
         raw.push(k);
         match did {
             Did::Undo => {
-                undone = true;
+                undone |= twice;
                 if o.method == Method::Telex && matches!(lk, 's' | 'f' | 'r' | 'x' | 'j') {
                     // English doubles these letters (issue, error, offset): keep both keys
                     // unless the same key comes once more ("asss" → "ass").
                     pending = Some((raw.len() - 1, lk));
                 } else {
                     // No English word has "aaa" or starts with "dd": the undo is on purpose.
-                    raw.pop();
+                    if twice {
+                        raw.pop();
+                    }
                     pending = None;
                 }
             }
             Did::Letter => {
                 if let Some((i, c)) = pending.take() {
                     if c == lk {
+                        undone = true;
                         raw.remove(i);
+                    } else if single_before(c, lk) {
+                        cut = Some((i, raw.len()));
                     }
                 }
             }
@@ -423,6 +442,7 @@ fn build(keys: &[char], o: &Opts) -> (String, bool) {
         let n = w.ls.len();
         if n >= 3 && w.ls[n - 3].c == 'u' && w.ls[n - 3].m == Mark::Horn && w.ls[n - 2].c == 'o' && w.ls[n - 2].m == Mark::None && w.ls[n - 1].c.is_ascii_lowercase() && w.ls[n - 1].c != 'o' {
             w.ls[n - 2].m = Mark::Horn;
+            w.ls[n - 2].w = true;
         }
         changed |= did != Did::Letter;
         seen = !o.spell || !changed || did == Did::Undo || check(&w.plain(), w.tone, true, false) || bar_abbrev(&w);
@@ -432,6 +452,9 @@ fn build(keys: &[char], o: &Opts) -> (String, bool) {
         if keys.len() >= 3 && keys.iter().all(|k| k.eq_ignore_ascii_case(&'w')) {
             return (keys.iter().collect(), false);
         }
+        if let Some((i, _)) = cut.filter(|&(_, n)| n == raw.len()) {
+            raw.remove(i);
+        }
         return (raw.iter().collect(), false);
     }
     // Consonants only ("đ" for đồng) are left alone: no word to judge yet.
@@ -439,9 +462,42 @@ fn build(keys: &[char], o: &Opts) -> (String, bool) {
     (w.text(o.modern), restore)
 }
 
+/// No English word ends in the letter `tone` twice and then `end` ("sst", "rrk", "fft", "xxt"):
+/// the second one was typed to take the tone off ("tesst" is "test", "parrt" "part").
+fn single_before(tone: char, end: char) -> bool {
+    match tone {
+        's' => matches!(end, 't' | 'k' | 'p' | 'm'),
+        'r' => matches!(end, 't' | 'k' | 'p' | 'm' | 'n' | 'd' | 'c' | 'l'),
+        'f' | 'x' => end == 't',
+        _ => false,
+    }
+}
+
 fn lit(w: &mut Word, k: char) {
     let lower = k.to_lowercase().next().unwrap_or(k);
     w.ls.push(L { c: lower, up: k.is_uppercase(), m: Mark::None, w: false });
+}
+
+/// Telex: a hat typed after a final c, ch, p or t waits for the tone, or "data" would turn into
+/// "dât"; the tone then settles it: "vietej" is việt, "motoj" một. Always with j, which ends no
+/// English word; with s only after two vowels ("vietes", "xuatas"), as "photos" and "datas" are
+/// words too.
+fn late_hat(w: &Word, tone: u8) -> Option<Word> {
+    let v = w.ls.last().filter(|l| matches!(l.c, 'a' | 'e' | 'o') && l.m == Mark::None)?.c;
+    let (s, e) = w.vowels();
+    if w.tone != 0 || e + 1 >= w.ls.len() || !(tone == 5 || (tone == 1 && e - s >= 2)) {
+        return None;
+    }
+    // "pieces", "nieces".
+    if tone == 1 && v == 'e' && w.ls[w.ls.len() - 2].c == 'c' {
+        return None;
+    }
+    let i = (s..e).rev().find(|&i| w.ls[i].c == v && w.ls[i].m == Mark::None)?;
+    let mut c = w.clone();
+    c.ls.pop();
+    c.ls[i].m = Mark::Hat;
+    c.tone = tone;
+    check(&c.plain(), tone, true, true).then_some(c)
 }
 
 /// Applies one key. `seen`: the word is on screen as Vietnamese; if it is not (an English word
@@ -473,7 +529,14 @@ fn apply(w: &mut Word, k: char, o: &Opts, seen: bool) -> Did {
                     lit(w, k);
                     return Did::Undo;
                 }
-            } else {
+            } else if w.tone == 0 || seen {
+                // (A word shown as typed has no tone to replace: "texts" is not "tét".)
+                if o.method == Method::Telex && o.spell {
+                    if let Some(c) = late_hat(w, t) {
+                        *w = c;
+                        return Did::Change;
+                    }
+                }
                 let mut c = w.clone();
                 c.tone = t;
                 if ok(&c) {
@@ -511,7 +574,28 @@ fn apply(w: &mut Word, k: char, o: &Opts, seen: bool) -> Did {
             } else {
                 let mut c = w.clone();
                 c.ls[0].m = Mark::Bar;
-                if ok(&c) {
+                if ok(&c) || (o.method == Method::Vni && bar_abbrev(&c)) {
+                    *w = c;
+                    return Did::Change;
+                }
+            }
+        }
+        // A đ inside an abbreviation of consonants (sđt, HĐND).
+        if let Some(i) = w.ls.len().checked_sub(1).filter(|&i| i > 0 && w.ls[i].c == 'd' && w.ls[0].c != 'd' && !w.has_vowel()) {
+            if w.ls[i].m == Mark::Bar {
+                if seen {
+                    w.ls[i].m = Mark::None;
+                    lit(w, k);
+                    return Did::Undo;
+                }
+            } else {
+                let mut c = w.clone();
+                c.ls[i].m = Mark::Bar;
+                c.ls[i].w = o.method == Method::Telex;
+                // "hdd" is on its way to "HĐND": marked now, shown as typed until then.
+                let mut longer = c.clone();
+                longer.ls.push(L { c: 'c', up: false, m: Mark::None, w: false });
+                if bar_abbrev(&c) || bar_abbrev(&longer) {
                     *w = c;
                     return Did::Change;
                 }
@@ -537,6 +621,11 @@ fn apply(w: &mut Word, k: char, o: &Opts, seen: bool) -> Did {
         let uo = (s..e.saturating_sub(1)).find(|&i| w.ls[i].c == 'u' && w.ls[i + 1].c == 'o');
         if let Some(i) = uo {
             if w.ls[i].m == Mark::Horn && w.ls[i + 1].m == Mark::Horn {
+                if seen && w.ls[i + 1].w {
+                    // "dduwocw": the w of the ơ, typed late. The horn is there already.
+                    w.ls[i + 1].w = false;
+                    return Did::Change;
+                }
                 if seen {
                     w.ls[i].m = Mark::None;
                     w.ls[i + 1].m = Mark::None;
@@ -626,6 +715,8 @@ pub struct Typer {
     edited: bool,
     /// The keys were made up from the text after a Backspace (not the keys typed).
     rebuilt: bool,
+    /// The word before the one Space just typed: a Backspace right after takes it up again.
+    before: Option<Box<Typer>>,
 }
 
 /// What to do on screen: delete `back` characters, then type `text`.
@@ -642,6 +733,25 @@ impl Typer {
         self.frozen = false;
         self.edited = false;
         self.rebuilt = false;
+        self.before = None;
+    }
+
+    /// One Space was typed after the word, which stays on screen as it is: a new word starts, but
+    /// a Backspace now gives the old one back ("viet", Space, Backspace, "ej" → "việt").
+    pub fn space(&mut self) {
+        let mut old = std::mem::take(self);
+        old.before = None;
+        if !old.shown.is_empty() {
+            self.before = Some(Box::new(old));
+        }
+    }
+
+    /// The word ends here and its keys are one of the words the user keeps as typed ("test", "err",
+    /// "nginx"; any case): the edit that puts the keys back.
+    pub fn finish_kept(&self, keep: &[String]) -> Option<Edit> {
+        let raw = self.typed()?;
+        let kept = raw != self.shown && keep.iter().any(|w| w.eq_ignore_ascii_case(&raw));
+        kept.then(|| diff(&self.shown, &raw))
     }
 
     /// The keys of the word as typed ("pwd" while "pưd" is shown), for an abbreviation whose
@@ -667,6 +777,7 @@ impl Typer {
 
     /// A letter (or a VNI digit). None: let the key through as it is.
     pub fn key(&mut self, k: char, o: &Opts) -> Option<Edit> {
+        self.before = None;
         if self.keys.len() >= 24 {
             // Too long to be a word: letters go through as typed until it ends.
             self.keys.clear();
@@ -689,8 +800,18 @@ impl Typer {
         Some(e)
     }
 
-    /// Backspace went through: drop keys until the word matches what is left on screen.
-    pub fn backspace(&mut self, o: &Opts) {
+    /// Backspace went through: drop keys until the word matches what is left on screen. True when
+    /// it took the Space after a word away and that word is typed on (see `space`).
+    pub fn backspace(&mut self, o: &Opts) -> bool {
+        if let Some(old) = self.before.take() {
+            *self = *old;
+            return true;
+        }
+        self.cut(o);
+        false
+    }
+
+    fn cut(&mut self, o: &Opts) {
         let mut left: Vec<char> = self.shown.chars().collect();
         if left.pop().is_none() {
             self.reset();
@@ -976,6 +1097,11 @@ pub fn expand_typed(ty: &Typer, o: &Opts, capped: bool, expand: impl Fn(&str) ->
 ///
 /// With `o.auto_cap` the text starts a sentence, and so does each . ! ? followed by a blank.
 pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) -> String {
+    simulate_kept(input, o, &[], expand)
+}
+
+/// `simulate` with the words that always stay as typed (see `Typer::finish_kept`).
+pub fn simulate_kept(input: &str, o: &Opts, keep: &[String], expand: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     let mut ty = Typer::default();
     let mut glued = false;
@@ -1016,7 +1142,7 @@ pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) 
         // A word that is not Vietnamese goes back to its keys. A digit does not end the word for
         // the hook, so it does not restore one either.
         if !expanded && !c.is_ascii_digit() {
-            if let Some(e) = ty.finish(o) {
+            if let Some(e) = ty.finish_kept(keep).or_else(|| ty.finish(o)) {
                 for _ in 0..e.back {
                     out.pop();
                 }
@@ -2943,5 +3069,88 @@ mod tests {
         }
         bad.truncate(40);
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn a_key_that_comes_again_later_in_an_english_word_is_a_letter() {
+        // The second s, e, o… is no undo when it is not right after the first one: the word goes
+        // back whole when it ends ("lists" was "lits", "refuses" "rêus").
+        let o = Opts::default();
+        let words = "lists tests hosts costs exists rests refuses loses resets reference references referer deeper deepest tomorrow";
+        assert_eq!(simulate(&format!("{words} "), &o, |_| None), format!("{words} "));
+        // Right after it, it is still the undo.
+        assert_eq!(simulate("tesst thiss iss ass keeep ", &o, |_| None), "test this is as keep ");
+        for (k, want) in [("hosst", "host"), ("darrk", "dark"), ("worrd", "word"), ("sofft", "soft"), ("TESST", "TEST"), ("misstep", "misstep"), ("errno", "errno"), ("asset", "asset"), ("offs", "offs"), ("errs", "errs")] {
+            assert_eq!(t(k), want, "keys {k}");
+        }
+        // A word shown as typed gets no tone from its last letter.
+        assert_eq!(t("texts"), "texts");
+    }
+
+    #[test]
+    fn the_second_horn_typed_late_is_no_undo() {
+        // The o of "ưo" got its horn with the next letter; the w typed for it changes nothing.
+        all_typed(Opts::default(), &[("dduwocwj", "được"), ("nguwoiwf", "người"), ("truwongwf", "trường"), ("dduwocwwj", "dduwocwj")]);
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("d9u7oc75", "được"), ("ngu7oi72", "người")]);
+    }
+
+    #[test]
+    fn a_hat_and_the_tone_after_a_stop_ending() {
+        all_typed(Opts::default(), &[("vietej", "việt"), ("motoj", "một"), ("nhapaj", "nhập"), ("vietes", "viết"), ("xuatas", "xuất"), ("VIETEJ", "VIỆT"), ("tiepes", "tiếp")]);
+        // These could be English: as typed.
+        for k in ["data", "datas", "photo", "photos", "papa", "viete", "pieces", "nieces"] {
+            assert_eq!(t(k), k, "keys {k}");
+        }
+    }
+
+    #[test]
+    fn abbreviations_with_a_barred_d_inside() {
+        all_typed(Opts::default(), &[("sddt", "sđt"), ("SDDT", "SĐT"), ("QDD", "QĐ"), ("NDD", "NĐ"), ("HDDND", "HĐND"), ("HDDLDD", "HĐLĐ"), ("HDDQT", "HĐQT"), ("sddd", "sdd")]);
+        all_typed(Opts { method: Method::Vni, ..Default::default() }, &[("sd9t", "sđt"), ("HD9", "HĐ"), ("dc9", "đc")]);
+        for k in ["HDD", "hdd", "TDD", "bdd", "cddr", "add", "addr", "odd", "ssd", "sdk", "middle"] {
+            assert_eq!(t(k), k, "keys {k}");
+        }
+        assert_eq!(simulate("sddt HDD ", &Opts::default(), |_| None), "sđt HDD ");
+    }
+
+    #[test]
+    fn a_backspace_after_the_space_goes_on_with_the_word() {
+        let o = Opts::default();
+        let mut s = Screen::new(o);
+        s.keys("viet");
+        s.ty.space();
+        assert_eq!(s.ty.shown(), "");
+        assert!(s.ty.backspace(&o));
+        assert_eq!(s.keys("ej"), "việt");
+        // The next Backspace takes a letter, as ever.
+        assert!(!s.ty.backspace(&o));
+        assert_eq!(s.ty.shown(), "việ");
+        // Two Spaces, a letter typed since, or a reset: the old word is not known any more.
+        for step in 0..3 {
+            let mut ty = Typer::default();
+            ty.key('a', &o);
+            ty.space();
+            match step {
+                0 => ty.space(),
+                1 => {
+                    ty.key('b', &o);
+                    ty.backspace(&o);
+                }
+                _ => ty.reset(),
+            }
+            assert!(!ty.backspace(&o), "step {step}");
+            assert_eq!(ty.shown(), "");
+        }
+    }
+
+    #[test]
+    fn words_kept_as_typed() {
+        let keep = ["test".to_string(), "err".into(), "nginx".into()];
+        let o = Opts::default();
+        assert_eq!(simulate_kept("test Test err, nginx tets vieetj test", &o, &keep, |_| None), "test Test err, nginx tét việt tét");
+        // An abbreviation of the same keys wins; without the list they are typed as ever.
+        assert_eq!(simulate_kept("test ", &o, &keep, |w| (w == "test").then(|| "x".to_string())), "x ");
+        assert_eq!(simulate_kept("test ", &o, &[], |_| None), "tét ");
+        assert_eq!(Typer::default().finish_kept(&keep), None);
     }
 }
