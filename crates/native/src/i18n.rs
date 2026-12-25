@@ -8923,6 +8923,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("⚠ Đã có giao diện tên này: lưu sẽ thay giao diện đó. Đổi tên để giữ cả hai.", "⚠ A theme with this name exists: saving will replace it. Rename this one to keep both."),
             ("sửa {count} cảnh báo", "fixes {count} warnings"),
             ("Màu chưa lưu vẫn được giữ: mở lại trình chỉnh giao diện để làm tiếp", "Unsaved colours are kept: reopen the theme editor to continue"),
+            ("Chưa vẽ được sơ đồ", "The diagram could not be drawn"),
+            ("Sửa chỗ lỗi nêu ở trên, sơ đồ sẽ hiện tại đây", "Fix the error shown above and the diagram appears here"),
+            ("Bề rộng", "Width"),
+            ("Vừa bề rộng, xem từ trên xuống (phím 2)", "Fit the width, starting from the top (key 2)"),
+            ("Vừa bề rộng", "Fit width"),
         ])
     })
 }
