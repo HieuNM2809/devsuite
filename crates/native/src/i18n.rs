@@ -8999,6 +8999,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Xoá file", "Delete file"),
             ("Gồm cài đặt các tool, ngày đã lưu trong Lịch, máy Linux và kết nối DB (không kèm mật khẩu).", "Includes tool settings, dates saved in Calendar, Linux hosts and DB connections (without passwords)."),
             ("Kéo trên thanh bên hoặc dùng mũi tên để đổi thứ tự:", "Drag on the sidebar or use the arrows to reorder:"),
+            ("Sản phẩm / danh mục", "Product / category"),
+            ("Bội số phải lớn hơn 0", "The multiple must be greater than 0"),
+            ("Bội số có nhiều chữ số thập phân hơn cột", "The multiple has more decimals than the column"),
+            ("Không có bội số nào của {} trong khoảng này", "No multiple of {} in this range"),
+            ("Hồ sơ người dùng", "User profiles"),
+            ("VD:", "e.g."),
+            ("Tên sản phẩm", "Product name"),
+            ("Danh mục", "Category"),
+            ("Tên và danh mục cùng dòng khớp nhau", "Name and category match within a row"),
+            ("Bội số", "Multiple of"),
+            ("Chỉ lấy bội số của số này, ví dụ 1000 cho giá tiền đồng; để trống là số bất kỳ", "Only multiples of this number, for example 1000 for prices in đồng; leave blank for any number"),
         ])
     })
 }
