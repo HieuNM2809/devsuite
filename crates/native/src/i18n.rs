@@ -8933,6 +8933,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("U+{v:X} vượt quá U+10FFFF", "U+{v:X} is beyond U+10FFFF"),
             ("\\u{…} cần 1–6 chữ số hex và dấu }", "\\u{…} needs 1–6 hex digits and a closing }"),
             ("\\u cần đúng 4 chữ số hex", "\\u needs exactly 4 hex digits"),
+            ("Tên đệm và tên", "Given and middle names"),
+            ("{} mô-đun", "{} modules"),
+            ("Mở trong form", "Open in its form"),
+            ("Điền nội dung vào form cùng loại để sửa; phần form không có ô sẽ bị bỏ qua", "Fill in the matching form to edit it; anything the form has no box for is left out"),
         ])
     })
 }
