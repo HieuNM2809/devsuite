@@ -2395,6 +2395,50 @@ fn batch_file_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// A CSV file as batch lines. A row of two cells is "name<Tab>content", as pasted from a
+/// spreadsheet; one cell is content. Quotes are taken off (a line break inside them becomes a
+/// space), and Excel's ";" separator is understood. Rows of more cells, and those starting with
+/// a link (a comma inside a URL), stay whole.
+fn csv_batch_text(text: &str) -> String {
+    let head = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let sep = if head.matches(';').count() > head.matches(',').count() { ';' } else { ',' };
+    let mut rows: Vec<Vec<String>> = vec![vec![String::new()]];
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let row = rows.last_mut().unwrap();
+        let cell = row.last_mut().unwrap();
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                cell.push('"');
+            }
+            '"' if quoted => quoted = false,
+            // A quote opens a cell only at its start; inside a word it is a plain character.
+            '"' if cell.trim().is_empty() => {
+                cell.clear();
+                quoted = true;
+            }
+            '\r' => {}
+            '\n' if !quoted => rows.push(vec![String::new()]),
+            '\n' | '\t' => cell.push(' '),
+            c if c == sep && !quoted => row.push(String::new()),
+            c => cell.push(c),
+        }
+    }
+    let mut out = String::new();
+    for row in &rows {
+        let used = row.iter().rposition(|c| !c.trim().is_empty()).map_or(0, |i| i + 1);
+        match &row[..used] {
+            [] => continue,
+            [name, content] if !name.contains("://") => out.push_str(&format!("{}\t{}", name.trim(), content.trim())),
+            cells => out.push_str(cells.join(&sep.to_string()).trim()),
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// `dir/stem.ext`, or `dir/stem-2.ext` … when that name is taken: files are never overwritten.
 fn unique_path(dir: &std::path::Path, stem: &str, ext: &str, exists: impl Fn(&std::path::Path) -> bool) -> PathBuf {
     let first = dir.join(format!("{stem}.{ext}"));
@@ -2503,6 +2547,8 @@ pub struct State {
     saving: Option<Receiver<Result<PathBuf, String>>>,
     /// Batch: one line per code.
     batch_text: String,
+    /// The line of the batch list whose code is shown (from 0).
+    batch_at: usize,
     batch: Option<BatchJob>,
     /// The logo drawn in the middle of the code (kept in memory only).
     logo: Option<Logo>,
@@ -2588,6 +2634,7 @@ impl Default for State {
             cache: None,
             saving: None,
             batch_text: String::new(),
+            batch_at: 0,
             batch: None,
             logo: None,
             logo_rx: None,
@@ -2602,8 +2649,16 @@ impl Default for State {
     }
 }
 
-/// Room for the form at the left when the page is wide enough for two columns.
-const TWO_COLUMNS_MIN: f32 = 700.0;
+/// The form's width when the page is wide enough for two columns, the code at the right. From
+/// 596 px on (a 900 px window): in one column a code sat under its form, below the fold, while the
+/// form still needs ~300 px for its widest switch.
+fn form_width(page: f32) -> Option<f32> {
+    match page {
+        w if w >= 740.0 => Some((w * 0.44).clamp(320.0, 480.0)),
+        w if w >= 596.0 => Some((w - 270.0).min(326.0)),
+        _ => None,
+    }
+}
 
 impl State {
     fn payload(&self) -> String {
@@ -2620,7 +2675,10 @@ impl State {
             Preset::Email => email_payload(&self.email),
             Preset::Phone => phone_payload(&self.phone),
             Preset::Event => event_payload(&self.event),
-            Preset::Batch => batch_lines(&self.batch_text).first().map(|l| batch_entry(l).1.to_string()).unwrap_or_default(),
+            Preset::Batch => {
+                let lines = batch_lines(&self.batch_text);
+                lines.get(self.batch_at).or(lines.last()).map(|l| batch_entry(l).1.to_string()).unwrap_or_default()
+            }
         }
     }
 
@@ -2647,7 +2705,7 @@ impl State {
             self.history = load_history();
             show_load_problems(ui.ctx());
             if shot() {
-                self.shot_content();
+                self.shot_content(ui.ctx());
             }
         }
         self.poll_saving(ui.ctx());
@@ -2679,8 +2737,7 @@ impl State {
         ui.spacing_mut().item_spacing.y = gap;
 
         let avail = ui.available_rect_before_wrap();
-        if avail.width() >= TWO_COLUMNS_MIN {
-            let left_w = (avail.width() * 0.44).clamp(320.0, 480.0);
+        if let Some(left_w) = form_width(avail.width()) {
             let left = egui::Rect::from_min_size(avail.min, Vec2::new(left_w, avail.height()));
             let right = egui::Rect::from_min_max(egui::pos2(left.right() + 1.0, avail.top()), avail.max);
             ui.painter().vline(left.right() + 0.5, avail.y_range(), Stroke::new(1.0, p.border));
@@ -2724,7 +2781,7 @@ impl State {
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
             let painter = ui.painter_at(avail);
             painter.rect(avail.shrink(2.0), 10.0, kit::accent_bg(p), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-            painter.text(avail.center(), egui::Align2::CENTER_CENTER, t("Thả ảnh để quét mã QR"), egui::FontId::proportional(16.0), p.accent);
+            painter.text(avail.center(), egui::Align2::CENTER_CENTER, if self.s.preset == Preset::Batch { t("Thả file .txt, .csv, .tsv để thêm vào danh sách, hoặc ảnh để quét mã QR") } else { t("Thả ảnh để quét mã QR") }, egui::FontId::proportional(16.0), p.accent);
         }
         self.clear_modal(ui.ctx(), p);
         if self.s != self.saved {
@@ -2744,7 +2801,11 @@ impl State {
 
     /// Screenshot runs: DEVSUITE_NATIVE_QR_TAB picks the form (Text, Wifi, Contact, …) and
     /// DEVSUITE_NATIVE_QR_TEXT fills its main box, so the page can be seen with a code on it.
-    fn shot_content(&mut self) {
+    /// DEVSUITE_NATIVE_QR_SCAN scans a picture file.
+    fn shot_content(&mut self, ctx: &egui::Context) {
+        if let Some(path) = std::env::var_os("DEVSUITE_NATIVE_QR_SCAN").map(PathBuf::from) {
+            self.scan_with(ctx, path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), move || load_scan_picture(&path));
+        }
         if let Some(v) = std::env::var("DEVSUITE_NATIVE_QR_TAB").ok().and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()) {
             self.s.preset = v;
         }
@@ -2915,7 +2976,16 @@ impl State {
             });
             (i.raw.dropped_files.first().cloned().map(|f| (f, i.raw.dropped_files.len())), img)
         });
-        if let Some((f, count)) = dropped {
+        // On the batch form a dropped list joins the lines (it was scanned as a broken picture).
+        let list = |f: &std::path::Path| self.s.preset == Preset::Batch && f.extension().and_then(|e| e.to_str()).is_some_and(|e| ["txt", "csv", "tsv"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let is_list = dropped.as_ref().is_some_and(|(f, _)| list(f.path()));
+        if let (true, Some((f, _))) = (is_list, &dropped) {
+            if self.batch.is_some() {
+                kit::toast(ctx, kit::Kind::Info, t("Đang lưu mã — đợi xong hoặc bấm Dừng"));
+            } else {
+                self.import_batch_path(ctx, f.path());
+            }
+        } else if let Some((f, count)) = dropped {
             if count > 1 {
                 kit::toast(ctx, kit::Kind::Info, tf(format!("Đã thả {count} file: chỉ quét ảnh đầu tiên")));
             }
@@ -3077,20 +3147,28 @@ impl State {
         self.batch = Some(BatchJob { total, done, cancel, rx });
     }
 
-    /// Adds the lines of a text file the user picks to the end of the batch list (what is typed
-    /// already stays).
+    /// Asks for a text file and adds its lines to the batch list.
     fn import_batch_file(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new().set_title(t("Nhập danh sách từ file")).add_filter(t("Văn bản"), &["txt", "csv", "tsv"]).add_filter(t("Tất cả file"), &["*"]).pick_file() else { return };
-        let read = std::fs::metadata(&path).map_err(|e| e.to_string()).and_then(|m| {
+        self.import_batch_path(ctx, &path);
+    }
+
+    /// Adds the lines of a text file to the end of the batch list (what is typed
+    /// already stays).
+    fn import_batch_path(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let read = std::fs::metadata(path).map_err(|e| e.to_string()).and_then(|m| {
             if m.len() > BATCH_FILE_MAX {
                 Err(tf(format!("File quá lớn ({}), tối đa {}", crate::tb_image::human_size(m.len()), crate::tb_image::human_size(BATCH_FILE_MAX))))
             } else {
-                std::fs::read(&path).map_err(|e| e.to_string())
+                std::fs::read(path).map_err(|e| e.to_string())
             }
         });
         match read {
             Ok(bytes) => {
-                let text = batch_file_text(&bytes);
+                let mut text = batch_file_text(&bytes);
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+                    text = csv_batch_text(&text);
+                }
                 let n = batch_lines(&text).len();
                 if n == 0 {
                     kit::toast(ctx, kit::Kind::Info, t("File không có dòng nào"));
@@ -3144,6 +3222,10 @@ impl State {
                 let (new_row, short) = toolbar_fit(room, need, actions);
                 if new_row {
                     ui.end_row();
+                }
+                if short {
+                    // Closer together, or the last icon alone took a third row at 900 px.
+                    ui.spacing_mut().item_spacing.x = 5.0;
                 }
                 // `add_enabled`, not `add_enabled_ui`: buttons in a nested ui wrap inside it.
                 let scanning = self.scan_rx.is_some();
@@ -3291,13 +3373,16 @@ impl State {
             Preset::Text => {
                 heading(ui, p, t("Nội dung"));
                 let max = qr::max_bytes(self.s.ecl);
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.text)
-                        .hint_text(t("Nhập văn bản hoặc đường dẫn, ví dụ https://example.com"))
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::Margin::symmetric(8, 6)),
-                );
+                // A long text scrolls in its box instead of pushing the settings off the page.
+                egui::ScrollArea::vertical().id_salt("tb-qr-text").max_height(230.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.text)
+                            .hint_text(t("Nhập văn bản hoặc đường dẫn, ví dụ https://example.com"))
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY)
+                            .margin(egui::Margin::symmetric(8, 6)),
+                    );
+                });
                 let n = self.text.len();
                 let color = if n > max { kit::bad_text(p) } else { p.fg3 };
                 ui.horizontal(|ui| {
@@ -3628,7 +3713,10 @@ impl State {
                         if kit::btn(ui, p, "edit", t("Dùng làm nội dung")).on_hover_text(t("Đưa nội dung vào ô Văn bản / URL để tạo lại mã")).clicked() {
                             use_text = Some(text.clone());
                         }
-                        if text.starts_with("http://") || text.starts_with("https://") {
+                        if (text.starts_with("http://") || text.starts_with("https://")) && !text.contains(char::is_whitespace) {
+                            if kit::btn(ui, p, "external", t("Mở liên kết")).on_hover_text(text).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(text));
+                            }
                             ui.label(RichText::new(t("Đường dẫn — kiểm tra kỹ trước khi mở")).size(11.5).color(p.fg3));
                         }
                     });
@@ -3669,20 +3757,35 @@ impl State {
                 self.import_batch_file(ui.ctx());
             }
         });
-        ui.add(
-            egui::TextEdit::multiline(&mut self.batch_text)
-                .hint_text("https://example.com/a\nhttps://example.com/b\n…")
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(8)
-                .desired_width(f32::INFINITY)
-                .margin(egui::Margin::symmetric(8, 6)),
-        );
+        // A list of hundreds of lines scrolls: the save button stays right under it.
+        egui::ScrollArea::vertical().id_salt("tb-qr-batch").max_height(240.0).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.batch_text)
+                    .hint_text("https://example.com/a\nhttps://example.com/b\n…")
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(8, 6)),
+            );
+        });
         let text = self.batch_text.clone();
         let lines = batch_lines(&text);
         let max = qr::max_bytes(self.s.ecl);
         let too_long = lines.iter().filter(|l| batch_entry(l).1.len() > max).count();
         ui.horizontal(|ui| {
             ui.label(RichText::new(tf(format!("{} mã", lines.len()))).size(11.5).color(p.fg3));
+            // Every code of the list can be looked at, not only the first.
+            let n = lines.len();
+            self.batch_at = self.batch_at.min(n.saturating_sub(1));
+            if n > 1 {
+                if ui.add_enabled(self.batch_at > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-left", t("Xem mã trước"))).clicked() {
+                    self.batch_at -= 1;
+                }
+                ui.label(RichText::new(format!("{} / {n}", self.batch_at + 1)).size(11.5).color(p.fg2));
+                if ui.add_enabled(self.batch_at + 1 < n, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-right", t("Xem mã kế tiếp"))).clicked() {
+                    self.batch_at += 1;
+                }
+            }
             if too_long > 0 {
                 ui.label(RichText::new(tf(format!("· {too_long} dòng quá dài sẽ bị bỏ qua"))).size(11.5).color(kit::bad_text(p)));
             }
@@ -3697,9 +3800,9 @@ impl State {
         label(ui, p, t("Định dạng file"));
         kit::seg(ui, p, &mut self.s.batch_svg, &[(false, "PNG"), (true, "SVG")]);
         ui.checkbox(&mut self.s.batch_named, t("Đặt tên file theo nội dung (001-example-com.png)"));
-        if let Some(first) = lines.first() {
+        if let Some(line) = lines.get(self.batch_at) {
             let ext = if self.s.batch_svg { "svg" } else { "png" };
-            hint(ui, p, &tf(format!("Ví dụ: {}.{ext}", entry_stem(0, lines.len(), first, self.s.batch_named))));
+            hint(ui, p, &tf(format!("Ví dụ: {}.{ext}", entry_stem(self.batch_at, lines.len(), line, self.s.batch_named))));
         }
         ui.add_space(4.0);
         match &self.batch {
@@ -4552,5 +4655,26 @@ mod pass10_tests {
         assert!(v.contains("\r\nFN:0912 345\r\n"), "{v}");
         let v = vcard_payload(&Contact { org: "Acme".into(), email: "a@b.vn".into(), ..Default::default() });
         assert!(v.contains("\r\nFN:Acme\r\n"), "{v}");
+    }
+
+    #[test]
+    fn a_900_px_window_has_room_for_form_and_code() {
+        assert_eq!(form_width(600.0), Some(326.0));
+        assert_eq!(form_width(500.0), None);
+        // Wide pages keep the 44% form, within its limits.
+        assert_eq!(form_width(2000.0), Some(480.0));
+        // The code column never gets narrower than 270 px.
+        assert!((596..1400).all(|w| w as f32 - form_width(w as f32).unwrap() >= 270.0));
+    }
+
+    #[test]
+    fn csv_files_give_names_and_contents() {
+        assert_eq!(csv_batch_text("ban 1,https://a.vn/1\r\n\"ban, 2\",\"noi \"\"dung\"\"\"\r\n"), "ban 1\thttps://a.vn/1\nban, 2\tnoi \"dung\"\n");
+        assert_eq!(csv_batch_text("a;1\nb;2"), "a\t1\nb\t2\n");
+        // One column, a link with a comma, and longer rows stay whole.
+        assert_eq!(csv_batch_text("https://a.vn/x,y\nabc\n\n1,2,3\n"), "https://a.vn/x,y\nabc\n1,2,3\n");
+        // A line break inside quotes does not make a second code.
+        assert_eq!(csv_batch_text("n,\"dong 1\ndong 2\""), "n\tdong 1 dong 2\n");
+        assert_eq!(csv_batch_text(""), "");
     }
 }

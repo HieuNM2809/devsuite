@@ -1316,6 +1316,9 @@ pub struct State {
     swatch_undo: Option<Vec<Rgba>>,
     /// The last deleted palette and where it was, for "Hoàn tác".
     pal_undo: Option<(usize, NamedPalette)>,
+    /// The palette being renamed: its index, the text typed, and whether the box still has to be
+    /// given the focus.
+    pal_rename: Option<(usize, String, bool)>,
     /// The palette was deleted after the swatches (Ctrl+Z undoes the newest first).
     undo_pal_last: bool,
     dropper: Option<Dropper>,
@@ -1369,6 +1372,16 @@ fn shift_for_insert(src: ExportSrc, at: usize) -> ExportSrc {
     }
 }
 
+/// Puts `c` first in the saved colours (moving it up when it is there already); true when the list
+/// was full and its oldest colour dropped off.
+fn push_swatch(list: &mut Vec<Rgba>, c: Rgba) -> bool {
+    list.retain(|s| *s != c);
+    list.insert(0, c);
+    let dropped = list.len() > MAX_SWATCHES;
+    list.truncate(MAX_SWATCHES);
+    dropped
+}
+
 /// Puts a deleted palette back where it was (or at the end if the list got shorter); its index.
 fn reinsert_palette(list: &mut Vec<NamedPalette>, at: usize, pal: NamedPalette) -> usize {
     let at = at.min(list.len());
@@ -1419,6 +1432,7 @@ impl Default for State {
             swatches,
             swatch_undo: None,
             pal_undo: None,
+            pal_rename: None,
             undo_pal_last: false,
             dropper: None,
             dirty: None,
@@ -1631,6 +1645,16 @@ fn swatch(ui: &mut egui::Ui, p: &Palette, c: Rgba, size: f32) -> egui::Response 
     resp
 }
 
+/// A small "+" square after a row of swatches.
+fn add_cell(ui: &mut egui::Ui, p: &Palette, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    ui.painter().rect(rect, 5.0, kit::mix(p.bg, p.bg3, h), Stroke::new(1.0, kit::mix(crate::theme::border2(p), p.accent, h)), egui::StrokeKind::Inside);
+    crate::icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(size * 0.6)), "plus", size * 0.6, kit::mix(p.fg2, p.accent, h));
+    focus_ring(ui, p, &resp, rect, 5.0);
+    resp
+}
+
 /// A one-line colour text field, 30 px tall, outlined in red when its text is not a colour.
 fn field(ui: &mut egui::Ui, text: &mut String, w: f32, hint: &str, bad: bool) -> egui::Response {
     let r = ui.add(
@@ -1724,12 +1748,14 @@ impl State {
     }
 
     fn save_swatch(&mut self, c: Rgba) {
-        let c = c.quantized();
-        // An undo from before this save would drop the new colour.
-        self.swatch_undo = None;
-        self.swatches.retain(|s| *s != c);
-        self.swatches.insert(0, c);
-        self.swatches.truncate(MAX_SWATCHES);
+        let before = (self.swatches.len() >= MAX_SWATCHES).then(|| self.swatches.clone());
+        // An undo from before this save would drop the new colour. When the list was full and its
+        // oldest colour went, the undo brings that one back instead.
+        let dropped = push_swatch(&mut self.swatches, c);
+        self.swatch_undo = before.filter(|_| dropped);
+        if self.swatch_undo.is_some() {
+            self.undo_pal_last = false;
+        }
         self.touch();
     }
 
@@ -1740,12 +1766,25 @@ impl State {
         }
     }
 
+    /// Keeps the name being typed for a palette (before the list changes under it).
+    fn commit_rename(&mut self) {
+        let Some((i, text, _)) = self.pal_rename.take() else { return };
+        let name: String = text.trim().chars().take(80).collect();
+        if let Some(pal) = self.palettes.get_mut(i) {
+            if !name.is_empty() && pal.name != name {
+                pal.name = name;
+                self.touch();
+            }
+        }
+    }
+
     /// Puts the last deleted palette back. False when there is none or the list is full.
     fn undo_palette(&mut self) -> bool {
         if self.palettes.len() >= MAX_PALETTES {
             return false;
         }
         let Some((at, pal)) = self.pal_undo.take() else { return false };
+        self.commit_rename();
         let at = reinsert_palette(&mut self.palettes, at, pal);
         self.export_src = shift_for_insert(self.export_src, at);
         self.cvd_src = shift_for_insert(self.cvd_src, at);
@@ -2040,12 +2079,33 @@ impl State {
             });
         });
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(small(&format!("H {}°", hue_str(self.hsva.h)), p));
-            ui.label(small(&format!("S {}%", num(self.hsva.s * 100.0, 0)), p));
-            ui.label(small(&format!("V {}%", num(self.hsva.v * 100.0, 0)), p));
-            ui.label(small(&format!("A {}%", num(self.hsva.a * 100.0, 0)), p));
+        // The channels as boxes to drag or type in, a letter over each.
+        let mut v = self.hsva;
+        let mut typed = false;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let w = ((ui.available_width() - 18.0) / 4.0).clamp(40.0, 90.0);
+            let cells: [(&str, &str, &mut f64, f64); 4] =
+                [("H", t("Sắc độ (hue)"), &mut v.h, 1.0), ("S", t("Độ bão hoà"), &mut v.s, 100.0), ("V", t("Độ sáng"), &mut v.v, 100.0), ("A", t("Độ trong suốt (alpha)"), &mut v.a, 100.0)];
+            for (letter, tip, value, k) in cells {
+                ui.vertical(|ui| {
+                    ui.set_width(w);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().button_padding.x = 4.0;
+                    ui.label(small(letter, p));
+                    let (max, unit) = if letter == "H" { (360.0, "°") } else { (100.0, "%") };
+                    let mut x = *value * k;
+                    if ui.add_sized([w, 30.0], egui::DragValue::new(&mut x).range(0.0..=max).speed(0.5).max_decimals(0).suffix(unit)).on_hover_text(tip).changed() {
+                        *value = x / k;
+                        typed = true;
+                    }
+                });
+            }
         });
+        if typed {
+            self.hsva = v;
+            self.picked();
+        }
     }
 
     fn formats(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2083,6 +2143,8 @@ impl State {
     }
 
     fn format_rows(ui: &mut egui::Ui, p: &Palette, rows: &[(&str, String)]) {
+        // The copy button stays near its value: across a wide card it was a screen away.
+        ui.set_max_width(ui.available_width().min(560.0));
         for (label, value) in rows {
             let label = *label;
             ui.horizontal(|ui| {
@@ -2275,33 +2337,54 @@ impl State {
             rows.push((harmony_label(h), harmony(c, h)));
         }
         let mut pick = None;
-        for (label, colors) in rows {
-            ui.label(small(label, p));
-            swatch_row(ui, 30.0, 6.0, |ui| {
-                for s in colors {
-                    let r = swatch(ui, p, s, 30.0);
-                    r.context_menu(|ui| {
-                        if ui.button(t("Sao chép mã")).clicked() {
-                            copy(ui, fmt_hex(s));
-                            ui.close();
-                        }
-                        if ui.button(t("Lưu màu")).clicked() {
-                            pick = Some((s, true));
-                            ui.close();
-                        }
-                    });
-                    if r.on_hover_text(tf(format!("{} — bấm để chọn, chuột phải để sao chép", fmt_hex(s)))).clicked() {
-                        pick = Some((s, false));
+        // The scale has a row of its own; the short rows after it go two by two when there is
+        // room (one under the other they made a card 550 px tall, mostly empty).
+        let (first, rest) = rows.split_at(1);
+        for (label, colors) in first {
+            Self::palette_row(ui, p, label, colors, &mut pick);
+        }
+        if ui.available_width() >= 520.0 {
+            for pair in rest.chunks(2) {
+                ui.columns(2, |cols| {
+                    for (col, (label, colors)) in cols.iter_mut().zip(pair) {
+                        Self::palette_row(col, p, label, colors, &mut pick);
                     }
-                }
-            });
-            ui.add_space(6.0);
+                });
+            }
+        } else {
+            for (label, colors) in rest {
+                Self::palette_row(ui, p, label, colors, &mut pick);
+            }
         }
         match pick {
             Some((s, true)) => self.save_swatch(s),
             Some((s, false)) => self.set_color(s),
             None => {}
         }
+    }
+
+    /// One named row of generated colours; `pick` gets the clicked one (true: save it).
+    fn palette_row(ui: &mut egui::Ui, p: &Palette, label: &str, colors: &[Rgba], pick: &mut Option<(Rgba, bool)>) {
+        ui.label(small(label, p));
+        swatch_row(ui, 30.0, 6.0, |ui| {
+            for s in colors.iter().copied() {
+                let r = swatch(ui, p, s, 30.0);
+                r.context_menu(|ui| {
+                    if ui.button(t("Sao chép mã")).clicked() {
+                        copy(ui, fmt_hex(s));
+                        ui.close();
+                    }
+                    if ui.button(t("Lưu màu")).clicked() {
+                        *pick = Some((s, true));
+                        ui.close();
+                    }
+                });
+                if r.on_hover_text(tf(format!("{} — bấm để chọn, chuột phải để sao chép", fmt_hex(s)))).clicked() {
+                    *pick = Some((s, false));
+                }
+            }
+        });
+        ui.add_space(6.0);
     }
 
     fn saved_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2399,7 +2482,7 @@ impl State {
             (Some(Cvd::Achroma), t("Mù màu hoàn toàn"), t("Chỉ thấy độ sáng tối")),
         ];
         let mut pick = None;
-        let label_w = if ui.available_width() > 420.0 { 150.0 } else { 104.0 };
+        let label_w = if ui.available_width() > 420.0 { 172.0 } else { 104.0 };
         for (k, (kind, label, tip)) in rows.into_iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.set_min_height(28.0);
@@ -2544,7 +2627,9 @@ impl State {
         };
         let mut changed = false;
         if resp.drag_started() {
-            if let Some(pt) = resp.interact_pointer_pos() {
+            // Where the button went down: a drag starts some pixels later, and after a quick
+            // move the pointer was already off the stop, so nothing was dragged.
+            if let Some(pt) = ctx.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                 self.grad_drag = hit(pt.x, &self.grad_stops);
                 if let Some(i) = self.grad_drag {
                     self.grad_sel = i;
@@ -2808,6 +2893,7 @@ impl State {
             let r = r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt"));
             if r.clicked() {
                 let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
+                self.commit_rename();
                 self.palettes.insert(0, NamedPalette { name: name.clone(), colors: entries.iter().map(|(_, c)| fmt_hex8(*c)).collect() });
                 if let ExportSrc::Saved(i) = self.export_src {
                     self.export_src = ExportSrc::Saved(i + 1);
@@ -2835,13 +2921,16 @@ impl State {
             return;
         }
         ui.add_space(4.0);
-        ui.add(
-            egui::TextEdit::multiline(&mut self.import_text)
-                .font(egui::TextStyle::Monospace)
-                .hint_text("--primary: #1e90ff;\n--accent: rgb(255 99 71);")
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        );
+        // A long paste scrolls in its box instead of pushing the colours found off the page.
+        egui::ScrollArea::vertical().id_salt("tb-color-import").max_height(180.0).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut self.import_text)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("--primary: #1e90ff;\n--accent: rgb(255 99 71);")
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            );
+        });
         if self.import_cache.as_ref().is_none_or(|c| c.0 != self.import_text) {
             self.import_cache = Some((self.import_text.clone(), extract_colors(&self.import_text, MAX_SWATCHES)));
         }
@@ -2866,6 +2955,7 @@ impl State {
             let r = ui.add_enabled(!full, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu bảng màu")));
             if r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt")).clicked() {
                 let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
+                self.commit_rename();
                 self.palettes.insert(0, NamedPalette { name: name.clone(), colors: found.iter().map(|c| fmt_hex8(*c)).collect() });
                 for src in [&mut self.export_src, &mut self.cvd_src] {
                     if let ExportSrc::Saved(i) = *src {
@@ -2879,9 +2969,14 @@ impl State {
                 kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu bảng màu {name}")));
             }
             if kit::btn(ui, p, "plus", t("Thêm vào Màu đã lưu")).clicked() {
+                let before = self.swatches.clone();
+                let mut dropped = false;
                 for c in found.iter().rev() {
                     self.save_swatch(*c);
+                    dropped |= self.swatch_undo.is_some();
                 }
+                // Older colours pushed out of the full list come back with one undo.
+                self.swatch_undo = dropped.then_some(before);
                 kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã thêm {} màu", found.len())));
             }
         });
@@ -2916,11 +3011,29 @@ impl State {
         }
         let mut pick = None;
         let mut export = None;
+        let cur = self.color().quantized();
+        let mut rename = self.pal_rename.take();
+        // Some(true): keep the typed name; Some(false): Esc.
+        let mut renamed = None;
+        // A colour to add to (Some) or take out of (None, with its place) a palette.
+        let mut change: Option<(usize, Result<Rgba, usize>)> = None;
         for (i, pal) in self.palettes.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
-                let w = ui.available_width() - 70.0;
-                ui.label(RichText::new(kit::elide(ui, &pal.name, w.max(40.0), 12.5)).size(12.5).color(p.fg)).on_hover_text(&pal.name);
+                if let Some((_, text, focus)) = rename.as_mut().filter(|r| r.0 == i) {
+                    let w = ui.available_width();
+                    let r = field(ui, text, w, t("Tên bảng màu"), false);
+                    if *focus {
+                        r.request_focus();
+                        *focus = false;
+                    } else if r.lost_focus() {
+                        renamed = Some(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+                    }
+                    return;
+                }
+                let w = ui.available_width() - 100.0;
+                let name = RichText::new(kit::elide(ui, &pal.name, w.max(40.0), 12.5)).size(12.5).color(p.fg);
+                let mut start = ui.add(egui::Label::new(name).selectable(false).sense(Sense::click())).on_hover_text(format!("{}\n{}", pal.name, t("Nhấp đúp để đổi tên"))).double_clicked();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::icon_btn(ui, p, "trash", t("Xoá bảng màu")).clicked() {
                         self.confirm = Some(Confirm::DeletePalette(i));
@@ -2928,17 +3041,56 @@ impl State {
                     if kit::icon_btn(ui, p, "code", t("Xuất bảng màu này")).clicked() {
                         export = Some(i);
                     }
+                    start |= kit::icon_btn(ui, p, "edit", t("Đổi tên bảng màu")).clicked();
                 });
+                if start {
+                    rename = Some((i, pal.name.clone(), true));
+                }
             });
             swatch_row(ui, 20.0, 3.0, |ui| {
-                for s in &pal.colors {
+                let mut has = false;
+                for (k, s) in pal.colors.iter().enumerate() {
                     let Some(c) = parse(s) else { continue };
-                    if swatch(ui, p, c, 20.0).on_hover_text(fmt_hex(c)).clicked() {
+                    has |= c.to_u8() == cur.to_u8();
+                    let r = swatch(ui, p, c, 20.0);
+                    r.context_menu(|ui| {
+                        if ui.button(t("Sao chép mã")).clicked() {
+                            copy(ui, fmt_hex(c));
+                            ui.close();
+                        }
+                        // The last colour stays: an empty palette is of no use.
+                        if pal.colors.len() > 1 && ui.button(t("Bỏ khỏi bảng màu")).clicked() {
+                            change = Some((i, Err(k)));
+                            ui.close();
+                        }
+                    });
+                    if r.on_hover_text(tf(format!("{} — bấm để chọn, chuột phải để sao chép", fmt_hex(c)))).clicked() {
                         pick = Some(c);
                     }
                 }
+                let can_add = !has && pal.colors.len() < MAX_SWATCHES;
+                let add = ui.add_enabled(can_add, |ui: &mut egui::Ui| add_cell(ui, p, 20.0));
+                if add.on_hover_text(tf(format!("Thêm {} vào bảng màu này", fmt_hex(cur)))).on_disabled_hover_text(t("Màu đang chọn đã có trong bảng này, hoặc bảng đã đủ 64 màu")).clicked() {
+                    change = Some((i, Ok(cur)));
+                }
             });
             ui.add_space(6.0);
+        }
+        self.pal_rename = rename;
+        match renamed {
+            Some(true) => self.commit_rename(),
+            Some(false) => self.pal_rename = None,
+            None => {}
+        }
+        if let Some((i, what)) = change {
+            match what {
+                Ok(c) => self.palettes[i].colors.push(fmt_hex8(c)),
+                Err(k) => {
+                    let gone = self.palettes[i].colors.remove(k);
+                    kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã bỏ {gone} khỏi bảng màu")));
+                }
+            }
+            self.touch();
         }
         if let Some(c) = pick {
             self.set_color(c);
@@ -2989,6 +3141,7 @@ impl State {
                         self.undo_pal_last = false;
                     }
                     Confirm::DeletePalette(i) => {
+                        self.commit_rename();
                         // Kept (one level) so the delete can be undone.
                         self.pal_undo = Some((i, self.palettes.remove(i)));
                         self.undo_pal_last = true;
@@ -3477,5 +3630,20 @@ mod tests {
         // The limit holds.
         assert_eq!(extract_colors("#100 #200 #300 #400", 2).len(), 2);
         assert!(extract_colors("", 64).is_empty());
+    }
+
+    #[test]
+    fn a_full_swatch_list_says_when_it_drops_one() {
+        let mut list = Vec::new();
+        for i in 0..MAX_SWATCHES {
+            assert!(!push_swatch(&mut list, rgb(i as u8, 0, 0)));
+        }
+        // Already there: it moves up, nothing is lost.
+        assert!(!push_swatch(&mut list, rgb(0, 0, 0)));
+        assert_eq!((list.len(), list[0]), (MAX_SWATCHES, rgb(0, 0, 0)));
+        // A new one pushes out the oldest, now (1, 0, 0).
+        assert!(push_swatch(&mut list, rgb(200, 0, 0)));
+        assert_eq!(list.len(), MAX_SWATCHES);
+        assert!(!list.contains(&rgb(1, 0, 0)));
     }
 }
