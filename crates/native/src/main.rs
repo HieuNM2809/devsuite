@@ -2255,7 +2255,7 @@ impl App {
                 let key = if i < vis.len().min(10) { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() };
                 // Found by either name, whatever the language.
                 let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", Tool::Toolbox => "Tiện ích tools utilities", _ => "" };
-                Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.display())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other}", tl.label())).current(on_screen.contains(&Some(*tl)))
+                Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.display())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other} {}", tl.label(), if *tl == Tool::Database { "db sql" } else { "" }).trim_end()).current(on_screen.contains(&Some(*tl)))
             })
             .collect();
         // Every page of the toolbox by name: "json" goes straight to the JSON page.
@@ -2341,7 +2341,7 @@ impl App {
             items.push(Item::new("settings", t(l), "", "", format!("density:{id}")).group("Giao diện").kw("density").current(self.settings.density == id));
         }
         for s in [90, 100, 110, 125] {
-            items.push(Item::new("settings", crate::i18n::tf(format!("Cỡ chữ: {}%", s)), "", "", format!("scale:{s}")).group("Giao diện").kw("zoom text size").current((self.settings.ui_scale * 100.0).round() as i32 == s));
+            items.push(Item::new("settings", crate::i18n::tf(format!("Cỡ chữ: {}%", s)), "", "", format!("scale:{s}")).group("Giao diện").kw("zoom text size font cỡ chữ").current((self.settings.ui_scale * 100.0).round() as i32 == s));
         }
         items.push(Item::new("eye", t("Bật/tắt tương phản cao"), "", "", "contrast").group("Giao diện").kw("contrast").switch(self.settings.contrast));
         items.push(Item::new("sun", t("Bật/tắt sáng/tối theo Windows"), "", "", "follow").group("Giao diện").kw("system theme").switch(self.settings.follow_system));

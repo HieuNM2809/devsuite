@@ -1185,7 +1185,7 @@ fn hl_job(text: &str, hits: &[usize], size: f32, fg: egui::Color32, accent: egui
 pub fn theme_items(current: &str) -> Vec<Item> {
     theme::all_themes()
         .iter()
-        .map(|t| Item::new(if t.dark { "moon" } else { "sun" }, crate::i18n::tf(format!("Giao diện: {}{}", if t.id.starts_with(theme::CUSTOM_PREFIX) { "★ " } else { "" }, t.label)), "", "", format!("theme:{}", t.id)).group("Giao diện").kw(if t.dark { "theme dark tối" } else { "theme light sáng" }).current(t.id == current))
+        .map(|t| Item::new(if t.dark { "moon" } else { "sun" }, crate::i18n::tf(format!("Giao diện: {}", crate::theme_name(t))), "", "", format!("theme:{}", t.id)).group("Giao diện").kw(format!("{} {}", t.label, if t.dark { "theme dark tối" } else { "theme light sáng" })).current(t.id == current))
         .collect()
 }
 

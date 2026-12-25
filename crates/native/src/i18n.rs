@@ -656,7 +656,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bấm để xem đầy đủ", "Click for the full message"),
             ("Dòng {l}", "Line {l}"),
             ("Chép lệnh", "Copy command"),
-            ("Gõ Việt", "Vietnamese"),
+            ("Gõ Việt", "Vietnamese typing"),
             ("+ Thêm", "+ Add"),
             ("Sao chép dạng cURL", "Copy as cURL"),
             ("Chưa có lựa chọn nào để hoàn tác", "Nothing to undo yet"),
