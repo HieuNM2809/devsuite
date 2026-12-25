@@ -37,7 +37,8 @@ const UNDO_BYTES: u64 = 768 << 20;
 const SVG_AUTO_MAX: u32 = 8192;
 /// The largest side of the copy the adjustment preview is drawn from.
 const ADJ_PREVIEW: u32 = 720;
-const SIDE_W: f32 = 310.0;const CTRL_H: f32 = 30.0;
+const SIDE_W: f32 = 310.0;
+const CTRL_H: f32 = 30.0;
 
 // ---------------------------------------------------------------------------------------------
 // Pure logic (unit tested)
@@ -117,7 +118,7 @@ pub fn to_data_uri(mime: &str, bytes: &[u8]) -> String {
 /// Reads a data URI, or bare base64, back into bytes: also takes the text wrapped in quotes or in
 /// CSS `url(…)`, with line breaks, and URL-safe or unpadded base64. Returns (mime, bytes).
 pub fn parse_data_uri(s: &str) -> Result<(Option<String>, Vec<u8>), String> {
-    let mut s = s.trim();
+    let mut s = uri_inside(s.trim());
     if let Some(r) = s.strip_prefix("url(").and_then(|r| r.strip_suffix(')')) {
         s = r.trim();
     }
@@ -132,6 +133,10 @@ pub fn parse_data_uri(s: &str) -> Result<(Option<String>, Vec<u8>), String> {
             let mut parts = head.split(';');
             let mime = parts.next().unwrap_or("").trim().to_string();
             if !head.split(';').any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+                // An SVG in CSS is usually written as (percent-encoded) text.
+                if mime.eq_ignore_ascii_case("image/svg+xml") && !data.trim().is_empty() {
+                    return Ok((Some("image/svg+xml".into()), percent_decode(data.trim())));
+                }
                 return Err(t("Chỉ hỗ trợ data URI dạng base64").into());
             }
             ((!mime.is_empty()).then_some(mime), data)
@@ -151,6 +156,41 @@ pub fn parse_data_uri(s: &str) -> Result<(Option<String>, Vec<u8>), String> {
         .or_else(|_| URL_SAFE_NO_PAD.decode(bare))
         .map(|b| (mime, b))
         .map_err(|_| t("Dữ liệu base64 không hợp lệ").into())
+}
+
+/// The data URI inside a CSS rule or an HTML tag (`background: url("data:…") no-repeat;`,
+/// `<img src="data:…">`): up to the quote or bracket that opened it. Other text is left alone.
+fn uri_inside(s: &str) -> &str {
+    let Some(at) = s.find("data:").filter(|at| *at > 0) else { return s };
+    let end = match s[..at].chars().next_back() {
+        Some('"') => '"',
+        Some('\'') => '\'',
+        Some('(') => ')',
+        _ => return s,
+    };
+    let rest = &s[at..];
+    &rest[..rest.find(end).unwrap_or(rest.len())]
+}
+
+/// `%XX` turned back into bytes; a stray `%` stays.
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let hex = |i: usize| b.get(i).and_then(|c| (*c as char).to_digit(16));
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, _, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// A data URI as copied by the Base64 tab: 0 the URI, 1 the bare base64, 2 a CSS
@@ -290,9 +330,45 @@ pub enum Op {
     Adjust(Adjust),
 }
 
+/// Resizes without halos: colours are weighted by their alpha, so the (usually black) colour hidden
+/// in transparent pixels does not bleed into the edges of a logo.
+pub fn resize_img(img: &DynamicImage, w: u32, h: u32, filter: FilterType) -> DynamicImage {
+    let float = matches!(img.color(), image::ColorType::Rgb32F | image::ColorType::Rgba32F);
+    if float || !img.color().has_alpha() {
+        return img.resize_exact(w, h, filter);
+    }
+    // Most screenshots are RGBA but opaque: seen without a 16-bit copy (twice the memory).
+    if let DynamicImage::ImageRgba8(b) = img {
+        if b.pixels().all(|c| c[3] == u8::MAX) {
+            return img.resize_exact(w, h, filter);
+        }
+    }
+    let deep = matches!(img.color(), image::ColorType::La16 | image::ColorType::Rgba16);
+    let mut px = img.to_rgba16();
+    if px.pixels().all(|c| c[3] == u16::MAX) {
+        return img.resize_exact(w, h, filter);
+    }
+    for c in px.pixels_mut() {
+        let a = c[3] as u32;
+        for v in &mut c.0[..3] {
+            *v = ((*v as u32 * a + 32767) / 65535) as u16;
+        }
+    }
+    let mut out = image::imageops::resize(&px, w, h, filter);
+    drop(px);
+    for c in out.pixels_mut() {
+        let a = c[3] as u32;
+        for v in &mut c.0[..3] {
+            *v = if a == 0 { 0 } else { ((*v as u32 * 65535 + a / 2) / a).min(65535) as u16 };
+        }
+    }
+    let out = DynamicImage::ImageRgba16(out);
+    if deep { out } else { DynamicImage::ImageRgba8(out.into_rgba8()) }
+}
+
 pub fn apply_op(img: &DynamicImage, op: Op) -> DynamicImage {
     match op {
-        Op::Resize(w, h, hq) => img.resize_exact(w, h, if hq { FilterType::Lanczos3 } else { FilterType::Triangle }),
+        Op::Resize(w, h, hq) => resize_img(img, w, h, if hq { FilterType::Lanczos3 } else { FilterType::Triangle }),
         Op::Crop(x, y, w, h) => {
             let (iw, ih) = img.dimensions();
             match clamp_crop(x, y, w, h, iw, ih) {
@@ -305,6 +381,10 @@ pub fn apply_op(img: &DynamicImage, op: Op) -> DynamicImage {
         Op::Rot180 => img.rotate180(),
         Op::FlipH => img.fliph(),
         Op::FlipV => img.flipv(),
+        // The usual ones without a second copy of a big photo.
+        Op::Orient(Orientation::Rotate90) => img.rotate90(),
+        Op::Orient(Orientation::Rotate180) => img.rotate180(),
+        Op::Orient(Orientation::Rotate270) => img.rotate270(),
         Op::Orient(o) => {
             let mut i = img.clone();
             i.apply_orientation(o);
@@ -378,7 +458,7 @@ pub fn square_fit(img: &DynamicImage, s: u32) -> RgbaImage {
     let (w, h) = img.dimensions();
     let (nw, nh) = if w >= h { resize_dims(w, h, Resize::Width(s)) } else { resize_dims(w, h, Resize::Height(s)) };
     let (nw, nh) = (nw.min(s), nh.min(s));
-    let scaled = img.resize_exact(nw, nh, FilterType::Lanczos3).to_rgba8();
+    let scaled = resize_img(img, nw, nh, FilterType::Lanczos3).to_rgba8();
     let mut canvas = RgbaImage::new(s, s);
     image::imageops::overlay(&mut canvas, &scaled, ((s - nw) / 2) as i64, ((s - nh) / 2) as i64);
     canvas
@@ -397,6 +477,12 @@ pub fn encode_ico(img: &DynamicImage, sizes: &[u32]) -> Result<Vec<u8>, String> 
     let mut out = Vec::new();
     image::codecs::ico::IcoEncoder::new(&mut out).encode_images(&frames).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Why a picture of `w`×`h` is not made (resize, SVG), if it is not: running out of memory ends the
+/// whole app, and a file that big could not be opened here again.
+pub fn too_big_to_make(w: u32, h: u32) -> Option<String> {
+    (w as u64 * h as u64 > DECODE_MEM / 4).then(|| tf(format!("Ảnh {} × {} px quá lớn để tạo: cần hơn {} bộ nhớ", w, h, human_size(DECODE_MEM))))
 }
 
 /// Encodes the image. `quality` is JPEG's 1..=100; `ico` the ICO sizes.
@@ -657,6 +743,9 @@ pub fn rasterise_svg(data: &[u8], w: u32, h: u32, bg: Option<[u8; 4]>) -> Result
     if w > MAX_DIM || h > MAX_DIM {
         return Err(tf(format!("Kích thước quá lớn (tối đa {MAX_DIM} px)")));
     }
+    if let Some(e) = too_big_to_make(w, h) {
+        return Err(e);
+    }
     let mut pm = resvg::tiny_skia::Pixmap::new(w, h).ok_or_else(|| t("Không tạo được ảnh").to_string())?;
     if let Some([r, g, b, a]) = bg {
         pm.fill(resvg::tiny_skia::Color::from_rgba8(r, g, b, a));
@@ -794,6 +883,17 @@ fn trim_num(x: f64, dp: usize) -> String {
     }
 }
 
+/// An EXIF date "2026:08:02 10:20:30" as "2026-08-02 10:20:30"; other text unchanged.
+fn plain_date(s: String) -> String {
+    let b = s.as_bytes();
+    let date = b.len() == 19 && b.iter().enumerate().all(|(i, c)| match i {
+        4 | 7 | 13 | 16 => *c == b':',
+        10 => *c == b' ',
+        _ => c.is_ascii_digit(),
+    });
+    if date { format!("{}-{}-{}", &s[..4], &s[5..7], &s[8..]) } else { s }
+}
+
 /// The interesting EXIF fields of a raw EXIF chunk (TIFF header, optionally after "Exif\0\0"):
 /// camera, lens, software, dates, exposure, aperture, ISO, focal length, author, copyright, GPS.
 pub fn parse_exif(chunk: &[u8]) -> Vec<(&'static str, String)> {
@@ -922,6 +1022,33 @@ pub(crate) fn save_target(picked: PathBuf, ext: &str, also: &[&str]) -> PathBuf 
     unique_out(&dir, &stem, ext, |p| p.exists())
 }
 
+/// The image extensions the page opens.
+const IMAGE_EXTS: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "svgz"];
+
+/// The images directly in `dir`, by name.
+fn images_in(dir: &Path) -> Vec<PathBuf> {
+    let is_image = |p: &PathBuf| p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)));
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_image(p) && p.is_file()).collect();
+    v.sort();
+    v
+}
+
+/// Opens Explorer on `path`: a folder itself, or a file's folder with the file selected.
+fn reveal(path: &Path) {
+    let mut c = std::process::Command::new("explorer");
+    if path.is_dir() {
+        c.arg(path);
+    } else {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // explorer wants /select,"path" as one raw argument; Rust's quoting would wrap it all.
+            c.raw_arg(format!("/select,\"{}\"", path.display()));
+        }
+    }
+    let _ = c.spawn();
+}
+
 /// A batch convert running on a worker thread.
 struct Batch {
     total: usize,
@@ -940,7 +1067,7 @@ fn convert_one(src: &Path, dir: &Path, fmt: OutFmt, quality: u8, ico: &[u32], ma
     let img = decode_bytes(bytes, name, None)?.img;
     let (w, h) = img.dimensions();
     let (nw, nh) = fit_within(w, h, max);
-    let img = if (nw, nh) != (w, h) { img.resize_exact(nw, nh, FilterType::Lanczos3) } else { img };
+    let img = if (nw, nh) != (w, h) { resize_img(&img, nw, nh, FilterType::Lanczos3) } else { img };
     let out = encode(&img, fmt, quality, ico)?;
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "image".into());
     let path = unique_out(dir, &stem, fmt.ext(), |p| p.exists());
@@ -960,6 +1087,7 @@ struct Info {
     mime: String,
     file_size: Option<u64>,
     color: String,
+    /// The EXIF orientation the image was turned by when it was opened.
     orientation: Option<Orientation>,
     /// The original (decoded) size.
     orig: (u32, u32),
@@ -998,10 +1126,11 @@ enum Msg {
     Qr(Option<String>),
 }
 
-/// The texture of an image, scaled down past the GPU limit.
+/// The texture of an image, scaled down past the GPU limit (`thumbnail`: `resize` would need a
+/// float copy of gigabytes for the pictures that get here).
 fn display_image(img: &DynamicImage) -> egui::ColorImage {
     let (w, h) = img.dimensions();
-    let rgba = if w.max(h) > MAX_TEX { img.resize(MAX_TEX, MAX_TEX, FilterType::Triangle).to_rgba8() } else { img.to_rgba8() };
+    let rgba = if w.max(h) > MAX_TEX { img.thumbnail(MAX_TEX, MAX_TEX).to_rgba8() } else { img.to_rgba8() };
     egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
 }
 
@@ -1038,11 +1167,17 @@ fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<O
     if let Some(e) = too_big_to_decode(dec.dimensions(), dec.total_bytes()) {
         return Err(e);
     }
-    let meta = dec.exif_metadata().ok().flatten().map(|c| parse_exif(&c)).unwrap_or_default();
+    let meta = dec.exif_metadata().ok().flatten().map(|c| parse_exif(&c)).unwrap_or_default().into_iter().map(|(k, v)| (k, plain_date(v))).collect();
     let icc = dec.icc_profile().ok().flatten().map(|v| v.len());
     let orientation = dec.orientation().ok().filter(|o| *o != Orientation::NoTransforms);
     let ct = dec.color_type();
     let img = DynamicImage::from_decoder(dec).map_err(decode_error)?;
+    // Turned upright at once, as every viewer does: saved files carry no EXIF, so a phone photo
+    // converted as it is stored came out lying on its side.
+    let img = match orientation {
+        Some(o) => apply_op(&img, Op::Orient(o)),
+        None => img,
+    };
     let info = Info {
         name,
         path,
@@ -1155,6 +1290,8 @@ struct Doc {
     bytes: Option<Arc<Vec<u8>>>,
     edited: bool,
     tex: egui::TextureHandle,
+    /// The picture as opened, for "hold to see the original".
+    tex0: egui::TextureHandle,
     undo: Vec<Arc<DynamicImage>>,
     /// Steps taken back with undo (Ctrl+Y / Ctrl+Shift+Z brings them back); a new edit clears it.
     redo: Vec<Arc<DynamicImage>>,
@@ -1199,6 +1336,8 @@ pub struct State {
     keep: bool,
     hq: bool,
     crop: (u32, u32, u32, u32),
+    /// The ratio the crop keeps while it is drawn or resized; None: free.
+    crop_ratio: Option<(u32, u32)>,
     /// Dragging on the preview (Edit tab) draws the crop instead of panning; Shift does it too.
     crop_drag: bool,
     /// Where the crop drag started (screen position).
@@ -1224,6 +1363,8 @@ pub struct State {
     svg_h: u32,
     svg_keep: bool,
     svg_white: bool,
+    /// The source was typed in since it was last drawn: `svg_nat` may be another picture's size.
+    svg_changed: bool,
     // export size estimate: settings key and size
     estimate: Option<(u64, Result<u64, String>)>,
     // batch
@@ -1239,12 +1380,16 @@ pub struct State {
     adj_tex: Option<(usize, Adjust, egui::TextureHandle)>,
     /// The original is shown while the "compare" button is held.
     adj_peek: bool,
+    /// The picture as opened is shown while the toolbar's eye is held.
+    peek: bool,
     // favicon pack: the folder waiting for a yes, and the files there that would be replaced
     fav_confirm: Option<(PathBuf, Vec<String>)>,
     /// An image opened while the current one has unsaved edits: it waits for a yes.
     pending_open: Option<Box<Opened>>,
     /// The QR code found in the current image (Info tab): its text, or None when there is none.
     qr: Option<Option<String>>,
+    /// The last file, or folder of files, written on this page ("open containing folder").
+    last_saved: Option<PathBuf>,
     /// The export settings as last seen (JSON), and when they changed without being written yet:
     /// they are saved ~0.6 s after a change, not only when a file is saved.
     settings_seen: Option<String>,
@@ -1304,6 +1449,10 @@ impl Default for State {
             adj_proxy: None,
             adj_tex: None,
             adj_peek: false,
+            peek: false,
+            last_saved: None,
+            crop_ratio: None,
+            svg_changed: false,
             fav_confirm: None,
             pending_open: None,
             qr: None,
@@ -1408,6 +1557,25 @@ fn crop_dragged(edges: CropEdges, from: (u32, u32, u32, u32), dx: i64, dy: i64, 
     (x, y, cw, ch)
 }
 
+/// The crop `c` made `rw`:`rh` again after its `edges` moved: the sides that did not move stay
+/// where they are, and it is made smaller when the image (`w`×`h`) has no room for it.
+fn crop_with_ratio(edges: CropEdges, c: (u32, u32, u32, u32), (rw, rh): (u32, u32), w: u32, h: u32) -> (u32, u32, u32, u32) {
+    let (x, y, cw, ch) = c;
+    let k = rw.max(1) as f64 / rh.max(1) as f64;
+    let (wide, tall) = (edges.l || edges.r, edges.t || edges.b);
+    let want = match (wide, tall) {
+        (true, true) => (cw as f64).max(ch as f64 * k),
+        (true, false) => cw as f64,
+        _ => ch as f64 * k,
+    };
+    let max_w = if edges.l { x + cw } else { w.saturating_sub(x) }.max(1);
+    let max_h = if edges.t { y + ch } else { h.saturating_sub(y) }.max(1);
+    let nw = want.min(max_w as f64).min(max_h as f64 * k);
+    let nh = ((nw / k).round() as u32).clamp(1, max_h);
+    let nw = (nw.round() as u32).clamp(1, max_w);
+    (if edges.l { x + cw - nw } else { x }, if edges.t { y + ch - nh } else { y }, nw, nh)
+}
+
 /// The crop (image pixels) as drawn on an image shown at `img` with zoom `z`.
 fn crop_screen(c: (u32, u32, u32, u32), img: Rect, z: f32) -> Rect {
     Rect::from_min_size(img.min + Vec2::new(c.0 as f32 * z, c.1 as f32 * z), Vec2::new(c.2 as f32 * z, c.3 as f32 * z))
@@ -1432,7 +1600,9 @@ fn num(ui: &mut egui::Ui, label: &str, v: &mut u32, range: std::ops::RangeInclus
     } else {
         ui.label(label);
     }
-    ui.add_sized([72.0, CTRL_H], egui::DragValue::new(v).range(range).speed(1.0)).changed()
+    // Pairs (W and H, X and Y) share the panel's width.
+    let w = if label.len() == 1 { ((ui.max_rect().width() - 12.0 * 2.0 - ui.spacing().item_spacing.x * 3.0 - 1.0) / 2.0).floor().clamp(60.0, 124.0) } else { 72.0 };
+    ui.add_sized([w, CTRL_H], egui::DragValue::new(v).range(range).speed(1.0)).changed()
 }
 
 impl State {
@@ -1508,7 +1678,7 @@ impl State {
         if self.busy.is_some() {
             return;
         }
-        let mut d = rfd::FileDialog::new().set_title(t("Mở ảnh")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "svgz"]).add_filter(t("Tất cả file"), &["*"]);
+        let mut d = rfd::FileDialog::new().set_title(t("Mở ảnh")).add_filter(t("Ảnh"), &IMAGE_EXTS).add_filter(t("Tất cả file"), &["*"]);
         if let Some(dir) = self.doc.as_ref().and_then(|d| d.info.path.as_ref()).and_then(|p| p.parent()) {
             d = d.set_directory(dir);
         }
@@ -1526,6 +1696,12 @@ impl State {
         let Some(doc) = &self.doc else { return false };
         let img = doc.img.clone();
         self.spawn(ctx, t("Đang xử lý…"), move || {
+            if let Some(e) = match op {
+                Op::Resize(w, h, _) => too_big_to_make(w, h),
+                _ => None,
+            } {
+                return Msg::Edited(Err(e), true);
+            }
             let out = apply_op(&img, op);
             let color = display_image(&out);
             let proxy = adjust_proxy(&out);
@@ -1666,7 +1842,13 @@ impl State {
         let (w, h) = (self.svg_w, self.svg_h);
         let bg = self.svg_white.then_some([255, 255, 255, 255]);
         let size = data.len() as u64;
+        let refit = self.svg_changed && self.svg_keep && w > 0;
         self.spawn(ctx, t("Đang chuyển SVG…"), move || {
+            // Another SVG was typed over the last one: the height still has the old one's ratio.
+            let h = match refit.then(|| rasterise_svg(&data, 1, 1, None)) {
+                Some(Ok((_, (nw, nh)))) => resize_dims((nw.ceil() as u32).max(1), (nh.ceil() as u32).max(1), Resize::Width(w)).1,
+                _ => h,
+            };
             Msg::Opened(rasterise_svg(&data, w, h, bg).map(|(img, nat)| {
                 let mut o = from_pixels(img, "svg.png", "SVG");
                 o.info.file_size = Some(size);
@@ -1682,6 +1864,7 @@ impl State {
             self.rw = w;
             self.rh = h;
             self.crop = (0, 0, w, h);
+            self.crop_ratio = None;
         }
     }
 
@@ -1699,7 +1882,10 @@ impl State {
                 }
                 Msg::Opened(Ok(o)) => self.install(ctx, o),
                 Msg::Opened(Err(e)) => kit::toast(ctx, kit::Kind::Error, e),
-                Msg::Favicon(Ok((dir, n, bytes))) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {n} file favicon ({}) vào {}", human_size(bytes), dir.display()))),
+                Msg::Favicon(Ok((dir, n, bytes))) => {
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {n} file favicon ({}) vào {}", human_size(bytes), dir.display())));
+                    self.last_saved = Some(dir);
+                }
                 Msg::Favicon(Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
                 Msg::Edited(Ok((img, color, proxy)), push) => {
                     let Some(doc) = &mut self.doc else { continue };
@@ -1715,7 +1901,15 @@ impl State {
                     doc.edited = !Arc::ptr_eq(&doc.img, &doc.original);
                     doc.dirty = true;
                     self.qr = None;
-                    doc.tex.set(color, tex_opts());
+                    // Its key holds the image's address, which a freed image can hand on.
+                    self.estimate = None;
+                    if !doc.edited {
+                        doc.tex = doc.tex0.clone();
+                    } else if doc.tex.id() == doc.tex0.id() {
+                        doc.tex = ctx.load_texture("tb-image-edited", color, tex_opts());
+                    } else {
+                        doc.tex.set(color, tex_opts());
+                    }
                     self.uri.clear();
                     self.adj_proxy = Some((Arc::as_ptr(&doc.img) as usize, proxy));
                     self.adj_tex = None;
@@ -1733,6 +1927,7 @@ impl State {
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {name} ({})", human_size(n))));
+                    self.last_saved = Some(path);
                 }
                 Msg::Saved(Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
                 Msg::Uri(Ok(u)) => self.uri = u,
@@ -1768,11 +1963,12 @@ impl State {
             self.svg_text = text.clone();
             self.svg_nat = Some(*nat);
             (self.svg_w, self.svg_h) = o.img.dimensions();
+            self.svg_changed = false;
         }
         let tex = ctx.load_texture("tb-image", o.color, tex_opts());
         let img = Arc::new(o.img);
         self.adj_proxy = Some((Arc::as_ptr(&img) as usize, o.proxy));
-        self.doc = Some(Doc { original: img.clone(), img, info: o.info, bytes: o.bytes, edited: false, tex, undo: Vec::new(), redo: Vec::new(), dirty: false });
+        self.doc = Some(Doc { original: img.clone(), img, info: o.info, bytes: o.bytes, edited: false, tex0: tex.clone(), tex, undo: Vec::new(), redo: Vec::new(), dirty: false });
         self.zoom = None;
         self.pan = Vec2::ZERO;
         self.uri.clear();
@@ -1791,6 +1987,12 @@ impl State {
             let v: Vec<u32> = std::env::var("DEVSUITE_NATIVE_IMAGE_CROP").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
             if let [x, y, w, h] = v[..] {
                 self.crop = (x, y, w, h);
+            }
+            let path = self.doc.as_ref().and_then(|d| d.info.path.clone()).unwrap_or_default();
+            match std::env::var("DEVSUITE_NATIVE_IMAGE_SHOW").as_deref() {
+                Ok("overwrite") => self.confirm_over = Some(path),
+                Ok("favicon") => self.fav_confirm = Some((path.parent().map(Path::to_path_buf).unwrap_or_default(), favicon_names().into_iter().map(String::from).collect())),
+                _ => {}
             }
         }
     }
@@ -1858,10 +2060,24 @@ impl State {
     fn input(&mut self, ctx: &egui::Context) {
         let typing = ctx.egui_wants_keyboard_input();
         let (events, mut dropped) = ctx.input(|i| (i.events.clone(), i.raw.dropped_files.clone()));
-        if self.tab == Tab::Batch && !dropped.is_empty() {
-            // On the batch tab, dropped files join the list instead of opening.
-            let paths: Vec<PathBuf> = dropped.drain(..).map(|f| f.path().to_path_buf()).filter(|p| p.is_file()).collect();
-            self.add_batch_files(paths);
+        if !dropped.is_empty() && (self.tab == Tab::Batch || dropped.len() > 1 || dropped[0].path().is_dir()) {
+            // On the batch tab, dropped files join the list instead of opening. So do several files,
+            // or a folder, dropped anywhere: only one image can be open.
+            let mut paths = Vec::new();
+            for f in dropped.drain(..) {
+                let f = f.path();
+                if f.is_dir() {
+                    paths.extend(images_in(f));
+                } else if f.is_file() {
+                    paths.push(f.to_path_buf());
+                }
+            }
+            if paths.is_empty() {
+                kit::toast(ctx, kit::Kind::Info, t("Không có ảnh nào trong thư mục này"));
+            } else {
+                self.add_batch_files(paths);
+                self.tab = Tab::Batch;
+            }
         }
         if let Some(f) = dropped.into_iter().next() {
             let name = f.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1970,14 +2186,15 @@ impl State {
     /// Pasted text: a data URI, SVG markup or a path to an image.
     fn paste_text(&mut self, ctx: &egui::Context, s: String) {
         let s = s.trim().trim_matches('"').to_string();
-        if s.starts_with("data:") {
-            self.decode_uri(ctx, s);
-        } else if s.starts_with("<svg") || (s.starts_with("<?xml") && s.contains("<svg")) {
+        // SVG first: its own text may hold a data URI (an embedded picture).
+        if looks_like_svg(s.as_bytes(), "") || (s.starts_with("<?xml") && s.contains("<svg")) {
             self.svg_text = s;
             self.tab = Tab::Svg;
             self.svg_w = 0;
             self.svg_h = 0;
             self.render_svg(ctx);
+        } else if uri_inside(&s).starts_with("data:") {
+            self.decode_uri(ctx, s);
         } else if !s.contains('\n') && Path::new(&s).is_file() {
             self.open_path(ctx, PathBuf::from(s));
         }
@@ -2050,12 +2267,17 @@ impl State {
 
     /// Screenshot runs: DEVSUITE_NATIVE_IMAGE_OPEN opens a file and DEVSUITE_NATIVE_IMAGE_TAB
     /// (1 … 6, as Alt+1 … Alt+6) picks the tab, so the page can be seen with an image on it.
+    /// DEVSUITE_NATIVE_IMAGE_BATCH (a folder) fills the batch list; DEVSUITE_NATIVE_IMAGE_SHOW opens
+    /// a question ("overwrite", "favicon").
     fn shot_content(&mut self, ctx: &egui::Context) {
         if let Some(i) = std::env::var("DEVSUITE_NATIVE_IMAGE_TAB").ok().and_then(|s| s.parse::<usize>().ok()) {
             self.tab = TAB_ORDER[i.clamp(1, TAB_ORDER.len()) - 1];
         }
         if let Some(path) = std::env::var_os("DEVSUITE_NATIVE_IMAGE_OPEN") {
             self.open_path(ctx, PathBuf::from(path));
+        }
+        if let Some(dir) = std::env::var_os("DEVSUITE_NATIVE_IMAGE_BATCH") {
+            self.add_batch_files(images_in(Path::new(&dir)));
         }
     }
 
@@ -2073,10 +2295,12 @@ impl State {
         let idle = self.busy.is_none();
         // In a narrow pane Save and Fit are icons (their words are in the tooltips): one row.
         let words = ui.available_width() >= 740.0;
+        // Where the row wraps, a separator could be left alone at the end of a line.
+        let seps = ui.available_width() >= 540.0;
         ui.spacing_mut().interact_size.y = CTRL_H;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(if words { 6.0 } else { 5.0 }, 6.0);
-            if kit::btn(ui, p, "folder", t("Mở ảnh…")).on_hover_text(t("Mở ảnh (Ctrl+O) — hoặc dán (Ctrl+V), kéo thả file")).clicked() {
+            if kit::btn(ui, p, "folder", if words { t("Mở ảnh…") } else { t("Mở") }).on_hover_text(t("Mở ảnh (Ctrl+O) — hoặc dán (Ctrl+V), kéo thả file")).clicked() {
                 self.open_dialog(&ctx);
             }
             // `add_enabled`, not `add_enabled_ui`: buttons in a nested ui wrap inside it, into a
@@ -2088,20 +2312,26 @@ impl State {
             if tool(ui, has && idle, "copy", "", t("Sao chép ảnh vào clipboard (Ctrl+Shift+C)")) {
                 self.copy_image(&ctx);
             }
-            kit::tb_sep(ui, p);
+            if seps {
+                kit::tb_sep(ui, p);
+            }
             let can_undo = self.doc.as_ref().is_some_and(|d| !d.undo.is_empty());
-            if tool(ui, can_undo && idle, "history", "", t("Hoàn tác (Ctrl+Z)")) {
+            if turn_btn(ui, p, can_undo && idle, false, t("Hoàn tác (Ctrl+Z)")) {
                 self.undo(&ctx);
             }
             let can_redo = self.doc.as_ref().is_some_and(|d| !d.redo.is_empty());
-            if tool(ui, can_redo && idle, "arrow-right", "", t("Làm lại (Ctrl+Y hoặc Ctrl+Shift+Z)")) {
+            if turn_btn(ui, p, can_redo && idle, true, t("Làm lại (Ctrl+Y hoặc Ctrl+Shift+Z)")) {
                 self.redo(&ctx);
             }
             let edited = self.doc.as_ref().is_some_and(|d| d.edited);
             if tool(ui, edited && idle, "refresh", "", t("Khôi phục ảnh gốc")) {
                 self.revert(&ctx);
             }
-            kit::tb_sep(ui, p);
+            let eye = ui.add_enabled(edited, |ui: &mut egui::Ui| kit::btn(ui, p, "eye", "")).on_hover_text(t("Giữ chuột để xem ảnh lúc mới mở")).on_disabled_hover_text(t("Giữ chuột để xem ảnh lúc mới mở"));
+            self.peek = edited && eye.is_pointer_button_down_on();
+            if seps {
+                kit::tb_sep(ui, p);
+            }
             if tool(ui, has, "minus", "", t("Thu nhỏ (−)")) {
                 self.zoom_by(0.8, None);
             }
@@ -2121,9 +2351,17 @@ impl State {
                 self.zoom = None;
                 self.pan = Vec2::ZERO;
             }
-            kit::tb_sep(ui, p);
+            if seps {
+                kit::tb_sep(ui, p);
+            }
             let picking = self.picking;
-            if ui.add_enabled(has, |ui: &mut egui::Ui| kit::icon_btn_on(ui, p, "droplet", t("Chọn màu: bấm vào ảnh để sao chép mã hex"), picking)).clicked() {
+            let tip = t("Chọn màu: bấm vào ảnh để sao chép mã hex");
+            let r = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "droplet", "")).on_hover_text(tip).on_disabled_hover_text(tip);
+            if picking && has {
+                ui.painter().rect(r.rect, 7.0, kit::accent_bg(p), Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                crate::icons::paint(ui, Rect::from_center_size(r.rect.center(), Vec2::splat(15.0)), "droplet", 15.0, p.accent);
+            }
+            if r.clicked() {
                 self.picking = !self.picking;
             }
             // The page's keyboard shortcuts.
@@ -2151,7 +2389,7 @@ impl State {
         let full = ui.available_rect_before_wrap();
         let area = Rect::from_min_max(full.min, Pos2::new(full.right(), full.bottom() - 26.0));
         self.view = area;
-        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let hovering = ctx.input(|i| i.raw.hovered_files.len());
         let Some((doc_img, tex_id)) = self.doc.as_ref().map(|d| (d.img.clone(), d.tex.id())) else {
             ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
                 if let Some(b) = &self.busy {
@@ -2185,15 +2423,15 @@ impl State {
                     }
                 }
             });
-            if hovering_files {
-                drop_overlay(ui, p, full, self.tab == Tab::Batch);
+            if hovering > 0 {
+                drop_overlay(ui, p, full, self.tab == Tab::Batch || hovering > 1);
             }
             return;
         };
         let (w, h) = doc_img.dimensions();
         let resp = ui.interact(area, ui.scope_id().with("tb-image-view"), Sense::click_and_drag());
         let painter = ui.painter_at(area);
-        painter.rect_filled(area, 8.0, if p.dark { p.bg } else { p.bg2 });
+        painter.rect_filled(area, 8.0, p.bg2);
         // Zoom with the wheel about the pointer, pan by dragging.
         if resp.hovered() {
             let (scroll, zd, hp) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta(), i.pointer.hover_pos()));
@@ -2215,6 +2453,9 @@ impl State {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let d = (pos - at) / self.cur_zoom();
                     self.crop = crop_dragged(edges, from, d.x.round() as i64, d.y.round() as i64, w, h);
+                    if let Some(k) = self.crop_ratio.filter(|_| edges != CropEdges::default()) {
+                        self.crop = crop_with_ratio(edges, self.crop, k, w, h);
+                    }
                 }
             } else {
                 self.crop_grab = None;
@@ -2242,8 +2483,18 @@ impl State {
             .flatten();
         painter.image(adjusted.unwrap_or(tex_id), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         painter.rect_stroke(img_rect, 0.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
-        if self.tab == Tab::Edit && !self.adj.is_identity() {
-            let text = if adjusted.is_some() { t("Xem trước — chưa áp dụng") } else { t("Ảnh gốc") };
+        // "Hold to see the original": in the same place, or fitted when the edits changed its size.
+        let original = self.doc.as_ref().filter(|_| self.peek).map(|d| (d.tex0.id(), d.original.dimensions()));
+        if let Some((id, (ow, oh))) = original {
+            let size = Vec2::new(ow as f32, oh as f32);
+            let r = if (ow, oh) == (w, h) { img_rect } else { Rect::from_center_size(area.center(), size * fit_zoom(size, area.size())) };
+            painter.rect_filled(area, 8.0, p.bg2);
+            painter.image(checker, r, Rect::from_min_max(Pos2::ZERO, Pos2::new(r.width() / cell, r.height() / cell)), Color32::WHITE);
+            painter.image(id, r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            painter.rect_stroke(r, 0.0, Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+        }
+        if original.is_some() || (self.tab == Tab::Edit && !self.adj.is_identity()) {
+            let text = if adjusted.is_some() && original.is_none() { t("Xem trước — chưa áp dụng") } else { t("Ảnh gốc") };
             let font = egui::FontId::proportional(11.5);
             let galley = painter.layout_no_wrap(text.to_string(), font, Color32::WHITE);
             let r = Rect::from_min_size(area.min + Vec2::new(10.0, 10.0), galley.size() + Vec2::new(16.0, 8.0));
@@ -2256,15 +2507,16 @@ impl State {
         }
         if let Some(a) = self.crop_anchor {
             if resp.dragged_by(egui::PointerButton::Primary) {
-                if let Some(c) = resp.interact_pointer_pos().and_then(|b| crop_between(a, b, img_rect, w, h)) {
-                    self.crop = c;
+                if let Some((b, c)) = resp.interact_pointer_pos().and_then(|b| Some((b, crop_between(a, b, img_rect, w, h)?))) {
+                    let edges = CropEdges { l: b.x < a.x, r: b.x >= a.x, t: b.y < a.y, b: b.y >= a.y };
+                    self.crop = self.crop_ratio.map_or(c, |k| crop_with_ratio(edges, c, k, w, h));
                 }
             } else {
                 self.crop_anchor = None;
             }
         }
         // The crop rectangle, while the Edit tab is open.
-        if self.tab == Tab::Edit {
+        if self.tab == Tab::Edit && original.is_none() {
             if let Some(c) = self.crop_of(w, h) {
                 let r = crop_screen(c, img_rect, z);
                 let shade = Color32::from_black_alpha(110);
@@ -2313,8 +2565,8 @@ impl State {
                 self.swatches.truncate(12);
             }
         }
-        if hovering_files {
-            drop_overlay(ui, p, area, self.tab == Tab::Batch);
+        if hovering > 0 {
+            drop_overlay(ui, p, area, self.tab == Tab::Batch || hovering > 1);
         }
         // Status line.
         let status = Rect::from_min_max(Pos2::new(full.left(), area.bottom()), full.max);
@@ -2400,10 +2652,12 @@ impl State {
         let (w, h) = doc.img.dimensions();
         let alpha = doc.img.color().has_alpha();
         let edited = doc.edited;
-        let mut apply_orient = None;
-        // What the label column leaves for a value.
-        let val_w = (ui.available_width() - 98.0).max(80.0);
-        egui::Grid::new("tb-image-info").num_columns(2).min_row_height(20.0).spacing([12.0, 8.0]).show(ui, |ui| {
+        // One label column for both lists; a value gets the rest.
+        let fixed = [t("Tên"), t("Định dạng"), t("Kích thước"), t("Hiện tại"), t("Dung lượng"), t("Kiểu màu"), t("Trong suốt"), t("Hồ sơ màu"), t("Hướng EXIF")];
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let label_w = fixed.into_iter().chain(info.meta.iter().map(|m| m.0)).map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), body.clone(), p.fg).size().x)).fold(0.0, f32::max).ceil();
+        let val_w = (ui.available_width() - label_w - 14.0).max(80.0);
+        egui::Grid::new("tb-image-info").num_columns(2).min_col_width(label_w).min_row_height(20.0).spacing([12.0, 8.0]).show(ui, |ui| {
             let row = |ui: &mut egui::Ui, k: &str, v: String| {
                 ui.label(RichText::new(k).color(p.fg2));
                 // A long file name is cut to the panel, in full on hover.
@@ -2420,7 +2674,7 @@ impl State {
             if edited || (w, h) != info.orig {
                 row(ui, t("Hiện tại"), format!("{w} × {h} px"));
             }
-            row(ui, t("Dung lượng"), info.file_size.map_or_else(|| "—".into(), |n| format!("{} ({n} B)", human_size(n))));
+            row(ui, t("Dung lượng"), info.file_size.map_or_else(|| "—".into(), |n| if n < 1024 { human_size(n) } else { format!("{} ({n} B)", human_size(n)) }));
             row(ui, t("Kiểu màu"), info.color.clone());
             row(ui, t("Trong suốt"), if alpha { t("Có kênh alpha").into() } else { t("Không").into() });
             if info.gif {
@@ -2430,12 +2684,7 @@ impl State {
             ui.label(RichText::new(t("Hướng EXIF")).color(p.fg2));
             match info.orientation {
                 Some(o) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(orientation_label(o));
-                        if ui.small_button(t("Áp dụng")).on_hover_text(t("Xoay / lật điểm ảnh theo thẻ EXIF")).clicked() {
-                            apply_orient = Some(o);
-                        }
-                    });
+                    ui.label(RichText::new(orientation_label(o)).color(p.fg)).on_hover_text(t("Ảnh đã được xoay / lật theo thẻ EXIF khi mở"));
                 }
                 None => {
                     ui.label(RichText::new(t("Không có")).color(p.fg3));
@@ -2460,7 +2709,7 @@ impl State {
         if info.meta.is_empty() {
             note(ui, p, t("Ảnh không có EXIF (máy ảnh, ngày chụp, GPS…)."));
         } else {
-            egui::Grid::new("tb-image-exif").num_columns(2).min_row_height(20.0).spacing([12.0, 6.0]).show(ui, |ui| {
+            egui::Grid::new("tb-image-exif").num_columns(2).min_col_width(label_w).min_row_height(20.0).spacing([12.0, 6.0]).show(ui, |ui| {
                 for (k, v) in &info.meta {
                     ui.label(RichText::new(*k).color(p.fg2));
                     // A grid cell never wraps: a long value (a lens name) ran past the panel.
@@ -2485,14 +2734,6 @@ impl State {
                 note(ui, p, t("Ảnh có toạ độ GPS. Ảnh lưu lại bằng công cụ này không giữ EXIF."));
             } else {
                 note(ui, p, t("Ảnh lưu lại bằng công cụ này không giữ EXIF."));
-            }
-        }
-        if let Some(o) = apply_orient {
-            // The tag is cleared only when the turn really started (not when busy).
-            if self.edit(&ctx, Op::Orient(o)) {
-                if let Some(d) = &mut self.doc {
-                    d.info.orientation = None;
-                }
             }
         }
         self.qr_section(ui, p);
@@ -2558,10 +2799,32 @@ impl State {
         if !self.need_doc(ui, p) {
             return;
         }
-        let ctx = ui.ctx().clone();
-        let (w, h) = self.doc.as_ref().unwrap().img.dimensions();
-        let idle = self.busy.is_none();
+        if ui.available_width() >= 540.0 {
+            // A short, wide panel (narrow window): two columns, so the crop is not scrolled away.
+            ui.columns(2, |c| {
+                self.resize_section(&mut c[0], p);
+                c[0].add_space(8.0);
+                self.turn_section(&mut c[0], p);
+                self.crop_section(&mut c[1], p);
+            });
+        } else {
+            self.resize_section(ui, p);
+            ui.add_space(8.0);
+            ui.separator();
+            self.crop_section(ui, p);
+            ui.add_space(8.0);
+            ui.separator();
+            self.turn_section(ui, p);
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        self.adjust_section(ui, p);
+    }
 
+    fn resize_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some((w, h)) = self.doc.as_ref().map(|d| d.img.dimensions()) else { return };
+        let ctx = ui.ctx().clone();
+        let idle = self.busy.is_none();
         heading(ui, p, t("Đổi kích thước"));
         ui.horizontal_wrapped(|ui| {
             if num(ui, "W", &mut self.rw, 1..=MAX_DIM) && self.keep {
@@ -2601,9 +2864,12 @@ impl State {
         if ui.add_enabled(idle && changed, kit::primary(tf(format!("Đổi thành {} × {}", self.rw, self.rh)), p).min_size(Vec2::new(0.0, CTRL_H))).on_disabled_hover_text(if idle { t("Nhập kích thước khác với ảnh hiện tại") } else { t("Đang bận — đợi việc hiện tại xong") }).clicked() {
             self.edit(&ctx, Op::Resize(self.rw, self.rh, self.hq));
         }
+    }
 
-        ui.add_space(8.0);
-        ui.separator();
+    fn crop_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some((w, h)) = self.doc.as_ref().map(|d| d.img.dimensions()) else { return };
+        let ctx = ui.ctx().clone();
+        let idle = self.busy.is_none();
         heading(ui, p, t("Cắt ảnh"));
         let was = self.crop_drag;
         kit::seg(ui, p, &mut self.crop_drag, &[(false, t("Kéo để dời ảnh")), (true, t("Kéo để chọn vùng"))]);
@@ -2618,23 +2884,35 @@ impl State {
             num(ui, "X", &mut x, 0..=w - 1);
             num(ui, "Y", &mut y, 0..=h - 1);
         });
+        // Moved against the right or bottom side the crop shrinks, and keeps its ratio.
+        let cut = cw > w - x || ch > h - y;
         cw = cw.clamp(1, w - x);
         ch = ch.clamp(1, h - y);
         ui.horizontal_wrapped(|ui| {
-            num(ui, "W", &mut cw, 1..=w - x);
-            num(ui, "H", &mut ch, 1..=h - y);
+            let wide = num(ui, "W", &mut cw, 1..=w - x);
+            let tall = num(ui, "H", &mut ch, 1..=h - y);
+            if let Some(k) = self.crop_ratio.filter(|_| wide || tall || cut) {
+                (x, y, cw, ch) = crop_with_ratio(CropEdges { r: !tall, b: tall, ..Default::default() }, (x, y, cw, ch), k, w, h);
+            }
         });
         self.crop = (x, y, cw, ch);
         ui.horizontal_wrapped(|ui| {
             if kit::btn(ui, p, "", t("Toàn ảnh")).clicked() {
+                self.crop_ratio = None;
                 self.crop = (0, 0, w, h);
             }
             if kit::btn(ui, p, "", t("Vuông ở giữa")).on_hover_text(t("Ô vuông lớn nhất ở giữa ảnh")).clicked() {
+                self.crop_ratio = Some((1, 1));
                 self.crop = center_crop(w, h, 1, 1);
             }
-            egui::ComboBox::from_id_salt("tb-image-crop-ratio").selected_text(t("Tỉ lệ…")).width(70.0).show_ui(ui, |ui| {
+            let shown = self.crop_ratio.map_or_else(|| t("Tỉ lệ…").to_string(), |(a, b)| format!("{a}:{b}"));
+            egui::ComboBox::from_id_salt("tb-image-crop-ratio").selected_text(shown).width(70.0).show_ui(ui, |ui| {
+                if ui.selectable_label(self.crop_ratio.is_none(), t("Tự do")).on_hover_text(t("Kéo cạnh nào đổi cạnh đó")).clicked() {
+                    self.crop_ratio = None;
+                }
                 for (rw, rh) in CROP_RATIOS {
-                    if ui.selectable_label(false, format!("{rw}:{rh}")).on_hover_text(t("Vùng lớn nhất theo tỉ lệ này, ở giữa ảnh")).clicked() {
+                    if ui.selectable_label(self.crop_ratio == Some((rw, rh)), format!("{rw}:{rh}")).on_hover_text(t("Vùng lớn nhất theo tỉ lệ này; kéo cạnh vẫn giữ tỉ lệ")).clicked() {
+                        self.crop_ratio = Some((rw, rh));
                         self.crop = center_crop(w, h, rw, rh);
                     }
                 }
@@ -2646,10 +2924,13 @@ impl State {
             let (x, y, cw, ch) = self.crop;
             self.edit(&ctx, Op::Crop(x, y, cw, ch));
         }
+        ui.add_space(2.0);
         note(ui, p, t("Kéo trong vùng để dời, kéo cạnh hoặc góc để đổi cỡ; Shift + kéo để vẽ vùng mới. Enter để cắt, Esc để bỏ vùng."));
+    }
 
-        ui.add_space(8.0);
-        ui.separator();
+    fn turn_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let idle = self.busy.is_none();
         heading(ui, p, t("Xoay và lật"));
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -2662,12 +2943,14 @@ impl State {
                 }
             });
         });
+    }
 
-        ui.add_space(8.0);
-        ui.separator();
+    fn adjust_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let idle = self.busy.is_none();
         heading(ui, p, t("Điều chỉnh màu"));
         let mut a = self.adj;
-        ui.spacing_mut().slider_width = (ui.available_width() - 165.0).clamp(100.0, 220.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 145.0).clamp(100.0, 220.0);
         egui::Grid::new("tb-image-adjust").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             let gray = a.gray;
             for (label, v, on) in [(t("Độ sáng"), &mut a.brightness, true), (t("Tương phản"), &mut a.contrast, true), (t("Bão hoà"), &mut a.saturation, !gray)] {
@@ -2701,6 +2984,7 @@ impl State {
             let peek = ui.add_enabled(has_adj, |ui: &mut egui::Ui| kit::btn(ui, p, "eye", t("Giữ để xem gốc"))).on_hover_text(t("Giữ chuột trên nút để so với ảnh gốc"));
             self.adj_peek = peek.is_pointer_button_down_on();
         });
+        ui.add_space(2.0);
         note(ui, p, t("Xem trước trên bản thu nhỏ; chỉ khi bấm Áp dụng ảnh mới bị sửa."));
     }
 
@@ -2730,6 +3014,20 @@ impl State {
         if !self.need_doc(ui, p) {
             return;
         }
+        if ui.available_width() >= 540.0 {
+            ui.columns(2, |c| {
+                self.export_section(&mut c[0], p);
+                self.favicon_section(&mut c[1], p);
+            });
+        } else {
+            self.export_section(ui, p);
+            ui.add_space(8.0);
+            ui.separator();
+            self.favicon_section(ui, p);
+        }
+    }
+
+    fn export_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         heading(ui, p, t("Định dạng"));
         let mut fmt = self.fmt;
@@ -2809,13 +3107,16 @@ impl State {
                 self.copy_image(&ctx);
             }
         });
+        ui.add_space(2.0);
         note(ui, p, tf(format!("Tên gợi ý: {}", self.default_name(self.fmt.ext()))).as_str());
         if self.doc.as_ref().is_some_and(|d| d.info.path.is_some()) {
             note(ui, p, t("File gốc không bị ghi đè nếu bạn chưa xác nhận."));
         }
+        self.saved_row(ui, p);
+    }
 
-        ui.add_space(8.0);
-        ui.separator();
+    fn favicon_section(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
         heading(ui, p, t("Bộ favicon cho web"));
         note(ui, p, t("favicon.ico (16, 32, 48), PNG 16 và 32, apple-touch-icon 180, Android 192 và 512, site.webmanifest."));
         if let Some(d) = &self.doc {
@@ -2829,12 +3130,27 @@ impl State {
         }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(self.busy.is_none(), kit::primary(t("Lưu bộ favicon…"), p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Chọn thư mục; nếu đã có file cùng tên sẽ hỏi trước khi thay")).clicked() {
+            if ui.add_enabled(self.busy.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, "download", t("Lưu bộ favicon…"))).on_hover_text(t("Chọn thư mục; nếu đã có file cùng tên sẽ hỏi trước khi thay")).clicked() {
                 self.favicon_dialog(&ctx);
             }
             if kit::btn(ui, p, "copy", t("Thẻ HTML")).on_hover_text(t("Sao chép các thẻ <link> để dán vào <head>")).clicked() {
                 ctx.copy_text(FAVICON_HTML.to_string());
                 kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép thẻ HTML"));
+            }
+        });
+    }
+
+    /// The last file or folder written, with a button that shows it in Explorer.
+    fn saved_row(&self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(path) = &self.last_saved else { return };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            crate::icons::show(ui, "ok", 14.0, kit::ok_text(p));
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+            let w = ui.available_width() - 40.0;
+            ui.label(RichText::new(kit::elide(ui, &name, w, 12.0)).size(12.0).color(p.fg2)).on_hover_text(path.display().to_string());
+            if kit::icon_btn(ui, p, "folder", t("Mở thư mục chứa")).clicked() {
+                reveal(path);
             }
         });
     }
@@ -2952,11 +3268,12 @@ impl State {
                 let text = self.uri_in.clone();
                 self.decode_uri(&ctx, text);
             }
-            if !self.uri_in.is_empty() && kit::btn(ui, p, "close", t("Xoá")).clicked() {
+            if !self.uri_in.is_empty() && kit::btn(ui, p, "close", t("Xoá hết")).clicked() {
                 self.uri_in.clear();
             }
         });
-        note(ui, p, t("Nhận data URI, base64 thuần, hoặc url(\"…\") của CSS."));
+        ui.add_space(2.0);
+        note(ui, p, t("Nhận data URI, base64 thuần, url(\"…\") của CSS hoặc thẻ <img>."));
     }
 
     fn svg_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2970,14 +3287,16 @@ impl State {
                     self.open_path(&ctx, path);
                 }
             }
-            if !self.svg_text.is_empty() && kit::btn(ui, p, "close", t("Xoá")).clicked() {
+            if !self.svg_text.is_empty() && kit::btn(ui, p, "close", t("Xoá hết")).clicked() {
                 self.svg_text.clear();
                 self.svg_nat = None;
             }
         });
         ui.add_space(4.0);
         egui::ScrollArea::vertical().id_salt("tb-image-svg-src").max_height(180.0).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut self.svg_text).font(egui::TextStyle::Monospace).desired_rows(7).desired_width(f32::INFINITY).hint_text("<svg xmlns=\"http://www.w3.org/2000/svg\" …>"));
+            if ui.add(egui::TextEdit::multiline(&mut self.svg_text).font(egui::TextStyle::Monospace).desired_rows(7).desired_width(f32::INFINITY).hint_text("<svg xmlns=\"http://www.w3.org/2000/svg\" …>")).changed() {
+                self.svg_changed = true;
+            }
         });
         ui.add_space(6.0);
         if let Some((nw, nh)) = self.svg_nat {
@@ -3025,12 +3344,14 @@ impl State {
                 }
             });
         });
+        ui.add_space(2.0);
         note(ui, p, t("Để 0 để dùng kích thước gốc của SVG."));
         ui.add_space(4.0);
         let ok = self.busy.is_none() && !self.svg_text.trim().is_empty();
         if ui.add_enabled(ok, kit::primary(t("Chuyển thành ảnh"), p).min_size(Vec2::new(0.0, CTRL_H))).clicked() {
             self.render_svg(&ctx);
         }
+        ui.add_space(2.0);
         note(ui, p, t("Kết quả hiện ở khung xem; lưu PNG ở tab Xuất."));
     }
 
@@ -3077,6 +3398,9 @@ impl State {
                     kit::toast(ctx, kit::Kind::Ok, head);
                 } else {
                     kit::toast(ctx, kit::Kind::Error, tf(format!("{head} · {} lỗi: {}", errors.len(), errors[0])));
+                }
+                if n > 0 {
+                    self.last_saved = Some(dir);
                 }
                 // Every failure stays listed on the batch tab (a toast shows only the first).
                 self.batch_errors = errors;
@@ -3137,7 +3461,7 @@ impl State {
         ui.add_enabled_ui(!running, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if kit::btn(ui, p, "folder", t("Thêm ảnh…")).on_hover_text(t("Chọn nhiều ảnh, hoặc kéo thả file vào đây")).clicked() {
-                    if let Some(paths) = rfd::FileDialog::new().set_title(t("Chọn ảnh")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"]).pick_files() {
+                    if let Some(paths) = rfd::FileDialog::new().set_title(t("Chọn ảnh")).add_filter(t("Ảnh"), &IMAGE_EXTS).pick_files() {
                         self.add_batch_files(paths);
                     }
                 }
@@ -3208,6 +3532,7 @@ impl State {
                     }
                 }
             });
+            ui.add_space(2.0);
             note(ui, p, t("0 = giữ kích thước; ảnh nhỏ hơn không bị phóng to. Trùng tên thì thêm số, không ghi đè."));
         });
         ui.add_space(6.0);
@@ -3236,6 +3561,7 @@ impl State {
                 if ui.add_enabled(ok, kit::primary(label, p).min_size(Vec2::new(0.0, CTRL_H))).on_hover_text(t("Chọn thư mục đích rồi bắt đầu")).on_disabled_hover_text(why).clicked() {
                     self.start_batch(&ctx);
                 }
+                self.saved_row(ui, p);
             }
         }
         if self.batch.is_none() && !self.batch_errors.is_empty() {
@@ -3261,6 +3587,7 @@ impl State {
 
     fn overwrite_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(path) = self.confirm_over.clone() else { return };
+        let (gif, exif) = self.doc.as_ref().map_or((false, false), |d| (d.info.gif, !d.info.meta.is_empty()));
         let mut answer = None;
         egui::Modal::new(egui::Id::NULL.with("tb-image-overwrite"))
             .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
@@ -3271,6 +3598,13 @@ impl State {
                 ui.label(RichText::new(path.display().to_string()).size(12.0).color(p.fg2));
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("Ảnh gốc sẽ bị thay bằng ảnh đã sửa. Không thể hoàn tác.")).color(p.fg2));
+                // What the original has and the new file will not.
+                if gif {
+                    ui.label(RichText::new(t("Nếu GIF gốc là ảnh động, chỉ khung hình đầu được giữ.")).color(p.fg2));
+                }
+                if exif {
+                    ui.label(RichText::new(t("Ảnh lưu lại bằng công cụ này không giữ EXIF.")).color(p.fg2));
+                }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if kit::danger_btn(ui, p, "save", t("Ghi đè")).clicked() {
@@ -3350,7 +3684,9 @@ fn icon_tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T,
         let on = sel == Some(i);
         let fg = if on { p.accent } else { kit::mix(p.fg2, p.fg, hv) };
         if words {
-            let x0 = r.center().x - (21.0 + widths[i]) / 2.0;
+            // In two rows the icons of a column stand under each other.
+            let widest = widths.iter().skip(i % per_row).step_by(per_row).copied().fold(0.0, f32::max);
+            let x0 = r.center().x - (21.0 + widest) / 2.0;
             crate::icons::paint(ui, Rect::from_center_size(Pos2::new(x0 + 7.5, r.center().y), Vec2::splat(15.0)), icon, 15.0, fg);
             ui.painter().text(Pos2::new(x0 + 21.0, r.center().y), egui::Align2::LEFT_CENTER, *label, font.clone(), fg);
         } else {
@@ -3364,6 +3700,29 @@ fn icon_tabs<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, value: &mut T,
         }
     }
     words
+}
+
+/// Undo and redo as a matching pair of curved arrows (the icon set has none).
+fn turn_btn(ui: &mut egui::Ui, p: &Palette, on: bool, redo: bool, tip: &str) -> bool {
+    let r = ui.add_enabled(on, |ui: &mut egui::Ui| kit::btn(ui, p, "", "")).on_hover_text(tip).on_disabled_hover_text(tip);
+    let fg = if !on {
+        kit::disabled_fg(p)
+    } else if r.hovered() {
+        p.accent
+    } else {
+        p.fg2
+    };
+    let at = |x: f32, y: f32| r.rect.center() + Vec2::new(if redo { 12.0 - x } else { x - 12.0 }, y - 12.0) * (15.0 / 24.0);
+    let mut line = vec![at(4.0, 9.0), at(14.5, 9.0)];
+    line.extend((1..=10).map(|i| {
+        let a = std::f32::consts::PI * i as f32 / 10.0;
+        at(14.5 + 5.5 * a.sin(), 14.5 - 5.5 * a.cos())
+    }));
+    line.push(at(11.0, 20.0));
+    let stroke = Stroke::new(1.3, fg);
+    ui.painter().line(line, stroke);
+    ui.painter().line(vec![at(9.0, 4.0), at(4.0, 9.0), at(9.0, 14.0)], stroke);
+    r.clicked()
 }
 
 /// What a drop does: on the batch tab the files join the list, elsewhere the first one opens.
@@ -3995,5 +4354,82 @@ mod pass10_tests {
         assert_eq!(&*uri_bytes(svg, "image/svg+xml"), &svg[..]);
         // The SVGZ itself opens.
         assert_eq!(rasterise_svg(&gz, 0, 0, None).unwrap().0.dimensions(), (4, 2));
+    }
+
+    #[test]
+    fn svg_text_uris_and_uris_inside_code() {
+        let svg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E";
+        let want = b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+        assert_eq!(parse_data_uri(svg).unwrap(), (Some("image/svg+xml".to_string()), want.clone()));
+        assert_eq!(parse_data_uri(&format!("background: url(\"{svg}\") no-repeat;")).unwrap().1, want);
+        assert_eq!(parse_data_uri("<img alt=\"\" src=\"data:image/png;base64,QUJD\">").unwrap(), (Some("image/png".to_string()), b"ABC".to_vec()));
+        assert_eq!(parse_data_uri("url(data:image/png;base64,QUJD)").unwrap().1, b"ABC".to_vec());
+        assert_eq!(uri_inside("ảnh data: không phải"), "ảnh data: không phải");
+        assert_eq!(percent_decode("100%é%4"), "100%é%4".as_bytes().to_vec());
+    }
+
+    #[test]
+    fn resizing_keeps_hidden_colours_out_of_the_edges() {
+        // Left half opaque red, right half transparent black.
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_fn(8, 8, |x, _| if x < 4 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 0, 0]) }));
+        let out = resize_img(&img, 3, 3, FilterType::Triangle).to_rgba8();
+        assert!(out.pixels().any(|c| c[3] > 0 && c[3] < 255), "the edge is half transparent");
+        for c in out.pixels().filter(|c| c[3] > 8) {
+            assert!(c[0] >= 250 && c[1] == 0 && c[2] == 0, "{c:?}");
+        }
+        assert_eq!(resize_img(&img, 3, 3, FilterType::Triangle).color(), image::ColorType::Rgba8);
+    }
+
+    #[test]
+    fn pictures_too_big_to_make_are_refused() {
+        // 512 MB is 134,217,728 pixels of 4 bytes: 16384 × 8192 exactly.
+        assert!(too_big_to_make(16384, 8192).is_none());
+        assert!(too_big_to_make(16384, 8193).is_some());
+        assert!(too_big_to_make(u32::MAX, u32::MAX).is_some());
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>";
+        assert!(rasterise_svg(svg, MAX_DIM, MAX_DIM, None).is_err());
+    }
+
+    #[test]
+    fn a_locked_crop_keeps_its_ratio() {
+        let e = |l, t, r, b| CropEdges { l, t, r, b };
+        // The right edge leads the height; the left side stays.
+        assert_eq!(crop_with_ratio(e(false, false, true, false), (10, 10, 80, 5), (16, 9), 200, 200), (10, 10, 80, 45));
+        // The bottom edge leads the width.
+        assert_eq!(crop_with_ratio(e(false, false, false, true), (0, 0, 7, 90), (16, 9), 200, 200), (0, 0, 160, 90));
+        // The left top corner: the right bottom corner (100, 100) stays.
+        assert_eq!(crop_with_ratio(e(true, true, false, false), (60, 80, 40, 20), (1, 1), 200, 200), (60, 60, 40, 40));
+        // No room below: smaller, still 1:1 and inside.
+        assert_eq!(crop_with_ratio(e(false, false, true, false), (0, 90, 60, 10), (1, 1), 100, 100), (0, 90, 10, 10));
+        assert_eq!(crop_with_ratio(e(true, true, false, false), (0, 0, 1, 1), (9, 16), 1, 1), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn a_folder_gives_its_images() {
+        let dir = std::env::temp_dir().join(format!("devsuite-tb-image-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub.png")).unwrap();
+        for n in ["b.JPG", "a.png", "notes.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        assert_eq!(images_in(&dir), vec![dir.join("a.png"), dir.join("b.JPG")]);
+        assert!(images_in(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_phone_photo_opens_upright() {
+        // A 4×2 JPEG with "turn right" (6) in its EXIF.
+        let jpg = encode(&DynamicImage::ImageRgba8(RgbaImage::new(4, 2)), OutFmt::Jpeg, 90, &[]).unwrap();
+        let mut tiff = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        tiff.extend([0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let mut b = jpg[..2].to_vec();
+        b.extend([0xff, 0xe1]);
+        b.extend(((tiff.len() + 2) as u16).to_be_bytes());
+        b.extend(&tiff);
+        b.extend(&jpg[2..]);
+        let o = decode_bytes(b, "p.jpg".into(), None).unwrap();
+        assert_eq!(o.info.orientation, Some(Orientation::Rotate90));
+        assert_eq!(o.img.dimensions(), (2, 4));
     }
 }
