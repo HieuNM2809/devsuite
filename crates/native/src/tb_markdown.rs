@@ -27,7 +27,11 @@
 //! again: changed by another program, it is reloaded when the draft has no edits, else a bar
 //! offers to reload it; saving over a file changed on disk since it was read asks first. Typing
 //! `*`, `_`, a backtick, `~`, `"`, `(` or `[` over a selection wraps it. The link check
-//! (toolbar) lists `#anchors` with no heading and local files or images that do not exist.
+//! (Tools menu) lists `#anchors` with no heading and local files or images that do not exist.
+//!
+//! The Insert menu puts in what has no button of its own: images picked from disk, tables, quotes,
+//! callouts, code blocks, footnotes, contents. A picture pasted from the clipboard is written to
+//! `images/` next to the open document and inserted as a relative link.
 //!
 //! The draft (text, file path, view settings) is kept in native-tb-markdown.json, written by a
 //! background thread a moment after the last change and once more when the page is dropped (on
@@ -38,7 +42,7 @@ use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeStream};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -314,6 +318,87 @@ pub fn insert_block(text: &str, sel: (usize, usize), block: &str, select: &str) 
     edited(out, at, at + if block.contains(select) { select.len() } else { 0 })
 }
 
+/// A callout (`> [!KIND]`): around the selected lines, or a new one holding `placeholder`, selected.
+pub fn insert_callout(text: &str, sel: (usize, usize), kind: &str, placeholder: &str) -> Edited {
+    if sel.0 == sel.1 {
+        return insert_block(text, sel, &format!("> [!{kind}]\n> {placeholder}"), placeholder);
+    }
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let (start, end) = line_span(text, a, b);
+    let body: Vec<String> = text[start..end].split('\n').map(|l| if l.trim().is_empty() { ">".to_string() } else { format!("> {l}") }).collect();
+    let block = format!("> [!{kind}]\n{}", body.join("\n"));
+    let whole = (byte_to_char(text, start), byte_to_char(text, end));
+    insert_block(text, whole, &block, &block)
+}
+
+/// A fenced code block around the selection, or a new one with a word in it to type over.
+pub fn insert_code_block(text: &str, sel: (usize, usize)) -> Edited {
+    let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
+    let inner = text[a..b].trim_matches('\n');
+    let body = if inner.trim().is_empty() { "code" } else { inner };
+    insert_block(text, sel, &format!("```\n{body}\n```"), body)
+}
+
+/// A footnote: `[^n]` after the selection (`n` the first number not used yet) and its text, selected,
+/// at the end of the document.
+pub fn insert_footnote(text: &str, sel: (usize, usize), placeholder: &str) -> Edited {
+    let n = (1..).find(|n| !text.contains(&format!("[^{n}]"))).unwrap_or(1);
+    let b = char_to_byte(text, sel.0.max(sel.1));
+    let body = format!("{}[^{n}]{}", &text[..b], &text[b..]);
+    let body = body.trim_end_matches('\n');
+    // Under the other footnotes without a blank line, else as a paragraph of its own.
+    let last = body.rsplit('\n').next().unwrap_or("");
+    let gap = if last.starts_with("[^") && last.contains("]:") { "\n" } else { "\n\n" };
+    let out = format!("{body}{gap}[^{n}]: {placeholder}\n");
+    let at = out.len() - 1 - placeholder.len();
+    let end = out.len() - 1;
+    edited(out, at, end)
+}
+
+/// Writes a pasted picture as PNG into `images/` in the document's folder `dir`, under the first free
+/// name `stem-1.png`, `stem-2.png`… (never over a file that is there).
+fn save_pasted(dir: &Path, stem: &str, img: &egui::ColorImage) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let pic = image::RgbaImage::from_raw(img.resolution()[0] as u32, img.resolution()[1] as u32, raw).filter(|i| i.width() > 0 && i.height() > 0).ok_or_else(|| t("Ảnh trống").to_string())?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    pic.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    let folder = dir.join("images");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let stem: String = stem.chars().map(|c| if c.is_whitespace() { '-' } else { c }).collect();
+    for n in 1..100_000 {
+        let path = folder.join(format!("{stem}-{n}.png"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(png.get_ref()).and_then(|_| f.flush()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(t("Thư mục images đã đầy").to_string())
+}
+
+/// Which buttons of a bar get their label: `extra` is what each label adds to the width, most
+/// useful first, `room` what the bar has left with icons only. Stops at the first that does not fit.
+fn fit_labels(extra: &[f32], room: f32) -> Vec<bool> {
+    let mut left = room;
+    let mut on = true;
+    extra
+        .iter()
+        .map(|w| {
+            left -= w;
+            on &= left >= 0.0;
+            on
+        })
+        .collect()
+}
+
 /// A 3 x 2 table with the given column names.
 pub fn table_template(cols: &[&str]) -> String {
     let head = cols.iter().map(|c| format!(" {c} ")).collect::<Vec<_>>().join("|");
@@ -440,16 +525,115 @@ pub fn html_body(text: &str) -> String {
     let (_, yaml, body) = crate::preview::split_body(text);
     let mut out = yaml.map_or_else(String::new, |y| format!("<pre><code class=\"language-yaml\">{}</code></pre>\n", html_escape(y)));
     let mut i = 0;
-    let events = Parser::new_ext(body, md_options()).map(|ev| match ev {
-        Event::Start(Tag::Heading { level, id, classes, attrs }) => {
-            let slug = slugs.get(i).cloned().unwrap_or_default();
-            i += 1;
-            let id = id.or_else(|| if slug.is_empty() { None } else { Some(slug.into()) });
-            Event::Start(Tag::Heading { level, id, classes, attrs })
+    let events: Vec<Event> = TextMergeStream::new(Parser::new_ext(body, md_options()))
+        .map(|ev| match ev {
+            Event::Start(Tag::Heading { level, id, classes, attrs }) => {
+                let slug = slugs.get(i).cloned().unwrap_or_default();
+                i += 1;
+                let id = id.or_else(|| if slug.is_empty() { None } else { Some(slug.into()) });
+                Event::Start(Tag::Heading { level, id, classes, attrs })
+            }
+            e => e,
+        })
+        .collect();
+    pulldown_cmark::html::push_html(&mut out, preview_events(events).into_iter());
+    out
+}
+
+/// The events with what the preview adds to Markdown written as HTML: callouts with their title
+/// (`<details>` for the ones that fold) and `==highlighted==` text.
+fn preview_events(evs: Vec<Event<'_>>) -> Vec<Event<'_>> {
+    use pulldown_cmark::BlockQuoteKind as K;
+    let mut out = Vec::with_capacity(evs.len());
+    // The end tags of the open quotes; None for a plain one.
+    let mut ends: Vec<Option<&'static str>> = vec![];
+    let mut in_code = false;
+    let html = |s: String| Event::Html(s.into());
+    let open = |kind: &str, fold: Option<bool>| match fold {
+        None => format!("<blockquote class=\"markdown-alert markdown-alert-{kind}\">\n<p class=\"markdown-alert-title\">"),
+        Some(o) => format!("<details class=\"markdown-alert markdown-alert-{kind}\"{}>\n<summary class=\"markdown-alert-title\">", if o { " open" } else { "" }),
+    };
+    let mut it = evs.into_iter().peekable();
+    while let Some(ev) = it.next() {
+        match ev {
+            Event::Start(Tag::BlockQuote(Some(k))) => {
+                let kind = match k {
+                    K::Note => "note",
+                    K::Tip => "tip",
+                    K::Important => "important",
+                    K::Warning => "warning",
+                    K::Caution => "caution",
+                };
+                out.push(html(format!("{}{}</p>\n", open(kind, None), html_escape(&crate::preview::callout_title(kind)))));
+                ends.push(Some("</blockquote>\n"));
+            }
+            Event::Start(Tag::BlockQuote(None)) => {
+                if !matches!(it.peek(), Some(Event::Start(Tag::Paragraph))) {
+                    out.push(Event::Start(Tag::BlockQuote(None)));
+                    ends.push(None);
+                    continue;
+                }
+                let para = it.next();
+                let head = match it.peek() {
+                    Some(Event::Text(s)) => crate::preview::callout_head(s).map(|(kind, fold, at)| (kind, fold, s[at..].to_string())),
+                    _ => None,
+                };
+                let Some((kind, fold, title)) = head else {
+                    out.push(Event::Start(Tag::BlockQuote(None)));
+                    out.extend(para);
+                    ends.push(None);
+                    continue;
+                };
+                it.next();
+                out.push(html(open(&kind, fold)));
+                let bare = title.trim().is_empty() && matches!(it.peek(), Some(Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph)) | None);
+                out.push(Event::Text(if bare { crate::preview::callout_title(&kind) } else { title }.into()));
+                // The rest of the first line is the title, the lines after it the first paragraph.
+                let mut more = false;
+                for e in it.by_ref() {
+                    match e {
+                        Event::End(TagEnd::Paragraph) => break,
+                        Event::SoftBreak | Event::HardBreak => {
+                            more = true;
+                            break;
+                        }
+                        e => out.push(e),
+                    }
+                }
+                out.push(html(if fold.is_some() { "</summary>\n" } else { "</p>\n" }.to_string()));
+                if more {
+                    out.push(Event::Start(Tag::Paragraph));
+                }
+                ends.push(Some(if fold.is_some() { "</details>\n" } else { "</blockquote>\n" }));
+            }
+            Event::End(TagEnd::BlockQuote(k)) => match ends.pop().flatten() {
+                Some(end) => out.push(html(end.to_string())),
+                None => out.push(Event::End(TagEnd::BlockQuote(k))),
+            },
+            Event::Text(s) if !in_code => match crate::preview::mark_split(&s) {
+                Some(parts) => {
+                    for (mark, part) in parts {
+                        let text = Event::Text(part.to_string().into());
+                        if mark {
+                            out.extend([Event::InlineHtml("<mark>".into()), text, Event::InlineHtml("</mark>".into())]);
+                        } else {
+                            out.push(text);
+                        }
+                    }
+                }
+                None => out.push(Event::Text(s)),
+            },
+            ev => {
+                match &ev {
+                    // An image's text becomes its `alt`: no tags in it.
+                    Event::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::Link { .. }) => in_code = true,
+                    Event::End(TagEnd::CodeBlock | TagEnd::Image | TagEnd::Link) => in_code = false,
+                    _ => {}
+                }
+                out.push(ev);
+            }
         }
-        e => e,
-    });
-    pulldown_cmark::html::push_html(&mut out, events);
+    }
     out
 }
 
@@ -485,7 +669,15 @@ blockquote{margin:0;padding:0 1em;border-left:3px solid #999;color:#333}
 table{border-collapse:collapse;margin:1em 0;break-inside:avoid;page-break-inside:avoid}
 thead{display:table-header-group}th,td{border:1px solid #999;padding:4pt 8pt}
 img{max-width:100%;break-inside:avoid}hr{border:0;border-top:1px solid #999}
-li.task-list-item,ul>li>input[type=checkbox]{list-style:none}
+.markdown-alert{border-left:3px solid #0969da;padding:.5em 1em;margin:1em 0;color:inherit}
+.markdown-alert>:last-child{margin-bottom:0}.markdown-alert-title{font-weight:600;margin:0 0 .4em}details>summary{cursor:pointer}
+.markdown-alert-tip,.markdown-alert-hint,.markdown-alert-success,.markdown-alert-check,.markdown-alert-done{border-color:#1a7f37}
+.markdown-alert-important,.markdown-alert-example{border-color:#8250df}
+.markdown-alert-warning,.markdown-alert-attention,.markdown-alert-question,.markdown-alert-help,.markdown-alert-faq{border-color:#9a6700}
+.markdown-alert-caution,.markdown-alert-danger,.markdown-alert-error,.markdown-alert-bug,.markdown-alert-failure,.markdown-alert-fail,.markdown-alert-missing{border-color:#d1242f}
+.markdown-alert-quote,.markdown-alert-cite{border-color:#818b98}
+.footnote-definition{font-size:85%;margin:.5em 0}.footnote-definition p{display:inline}.footnote-definition-label{margin-right:.4em}
+li:has(>input[type=checkbox]),li:has(>p>input[type=checkbox]){list-style:none}
 p,li{orphans:3;widows:3}";
 
 const HTML_CSS: &str = "body{margin:0;background:#fff;color:#1f2328;font:16px/1.6 -apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
@@ -501,9 +693,17 @@ blockquote{margin:0;padding:0 1em;color:#59636e;border-left:.25em solid #d1d9e0}
 table{border-collapse:collapse;margin:1em 0;display:block;overflow:auto}
 th,td{border:1px solid #d1d9e0;padding:6px 13px}tr:nth-child(2n){background:#f6f8fa}
 img{max-width:100%}hr{border:0;border-top:1px solid #d1d9e0;margin:24px 0}
-li.task-list-item,ul>li>input[type=checkbox]{list-style:none}
+.markdown-alert{border-left:.25em solid #0969da;padding:.5em 1em;margin:1em 0;color:inherit}
+.markdown-alert>:last-child{margin-bottom:0}.markdown-alert-title{font-weight:600;margin:0 0 .4em}details>summary{cursor:pointer}
+.markdown-alert-tip,.markdown-alert-hint,.markdown-alert-success,.markdown-alert-check,.markdown-alert-done{border-color:#1a7f37}
+.markdown-alert-important,.markdown-alert-example{border-color:#8250df}
+.markdown-alert-warning,.markdown-alert-attention,.markdown-alert-question,.markdown-alert-help,.markdown-alert-faq{border-color:#9a6700}
+.markdown-alert-caution,.markdown-alert-danger,.markdown-alert-error,.markdown-alert-bug,.markdown-alert-failure,.markdown-alert-fail,.markdown-alert-missing{border-color:#d1242f}
+.markdown-alert-quote,.markdown-alert-cite{border-color:#818b98}
+.footnote-definition{font-size:85%;margin:.5em 0}.footnote-definition p{display:inline}.footnote-definition-label{margin-right:.4em}
+li:has(>input[type=checkbox]),li:has(>p>input[type=checkbox]){list-style:none}
 @media (prefers-color-scheme:dark){body{background:#0d1117;color:#e6edf3}a{color:#4493f8}
-h1,h2,hr,th,td,blockquote{border-color:#3d444d}code{background:#2a313c}pre,tr:nth-child(2n){background:#151b23}blockquote{color:#9198a1}}";
+h1,h2,hr,th,td,blockquote:not(.markdown-alert){border-color:#3d444d}code{background:#2a313c}pre,tr:nth-child(2n){background:#151b23}blockquote:not(.markdown-alert){color:#9198a1}}";
 
 /// The title of an export: the first heading, else the file name, else "Tài liệu".
 fn doc_title(text: &str, path: Option<&Path>) -> String {
@@ -1545,6 +1745,10 @@ enum Msg {
     /// Not saved: the file changed on disk since it was opened or last saved here.
     Conflict,
     Exported(PathBuf, Result<(), String>),
+    /// Images to insert at the cursor: picked in the dialog, or one just pasted and saved.
+    Images(Vec<PathBuf>),
+    /// The pasted picture could not be saved.
+    PasteFailed(String),
     Cancelled,
     /// The open file looked at again: its stamp and, when that is not the one known, its text.
     Disk(PathBuf, Option<Stamp>, Option<String>),
@@ -1606,6 +1810,10 @@ enum Fmt {
     Heading(u8),
     /// A table of contents (links to the headings) at the cursor.
     Toc,
+    /// A callout of this kind (`NOTE`, `TIP`…).
+    Callout(&'static str),
+    CodeBlock,
+    Footnote,
 }
 
 pub struct State {
@@ -1691,6 +1899,8 @@ pub struct State {
     /// The autosave writer still running, joined before the next write and on drop so an older
     /// draft never lands after a newer one.
     saver: Option<std::thread::JoinHandle<()>>,
+    /// Test switch DEVSUITE_NATIVE_MD_OPEN (screenshots only): the menu to open.
+    demo: Option<String>,
 }
 
 impl Drop for State {
@@ -1713,6 +1923,12 @@ impl Default for State {
             if let Ok(q) = std::env::var("DEVSUITE_NATIVE_MD_FIND") {
                 st.find.query = q;
                 (st.find.open, st.find.replace) = (true, true);
+            }
+            // Test switch: a menu open (recent, tools, export, toc, heading, insert) or the
+            // discard question (confirm).
+            st.demo = std::env::var("DEVSUITE_NATIVE_MD_OPEN").ok();
+            if st.demo.as_deref() == Some("confirm") {
+                st.confirm = Some(Pending::New);
             }
         }
         st
@@ -1791,6 +2007,7 @@ impl State {
             store_ok: true,
             note: None,
             saver: None,
+            demo: None,
         }
     }
 
@@ -1912,6 +2129,9 @@ impl State {
                 insert_block(text, sel, &table_template(&[c1, t("Cột 2"), t("Cột 3")]), c1)
             }
             Fmt::Rule => insert_block(text, sel, "---", ""),
+            Fmt::Callout(kind) => insert_callout(text, sel, kind, t("Nội dung")),
+            Fmt::CodeBlock => insert_code_block(text, sel),
+            Fmt::Footnote => insert_footnote(text, sel, t("Nội dung chú thích")),
             Fmt::Heading(l) => set_heading(text, sel, l),
             Fmt::Toc => {
                 if self.heads.is_empty() {
@@ -1929,6 +2149,54 @@ impl State {
             },
         };
         self.apply(ctx, e, now);
+    }
+
+    /// Inserts image files at the cursor, relative to the document's folder when they are in it.
+    fn insert_images(&mut self, ctx: &egui::Context, files: &[PathBuf], now: f64) {
+        let dir = self.path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
+        let imgs: Vec<String> = files.iter().map(|f| image_markdown(f, dir.as_deref())).collect();
+        let e = insert_text(&self.text, self.sel, &imgs.join("\n"));
+        self.apply(ctx, e, now);
+        if self.path.is_none() {
+            kit::toast(ctx, kit::Kind::Info, t("Ảnh được chèn bằng đường dẫn đầy đủ; lưu tài liệu trước để dùng đường dẫn tương đối"));
+        }
+    }
+
+    /// Asks for images to insert.
+    fn pick_images(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        (self.busy, self.in_dialog) = (true, true);
+        let tx = self.tx.clone();
+        let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+        let ctx = ctx.clone();
+        let (title, filter) = (t("Chèn ảnh").to_string(), t("Ảnh").to_string());
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new().set_title(title).add_filter(filter, IMAGE_EXTS);
+            if let Some(dir) = dir {
+                d = d.set_directory(dir);
+            }
+            let _ = tx.send(d.pick_files().filter(|f| !f.is_empty()).map_or(Msg::Cancelled, Msg::Images));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A picture pasted into the editor: saved next to the document, then inserted.
+    fn paste_image(&mut self, ctx: &egui::Context, img: Arc<egui::ColorImage>) {
+        let Some(path) = self.path.clone() else {
+            kit::toast(ctx, kit::Kind::Info, t("Lưu tài liệu thành tệp trước: ảnh dán được cất trong thư mục images cạnh tệp đó"));
+            return;
+        };
+        let Some(dir) = path.parent().map(Path::to_path_buf).filter(|_| !self.busy) else { return };
+        self.busy = true;
+        let stem = file_stem_for("", Some(&path));
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(save_pasted(&dir, &stem, &img).map_or_else(Msg::PasteFailed, |f| Msg::Images(vec![f])));
+            ctx.request_repaint();
+        });
     }
 
     // ---------- files ----------
@@ -2211,13 +2479,17 @@ impl State {
                     self.dirty_at = Some(now);
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", file_name(&path))));
                     if let Some(next) = self.after_save.take() {
-                        self.run(ctx, next);
+                        // Text typed while the save dialog was open is not in the file: asked
+                        // about again rather than dropped.
+                        self.request(ctx, next);
                     }
                 }
                 Msg::Saved(path, _, Err(e)) => {
                     self.after_save = None;
                     kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được {}: {e}", file_name(&path))));
                 }
+                Msg::Images(files) => self.insert_images(ctx, &files, now),
+                Msg::PasteFailed(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ảnh dán: {e}"))),
                 Msg::Conflict => self.confirm = Some(Pending::Overwrite),
                 Msg::Disk(path, st, text) => self.disk_seen(ctx, path, st, text, now),
                 Msg::Exported(path, Ok(())) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã xuất HTML: {}", file_name(&path)))),
@@ -2403,17 +2675,12 @@ impl State {
             self.request(ctx, Pending::OpenPath(md.clone()));
             return;
         }
-        let dir = self.path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
-        let imgs: Vec<String> = dropped.iter().filter(|f| is_image_path(f)).map(|f| image_markdown(f, dir.as_deref())).collect();
+        let imgs: Vec<PathBuf> = dropped.into_iter().filter(|f| is_image_path(f)).collect();
         if imgs.is_empty() {
             kit::toast(ctx, kit::Kind::Info, t("Chỉ thả được tệp .md hoặc ảnh"));
             return;
         }
-        let e = insert_text(&self.text, self.sel, &imgs.join("\n"));
-        self.apply(ctx, e, now);
-        if self.path.is_none() {
-            kit::toast(ctx, kit::Kind::Info, t("Ảnh được chèn bằng đường dẫn đầy đủ; lưu tài liệu trước để dùng đường dẫn tương đối"));
-        }
+        self.insert_images(ctx, &imgs, now);
     }
 
     /// The scroll offsets of the two panes that go together: the headings, in the editor and in
@@ -2530,6 +2797,14 @@ impl State {
                 ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
                 self.apply(ctx, e, now);
             }
+        }
+        // egui sends a picture only when the clipboard holds no text.
+        let picture = ctx.input_mut(|i| {
+            let at = i.events.iter().position(|e| matches!(e, egui::Event::PasteImage(_)))?;
+            if let egui::Event::PasteImage(img) = i.events.remove(at) { Some(img) } else { None }
+        });
+        if let Some(img) = picture {
+            self.paste_image(ctx, img);
         }
         // `*`, `_`, `` ` ``, `~`, `"`, `(`, `[` typed over a selection go around it: only when it
         // is the one thing typed this frame and nothing moved the cursor first.
@@ -2800,54 +3075,93 @@ impl State {
         kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép HTML"));
     }
 
-    /// The link check button and its menu: broken `#anchors` and missing files, each a button
-    /// that selects the link in the editor (its char range is returned). The check runs when the
-    /// menu opens, again only after the text changes.
-    fn links_menu(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<(usize, usize)> {
+    /// Test switch: opens the menu of `button` when it is the one asked for.
+    fn demo_open(&mut self, ctx: &egui::Context, key: &str, button: &egui::Response) {
+        if self.demo.as_deref() == Some(key) {
+            self.demo = None;
+            egui::Popup::open_id(ctx, egui::Popup::default_response_id(button));
+        }
+    }
+
+    /// Links found broken by the last check, when the text has not changed since.
+    fn bad_links(&self) -> usize {
+        let dir = self.path.as_deref().and_then(Path::parent);
+        self.links.as_ref().filter(|(g, d, _)| *g == self.gen && d.as_deref() == dir).map_or(0, |l| l.2.bad.len())
+    }
+
+    /// The Tools menu: scroll sync, the word goal and the link check, each with its name. Returns
+    /// the char range of a broken link that was clicked.
+    fn tools_menu(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64, can_sync: bool) -> Option<(usize, usize)> {
+        ui.set_width(360.0);
+        let r = ui.add_enabled(can_sync, egui::Checkbox::new(&mut self.sync, t("Cuộn đồng bộ hai khung"))).on_disabled_hover_text(t("Chỉ có tác dụng khi xem chia đôi"));
+        if r.changed() {
+            self.dirty_at = Some(now);
+        }
+        ui.separator();
+        ui.label(RichText::new(t("Mục tiêu số từ")).family(crate::theme::semibold()));
+        ui.add_space(4.0);
+        let mut g = self.goal;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_sized([100.0, 30.0], egui::DragValue::new(&mut g).range(0..=1_000_000).speed(10.0).suffix(t(" từ")));
+            for n in [300u32, 500, 1000, 2000] {
+                if ui.add(egui::Button::new(n.to_string()).selected(g == n).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                    g = n;
+                }
+            }
+            if ui.add_enabled(g > 0, egui::Button::new(t("Tắt")).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                g = 0;
+            }
+        });
+        if g != self.goal {
+            self.goal = g;
+            self.dirty_at = Some(now);
+        }
+        ui.label(RichText::new(t("Tiến độ hiện ở thanh trạng thái; 0 = tắt.")).size(11.5).color(p.fg3));
+        ui.separator();
+        self.links_section(ui, p)
+    }
+
+    /// The link check: broken `#anchors` and missing files, each a button that selects the link in
+    /// the editor (its char range is returned). It runs when the menu opens, again only after the
+    /// text changes.
+    fn links_section(&mut self, ui: &mut egui::Ui, p: &Palette) -> Option<(usize, usize)> {
         let dir = self.path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
-        let fresh = self.links.as_ref().is_some_and(|(g, d, _)| *g == self.gen && *d == dir);
-        let bad = self.links.as_ref().filter(|_| fresh).map_or(0, |l| l.2.bad.len());
-        let tip = if bad > 0 { tf(format!("Kiểm tra liên kết: {bad} liên kết hỏng")) } else { t("Kiểm tra liên kết: tiêu đề (#…) và tệp, ảnh trên máy").to_string() };
-        let b = kit::icon_btn_on(ui, p, "link", &tip, bad > 0);
         let (text, gen, cache) = (&self.text, self.gen, &mut self.links);
         let mut go = None;
-        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(320.0);
-            ui.set_max_width(420.0);
-            if !cache.as_ref().is_some_and(|(g, d, _)| *g == gen && *d == dir) {
-                *cache = Some((gen, dir.clone(), check_links(text, dir.as_deref(), Path::exists)));
-            }
-            let Some((_, _, rep)) = cache.as_ref() else { return };
-            ui.label(RichText::new(t("Kiểm tra liên kết")).family(crate::theme::semibold()));
-            ui.add_space(4.0);
-            let summary = if rep.bad.is_empty() {
-                (tf(format!("Không có liên kết hỏng ({n} liên kết đã kiểm tra)", n = rep.checked)), kit::ok_text(p))
-            } else {
-                (tf(format!("{bad} liên kết hỏng / {n} đã kiểm tra", bad = rep.bad.len(), n = rep.checked)), kit::bad_text(p))
-            };
-            ui.label(RichText::new(summary.0).size(12.5).color(summary.1));
-            if rep.unchecked > 0 {
-                ui.label(RichText::new(tf(format!("{n} đường dẫn tương đối chưa kiểm tra được: lưu tài liệu thành tệp trước", n = rep.unchecked))).size(11.5).color(p.fg3));
-            }
-            if rep.bad.is_empty() {
-                return;
-            }
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for l in &rep.bad {
-                    let why = match l.problem {
-                        LinkProblem::NoAnchor => t("không có tiêu đề này"),
-                        LinkProblem::NoFile => t("không tìm thấy tệp"),
-                    };
-                    let line = tf(format!("Dòng {line}: {target} ({why})", line = l.line, target = l.target));
-                    let shown = kit::elide(ui, &line, 400.0, 13.0);
-                    let r = ui.add(egui::Button::new(RichText::new(shown).size(13.0)).frame(false).min_size(egui::vec2(ui.available_width(), 26.0)));
-                    if r.on_hover_text(format!("{}\n{}", l.target, t("Bấm để chọn liên kết trong khung soạn thảo"))).clicked() {
-                        go = Some(l.range);
-                    }
+        if !cache.as_ref().is_some_and(|(g, d, _)| *g == gen && *d == dir) {
+            *cache = Some((gen, dir.clone(), check_links(text, dir.as_deref(), Path::exists)));
+        }
+        let Some((_, _, rep)) = cache.as_ref() else { return None };
+        ui.label(RichText::new(t("Kiểm tra liên kết")).family(crate::theme::semibold()));
+        ui.add_space(4.0);
+        let summary = if rep.bad.is_empty() {
+            (tf(format!("Không có liên kết hỏng ({n} liên kết đã kiểm tra)", n = rep.checked)), kit::ok_text(p))
+        } else {
+            (tf(format!("{bad} liên kết hỏng / {n} đã kiểm tra", bad = rep.bad.len(), n = rep.checked)), kit::bad_text(p))
+        };
+        ui.label(RichText::new(summary.0).size(12.5).color(summary.1));
+        if rep.unchecked > 0 {
+            ui.label(RichText::new(tf(format!("{n} đường dẫn tương đối chưa kiểm tra được: lưu tài liệu thành tệp trước", n = rep.unchecked))).size(11.5).color(p.fg3));
+        }
+        if rep.bad.is_empty() {
+            return None;
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for l in &rep.bad {
+                let why = match l.problem {
+                    LinkProblem::NoAnchor => t("không có tiêu đề này"),
+                    LinkProblem::NoFile => t("không tìm thấy tệp"),
+                };
+                let line = tf(format!("Dòng {line}: {target} ({why})", line = l.line, target = l.target));
+                let shown = kit::elide(ui, &line, ui.available_width() - 12.0, 13.0);
+                let r = ui.add(egui::Button::new(RichText::new(shown).size(13.0)).frame(false).min_size(egui::vec2(ui.available_width(), 26.0)));
+                if r.on_hover_text(format!("{}\n{}", l.target, t("Bấm để chọn liên kết trong khung soạn thảo"))).clicked() {
+                    go = Some(l.range);
                 }
-            });
+            }
         });
         if go.is_some() {
             egui::Popup::close_all(ui.ctx());
@@ -2861,30 +3175,45 @@ impl State {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                let label = |s: &'static str| if narrow { "" } else { s };
-                if kit::btn(ui, p, "new-file", label(t("Mới"))).on_hover_text(t("Tài liệu mới")).clicked() {
+                let items: Vec<(View, &str)> = if narrow { vec![(View::Editor, t("Soạn")), (View::Preview, t("Xem trước"))] } else { vec![(View::Editor, t("Soạn")), (View::Split, t("Chia đôi")), (View::Preview, t("Xem trước"))] };
+                // Names go on the buttons as far as the row has room, first on those whose icon
+                // says the least.
+                let names = [t("Công cụ"), t("Mục lục"), t("Xuất"), t("Lưu"), t("Mở"), t("Mới"), t("Gần đây"), t("Sao chép HTML")];
+                let seg_w = 6.0 + items.iter().map(|(_, s)| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::new(12.5, crate::theme::semibold()), p.fg).size().x) + 22.0).sum::<f32>();
+                // Eight buttons (three with an arrow), the keyboard button, the divider, ten gaps,
+                // and the spinner that comes and goes.
+                let bare = 9.0 * 30.0 + 3.0 * CARET_W + 13.0 + seg_w + 10.0 * 6.0 + 20.0;
+                let extra: Vec<f32> = names.iter().map(|s| btn_width(ui, s) - 30.0).collect();
+                let fits = fit_labels(&extra, ui.available_width() - bare);
+                let name = |i: usize| if fits[i] { names[i] } else { "" };
+
+                if tool_btn(ui, p, "new-file", name(5), t("Tài liệu mới"), false, false).clicked() {
                     self.request(ctx, Pending::New);
                 }
-                if kit::btn(ui, p, "folder", label(t("Mở"))).on_hover_text(t("Mở tệp .md (Ctrl+O)")).clicked() {
+                if tool_btn(ui, p, "folder", name(4), t("Mở tệp .md (Ctrl+O)"), false, false).clicked() {
                     self.request(ctx, Pending::Open);
                 }
-                let rb = kit::icon_btn(ui, p, "history", t("Tệp gần đây"));
+                let rb = tool_btn(ui, p, "history", name(6), t("Tệp gần đây"), true, false);
+                self.demo_open(ctx, "recent", &rb);
                 let mut pick: Option<PathBuf> = None;
                 let mut clear = false;
                 egui::Popup::menu(&rb).show(|ui| {
-                    ui.set_min_width(260.0);
+                    ui.set_width(320.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     if self.recent.is_empty() {
                         ui.label(RichText::new(t("Chưa có tệp gần đây")).color(p.fg3));
                         return;
                     }
                     for r in &self.recent {
-                        let name = kit::elide(ui, &file_name(r), 320.0, 13.0);
-                        if ui.button(name).on_hover_text(r.to_string_lossy()).clicked() {
+                        // The folder tells files of the same name (README.md) apart.
+                        let dir = r.parent().and_then(Path::file_name).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                        let dir = kit::elide(ui, &dir, 110.0, 11.5);
+                        if menu_row(ui, p, "file", None, &file_name(r), &dir).on_hover_text(r.to_string_lossy()).clicked() {
                             pick = Some(r.clone());
                         }
                     }
                     ui.separator();
-                    if ui.button(t("Xóa danh sách")).clicked() {
+                    if menu_row(ui, p, "trash", None, t("Xóa danh sách"), "").clicked() {
                         clear = true;
                     }
                 });
@@ -2895,7 +3224,7 @@ impl State {
                 if let Some(r) = pick {
                     self.request(ctx, Pending::OpenPath(r));
                 }
-                let save = kit::btn(ui, p, "save", label(t("Lưu"))).on_hover_text(t("Lưu (Ctrl+S); chuột phải: Lưu thành… (Ctrl+Shift+S)"));
+                let save = tool_btn(ui, p, "save", name(3), t("Lưu (Ctrl+S); chuột phải: Lưu thành… (Ctrl+Shift+S)"), false, false);
                 if save.clicked() {
                     self.save(ctx, false);
                 }
@@ -2910,7 +3239,6 @@ impl State {
                 }
                 kit::tb_sep(ui, p);
                 let mut v = self.view;
-                let items: Vec<(View, &str)> = if narrow { vec![(View::Editor, t("Soạn")), (View::Preview, t("Xem trước"))] } else { vec![(View::Editor, t("Soạn")), (View::Split, t("Chia đôi")), (View::Preview, t("Xem trước"))] };
                 if narrow && v == View::Split {
                     v = View::Editor;
                 }
@@ -2920,13 +3248,14 @@ impl State {
                 }
                 if wide_toc {
                     let tip = if self.heads.is_empty() { t("Chưa có tiêu đề nào để làm mục lục") } else { t("Mục lục") };
-                    if kit::icon_btn_on(ui, p, "list", tip, self.show_toc).clicked() {
+                    if tool_btn(ui, p, "list", name(1), tip, false, self.show_toc).clicked() {
                         self.show_toc = !self.show_toc;
                         self.dirty_at = Some(now);
                     }
                 } else {
                     // No room for the panel: the same list as a menu.
-                    let b = kit::icon_btn(ui, p, "list", t("Mục lục"));
+                    let b = tool_btn(ui, p, "list", name(1), t("Mục lục"), false, false);
+                    self.demo_open(ctx, "toc", &b);
                     egui::Popup::menu(&b).width(280.0).show(|ui| {
                         ui.set_width(280.0);
                         if self.heads.is_empty() {
@@ -2939,32 +3268,14 @@ impl State {
                         self.toc_ui(ui, p, ctx, view, now);
                     });
                 }
-                let gb = kit::icon_btn_on(ui, p, "star", t("Mục tiêu số từ"), self.goal > 0);
-                egui::Popup::menu(&gb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.set_min_width(220.0);
-                    ui.label(RichText::new(t("Mục tiêu số từ")).family(crate::theme::semibold()));
-                    ui.add_space(4.0);
-                    let mut g = self.goal;
-                    ui.horizontal(|ui| {
-                        ui.add_sized([110.0, 30.0], egui::DragValue::new(&mut g).range(0..=1_000_000).speed(10.0).suffix(t(" từ")));
-                        if ui.add(egui::Button::new(t("Tắt")).min_size(egui::vec2(0.0, 30.0))).clicked() {
-                            g = 0;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        for n in [300u32, 500, 1000, 2000] {
-                            if ui.add(egui::Button::new(n.to_string()).selected(g == n).min_size(egui::vec2(0.0, 26.0))).clicked() {
-                                g = n;
-                            }
-                        }
-                    });
-                    if g != self.goal {
-                        self.goal = g;
-                        self.dirty_at = Some(now);
-                    }
-                    ui.label(RichText::new(t("Tiến độ hiện ở thanh trạng thái; 0 = tắt.")).size(11.5).color(p.fg3));
-                });
-                if let Some(at) = self.links_menu(ui, p) {
+                let bad = self.bad_links();
+                let tip = if bad > 0 { tf(format!("Kiểm tra liên kết: {bad} liên kết hỏng")).to_string() } else { t("Cuộn đồng bộ, mục tiêu số từ, kiểm tra liên kết").to_string() };
+                let tools = tool_btn(ui, p, "sliders", name(0), &tip, true, bad > 0);
+                self.demo_open(ctx, "tools", &tools);
+                let mut go = None;
+                let can_sync = !narrow && self.view == View::Split;
+                egui::Popup::menu(&tools).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| go = self.tools_menu(ui, p, now, can_sync));
+                if let Some(at) = go {
                     if self.view == View::Preview {
                         self.view = View::Split;
                         self.dirty_at = Some(now);
@@ -2972,51 +3283,56 @@ impl State {
                     self.select_range(ctx, at);
                     ctx.memory_mut(|m| m.request_focus(Self::editor_id()));
                 }
-                // Last of the group, so the others stay in place when it comes and goes: it only
-                // means something with both panes on screen.
-                if !narrow && self.view == View::Split && kit::icon_btn_on(ui, p, "split", t("Cuộn đồng bộ hai khung"), self.sync).clicked() {
-                    self.sync = !self.sync;
-                    self.dirty_at = Some(now);
+
+                // The rest sits at the right end (on the next row when even the icons do not fit).
+                let shown = |i: usize| if fits[i] { btn_width(ui, names[i]) } else { 30.0 };
+                let right = shown(7) + shown(2) + CARET_W + 30.0 + 12.0;
+                let spare = ui.available_rect_before_wrap().width() - right - 1.0;
+                if spare > 0.0 {
+                    ui.add_space(spare);
                 }
-                // The right-hand group: with its labels when the row has room for them, as icons
-                // when only those fit, else on a row of its own (it would cover the buttons on the
-                // left otherwise).
-                let room = ui.available_rect_before_wrap().width();
-                let group = |ui: &egui::Ui, labels: bool| 24.0 + 12.0 + [t("Xuất HTML"), t("Sao chép HTML")].iter().map(|s| btn_width(ui, if labels { *s } else { "" })).sum::<f32>();
-                let mut labelled = !narrow && room >= group(ui, true);
-                if room < group(ui, labelled) {
-                    ui.end_row();
-                    labelled = !narrow;
+                if tool_btn(ui, p, "copy", name(7), t("Sao chép HTML (Ctrl+Shift+C)"), false, false).clicked() {
+                    self.copy_html(ctx);
                 }
-                let label = |s: &'static str| if labelled { s } else { "" };
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    kit::icon_btn(ui, p, "keyboard", "").on_hover_text(shortcuts_help());
-                    let ex = kit::btn(ui, p, "download", label(t("Xuất HTML"))).on_hover_text(t("Lưu thành tệp .html; chuột phải: bản để in"));
-                    if ex.clicked() {
+                let ex = tool_btn(ui, p, "download", name(2), t("Xuất HTML, bản để in, hoặc lưu thành tệp khác"), true, false);
+                self.demo_open(ctx, "export", &ex);
+                egui::Popup::menu(&ex).show(|ui| {
+                    ui.set_width(270.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if menu_row(ui, p, "globe", None, t("Xuất HTML"), "").on_hover_text(t("Trang web một tệp, có nền sáng và tối")).clicked() {
                         self.export_html(ctx, false);
                     }
-                    ex.context_menu(|ui| {
-                        if ui.button(t("Xuất HTML để in…")).on_hover_text(t("Nền trắng chữ đen, lề trang, hiện địa chỉ liên kết; mở bằng trình duyệt rồi in (Ctrl+P)")).clicked() {
-                            self.export_html(ctx, true);
-                            ui.close();
-                        }
-                    });
-                    if kit::btn(ui, p, "copy", label(t("Sao chép HTML"))).on_hover_text(t("Sao chép HTML (Ctrl+Shift+C)")).clicked() {
-                        self.copy_html(ctx);
+                    if menu_row(ui, p, "file", None, t("Xuất HTML để in…"), "").on_hover_text(t("Nền trắng chữ đen, lề trang, hiện địa chỉ liên kết; mở bằng trình duyệt rồi in (Ctrl+P)")).clicked() {
+                        self.export_html(ctx, true);
+                    }
+                    ui.separator();
+                    if menu_row(ui, p, "save", None, t("Lưu thành…"), "Ctrl+Shift+S").clicked() {
+                        self.save(ctx, true);
                     }
                 });
+                tool_btn(ui, p, "keyboard", "", &shortcuts_help(), false, false);
             });
         });
     }
 
     /// `bleed`: how far the bar goes on past the pane's right edge, to meet the split line.
     fn format_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64, bleed: f32) {
+        let mut pick: Option<Fmt> = None;
+        let mut image = false;
         let bar = egui::Frame::new().fill(p.bg2).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                let mut pick: Option<Fmt> = None;
-                let hb = kit::btn(ui, p, "", "H").on_hover_text(t("Tiêu đề: chọn cấp 1–6, văn bản thường hoặc chèn mục lục"));
+                // With names when the whole row has room for them, else signs with tooltips; the
+                // menus always say what they are.
+                let text_w = |ui: &egui::Ui, s: &str| btn_width(ui, s) - 22.0;
+                let (head, list, num, task, insert) = (t("Tiêu đề"), t("Danh sách"), t("1. Đánh số"), t("Việc"), t("Chèn"));
+                let full = text_w(ui, head) + CARET_W + 5.0 * 30.0 + 13.0 + btn_width(ui, list) + text_w(ui, num) + btn_width(ui, task) + text_w(ui, insert) + CARET_W + 10.0 * 4.0;
+                let wide = ui.available_width() >= full + 1.0;
+                let name = |s: &'static str, short: &'static str| if wide { s } else { short };
+
+                let hb = tool_btn(ui, p, "", name(head, "H"), t("Tiêu đề: chọn cấp 1–6 hoặc văn bản thường"), true, false);
+                self.demo_open(ctx, "heading", &hb);
                 egui::Popup::menu(&hb).show(|ui| {
                     ui.set_min_width(180.0);
                     for lv in 1..=6u8 {
@@ -3029,47 +3345,84 @@ impl State {
                     if ui.button(t("Văn bản thường")).clicked() {
                         pick = Some(Fmt::Heading(0));
                     }
-                    ui.separator();
-                    let toc = ui.add_enabled(!self.heads.is_empty(), egui::Button::new(t("Chèn mục lục")));
-                    let toc = if self.heads.is_empty() { toc.on_disabled_hover_text(t("Chưa có tiêu đề nào để làm mục lục")) } else { toc.on_hover_text(t("Danh sách liên kết tới các tiêu đề, chèn ở vị trí con trỏ")) };
-                    if toc.clicked() {
-                        pick = Some(Fmt::Toc);
-                    }
                 });
-                let mut b = |ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, f: Fmt| {
-                    // B, I and S look like what they do: the letter is drawn over an empty button.
-                    let styled = matches!(label, "B" | "I" | "S");
-                    let r = kit::btn(ui, p, icon, if styled { "" } else { label });
-                    if styled {
-                        let color = if r.hovered() { p.fg } else { p.fg2 };
-                        let family = if label == "B" { crate::theme::bold() } else { egui::FontFamily::Proportional };
-                        let strike = if label == "S" { Stroke::new(1.0, color) } else { Stroke::NONE };
-                        let fmt = egui::TextFormat { font_id: egui::FontId::new(14.0, family), color, italics: label == "I", strikethrough: strike, ..Default::default() };
-                        let g = ui.fonts_mut(|f| f.layout_job(egui::text::LayoutJob::single_section(label.to_string(), fmt)));
-                        ui.painter().galley(r.rect.center() - g.size() / 2.0, g, color);
-                    }
-                    if r.on_hover_text(tip).clicked() {
+                // B, I and S look like what they do: the letter is drawn over an empty button. The
+                // I is the monospace one, with serifs: a bare slanted stroke reads as a slash.
+                let mut styled = |ui: &mut egui::Ui, letter: &str, tip: &str, f: Fmt| {
+                    let r = tool_btn(ui, p, "", "", tip, false, false);
+                    let family = match f {
+                        Fmt::Bold => crate::theme::bold(),
+                        Fmt::Italic => egui::FontFamily::Monospace,
+                        _ => egui::FontFamily::Proportional,
+                    };
+                    let strike = if matches!(f, Fmt::Strike) { Stroke::new(1.0, p.fg) } else { Stroke::NONE };
+                    let fmt = egui::TextFormat { font_id: egui::FontId::new(14.0, family), color: p.fg, italics: matches!(f, Fmt::Italic), strikethrough: strike, ..Default::default() };
+                    let g = ui.fonts_mut(|x| x.layout_job(egui::text::LayoutJob::single_section(letter.to_string(), fmt)));
+                    ui.painter().galley(r.rect.center() - g.size() / 2.0, g, p.fg);
+                    if r.clicked() {
                         pick = Some(f);
                     }
                 };
-                b(ui, "", "B", t("Đậm (Ctrl+B)"), Fmt::Bold);
-                b(ui, "", "I", t("Nghiêng (Ctrl+I)"), Fmt::Italic);
-                b(ui, "", "S", t("Gạch ngang (Ctrl+Shift+X)"), Fmt::Strike);
+                styled(ui, "B", t("Đậm (Ctrl+B)"), Fmt::Bold);
+                styled(ui, "I", t("Nghiêng (Ctrl+I)"), Fmt::Italic);
+                styled(ui, "S", t("Gạch ngang (Ctrl+Shift+X)"), Fmt::Strike);
+                let mut b = |ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, f: Fmt| {
+                    if tool_btn(ui, p, icon, label, tip, false, false).clicked() {
+                        pick = Some(f);
+                    }
+                };
                 b(ui, "code", "", t("Mã (Ctrl+E): trong dòng hoặc khối"), Fmt::Code);
                 b(ui, "link", "", t("Liên kết (Ctrl+K)"), Fmt::Link);
                 kit::tb_sep(ui, p);
-                b(ui, "", "❝", t("Trích dẫn"), Fmt::Line(LineKind::Quote));
-                b(ui, "list", "", t("Danh sách (Ctrl+Shift+8)"), Fmt::Line(LineKind::Bullet));
-                b(ui, "", "1.", t("Danh sách đánh số"), Fmt::Line(LineKind::Numbered));
-                b(ui, "check", "", t("Danh sách việc (Ctrl+Shift+L)"), Fmt::Line(LineKind::Task));
-                b(ui, "table", "", t("Chèn bảng"), Fmt::Table);
-                b(ui, "sliders", "", t("Căn thẳng bảng dưới con trỏ (Ctrl+Shift+T)"), Fmt::TidyTable);
-                b(ui, "minus", "", t("Đường kẻ ngang"), Fmt::Rule);
-                if let Some(f) = pick {
-                    self.format(ctx, f, now);
-                }
+                b(ui, "list", name(list, ""), t("Danh sách (Ctrl+Shift+8)"), Fmt::Line(LineKind::Bullet));
+                b(ui, "", name(num, "1."), t("Danh sách đánh số"), Fmt::Line(LineKind::Numbered));
+                b(ui, "check", name(task, ""), t("Danh sách việc (Ctrl+Shift+L)"), Fmt::Line(LineKind::Task));
+                let ib = tool_btn(ui, p, "", insert, t("Chèn ảnh, bảng, trích dẫn, khối ghi chú, chú thích…"), true, false);
+                self.demo_open(ctx, "insert", &ib);
+                egui::Popup::menu(&ib).show(|ui| {
+                    ui.set_width(290.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if menu_row(ui, p, "image", None, t("Ảnh từ máy…"), "").on_hover_text(t("Cũng có thể dán ảnh chụp màn hình hoặc kéo thả tệp ảnh vào đây")).clicked() {
+                        image = true;
+                    }
+                    let tidy = (t("Căn thẳng bảng dưới con trỏ"), "Ctrl+Shift+T");
+                    for (icon, label, key, f) in [
+                        ("table", t("Bảng"), "", Fmt::Table),
+                        ("sliders", tidy.0, tidy.1, Fmt::TidyTable),
+                        ("text", t("Trích dẫn"), "", Fmt::Line(LineKind::Quote)),
+                        ("code", t("Khối mã"), "", Fmt::CodeBlock),
+                        ("note", t("Chú thích cuối trang"), "", Fmt::Footnote),
+                        ("minus", t("Đường kẻ ngang"), "", Fmt::Rule),
+                    ] {
+                        if menu_row(ui, p, icon, None, label, key).clicked() {
+                            pick = Some(f);
+                        }
+                    }
+                    let has = !self.heads.is_empty();
+                    let toc = ui.add_enabled(has, |ui: &mut egui::Ui| menu_row(ui, p, "list", None, t("Mục lục"), ""));
+                    if toc.on_hover_text(t("Danh sách liên kết tới các tiêu đề, chèn ở vị trí con trỏ")).on_disabled_hover_text(t("Chưa có tiêu đề nào để làm mục lục")).clicked() {
+                        pick = Some(Fmt::Toc);
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(t("Khối ghi chú")).size(11.5).color(p.fg3));
+                    });
+                    for kind in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {
+                        let (color, icon, title) = crate::preview::callout_look(&kind.to_ascii_lowercase(), p);
+                        if menu_row(ui, p, icon, Some(color), &title, "").clicked() {
+                            pick = Some(Fmt::Callout(kind));
+                        }
+                    }
+                });
             });
         });
+        if let Some(f) = pick {
+            self.format(ctx, f, now);
+        }
+        if image {
+            self.pick_images(ctx);
+        }
         bar_edge(ui, p, bar.response.rect, bleed);
     }
 
@@ -3438,6 +3791,67 @@ fn btn_width(ui: &egui::Ui, label: &str) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), Color32::WHITE).size().x) + 15.0 + 7.0 + 24.0
 }
 
+/// Room the "opens a menu" arrow takes in a button.
+const CARET_W: f32 = 12.0;
+
+/// `kit::btn` with an optional arrow (`caret`: it opens a menu) and an accent look while `on`. `tip`
+/// is its tooltip, and its name for screen readers when it shows no label.
+fn tool_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, tip: &str, caret: bool, on: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let tw = if label.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x) };
+    let iw = if icon.is_empty() { 0.0 } else { 15.0 };
+    let gap = if iw > 0.0 && tw > 0.0 { 7.0 } else { 0.0 };
+    let cw = if caret { CARET_W } else { 0.0 };
+    let w = if tw == 0.0 { 30.0 } else { tw + iw + gap + 24.0 } + cw;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), Sense::click());
+    let (h, d) = kit::anim(ui, &resp);
+    let r = rect.translate(egui::vec2(0.0, d));
+    let base = kit::mix(p.bg2, p.bg3, h.max(d));
+    let fill = if on { kit::mix(base, p.accent, if p.dark { 0.22 } else { 0.13 }) } else { base };
+    let line = kit::mix(crate::theme::border2(p), p.accent, if on { 0.7 } else { h * 0.7 });
+    if !p.dark {
+        ui.painter().rect_filled(r.translate(egui::vec2(0.0, 1.0)), 7.0, Color32::from_black_alpha((14.0 * (1.0 - d)) as u8));
+    }
+    ui.painter().rect(r, 7.0, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    let accent = crate::theme::readable(p.accent, fill, p.fg, 4.5);
+    let (fg, ic) = if on { (accent, accent) } else { (p.fg, kit::mix(p.fg2, p.accent, h)) };
+    let mut x = r.center().x - (iw + gap + tw + cw) / 2.0;
+    if iw > 0.0 {
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + iw / 2.0, r.center().y), egui::Vec2::splat(15.0)), icon, 15.0, ic);
+        x += iw + gap;
+    }
+    if tw > 0.0 {
+        ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
+        x += tw;
+    }
+    if caret {
+        let c = egui::pos2(if iw + tw > 0.0 { x + 2.0 + 5.0 } else { r.right() - 11.0 }, r.center().y);
+        crate::icons::paint(ui, egui::Rect::from_center_size(c, egui::Vec2::splat(11.0)), "chevron-down", 11.0, ic);
+    }
+    kit::focus_ring(ui, p, &resp, r, 7.0);
+    let name = if label.is_empty() { tip.lines().next().unwrap_or("") } else { label };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    resp.on_hover_text(tip)
+}
+
+/// A row of a menu: icon (in `tint` when given), name, and its shortcut at the right end.
+fn menu_row(ui: &mut egui::Ui, p: &Palette, icon: &str, tint: Option<Color32>, label: &str, key: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 5.0, p.bg3.gamma_multiply(h));
+    }
+    let (fg, fg2) = if ui.is_enabled() { (p.fg, tint.unwrap_or(p.fg2)) } else { (p.fg3, p.fg3) };
+    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 16.0, rect.center().y), egui::Vec2::splat(15.0)), icon, 15.0, fg2);
+    let kw = if key.is_empty() { 0.0 } else { ui.painter().text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, key, egui::FontId::proportional(11.5), p.fg3).width() + 16.0 };
+    let shown = kit::elide(ui, label, rect.width() - 32.0 - 8.0 - kw, 13.0);
+    ui.painter().text(egui::pos2(rect.left() + 32.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(13.0), fg);
+    kit::focus_ring(ui, p, &resp, rect, 5.0);
+    let on = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, label));
+    resp
+}
+
 /// The end of a bar over the editor: its fill carried on `bleed` px to the right, and the line
 /// under it.
 fn bar_edge(ui: &egui::Ui, p: &Palette, r: egui::Rect, bleed: f32) {
@@ -3482,6 +3896,7 @@ fn shortcuts_help() -> String {
         t("Enter sau ``` mở khối mã: tự thêm ``` đóng khối"),
         t("Dán các ô từ Excel / Google Sheets: tạo bảng Markdown"),
         t("Dán liên kết lên chữ đang chọn: tạo [chữ](liên kết)"),
+        t("Dán ảnh chụp màn hình: lưu vào thư mục images cạnh tệp rồi chèn"),
         t("Gõ * _ ` ~ \" ( [ khi đang chọn chữ: bọc chữ đó lại (gõ * hai lần: đậm)"),
         t("Bấm ô việc trong khung xem để đánh dấu xong / chưa xong"),
         t("Kéo thả tệp .md để mở, ảnh để chèn"),
@@ -4236,5 +4651,59 @@ mod tests {
         // `settle` without a fresh version since `at` changes nothing.
         v.settle(9);
         assert_eq!(v.at(3), 5);
+    }
+
+    #[test]
+    fn callouts_code_and_footnotes_insert() {
+        let e = insert_callout("a\n", (2, 2), "TIP", "Nội dung");
+        assert_eq!(e.text, "a\n\n> [!TIP]\n> Nội dung\n");
+        assert_eq!(sel_text(&e), "Nội dung");
+        // The selected lines go inside, whole.
+        let e = insert_callout("một\nhai\n\nba\nbốn", (5, 10), "NOTE", "x");
+        assert_eq!(e.text, "một\n\n> [!NOTE]\n> hai\n>\n> ba\n\nbốn");
+        let e = insert_code_block("a", (1, 1));
+        assert_eq!((e.text.as_str(), sel_text(&e).as_str()), ("a\n\n```\ncode\n```\n", "code"));
+        let e = insert_footnote("Chữ đây.\n", (3, 3), "ghi");
+        assert_eq!(e.text, "Chữ[^1] đây.\n\n[^1]: ghi\n");
+        assert_eq!(sel_text(&e), "ghi");
+        let e = insert_footnote(&e.text, (12, 12), "nữa");
+        assert_eq!(e.text, "Chữ[^1] đây.[^2]\n\n[^1]: ghi\n[^2]: nữa\n");
+        assert_eq!(sel_text(&e), "nữa");
+    }
+
+    #[test]
+    fn labels_go_on_in_order_while_they_fit() {
+        assert_eq!(fit_labels(&[40.0, 30.0, 50.0, 5.0], 80.0), [true, true, false, false]);
+        assert_eq!(fit_labels(&[40.0], -1.0), [false]);
+        assert_eq!(fit_labels(&[40.0, 40.0], 80.0), [true, true]);
+    }
+
+    #[test]
+    fn export_writes_callouts_and_highlights() {
+        let h = html_body("> [!TIP] Dùng **make**\n> Nhanh.\n");
+        assert_eq!(h, "<blockquote class=\"markdown-alert markdown-alert-tip\">\n<p class=\"markdown-alert-title\">Dùng <strong>make</strong></p>\n<p>Nhanh.</p>\n</blockquote>\n");
+        let h = html_body("> [!faq]- Sao?\n>\n> Vì thế.\n\n> thường\n");
+        assert!(h.starts_with("<details class=\"markdown-alert markdown-alert-faq\">\n<summary class=\"markdown-alert-title\">Sao?</summary>\n"), "{h}");
+        assert!(h.contains("<p>Vì thế.</p>\n</details>\n<blockquote>\n<p>thường</p>\n</blockquote>"), "{h}");
+        // A bare GitHub alert gets a title; quotes in it close in the right order.
+        let h = html_body("> [!NOTE]\n> a\n>\n> > b\n");
+        assert!(h.starts_with("<blockquote class=\"markdown-alert markdown-alert-note\">\n<p class=\"markdown-alert-title\">"), "{h}");
+        assert_eq!((h.matches("<blockquote").count(), h.matches("</blockquote>").count()), (2, 2));
+        assert!(html_body("==sớm== `==x==`\n").contains("<mark>sớm</mark> <code>==x==</code>"));
+        assert!(html_body("```\n==x==\n```\n").contains("==x=="));
+    }
+
+    #[test]
+    fn pasted_pictures_never_replace_a_file() {
+        let dir = temp_dir("paste");
+        let img = egui::ColorImage::filled([2, 1], Color32::RED);
+        let a = save_pasted(&dir, "bài viết", &img).unwrap();
+        let b = save_pasted(&dir, "bài viết", &img).unwrap();
+        assert_eq!(a, dir.join("images").join("bài-viết-1.png"));
+        assert_eq!(b, dir.join("images").join("bài-viết-2.png"));
+        assert!(std::fs::read(&a).unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(image_markdown(&a, Some(&dir)), "![bài-viết-1](images/bài-viết-1.png)");
+        assert!(save_pasted(&dir, "x", &egui::ColorImage::filled([0, 0], Color32::RED)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
