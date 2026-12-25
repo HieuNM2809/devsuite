@@ -8403,6 +8403,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Số ngày làm việc gồm cả ngày của mốc sau: từ thứ Hai đến thứ Sáu là 5 ngày thay vì 4.", "Working days include the day of the later time: Monday to Friday is 5 days instead of 4."),
             ("Ngày Thương binh – Liệt sĩ", "War Invalids and Martyrs Day"),
             ("Ngày Văn hoá Việt Nam", "Vietnam Culture Day"),
+            ("Đang đọc hoặc lọc file: chờ xong rồi xuất để không thiếu dòng", "Still reading or filtering the file: export once it is done so no line is missing"),
+            ("Hết kết quả: quay lại từ đầu file", "No more matches: starting over from the top of the file"),
+            ("Hết kết quả: quay lại từ cuối file", "No more matches: starting over from the end of the file"),
+            ("Tối đa {MAX_RULES} quy tắc tô màu", "At most {MAX_RULES} highlight rules"),
+            ("Đã chọn {} ký tự", "{} characters selected"),
+            ("Đã sao chép {} ký tự", "Copied {} characters"),
+            ("Sao chép “{short}”", "Copy “{short}”"),
+            ("Lọc theo “{short}”", "Filter by “{short}”"),
+            ("Loại trừ “{short}”", "Exclude “{short}”"),
+            ("Tô màu “{short}”", "Highlight “{short}”"),
+            ("Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nKéo trong một dòng, hoặc bấm đúp một từ  chọn chữ\nCtrl+C  sao chép phần đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Esc  bỏ chọn\nCtrl+Home  đầu file · Ctrl+End  cuối file và theo dõi\nCtrl+Shift+S  xuất các dòng đang hiện", "Shortcuts:\nCtrl+O  open file · Ctrl+W  close tab\nCtrl+Tab / Ctrl+Shift+Tab  switch tab\nCtrl+F  filter · F3 / Shift+F3  next / previous result\nCtrl+G  go to line\nCtrl+F2  bookmark line · F2 / Shift+F2  next / previous bookmark\nDrag inside a line, or double-click a word  select text\nCtrl+C  copy the selection · Ctrl+A  select all\nEnter  expand / collapse JSON · Esc  clear selection\nCtrl+Home  start of file · Ctrl+End  end of file and follow\nCtrl+Shift+S  export the shown lines"),
         ])
     })
 }
