@@ -9032,6 +9032,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Kéo tab · nhấp đúp tab", "Drag a tab · double-click a tab"),
             ("Đổi thứ tự · đổi tên", "Reorder · rename"),
             ("Chuột", "Mouse"),
+            ("Chỉ đọc {} thời điểm đầu tiên", "Only the first {} times are read"),
+            ("Ngày làm việc (trừ lễ)", "Working days (excluding holidays)"),
+            ("{} ngày làm việc (trừ lễ)", "{} working days (excluding holidays)"),
+            ("Đã nhận dạng: {} thời điểm", "Recognised: {} times"),
         ])
     })
 }
