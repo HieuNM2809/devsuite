@@ -8907,6 +8907,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các ô nhị phân không được chép sang dòng mới: chúng để giá trị mặc định", "Binary cells are not copied to the new row: they are left at their default"),
             ("Không ghi được dữ liệu nhị phân từ bảng: dùng câu lệnh SQL", "Binary data cannot be written from the grid: use an SQL statement"),
             ("Nhập database nguồn và đích trước", "Enter the source and target databases first"),
+            ("View: Mở preview", "View: Open preview"),
+            ("View: Mở preview bên cạnh", "View: Open preview to the side"),
+            ("Preview dùng cho file Markdown, Mermaid, SVG và CSV", "Preview works for Markdown, Mermaid, SVG and CSV files"),
+            ("Không đổi comment được: ngôn ngữ này không có comment, hoặc vùng chọn đã chứa comment", "Cannot toggle the comment: this language has none, or the selection already contains a comment"),
+            ("Về file nguồn (Ctrl+Shift+V)", "Back to the source file (Ctrl+Shift+V)"),
+            ("Mở preview (Ctrl+Shift+V)\nAlt+bấm: mở bên cạnh", "Open preview (Ctrl+Shift+V)\nAlt+click: open to the side"),
+            ("Mọi tab đang mở", "All open tabs"),
+            ("Sao chép ô", "Copy cell"),
+            ("Bấm để sắp xếp: tăng dần, giảm dần, thứ tự gốc", "Click to sort: ascending, descending, original order"),
+            ("File lớn: chỉ hiện phần đầu", "Large file: only the beginning is shown"),
         ])
     })
 }
