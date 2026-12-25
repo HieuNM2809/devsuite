@@ -8820,6 +8820,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Khối ghi chú", "Callout"),
             ("Dán ảnh chụp màn hình: lưu vào thư mục images cạnh tệp rồi chèn", "Paste a screenshot: saved in the images folder next to the file, then inserted"),
             ("Cập nhật", "Update"),
+            ("Khác nội dung", "Different text"),
+            ("Tới dòng lỗi", "Go to the problem row"),
         ])
     })
 }
