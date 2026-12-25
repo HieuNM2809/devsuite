@@ -88,6 +88,11 @@ const PIE_LIGHT: [&str; 12] = ["#a3c4f3", "#ffcf9e", "#f4a6a6", "#a8dadc", "#b5e
 /// Muted slices for a dark page (the dark theme's first one is near black).
 const PIE_DARK: [&str; 12] = ["#3e6a9e", "#a86a32", "#a34d4f", "#3f8682", "#4e7f45", "#9a8a3c", "#7a5a8c", "#a35a76", "#6e5a48", "#5c6670", "#2f7fa3", "#8a4f6e"];
 
+/// Branches, people and curves of the app look, dark enough for white words: the renderer's own are
+/// pure blue, yellow and lime.
+const GIT_LIGHT: [&str; 8] = ["#3f6fb5", "#23806f", "#b0601a", "#7a4fa3", "#b03a60", "#4c7a2e", "#7d6a1b", "#2f7796"];
+const GIT_DARK: [&str; 8] = ["#4f7fc4", "#2f8f7f", "#b8692a", "#8d63b8", "#b84a70", "#5c8f3a", "#8f7c2a", "#3d88ab"];
+
 const THEMES: [(&str, &str); 6] = [("auto", "Theo app"), ("default", "Default"), ("dark", "Dark"), ("forest", "Forest"), ("neutral", "Neutral"), ("modern", "Modern")];
 
 const DEFAULT_CONFIG: &str = "{\n  \"themeVariables\": {}\n}\n";
@@ -308,11 +313,12 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
         theme.pie_colors = (if look.dark { PIE_DARK } else { PIE_LIGHT }).map(str::to_string);
         // Labels sit on their lines: a plate in the page's color reads as a gap in the line.
         theme.edge_label_background = theme.background.clone();
-        if look.dark {
-            // Gray text on gray: the main branch and the first actor.
-            theme.git_colors[0] = "#4f7fc4".into();
-            theme.git_branch_label_colors.fill("#ffffff".into());
-        }
+        theme.git_colors = (if look.dark { GIT_DARK } else { GIT_LIGHT }).map(str::to_string);
+        theme.git_branch_label_colors.fill("#ffffff".into());
+        // The box of a HIGHLIGHT commit, and commit names on the page instead of a yellow strip.
+        theme.git_inv_colors.fill(theme.primary_text_color.clone());
+        theme.git_commit_label_color = theme.primary_text_color.clone();
+        theme.git_commit_label_background = theme.background.clone();
     }
     for src in [&config, &front, &init] {
         if let Some(v) = src.get("themeVariables") {
@@ -340,6 +346,12 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
         layout.mindmap.section_colors = PIE_DARK.map(str::to_string).to_vec();
         layout.mindmap.section_line_colors = layout.mindmap.section_colors.clone();
         layout.mindmap.section_label_colors = vec!["#ffffff".into(); PIE_DARK.len()];
+    } else if !own_bg {
+        layout.mindmap.root_fill = Some(GIT_LIGHT[0].into());
+        layout.mindmap.root_text = Some("#ffffff".into());
+        layout.mindmap.section_colors = PIE_LIGHT.map(str::to_string).to_vec();
+        layout.mindmap.section_line_colors = layout.mindmap.section_colors.clone();
+        layout.mindmap.section_label_colors = vec![theme.primary_text_color.clone(); PIE_LIGHT.len()];
     }
     for src in [&config, &front, &init] {
         for scope in [src, &src["flowchart"]] {
@@ -401,9 +413,17 @@ fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOp
         return Err(crate::i18n::tf(format!("Dòng {}: không đọc được \"{line}\", cần dạng A->>B: nội dung", n + 1)));
     }
     let src = seq.as_ref().map_or(src, |s| &s.src);
+    // The renderer draws a packet as a chain of boxes, whatever their bits.
+    if let Some(svg) = (kind == Some("Packet")).then(|| packet_svg(src, &opts.theme)).flatten() {
+        return Ok(svg);
+    }
     let mut graph = mr::parse_mermaid(src).map_err(|e| parse_error(src, &e.to_string()))?.graph;
-    // Drawn in its own band by `add_title` (the renderer's ran into the circle).
+    // Drawn in one style, in a band of their own, by `add_title` (the pie's ran into the circle).
     graph.pie_title = None;
+    graph.journey_title = None;
+    graph.quadrant.title = None;
+    graph.xychart.title = None;
+    graph.timeline.title = None;
     if graph.kind == mr::ir::DiagramKind::Er {
         // `: "ordered in"` is the label ordered in.
         for l in graph.edges.iter_mut().filter_map(|e| e.label.as_mut()) {
@@ -432,6 +452,7 @@ fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOp
         graph.edges.truncate(graph.edges.len() - held);
     }
     tidy(&mut layout, &graph, &opts, src.contains("UpdateRelStyle"));
+    part_labels(&mut layout);
     let fills = seq.as_ref().map(|s| sequence_frames(&mut layout, &graph, s, &opts.theme)).unwrap_or_default();
     gantt_axis(&mut layout, src);
     let ends = er_ends(&mut layout, &opts.theme) + &timeline_sections(&mut layout, &graph, &opts.theme);
@@ -440,7 +461,145 @@ fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOp
     if let Some(i) = svg.find("<rect").and_then(|i| svg[i..].find("/>").map(|j| i + j + 2)).filter(|_| !fills.is_empty()) {
         svg.insert_str(i, &fills);
     }
+    if layout.kind == mr::ir::DiagramKind::Radar {
+        svg = radar_scale(&svg, &layout, src, &opts.theme);
+    }
     Ok(mend_svg(layout.kind, svg, &layout, &opts.theme, &ends))
+}
+
+/// Text put into an SVG written here.
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The fields of a packet: (first bit, last bit, name). `0-15: "x"`, `106: "x"` or `+16: "x"` (the
+/// next 16 bits). None when a line cannot be read or the packet is absurdly long.
+fn packet_fields(src: &str) -> Option<Vec<(usize, usize, String)>> {
+    const MAX_BITS: usize = 32 * 256;
+    let mut out: Vec<(usize, usize, String)> = vec![];
+    for line in src.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("%%") || !line.starts_with(|c: char| c == '+' || c.is_ascii_digit()) {
+            continue;
+        }
+        let (range, name) = line.split_once(':')?;
+        let range = range.trim();
+        let next = out.last().map_or(0, |f| f.1 + 1);
+        let (a, b) = if let Some(n) = range.strip_prefix('+') {
+            (next, (next + n.trim().parse::<usize>().ok()?.min(MAX_BITS)).checked_sub(1)?)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (a.trim().parse().ok()?, b.trim().parse().ok()?)
+        } else {
+            let a = range.parse().ok()?;
+            (a, a)
+        };
+        if b < a || a < next || b >= MAX_BITS {
+            return None;
+        }
+        out.push((a, b, name.trim().trim_matches('"').to_string()));
+    }
+    Some(out).filter(|f| !f.is_empty())
+}
+
+/// A packet as Mermaid draws it: rows of 32 bits, each field as wide as its bits, their numbers above.
+fn packet_svg(src: &str, theme: &mermaid_rs_renderer::Theme) -> Option<String> {
+    const ROW: usize = 32;
+    const BIT: f32 = 28.0;
+    const H: f32 = 36.0;
+    const STEP: f32 = 58.0;
+    let fields = packet_fields(src)?;
+    let rows = fields.last()?.1 / ROW + 1;
+    let (w, h) = (ROW as f32 * BIT + 16.0, rows as f32 * STEP + 10.0);
+    let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"{}\"/>", theme.background);
+    let text = |x: f32, y: f32, size: f32, anchor: &str, s: &str| format!("<text x=\"{x:.2}\" y=\"{y:.2}\" text-anchor=\"{anchor}\" font-family=\"Segoe UI, sans-serif\" font-size=\"{size:.1}\" fill=\"{}\">{}</text>", theme.primary_text_color, esc(s));
+    for (a, b, name) in &fields {
+        // A field that goes on into the next rows is drawn as one box in each.
+        for row in a / ROW..=b / ROW {
+            let (from, to) = ((*a).max(row * ROW), (*b).min(row * ROW + ROW - 1));
+            let (x, y) = (8.0 + (from % ROW) as f32 * BIT, 20.0 + row as f32 * STEP);
+            let bw = (to - from + 1) as f32 * BIT;
+            let size = 14.0f32.min((bw - 6.0) / (name.chars().count().max(1) as f32 * 0.56)).max(6.0);
+            out += &format!("<rect x=\"{:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{H}\" rx=\"3\" fill=\"{}\" stroke=\"{}\"/>", x + 1.0, bw - 2.0, theme.primary_color, theme.primary_border_color);
+            out += &text(x + bw / 2.0, y + H / 2.0 + size * 0.35, size, "middle", name);
+            if from == to {
+                out += &text(x + bw / 2.0, y - 4.0, 10.0, "middle", &from.to_string());
+            } else {
+                out += &text(x + 2.0, y - 4.0, 10.0, "start", &from.to_string());
+                out += &text(x + bw - 2.0, y - 4.0, 10.0, "end", &to.to_string());
+            }
+        }
+    }
+    Some(out + "</svg>")
+}
+
+/// A radar drawn to its own `max` and `min` (the renderer always put the highest value on the outer
+/// ring), and in the app look's colours.
+fn radar_scale(svg: &str, l: &mermaid_rs_renderer::Layout, src: &str, theme: &mermaid_rs_renderer::Theme) -> String {
+    const RING: f32 = 300.0;
+    const HUES: [&str; 8] = ["240", "60", "80", "270", "300", "330", "0", "30"];
+    static SHAPE: OnceLock<regex::Regex> = OnceLock::new();
+    let limit = |k: &str| src.lines().find_map(|l| l.trim().strip_prefix(k).filter(|r| r.starts_with([' ', '\t'])).and_then(|r| r.trim().parse::<f32>().ok()));
+    let top = l.nodes.values().flat_map(|n| n.label.lines.iter().skip(1)).filter_map(|l| l.rsplit_once(':')?.1.trim().parse::<f32>().ok()).fold(0.0f32, f32::max);
+    let top = if top > 0.0 { top } else { 1.0 };
+    let (min, max) = (limit("min").unwrap_or(0.0).max(0.0), limit("max").unwrap_or(top));
+    let mut svg = svg.to_string();
+    if max > min && (max != top || min != 0.0) {
+        let re = re_once(&SHAPE, r#"<path d="M([-\d., L]+) Z" fill="hsl"#);
+        svg = re.replace_all(&svg, |c: &regex::Captures| {
+            let pts: Vec<String> = c[1].split(" L").filter_map(|p| p.split_once(',')).filter_map(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))).map(|(x, y)| {
+                let r = x.hypot(y);
+                let to = (r / RING * top - min) / (max - min);
+                let k = if r > 0.01 { to.clamp(0.0, 1.0) * RING / r } else { 0.0 };
+                format!("{:.3},{:.3}", x * k, y * k)
+            }).collect();
+            format!("<path d=\"M{} Z\" fill=\"hsl", pts.join(" L"))
+        }).into_owned();
+    }
+    if theme.git_colors[0] == GIT_LIGHT[0] || theme.git_colors[0] == GIT_DARK[0] {
+        for (h, c) in HUES.iter().zip(&theme.git_colors) {
+            svg = svg.replace(&format!("\"hsl({h}, 100%, 76.2745098039%)\""), &format!("\"{c}\""));
+        }
+        svg = svg.replace("fill-opacity=\"0.5\" stroke", "fill-opacity=\"0.25\" stroke");
+    }
+    svg
+}
+
+/// All sections of a journey on one line: the renderer put each lower than the last.
+fn journey_row(j: &mut mermaid_rs_renderer::layout::JourneyLayout) {
+    let Some(top) = j.sections.first().map(|s| s.y) else { return };
+    if j.tasks.iter().any(|t| t.section_idx >= j.sections.len()) {
+        return;
+    }
+    for t in &mut j.tasks {
+        let d = j.sections[t.section_idx].y - top;
+        t.y -= d;
+        t.score_y -= d;
+        t.actor_y = t.actor_y.map(|y| y - d);
+    }
+    let d = j.sections.iter().map(|s| s.y - top).fold(0.0, f32::max);
+    j.sections.iter_mut().for_each(|s| s.y = top);
+    if let Some(b) = &mut j.baseline {
+        b.1 -= d;
+    }
+    j.height -= d;
+}
+
+/// How light a colour is, 0 to 1 (WCAG's relative luminance).
+fn luminance([r, g, b, _]: [u8; 4]) -> f32 {
+    let f = |v: u8| {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+}
+
+/// The words of a box with its own fill (`style A fill:#e8f5e9`) when the theme's would not read on
+/// it: light words on a light box, on a dark page.
+fn readable_words(style: &mut mermaid_rs_renderer::ir::NodeStyle, ink: &str) {
+    let (Some(fill), Some(ink)) = (style.fill.as_deref().and_then(hex), hex(ink)) else { return };
+    let (a, b) = (luminance(fill), luminance(ink));
+    if style.text_color.is_none() && fill[3] > 127 && (a.max(b) + 0.05) / (a.min(b) + 0.05) < 3.0 {
+        style.text_color = Some(if a > 0.18 { "#111827" } else { "#f8fafc" }.into());
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -617,7 +776,8 @@ fn open_gaps(l: &mut mermaid_rs_renderer::Layout, flow: usize) {
         let (Some(a), Some(b)) = (end_box(l, &e.from), end_box(l, &e.to)) else { continue };
         let (ra, rb) = (bx(a.x, a.y, a.width, a.height), bx(b.x, b.y, b.width, b.height));
         let gap = |down: bool| if down { ra.min.y.max(rb.min.y) - ra.max.y.min(rb.max.y) } else { ra.min.x.max(rb.min.x) - ra.max.x.min(rb.max.x) };
-        let mut down = flow % 2 == 1;
+        // Blocks stand in rows whatever the direction: a line between two rows needs no room sideways.
+        let mut down = flow % 2 == 1 || l.kind == K::Block;
         if gap(down) <= 0.0 {
             down = !down;
         }
@@ -656,7 +816,7 @@ fn open_gaps(l: &mut mermaid_rs_renderer::Layout, flow: usize) {
         // Boxes in other ranks are in the way of a cut: a box with no other edge moves by itself.
         let mut ends = [(e.from.clone(), ra, rb), (e.to.clone(), rb, ra)];
         ends.reverse();
-        if !l.subgraphs.is_empty() {
+        if !l.subgraphs.is_empty() || l.kind == K::Block {
             continue;
         }
         for (id, me, other) in ends {
@@ -1083,6 +1243,38 @@ fn label_spot(l: &mermaid_rs_renderer::Layout, i: usize, boxes: &[egui::Rect], t
     best
 }
 
+/// A label that hides part of another line (two lines close together, there and back) moves to the
+/// side of its own upright line, still touching it.
+fn part_labels(l: &mut mermaid_rs_renderer::Layout) {
+    use mermaid_rs_renderer::ir::DiagramKind as K;
+    if !matches!(l.kind, K::Flowchart | K::Class | K::State | K::Er | K::Requirement) || l.edges.len() > 2 * ROUTE_MAX_NODES {
+        return;
+    }
+    let k = label_scale(l);
+    let boxes = obstacles(l);
+    let plate = |e: &mermaid_rs_renderer::layout::EdgeLayout| e.label.as_ref().filter(|t| t.width > 0.0).zip(e.label_anchor).map(|(t, a)| bx(a.0 - t.width * k / 2.0 - 4.5, a.1 - t.height * k / 2.0 - 2.5, t.width * k + 9.0, t.height * k + 5.0));
+    let mut moved = false;
+    for i in 0..l.edges.len() {
+        let (Some(r), Some(a)) = (plate(&l.edges[i]), l.edges[i].label_anchor) else { continue };
+        let crossed = |r: egui::Rect| l.edges.iter().enumerate().any(|(j, e)| j != i && e.points.windows(2).any(|w| seg_hits(w[0], w[1], r)));
+        if !crossed(r) {
+            continue;
+        }
+        let d = r.width() / 2.0 - 8.0;
+        let free = |r: egui::Rect| !crossed(r) && !boxes.iter().any(|b| boxes_meet(b.1.expand(6.0), r)) && !l.edges.iter().enumerate().any(|(j, e)| j != i && plate(e).is_some_and(|o| boxes_meet(o, r)));
+        let mut runs: Vec<(Pt, Pt)> = l.edges[i].points.windows(2).map(|w| (w[0], w[1])).filter(|(a, b)| (a.0 - b.0).abs() < 0.1).collect();
+        runs.sort_by(|a, b| (b.0.1 - b.1.1).abs().total_cmp(&(a.0.1 - a.1.1).abs()));
+        let spots = runs.iter().flat_map(|(p, q)| [0.5f32, 0.35, 0.65, 0.2, 0.8].into_iter().flat_map(move |f| [(p.0 - d, p.1 + (q.1 - p.1) * f), (p.0 + d, p.1 + (q.1 - p.1) * f)]));
+        if let Some(c) = spots.into_iter().find(|c| free(r.translate(egui::vec2(c.0 - a.0, c.1 - a.1)))) {
+            l.edges[i].label_anchor = Some(c);
+            moved = true;
+        }
+    }
+    if moved {
+        fit_page(l);
+    }
+}
+
 /// Moves the diagram to an 8 px margin and sizes the page to it.
 fn fit_page(l: &mut mermaid_rs_renderer::Layout) {
     let k = label_scale(l);
@@ -1164,12 +1356,18 @@ fn tidy(l: &mut mermaid_rs_renderer::Layout, graph: &mermaid_rs_renderer::Graph,
             sankey_space(s, &widths);
             (l.width, l.height) = (s.width, s.height);
         }
+        Data::Journey(j) => {
+            journey_row(j);
+            l.height = j.height;
+        }
         Data::C4(c) => {
             c4_space(c, own_c4_offsets);
             (l.width, l.height) = (c.viewbox_width, c.viewbox_height);
         }
         _ => {}
     }
+    let ink = &opts.theme.primary_text_color;
+    l.nodes.values_mut().map(|n| &mut n.style).chain(l.subgraphs.iter_mut().map(|s| &mut s.style)).for_each(|s| readable_words(s, ink));
 }
 
 /// Entity boxes only as tall as their rows (the renderer leaves about two blank ones).
@@ -1484,8 +1682,29 @@ fn mend_svg(kind: mermaid_rs_renderer::ir::DiagramKind, svg: String, l: &mermaid
             Some(i) => format!("{}{ends}{}", &svg[..i], &svg[i..]),
             None => svg,
         },
-        // Legend text: level with its colored square.
-        K::Pie => drop_start_text(&svg, theme.pie_legend_text_size * 0.35),
+        K::Pie => {
+            // Legend text: level with its colored square, and a little away from it.
+            static KEY: OnceLock<regex::Regex> = OnceLock::new();
+            let svg = drop_start_text(&svg, theme.pie_legend_text_size * 0.35);
+            let re = re_once(&KEY, r#"<text x="([\d.]+)"( y="[^"]*" text-anchor="start"[^>]*><tspan x=")[\d.]+""#);
+            let out = re.replace_all(&svg, |c: &regex::Captures| format!("<text x=\"{0:.2}\"{1}{0:.2}\"", num(c, 1) + 5.0, &c[2])).into_owned();
+            grow(&out, [0.0, 0.0, 8.0, 0.0], &theme.background, "").unwrap_or(out)
+        }
+        K::Journey => {
+            // Scores: dark words, as their circles are light on every page.
+            static SCORE: OnceLock<regex::Regex> = OnceLock::new();
+            let re = re_once(&SCORE, r#"(<circle [^>]*/><text [^>]* text-anchor="middle"[^>]* fill=")[^"]*(">\d+</text>)"#);
+            re.replace_all(&svg, "${1}#111827${2}").into_owned()
+        }
+        K::Sequence => {
+            // Message numbers of two digits ran over their circle.
+            static NUMBER: OnceLock<regex::Regex> = OnceLock::new();
+            let re = re_once(&NUMBER, r#"(<circle cx="[^"]*" cy=")([-\d.]+)(" r=")[\d.]+("[^>]*/><text x="[^"]*" y=")[-\d.]+(" text-anchor="middle"[^>]* font-size=")[\d.]+("[^>]*>)(\d+)</text>"#);
+            re.replace_all(&svg, |c: &regex::Captures| {
+                let (size, y) = (if c[7].len() > 2 { 9.0 } else { 11.0 }, num(c, 2));
+                format!("{}{y:.2}{}9.00{}{:.2}{}{size}{}{}</text>", &c[1], &c[3], &c[4], y + size * 0.36, &c[5], &c[6], &c[7])
+            }).into_owned()
+        }
         K::Radar => {
             // Axis names outside the circle, not across the end of their axis.
             static AXIS: OnceLock<regex::Regex> = OnceLock::new();
@@ -1553,6 +1772,15 @@ struct Unclosed {
     at: (usize, usize),
 }
 
+/// Where `find` first stands in `s` outside "quotes"; a quote left open hides nothing.
+fn find_unquoted(s: &str, find: char) -> Option<usize> {
+    let mut quote = false;
+    s.char_indices().find(|(_, c)| {
+        quote ^= *c == '"';
+        !quote && *c == find
+    }).map(|x| x.0).or_else(|| if quote { s.find(find) } else { None })
+}
+
 /// The first shape bracket, quote or `|label|` of a flowchart that is not closed on its line. The
 /// renderer drew `B{Ok?` as a box named "B{Ok?", away from the real node B; Mermaid calls it an error.
 fn flow_unclosed(src: &str) -> Option<Unclosed> {
@@ -1590,11 +1818,16 @@ fn flow_unclosed(src: &str) -> Option<Unclosed> {
             let c = rest.chars().next().unwrap_or(' ');
             let w = c.len_utf8();
             if c == '|' {
-                match rest[1..].find('|') {
+                match find_unquoted(&rest[1..], '|') {
                     Some(j) => i += j + 2,
                     None => return slip(i, "|", "|"),
                 }
                 last = i;
+                continue;
+            }
+            // Quoted words (an arrow's, a group's name, `label: "…"`) hold any character.
+            if c == '"' {
+                i += rest[1..].find('"').map_or(w, |j| j + 2);
                 continue;
             }
             let prev = line[..i].chars().next_back();
@@ -1605,8 +1838,9 @@ fn flow_unclosed(src: &str) -> Option<Unclosed> {
             }
             // Brackets in the words on an arrow are only words.
             if let Some(m) = words.find_iter(&line[last..i]).last() {
-                let t = &line[last + m.start() + 1..i];
-                if !["-->", "---", "==>", "===", ".->", ".-", "--x", "--o"].iter().any(|a| t[1.min(t.len())..].contains(a)) {
+                // After the arrow's opening two signs; the character before them, of any length, may be in the match.
+                let t = line[last + m.start()..i].trim_start_matches(|c| c != '-' && c != '=').get(2..).unwrap_or("");
+                if !["-->", "---", "==>", "===", ".->", ".-", "--x", "--o"].iter().any(|a| t.contains(a)) {
                     i += w;
                     continue;
                 }
@@ -1663,7 +1897,12 @@ fn unclosed(src: &str) -> Option<Unclosed> {
 }
 
 /// A one-click repair of a missing closing bracket, quote or `end`: (what is added, the text with it).
+/// It runs on the window's thread: a panic on odd text means no repair, not the end of the app.
 fn quick_fix(code: &str) -> Option<(&'static str, String)> {
+    std::panic::catch_unwind(|| close_open(code)).ok().flatten()
+}
+
+fn close_open(code: &str) -> Option<(&'static str, String)> {
     let src = prepare(code);
     let mut lines: Vec<String> = code.split('\n').map(str::to_string).collect();
     let cr = if lines.first().is_some_and(|l| l.ends_with('\r')) { "\r" } else { "" };
@@ -2048,6 +2287,7 @@ fn gantt_dates(graph: &mut mermaid_rs_renderer::Graph, src: &str) {
 /// The dates under a gantt written as its `axisFormat` says (d3's codes are strftime's).
 fn gantt_axis(l: &mut mermaid_rs_renderer::Layout, src: &str) {
     use chrono::format::{Item, StrftimeItems};
+    use std::fmt::Write;
     let Some(form) = src.lines().find_map(|l| l.trim().strip_prefix("axisFormat")).map(str::trim).filter(|f| !f.is_empty()) else { return };
     // An unknown code would panic when written.
     if StrftimeItems::new(form).any(|i| matches!(i, Item::Error)) {
@@ -2056,7 +2296,11 @@ fn gantt_axis(l: &mut mermaid_rs_renderer::Layout, src: &str) {
     let mermaid_rs_renderer::layout::DiagramData::Gantt(g) = &mut l.diagram else { return };
     for t in &mut g.ticks {
         if let Some(d) = chrono::NaiveDate::parse_from_str(&t.label, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0)) {
-            t.label = d.format(form).to_string();
+            // A code for what a plain date lacks (a time zone) is an error only when written.
+            let mut s = String::new();
+            if write!(s, "{}", d.format(form)).is_ok() {
+                t.label = s;
+            }
         }
     }
 }
@@ -2123,14 +2367,14 @@ fn hold_sources(graph: &mut mermaid_rs_renderer::Graph) -> usize {
         }
         depth
     };
-    let sources: Vec<&str> = graph.edges.iter().map(|e| e.from.as_str()).filter(|a| !into.contains_key(a)).collect::<Vec<_>>();
+    let sources: Vec<&str> = graph.edges.iter().filter(|e| e.from != e.to).map(|e| e.from.as_str()).filter(|a| !into.contains_key(a)).collect::<Vec<_>>();
     let mut firsts: Vec<&str> = vec![];
     sources.into_iter().for_each(|s| if !firsts.contains(&s) { firsts.push(s) });
     let mut add: Vec<(String, String)> = vec![];
     for s in &firsts {
         let depth = walk(firsts.iter().copied().filter(|o| o != s).collect());
         // The row of what it feeds first, without it.
-        let Some((t, d)) = next[s].iter().map(|t| (*t, depth.get(*t).copied().unwrap_or(0))).min_by_key(|x| x.1) else { continue };
+        let Some((t, d)) = next.get(s).into_iter().flatten().map(|t| (*t, depth.get(*t).copied().unwrap_or(0))).min_by_key(|x| x.1) else { continue };
         if d < 3 {
             continue;
         }
@@ -2568,7 +2812,7 @@ fn diagram_title(code: &str, kind: Option<&str>) -> Option<String> {
     if let Some(s) = front.filter(|s| !s.is_empty()) {
         return Some(s);
     }
-    if !matches!(kind, Some("Sequence" | "Radar" | "C4" | "Packet" | "Gantt")) {
+    if !matches!(kind, Some("Sequence" | "Radar" | "C4" | "Packet" | "Gantt" | "User journey" | "Quadrant" | "XY chart" | "Timeline")) {
         return None;
     }
     let s = diagram_lines(code).into_iter().map(str::trim).find_map(|l| l.strip_prefix("title").filter(|r| r.starts_with([' ', '\t', ':'])))?;
@@ -2862,6 +3106,15 @@ fn error_line(e: &str) -> Option<usize> {
 
 /// Panes narrower than this put the diagram under the editor.
 const STACK_BELOW: f32 = 560.0;
+
+/// Zoom and pan that show the whole width of a diagram, a tall one from its top: fitted whole, a
+/// long flowchart is too small to read.
+fn width_fit(natural: egui::Vec2, view: egui::Rect, base: egui::Pos2, present: bool) -> (f32, egui::Vec2) {
+    let z = ((view.width() - 80.0) / natural.x.max(1.0)).clamp(0.02, if present { 3.0 } else { 1.0 });
+    let h = natural.y * z;
+    let y = if h > view.height() - 110.0 { view.min.y + 30.0 + h / 2.0 - base.y } else { 0.0 };
+    (z, egui::vec2(0.0, y))
+}
 
 const ZOOM_MIN: f32 = 0.1;
 const ZOOM_MAX: f32 = 4.0;
@@ -3296,6 +3549,8 @@ pub struct Mermaid {
     ai_edit: bool,
     /// The request under way changes the open diagram (the file stays open) instead of starting one.
     ai_keep: bool,
+    /// The file and text the request was made for: an answer never goes into another one.
+    ai_for: (Option<PathBuf>, String),
     ai_rx: Option<Receiver<Result<String, String>>>,
     ai_at: Option<Instant>,
     /// The open completion list in the editor.
@@ -3335,6 +3590,8 @@ pub struct Mermaid {
     /// History rows' "+a −b" against the current text: (the text they were counted for,
     /// (version time, version length) → counts).
     hist_diff: (String, std::collections::HashMap<(i64, usize), (usize, usize)>),
+    /// The one-click repair for the text it was worked out for.
+    fix_for: Option<(String, Option<(&'static str, String)>)>,
     /// The Ctrl+G bar: its text and whether it takes the keyboard next frame.
     goto_q: Option<(String, bool)>,
     /// When the open file's time on disk was last looked at (auto reload), and the worker's
@@ -3403,6 +3660,12 @@ enum Confirm {
     ClearHistory,
     /// Save over a file that changed on disk since it was opened or saved here.
     Overwrite(PathBuf),
+}
+
+/// May an AI answer replace the text in place? Only a change of the diagram that was sent, still
+/// open and untouched: another file opened or words typed since would be overwritten.
+fn answer_fits(edit: bool, sent: &(Option<PathBuf>, String), path: Option<&std::path::Path>, code: &str) -> bool {
+    edit && sent.0.as_deref() == path && sent.1 == code
 }
 
 /// True when the file's time on disk is known to differ from the one seen at open/save.
@@ -3521,6 +3784,7 @@ impl Mermaid {
             outline_hover: None,
             confirm: None,
             disk_mtime: None,
+            fix_for: None,
             goto_q: None,
             disk_check: None,
             disk_rx: None,
@@ -3540,6 +3804,7 @@ impl Mermaid {
             ai_ask: std::env::var("DEVSUITE_NATIVE_MERMAID_AI").unwrap_or_default(),
             ai_edit: false,
             ai_keep: false,
+            ai_for: Default::default(),
             ai_rx: None,
             ai_at: None,
         }
@@ -3697,6 +3962,7 @@ impl Mermaid {
 
     fn ai_start(&mut self, fix: bool) {
         self.ai_keep = self.ai_edit || fix;
+        self.ai_for = (self.path.clone(), self.code.clone());
         let current = (self.ai_edit || fix).then(|| self.code.clone());
         let error = if fix { self.error.clone() } else { None };
         let prompt = ai_prompt(if fix { "" } else { &self.ai_ask }, current.as_deref(), error.as_deref());
@@ -4021,11 +4287,13 @@ impl Mermaid {
         let mut jump = None;
         let mut hover = None;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let w = ui.available_width() - 70.0;
-                ui.add(egui::TextEdit::singleline(&mut self.outline_q).align(egui::Align2::LEFT_CENTER).hint_text(t("Lọc nút, participant…")).desired_width(w.max(80.0)).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(8, 7)));
-                let shown = outline_filter(&items, &self.outline_q).len();
-                ui.add_sized([62.0, 30.0], egui::Label::new(RichText::new(if self.outline_q.trim().is_empty() { format!("{}", items.len()) } else { format!("{shown} / {}", items.len()) }).size(11.5).color(p.fg3)));
+            // The count ends where the rows' own right column does; the box takes the rest.
+            let shown = outline_filter(&items, &self.outline_q).len();
+            let count = if self.outline_q.trim().is_empty() { format!("{}", items.len()) } else { format!("{shown} / {}", items.len()) };
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(count).size(11.5).color(p.fg3));
+                ui.add(egui::TextEdit::singleline(&mut self.outline_q).align(egui::Align2::LEFT_CENTER).hint_text(t("Lọc nút, participant…")).desired_width(ui.available_width().max(80.0)).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin::symmetric(8, 7)));
             });
             ui.add_space(4.0);
             if items.is_empty() {
@@ -4054,10 +4322,12 @@ impl Mermaid {
                     let right = format!("{} · {}", t(it.tag), it.line + 1);
                     let rw = ui.fonts_mut(|f| f.layout_no_wrap(right.clone(), egui::FontId::proportional(11.0), p.fg3).size().x);
                     let font = if strong { egui::FontId::new(13.0, crate::theme::semibold()) } else { egui::FontId::proportional(13.0) };
-                    let label = kit::elide(ui, &it.label, (r.right() - rw - 16.0 - (x + 12.0)).max(20.0), 13.0);
+                    // Measured in the row's own font: a bold name is wider than a plain one.
+                    let label = kit::elide_with(&it.label, (r.right() - rw - 16.0 - (x + 12.0)).max(20.0), |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x));
+                    let cut_short = label != it.label;
                     ui.painter().text(egui::pos2(x + 12.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, p.fg);
                     ui.painter().text(r.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, right, egui::FontId::proportional(11.0), p.fg3);
-                    let resp = if it.label.chars().count() > 40 { resp.on_hover_text(&it.label) } else { resp };
+                    let resp = if cut_short { resp.on_hover_text(&it.label) } else { resp };
                     if resp.clicked() {
                         jump = Some(it.line);
                     }
@@ -4115,7 +4385,8 @@ impl Mermaid {
                 }
             }
         }
-        let ai = match self.ai_rx.as_ref().map(|r| r.try_recv()) {
+        // (An open question is answered first: the result may need to ask one of its own.)
+        let ai = match self.ai_rx.as_ref().filter(|_| self.confirm.is_none()).map(|r| r.try_recv()) {
             Some(Ok(r)) => Some(r),
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(Err(t("AI dừng giữa chừng, không có kết quả").to_string())),
             _ => None,
@@ -4126,14 +4397,16 @@ impl Mermaid {
                 Ok(code) => {
                     // Edits keep the file; a new diagram starts untitled. Either way the old text is in History.
                     // (Not by the error showing now: a new diagram must never be saved over the open file.)
-                    let keep = self.ai_keep;
                     self.ai_open = false;
-                    if !keep && self.dirty && self.path.is_some() {
-                        // Unsaved changes of an open file: ask, as every other new diagram does.
-                        self.request(Pending::Code(code, true));
-                    } else {
-                        self.set_code(&code, !keep);
+                    if answer_fits(self.ai_keep, &self.ai_for, self.path.as_deref(), &self.code) {
+                        self.set_code(&code, false);
                         self.dirty = true;
+                    } else {
+                        // A new diagram, or the file or text changed while Claude worked: it starts
+                        // untitled, after asking about unsaved changes of an open file.
+                        self.request(Pending::Code(code, true));
+                    }
+                    if self.confirm.is_none() {
                         self.note(t("AI đã vẽ xong — bản cũ nằm trong Lịch sử"));
                     }
                 }
@@ -4516,12 +4789,50 @@ impl Mermaid {
         ui.label(RichText::new(t("%%{init}%% trong code được ưu tiên hơn.")).size(11.5).color(p.fg3));
     }
 
+    fn share_menu(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        ui.set_min_width(250.0);
+        if ui.button(t("Sao chép link mermaid.live")).clicked() {
+            ctx.copy_text(self.live_link());
+            self.note(t("Đã copy link mermaid.live"));
+            ui.close();
+        }
+        if ui.button(t("Mở trên mermaid.live")).on_hover_text(t("Mở trình duyệt với nội dung sơ đồ này")).clicked() {
+            ctx.open_url(egui::OpenUrl::new_tab(self.live_link()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(t("Sao chép link ảnh PNG (mermaid.ink)")).clicked() {
+            ctx.copy_text(self.ink_link("img"));
+            self.note(t("Đã copy link ảnh"));
+            ui.close();
+        }
+        if ui.button(t("Sao chép link ảnh SVG (mermaid.ink)")).clicked() {
+            ctx.copy_text(self.ink_link("svg"));
+            self.note(t("Đã copy link ảnh"));
+            ui.close();
+        }
+        if ui.button(t("Sao chép Markdown")).on_hover_text("```mermaid … ```").clicked() {
+            ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
+            self.note(t("Đã copy Markdown"));
+            ui.close();
+        }
+        if ui.button(t("Sao chép mã Mermaid")).clicked() {
+            ctx.copy_text(self.code.clone());
+            self.note(t("Đã copy mã"));
+            ui.close();
+        }
+        ui.separator();
+        ui.label(RichText::new(t("Link chứa toàn bộ nội dung sơ đồ.")).size(11.5).color(p.fg3));
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 14, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Narrow: the lesser buttons go into "Thêm", so the row stays one row.
             let wide = ui.available_width();
-            let (narrow, small) = (wide < 1250.0, wide < 1000.0);
+            // ("Vẽ" and its dot take room while auto render is off.)
+            let fit = wide - if self.manual { 64.0 } else { 0.0 };
+            let (narrow, small, tiny) = (fit < 1250.0, fit < 1000.0, fit < 690.0);
             ui.spacing_mut().item_spacing.y = 4.0;
             // The row starts as tall as its buttons, so what comes before them is centered on them.
             let row_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 42.0);
@@ -4529,15 +4840,19 @@ impl Mermaid {
                 ui.spacing_mut().interact_size.y = row_h;
                 let title = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled.mmd".into());
                 // A long name is cut short (in full on hover); the unsaved dot stays in sight.
-                let shown = kit::elide(ui, &title, if wide < 600.0 { 84.0 } else { 140.0 }, 12.5);
+                let shown = kit::elide(ui, &title, if tiny { 76.0 } else if fit < 760.0 { 84.0 } else { 140.0 }, 12.5);
+                // A split pane has the page's icon in its own header.
+                let icon_w = if tiny { 0.0 } else { 26.0 };
                 // Icon, name and file chip painted in one piece, on one middle line with the buttons.
                 let (name_font, file_font) = (egui::FontId::new(16.0, crate::theme::semibold()), egui::FontId::proportional(12.5));
                 let (name_w, file_w) = ui.fonts_mut(|f| (if narrow { -10.0 } else { f.layout_no_wrap("Mermaid".into(), name_font.clone(), p.fg).size().x }, f.layout_no_wrap(shown.clone(), file_font.clone(), p.fg2).size().x));
                 let dot_w = if self.dirty { 12.0 } else { 0.0 };
                 let chip_w = file_w + dot_w + 20.0;
-                let (head, _) = ui.allocate_exact_size(egui::vec2(26.0 + name_w + 10.0 + chip_w, 42.0), egui::Sense::hover());
+                let (head, _) = ui.allocate_exact_size(egui::vec2(icon_w + name_w + 10.0 + chip_w, 42.0), egui::Sense::hover());
                 let mid = head.center().y;
-                crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(head.left() + 9.0, mid), egui::Vec2::splat(18.0)), "mermaid", 18.0, p.accent);
+                if !tiny {
+                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(head.left() + 9.0, mid), egui::Vec2::splat(18.0)), "mermaid", 18.0, p.accent);
+                }
                 if !narrow {
                     ui.painter().text(egui::pos2(head.left() + 26.0, mid), egui::Align2::LEFT_CENTER, "Mermaid", name_font, p.fg);
                 }
@@ -4602,7 +4917,7 @@ impl Mermaid {
                     self.tpl_q.clear();
                     self.request(Pending::Code(c.to_string(), true));
                 }
-                if kit::tb_btn(ui, p, "ai-claude", t("AI"), true).on_hover_text(t("Tạo hoặc sửa sơ đồ bằng Claude")).clicked() {
+                if !tiny && kit::tb_btn(ui, p, "ai-claude", t("AI"), true).on_hover_text(t("Tạo hoặc sửa sơ đồ bằng Claude")).clicked() {
                     self.ai_open = true;
                 }
                 // Insert: line snippets for the diagram type, put after the cursor's line.
@@ -4634,11 +4949,13 @@ impl Mermaid {
                 if let Some(text) = insert {
                     self.insert_snippet(ctx, text);
                 }
-                kit::tb_sep(ui, p);
+                if !tiny {
+                    kit::tb_sep(ui, p);
+                }
                 if !small && kit::tb_btn(ui, p, "new-file", t("Mới"), true).clicked() {
                     self.new_diagram();
                 }
-                if kit::tb_btn(ui, p, "folder", t("Mở"), true).on_hover_text(t("Mở file .mmd")).clicked() {
+                if !tiny && kit::tb_btn(ui, p, "folder", t("Mở"), true).on_hover_text(t("Mở file .mmd")).clicked() {
                     self.ask("open", String::new());
                 }
                 if !small {
@@ -4654,7 +4971,9 @@ impl Mermaid {
                 if !small && kit::tb_btn(ui, p, "save", t("Lưu thành"), true).clicked() {
                     self.ask("save", format!("{}.mmd", self.base_name()));
                 }
-                kit::tb_sep(ui, p);
+                if !tiny {
+                    kit::tb_sep(ui, p);
+                }
                 let cur = THEMES.iter().find(|x| x.0 == self.theme).map_or("Theo app", |x| x.1);
                 if !narrow {
                     let th = kit::tb_btn(ui, p, "sun", &format!("Theme: {}", t(cur)), true);
@@ -4680,7 +4999,9 @@ impl Mermaid {
                 }
                 // Laid from the right edge, or after the others when the row wraps: the same order on screen.
                 let right_side = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui, u8)| {
-                    if narrow {
+                    if tiny {
+                        [4, 0].into_iter().for_each(|n| add(ui, n));
+                    } else if narrow {
                         [4, 3, 1, 0].into_iter().for_each(|n| add(ui, n));
                     } else {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| (0..5).for_each(|n| add(ui, n)));
@@ -4691,6 +5012,24 @@ impl Mermaid {
                         let more = kit::tb_btn(ui, p, "more", t("Thêm"), true);
                         egui::Popup::menu(&more).show(|ui| {
                             ui.set_min_width(230.0);
+                            if tiny {
+                                if ui.button(t("Tạo hoặc sửa sơ đồ bằng Claude")).clicked() {
+                                    self.ai_open = true;
+                                    ui.close();
+                                }
+                                ui.menu_button(t("Chia sẻ"), |ui| self.share_menu(ui, p, ctx));
+                                if ui.add(egui::Button::new(if self.present { t("Thoát") } else { t("Toàn màn") }).shortcut_text("F11")).on_hover_text(t("Chỉ xem sơ đồ (Esc để thoát)")).clicked() {
+                                    self.present = !self.present;
+                                    self.fit = true;
+                                    self.pan = egui::Vec2::ZERO;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button(t("Mở file .mmd")).clicked() {
+                                    self.ask("open", String::new());
+                                    ui.close();
+                                }
+                            }
                             if small {
                                 if ui.button(t("Mới")).clicked() {
                                     self.new_diagram();
@@ -4747,41 +5086,7 @@ impl Mermaid {
                             kit::tb_sep(ui, p);
                         }
                         let share = kit::tb_btn(ui, p, "link", t("Chia sẻ"), true);
-                        egui::Popup::menu(&share).show(|ui| {
-                            ui.set_min_width(250.0);
-                            if ui.button(t("Sao chép link mermaid.live")).clicked() {
-                                ctx.copy_text(self.live_link());
-                                self.note(t("Đã copy link mermaid.live"));
-                                ui.close();
-                            }
-                            if ui.button(t("Mở trên mermaid.live")).on_hover_text(t("Mở trình duyệt với nội dung sơ đồ này")).clicked() {
-                                ctx.open_url(egui::OpenUrl::new_tab(self.live_link()));
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button(t("Sao chép link ảnh PNG (mermaid.ink)")).clicked() {
-                                ctx.copy_text(self.ink_link("img"));
-                                self.note(t("Đã copy link ảnh"));
-                                ui.close();
-                            }
-                            if ui.button(t("Sao chép link ảnh SVG (mermaid.ink)")).clicked() {
-                                ctx.copy_text(self.ink_link("svg"));
-                                self.note(t("Đã copy link ảnh"));
-                                ui.close();
-                            }
-                            if ui.button(t("Sao chép Markdown")).on_hover_text("```mermaid … ```").clicked() {
-                                ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
-                                self.note(t("Đã copy Markdown"));
-                                ui.close();
-                            }
-                            if ui.button(t("Sao chép mã Mermaid")).clicked() {
-                                ctx.copy_text(self.code.clone());
-                                self.note(t("Đã copy mã"));
-                                ui.close();
-                            }
-                            ui.separator();
-                            ui.label(RichText::new(t("Link chứa toàn bộ nội dung sơ đồ.")).size(11.5).color(p.fg3));
-                        });
+                        egui::Popup::menu(&share).show(|ui| self.share_menu(ui, p, ctx));
                         if narrow {
                             kit::tb_sep(ui, p);
                         }
@@ -5557,8 +5862,9 @@ impl Mermaid {
             y += step;
         }
         let resp = ui.interact(pv_rect, ui.make_persistent_id("mm-preview"), egui::Sense::click_and_drag());
+        // (Below the smallest step of the zoom buttons too: a long diagram in a split pane was cut off.)
         if self.fit && self.natural.x > 0.0 {
-            self.zoom = ((pv_rect.width() - 80.0) / self.natural.x).min((pv_rect.height() - 110.0) / self.natural.y).clamp(ZOOM_MIN, if self.present { 3.0 } else { 1.0 });
+            self.zoom = ((pv_rect.width() - 80.0) / self.natural.x).min((pv_rect.height() - 110.0) / self.natural.y).clamp(0.02, if self.present { 3.0 } else { 1.0 });
         }
         // The diagram's center sits here when not panned.
         let base = pv_rect.center() - egui::vec2(0.0, 16.0);
@@ -5588,9 +5894,13 @@ impl Mermaid {
         // + / − / 0 (fit) / 1 (1:1) while no text box has the keyboard, like an image viewer.
         if self.natural.x > 0.0 && self.confirm.is_none() && !self.ai_open && ctx.memory(|m| m.focused().is_none()) {
             let none = egui::Modifiers::NONE;
-            let (zin, zout, fit, one) = ui.input_mut(|i| {
-                (i.consume_key(none, egui::Key::Plus) || i.consume_key(none, egui::Key::Equals), i.consume_key(none, egui::Key::Minus), i.consume_key(none, egui::Key::Num0), i.consume_key(none, egui::Key::Num1))
+            let (zin, zout, fit, one, width) = ui.input_mut(|i| {
+                (i.consume_key(none, egui::Key::Plus) || i.consume_key(none, egui::Key::Equals), i.consume_key(none, egui::Key::Minus), i.consume_key(none, egui::Key::Num0), i.consume_key(none, egui::Key::Num1), i.consume_key(none, egui::Key::Num2))
             });
+            if width {
+                self.fit = false;
+                (self.zoom, self.pan) = width_fit(self.natural, pv_rect, base, self.present);
+            }
             if zin || zout {
                 let z1 = zoom_step(self.zoom, zin);
                 self.pan = zoom_pan(self.pan, base, self.zoom, z1, base);
@@ -5693,16 +6003,24 @@ impl Mermaid {
             }
         } else if self.error.is_none() {
             painter.text(pv_rect.center(), egui::Align2::CENTER_CENTER, t("Đang vẽ…"), egui::FontId::proportional(14.0), p.fg2);
+        } else if !self.error_open && pv_rect.height() > 280.0 {
+            // An error before the first drawing: say so instead of leaving the canvas blank.
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(pv_rect.shrink2(egui::vec2(24.0, 0.0)).with_min_y(pv_rect.min.y + 90.0)));
+            kit::empty_state(&mut ui, p, "mermaid", RichText::new(t("Chưa vẽ được sơ đồ")).family(crate::theme::semibold()).size(14.0), t("Sửa chỗ lỗi nêu ở trên, sơ đồ sẽ hiện tại đây"), |_| {});
         }
 
-        // Floating zoom bar, bottom right.
-        let zb = egui::Rect::from_min_size(pv_rect.right_bottom() - egui::vec2(262.0, 52.0), egui::vec2(248.0, 38.0));
+        // Floating zoom bar, bottom right: as far from the edge as the error banner, whatever its
+        // words take (its width is the last frame's).
+        let zw_id = egui::Id::NULL.with("mm-zoom-w");
+        let zw = ctx.data(|d| d.get_temp::<f32>(zw_id)).unwrap_or(270.0);
+        let zb = egui::Rect::from_min_size(pv_rect.right_bottom() - egui::vec2(zw + 14.0, 52.0), egui::vec2(zw, 38.0));
         let mut zui = ui.new_child(egui::UiBuilder::new().max_rect(zb));
         // A preview narrower than the bar: it would cover the editor; keys and Ctrl+wheel still zoom.
-        if pv_rect.width() < 280.0 {
+        // Nothing drawn yet: nothing to zoom.
+        if pv_rect.width() < zw + 28.0 || self.tex.is_none() {
             zui.set_invisible();
         }
-        egui::Frame::new()
+        let bar = egui::Frame::new()
             .fill(p.bg)
             .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(19)
@@ -5732,6 +6050,10 @@ impl Mermaid {
                         self.fit = true;
                         self.pan = egui::Vec2::ZERO;
                     }
+                    if ui.add(pill(false, t("Bề rộng"))).on_hover_text(t("Vừa bề rộng, xem từ trên xuống (phím 2)")).clicked() {
+                        self.fit = false;
+                        (self.zoom, self.pan) = width_fit(self.natural, pv_rect, base, self.present);
+                    }
                     if ui.add(pill(!self.fit && (self.zoom - 1.0).abs() < 1e-3, "1:1")).on_hover_text(t("Kích thước thật")).clicked() {
                         self.zoom = 1.0;
                         self.fit = false;
@@ -5739,68 +6061,102 @@ impl Mermaid {
                     }
                 });
             });
+        let w = bar.response.rect.width();
+        if (w - zw).abs() > 0.5 {
+            ctx.data_mut(|d| d.insert_temp(zw_id, w));
+            ctx.request_repaint();
+        }
 
         self.minimap_ui(ui, p, pv_rect, base);
 
         // Error banner (the last good diagram stays visible); click for the full text.
         if let Some(e) = self.error.clone() {
             let full = self.error_open;
-            let h = if full { 150.0 } else { 46.0 };
-            let r = egui::Rect::from_min_max(egui::pos2(pv_rect.min.x + 14.0, pv_rect.min.y + 14.0), egui::pos2(pv_rect.max.x - 14.0, pv_rect.min.y + 14.0 + h));
+            // A missing bracket or `end` needs no AI. Worked out once per text, not every frame.
+            if self.fix_for.as_ref().is_none_or(|f| f.0 != self.code) {
+                self.fix_for = Some((self.code.clone(), Some(&self.code).filter(|c| c.len() < 50_000).and_then(|c| quick_fix(c))));
+            }
+            let fix = self.fix_for.as_ref().and_then(|f| f.1.clone());
+            let place = error_pos(&e).filter(|_| !self.present);
+            let at = place.map(|(l, col)| match col {
+                Some(c) => crate::i18n::tf(format!("Dòng {l}, cột {c}")),
+                None => crate::i18n::tf(format!("Dòng {l}")),
+            });
+            let msg = if self.present { &e } else { error_text(&e) }.lines().next().unwrap_or("").to_string();
+            let busy = self.ai_rx.is_some();
+            let ai_label = if busy { t("AI đang sửa…") } else { t("Sửa bằng AI") };
+            let fix_label = fix.as_ref().map(|f| crate::i18n::tf(format!("Thêm {} còn thiếu", f.0)));
+            // The message keeps its words: when they do not fit beside the buttons, these go under it.
+            let need = ui.fonts_mut(|f| {
+                let mut w = |s: &str, size: f32| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(size), p.fg).size().x;
+                let btns: f32 = [Some(ai_label), Some(t("Sao chép")), fix_label.as_deref()].into_iter().flatten().map(|s| w(s, 12.0) + 32.0).sum();
+                w(&msg, 12.5) + at.as_deref().map_or(0.0, |s| w(s, 14.0) + 36.0) + btns + 70.0
+            });
+            let room = pv_rect.width() - 28.0;
+            let one_row = need <= room;
+            let h = if one_row { 46.0 } else { 80.0 } + if full { 104.0 } else { 0.0 };
+            let r = egui::Rect::from_min_size(pv_rect.min + egui::vec2(14.0, 14.0), egui::vec2(room, h));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
             let (fill, stroke, text) = if dark {
                 (Color32::from_rgb(0x3d, 0x1d, 0x20), Color32::from_rgb(0x8e, 0x2f, 0x35), Color32::from_rgb(0xff, 0xa1, 0x98))
             } else {
                 (Color32::from_rgb(0xff, 0xeb, 0xe9), Color32::from_rgb(0xf5, 0xb5, 0xb0), Color32::from_rgb(0x82, 0x07, 0x1e))
             };
-            let (mut jumped, mut copy, mut fixed) = (false, false, None);
-            let narrow = r.width() < 420.0;
+            let (mut go, mut ask_ai, mut copy, mut fixed) = (None, false, false, None);
+            let mut buttons = |ui: &mut egui::Ui, order: [u8; 3]| order.into_iter().for_each(|n| match n {
+                0 => {
+                    if let Some((label, (_, code))) = fix_label.as_deref().zip(fix.as_ref()) {
+                        if ui.add(egui::Button::new(RichText::new(label).size(12.0))).on_hover_text(t("Đóng phần còn mở; bản cũ nằm trong Lịch sử")).clicked() {
+                            fixed = Some(code.clone());
+                        }
+                    }
+                }
+                1 => {
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new(ai_label).size(12.0))).on_hover_text(t("Gửi mã và lỗi tới Claude để sửa")).clicked() {
+                        ask_ai = true;
+                    }
+                }
+                _ => {
+                    if ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
+                        copy = true;
+                    }
+                }
+            });
             let fr = egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(&mut child, |ui| {
                 ui.set_width(r.width() - 24.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("⚠").color(text));
-                    if let Some((l, col)) = error_pos(&e).filter(|_| !self.present) {
-                        let at = match col {
-                            Some(c) => crate::i18n::tf(format!("Dòng {l}, cột {c}")),
-                            None => crate::i18n::tf(format!("Dòng {l}")),
-                        };
+                    if let Some(((l, col), at)) = place.zip(at.as_ref()) {
                         // The place, as a link: the editor jumps there.
                         let link = ui.add(egui::Button::new(RichText::new(format!("{at} ↗")).family(crate::theme::semibold()).color(text).underline()).frame(false));
                         if link.on_hover_text(t("Đến chỗ lỗi trong trình soạn thảo")).clicked() {
-                            self.goto = Some((l.saturating_sub(1), col));
-                            self.side = Side::Code;
-                            jumped = true;
+                            go = Some((l.saturating_sub(1), col));
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let busy = self.ai_rx.is_some();
-                        if ui.add_enabled(!busy, egui::Button::new(RichText::new(if busy { t("AI đang sửa…") } else { t("Sửa bằng AI") }).size(12.0))).on_hover_text(t("Gửi mã và lỗi tới Claude để sửa")).clicked() {
-                            self.ai_start(true);
-                            jumped = true;
-                        }
-                        // A missing bracket or `end` needs no AI.
-                        if let Some((add, code)) = Some(&self.code).filter(|c| c.len() < 50_000).and_then(|c| quick_fix(c)) {
-                            if ui.add(egui::Button::new(RichText::new(crate::i18n::tf(format!("Thêm {add} còn thiếu"))).size(12.0))).on_hover_text(t("Đóng phần còn mở; bản cũ nằm trong Lịch sử")).clicked() {
-                                fixed = Some(code);
-                                jumped = true;
-                            }
-                        }
-                        // In a narrow preview the copy button moves into the opened banner.
-                        if !narrow && ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
-                            copy = true;
-                        }
-                        ui.add(egui::Label::new(RichText::new(if self.present { &e } else { error_text(&e) }.lines().next().unwrap_or("")).size(12.5).color(text)).truncate());
-                    });
+                    if one_row {
+                        ui.label(RichText::new(&msg).size(12.5).color(text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui, [2, 1, 0]));
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(&msg).size(12.5).color(text)).truncate());
+                    }
                 });
+                if !one_row {
+                    ui.horizontal(|ui| buttons(ui, [0, 1, 2]));
+                }
                 if full {
-                    if narrow && ui.add(egui::Button::new(RichText::new(t("Sao chép")).size(12.0))).on_hover_text(t("Sao chép toàn bộ thông báo lỗi")).clicked() {
-                        copy = true;
-                    }
-                    egui::ScrollArea::vertical().max_height(if narrow { 74.0 } else { 100.0 }).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(96.0).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&e).monospace().size(11.5).color(text)).wrap());
                     });
                 }
             });
+            let acted = go.is_some() || ask_ai || copy || fixed.is_some();
+            if let Some(at) = go {
+                self.goto = Some(at);
+                self.side = Side::Code;
+            }
+            if ask_ai {
+                self.ai_start(true);
+            }
             if let Some(code) = fixed {
                 self.set_code(&code, false);
                 self.dirty = true;
@@ -5809,7 +6165,7 @@ impl Mermaid {
                 ui.ctx().copy_text(e.clone());
                 self.note(t("Đã copy thông báo lỗi"));
             }
-            if fr.response.interact(egui::Sense::click()).on_hover_text(t("Bấm để xem đầy đủ")).clicked() && !jumped && !copy {
+            if fr.response.interact(egui::Sense::click()).on_hover_text(t("Bấm để xem đầy đủ")).clicked() && !acted {
                 self.error_open = !self.error_open;
             }
         }
@@ -5820,7 +6176,7 @@ impl Mermaid {
 fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
     ui.label(RichText::new(t("Phím tắt")).family(crate::theme::semibold()));
     ui.add_space(4.0);
-    let rows: [(&str, &str); 19] = [
+    let rows: [(&str, &str); 20] = [
         ("Ctrl+Enter", t("Vẽ lại ngay")),
         ("Ctrl+S", t("Lưu")),
         ("Ctrl+Shift+S", t("Lưu thành")),
@@ -5838,6 +6194,7 @@ fn shortcuts_ui(ui: &mut egui::Ui, p: &Palette) {
         ("Ctrl+lăn chuột", t("Phóng to / thu nhỏ")),
         ("+ / −", t("Phóng to / thu nhỏ (khi không gõ chữ)")),
         ("0 / 1", t("Vừa khung / kích thước thật")),
+        ("2", t("Vừa bề rộng")),
         ("Nhấp đúp", t("Vừa khung")),
         ("Nhấp vào hình", t("Đến dòng của hình đó")),
     ];
@@ -7236,6 +7593,108 @@ mod tests {
                 assert!(v.iter().all(|n| n.is_finite()) && v[2] > 0.0 && v[3] > 0.0, "{code}: {v:?}");
             }
         }
+    }
+
+    #[test]
+    fn unclosed_check_takes_any_character() {
+        // The character before the arrow is three bytes long: this cut closed the app.
+        let code = "flowchart LR\n  Máy_chủ-- gọi API(v1) --> DB\n";
+        assert_eq!((flow_unclosed(code), quick_fix(code)), (None, None));
+        for code in ["flowchart LR\n  ạ-- 🚀(", "flowchart LR\n ế== ả(ộ", "flowchart LR\n 🚀-. é[", "flowchart LR\n A--ế|\"ộ"] {
+            let _ = quick_fix(code);
+            assert!(std::panic::catch_unwind(|| close_open(code)).is_ok(), "{code}");
+        }
+    }
+
+    #[test]
+    fn quoted_words_may_hold_a_bar() {
+        for line in ["subgraph \"A | B\"\n A --> B\n end", "A -- \"a | b\" --> C", "A@{ shape: rect, label: \"a | b\" }", "A -->|\"a | b\"| C", "A -- \"x (y\" --> C"] {
+            let code = format!("flowchart LR\n {line}\n");
+            assert_eq!((flow_unclosed(&code), quick_fix(&code)), (None, None), "{line}");
+        }
+        assert_eq!(quick_fix("flowchart LR\n A -->|a B\n").map(|x| x.0), Some("|"));
+        assert_eq!((find_unquoted("a \"|\" |", '|'), find_unquoted("\"a | b", '|')), (Some(6), Some(3)));
+    }
+
+    #[test]
+    fn a_node_that_points_at_itself_renders() {
+        for code in ["flowchart LR\n A --> A\n", "flowchart TD\n A --> B\n C --> C\n", "stateDiagram-v2\n A --> A\n"] {
+            assert!(to_svg(code, &look("auto", "")).is_ok(), "{code}");
+        }
+    }
+
+    #[test]
+    fn ai_answers_stay_with_the_text_that_was_sent() {
+        let a = (Some(PathBuf::from("a.mmd")), "x".to_string());
+        assert!(answer_fits(true, &a, Some(std::path::Path::new("a.mmd")), "x"));
+        assert!(!answer_fits(true, &a, Some(std::path::Path::new("b.mmd")), "x"));
+        assert!(!answer_fits(true, &a, Some(std::path::Path::new("a.mmd")), "x typed"));
+        assert!(!answer_fits(true, &a, None, "x") && !answer_fits(false, &a, Some(std::path::Path::new("a.mmd")), "x"));
+    }
+
+    #[test]
+    fn width_fit_shows_a_tall_diagram_from_its_top() {
+        let view = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(480.0, 600.0));
+        let base = view.center() - egui::vec2(0.0, 16.0);
+        // 800 wide in 400: half size, its top 30 px under the pane's.
+        let (z, pan) = width_fit(egui::vec2(800.0, 4000.0), view, base, false);
+        assert!((z - 0.5).abs() < 1e-4 && (base.y + pan.y - 4000.0 * z / 2.0 - 80.0).abs() < 0.1, "{z} {pan:?}");
+        // One that fits stays in the middle, and small ones are not blown up.
+        assert_eq!(width_fit(egui::vec2(200.0, 100.0), view, base, false), (1.0, egui::Vec2::ZERO));
+    }
+
+    #[test]
+    fn labels_make_way_for_the_line_beside_them() {
+        let mut l = laid_out("stateDiagram-v2\n A --> B: gửi duyệt\n B --> A: trả lại\n");
+        part_labels(&mut l);
+        let a: Vec<egui::Rect> = l.edges.iter().map(|e| { let (t, a) = (e.label.as_ref().unwrap(), e.label_anchor.unwrap()); bx(a.0 - t.width / 2.0, a.1 - t.height / 2.0, t.width, t.height) }).collect();
+        for (i, r) in a.iter().enumerate() {
+            assert!(!l.edges[1 - i].points.windows(2).any(|w| seg_hits(w[0], w[1], *r)), "{i} covers the other line");
+        }
+    }
+
+    #[test]
+    fn packets_are_rows_of_bits() {
+        let f = packet_fields("packet-beta\n title X\n 0-15: \"Cổng nguồn\"\n +16: \"Đích\"\n 32: \"U\"\n").unwrap();
+        assert_eq!(f, vec![(0, 15, "Cổng nguồn".to_string()), (16, 31, "Đích".to_string()), (32, 32, "U".to_string())]);
+        for bad in ["packet", "packet\n 5-2: \"a\"", "packet\n 0-7: \"a\"\n 3-9: \"b\"", "packet\n +0: \"a\"", "packet\n 0-99999999999: \"a\""] {
+            assert!(packet_fields(bad).is_none(), "{bad}");
+        }
+        // 40 bits in one field: a box in each of two rows.
+        let (svg, _) = to_svg("packet-beta\n 0-39: \"Dữ liệu\"\n", &look("auto", "")).unwrap();
+        assert_eq!(svg.matches("Dữ liệu").count(), 2);
+    }
+
+    #[test]
+    fn radar_keeps_its_own_scale() {
+        // 5 of 10 is half way out: 150 of the ring's 300.
+        let (svg, _) = to_svg("radar-beta\n axis a[\"A\"], b[\"B\"], c[\"C\"]\n curve x[\"X\"]{5, 5, 5}\n max 10\n", &look("auto", "")).unwrap();
+        assert!(svg.contains("-150.000 L") && !svg.contains("hsl("), "{svg}");
+        // Without max the highest value is on the ring.
+        let (svg, _) = to_svg("radar-beta\n axis a[\"A\"], b[\"B\"], c[\"C\"]\n curve x[\"X\"]{5, 5, 5}\n", &look("auto", "")).unwrap();
+        assert!(svg.contains("-300.000 L"), "{svg}");
+    }
+
+    #[test]
+    fn a_time_zone_in_the_axis_format_is_no_panic() {
+        assert!(to_svg("gantt\n dateFormat YYYY-MM-DD\n axisFormat %d %Z\n section A\n X: a, 2026-01-01, 5d\n", &look("auto", "")).is_ok());
+        for f in ["%z", "%+", "%Q", "%"] {
+            assert!(to_svg(&format!("gantt\n dateFormat YYYY-MM-DD\n axisFormat {f}\n section A\n X: a, 2026-01-01, 5d\n"), &look("auto", "")).is_ok(), "{f}");
+        }
+    }
+
+    #[test]
+    fn words_read_on_a_box_with_its_own_fill() {
+        let mut s = mermaid_rs_renderer::ir::NodeStyle { fill: Some("#e8f5e9".into()), ..Default::default() };
+        readable_words(&mut s, "#e0dfdf");
+        assert_eq!(s.text_color.as_deref(), Some("#111827"));
+        // Dark words already read there, and a colour given stays.
+        let mut s = mermaid_rs_renderer::ir::NodeStyle { fill: Some("#e8f5e9".into()), ..Default::default() };
+        readable_words(&mut s, "#0F172A");
+        assert_eq!(s.text_color, None);
+        let mut s = mermaid_rs_renderer::ir::NodeStyle { fill: Some("#ffffff".into()), text_color: Some("#eeeeee".into()), ..Default::default() };
+        readable_words(&mut s, "#e0dfdf");
+        assert_eq!(s.text_color.as_deref(), Some("#eeeeee"));
     }
 
     #[test]
