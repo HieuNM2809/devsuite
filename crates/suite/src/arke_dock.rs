@@ -200,7 +200,7 @@ mod imp {
     }
 
     fn show(exe: &Path, r: &DockReq) -> Result<Value, String> {
-        let want = r.path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+        let want = r.path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(|p| PathBuf::from(p.replace('/', "\\")));
         if let Some(p) = &want {
             if !p.exists() {
                 return Err(format!("{} not found", p.display()));

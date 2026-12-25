@@ -174,7 +174,8 @@ async fn relay_autologin(port: u16, root: &Path) -> anyhow::Result<Option<String
     let file = root.join("devsuite-account.json");
     let pending = root.join("devsuite-account.json.tmp");
     let keep_pending = || {
-        if pending.is_file() {
+        // Never over a readable account file: that one holds the password in use.
+        if pending.is_file() && saved_account(&file, &file).is_none() {
             if let Err(e) = std::fs::rename(&pending, &file) {
                 tracing::warn!("api client account file not renamed: {e}");
             }

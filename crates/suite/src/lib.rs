@@ -323,7 +323,7 @@ async fn open_url(State(st): State<AppState>, Json(r): Json<OpenReq>) -> Respons
             };
         }
     }
-    // The parsed form has quotes and backslashes escaped, so the command line below stays one argument.
+    // The parsed form has quotes escaped, so the command line below stays one argument.
     let url = reqwest::Url::parse(&r.url).map(String::from).unwrap_or(r.url);
     let res = tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
