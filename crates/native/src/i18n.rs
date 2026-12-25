@@ -9056,6 +9056,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("File {} bị hỏng ({e}): sửa hoặc xoá file rồi thử lại", "File {} is damaged ({e}): fix or delete it, then try again"),
             ("Không lưu được host key vào {}: {e}", "Could not save the host key to {}: {e}"),
             ("Không mã hoá được mật khẩu (DPAPI)", "Could not encrypt the password (DPAPI)"),
+            ("Tab quá hẹp để hiện bảng này", "The tab is too narrow to show this panel"),
+            ("Đang đổi trạng thái đồng bộ…", "Changing the sync state…"),
+            ("Đang đổi trạng thái đồng bộ: chờ xong lần trước đã.", "Still changing the sync state: wait for the last change to finish."),
+            ("Không đổi được trạng thái đồng bộ.", "Could not change the sync state."),
         ])
     })
 }
