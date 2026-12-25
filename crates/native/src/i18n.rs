@@ -8580,6 +8580,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Cara (0,2 g)", "Carat (0.2 g)"),
             ("Chỉ vàng (3,75 g)", "Chỉ of gold (3.75 g)"),
             ("Lượng vàng (37,5 g)", "Lượng of gold (37.5 g)"),
+            ("Alt+mũi tên sang khung kia khi chia màn hình · Shift+bấm nối dài vùng chọn · Shift+Enter xuống dòng, không chạy (PowerShell, AI)", "Alt+arrow moves to the other pane of a split · Shift+click extends the selection · Shift+Enter starts a new line without running (PowerShell, AI)"),
         ])
     })
 }
