@@ -233,6 +233,20 @@ pub fn decode_with(b: Vec<u8>, enc: InEnc) -> (String, &'static str) {
     }
 }
 
+/// Whether reading these bytes with `enc` (as `decode_with` does) turns some of them into U+FFFD: writing
+/// the text back would lose them for good. A U+FFFD the file itself holds does not count.
+pub fn loses_bytes(b: &[u8], enc: InEnc) -> bool {
+    if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest).is_err();
+    }
+    let le = b.starts_with(&[0xFF, 0xFE]);
+    if le || b.starts_with(&[0xFE, 0xFF]) {
+        let units = b[2..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+        return b.len() % 2 != 0 || char::decode_utf16(units).any(|c| c.is_err());
+    }
+    enc == InEnc::Utf8 && std::str::from_utf8(b).is_err()
+}
+
 pub fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
 }
@@ -1545,7 +1559,15 @@ pub fn to_sql(t: &Table, rows: &[u32], o: &OutOpts) -> String {
     }
     let names: Vec<String> = unique_names(&t.headers).iter().map(|n| quote_ident(n, d)).collect();
     let tbl = table_ident(&o.sql_table, d);
-    let kinds = col_kinds(t, rows);
+    let mut kinds = col_kinds(t, rows);
+    for (c, k) in kinds.iter_mut().enumerate() {
+        // Codes and phone numbers ("0901234567") are text: a number column would drop the zero. So
+        // are whole numbers too long for a float, in a column with decimals.
+        let code = |s: &str| !s.is_empty() && (!is_json_number(s) || (k.0 == CellKind::Float && whole(s).is_some_and(|w| w.1.len() >= EXACT_DIGITS)));
+        if matches!(k.0, CellKind::Int | CellKind::Float) && rows.iter().any(|&r| code(t.cell(r as usize, c).trim())) {
+            k.0 = CellKind::Text;
+        }
+    }
     if o.sql_create {
         let _ = writeln!(out, "CREATE TABLE {tbl} (");
         for (c, n) in names.iter().enumerate() {
@@ -1802,13 +1824,14 @@ pub fn fit_items(items: &[(u8, f32)], room: f32, gap: f32) -> Vec<bool> {
 }
 
 /// Clipboard text as cells: one line without a Tab is one value as it is (its commas do not split
-/// it); more is a block, blank lines and blank cells at its end included.
+/// it); more is a block of lines and Tabs, blank lines and blank cells at its end included. Commas
+/// never split: "1,5" copied from one column would land in two.
 pub fn paste_records(s: &str) -> Vec<Vec<String>> {
     let one = s.strip_suffix('\n').map_or(s, |x| x.strip_suffix('\r').unwrap_or(x));
     if !one.contains(['\n', '\t']) {
         return vec![vec![one.to_string()]];
     }
-    parse_records_opt(s, if one.contains('\t') { b'\t' } else { detect_delimiter(one) }, true)
+    parse_records_opt(s, b'\t', true)
 }
 
 /// The delimiter chosen by hand, unless it never occurs in the first records: a choice kept from an
@@ -1881,6 +1904,23 @@ fn edit_id() -> egui::Id {
     egui::Id::NULL.with("tbt-edit")
 }
 
+/// A header cell as the file has it and the column name made from it (trimmed, colN when blank).
+type RawHead = Option<(String, String)>;
+
+fn raw_heads(cells: Vec<String>, names: &[String]) -> Vec<RawHead> {
+    let mut cells = cells.into_iter();
+    names.iter().map(|n| Some((cells.next().unwrap_or_default(), n.clone()))).collect()
+}
+
+/// The header line to write back: the file's own cell for a column that still has the name made
+/// from it, so a blank or padded cell stays as it was; else the column's name.
+fn head_cells(names: &[String], raw: &[RawHead]) -> Vec<String> {
+    names.iter().enumerate().map(|(i, n)| match raw.get(i) {
+        Some(Some((cell, name))) if name == n => cell.clone(),
+        _ => n.clone(),
+    }).collect()
+}
+
 /// Runs `f` on a worker thread; its result arrives on the receiver (and wakes the UI).
 fn spawn<T: Send + 'static>(ctx: &egui::Context, name: &str, f: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
     let (tx, rx) = channel();
@@ -1923,13 +1963,12 @@ struct Saved {
     out: OutOpts,
     header: bool,
     in_delim: InDelim,
-    in_enc: InEnc,
     recent: Vec<String>,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        Saved { out: OutOpts::default(), header: true, in_delim: InDelim::Auto, in_enc: InEnc::Auto, recent: Vec::new() }
+        Saved { out: OutOpts::default(), header: true, in_delim: InDelim::Auto, recent: Vec::new() }
     }
 }
 
@@ -1991,7 +2030,7 @@ enum Op {
     /// Rows taken out: index, view position and data (ascending by index).
     DelRows(Vec<(usize, Option<usize>, Vec<String>)>),
     InsCol { at: usize },
-    DelCol { at: usize, header: String, data: Vec<String>, width: f32 },
+    DelCol { at: usize, header: String, raw: RawHead, data: Vec<String>, width: f32 },
     /// A column moved from one place to another.
     MoveCol { from: usize, to: usize },
     /// Several ops done in this order as one step.
@@ -2010,6 +2049,10 @@ enum Pending {
     DelCol(usize, usize),
     /// Save over the file though another program changed it since it was read.
     Overwrite,
+    /// Save over the file though some of its bytes could not be read.
+    Lossy,
+    /// Take the first row as headers though that drops the names given to the columns.
+    HeaderOn,
 }
 
 /// A table written to a file: where, the text, its delimiter, and the data revision it was
@@ -2100,6 +2143,12 @@ struct Loaded {
     crlf: bool,
     /// The encoding the bytes were read with ("" for typed or pasted text).
     enc: &'static str,
+    /// Some bytes could not be read (`loses_bytes`); the bytes were valid UTF-8, whatever they
+    /// were read as.
+    lossy: bool,
+    utf8: bool,
+    /// The first record as the file has it, when the headers were made from it.
+    head: Option<Vec<String>>,
     /// The file as it was when read.
     stamp: Option<Stamp>,
 }
@@ -2160,7 +2209,13 @@ pub struct State {
     delim: u8,
     parse_ms: u128,
     in_delim: InDelim,
+    /// How to read the open file (or, with none open, the next one). Picked for one file: never
+    /// kept for others, which it could garble without a word.
     in_enc: InEnc,
+    /// Some bytes of the open file could not be read and show as U+FFFD.
+    lossy: bool,
+    /// Per column: the header cell as the file has it and the name made from it (see `head_cells`).
+    raw_head: Vec<RawHead>,
     /// The encoding the loaded file was read with ("" for typed or pasted text).
     enc: &'static str,
     header: bool,
@@ -2243,8 +2298,10 @@ impl State {
             delim: b',',
             parse_ms: 0,
             in_delim: s.in_delim,
-            in_enc: s.in_enc,
+            in_enc: InEnc::Auto,
             enc: "",
+            lossy: false,
+            raw_head: Vec::new(),
             header: s.header,
             src: String::new(),
             src_err: None,
@@ -2333,7 +2390,7 @@ impl State {
     }
 
     fn persist(&mut self) {
-        let s = Saved { out: self.opts.clone(), header: self.header, in_delim: self.in_delim, in_enc: self.in_enc, recent: self.recent.clone() };
+        let s = Saved { out: self.opts.clone(), header: self.header, in_delim: self.in_delim, recent: self.recent.clone() };
         if s == self.saved {
             return;
         }
@@ -2378,6 +2435,11 @@ impl State {
         self.src_bom = false;
         self.src_crlf = false;
         self.enc = "";
+        self.lossy = false;
+        self.raw_head = vec![None; self.table.cols()];
+        if self.path.is_some() && self.path != path {
+            self.in_enc = InEnc::Auto;
+        }
         self.stamp = None;
         self.goto = None;
         self.name = name;
@@ -2406,12 +2468,19 @@ impl State {
         self.src_bom = l.bom;
         self.src_crlf = l.crlf;
         self.enc = l.enc;
+        self.lossy = l.lossy;
+        if let Some(head) = l.head {
+            self.raw_head = raw_heads(head, &self.table.headers);
+        }
         self.stamp = l.stamp;
         if self.tab == Tab::Source {
             self.tab = Tab::Grid;
         }
         kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nạp {} dòng × {} cột", fmt_count(rows), cols)));
-        if l.enc.starts_with("Windows") {
+        if l.lossy {
+            kit::toast(ctx, kit::Kind::Error, tf(format!("Một số ký tự không đọc được theo bảng mã {} và hiện là “\u{fffd}”. Hãy chọn bảng mã khác ở tab Văn bản nguồn trước khi sửa.", l.enc)));
+        }
+        if l.enc.starts_with("Windows") && !l.utf8 {
             kit::toast(ctx, kit::Kind::Info, tf(format!("File không phải UTF-8, đã đọc theo bảng mã {}; khi lưu sẽ ghi UTF-8 có BOM. Đổi bảng mã ở tab Văn bản nguồn nếu chữ bị sai.", l.enc)));
         }
     }
@@ -2419,7 +2488,7 @@ impl State {
     fn start_open(&mut self, ctx: &egui::Context, path: PathBuf) {
         let header = self.header;
         let forced = self.in_delim.byte();
-        let in_enc = self.in_enc;
+        let in_enc = if self.path.as_ref().is_some_and(|p| *p != path) { InEnc::Auto } else { self.in_enc };
         self.load_job = Some(spawn(ctx, "csv-load", move || {
             let t0 = Instant::now();
             // Only a file that is gone leaves the recent list: one locked by another program, or on
@@ -2439,11 +2508,14 @@ impl State {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // A UTF-16 or legacy code page file is written back as UTF-8, with a BOM so Excel still
             // reads it right (UTF-8 without one would garble every accented letter in Excel).
+            let (lossy, utf8) = (loses_bytes(&bytes, in_enc), std::str::from_utf8(&bytes).is_ok());
             let (text, enc) = decode_with(bytes, in_enc);
             let forced = usable_delim(&text, forced);
             let mut l = build(Arc::new(text), forced, header, name, Some(path.clone()), t0).map_err(|e| (None, e))?;
             l.bom = enc != "UTF-8";
             l.enc = enc;
+            l.lossy = lossy;
+            l.utf8 = utf8;
             l.stamp = seen;
             Ok(l)
         }));
@@ -2506,11 +2578,12 @@ impl State {
                     // Still the same file: how it was encoded goes with it, or saving would drop its
                     // BOM and Excel garble every accented letter.
                     let (name, path, header, forced) = (self.name.clone(), self.path.clone(), self.header, self.in_delim.byte());
-                    let (bom, enc, stamp) = (self.src_bom, self.enc, self.stamp);
+                    let (bom, enc, stamp, lossy) = (self.src_bom, self.enc, self.stamp, self.lossy);
                     self.load_job = Some(spawn(ctx, "csv-parse", move || {
                         let mut l = build(raw, forced, header, name, path, Instant::now()).map_err(|e| (None, e))?;
                         l.bom = bom;
                         l.enc = enc;
+                        l.lossy = lossy;
                         l.stamp = stamp;
                         Ok(l)
                     }));
@@ -2523,8 +2596,11 @@ impl State {
             Pending::DelCol(c, _) => self.delete_col_now(ctx, c),
             Pending::Overwrite => {
                 self.stamp = None;
-                self.save_table(ctx, false);
+                // Unreadable bytes are asked about first: that answer is known by now.
+                self.save_now(ctx, false, true);
             }
+            Pending::Lossy => self.save_now(ctx, false, true),
+            Pending::HeaderOn => self.toggle_header(),
         }
     }
 
@@ -2573,6 +2649,11 @@ impl State {
                 Ok(v) => {
                     let j = self.view_job.take().unwrap();
                     if j.srev == self.srev {
+                        if v != *self.view {
+                            // A block is two corner rows: with other rows between them now, Delete
+                            // would hit rows never selected.
+                            self.anchor = None;
+                        }
                         self.view = Arc::new(v);
                         self.applied = Some(j.spec);
                         self.vrev += 1;
@@ -2640,6 +2721,7 @@ impl State {
         self.path = Some(d.path);
         self.delim = d.delim;
         self.stamp = d.stamp;
+        self.lossy = false;
         // Text typed in the source box and not loaded yet is kept; otherwise the box follows the file.
         if self.src.is_empty() || self.raw.as_ref().is_some_and(|r| strip_bom(r) == self.src) {
             self.src = if d.text.len() <= SRC_MAX { d.text.to_string() } else { String::new() };
@@ -2656,6 +2738,11 @@ impl State {
     /// worker thread: over the file it came from, or where the user picks (`save_as`, or no file
     /// yet). The file's delimiter, line breaks and BOM are kept.
     fn save_table(&mut self, ctx: &egui::Context, save_as: bool) {
+        self.save_now(ctx, save_as, false);
+    }
+
+    /// `lossy_ok`: the user agreed to write U+FFFD over bytes that could not be read.
+    fn save_now(&mut self, ctx: &egui::Context, save_as: bool, lossy_ok: bool) {
         if !self.has_data() {
             return;
         }
@@ -2677,6 +2764,10 @@ impl State {
                 p
             }
         };
+        if self.lossy && !lossy_ok && self.path.as_ref() == Some(&path) {
+            self.ask(ctx, Pending::Lossy);
+            return;
+        }
         if !save_as && self.path.as_ref() == Some(&path) && self.stamp.is_some() {
             // Gone is fine (it is written again); changed by someone else is asked about first.
             if stamp(&path).is_some_and(|now| Some(now) != self.stamp) {
@@ -2685,12 +2776,16 @@ impl State {
             }
         }
         let delim = save_delim(&path, self.delim);
-        let header = writes_header(self.header, &self.table.headers);
+        let head = writes_header(self.header, &self.table.headers).then(|| head_cells(&self.table.headers, &self.raw_head));
         let (tbl, crlf, bom) = (self.table.clone(), self.src_crlf, self.src_bom);
         let rev = self.rev;
         let rx = spawn(ctx, "csv-save", move || {
             let rows: Vec<u32> = (0..tbl.rows.len() as u32).collect();
-            let text = to_csv(&tbl, &rows, delim, header, crlf);
+            let mut text = String::new();
+            if let Some(h) = head {
+                csv_line(h.iter().map(String::as_str), h.len(), delim, if crlf { "\r\n" } else { "\n" }, &mut text);
+            }
+            text.push_str(&to_csv(&tbl, &rows, delim, false, crlf));
             let data: Cow<str> = if bom { Cow::Owned(format!("\u{feff}{text}")) } else { Cow::Borrowed(text.as_str()) };
             crate::theme::write_atomic(&path, &data)?;
             let stamp = stamp(&path);
@@ -2947,10 +3042,12 @@ impl State {
         }
     }
 
-    fn insert_col_raw(&mut self, at: usize, header: String, data: Option<Vec<String>>, width: f32) {
+    fn insert_col_raw(&mut self, at: usize, header: String, raw: RawHead, data: Option<Vec<String>>, width: f32) {
         let at = at.min(self.table.cols());
         let t = self.tbl();
         t.headers.insert(at, header);
+        self.raw_head.insert(at.min(self.raw_head.len()), raw);
+        let t = self.tbl();
         match data {
             Some(d) => {
                 let mut d = d.into_iter();
@@ -2973,17 +3070,18 @@ impl State {
         self.rev += 1;
     }
 
-    fn remove_col_raw(&mut self, at: usize) -> (String, Vec<String>, f32) {
+    fn remove_col_raw(&mut self, at: usize) -> (String, RawHead, Vec<String>, f32) {
         let t = self.tbl();
         let header = t.headers.remove(at);
         let data: Vec<String> = t.rows.iter_mut().map(|r| if at < r.len() { r.remove(at) } else { String::new() }).collect();
+        let raw = if at < self.raw_head.len() { self.raw_head.remove(at) } else { None };
         let width = if at < self.widths.len() { self.widths.remove(at) } else { 120.0 };
         if at < self.stats.len() {
             self.stats.remove(at);
         }
         self.shift_cols(at, false);
         self.rev += 1;
-        (header, data, width)
+        (header, raw, data, width)
     }
 
     /// Moves a column; the cursor, the sort and the filtered column go with their columns.
@@ -2998,6 +3096,10 @@ impl State {
             }
             let v = row.remove(from);
             row.insert(to, v);
+        }
+        if last < self.raw_head.len() {
+            let h = self.raw_head.remove(from);
+            self.raw_head.insert(to, h);
         }
         if last < self.widths.len() {
             let w = self.widths.remove(from);
@@ -3118,11 +3220,11 @@ impl State {
                 Op::InsRows(ats)
             }
             Op::InsCol { at } => {
-                let (header, data, width) = self.remove_col_raw(at);
-                Op::DelCol { at, header, data, width }
+                let (header, raw, data, width) = self.remove_col_raw(at);
+                Op::DelCol { at, header, raw, data, width }
             }
-            Op::DelCol { at, header, data, width } => {
-                self.insert_col_raw(at, header, Some(data), width);
+            Op::DelCol { at, header, raw, data, width } => {
+                self.insert_col_raw(at, header, raw, Some(data), width);
                 let r = self.sel.map_or(0, |s| s.0);
                 self.select(r, at);
                 Op::InsCol { at }
@@ -3163,6 +3265,16 @@ impl State {
         self.reveal = true;
     }
 
+    /// The "first row is header" box: asks before dropping names given while it was off.
+    fn click_header(&mut self, ctx: &egui::Context) {
+        self.commit_edit();
+        if !self.header && !self.table.rows.is_empty() && writes_header(false, &self.table.headers) {
+            self.ask(ctx, Pending::HeaderOn);
+        } else {
+            self.toggle_header();
+        }
+    }
+
     fn toggle_header(&mut self) {
         self.commit_edit();
         self.header = !self.header;
@@ -3170,11 +3282,23 @@ impl State {
             return;
         }
         let on = self.header;
+        let first = self.table.rows.first().cloned().unwrap_or_default();
+        let cells = head_cells(&self.table.headers, &self.raw_head);
+        let named = writes_header(false, &self.table.headers);
         if !self.tbl().set_header_row(on) {
             // No row to take the names from: the flag stays as the table is, or turning it off
             // later would push the made-up colN names into the data.
             self.header = !on;
             return;
+        }
+        if on {
+            self.raw_head = raw_heads(first, &self.table.headers);
+            // The names it replaces would have been written to the file.
+            self.dirty |= named;
+        } else {
+            // The first row as the file has it, not the names made from it.
+            self.tbl().rows[0] = cells;
+            self.raw_head = vec![None; self.table.cols()];
         }
         let n = self.table.rows.len();
         self.view = Arc::new((0..n as u32).collect());
@@ -3257,7 +3381,7 @@ impl State {
             k += 1;
         }
         let at = at.min(self.table.cols());
-        self.insert_col_raw(at, format!("col{k}"), None, 120.0);
+        self.insert_col_raw(at, format!("col{k}"), None, None, 120.0);
         self.push(Op::InsCol { at });
         let r = self.sel.map(|s| s.0).or_else(|| self.view.first().map(|&x| x as usize));
         self.sel = r.map(|r| (r, at));
@@ -3287,9 +3411,9 @@ impl State {
         if c >= self.table.cols() {
             return;
         }
-        let (header, data, width) = self.remove_col_raw(c);
+        let (header, raw, data, width) = self.remove_col_raw(c);
         kit::toast(ctx, kit::Kind::Info, tf(format!("Đã xoá cột {header} (Ctrl+Z để hoàn tác)")));
-        self.push(Op::DelCol { at: c, header, data, width });
+        self.push(Op::DelCol { at: c, header, raw, data, width });
     }
 
     /// Pastes a block of text (TSV from a spreadsheet, CSV, or one value) at the selected cell,
@@ -4319,7 +4443,7 @@ impl State {
             sep_or_line(ui, p, header_w);
             let mut hdr = self.header;
             if ui.checkbox(&mut hdr, t("Dòng đầu là tiêu đề")).on_hover_text(t("Dùng dòng đầu tiên làm tên cột")).changed() {
-                self.toggle_header();
+                self.click_header(ctx);
             }
             let room = ui.available_size_before_wrap().x - 13.0 - 6.0;
             inline = room >= edit_w;
@@ -4467,7 +4591,7 @@ impl State {
             }
             let mut hdr = self.header;
             if ui.checkbox(&mut hdr, t("Dòng đầu là tiêu đề")).changed() {
-                self.toggle_header();
+                self.click_header(ctx);
             }
             let btns = btn_w(ui, t("Nạp vào bảng")) + 6.0 + btn_w(ui, if self.src.is_empty() { t("Dùng ví dụ") } else { t("Xoá văn bản") });
             sep_or_line(ui, p, btns);
@@ -5390,9 +5514,11 @@ impl State {
         self.goto_modal(ctx, p);
         let Some(pending) = &self.pending else { return };
         let fresh = ctx.input(|i| i.time) <= self.pending_at;
-        let icon = if matches!(pending, Pending::Overwrite) { "save" } else { "trash" };
+        let icon = if matches!(pending, Pending::Overwrite | Pending::Lossy) { "save" } else { "trash" };
         let (title, body, ok) = match pending {
             Pending::Overwrite => (t("File đã thay đổi trên đĩa").to_string(), t("Chương trình khác đã sửa file này sau khi bạn mở. Ghi đè sẽ mất các thay đổi đó; để giữ cả hai, bấm Huỷ rồi chọn “Lưu thành…”.").to_string(), t("Ghi đè")),
+            Pending::Lossy => (t("File có ký tự không đọc được").to_string(), t("Lưu sẽ ghi “\u{fffd}” đè lên các ký tự đó, không lấy lại được. Để giữ chúng, bấm Huỷ rồi chọn bảng mã khác ở tab Văn bản nguồn.").to_string(), t("Ghi đè")),
+            Pending::HeaderOn => (t("Bỏ tên cột đã đặt?").to_string(), t("Lấy dòng đầu làm tiêu đề sẽ thay các tên cột bạn đã đặt. Không hoàn tác được.").to_string(), t("Dùng dòng đầu")),
             Pending::DelCol(c, filled) => {
                 let (c, filled) = (*c, *filled);
                 let name = self.table.headers.get(c).map_or(String::new(), |h| short_line(h, 60));
@@ -5485,9 +5611,10 @@ fn build(raw: Arc<String>, forced: Option<u8>, header: bool, name: String, path:
     fits(estimate_cells(text, delim))?;
     let recs = parse_records(text, delim);
     fits(padded_cells(&recs))?;
+    let head = if header { recs.first().cloned() } else { None };
     let table = Table::from_records(recs, header);
     let crlf = uses_crlf(text);
-    Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf, enc: "", stamp: None })
+    Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf, enc: "", lossy: false, utf8: false, head, stamp: None })
 }
 
 /// Whether the first line break of `text` (in its first 64 KB) is CRLF.
@@ -6455,6 +6582,139 @@ mod tests {
         let l = s.load_job.take().unwrap().recv().unwrap().unwrap_or_else(|e| panic!("{}", e.1));
         assert_eq!(l.table.headers, vec!["a", "b"]);
         assert_eq!((l.path, l.bom, l.enc), (Some(PathBuf::from("f.csv")), true, "Windows-1258"));
+    }
+
+    fn load(raw: &str) -> State {
+        let mut s = State::with_saved(Saved::default());
+        let l = build(Arc::new(raw.to_string()), Some(b','), true, "t".into(), None, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
+        s.apply_loaded(&egui::Context::default(), l);
+        s
+    }
+
+    #[test]
+    fn header_off_gives_back_the_first_row_as_it_was() {
+        let ctx = egui::Context::default();
+        let mut s = load("1,, Hanoi \n2,x,y\n");
+        assert_eq!(s.table.headers, vec!["1", "col2", "Hanoi"]);
+        s.click_header(&ctx);
+        assert_eq!(s.table.rows[0], vec!["1", "", " Hanoi "]);
+        assert!(!s.dirty);
+        s.click_header(&ctx);
+        assert_eq!(s.table.headers, vec!["1", "col2", "Hanoi"]);
+        // Moved, deleted and put back, renamed: the cells stay with their columns.
+        s.move_col(1, 2);
+        s.delete_col_now(&ctx, 1);
+        s.undo_last(&ctx);
+        s.table = Arc::new(Table { headers: vec!["new".into(), "Hanoi".into(), "col2".into()], rows: s.table.rows.clone() });
+        assert_eq!(head_cells(&s.table.headers, &s.raw_head), vec!["new", " Hanoi ", ""]);
+        s.insert_col_raw(1, "col4".into(), None, None, 100.0);
+        assert_eq!(head_cells(&s.table.headers, &s.raw_head), vec!["new", "col4", " Hanoi ", ""]);
+    }
+
+    #[test]
+    fn saving_keeps_a_blank_header_cell() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!("devsuite-tbt-head-{}.csv", std::process::id()));
+        let mut s = load("a,, c \n1,2,3\n");
+        s.path = Some(path.clone());
+        s.save_table(&ctx, false);
+        s.save_job.take().unwrap().rx.recv().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a,,\" c \"\n1,2,3\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn asks_before_the_first_row_replaces_given_names() {
+        let ctx = egui::Context::default();
+        let mut s = load("a,b\n1,2\n");
+        s.click_header(&ctx);
+        s.begin_header_edit(0);
+        s.edit_buf = "Name".into();
+        s.click_header(&ctx);
+        assert!(!s.header && matches!(s.pending, Some(Pending::HeaderOn)));
+        assert_eq!(s.table.headers[0], "Name");
+        let p = s.pending.take().unwrap();
+        s.run_pending(&ctx, p);
+        assert!(s.header && s.dirty);
+        assert_eq!(s.table.headers, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn one_column_with_commas_pastes_into_one_column() {
+        let ctx = egui::Context::default();
+        assert_eq!(paste_records("1,5\n2,5\n"), vec![vec!["1,5"], vec!["2,5"]]);
+        let mut s = state_with("a,b\n\"Nguyen, A\",1\n\"Tran, B\",2\n");
+        s.sel = Some((0, 0));
+        s.anchor = Some((1, 0));
+        let text = s.sel_text().unwrap();
+        s.clear_sel();
+        s.select(0, 0);
+        s.paste_cells(&ctx, &text);
+        assert_eq!(s.table.rows, vec![vec!["Nguyen, A", "1"], vec!["Tran, B", "2"]]);
+    }
+
+    #[test]
+    fn a_new_order_drops_the_block() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a\n1\n9\n5\n");
+        let answer = |s: &mut State, v: Vec<u32>| {
+            let (tx, rx) = channel();
+            tx.send(v).unwrap();
+            s.view_job = Some(ViewJob { spec: s.spec.clone(), srev: s.srev, rx });
+            s.pump(&ctx);
+        };
+        s.sel = Some((0, 0));
+        s.anchor = Some((1, 0));
+        answer(&mut s, vec![0, 1, 2]);
+        assert_eq!(s.sel_range(), Some((0, 1, 0, 0)), "the same rows: the block stays");
+        answer(&mut s, vec![0, 2, 1]);
+        assert_eq!(s.sel_range(), Some((0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn sql_keeps_codes_and_long_numbers_as_text() {
+        let t = tbl("n,phone,long,mix,f\n1,0901234567,12345678901234567890,12345678901234567,1.5\n2,912345678,5,1.5,2\n");
+        let o = OutOpts { fmt: Fmt::Sql, dialect: Dialect::Postgres, sql_create: true, ..Default::default() };
+        let s = to_sql(&t, &all(&t), &o);
+        for want in ["\"n\" BIGINT", "\"phone\" TEXT", "\"long\" TEXT", "\"mix\" TEXT", "\"f\" DOUBLE PRECISION", "'0901234567', '12345678901234567890', '12345678901234567', 1.5"] {
+            assert!(s.contains(want), "{want}: {s}");
+        }
+    }
+
+    #[test]
+    fn finds_bytes_that_cannot_be_read() {
+        assert!(loses_bytes(b"a\xFF", InEnc::Utf8) && loses_bytes(b"\xEF\xBB\xBFa\xFF", InEnc::Auto));
+        assert!(!loses_bytes(b"a\xFF", InEnc::Auto) && !loses_bytes(b"a\xFF", InEnc::Win1252));
+        assert!(!loses_bytes("a\u{fffd}".as_bytes(), InEnc::Utf8));
+        assert!(!loses_bytes(&[0xFF, 0xFE, 0xFD, 0xFF], InEnc::Auto));
+        assert!(loses_bytes(&[0xFF, 0xFE, 0x00, 0xD8], InEnc::Auto) && loses_bytes(&[0xFF, 0xFE, b'a'], InEnc::Auto));
+    }
+
+    #[test]
+    fn an_encoding_is_for_its_file_and_lost_bytes_are_asked_about() {
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("devsuite-tbt-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.csv"), dir.join("b.csv"));
+        std::fs::write(&a, b"n\ncaf\xE9\n").unwrap();
+        std::fs::write(&b, b"n\nna\xEFve\n").unwrap();
+        let mut s = State::with_saved(Saved::default());
+        let open = |s: &mut State, p: &Path| {
+            s.start_open(&ctx, p.to_path_buf());
+            let l = s.load_job.take().unwrap().recv().unwrap().unwrap_or_else(|e| panic!("{}", e.1));
+            s.apply_loaded(&ctx, l);
+        };
+        s.in_enc = InEnc::Utf8;
+        open(&mut s, &a);
+        assert!(s.lossy && s.in_enc == InEnc::Utf8);
+        s.save_table(&ctx, false);
+        assert!(matches!(s.pending, Some(Pending::Lossy)) && s.save_job.is_none());
+        s.pending = None;
+        assert_eq!(std::fs::read(&a).unwrap(), b"n\ncaf\xE9\n");
+        open(&mut s, &b);
+        assert_eq!((s.in_enc, s.lossy, s.enc), (InEnc::Auto, false, "Windows-1252"));
+        assert_eq!(s.table.rows[0][0], "naïve");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
