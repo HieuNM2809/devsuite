@@ -1370,6 +1370,14 @@ pub fn resolver_host(host: &str) -> String {
     host_to_ascii(&low).unwrap_or(low)
 }
 
+/// `ping <host>` for what was typed in a host field, safe to paste in any shell: a name of letters,
+/// digits and `.` `-` `_` that is not an option, or an IP address. None for anything else.
+fn ping_command(target: &str) -> Option<String> {
+    let host = resolver_host(&parse_target(target).0);
+    let name = host.len() <= 253 && host.starts_with(|c: char| c.is_ascii_alphanumeric()) && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    (name || host.parse::<Ipv6Addr>().is_ok_and(|_| !host.contains('%'))).then(|| format!("ping {host}"))
+}
+
 /// The writing system of a letter, for the mixed-script check (None for digits, signs…).
 fn script_of(c: char) -> Option<&'static str> {
     if !c.is_alphabetic() {
@@ -3131,6 +3139,21 @@ impl State {
                         self.start_port_check(ctx);
                     }
                 }
+                // This page opens TCP connections only: ping itself is run in a terminal.
+                let ping = ping_command(&self.s.port_host);
+                let b = btn_on(ui, p, ping.is_some(), "terminal", t("Sao chép lệnh ping"));
+                match ping {
+                    Some(cmd) => {
+                        let tip = format!("{cmd}\n{}", t("Trang này chỉ thử cổng TCP: dán lệnh vào Terminal để ping."));
+                        if b.on_hover_text(tip).clicked() {
+                            ctx.copy_text(cmd.clone());
+                            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép: {cmd}")));
+                        }
+                    }
+                    None => {
+                        b.on_disabled_hover_text(if self.s.port_host.trim().is_empty() { t("Nhập máy chủ cần kiểm tra") } else { t("Tên máy chủ chỉ gồm chữ, số và . - _, hoặc một địa chỉ IP") });
+                    }
+                }
             });
             // Two rows of chips, two fields: each row says which one it fills.
             if let Some(v) = recent_chips(ui, p, t("Máy chủ gần đây:"), &self.s.recent_port_hosts) {
@@ -3729,6 +3752,19 @@ mod tests {
         // Nothing readable: no stray blank lines.
         let none = LocalInfo { hostname: String::new(), out_v4: None, out_v6: None, adapters: Err("x".into()) };
         assert_eq!(local_report(&none), "");
+    }
+
+    #[test]
+    fn ping_commands_hold_nothing_but_a_host() {
+        let c = |s: &str| ping_command(s);
+        assert_eq!(c(" example.com ").as_deref(), Some("ping example.com"));
+        assert_eq!(c("https://example.com:8443/a?b").as_deref(), Some("ping example.com"));
+        assert_eq!(c("192.0.2.10:22").as_deref(), Some("ping 192.0.2.10"));
+        assert_eq!(c("2001:db8::1").as_deref(), Some("ping 2001:db8::1"));
+        assert_eq!(c("[2001:db8::1]:443").as_deref(), Some("ping 2001:db8::1"));
+        for bad in ["", "-t", "a b", "a&calc", "a|b", "a;b", "a$(b)", "a`b", "a%PATH%", "a\nb", "a\"b", "a>b", "fe80::1%12"] {
+            assert_eq!(c(bad), None, "{bad}");
+        }
     }
 
     #[test]

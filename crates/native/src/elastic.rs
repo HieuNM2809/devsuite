@@ -285,6 +285,72 @@ pub struct EsView {
     /// The saved parts that could not be read yet, and the last try.
     unread: Unread,
     unread_at: std::time::Instant,
+    /// A dialog's write held on a production connection until it is confirmed (method, path and
+    /// so on), with the dialog's text it was made from: an edit drops it.
+    modal_held: Option<((String, String, String, Option<String>), String)>,
+    /// The typed ends of Discover's time span, and the span they were last filled from.
+    s_from_text: String,
+    s_to_text: String,
+    s_typed_for: Option<(i64, i64)>,
+    /// The way back from "around this document", and the document to open with the next answer.
+    s_back: Option<Back>,
+    s_want: Option<String>,
+    /// The export of every hit: its requests, then the file being written (with the message to
+    /// show once it is).
+    x_run: Option<Export>,
+    x_write: Option<(String, std::sync::mpsc::Receiver<Result<(), String>>)>,
+    r_find: Find,
+    /// Counts the console's runs (the answers found in are those of one run).
+    r_gen: u64,
+}
+
+/// The search left to look around a document, to go back to it.
+struct Back {
+    index: String,
+    query: String,
+    size: String,
+    from: u64,
+    range: usize,
+    span: Option<(i64, i64)>,
+    time: Option<String>,
+    sort: Option<(String, bool)>,
+    /// The document that was open.
+    id: String,
+    /// The span around the document, and the document's time as text.
+    around: (i64, i64),
+    at: String,
+}
+
+/// Every hit of a search on its way to a file, page by page.
+struct Export {
+    path: std::path::PathBuf,
+    json: bool,
+    /// The `_search` path and body of the first page.
+    url: String,
+    body: Value,
+    time: Option<String>,
+    cols: Vec<String>,
+    docs: Vec<Value>,
+    from: u64,
+    total: u64,
+    bytes: usize,
+    req: Pending,
+}
+
+/// Find in the console's answer (its text view).
+#[derive(Default)]
+struct Find {
+    open: bool,
+    q: String,
+    /// The byte ranges found, and what they were found in: (run of requests, answer, text looked for).
+    hits: Vec<(usize, usize)>,
+    key: Option<(u64, usize, String)>,
+    cur: usize,
+    /// Scroll to the current match; put the cursor in the box.
+    go: bool,
+    focus: bool,
+    /// The answer with its matches marked, made once per match and theme.
+    job: Option<(u64, egui::text::LayoutJob)>,
 }
 
 /// What a search was asked with: the text of the index, query and size boxes.
@@ -1295,6 +1361,46 @@ fn console_danger(r: &ConsoleReq) -> bool {
         || settings
         || restore
         || ["_delete_by_query", "_update_by_query", "_close", "_shrink", "_split", "_clone", "_forcemerge", "_reindex"].iter().any(|x| segs.contains(x))
+}
+
+/// Whether a console request may change anything: all but GET, HEAD and the POSTs known to read
+/// (or only to refresh / flush). On a production connection these ask first.
+fn console_write(r: &ConsoleReq) -> bool {
+    if matches!(r.method.as_str(), "GET" | "HEAD") {
+        return false;
+    }
+    let path = r.path.split(['?', '#']).next().unwrap_or("");
+    // A dot segment is resolved on the way: `/_search/../orders/_doc/1` writes a document.
+    if r.method != "POST" || path.contains("..") || path.to_ascii_lowercase().contains("%2e") {
+        return true;
+    }
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // The endpoint is the first name with "_" (no index is called so, but `_all`): what follows it
+    // may be a document's id, `/orders/_doc/_search` writes one.
+    let Some(k) = segs.iter().position(|s| s.starts_with('_') && *s != "_all") else { return true };
+    let simulate = segs[k..].iter().any(|s| s.starts_with("_simulate"));
+    match segs[k] {
+        "_cluster" => segs[k + 1..] != ["allocation", "explain"],
+        "_validate" => segs[k + 1..] != ["query"],
+        "_ingest" | "_index_template" => !simulate,
+        api => ![
+            "_search", "_msearch", "_count", "_mget", "_analyze", "_explain", "_field_caps", "_termvectors", "_mtermvectors", "_terms_enum", "_rank_eval", "_knn_search", "_search_shards", "_async_search", "_pit", "_sql", "_query", "_eql", "_render", "_graph", "_refresh", "_flush",
+        ]
+        .contains(&api),
+    }
+}
+
+/// The top of a dialog that writes on a connection whose writes ask: why it does.
+fn prod_note(ui: &mut egui::Ui, p: &Palette, prod: bool) {
+    if prod {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(" PRODUCTION ").family(crate::theme::bold()).size(12.0).color(Color32::WHITE).background_color(crate::dbx::env_color("prod").unwrap_or(kit::RED)));
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Request này thay đổi cluster production")).family(crate::theme::semibold())).wrap());
+        });
+    } else {
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t("Không đọc được danh sách môi trường của kết nối, nên mọi lệnh ghi đều cần xác nhận.")).color(kit::warn_text(p))).wrap());
+    }
+    ui.add_space(8.0);
 }
 
 /// Moves an editor's text cursor (char index) and gives it the focus.
@@ -2467,6 +2573,104 @@ fn span_text((a, b): (i64, i64)) -> String {
     format!("{} – {}", hist_time(a, w), hist_time(b, w))
 }
 
+/// A typed time in the zone `tz` as epoch milliseconds: `2026-12-24 14:00` (seconds optional), or a
+/// day, which as an `end` is taken whole. A time the clocks skipped is read an hour later.
+fn typed_time<T: chrono::TimeZone>(tz: &T, s: &str, end: bool) -> Option<i64> {
+    use chrono::{Datelike, NaiveDate, NaiveDateTime};
+    let s = s.trim().replacen('T', " ", 1);
+    let at = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"].iter().find_map(|f| NaiveDateTime::parse_from_str(&s, f).ok()).or_else(|| {
+        let d = NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok()?;
+        let d = if end { d.succ_opt()? } else { d };
+        d.and_hms_opt(0, 0, 0)
+    })?;
+    // "26-12-24" would be the year 26.
+    if !(1000..=9999).contains(&at.year()) {
+        return None;
+    }
+    [0, 1].into_iter().find_map(|h| tz.from_local_datetime(&(at + chrono::Duration::hours(h))).earliest()).map(|d| d.timestamp_millis())
+}
+
+/// The span between two typed local times (no end: open), or what is wrong with them.
+fn typed_span(from: &str, to: &str) -> Result<(i64, i64), &'static str> {
+    if from.trim().is_empty() {
+        return Err(crate::i18n::t("Gõ thời điểm bắt đầu"));
+    }
+    let read = |s: &str, end: bool| typed_time(&chrono::Local, s, end).ok_or(crate::i18n::t("Gõ ngày giờ như 2026-12-24 14:00"));
+    let a = read(from, false)?;
+    let b = if to.trim().is_empty() { OPEN } else { read(to, true)? };
+    if a < b { Ok((a, b)) } else { Err(crate::i18n::t("Thời điểm bắt đầu phải trước thời điểm kết thúc")) }
+}
+
+/// An end of a span as `typed_time` reads it.
+fn typed_text(ms: i64) -> String {
+    if ms == OPEN {
+        return String::new();
+    }
+    let s = chrono::DateTime::from_timestamp_millis(ms).map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
+    s.strip_suffix(":00").map(str::to_string).unwrap_or(s)
+}
+
+/// The time of a document in epoch milliseconds, from its time field: an ISO date (in UTC without
+/// a zone, as Elasticsearch reads it) or an epoch in milliseconds or seconds.
+fn doc_time_ms(v: &Value) -> Option<i64> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime};
+    let epoch = |n: f64| Some(if n.abs() < 1.0e11 { n * 1000.0 } else { n }).filter(|n| n.is_finite() && n.abs() < 9.0e15).map(|n| n as i64);
+    match v {
+        Value::Array(a) => a.first().and_then(doc_time_ms),
+        Value::Number(n) => epoch(n.as_f64()?),
+        Value::String(s) => {
+            let s = s.trim();
+            if s.len() >= 9 && s.bytes().all(|b| b.is_ascii_digit()) {
+                return epoch(s.parse().ok()?);
+            }
+            let naive = |f: &str| NaiveDateTime::parse_from_str(s, f).ok();
+            DateTime::parse_from_rfc3339(s)
+                .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z"))
+                .map(|d| d.timestamp_millis())
+                .ok()
+                .or_else(|| naive("%Y-%m-%dT%H:%M:%S%.f").or_else(|| naive("%Y-%m-%d %H:%M:%S%.f")).or_else(|| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0)).map(|d| d.and_utc().timestamp_millis()))
+        }
+        _ => None,
+    }
+}
+
+/// The documents asked for at once by the export of every hit, and the JSON it reads at most.
+const EXPORT_PAGE: u64 = 1_000;
+const EXPORT_BYTES: usize = 100 << 20;
+
+/// The body of one page of the export: the search shown without its aggregations.
+fn export_body(search: &Value, from: u64) -> Value {
+    let mut b = without(&without(search, "aggs"), "aggregations");
+    b["from"] = json!(from);
+    b["size"] = json!(EXPORT_PAGE);
+    b["track_total_hits"] = json!(true);
+    b
+}
+
+/// How many documents a page starts with that the ones before it already ended with: new documents
+/// arriving on top during an export push the last ones of a page into the next.
+fn page_overlap(before: &[Value], page: &[Value]) -> usize {
+    (1..=before.len().min(page.len())).rev().find(|&k| before[before.len() - k..] == page[..k]).unwrap_or(0)
+}
+
+/// An export's text: indented JSON, or CSV with a BOM so that Excel reads UTF-8 correctly.
+fn export_text(docs: &[Value], json: bool, time: Option<&str>, cols: &[String]) -> String {
+    if json {
+        serde_json::to_string_pretty(docs).unwrap_or_default()
+    } else {
+        format!("\u{feff}{}", page_csv(docs, &export_columns(docs, time, cols)))
+    }
+}
+
+/// Asks where to save an export of documents from `index` (`part` ends the file's name).
+fn export_file(index: &str, part: &str, json: bool) -> Option<std::path::PathBuf> {
+    // Every character Windows refuses in a file name (a typed pattern may hold any of them).
+    let base = index.trim().replace(['*', ',', '/', '\\', ':', '?', '"', '<', '>', '|'], "_");
+    let base = if base.is_empty() { "all".to_string() } else { base };
+    let ext = if json { "json" } else { "csv" };
+    rfd::FileDialog::new().set_title(crate::i18n::t("Xuất kết quả tìm kiếm")).set_file_name(format!("{base}{part}.{ext}")).add_filter(ext.to_uppercase(), &[ext]).save_file()
+}
+
 /// Elasticsearch pages through the first 10 000 hits only (`index.max_result_window`).
 const RESULT_WINDOW: u64 = 10_000;
 
@@ -3473,17 +3677,125 @@ fn json_root(ui: &mut egui::Ui, o: &TreeOpts, id: egui::Id, v: &Value, act: &mut
 }
 
 /// A JSON answer in colours, filling the room left: it can be selected and copied, not edited.
-fn json_view(ui: &mut egui::Ui, p: &Palette, id: &str, text: &str, hl: &mut crate::syntax::Cache) {
+///
+/// With `find`, its matches are marked and the current one is scrolled to.
+fn json_view(ui: &mut egui::Ui, p: &Palette, id: &str, text: &str, hl: &mut crate::syntax::Cache, mut find: Option<&mut Find>) {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut go: Option<usize> = None;
+    if let Some(f) = find.as_deref_mut().filter(|f| !f.hits.is_empty()) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (f.cur, p.dark, p.fg.to_array(), font.size.to_bits()).hash(&mut h);
+        let key = h.finish();
+        if f.job.as_ref().map(|j| j.0) != Some(key) {
+            f.job = Some((key, mark_hits(&hl.get(text, crate::syntax::Lang::Json, p.dark, p.fg, &font), &f.hits, f.cur)));
+        }
+        if std::mem::take(&mut f.go) {
+            go = f.hits.get(f.cur).and_then(|r| text.get(..r.0)).map(|t| t.chars().count());
+        }
+    }
+    let marked = find.as_deref().filter(|f| !f.hits.is_empty()).and_then(|f| f.job.as_ref()).map(|j| &j.1);
     let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-        let mut job = hl.get(buf.as_str(), crate::syntax::Lang::Json, p.dark, p.fg, &font);
+        let mut job = match marked {
+            Some(j) => j.clone(),
+            None => hl.get(buf.as_str(), crate::syntax::Lang::Json, p.dark, p.fg, &font),
+        };
         job.wrap.max_width = wrap;
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let mut text = text;
     egui::ScrollArea::both().id_salt(id).auto_shrink(false).show(ui, |ui| {
-        ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).code_editor().layouter(&mut lay));
+        let out = egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).code_editor().layouter(&mut lay).show(ui);
+        if let Some(at) = go {
+            let r = out.galley.pos_from_cursor(egui::text::CCursor::new(at)).translate(out.galley_pos.to_vec2());
+            ui.scroll_to_rect(r, Some(egui::Align::Center));
+        }
     });
+}
+
+/// A coloured text with the matches of a search marked (byte ranges, in order), the current one
+/// stronger: the sections are cut at their ends.
+fn mark_hits(job: &egui::text::LayoutJob, hits: &[(usize, usize)], cur: usize) -> egui::text::LayoutJob {
+    use egui::text::{ByteIndex, LayoutSection};
+    let mut out = job.clone();
+    out.sections = Vec::with_capacity(job.sections.len() + 2 * hits.len());
+    let mut k = 0;
+    for s in &job.sections {
+        let (start, end) = (s.byte_range.start.0, s.byte_range.end.0);
+        let mut at = start;
+        let mut push = |a: usize, b: usize, hit: Option<usize>| {
+            if a < b {
+                let mut format = s.format.clone();
+                if let Some(k) = hit {
+                    format.color = Color32::BLACK;
+                    format.background = if k == cur { Color32::from_rgb(0xff, 0x96, 0x32) } else { Color32::from_rgb(0xff, 0xd6, 0x4a) };
+                }
+                out.sections.push(LayoutSection { leading_space: if a == start { s.leading_space } else { 0.0 }, byte_range: ByteIndex(a)..ByteIndex(b), format, wrap_indent: s.wrap_indent });
+            }
+        };
+        while let Some(&(a, b)) = hits.get(k).filter(|h| h.0 < end) {
+            push(at, a.max(at), None);
+            push(a.max(at), b.min(end), Some(k));
+            at = b.min(end).max(at);
+            // The rest of this match is in the next section.
+            if b > end {
+                break;
+            }
+            k += 1;
+        }
+        push(at, end, None);
+    }
+    out
+}
+
+/// The find box over a text answer: Enter / Shift+Enter step, Esc closes. The text is searched once
+/// per change of the box or of the answer (`of`: which one).
+fn find_bar(ui: &mut egui::Ui, p: &Palette, f: &mut Find, text: &str, of: (u64, usize)) {
+    let t = crate::i18n::t;
+    let mut step: Option<bool> = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        // The count, the arrows and the × keep their room.
+        let w = (ui.available_width() - 200.0).clamp(80.0, 260.0);
+        let r = ui.add(field(egui::TextEdit::singleline(&mut f.q).align(egui::Align2::LEFT_CENTER)).hint_text(t("Tìm trong kết quả…")).desired_width(w));
+        if std::mem::take(&mut f.focus) {
+            r.request_focus();
+        }
+        if r.lost_focus() {
+            let (enter, esc, shift) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.modifiers.shift));
+            if enter {
+                step = Some(shift);
+                r.request_focus();
+            } else if esc {
+                f.open = false;
+            }
+        }
+        let q = f.q.to_lowercase();
+        if !f.key.as_ref().is_some_and(|k| (k.0, k.1) == of && k.2 == q) {
+            f.hits = crate::apix::find_ranges(text, &q);
+            f.key = Some((of.0, of.1, q));
+            (f.cur, f.go, f.job, step) = (0, true, None, None);
+        }
+        let n = f.hits.len();
+        if kit::icon_btn(ui, p, "chevron-left", t("Kết quả trước (Shift+Enter)")).clicked() {
+            step = Some(true);
+        }
+        if kit::icon_btn(ui, p, "chevron-right", t("Kết quả kế (Enter)")).clicked() {
+            step = Some(false);
+        }
+        if let (Some(back), true) = (step, n > 0) {
+            f.cur = crate::apix::find_step(f.cur, n, back);
+            f.go = true;
+        }
+        if kit::icon_btn(ui, p, "x", t("Đóng")).clicked() {
+            f.open = false;
+        }
+        if !f.q.is_empty() {
+            let label = if n == 0 { t("Không có kết quả").to_string() } else { format!("{} / {n}{}", f.cur + 1, if n >= crate::apix::FIND_CAP { "+" } else { "" }) };
+            ui.label(RichText::new(label).size(12.0).color(if n > 0 { p.fg2 } else { health_color(p, "red") }));
+        }
+    });
+    ui.add_space(2.0);
 }
 
 /// An object without one of its keys, the others in their order (`Map::remove` puts the last key
@@ -3747,6 +4059,16 @@ impl EsView {
             op_bad: 0,
             unread,
             unread_at: std::time::Instant::now(),
+            modal_held: None,
+            s_from_text: String::new(),
+            s_to_text: String::new(),
+            s_typed_for: None,
+            s_back: None,
+            s_want: None,
+            x_run: None,
+            x_write: None,
+            r_find: Find::default(),
+            r_gen: 0,
         };
         v.reload(ctx);
         v
@@ -3855,20 +4177,33 @@ impl EsView {
             self.modal_base = Some(String::new());
             self.modal_ask = true;
         }
+        if v == "held" {
+            // With DEVSUITE_NATIVE_DB_ENV=prod: a write held until it is confirmed.
+            let (method, path, body) = ("PUT".to_string(), "/_index_template/orders".to_string(), "{\n  \"index_patterns\": [\"orders-*\"]\n}".to_string());
+            let m = Modal::Editor { title: "Template orders".into(), method: method.clone(), path: path.clone(), body: body.clone() };
+            self.modal_held = modal_text(&m).map(|t| (("Template orders".into(), method, path, Some(body)), t));
+            self.modal = Some(m);
+        }
+        if v == "find" && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            // The console's answer with a word looked for (its text is not saved in a screenshot run).
+            self.r_text = "GET /_mapping\n".into();
+            self.demo = "run";
+            (self.r_find.open, self.r_find.q) = (true, "keyword".into());
+        }
         if v == "create" {
             self.modal = Some(Modal::Create { name: String::new(), shards: "1".into(), replicas: "1".into(), mappings: String::new() });
         }
         self.view = match v {
             "doc" | "builder" | "json" | "zoom" => View::Search,
-            "run" => View::Rest,
+            "run" | "find" => View::Rest,
             "selected" | "create" | "mapping" | "settings" | "compare" | "delete" => View::Indices,
             "nodes" => View::Nodes,
             "indices" => View::Indices,
             "search" => View::Search,
             "rest" => View::Rest,
-            "manage" | "templates" | "editor" | "ilm" | "snapshots" | "aliases" | "streams" => {
+            "manage" | "templates" | "editor" | "held" | "ilm" | "snapshots" | "aliases" | "streams" => {
                 self.mg = match v {
-                    "templates" | "editor" => Mg::Templates,
+                    "templates" | "editor" | "held" => Mg::Templates,
                     "ilm" => Mg::Ilm,
                     "snapshots" => Mg::Snapshots,
                     "streams" => Mg::Streams,
@@ -3932,6 +4267,7 @@ impl EsView {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        self.export_poll(ctx);
         let mut failed = false;
         // The error of the call when its answer just came in and was one.
         let mut take = |req: &mut Option<Pending>, slot: &mut Option<Value>, note: &mut Option<(String, bool)>| -> Option<Option<String>> {
@@ -3984,6 +4320,10 @@ impl EsView {
         if let Some(r) = found {
             // The document open now, not the one open when the search was sent.
             let open = self.s_doc.take().filter(|_| std::mem::take(&mut self.s_same)).and_then(|i| self.s_docs.get(i)).map(|d| val_text(&d["_id"]));
+            // …or the one asked for with this search, which is scrolled to.
+            let want = self.s_want.take();
+            let jump = want.is_some();
+            let open = want.or(open);
             self.s_pretty = None;
             let mut back: Option<u64> = None;
             match r {
@@ -3995,6 +4335,7 @@ impl EsView {
                     // The same page again (F5, a document saved): the open document stays open.
                     if let Some(id) = open {
                         self.s_doc = self.s_docs.iter().position(|d| val_text(&d["_id"]) == id);
+                        self.s_doc_jump = jump && self.s_doc.is_some();
                     }
                     // The page is past the end (its last documents were deleted): the last page there is.
                     let total = total_hits(v["results"][0]["message"].as_str().unwrap_or(""));
@@ -4201,6 +4542,17 @@ impl EsView {
         }
     }
 
+    /// `run` for a menu entry without a dialog of its own: asks first when it writes on a
+    /// production connection.
+    fn run_asked(&mut self, ctx: &egui::Context, label: String, method: &str, path: &str) {
+        let req = ConsoleReq { first: 0, last: 0, method: method.into(), path: path.into(), body: String::new() };
+        if console_write(&req) && crate::dbx::needs_confirm(&self.conn) {
+            self.modal = Some(confirm_modal(format!("{method} {}", path.replace(',', "\n")), &label, method, path.to_string(), None));
+        } else {
+            self.run(ctx, label, method, path, None, false);
+        }
+    }
+
     /// Sends the next queued index action, if any.
     fn op_next(&mut self, ctx: &egui::Context) {
         if let Some(s) = self.op_queue.pop_front() {
@@ -4230,8 +4582,8 @@ impl EsView {
         if reqs.is_empty() || self.r_req.is_some() {
             return;
         }
-        // Deleting or rewriting data asks first, as the index menu does.
-        if !confirmed && reqs.iter().any(console_danger) {
+        // Deleting or rewriting data asks first, as the index menu does; on production every write.
+        if !confirmed && (reqs.iter().any(console_danger) || (reqs.iter().any(console_write) && crate::dbx::needs_confirm(&self.conn))) {
             self.modal = Some(Modal::ConsoleConfirm { reqs });
             return;
         }
@@ -4242,6 +4594,7 @@ impl EsView {
         self.hist_save();
         self.text_save();
         self.r_runs.clear();
+        self.r_gen += 1;
         self.r_show = 0;
         self.r_queue = reqs.into();
         self.console_next(ctx);
@@ -4401,7 +4754,7 @@ impl EsView {
             self.reload(ctx);
         }
         if ui.available_width() > 60.0 {
-            kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt:\nF5 — tải lại\nCtrl+B — bộ dựng truy vấn (Tìm kiếm)\nEnter — tìm (ô index / truy vấn)\nCtrl+Enter — chạy request (Console)\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
+            kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt:\nF5 — tải lại\nCtrl+B — bộ dựng truy vấn (Tìm kiếm)\nEnter — tìm (ô index / truy vấn)\nCtrl+Enter — chạy request (Console)\nCtrl+F — tìm trong kết quả (Console)\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
         }
         if live {
             tall_combos(ui);
@@ -5162,8 +5515,10 @@ impl EsView {
                 self.map_req = Some((ix.trim_start_matches('/').to_string(), es(ctx, &self.conn, "GET", &path, None)));
             } else if let (Some(ix), true) = (path.strip_suffix("/_settings"), show) {
                 self.set_req = Some((ix.trim_start_matches('/').to_string(), es(ctx, &self.conn, "GET", &format!("{path}?include_defaults=true"), None)));
-            } else {
+            } else if show || body.is_some() {
                 self.run(ctx, label, &m, &path, body.as_deref(), show);
+            } else {
+                self.run_asked(ctx, label, &m, &path);
             }
         }
         if let Some(n) = open_index {
@@ -5219,7 +5574,7 @@ impl EsView {
                             // Closed indices cannot be read or written: asked first.
                             self.modal = Some(confirm_modal(crate::i18n::tf(format!("Đóng {n} index? Index đã đóng không đọc / ghi được cho tới khi mở lại.\n\n{}", sel.replace(',', "\n"))), crate::i18n::t("Đóng"), "POST", format!("/{sel}/_close"), None));
                         } else {
-                            self.run(ctx, format!("{label} ({n})"), m, &format!("/{}/{path}", sel), None, false);
+                            self.run_asked(ctx, format!("{label} ({n})"), m, &format!("/{sel}/{path}"));
                         }
                         ui.close();
                     }
@@ -5239,6 +5594,7 @@ impl EsView {
 
     fn search(&mut self, ctx: &egui::Context) {
         (self.s_same, self.s_tail) = (false, false);
+        self.s_want = None;
         self.search_send(ctx);
     }
 
@@ -5617,6 +5973,7 @@ impl EsView {
         let dates: Vec<String> = self.s_fields.iter().filter(|f| !f.multi && matches!(f.ty.as_str(), "date" | "date_nanos")).map(|f| f.path.clone()).collect();
         let mut again = false;
         let mut export: Option<bool> = None;
+        let mut export_all: Option<bool> = None;
         // The page's request: opened in the console (false) or copied as cURL (true).
         let mut share: Option<bool> = None;
         // One row, or two: the view's tools, then the time, the hits and the pages (in one row the
@@ -5629,7 +5986,7 @@ impl EsView {
                 this.columns_menu(ui, p);
             }
             let eb = kit::btn(ui, p, "download", crate::i18n::t("Xuất"));
-            let eb = eb.on_hover_text(crate::i18n::t("Lưu các document của trang này ra tệp"));
+            let eb = eb.on_hover_text(crate::i18n::t("Lưu document của trang này, hoặc của mọi trang, ra tệp"));
             egui::Popup::menu(&eb).show(|ui| {
                 ui.set_min_width(220.0);
                 let has = !this.s_docs.is_empty();
@@ -5640,6 +5997,15 @@ impl EsView {
                 if ui.add_enabled(has, egui::Button::new(crate::i18n::t("JSON (trang này)…"))).clicked() {
                     export = Some(true);
                     ui.close();
+                }
+                ui.separator();
+                let idle = has && this.x_run.is_none() && this.x_write.is_none();
+                for (label, json) in [(crate::i18n::t("CSV (mọi kết quả, tối đa 10 000)…"), false), (crate::i18n::t("JSON (mọi kết quả, tối đa 10 000)…"), true)] {
+                    let b = ui.add_enabled(idle, egui::Button::new(label));
+                    if b.on_hover_text(crate::i18n::t("Tìm lại từng 1 000 document rồi mới ghi tệp. Document bị xoá trong lúc xuất có thể làm sót vài dòng.")).clicked() {
+                        export_all = Some(json);
+                        ui.close();
+                    }
                 }
             });
             let rb = kit::icon_btn(ui, p, "terminal", crate::i18n::t("Request của trang này: mở trong Console hoặc sao chép dạng cURL"));
@@ -5679,17 +6045,50 @@ impl EsView {
                     let cur = crate::i18n::t(RANGES.get(this.s_range).map_or("", |r| r.0));
                     // A span picked on the histogram: its ends, until a range is chosen again.
                     let span = this.s_span.map(span_text);
-                    let rr = egui::ComboBox::from_id_salt("es-s-range").width(120.0).truncate().selected_text(span.as_deref().unwrap_or(cur)).show_ui(ui, |ui| {
+                    // The boxes start from the span shown, however it was picked.
+                    if this.s_span != this.s_typed_for {
+                        if let Some((a, b)) = this.s_span {
+                            (this.s_from_text, this.s_to_text) = (typed_text(a), typed_text(b));
+                        }
+                        this.s_typed_for = this.s_span;
+                    }
+                    let combo = egui::ComboBox::from_id_salt("es-s-range").width(120.0).height(460.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    let rr = combo.truncate().selected_text(span.as_deref().unwrap_or(cur)).show_ui(ui, |ui| {
                         for (i, &(label, _)) in RANGES.iter().enumerate() {
                             if ui.selectable_label(this.s_span.is_none() && this.s_range == i, crate::i18n::t(label)).clicked() {
                                 this.s_span = None;
                                 this.s_range = i;
                                 again = true;
+                                ui.close();
                             }
+                        }
+                        ui.separator();
+                        ui.label(RichText::new(crate::i18n::t("Khoảng tự gõ, theo giờ máy này")).size(12.0).color(p.fg3));
+                        let mut enter = false;
+                        egui::Grid::new("es-s-typed").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                            for (label, text, hint) in [(crate::i18n::t("Từ"), &mut this.s_from_text, "2026-12-24 14:00"), (crate::i18n::t("Đến"), &mut this.s_to_text, crate::i18n::t("trống: không giới hạn"))] {
+                                ui.label(label);
+                                let r = ui.add(field(egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)).hint_text(hint).desired_width(170.0));
+                                enter |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                ui.end_row();
+                            }
+                        });
+                        let typed = typed_span(&this.s_from_text, &this.s_to_text);
+                        if let (Err(e), false) = (&typed, this.s_from_text.trim().is_empty() && this.s_to_text.trim().is_empty()) {
+                            ui.label(RichText::new(*e).size(12.0).color(health_color(p, "red")));
+                        }
+                        let b = ui.add_enabled(typed.is_ok(), kit::primary(crate::i18n::t("Áp dụng"), p).min_size(egui::vec2(0.0, 30.0)));
+                        let b = b.on_disabled_hover_text(typed.err().unwrap_or(""));
+                        if let (true, Ok(s)) = (b.clicked() || enter, typed) {
+                            this.s_span = Some(s);
+                            this.s_typed_for = this.s_span;
+                            this.s_range = 0;
+                            again = true;
+                            ui.close();
                         }
                     });
                     if let Some(s) = &span {
-                        rr.response.on_hover_text(format!("{s}\n{}", crate::i18n::t("Khoảng kéo trên biểu đồ. Chọn một khoảng khác để bỏ.")));
+                        rr.response.on_hover_text(format!("{s}\n{}", crate::i18n::t("Khoảng tự chọn. Chọn một khoảng khác để bỏ.")));
                     }
                     let tip = crate::i18n::t("Biểu đồ số document theo thời gian (một request date_histogram chỉ đọc, gửi khi bạn tìm)");
                     if kit::icon_btn_on(ui, p, "activity", tip, this.s_hist_on).clicked() {
@@ -5796,8 +6195,47 @@ impl EsView {
         if let Some(json) = export {
             self.export_page(ctx, json);
         }
+        if let Some(json) = export_all {
+            self.export_all(ctx, json);
+        }
         if let Some(curl) = share {
             self.share_search(ctx, curl);
+        }
+        // The export of every hit: how far it is, and a way out.
+        let mut stop = false;
+        if self.x_run.is_some() || self.x_write.is_some() {
+            crate::tb_net::bar_row(ui, false, |ui| {
+                kit::spinner(ui, 14.0, p.accent);
+                let text = match &self.x_run {
+                    Some(x) if x.total > 0 => crate::i18n::tf(format!("Đang xuất: {} / {} document", group(x.docs.len() as u64), group(x.total.min(RESULT_WINDOW)))),
+                    Some(_) => crate::i18n::t("Đang xuất…").to_string(),
+                    None => crate::i18n::t("Đang ghi tệp…").to_string(),
+                };
+                ui.label(RichText::new(text).size(12.0).color(p.fg2));
+                stop = self.x_run.is_some() && kit::btn(ui, p, "stop", crate::i18n::t("Dừng")).on_hover_text(crate::i18n::t("Dừng xuất, không ghi tệp")).clicked();
+            });
+        }
+        if stop {
+            self.x_run = None;
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Đã dừng xuất, không ghi tệp"));
+        }
+        // Looking around a document: which one, and the way back.
+        let (mut back, mut stay) = (false, false);
+        if let Some(b) = &self.s_back {
+            crate::tb_net::bar_row(ui, false, |ui| {
+                let was = if b.query.trim().is_empty() { b.index.clone() } else { format!("{}\n{}", b.index, clip(&b.query, 300)) };
+                let r = kit::btn(ui, p, "chevron-left", crate::i18n::t("Về lần tìm trước"));
+                back = if was.is_empty() { r } else { r.on_hover_text(was) }.clicked();
+                stay = kit::icon_btn(ui, p, "x", crate::i18n::t("Ở lại đây, bỏ nút quay về")).clicked();
+                if self.s_span == Some(b.around) {
+                    ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Document quanh {}", b.at))).size(12.0).color(p.fg2)).truncate());
+                }
+            });
+        }
+        if back {
+            self.search_back(ctx);
+        } else if stay {
+            self.s_back = None;
         }
         if let Some(e) = self.s_err.clone() {
             error_card(ui, p, &e);
@@ -5836,7 +6274,7 @@ impl EsView {
         };
         if self.s_json {
             let text = self.s_pretty.get_or_insert_with(|| serde_json::to_string_pretty(&raw(res)).unwrap_or_default());
-            json_view(ui, p, "es-s-json", text, &mut self.s_json_hl);
+            json_view(ui, p, "es-s-json", text, &mut self.s_json_hl, None);
             return;
         }
         // Fields | hits | the open document.
@@ -5871,7 +6309,7 @@ impl EsView {
                 if show_hits {
                     ui.separator();
                 }
-                ui.allocate_ui_with_layout(egui::vec2(dw, avail.y), top_down, |ui| self.doc_ui(ui, p, ctx, i));
+                ui.allocate_ui_with_layout(egui::vec2(dw, avail.y), top_down, |ui| self.doc_ui(ui, p, ctx, i, show_hits));
             }
         });
     }
@@ -6057,6 +6495,7 @@ impl EsView {
                     });
                     let ty = fields.iter().find(|x| x.0 == row.field.trim()).map(|x| x.1.as_str()).unwrap_or("");
                     let date = matches!(ty, "date" | "date_nanos");
+                    let values_at = ui.cursor().left();
                     match row.op.arity() {
                         0 => {}
                         2 => {
@@ -6077,9 +6516,8 @@ impl EsView {
                             }
                         }
                     }
-                    if row.op.arity() == 0 {
-                        ui.add_space(vw + 6.0);
-                    }
+                    // The bins stand in one column, whatever the number of value boxes.
+                    ui.add_space((values_at + vw + 6.0 - ui.cursor().left()).max(0.0));
                     if n > 1 && kit::icon_btn(ui, p, "trash", t("Bỏ điều kiện")).clicked() {
                         remove = Some(k);
                     }
@@ -6224,26 +6662,117 @@ impl EsView {
         if self.s_docs.is_empty() {
             return;
         }
-        // Every character Windows refuses in a file name (a typed pattern may hold any of them).
         // The index these documents came from, not what the box says since.
-        let base = self.s_docs_index.trim().replace(['*', ',', '/', '\\', ':', '?', '"', '<', '>', '|'], "_");
-        let base = if base.is_empty() { "all".to_string() } else { base };
-        let size = self.page_step();
-        let name = format!("{base}-page{}.{}", self.s_from / size + 1, if json { "json" } else { "csv" });
-        let dlg = rfd::FileDialog::new().set_title(crate::i18n::t("Xuất kết quả tìm kiếm")).set_file_name(name);
-        let dlg = if json { dlg.add_filter("JSON", &["json"]) } else { dlg.add_filter("CSV", &["csv"]) };
-        let Some(path) = dlg.save_file() else { return };
-        let text = if json {
-            serde_json::to_string_pretty(&self.s_docs).unwrap_or_default()
-        } else {
-            // A BOM so Excel reads UTF-8 (Vietnamese text) correctly.
-            let cols = export_columns(&self.s_docs, self.s_time.as_deref(), &self.s_cols);
-            format!("\u{feff}{}", page_csv(&self.s_docs, &cols))
-        };
-        match std::fs::write(&path, text) {
+        let part = format!("-page{}", self.s_from / self.page_step() + 1);
+        let Some(path) = export_file(&self.s_docs_index, &part, json) else { return };
+        let text = export_text(&self.s_docs, json, self.s_time.as_deref(), &self.s_cols);
+        match crate::theme::write_atomic(&path, &text) {
             Ok(()) => kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã xuất {} document ra {}", self.s_docs.len(), path.display()))),
             Err(e) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}"))),
         }
+    }
+
+    /// Starts saving every hit of the search shown (the first 10 000). The file is written only
+    /// once all of them are in: stopped or failed, an existing one stays as it was.
+    fn export_all(&mut self, ctx: &egui::Context, json: bool) {
+        let (idx, body) = match self.search_request() {
+            Ok(x) => x,
+            Err(e) => {
+                kit::toast(ctx, kit::Kind::Error, e);
+                return;
+            }
+        };
+        let Some(path) = export_file(self.asked().0, "", json) else { return };
+        // The same copy of each shard answers every page, so that equal sort values keep their order.
+        let url = format!("/{idx}/_search?preference=devsuite_export");
+        let req = es(ctx, &self.conn, "POST", &url, Some(&export_body(&body, 0).to_string()));
+        self.x_run = Some(Export { path, json, url, body, time: self.s_time.clone(), cols: self.s_cols.clone(), docs: vec![], from: 0, total: 0, bytes: 0, req });
+    }
+
+    /// A page of the export is in: the next one is asked for, or the file written.
+    fn export_poll(&mut self, ctx: &egui::Context) {
+        if let Some((_, rx)) = &self.x_write {
+            use std::sync::mpsc::TryRecvError;
+            let done = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(crate::i18n::t("Tác vụ dừng mà không có kết quả").to_string())),
+            };
+            if let Some(r) = done {
+                let text = self.x_write.take().map(|w| w.0).unwrap_or_default();
+                match r {
+                    Ok(()) => kit::toast(ctx, kit::Kind::Ok, text),
+                    Err(e) => kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}"))),
+                }
+            }
+        }
+        let Some(r) = self.x_run.as_ref().and_then(|x| x.req.poll()) else { return };
+        let Some(mut x) = self.x_run.take() else { return };
+        let v = match r {
+            Ok(v) => v,
+            Err(e) => {
+                kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Xuất dừng vì lỗi, chưa ghi tệp nào: {e}")));
+                return;
+            }
+        };
+        let rs = &v["results"][0];
+        let page = hits_docs(rs);
+        let got = page.len() as u64;
+        x.total = total_hits(rs["message"].as_str().unwrap_or(""));
+        x.bytes += rs["rows"].to_string().len();
+        let twice = page_overlap(&x.docs, &page);
+        x.docs.extend(page.into_iter().skip(twice));
+        x.from += EXPORT_PAGE;
+        let more = got == EXPORT_PAGE && x.from < x.total;
+        if more && x.from < RESULT_WINDOW && x.bytes < EXPORT_BYTES {
+            x.req = es(ctx, &self.conn, "POST", &x.url, Some(&export_body(&x.body, x.from).to_string()));
+            self.x_run = Some(x);
+            return;
+        }
+        let n = x.docs.len();
+        // Not all of it: the message says so.
+        let text = if more { crate::i18n::tf(format!("Chỉ xuất được {} document đầu trong {} ra {}", group(n as u64), group(x.total), x.path.display())) } else { crate::i18n::tf(format!("Đã xuất {n} document ra {}", x.path.display())) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        // Up to 100 MB of text: made and written away from the window's thread.
+        std::thread::spawn(move || {
+            let r = crate::theme::write_atomic(&x.path, &export_text(&x.docs, x.json, x.time.as_deref(), &x.cols));
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.x_write = Some((text, rx));
+    }
+
+    /// Looks at the documents `mins` minutes around one (`ms`, its `id`), without the query; `open`
+    /// keeps the document open.
+    fn around(&mut self, ctx: &egui::Context, ms: i64, id: &str, mins: i64, open: bool) {
+        let (index, query, size) = self.asked();
+        let (index, query, size) = (index.to_string(), query.to_string(), size.to_string());
+        let around = (ms - mins * 60_000, ms + mins * 60_000 + 1);
+        let at = typed_text(ms);
+        match &mut self.s_back {
+            // Around one of the documents found around another: back goes to the first search.
+            Some(b) => (b.around, b.at) = (around, at),
+            None => self.s_back = Some(Back { index: index.clone(), query, size: size.clone(), from: self.s_from, range: self.s_range, span: self.s_span, time: self.s_time.clone(), sort: self.s_sort.clone(), id: id.to_string(), around, at }),
+        }
+        (self.s_index, self.s_size) = (index, size);
+        self.s_query.clear();
+        (self.s_span, self.s_range) = (Some(around), 0);
+        self.s_sort = self.s_time.clone().map(|t| (t, true));
+        self.search_new(ctx);
+        self.s_want = open.then(|| id.to_string());
+    }
+
+    /// Back to the search `around` left: its page, with its document open.
+    fn search_back(&mut self, ctx: &egui::Context) {
+        let Some(b) = self.s_back.take() else { return };
+        self.s_asked = Some(Asked { index: b.index.clone(), query: b.query.clone(), size: b.size.clone() });
+        (self.s_index, self.s_query, self.s_size) = (b.index, b.query, b.size);
+        (self.s_from, self.s_range, self.s_span) = (b.from, b.range, b.span);
+        (self.s_time, self.s_sort) = (b.time, b.sort);
+        self.s_hist_want = true;
+        self.search(ctx);
+        self.s_want = Some(b.id);
     }
 
     /// Discover's field list: tick a field to show it as a column.
@@ -6489,13 +7018,14 @@ impl EsView {
     }
 
     /// The open document: its source as a tree (right-click a value to filter on it), copy, delete.
-    fn doc_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, i: usize) {
+    fn doc_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, i: usize, beside: bool) {
         let Some(d) = self.s_docs.get(i) else {
             self.s_doc = None;
             return;
         };
         let id = d["_id"].as_str().map(str::to_string).unwrap_or_else(|| d["_id"].to_string());
         let src = without(d, "_id");
+        let time = self.s_time.as_deref().and_then(|f| doc_value(d, f)).and_then(|v| doc_time_ms(&v));
         // Editing and deleting go by id: through an alias, a pattern or a data stream the same id may
         // be in several indices, and a delete took all of them.
         let edit_in = self.concrete_index();
@@ -6557,17 +7087,39 @@ impl EsView {
                 }
             });
         });
-        let r = ui.add(egui::Label::new(RichText::new(format!("_id: {id}")).monospace().size(12.0).color(p.fg2)).truncate().sense(egui::Sense::click()));
-        if r.on_hover_text(crate::i18n::t("Nhấp để sao chép _id")).clicked() {
-            ui.ctx().copy_text(id.clone());
-            kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép _id"));
-        }
+        let mut near: Option<i64> = None;
+        crate::tb_net::bar_row(ui, false, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // What happened around it, whatever the query (only with a time to go by).
+                if time.is_some() {
+                    let b = kit::btn(ui, p, "clock", crate::i18n::t("Xung quanh")).on_hover_text(crate::i18n::t("Xem mọi document gần thời điểm này, bỏ truy vấn; có nút quay về lần tìm này"));
+                    egui::Popup::menu(&b).show(|ui| {
+                        for m in [1, 5, 30] {
+                            if ui.button(crate::i18n::tf(format!("± {m} phút"))).clicked() {
+                                near = Some(m);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let r = ui.add(egui::Label::new(RichText::new(format!("_id: {id}")).monospace().size(12.0).color(p.fg2)).truncate().sense(egui::Sense::click()));
+                    if r.on_hover_text(crate::i18n::t("Nhấp để sao chép _id")).clicked() {
+                        ui.ctx().copy_text(id.clone());
+                        kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Đã sao chép _id"));
+                    }
+                });
+            });
+        });
         ui.separator();
         let mut act = None;
         egui::ScrollArea::vertical().id_salt(("es-doc", &id)).auto_shrink(false).show(ui, |ui| {
             json_root(ui, &TreeOpts { p, open: 2, discover: true }, egui::Id::NULL.with(("es-doc", &id)), &src, &mut act);
         });
-        if close {
+        if let (Some(ms), Some(m)) = (time, near) {
+            // Alone in a narrow window the document would hide the ones around it.
+            self.around(ctx, ms, &id, m, beside);
+        } else if close {
             self.s_doc = None;
         } else if let Some(to) = step {
             self.s_doc = Some(to);
@@ -6991,6 +7543,12 @@ impl EsView {
 
     /// The console's answers: one tab per request of the last run, then the answer shown.
     fn response_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // Rows are shown as a table, an error as a card: only the text of an answer is searched.
+        let as_rows = |v: &Value| v["results"][0]["columns"].as_array().map_or(0, Vec::len) > 1 || v["results"][0]["message"].is_string();
+        let can_find = matches!(self.r_runs.get(self.r_show).and_then(|r| r.res.as_ref()), Some(Ok(v)) if !as_rows(v));
+        if can_find && self.modal.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            (self.r_find.open, self.r_find.focus, self.r_tree) = (true, true, false);
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::t("KẾT QUẢ")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
             if self.r_req.is_some() {
@@ -7001,7 +7559,7 @@ impl EsView {
             let (status, ok) = status_text(r);
             let pr = pill(ui, &status, health_color(p, if ok { "green" } else { "red" }));
             // Right of the label: the tree box and the copy button; the label is cut before them.
-            let tail_w = 24.0 + if r.is_ok() { text_w(ui, crate::i18n::t("Dạng cây")) + 40.0 } else { 0.0 };
+            let tail_w = 24.0 + if can_find { 32.0 } else { 0.0 } + if r.is_ok() { text_w(ui, crate::i18n::t("Dạng cây")) + 40.0 } else { 0.0 };
             if status == "2xx" {
                 // The backend keeps the code of a success to itself (see ok_status).
                 pr.on_hover_text(crate::i18n::t("Thành công. Backend chưa trả mã HTTP của câu trả lời thành công."));
@@ -7019,6 +7577,13 @@ impl EsView {
                 }
                 if r.is_ok() {
                     ui.checkbox(&mut self.r_tree, crate::i18n::t("Dạng cây"));
+                }
+                if can_find {
+                    let on = self.r_find.open && !self.r_tree;
+                    if kit::icon_btn_on(ui, p, "search", crate::i18n::t("Tìm trong kết quả dạng văn bản (Ctrl+F)"), on).clicked() {
+                        (self.r_find.open, self.r_find.focus) = (!on, !on);
+                        self.r_tree &= on;
+                    }
                 }
             });
         });
@@ -7059,7 +7624,7 @@ impl EsView {
             None => kit::loading(ui, p, &waiting(&run.label, self.r_req.as_ref().map_or(0, |x| x.1.elapsed().as_secs()))),
             Some(Ok(v)) => {
                 let rs = &v["results"][0];
-                if rs["columns"].as_array().map_or(0, Vec::len) > 1 || rs["message"].is_string() {
+                if as_rows(v) {
                     if let Some(m) = rs["message"].as_str() {
                         let text = hits_parts(m).map_or_else(|| m.to_string(), |(n, all, took)| format!("{} · {took}", crate::i18n::tf(format!("{} / {} kết quả", group(n), group(all)))));
                         ui.label(RichText::new(text).size(12.0).color(p.fg2));
@@ -7070,7 +7635,12 @@ impl EsView {
                         json_root(ui, &TreeOpts { p, open: 1, discover: false }, egui::Id::NULL.with(("es-r-tree", self.r_show)), &run.shown, &mut None);
                     });
                 } else {
-                    json_view(ui, p, "es-r-res", &run.pretty, &mut self.r_res_hl);
+                    let f = &mut self.r_find;
+                    if f.open {
+                        find_bar(ui, p, f, &run.pretty, (self.r_gen, self.r_show));
+                    }
+                    let find = if f.open { Some(f) } else { None };
+                    json_view(ui, p, "es-r-res", &run.pretty, &mut self.r_res_hl, find);
                 }
             }
             Some(Err(e)) => error_card(ui, p, e),
@@ -7534,6 +8104,13 @@ impl EsView {
         if self.modal_base.is_none() {
             self.modal_base = modal_text(&m);
         }
+        // A write on production asks: the dialogs without a second step hold theirs for one.
+        let writes = matches!(m, Modal::Confirm { .. } | Modal::ConfirmBody { .. } | Modal::ConsoleConfirm { .. } | Modal::DocEdit { .. } | Modal::Editor { .. } | Modal::Create { .. } | Modal::Alias { .. });
+        let guarded = writes && crate::dbx::needs_confirm(&self.conn);
+        let prod = guarded && crate::dbx::env_of(&self.conn) == "prod";
+        let run_label = if prod { crate::i18n::t("Chạy trên production") } else { crate::i18n::t("Vẫn chạy") };
+        let mut held = self.modal_held.take().filter(|h| modal_text(&m).as_ref() == Some(&h.1));
+        let mut held_go = false;
         let err = self.modal_err.clone();
         let mut ask = self.modal_ask;
         let mut close = false;
@@ -7546,8 +8123,27 @@ impl EsView {
         // The `_cat/indices` rows a comparison shows.
         let cmp_rows: Vec<Value> = if matches!(m, Modal::Compare { .. }) { self.indices.as_ref().and_then(Value::as_array).cloned().unwrap_or_default() } else { vec![] };
         // The dialogs' scrolling parts, shorter with an error or a question above them.
-        let screen_h = ctx.content_rect().height() - if err.is_some() { 110.0 } else { 0.0 } - if ask { 38.0 } else { 0.0 };
-        let r = egui::Modal::new(egui::Id::NULL.with("es-modal")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+        let screen_h = ctx.content_rect().height() - if err.is_some() { 110.0 } else { 0.0 } - if ask { 38.0 } else { 0.0 } - if guarded { 32.0 } else { 0.0 } - if held.is_some() { 70.0 } else { 0.0 };
+        let edge = if prod { Stroke::new(2.0, crate::dbx::env_color("prod").unwrap_or(kit::RED)) } else { Stroke::new(1.0, p.border) };
+        let r = egui::Modal::new(egui::Id::NULL.with("es-modal")).frame(egui::Frame::new().fill(p.bg).stroke(edge).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            if guarded {
+                // As wide as the dialog under it, which sets its own width only afterwards.
+                ui.set_width(fit_width(modal_width(&m), ctx.content_rect().width()));
+                prod_note(ui, p, prod);
+            }
+            if let Some(((_, method, path, _), _)) = &held {
+                ui.add(egui::Label::new(RichText::new(format!("{method} {path}")).monospace().size(12.0)).wrap());
+                ui.add_space(4.0);
+                let mut back = false;
+                ui.horizontal(|ui| {
+                    held_go = kit::danger_btn(ui, p, "", run_label).clicked();
+                    back = kit::btn(ui, p, "", crate::i18n::t("Sửa tiếp")).clicked();
+                });
+                ui.add_space(8.0);
+                if back {
+                    held = None;
+                }
+            }
             if ask {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(crate::i18n::t("Nội dung chưa gửi sẽ mất.")).color(health_color(p, "red")));
@@ -8069,20 +8665,21 @@ impl EsView {
                     ui.set_width(fit_width(520.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::t("Xác nhận")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
-                    ui.label(crate::i18n::t("Các request này xoá hoặc ghi đè dữ liệu. Chạy chúng?"));
+                    let what = if reqs.iter().any(console_danger) { crate::i18n::t("Các request này xoá hoặc ghi đè dữ liệu. Chạy chúng?") } else { crate::i18n::t("Các request tô đỏ thay đổi dữ liệu hoặc cấu hình. Chạy tất cả?") };
+                    ui.label(what);
                     ui.add_space(6.0);
                     egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical().max_height(fit_height(240.0, screen_h, 240.0)).show(ui, |ui| {
                             for c in reqs.iter() {
-                                let col = if console_danger(c) { health_color(p, "red") } else { p.fg2 };
+                                let col = if console_danger(c) || (guarded && console_write(c)) { health_color(p, "red") } else { p.fg2 };
                                 ui.label(RichText::new(format!("{} {}", c.method, c.path)).monospace().color(col));
                             }
                         });
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if kit::danger_btn(ui, p, "play", crate::i18n::t("Chạy")).clicked() {
+                        if kit::danger_btn(ui, p, "play", if guarded { run_label } else { crate::i18n::t("Chạy") }).clicked() {
                             console_go = Some(reqs.clone());
                             close = true;
                         }
@@ -8120,10 +8717,22 @@ impl EsView {
                 }
             }
         });
+        if held_go {
+            run = held.take().map(|h| h.0);
+            close = true;
+        } else if guarded && matches!(m, Modal::Editor { .. } | Modal::Create { .. } | Modal::Alias { .. }) {
+            let write = run.as_ref().is_some_and(|(_, method, path, _)| console_write(&ConsoleReq { first: 0, last: 0, method: method.clone(), path: path.clone(), body: String::new() }));
+            if write {
+                held = run.take().map(|r| (r, modal_text(&m).unwrap_or_default()));
+                close = false;
+            }
+        }
         if r.should_close() {
             // Esc on the question goes back to the text.
             let edited = modal_text(&m).is_some_and(|t| self.modal_base.as_ref() != Some(&t));
-            if ask {
+            if held.is_some() {
+                held = None;
+            } else if ask {
                 ask = false;
             } else if edited {
                 ask = true;
@@ -8153,6 +8762,7 @@ impl EsView {
             close = true;
         }
         self.modal_ask = ask;
+        self.modal_held = held.filter(|_| !close);
         if close || next.is_some() {
             (self.modal_err, self.modal_base, self.modal_ask) = (None, None, false);
         }
@@ -8191,6 +8801,8 @@ fn modal_width(m: &Modal) -> f32 {
         Modal::Create { .. } => 520.0,
         Modal::Editor { .. } => 680.0,
         Modal::Alias { .. } => 420.0,
+        Modal::Confirm { .. } | Modal::ConfirmBody { .. } => 460.0,
+        Modal::ConsoleConfirm { .. } => 520.0,
         _ => 720.0,
     }
 }
@@ -8668,6 +9280,79 @@ mod tests {
         }
         assert!(!console_danger(&r("GET", "/_snapshot/repo/snap")));
         assert!(console_danger(&r("DELETE", "/_snapshot/repo/snap")));
+    }
+
+    #[test]
+    fn writes_on_production_are_known() {
+        let w = |m: &str, p: &str| console_write(&ConsoleReq { first: 0, last: 0, method: m.into(), path: p.into(), body: String::new() });
+        for p in ["/orders/_doc/1", "/orders/_bulk", "/_bulk", "/orders/_update/1", "/_aliases", "/orders/_open", "/_cluster/reroute", "/_reindex", "/orders", "/", "/orders/_doc/_search", "/_search/../orders/_doc/1", "/_search/%2E%2E/orders/_doc/1", "/_cache/clear", "/_ingest/pipeline/x", "/orders/_SEARCH"] {
+            assert!(w("POST", p), "{p}");
+        }
+        for p in ["/orders/_search?size=1", "/_search/scroll", "/_all/_search", "/a,b/_count", "/_msearch/template", "/_mget", "/orders/_explain/1", "/orders/_validate/query", "/orders/_pit?keep_alive=1m", "/_sql/translate", "/orders/_eql/search", "/_render/template", "/_cluster/allocation/explain", "/_ingest/pipeline/x/_simulate", "/orders/_refresh"] {
+            assert!(!w("POST", p), "{p}");
+        }
+        assert!(w("PUT", "/_cluster/settings") && w("DELETE", "/orders") && w("PUT", "/orders/_search"));
+        assert!(!w("GET", "/orders/_doc/1") && !w("HEAD", "/orders"));
+    }
+
+    #[test]
+    fn typed_times_and_spans() {
+        let z = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+        let at = |s: &str, end: bool| typed_time(&z, s, end).and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string());
+        assert_eq!(at(" 2026-12-24 14:00 ", false).as_deref(), Some("2026-12-24 07:00:00"));
+        assert_eq!(at("2026-12-24T14:00:30", true).as_deref(), Some("2026-12-24 07:00:30"));
+        // A day: from its start, up to the start of the next one.
+        assert_eq!(at("2026-12-24", false).as_deref(), Some("2026-12-23 17:00:00"));
+        assert_eq!(at("2026-12-24", true).as_deref(), Some("2026-12-24 17:00:00"));
+        for bad in ["", "14:00", "2026-13-01", "2026-12-24 25:00", "26-12-24 14:00", "hôm qua"] {
+            assert_eq!(at(bad, false), None, "{bad}");
+        }
+        let (a, b) = typed_span("2026-12-24 14:00", "2026-12-24 15:00").unwrap();
+        assert_eq!(b - a, 3_600_000);
+        assert_eq!(typed_span("2026-12-24 14:00", "").unwrap().1, OPEN);
+        assert!(typed_span("2026-12-24 15:00", "2026-12-24 15:00").is_err());
+        assert!(typed_span("", "2026-12-24").is_err());
+        assert_eq!(typed_text(a), "2026-12-24 14:00");
+        assert_eq!(typed_text(a + 5_000), "2026-12-24 14:00:05");
+        assert_eq!(typed_text(OPEN), "");
+    }
+
+    #[test]
+    fn document_times() {
+        let ms = Some(1_766_000_000_000);
+        for v in [json!(1_766_000_000_000_i64), json!(1_766_000_000), json!("1766000000000"), json!("2025-12-17T19:33:20Z"), json!("2025-12-18T02:33:20+07:00"), json!("2025-12-18T02:33:20.000+0700"), json!("2025-12-17T19:33:20"), json!("2025-12-17 19:33:20"), json!(["2025-12-17T19:33:20.000Z", "2020-01-01"])] {
+            assert_eq!(doc_time_ms(&v), ms, "{v}");
+        }
+        assert_eq!(doc_time_ms(&json!("1970-01-02")), Some(86_400_000));
+        for v in [json!("yesterday"), json!(null), json!([]), json!({ "a": 1 })] {
+            assert_eq!(doc_time_ms(&v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn export_pages() {
+        let b = export_body(&json!({ "query": { "match_all": {} }, "aggs": { "x": {} }, "size": 5, "from": 50 }), 2_000);
+        assert_eq!(b, json!({ "query": { "match_all": {} }, "size": 1000, "from": 2000, "track_total_hits": true }));
+        let d = |r: std::ops::Range<i32>| r.map(|i| json!({ "_id": i })).collect::<Vec<_>>();
+        assert_eq!(page_overlap(&d(0..10), &d(10..20)), 0);
+        assert_eq!(page_overlap(&d(0..10), &d(7..17)), 3);
+        assert_eq!(page_overlap(&d(0..10), &d(0..10)), 10);
+        assert_eq!(page_overlap(&[], &d(0..3)), 0);
+        assert_eq!(export_text(&[json!({ "_id": "1", "a": "x,y" })], false, None, &[]), "\u{feff}_id,a\r\n1,\"x,y\"\r\n");
+    }
+
+    #[test]
+    fn found_text_is_marked_across_colours() {
+        use egui::text::{LayoutJob, TextFormat};
+        let mut job = LayoutJob::default();
+        job.append("abcd", 0.0, TextFormat { color: Color32::RED, ..Default::default() });
+        job.append("efgh", 0.0, TextFormat { color: Color32::BLUE, ..Default::default() });
+        let m = mark_hits(&job, &[(1, 2), (3, 6), (7, 8)], 1);
+        assert_eq!(m.text, "abcdefgh");
+        let got: Vec<(usize, usize, bool)> = m.sections.iter().map(|s| (s.byte_range.start.0, s.byte_range.end.0, s.format.background != Color32::TRANSPARENT)).collect();
+        assert_eq!(got, [(0, 1, false), (1, 2, true), (2, 3, false), (3, 4, true), (4, 6, true), (6, 7, false), (7, 8, true)]);
+        assert_eq!(m.sections[3].format.background, m.sections[4].format.background);
+        assert_ne!(m.sections[1].format.background, m.sections[3].format.background);
     }
 
     #[test]
