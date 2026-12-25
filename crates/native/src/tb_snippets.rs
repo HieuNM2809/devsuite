@@ -6,8 +6,9 @@
 //! (Ctrl+D), stars with a "Yêu thích" filter (Ctrl+Shift+S), a right-click menu on each row,
 //! Delete to delete the selected snippet (after asking), JSON import / export, a library file
 //! that cannot be read is backed up and never saved over until the user starts a new one, and atomic persistence in native-tb-snippets.json.
-//! A delete can be undone for a few seconds ("Hoàn tác" bar or Ctrl+Z); a failed save is retried
-//! and the library is written once more when the page closes.
+//! A delete can be undone for a few seconds ("Hoàn tác" bar or Ctrl+Z). Every change goes to a
+//! writer thread in the frame it is made (`tb_notes::AutoSave`), so nothing waits for the page to
+//! be shown again; a failed save is retried.
 
 use crate::i18n::{t, tf};
 use crate::kit;
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Mutex};
 
 // ---------- data ----------
 
@@ -168,6 +169,19 @@ pub fn folder_counts(list: &[Snippet]) -> Vec<(String, usize)> {
 /// A tag as stored: trimmed, without a leading '#', inner whitespace collapsed to '-'.
 pub fn clean_tag(s: &str) -> String {
     s.trim().trim_start_matches('#').split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// Adds the tags typed in `input` (split on ',') that are not there yet. Returns whether any was
+/// added.
+fn add_tags(tags: &mut Vec<String>, input: &str) -> bool {
+    let mut added = false;
+    for tg in input.split(',').map(clean_tag) {
+        if !tg.is_empty() && !tags.iter().any(|x| x.to_lowercase() == tg.to_lowercase()) {
+            tags.push(tg);
+            added = true;
+        }
+    }
+    added
 }
 
 /// Cleans a snippet read from a file: tags trimmed and de-duplicated (case-insensitive), an
@@ -643,22 +657,11 @@ fn back_up(path: &Path) -> Option<PathBuf> {
     crate::tb_notes::copy_aside(path).ok().flatten()
 }
 
-/// Saves run on their own thread; a write that was overtaken by a newer one is dropped.
+/// Numbers the writes made when the page closes; one overtaken by a newer one is dropped.
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static SAVE_LOCK: Mutex<u64> = Mutex::new(0);
 
-/// `result` gets how the write went (nothing when a newer save overtook it).
-fn save_in_background(path: PathBuf, text: String, result: Arc<Mutex<Option<Result<(), String>>>>) {
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        if let Some(r) = write_in_turn(seq, &path, &text) {
-            *result.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
-        }
-    });
-}
-
-/// Writes now, on this thread, after any save already running: a background save started
-/// earlier can no longer rename its older text over this one (they also share a temp file name).
+/// Writes now, on this thread (once the writer thread is gone).
 fn save_blocking(path: &Path, text: &str) -> Result<(), String> {
     let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     write_in_turn(seq, path, text).unwrap_or(Ok(()))
@@ -752,7 +755,7 @@ pub struct State {
     query: String,
     lang_filter: Option<String>,
     tag_filter: Vec<String>,
-    /// Every tag chip is shown, not only the first rows.
+    /// Every filter chip is shown, not only the first row of each group.
     all_tags: bool,
     folder_filter: Option<String>,
     /// Only starred snippets are listed.
@@ -769,15 +772,12 @@ pub struct State {
     rev: u64,
     view_key: Option<ViewKey>,
     view: Vec<usize>,
-    /// When the library last changed and has not been saved yet (egui time).
+    /// When the library changed (egui time), until the snapshot goes to the writer thread at the
+    /// end of the frame.
     dirty_at: Option<f64>,
-    /// How the last background save went.
-    save_err: Arc<Mutex<Option<Result<(), String>>>>,
-    /// The last save failed: it is tried again a few seconds later and when the page closes.
+    saver: Option<crate::tb_notes::AutoSave>,
+    /// The last save failed: the writer thread is trying again.
     save_failing: bool,
-    /// A save was started this session: the page writes once more when it closes, so a save
-    /// still running then can never be the last word.
-    sent: bool,
     /// The snippet deleted last, its index and until when (egui time) the undo bar shows.
     undo: Option<(Snippet, usize, f64)>,
     hl: syntax::Cache,
@@ -789,6 +789,8 @@ pub struct State {
     io: Option<mpsc::Receiver<Io>>,
     confirm_delete: Option<u64>,
     tag_input: String,
+    /// The snippet `tag_input` was typed for.
+    tag_for: Option<u64>,
     /// At narrow widths: the editor is shown instead of the list.
     narrow_editor: bool,
     focus_search: bool,
@@ -816,9 +818,8 @@ impl Default for State {
             view_key: None,
             view: Vec::new(),
             dirty_at: None,
-            save_err: Arc::new(Mutex::new(None)),
+            saver: None,
             save_failing: false,
-            sent: false,
             undo: None,
             hl: syntax::Cache::default(),
             hl_ver: Default::default(),
@@ -827,6 +828,7 @@ impl Default for State {
             io: None,
             confirm_delete: None,
             tag_input: String::new(),
+            tag_for: None,
             narrow_editor: false,
             focus_search: false,
             focus_title: false,
@@ -837,8 +839,10 @@ impl Default for State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        // Unsaved edits (or a failed or still running save) are written before the page goes away.
-        if (self.dirty_at.is_some() || self.save_failing || self.sent) && self.load_error.is_none() && !shot() {
+        self.commit_tag();
+        // The writer thread writes what it still has; what it could not write is tried once more.
+        let saved = self.saver.take().is_none_or(|mut s| s.finish().0);
+        if (self.dirty_at.is_some() || !saved) && self.load_error.is_none() && !shot() {
             let _ = save_blocking(&data_path(), &to_json(&self.snippets));
         }
     }
@@ -852,9 +856,7 @@ impl State {
             Loaded::Ok(list) => self.snippets = list,
             Loaded::Missing => {
                 self.snippets = starters();
-                if !shot() {
-                    save_in_background(data_path(), to_json(&self.snippets), self.save_err.clone());
-                }
+                self.dirty_at = Some(0.0);
             }
             Loaded::Bad(e, bak) => {
                 self.bad_copy |= bak.is_some();
@@ -868,9 +870,9 @@ impl State {
         }
         // Ids must be unique: a hand-edited file may repeat them.
         let mut seen = std::collections::HashSet::new();
-        let mut next = self.snippets.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let mut next = self.snippets.iter().map(|s| s.id).filter(|id| *id < 1 << 53).max().unwrap_or(0) + 1;
         for s in &mut self.snippets {
-            if s.id == 0 || !seen.insert(s.id) {
+            if s.id == 0 || s.id >= 1 << 53 || !seen.insert(s.id) {
                 s.id = next;
                 seen.insert(next);
                 next += 1;
@@ -880,6 +882,13 @@ impl State {
         self.rev += 1;
         // Screenshot runs can open the editor of a narrow window.
         self.narrow_editor |= shot() && std::env::var_os("DEVSUITE_NATIVE_SNIPPET_OPEN").is_some();
+        // … the fill form, or every filter chip.
+        if shot() && std::env::var_os("DEVSUITE_NATIVE_SNIPPET_FILL").is_some() {
+            if let Some(i) = self.selected.and_then(|id| self.index_of(id)) {
+                self.open_fill(i);
+            }
+        }
+        self.all_tags |= shot() && std::env::var_os("DEVSUITE_NATIVE_SNIPPET_FILTERS").is_some();
     }
 
     fn touch(&mut self, now: f64) {
@@ -887,13 +896,35 @@ impl State {
         self.dirty_at = Some(now);
     }
 
-    fn save_now(&mut self) {
-        self.dirty_at = None;
-        if shot() || self.load_error.is_some() {
+    /// Hands a changed library to the writer thread and tells when it cannot be written.
+    fn save_tick(&mut self, ctx: &egui::Context) {
+        if self.dirty_at.is_some() && self.load_error.is_none() {
+            self.dirty_at = None;
+            if !shot() {
+                let (list, wake) = (self.snippets.clone(), ctx.clone());
+                self.saver.get_or_insert_with(|| crate::tb_notes::AutoSave::start(data_path(), false, move || wake.request_repaint())).send(move || Ok(to_json(&list)));
+            }
+        }
+        let err = self.saver.as_ref().and_then(|s| s.error());
+        // Shown once per run of failures.
+        if let Some(crate::tb_notes::SaveError::Write(e) | crate::tb_notes::SaveError::Backup(e)) = err.as_ref().filter(|_| !self.save_failing) {
+            kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được thư viện đoạn mã: {}", e)));
+        }
+        self.save_failing = err.is_some();
+    }
+
+    /// Gives the tag still in the "+ thẻ" field to the snippet it was typed for.
+    fn commit_tag(&mut self) {
+        if self.tag_input.is_empty() {
             return;
         }
-        save_in_background(data_path(), to_json(&self.snippets), self.save_err.clone());
-        self.sent = true;
+        let text = std::mem::take(&mut self.tag_input);
+        if let Some(i) = self.tag_for.and_then(|id| self.index_of(id)) {
+            if add_tags(&mut self.snippets[i].tags, &text) {
+                self.snippets[i].updated = now_ts();
+                self.touch(0.0);
+            }
+        }
     }
 
     fn index_of(&self, id: u64) -> Option<usize> {
@@ -993,25 +1024,27 @@ impl State {
     fn record_use(&mut self, id: u64) {
         let Some(i) = self.index_of(id) else { return };
         record_use(&mut self.snippets[i], now_ts());
-        // Saved on the next frame (no edit pause to wait for); the order updates now.
-        self.rev += 1;
-        if self.dirty_at.is_none() {
-            self.dirty_at = Some(f64::NEG_INFINITY);
-        }
+        self.touch(0.0);
     }
 
     /// Copies a snippet, or opens the fill form first when it has placeholders.
     fn copy(&mut self, ctx: &egui::Context, id: u64) {
         let Some(i) = self.index_of(id) else { return };
         let s = &self.snippets[i];
-        let ph = placeholders(&s.code);
-        if ph.is_empty() {
+        if placeholders(&s.code).is_empty() {
             ctx.copy_text(fill(&s.code, &HashMap::new()));
             kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép \"{}\"", display_title(&s.title))));
             self.record_use(id);
             return;
         }
-        let fields = ph
+        self.open_fill(i);
+    }
+
+    /// Opens the fill form of snippet number `i`.
+    fn open_fill(&mut self, i: usize) {
+        let s = &self.snippets[i];
+        let id = s.id;
+        let fields = placeholders(&s.code)
             .into_iter()
             .map(|p| {
                 let v = self.remembered.get(&remember_key(id, &p)).cloned().unwrap_or_else(|| p.default.clone());
@@ -1071,22 +1104,6 @@ impl State {
         if let Some((k, m)) = self.pending_toast.take() {
             kit::toast(ctx, k, m);
         }
-        let saved = self.save_err.lock().unwrap_or_else(|e| e.into_inner()).take();
-        match saved {
-            Some(Ok(())) => self.save_failing = false,
-            Some(Err(e)) => {
-                // Shown once per run of failures; the library is written again a few seconds
-                // later (and when the page closes) instead of the change being forgotten.
-                if !self.save_failing {
-                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được thư viện đoạn mã: {}", e)));
-                }
-                self.save_failing = true;
-                if self.dirty_at.is_none() {
-                    self.dirty_at = Some(now + 4.0);
-                }
-            }
-            None => {}
-        }
         if let Some(rx) = &self.io {
             match rx.try_recv() {
                 Ok(msg) => {
@@ -1110,16 +1127,6 @@ impl State {
                 Err(mpsc::TryRecvError::Disconnected) => self.io = None,
             }
         }
-        // Debounced save: 0.8 s after the last change.
-        if let Some(at) = self.dirty_at {
-            if now - at > 0.8 {
-                self.save_now();
-                // Read back how the write went.
-                ctx.request_repaint_after(std::time::Duration::from_millis(300));
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64((at + 0.85 - now).clamp(0.05, 5.0)));
-            }
-        }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1132,6 +1139,7 @@ impl State {
         self.poll(&ctx, now);
         if let Some(err) = self.load_error.clone() {
             self.load_error_ui(ui, p, &err, now);
+            self.save_tick(&ctx);
             return;
         }
         self.refresh_view();
@@ -1196,6 +1204,7 @@ impl State {
                 crate::tb_notes::UndoAct::Keep => {}
             }
         }
+        self.save_tick(&ctx);
     }
 
     /// The library file could not be read: try again, or start a new library over it.
@@ -1385,83 +1394,112 @@ impl State {
         if self.folder_filter.as_ref().is_some_and(|f| !folders.iter().any(|x| x.0.eq_ignore_ascii_case(f))) {
             self.folder_filter = None;
         }
+        let favs = self.snippets.iter().filter(|s| s.favorite).count();
+        if favs == 0 {
+            self.fav_only = false;
+        }
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let fold_chips: Vec<FilterChip> = folders
+            .iter()
+            .map(|(fd, n)| {
+                // Nested folders show their last part, after a "›" per level.
+                let text = format!("{}{}", "› ".repeat(fd.matches('/').count()), fd.rsplit('/').next().unwrap_or(fd));
+                FilterChip { key: fd.clone(), text, count: *n, on: self.folder_filter.as_ref().is_some_and(|x| same(x, fd)), dot: None }
+            })
+            .collect();
+        let lang_chips: Vec<FilterChip> = langs.iter().map(|(l, n)| FilterChip { key: l.clone(), text: l.clone(), count: *n, on: self.lang_filter.as_deref() == Some(l.as_str()), dot: Some(dot_color(p, lang_of(l))) }).collect();
+        let tag_chips: Vec<FilterChip> = tags.iter().map(|(tg, n)| FilterChip { key: tg.clone(), text: format!("#{tg}"), count: *n, on: self.tag_filter.iter().any(|x| same(x, tg)), dot: None }).collect();
+        let groups: Vec<(&str, Vec<FilterChip>)> = [(t("Thư mục"), fold_chips), (t("Ngôn ngữ"), lang_chips), (t("Thẻ"), tag_chips)].into_iter().filter(|g| !g.1.is_empty()).collect();
+        let star = format!("★ {}", t("Yêu thích"));
+        let filtering = self.lang_filter.is_some() || !self.tag_filter.is_empty() || self.folder_filter.is_some() || self.fav_only;
+        // An expanded library with hundreds of tags must leave room for the list.
+        let max_h = (ui.available_height() * 0.45).max(90.0);
+        let mut clicked: Option<(&str, String, bool)> = None;
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 10, right: 10, top: 0, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                let favs = self.snippets.iter().filter(|s| s.favorite).count();
-                if favs == 0 {
-                    self.fav_only = false;
-                } else {
-                    let on = self.fav_only;
-                    if chip(ui, p, &format!("★ {}", t("Yêu thích")), favs, on, None).on_hover_text(t("Chỉ hiện đoạn mã đã gắn sao")).clicked() {
-                        self.fav_only = !on;
-                    }
-                    ui.add_space(6.0);
-                }
-                if let Some((fd, n)) = folders.first() {
-                    chips_label(ui, p, t("Thư mục"), chip_width(ui, fd, *n, false));
-                    for (fd, n) in &folders {
-                        let on = self.folder_filter.as_ref().is_some_and(|x| x.eq_ignore_ascii_case(fd));
-                        // Nested folders show their last part, indented by a "›" per level.
-                        let depth = fd.matches('/').count();
-                        let name = format!("{}{}", "› ".repeat(depth), fd.rsplit('/').next().unwrap_or(fd));
-                        if chip(ui, p, &name, *n, on, None).on_hover_text(fd).clicked() {
-                            self.folder_filter = if on { None } else { Some(fd.clone()) };
+            let row_w = ui.available_width();
+            let small = |ui: &egui::Ui, s: &str, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(size), p.fg3).size().x);
+            let label_w = groups.iter().map(|g| small(ui, g.0, 11.5)).fold(0.0, f32::max);
+            let widths: Vec<Vec<f32>> = groups.iter().map(|g| g.1.iter().map(|c| chip_width(ui, &c.text, c.count, c.dot.is_some())).collect()).collect();
+            let star_w = if favs > 0 { chip_width(ui, &star, favs, false) + 11.0 } else { 0.0 };
+            let clear_w = if filtering { small(ui, t("Bỏ lọc"), 12.0) + 14.0 } else { 0.0 };
+            // A small library's chips flow over two rows. A bigger one gets one row per group, the
+            // chips past its end behind a "+N", so the filters never push the list off the page.
+            let mut all: Vec<f32> = Vec::new();
+            for (g, w) in groups.iter().zip(&widths) {
+                all.push(small(ui, g.0, 11.5) + 6.0);
+                all.extend(w);
+            }
+            let flow = crate::tb_notes::chips_that_fit(&all, star_w, row_w - clear_w, 5.0, 2, 0.0) == all.len();
+            let open = self.all_tags && !flow;
+            egui::ScrollArea::vertical().id_salt("tb-snip-filters").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                    ui.spacing_mut().interact_size.y = 24.0;
+                    if favs > 0 {
+                        if chip(ui, p, &star, favs, self.fav_only, None).on_hover_text(t("Chỉ hiện đoạn mã đã gắn sao")).clicked() {
+                            self.fav_only ^= true;
                         }
+                        ui.add_space(6.0);
                     }
-                    ui.add_space(6.0);
-                }
-                if let Some((l, n)) = langs.first() {
-                    chips_label(ui, p, t("Ngôn ngữ"), chip_width(ui, l, *n, true));
-                }
-                for (l, n) in &langs {
-                    let on = self.lang_filter.as_deref() == Some(l.as_str());
-                    if chip(ui, p, l, *n, on, Some(dot_color(p, lang_of(l)))).clicked() {
-                        self.lang_filter = if on { None } else { Some(l.clone()) };
-                    }
-                }
-                if !tags.is_empty() {
-                    ui.add_space(6.0);
-                    let widths: Vec<f32> = tags.iter().map(|(tg, n)| chip_width(ui, &format!("#{tg}"), *n, false)).collect();
-                    chips_label(ui, p, t("Thẻ"), widths[0]);
-                    // The rest of this row and one more; the other tags behind a "+N" chip, so a
-                    // big library's tags do not push the list off the page.
-                    let (row, x) = (ui.max_rect(), ui.cursor().left());
-                    let fit = crate::tb_notes::chips_that_fit(&widths, x - row.left(), row.width(), 5.0, 2, chip_width(ui, "+", tags.len(), false));
-                    for (k, (tg, n)) in tags.iter().enumerate() {
-                        let on = self.tag_filter.iter().any(|x| x.eq_ignore_ascii_case(tg));
-                        // A tag in use always shows.
-                        if k >= fit && !self.all_tags && !on {
-                            continue;
+                    for (g, ((label, chips), ws)) in groups.iter().zip(&widths).enumerate() {
+                        let last = g + 1 == groups.len();
+                        let shown = if flow || open {
+                            vec![true; chips.len()]
+                        } else {
+                            let on: Vec<bool> = chips.iter().map(|c| c.on).collect();
+                            let taken = label_w + 5.0 + if g == 0 { star_w } else { 0.0 } + if last { clear_w } else { 0.0 };
+                            one_row(ws, &on, row_w - taken, 5.0, small(ui, "+000", 12.0) + 5.0)
+                        };
+                        if flow {
+                            chips_label(ui, p, label, None, ws[0]);
+                        } else {
+                            if g > 0 {
+                                ui.end_row();
+                            }
+                            chips_label(ui, p, label, Some(label_w), 0.0);
                         }
-                        if chip(ui, p, &format!("#{tg}"), *n, on, None).clicked() {
-                            if on {
-                                self.tag_filter.retain(|x| !x.eq_ignore_ascii_case(tg));
-                            } else {
-                                self.tag_filter.push(tg.clone());
+                        for c in chips.iter().zip(&shown).filter(|x| *x.1).map(|x| x.0) {
+                            let r = chip(ui, p, &c.text, c.count, c.on, c.dot);
+                            // The whole path of a folder.
+                            let r = if c.text != c.key && !c.text.starts_with('#') { r.on_hover_text(&c.key) } else { r };
+                            if r.clicked() {
+                                clicked = Some((*label, c.key.clone(), c.on));
                             }
                         }
-                    }
-                    if fit < tags.len() {
-                        let (text, tip) = if self.all_tags { (t("Thu gọn").to_string(), t("Chỉ hiện các thẻ dùng nhiều nhất")) } else { (format!("+{}", tags.len() - fit), t("Hiện tất cả thẻ")) };
-                        let r = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(p.accent)).selectable(false).sense(Sense::click()));
-                        if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
-                            self.all_tags ^= true;
+                        let hidden = shown.iter().filter(|s| !**s).count();
+                        if hidden > 0 && link_text(ui, p, &format!("+{hidden}"), t("Hiện mọi bộ lọc")).clicked() {
+                            self.all_tags = true;
+                        }
+                        if flow {
+                            ui.add_space(6.0);
                         }
                     }
-                }
-                if self.lang_filter.is_some() || !self.tag_filter.is_empty() || self.folder_filter.is_some() || self.fav_only {
-                    ui.add_space(4.0);
-                    if ui.add(egui::Label::new(RichText::new(t("Bỏ lọc")).size(12.0).color(p.accent)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if open && link_text(ui, p, t("Thu gọn"), t("Mỗi nhóm một hàng, dùng nhiều nhất trước")).clicked() {
+                        self.all_tags = false;
+                    }
+                    if filtering && link_text(ui, p, t("Bỏ lọc"), t("Hiện mọi đoạn mã")).clicked() {
                         self.lang_filter = None;
                         self.tag_filter.clear();
                         self.folder_filter = None;
                         self.fav_only = false;
                     }
-                }
+                });
             });
         });
+        if let Some((group, key, on)) = clicked {
+            if group == t("Thẻ") {
+                if on {
+                    self.tag_filter.retain(|x| !same(x, &key));
+                } else {
+                    self.tag_filter.push(key);
+                }
+            } else if group == t("Ngôn ngữ") {
+                self.lang_filter = (!on).then_some(key);
+            } else {
+                self.folder_filter = (!on).then_some(key);
+            }
+        }
     }
 
     fn list(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1510,6 +1548,12 @@ impl State {
             for &i in &self.view {
                 let s = &self.snippets[i];
                 let sel = self.selected == Some(s.id);
+                // Rows out of view only take their room.
+                let size = Vec2::new(ui.available_width(), row_height(s));
+                if !(sel && scroll_to) && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+                    ui.allocate_exact_size(size, Sense::hover());
+                    continue;
+                }
                 let (resp, c) = row(ui, p, s, sel, &self.query);
                 if resp.clicked() {
                     pick = Some(s.id);
@@ -1577,6 +1621,10 @@ impl State {
         };
         let ctx = ui.ctx().clone();
         let id = self.snippets[i].id;
+        if self.tag_for != Some(id) {
+            self.commit_tag();
+            self.tag_for = Some(id);
+        }
         let mut changed = false;
         let (mut do_copy, mut do_dup, mut do_del, mut do_fav, mut do_md) = (false, false, false, false, false);
         let pad = if narrow { 8 } else { 0 };
@@ -1690,17 +1738,14 @@ impl State {
                 // Before the edit: Backspace may have just removed the field's last char.
                 let was_empty = self.tag_input.is_empty();
                 let r = ui.add_sized([110.0, 30.0], egui::TextEdit::singleline(&mut self.tag_input).hint_text(t("+ thẻ")).align(egui::Align2::LEFT_CENTER));
-                let commit = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) || self.tag_input.contains(',');
-                if commit {
-                    for part in self.tag_input.split(',') {
-                        let tg = clean_tag(part);
-                        if !tg.is_empty() && !s.tags.iter().any(|x| x.eq_ignore_ascii_case(&tg)) {
-                            s.tags.push(tg);
-                            changed = true;
-                        }
-                    }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.tag_input.clear();
-                    if r.lost_focus() {
+                }
+                // Clicking elsewhere keeps the tag as well.
+                if r.lost_focus() || self.tag_input.contains(',') {
+                    changed |= add_tags(&mut s.tags, &self.tag_input);
+                    self.tag_input.clear();
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         r.request_focus();
                     }
                 }
@@ -1859,6 +1904,8 @@ impl State {
         let mut copy = false;
         let mut copy_raw = false;
         let mut cancel = false;
+        // From any field, before the field sees the key.
+        let copy_key = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         let resp = egui::Modal::new(egui::Id::NULL.with("tb-snip-fill"))
             .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
@@ -1868,6 +1915,11 @@ impl State {
                 ui.label(RichText::new(display_title(&form.title)).size(12.0).color(p.fg2));
                 ui.add_space(10.0);
                 let n = form.fields.len();
+                let field_id = |k: usize| egui::Id::NULL.with(("tb-snip-fill-field", k));
+                // Many fields scroll: the preview and the buttons (about 350 px with the margins)
+                // must stay inside the window.
+                let fields_h = (ctx.content_rect().height() - 370.0).max(114.0);
+                egui::ScrollArea::vertical().id_salt("tb-snip-fill-fields").max_height(fields_h).auto_shrink([false, true]).show(ui, |ui| {
                 egui::Grid::new("tb-snip-fill-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     for (k, (ph, v)) in form.fields.iter_mut().enumerate() {
                         // A long `${1:text}` label is shortened so the field keeps its room.
@@ -1876,16 +1928,26 @@ impl State {
                         let tip = if ph.number().is_some() { tf(format!("Vị trí ${}", ph.name)) } else { format!("${{{}}}", ph.name) };
                         let tip = if shown != full { format!("{full}\n{tip}") } else { tip };
                         ui.label(RichText::new(shown).size(13.0).color(p.fg2)).on_hover_text(tip);
-                        let r = ui.add_sized([w - 130.0, 30.0], egui::TextEdit::singleline(v).hint_text(ph.default.as_str()).align(egui::Align2::LEFT_CENTER));
+                        let r = ui.add_sized([w - 130.0, 30.0], egui::TextEdit::singleline(v).id(field_id(k)).hint_text(ph.default.as_str()).align(egui::Align2::LEFT_CENTER));
                         if k == 0 && form.focus {
                             r.request_focus();
                         }
-                        if k + 1 == n && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            copy = true;
+                        if r.gained_focus() {
+                            r.scroll_to_me(None);
+                        }
+                        // Enter goes to the next field, and copies from the last one.
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if k + 1 == n {
+                                copy = true;
+                            } else {
+                                ui.memory_mut(|m| m.request_focus(field_id(k + 1)));
+                            }
                         }
                         ui.end_row();
                     }
                 });
+                });
+                copy |= copy_key;
                 form.focus = false;
                 ui.add_space(10.0);
                 ui.label(RichText::new(t("Xem trước")).size(11.5).color(p.fg3));
@@ -1901,7 +1963,7 @@ impl State {
                 ui.horizontal(|ui| {
                     copy_raw = kit::btn(ui, p, "", t("Sao chép bản gốc")).clicked();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        copy |= ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).clicked();
+                        copy |= ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text("Ctrl+Enter").clicked();
                         cancel = kit::btn(ui, p, "", t("Huỷ")).clicked();
                     });
                 });
@@ -1970,10 +2032,48 @@ fn display_title(s: &str) -> String {
     if s.trim().is_empty() { t("(không tên)").to_string() } else { s.trim().to_string() }
 }
 
-/// The label of a group of filter chips. It moves to the next row with its first chip
+/// One chip of the filter area.
+struct FilterChip {
+    /// What a click filters by.
+    key: String,
+    text: String,
+    count: usize,
+    on: bool,
+    dot: Option<Color32>,
+}
+
+/// Which chips of these `widths` a single row `width` wide shows: all when they fit, else the ones
+/// in use and then the first others, keeping `more` for the "+N" at the end.
+fn one_row(widths: &[f32], on: &[bool], width: f32, gap: f32, more: f32) -> Vec<bool> {
+    if widths.iter().map(|w| w + gap).sum::<f32>() - gap <= width {
+        return vec![true; widths.len()];
+    }
+    let mut out = on.to_vec();
+    let mut used = more + widths.iter().zip(on).filter(|x| *x.1).map(|x| x.0 + gap).sum::<f32>();
+    for (w, o) in widths.iter().zip(out.iter_mut()).filter(|x| !*x.1) {
+        used += w + gap;
+        if used > width {
+            break;
+        }
+        *o = true;
+    }
+    out
+}
+
+/// A clickable accent text as tall as a chip.
+fn link_text(ui: &mut egui::Ui, p: &Palette, text: &str, tip: &str) -> egui::Response {
+    let font = egui::FontId::proportional(12.0);
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), p.accent).size().x);
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w + 4.0, 24.0), Sense::click());
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, font, p.accent);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+/// The label of a group of filter chips: `col` wide (the chips of every row then line up), or, when
+/// the groups flow, as wide as its text; then it moves to the next row with its first chip
 /// (`next_w` wide) instead of staying alone at the end of one.
-fn chips_label(ui: &mut egui::Ui, p: &Palette, text: &str, next_w: f32) {
-    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), p.fg3).size().x);
+fn chips_label(ui: &mut egui::Ui, p: &Palette, text: &str, col: Option<f32>, next_w: f32) {
+    let w = col.unwrap_or_else(|| ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), p.fg3).size().x));
     let (row, x) = (ui.max_rect(), ui.cursor().left());
     if x > row.left() && x + w + 5.0 + next_w > row.right() {
         ui.end_row();
@@ -2023,11 +2123,15 @@ fn tag_chip(ui: &mut egui::Ui, p: &Palette, tag: &str) -> egui::Response {
     resp.on_hover_text(t("Bỏ thẻ"))
 }
 
+fn row_height(s: &Snippet) -> f32 {
+    if s.tags.is_empty() { 48.0 } else { 64.0 }
+}
+
 /// One snippet in the list: title and language, the first line of code, the tags. Returns the
 /// row's response and whether its copy button was clicked.
 fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool, query: &str) -> (egui::Response, bool) {
     let has_tags = !s.tags.is_empty();
-    let h = if has_tags { 64.0 } else { 48.0 };
+    let h = row_height(s);
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let (hv, _) = kit::anim(ui, &resp);
@@ -2267,6 +2371,24 @@ mod tests {
         save_blocking(&path, "last").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "last");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_row_keeps_the_filters_in_use() {
+        let w = [50.0, 50.0, 50.0, 50.0];
+        assert_eq!(one_row(&w, &[false; 4], 215.0, 5.0, 30.0), [true; 4]);
+        // 30 for "+N", then 55 per chip: two fit in 150.
+        assert_eq!(one_row(&w, &[false; 4], 150.0, 5.0, 30.0), [true, true, false, false]);
+        assert_eq!(one_row(&w, &[false, false, false, true], 150.0, 5.0, 30.0), [true, false, false, true]);
+        assert!(one_row(&[], &[], 10.0, 5.0, 30.0).is_empty());
+    }
+
+    #[test]
+    fn typed_tags_are_added_once() {
+        let mut v = vec!["Đêm".to_string()];
+        assert!(add_tags(&mut v, "#đêm, hai từ,,git"));
+        assert_eq!(v, ["Đêm", "hai-từ", "git"]);
+        assert!(!add_tags(&mut v, "GIT, "));
     }
 
     #[test]

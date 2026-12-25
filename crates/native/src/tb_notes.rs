@@ -11,8 +11,10 @@
 //! files import as notes, and every note exports to a folder as .md files (never over a file
 //! already there). A failed write is retried and the data is written again on close.
 //!
-//! Every change is saved after a short pause by a writer thread: the JSON goes to a temp file
-//! which is then renamed over the real one, so a crash never leaves half a file behind.
+//! Every change goes to a writer thread (`AutoSave`) in the frame it is made. The thread waits for
+//! a short pause, then writes the JSON to a temp file which is renamed over the real one, so a
+//! crash never leaves half a file behind. The page itself is not needed for that: switching to
+//! another tool or hiding the window right after typing loses nothing.
 
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -24,9 +26,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-/// Seconds of quiet after the last edit before the data is written.
-const SAVE_DELAY: f64 = 0.6;
+/// The quiet after the last edit before the data is written.
+const SAVE_DELAY: Duration = Duration::from_millis(600);
+/// Somebody typing without a pause still gets a write this often.
+const SAVE_MAX: Duration = Duration::from_secs(3);
+/// The wait before a failed write is tried again.
+const SAVE_RETRY: Duration = Duration::from_secs(4);
 /// Below this width the notes view shows either the list or the editor, not both.
 const NARROW: f32 = 560.0;
 /// The height of the status bar.
@@ -172,8 +179,33 @@ impl Data {
         id
     }
 
-    /// Makes `next_id` larger than every id in the file (a hand-edited file may be off).
+    /// Makes ids unique and `next_id` larger than every id in the file (a hand-edited file may be
+    /// off): with two notes under one id, deleting one could take the other with it.
     fn fix_ids(&mut self) {
+        const TOP: u64 = 1 << 53;
+        let mut next = 1;
+        let mut seen = std::collections::HashSet::new();
+        for pass in 0..2 {
+            let ids = self.notes.iter_mut().map(|n| &mut n.id).chain(self.tasks.iter_mut().map(|t| &mut t.id)).chain(self.trash.iter_mut().map(|t| match &mut t.item {
+                Trashed::Note(n) => &mut n.id,
+                Trashed::Task(t) => &mut t.id,
+            }));
+            for id in ids {
+                if pass == 0 {
+                    // The first user of a good id keeps it; the others are marked with 0.
+                    if *id == 0 || *id >= TOP || !seen.insert(*id) {
+                        *id = 0;
+                    }
+                    next = next.max(*id + 1);
+                } else if *id == 0 {
+                    *id = next;
+                    next += 1;
+                }
+            }
+        }
+        if self.next_id >= TOP {
+            self.next_id = 0;
+        }
         let max = self
             .notes
             .iter()
@@ -194,6 +226,22 @@ impl Data {
         if let Some(i) = self.notes.iter().position(|n| n.id == id) {
             let n = self.notes.remove(i);
             self.trash.push(TrashItem { at: now, item: Trashed::Note(n) });
+        }
+    }
+
+    /// Takes the note `id` out of the list when it has neither a title nor a body. If it was
+    /// written in before (`before`: its longest version since it was opened), that version goes to
+    /// the trash: emptying a note and clicking another one must not lose the text for good.
+    /// Returns whether something went to the trash.
+    fn drop_blank(&mut self, id: u64, before: Option<Note>, now: i64) -> bool {
+        let Some(i) = self.notes.iter().position(|n| n.id == id && is_blank(n)) else { return false };
+        let gone = self.notes.remove(i);
+        match before.filter(|b| b.id == id && !is_blank(b)) {
+            Some(b) => {
+                self.trash.push(TrashItem { at: now, item: Trashed::Note(Note { pinned: gone.pinned, tags: gone.tags, ..b }) });
+                true
+            }
+            None => false,
         }
     }
 
@@ -235,6 +283,19 @@ impl Data {
             n += 1;
         }
         n
+    }
+}
+
+/// Neither a title nor a body.
+fn is_blank(n: &Note) -> bool {
+    n.title.trim().is_empty() && n.body.trim().is_empty()
+}
+
+/// Keeps in `longest` the longest version of the open note seen since it was opened.
+fn keep_longest(longest: &mut Option<Note>, n: &Note) {
+    let len = |x: &Note| x.title.len() + x.body.len();
+    if longest.as_ref().is_none_or(|l| l.id != n.id || len(n) >= len(l)) {
+        *longest = Some(n.clone());
     }
 }
 
@@ -315,50 +376,137 @@ fn keep_bad_file(path: &Path, bad: &mut bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The writer thread: always writes the newest snapshot waiting in the queue. `result` holds
-/// how the last write went (`Ok` or the error) until the page reads it.
-struct Saver {
-    tx: Option<mpsc::Sender<(PathBuf, String)>>,
-    handle: Option<std::thread::JoinHandle<()>>,
-    result: Arc<Mutex<Option<Result<(), String>>>>,
+/// Makes the text of a snapshot, on the writer thread.
+type Render = Box<dyn FnOnce() -> Result<String, String> + Send>;
+
+/// Why the data is not on disk.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SaveError {
+    /// The unreadable file could not be copied aside, so it was not written over.
+    Backup(String),
+    Write(String),
 }
 
-impl Saver {
-    fn start() -> Saver {
-        let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
-        let result = Arc::new(Mutex::new(None));
-        let err = result.clone();
-        let handle = std::thread::Builder::new()
-            .name("tb-notes-save".into())
-            .spawn(move || {
-                while let Ok(mut job) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        job = newer;
-                    }
-                    let r = write_atomic(&job.0, &job.1).map_err(|e| e.to_string());
-                    if let Ok(mut g) = err.lock() {
-                        *g = Some(r);
-                    }
+#[derive(Default)]
+struct SaveStatus {
+    /// The number of the last snapshot dealt with.
+    done: u64,
+    /// The last write failed; it is being tried again.
+    err: Option<SaveError>,
+    /// The file on disk could not be read and has not been copied aside yet.
+    bad: bool,
+}
+
+/// Saves a library in the background. Snapshots are sent in the frame of the change; the thread
+/// writes the newest one after a pause, tries again while writing fails, and writes what is left
+/// when this is dropped. Shared by the notes and snippets pages.
+pub(crate) struct AutoSave {
+    path: PathBuf,
+    tx: Option<mpsc::Sender<(u64, Render)>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    status: Arc<Mutex<SaveStatus>>,
+    sent: u64,
+}
+
+fn save_once(path: &Path, text: &Result<String, String>, bad: &mut bool) -> Result<(), SaveError> {
+    let text = text.as_ref().map_err(|e| SaveError::Write(e.clone()))?;
+    keep_bad_file(path, bad).map_err(SaveError::Backup)?;
+    write_atomic(path, text).map_err(|e| SaveError::Write(e.to_string()))
+}
+
+fn save_loop(path: &Path, rx: &mpsc::Receiver<(u64, Render)>, status: &Mutex<SaveStatus>, wake: &dyn Fn()) {
+    use mpsc::RecvTimeoutError::Timeout;
+    let mut closing = false;
+    while !closing {
+        let Ok((mut seq, mut render)) = rx.recv() else { return };
+        let first = Instant::now();
+        while first.elapsed() < SAVE_MAX {
+            match rx.recv_timeout(SAVE_DELAY.min(SAVE_MAX.saturating_sub(first.elapsed()))) {
+                Ok(newer) => (seq, render) = newer,
+                Err(e) => {
+                    closing = e != Timeout;
+                    break;
                 }
-            })
-            .ok();
-        Saver { tx: Some(tx), handle, result }
+            }
+        }
+        let mut text = render();
+        loop {
+            let mut bad = status.lock().unwrap_or_else(|e| e.into_inner()).bad;
+            let r = save_once(path, &text, &mut bad);
+            let failed = r.is_err();
+            {
+                let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                *st = SaveStatus { done: seq, err: r.err(), bad };
+            }
+            if !closing {
+                wake();
+            }
+            if !failed || closing {
+                break;
+            }
+            match rx.recv_timeout(SAVE_RETRY) {
+                Ok(newer) => {
+                    seq = newer.0;
+                    text = newer.1();
+                }
+                // Closing: one last try.
+                Err(e) => closing = e != Timeout,
+            }
+        }
+    }
+}
+
+impl AutoSave {
+    /// `bad`: the file at `path` could not be read and must be copied aside before the first
+    /// write. `wake` is called after every write.
+    pub(crate) fn start(path: PathBuf, bad: bool, wake: impl Fn() + Send + 'static) -> AutoSave {
+        let (tx, rx) = mpsc::channel::<(u64, Render)>();
+        let status = Arc::new(Mutex::new(SaveStatus { bad, ..Default::default() }));
+        let (st, to) = (status.clone(), path.clone());
+        let handle = std::thread::Builder::new().name("tb-autosave".into()).spawn(move || save_loop(&to, &rx, &st, &wake)).ok();
+        AutoSave { path, tx: Some(tx), handle, status, sent: 0 }
     }
 
-    /// Queues a write; gives the text back when the writer thread is not running.
-    fn send(&self, path: PathBuf, text: String) -> Result<(), String> {
-        match &self.tx {
-            Some(tx) => tx.send((path, text)).map_err(|e| (e.0).1),
-            None => Err(text),
+    /// Hands over a snapshot to be written.
+    pub(crate) fn send(&mut self, render: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        self.sent += 1;
+        let left = match &self.tx {
+            Some(tx) => tx.send((self.sent, Box::new(render))).err().map(|e| e.0 .1),
+            None => None,
+        };
+        // The writer thread could not start (or died): write here instead of dropping the change.
+        if let Some(render) = left {
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            let mut bad = st.bad;
+            let r = save_once(&self.path, &render(), &mut bad);
+            *st = SaveStatus { done: self.sent, err: r.err(), bad };
         }
     }
 
-    /// Lets the queue drain and waits for the thread.
-    fn finish(&mut self) {
+    /// Something is not on disk yet.
+    pub(crate) fn busy(&self) -> bool {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).done < self.sent
+    }
+
+    pub(crate) fn error(&self) -> Option<SaveError> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).err.clone()
+    }
+
+    /// Writes what is waiting and ends the thread. Returns (everything is on disk, the unreadable
+    /// file still has no copy).
+    pub(crate) fn finish(&mut self) -> (bool, bool) {
         self.tx = None;
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        let st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        (st.err.is_none() && st.done >= self.sent, st.bad)
+    }
+}
+
+impl Drop for AutoSave {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -887,11 +1035,13 @@ pub enum Blk {
     Para(Vec<Span>, bool),
     Item(usize, Marker, Vec<Span>),
     Code(String),
+    /// Rows of cells, the header row first.
+    Table(Vec<Vec<Vec<Span>>>),
     Rule,
 }
 
 /// A small Markdown reader for the rendered view: headings, paragraphs and quotes, nested
-/// lists (bullets, numbers, checkboxes), code, links, bold, italic and strikethrough.
+/// lists (bullets, numbers, checkboxes), tables, code, links, bold, italic and strikethrough.
 pub fn parse_md(text: &str) -> Vec<Blk> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let mut out = vec![];
@@ -902,6 +1052,7 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
     let mut code: Option<String> = None;
     let mut quote = 0usize;
     let mut heading = 0u8;
+    let mut table: Vec<Vec<Vec<Span>>> = vec![];
     fn take(spans: &mut Vec<Span>) -> Vec<Span> {
         let mut v = std::mem::take(spans);
         while v.last().is_some_and(|s| s.text.trim().is_empty() && !s.code) {
@@ -914,7 +1065,7 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
             out.push(Blk::Item(d, m, take(spans)));
         }
     };
-    for (ev, range) in Parser::new_ext(text, Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
+    for (ev, range) in Parser::new_ext(text, Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).into_offset_iter() {
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => heading = level as u8,
@@ -941,6 +1092,11 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
                         spans.push(Span { text: " ".into(), ..Default::default() });
                     }
                 }
+                Tag::Table(_) => {
+                    emit_item(&mut out, &mut item, &mut spans);
+                    table.clear();
+                }
+                Tag::TableHead | Tag::TableRow => table.push(vec![]),
                 Tag::Emphasis => style.italic = true,
                 Tag::Strong => style.strong = true,
                 Tag::Strikethrough => style.strike = true,
@@ -972,6 +1128,12 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
                 TagEnd::List(_) => {
                     lists.pop();
                 }
+                TagEnd::TableCell => {
+                    if let Some(row) = table.last_mut() {
+                        row.push(take(&mut spans));
+                    }
+                }
+                TagEnd::Table => out.push(Blk::Table(std::mem::take(&mut table))),
                 TagEnd::Emphasis => style.italic = false,
                 TagEnd::Strong => style.strong = false,
                 TagEnd::Strikethrough => style.strike = false,
@@ -1099,6 +1261,17 @@ pub fn rename_links(body: &str, old: &str, new: &str) -> Option<String> {
     hit.then_some(out)
 }
 
+/// The id after (`down`) or before `cur` in `ids`, staying at the ends; the first one when `cur` is
+/// not listed.
+pub fn step(ids: &[u64], cur: Option<u64>, down: bool) -> Option<u64> {
+    let at = match cur.and_then(|c| ids.iter().position(|x| *x == c)) {
+        Some(i) if down => (i + 1).min(ids.len() - 1),
+        Some(i) => i.saturating_sub(1),
+        None => 0,
+    };
+    ids.get(at).copied()
+}
+
 /// How many words a text has (runs of letters or digits; Markdown marks do not count).
 pub fn word_count(s: &str) -> usize {
     s.split(|c: char| !(c.is_alphanumeric() || c == '\'' || ('\u{300}'..='\u{36f}').contains(&c))).filter(|w| w.chars().any(char::is_alphanumeric)).count()
@@ -1134,6 +1307,7 @@ fn wiki_blocks(blocks: Vec<Blk>) -> Vec<Blk> {
             Blk::Heading(l, s) => Blk::Heading(l, wiki_spans(s)),
             Blk::Para(s, q) => Blk::Para(wiki_spans(s), q),
             Blk::Item(d, m, s) => Blk::Item(d, m, wiki_spans(s)),
+            Blk::Table(rows) => Blk::Table(rows.into_iter().map(|r| r.into_iter().map(wiki_spans).collect()).collect()),
             other => other,
         })
         .collect()
@@ -1307,6 +1481,10 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk], lk: &mut Links) -> Opti
                 });
                 ui.add_space(6.0);
             }
+            Blk::Table(rows) => {
+                table_ui(ui, p, lk, rows, i);
+                ui.add_space(8.0);
+            }
             Blk::Rule => {
                 ui.add_space(4.0);
                 let y = ui.cursor().top();
@@ -1318,9 +1496,86 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk], lk: &mut Links) -> Opti
     toggle
 }
 
+/// Column widths for a table `avail` wide: as wide as their content when that fits, else wide
+/// columns give way first, down to `min`.
+fn fit_columns(want: &[f32], avail: f32, min: f32) -> Vec<f32> {
+    if want.iter().sum::<f32>() <= avail {
+        return want.to_vec();
+    }
+    // The cap under which the columns fill the width: the narrow ones keep what they want.
+    let mut sorted = want.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let (mut left, mut n) = (avail, sorted.len() as f32);
+    let mut cap = min;
+    for w in sorted {
+        cap = left / n;
+        if w > cap {
+            break;
+        }
+        left -= w;
+        n -= 1.0;
+    }
+    want.iter().map(|w| w.min(cap.max(min))).collect()
+}
+
+/// A table of the rendered note: cells wrap, and a table with too many columns scrolls sideways.
+fn table_ui(ui: &mut egui::Ui, p: &Palette, lk: &mut Links, rows: &[Vec<Vec<Span>>], salt: usize) {
+    const PAD: egui::Vec2 = egui::vec2(10.0, 6.0);
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 {
+        return;
+    }
+    let mut want = vec![48.0_f32; cols];
+    for row in rows {
+        for (c, cell) in row.iter().enumerate() {
+            let text: String = cell.iter().map(|s| s.text.as_str()).collect();
+            // Measured in the wider semibold face, with a little room for code spans.
+            let w = ui.fonts_mut(|f| f.layout_no_wrap(text, egui::FontId::new(13.5, crate::theme::semibold()), p.fg).size().x);
+            want[c] = want[c].max(w * 1.08 + 2.0 * PAD.x + 2.0);
+        }
+    }
+    let widths = fit_columns(&want, ui.available_width() - 2.0, 80.0);
+    let total: f32 = widths.iter().sum();
+    egui::ScrollArea::horizontal().id_salt(("tb-notes-table", salt)).auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let top = ui.cursor().min;
+        for (r, row) in rows.iter().enumerate() {
+            let at = ui.cursor().min;
+            // The band goes under the text, whose height is known only once it is laid out.
+            let band = ui.painter().add(egui::Shape::Noop);
+            let mut h: f32 = 20.0;
+            let mut x = at.x;
+            for (c, w) in widths.iter().enumerate() {
+                if let Some(cell) = row.get(c).filter(|c| !c.is_empty()) {
+                    let area = egui::Rect::from_min_size(egui::pos2(x + PAD.x, at.y + PAD.y), egui::vec2((w - 2.0 * PAD.x).max(8.0), 100_000.0));
+                    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+                    spans_ui(&mut ui, p, lk, cell, 13.5, r == 0);
+                    h = h.max(ui.min_rect().height());
+                }
+                x += w;
+            }
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h + 2.0 * PAD.y), Sense::hover());
+            if r == 0 {
+                ui.painter().set(band, egui::Shape::rect_filled(rect, 0.0, p.bg2));
+            }
+            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.border));
+        }
+        let all = egui::Rect::from_min_max(top, egui::pos2(top.x + total, ui.cursor().top()));
+        let mut x = all.left();
+        for w in &widths[..cols - 1] {
+            x += w;
+            ui.painter().vline(x, all.y_range(), Stroke::new(1.0, p.border));
+        }
+        ui.painter().rect_stroke(all, 0.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    });
+}
+
 fn spans_ui(ui: &mut egui::Ui, p: &Palette, lk: &mut Links, spans: &[Span], size: f32, heading: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
+        // Rows as tall as their text: a control-high first row sat lower than its bullet or box
+        // and left a gap before the second line.
+        ui.spacing_mut().interact_size.y = 0.0;
         for s in spans {
             let mut rt = RichText::new(&s.text).size(if s.code { size * 0.92 } else { size });
             if s.strong || heading {
@@ -1441,6 +1696,15 @@ pub struct State {
     path: PathBuf,
     /// The file could not be read: it is copied aside before the first write.
     bad_file: bool,
+    /// Why it could not be read: the page shows this (try again / start a new notebook) instead of
+    /// an empty list that looks as if every note were gone.
+    load_error: Option<String>,
+    /// The open note at its longest since it was opened (see `Data::drop_blank`).
+    longest: Option<Note>,
+    /// Scroll the list to the open note (it was picked with the arrow keys).
+    scroll_sel: bool,
+    /// The open note was picked with the arrow keys since the search last changed.
+    picked: bool,
     view: View,
     sel: Option<u64>,
     rendered: bool,
@@ -1475,10 +1739,9 @@ pub struct State {
     /// The last delete, for the "Hoàn tác" bar: its message, the trashed ids with each task's
     /// index before the delete, and until when (egui time) the bar shows.
     undo: Option<(String, Vec<(u64, usize)>, f64)>,
+    /// Changed since the last snapshot went to the writer thread.
     dirty: bool,
-    last_change: f64,
-    saving: bool,
-    saver: Option<Saver>,
+    saver: Option<AutoSave>,
 }
 
 impl Default for State {
@@ -1488,6 +1751,10 @@ impl Default for State {
             loaded: false,
             path: data_path(),
             bad_file: false,
+            load_error: None,
+            longest: None,
+            scroll_sel: false,
+            picked: false,
             view: View::Notes,
             sel: None,
             rendered: false,
@@ -1510,8 +1777,6 @@ impl Default for State {
             save_failed: false,
             undo: None,
             dirty: false,
-            last_change: 0.0,
-            saving: false,
             saver: None,
         }
     }
@@ -1519,12 +1784,16 @@ impl Default for State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        // A task or a due date still in its field, and a note just emptied, count too.
+        self.commit_edits();
+        self.commit_tag();
+        if let Some(id) = self.sel {
+            self.dirty |= self.data.drop_blank(id, self.longest.take(), now_ms());
+        }
         if let Some(mut s) = self.saver.take() {
-            s.finish();
-            // The last background write failed and the page never read it: write once more.
-            if matches!(s.result.lock().ok().and_then(|mut g| g.take()), Some(Err(_))) {
-                self.save_failed = true;
-            }
+            let (saved, bad) = s.finish();
+            self.save_failed = !saved;
+            self.bad_file = bad;
         }
         if (self.dirty || self.save_failed) && self.loaded && !no_write() {
             // An unreadable file is only written over once a copy of it has been kept.
@@ -1547,22 +1816,24 @@ fn today() -> NaiveDate {
 }
 
 impl State {
-    fn ensure_loaded(&mut self, ctx: &egui::Context) {
+    fn ensure_loaded(&mut self) {
         if self.loaded {
             return;
         }
         self.loaded = true;
+        self.bad_file = false;
+        self.load_error = None;
         match load_from(&self.path) {
             Ok(Some(mut d)) => {
                 // Notes left empty (the app closed right after Ctrl+N) are not kept.
-                d.notes.retain(|n| !(n.title.trim().is_empty() && n.body.trim().is_empty()));
+                d.notes.retain(|n| !is_blank(n));
                 self.data = d;
             }
             Ok(None) => self.data.fix_ids(),
             Err(e) => {
                 self.bad_file = true;
                 self.data.fix_ids();
-                kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được ghi chú đã lưu: {}", e)));
+                self.load_error = Some(tf(format!("Không đọc được ghi chú đã lưu: {}", e)));
             }
         }
         self.sel = self.sorted_notes().first().copied();
@@ -1572,86 +1843,66 @@ impl State {
                 Ok("todo") => self.view = View::Todo,
                 Ok("trash") => self.view = View::Trash,
                 Ok("read") => self.rendered = true,
+                Ok("purge") => {
+                    self.view = View::Trash;
+                    self.purge_one = self.data.trash.first().map(|t| trashed_id(&t.item));
+                }
                 _ => {}
             }
         }
     }
 
-    /// Marks the data changed: it is written after a short pause.
+    /// Marks the data changed: a snapshot goes to the writer thread at the end of this frame.
     fn touch(&mut self, ctx: &egui::Context) {
         self.dirty = true;
-        self.last_change = ctx.input(|i| i.time);
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(SAVE_DELAY + 0.05));
+        ctx.request_repaint();
     }
 
+    /// Hands a changed library to the writer thread and tells when it cannot be written.
     fn save_tick(&mut self, ctx: &egui::Context) {
-        let now = ctx.input(|i| i.time);
-        let result = self.saver.as_ref().and_then(|s| s.result.lock().ok().and_then(|mut g| g.take()));
-        match result {
-            Some(Ok(())) => {
-                self.save_failed = false;
-                self.saving = false;
+        if std::mem::take(&mut self.dirty) && !no_write() {
+            let (path, bad, wake) = (self.path.clone(), self.bad_file, ctx.clone());
+            let data = self.data.clone();
+            self.saver.get_or_insert_with(|| AutoSave::start(path, bad, move || wake.request_repaint())).send(move || serde_json::to_string_pretty(&data).map_err(|e| e.to_string()));
+        }
+        let err = self.saver.as_ref().and_then(|s| s.error());
+        // Shown once per run of failures.
+        if !self.save_failed {
+            match &err {
+                Some(SaveError::Backup(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không sao lưu được tệp ghi chú bị lỗi nên chưa lưu thay đổi: {}", e))),
+                Some(SaveError::Write(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ghi chú: {}", e))),
+                None => {}
             }
-            Some(Err(e)) => {
-                // Shown once per run of failures; the data stays marked changed and is
-                // written again a few seconds later (and when the page closes).
-                if !self.save_failed {
-                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ghi chú: {}", e)));
-                }
-                self.save_failed = true;
-                self.saving = false;
-                if !self.dirty {
+        }
+        self.save_failed = err.is_some();
+    }
+
+    /// Keeps what is typed in a task's text or due date field (when it can be read) and closes the
+    /// field. Switching views or rows used to throw it away.
+    fn commit_edits(&mut self) {
+        if let Some((id, text)) = self.edit_task.take() {
+            if let Some(x) = self.data.tasks.iter_mut().find(|x| x.id == id).filter(|x| !text.trim().is_empty() && x.text != text.trim()) {
+                x.text = text.trim().to_string();
+                self.dirty = true;
+            }
+        }
+        if let Some((id, text)) = self.edit_due.take() {
+            if let (Some(d), Some(x)) = (parse_due(&text, today()), self.data.tasks.iter_mut().find(|x| x.id == id)) {
+                let d = d.map(iso);
+                if x.due != d {
+                    x.due = d;
                     self.dirty = true;
-                    self.last_change = now + 4.0;
                 }
             }
-            None => {}
         }
-        if !self.dirty {
-            if self.saving {
-                // Waiting for the writer thread.
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            }
-            return;
-        }
-        let wait = SAVE_DELAY - (now - self.last_change);
-        if wait > 0.0 {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.02));
-            return;
-        }
-        self.dirty = false;
-        if no_write() {
-            return;
-        }
-        // Keep the unreadable file for the user instead of writing over it; until the copy
-        // succeeds nothing is written, and the copy is tried again a few seconds later.
-        if let Err(e) = keep_bad_file(&self.path, &mut self.bad_file) {
-            if !self.save_failed {
-                kit::toast(ctx, kit::Kind::Error, tf(format!("Không sao lưu được tệp ghi chú bị lỗi nên chưa lưu thay đổi: {}", e)));
-            }
-            self.save_failed = true;
-            self.dirty = true;
-            self.last_change = now + 4.0;
-            return;
-        }
-        let Ok(text) = serde_json::to_string_pretty(&self.data) else { return };
-        let saver = self.saver.get_or_insert_with(Saver::start);
-        match saver.send(self.path.clone(), text) {
-            Ok(()) => self.saving = true,
-            // The writer thread could not start (or died): write here instead of dropping the change.
-            Err(text) => {
-                self.saving = false;
-                match write_atomic(&self.path, &text) {
-                    Ok(()) => self.save_failed = false,
-                    Err(e) => {
-                        if !self.save_failed {
-                            kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được ghi chú: {}", e)));
-                        }
-                        self.save_failed = true;
-                        self.dirty = true;
-                        self.last_change = now + 4.0;
-                    }
-                }
+    }
+
+    /// Gives the open note the tag still in the "+ thẻ" field.
+    fn commit_tag(&mut self) {
+        let text = std::mem::take(&mut self.tag_input);
+        if let Some(i) = self.note_idx(self.sel) {
+            if add_tags(&mut self.data.notes[i].tags, &text) {
+                self.dirty = true;
             }
         }
     }
@@ -1661,25 +1912,28 @@ impl State {
         sort_notes(&self.data.notes, self.data.sort)
     }
 
+    /// The notes the search and the tag filter leave, in list order.
+    fn listed(&self) -> Vec<u64> {
+        self.sorted_notes()
+            .into_iter()
+            .filter(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search) && self.tag_filter.as_ref().is_none_or(|f| has_tag(&self.data.notes[i], f))))
+            .collect()
+    }
+
     fn note_idx(&self, id: Option<u64>) -> Option<usize> {
         id.and_then(|id| self.data.notes.iter().position(|n| n.id == id))
     }
 
     /// Selects a note, dropping the one left behind if it was never written in.
     fn select(&mut self, id: Option<u64>) {
+        self.commit_edits();
         if self.sel != id {
-            if let Some(i) = self.note_idx(self.sel) {
-                let n = &self.data.notes[i];
-                if n.title.trim().is_empty() && n.body.trim().is_empty() {
-                    self.data.notes.remove(i);
-                }
+            self.commit_tag();
+            if let Some(old) = self.sel {
+                self.dirty |= self.data.drop_blank(old, self.longest.take(), now_ms());
             }
         }
-        if self.sel != id {
-            self.tag_input.clear();
-        }
         self.sel = id;
-        self.edit_task = None;
     }
 
     fn new_note(&mut self, ctx: &egui::Context) {
@@ -1731,18 +1985,18 @@ impl State {
     fn delete_note(&mut self, ctx: &egui::Context, id: u64) {
         let order = self.sorted_notes();
         let pos = order.iter().position(|x| *x == id);
-        let empty = self.note_idx(Some(id)).is_some_and(|i| {
-            let n = &self.data.notes[i];
-            n.title.trim().is_empty() && n.body.trim().is_empty()
-        });
+        let empty = self.note_idx(Some(id)).is_some_and(|i| is_blank(&self.data.notes[i]));
         if empty {
-            self.data.notes.retain(|n| n.id != id);
+            if self.data.drop_blank(id, self.longest.take(), now_ms()) {
+                self.set_undo(ctx, t("Đã chuyển ghi chú vào Thùng rác").to_string(), vec![(id, 0)]);
+            }
         } else {
             self.data.trash_note(id, now_ms());
             self.set_undo(ctx, t("Đã chuyển ghi chú vào Thùng rác").to_string(), vec![(id, 0)]);
         }
         let order: Vec<u64> = order.into_iter().filter(|x| *x != id).collect();
         if self.sel == Some(id) {
+            self.tag_input.clear();
             self.sel = pos.and_then(|p| order.get(p.min(order.len().saturating_sub(1))).copied());
             self.narrow_editor = false;
         }
@@ -1879,7 +2133,11 @@ impl State {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
-        self.ensure_loaded(&ctx);
+        self.ensure_loaded();
+        if let Some(err) = self.load_error.clone() {
+            self.load_error_ui(ui, p, &err);
+            return;
+        }
         self.finish_rename(&ctx);
         self.shortcuts(ui);
 
@@ -1923,6 +2181,28 @@ impl State {
         self.save_tick(&ctx);
     }
 
+    /// The notes file could not be read: try again (it may only be locked), or start over.
+    fn load_error_ui(&mut self, ui: &mut egui::Ui, p: &Palette, err: &str) {
+        let (mut retry, mut fresh) = (false, false);
+        let help = format!("{err}\n{}", tf(format!("Tệp vẫn được giữ nguyên: {}", self.path.display())));
+        kit::empty_state(ui, p, "alert", RichText::new(t("Không mở được sổ ghi chú")).size(15.0).family(crate::theme::semibold()), &help, |ui| {
+            kit::centered_row(ui, |ui| {
+                retry = kit::btn(ui, p, "refresh", t("Thử lại")).clicked();
+                fresh = kit::btn(ui, p, "plus", t("Bắt đầu sổ mới")).on_hover_text(t("Mở một sổ trống. Tệp cũ được chép sang một bản sao trước lần lưu đầu tiên; không chép được thì không ghi đè.")).clicked();
+            });
+        });
+        if retry {
+            self.loaded = false;
+            self.ensure_loaded();
+            if let Some(e) = &self.load_error {
+                kit::toast(ui.ctx(), kit::Kind::Error, e.clone());
+            }
+        } else if fresh {
+            // `bad_file` stays set: the writer copies the old file aside first.
+            self.load_error = None;
+        }
+    }
+
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
         use egui::{Key, KeyboardShortcut, Modifiers};
         let ctx = ui.ctx().clone();
@@ -1964,12 +2244,11 @@ impl State {
             let mut v = self.view;
             if kit::seg(ui, p, &mut v, &[(View::Notes, t("Sổ ghi chú")), (View::Todo, &todo_label), (View::Trash, &trash_label)]) {
                 self.view = v;
-                self.edit_task = None;
-                self.edit_due = None;
+                self.commit_edits();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
                 View::Notes => {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
                     if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
@@ -2020,7 +2299,7 @@ impl State {
             t("Chế độ chụp màn hình: không lưu").to_string()
         } else if self.save_failed {
             t("Chưa lưu được — sẽ thử lại").to_string()
-        } else if self.dirty || self.saving {
+        } else if self.dirty || self.saver.as_ref().is_some_and(|s| s.busy()) {
             t("Đang lưu…").to_string()
         } else if self.saver.is_some() {
             t("Đã lưu").to_string()
@@ -2150,6 +2429,19 @@ impl State {
             ui.set_width(width - 16.0);
             ui.spacing_mut().interact_size.y = 30.0;
             let id = egui::Id::NULL.with("tb-notes-search");
+            // Up / down walk the listed notes, from the search box or with no field focused.
+            let focused = ui.memory(|m| m.focused());
+            if (focused.is_none() || focused == Some(id)) && !egui::Popup::is_any_open(&ctx) {
+                let (up, down) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)));
+                if up || down {
+                    let next = step(&self.listed(), self.sel, down);
+                    if next.is_some() {
+                        self.select(next);
+                        self.scroll_sel = true;
+                        self.picked = true;
+                    }
+                }
+            }
             let r = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -2185,12 +2477,16 @@ impl State {
                 self.focus_search = false;
                 r.request_focus();
             }
+            if r.changed() {
+                self.picked = false;
+            }
             if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.search.clear();
             }
-            // Enter opens the first match.
+            // Enter opens the note picked, else the first match.
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let first = self.sorted_notes().into_iter().find(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search)));
+                let ids = self.listed();
+                let first = self.sel.filter(|s| self.picked && ids.contains(s)).or(ids.first().copied());
                 if first.is_some() {
                     self.select(first);
                     self.narrow_editor = true;
@@ -2235,12 +2531,7 @@ impl State {
                 });
             });
         }
-        let tag_filter = self.tag_filter.clone();
-        let order: Vec<u64> = self
-            .sorted_notes()
-            .into_iter()
-            .filter(|id| self.note_idx(Some(*id)).is_some_and(|i| note_matches(&self.data.notes[i], &self.search) && tag_filter.as_ref().is_none_or(|f| has_tag(&self.data.notes[i], f))))
-            .collect();
+        let order = self.listed();
         if self.data.notes.is_empty() {
             if narrow {
                 self.no_notes_ui(ui, p);
@@ -2275,6 +2566,13 @@ impl State {
                 let n = &self.data.notes[i];
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), Sense::click());
                 let sel = self.sel == Some(id);
+                if sel && std::mem::take(&mut self.scroll_sel) {
+                    resp.scroll_to_me(None);
+                }
+                // Rows out of view only take their room.
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
                 let (h, _) = kit::anim(ui, &resp);
                 let row = rect.shrink2(egui::vec2(6.0, 2.0));
                 if sel {
@@ -2407,6 +2705,9 @@ impl State {
         let mut delete = false;
         let mut open_link: Option<String> = None;
         let mut open_back: Option<u64> = None;
+        if self.longest.as_ref().map(|l| l.id) != self.sel {
+            keep_longest(&mut self.longest, &self.data.notes[idx]);
+        }
         let back = backlinks(&self.data.notes, self.data.notes[idx].id);
         // Header: back (narrow), title, view switch, pin, copy, delete.
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 4 }).show(ui, |ui| {
@@ -2467,7 +2768,11 @@ impl State {
                 let was_empty = self.tag_input.is_empty();
                 let r = ui.add(egui::TextEdit::singleline(&mut self.tag_input).id(egui::Id::NULL.with("tb-notes-tag")).hint_text(t("+ thẻ")).desired_width(110.0).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if enter || self.tag_input.contains([',', ' ']) {
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.tag_input.clear();
+                }
+                // Clicking elsewhere keeps the tag as well.
+                if r.lost_focus() || self.tag_input.contains([',', ' ']) {
                     if add_tags(&mut self.data.notes[idx].tags, &self.tag_input) {
                         changed = true;
                     }
@@ -2547,6 +2852,7 @@ impl State {
         }
         if changed {
             self.data.notes[idx].updated = now_ms();
+            keep_longest(&mut self.longest, &self.data.notes[idx]);
             self.touch(&ctx);
         }
         if let Some(title) = open_link.filter(|_| !delete) {
@@ -2617,8 +2923,7 @@ impl State {
                 let mut f = self.filter;
                 if kit::seg(ui, p, &mut f, &items) {
                     self.filter = f;
-                    self.edit_task = None;
-                    self.edit_due = None;
+                    self.commit_edits();
                 }
             });
         });
@@ -2675,8 +2980,7 @@ impl State {
                     }
                     if hresp.drag_started() {
                         self.drag = Some(id);
-                        self.edit_task = None;
-                        self.edit_due = None;
+                        self.commit_edits();
                     }
                     if hresp.dragged() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -2754,8 +3058,8 @@ impl State {
                             };
                             if chip(ui, p, &label, color, t("Đặt hạn: dd/mm, dd/mm/yyyy, hôm nay, mai, +3 (để trống để bỏ hạn)")).clicked() {
                                 let cur = task.due_date().map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default();
+                                self.commit_edits();
                                 self.edit_due = Some((id, cur));
-                                self.edit_task = None;
                             }
                         }
                         let pc = match task.prio {
@@ -2808,8 +3112,8 @@ impl State {
                                 ui.painter().galley(egui::pos2(tr.left(), tr.center().y - g.size().y / 2.0), g, p.fg);
                                 let tresp = if shown != task.text { tresp.on_hover_text(&task.text) } else { tresp.on_hover_text(t("Nhấn đúp để sửa")) };
                                 if tresp.double_clicked() {
+                                    self.commit_edits();
                                     self.edit_task = Some((id, task.text.clone()));
-                                    self.edit_due = None;
                                 }
                             }
                         });
@@ -2842,9 +3146,8 @@ impl State {
         }
         if let Some(id) = trash {
             let at = self.data.tasks.iter().position(|x| x.id == id).unwrap_or(0);
+            self.commit_edits();
             self.data.trash_task(id, now_ms());
-            self.edit_task = None;
-            self.edit_due = None;
             self.set_undo(&ctx, t("Đã chuyển việc vào Thùng rác").to_string(), vec![(id, at)]);
             changed = true;
         }
@@ -3368,6 +3671,117 @@ mod tests {
         assert_eq!(e.text, "say hello now", "a second Ctrl+B takes it off");
         let e = body_edit("một từ", (4, 6), BodyKey::Italic).unwrap();
         assert_eq!((e.text.as_str(), e.sel), ("một *từ*", (5, 7)));
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tb-notes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn autosave_writes_the_newest_snapshot_without_the_page() {
+        let dir = temp("auto");
+        let path = dir.join("n.json");
+        std::fs::write(&path, "{broken").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut s = AutoSave::start(path.clone(), true, move || {
+            let _ = tx.send(());
+        });
+        s.send(|| Ok("one".into()));
+        s.send(|| Ok("two".into()));
+        assert!(s.busy());
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(!s.busy());
+        assert_eq!(s.error(), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        // Dropped before the pause is over: written all the same.
+        s.send(|| Ok("three".into()));
+        drop(s);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "three");
+        // The unreadable file was copied aside once, not before every write.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_reports_a_failed_write() {
+        let dir = temp("autofail");
+        // A directory where the file should be: it cannot be replaced.
+        let path = dir.join("n.json");
+        std::fs::create_dir_all(path.join("x")).unwrap();
+        let mut s = AutoSave::start(path.clone(), false, || {});
+        s.send(|| Ok("text".into()));
+        let (saved, _) = s.finish();
+        assert!(!saved);
+        assert!(matches!(s.error(), Some(SaveError::Write(_))));
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_emptied_note_goes_to_the_trash_with_its_text() {
+        let mut d = Data { notes: vec![note("Việc", "dài hơn")], ..Default::default() };
+        let mut longest = None;
+        keep_longest(&mut longest, &d.notes[0]);
+        d.notes[0].title.clear();
+        d.notes[0].body = " ".into();
+        keep_longest(&mut longest, &d.notes[0]);
+        assert_eq!(longest.as_ref().unwrap().body, "dài hơn");
+        assert!(d.drop_blank(1, longest.clone(), 5));
+        assert!(d.notes.is_empty());
+        assert!(matches!(&d.trash[0].item, Trashed::Note(n) if n.title == "Việc" && n.body == "dài hơn"));
+        // Never written in: nothing to keep. A note with text is left alone.
+        d.notes = vec![note("", ""), Note { id: 2, ..note("a", "") }];
+        assert!(!d.drop_blank(1, None, 6));
+        assert!(!d.drop_blank(2, longest, 6));
+        assert_eq!((d.notes.len(), d.trash.len()), (1, 1));
+    }
+
+    #[test]
+    fn repeated_ids_are_made_unique() {
+        let mut d = Data { notes: vec![note("a", ""), note("b", ""), Note { id: u64::MAX, ..note("c", "") }], tasks: vec![task(4, None, false), task(0, None, false)], ..Default::default() };
+        d.fix_ids();
+        assert_eq!(d.notes.iter().map(|n| n.id).collect::<Vec<_>>(), [1, 5, 6]);
+        assert_eq!(d.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [4, 7]);
+        assert_eq!(d.next_id, 8);
+    }
+
+    #[test]
+    fn typed_task_text_and_dates_survive_leaving_the_row() {
+        let mut s = State::default();
+        s.data.tasks = vec![task(1, None, false), task(2, Some("2026-01-02"), false)];
+        s.edit_task = Some((1, " mới ".into()));
+        s.edit_due = Some((2, "không phải ngày".into()));
+        s.commit_edits();
+        assert_eq!(s.data.tasks[0].text, "mới");
+        assert_eq!(s.data.tasks[1].due.as_deref(), Some("2026-01-02"), "an unreadable date changes nothing");
+        assert!(s.dirty && s.edit_task.is_none() && s.edit_due.is_none());
+        // Not loaded, so closing this state writes nothing.
+        assert!(!s.loaded);
+    }
+
+    #[test]
+    fn arrows_walk_the_listed_notes() {
+        assert_eq!(step(&[5, 3, 9], Some(3), true), Some(9));
+        assert_eq!(step(&[5, 3, 9], Some(9), true), Some(9));
+        assert_eq!(step(&[5, 3, 9], Some(5), false), Some(5));
+        assert_eq!(step(&[5, 3, 9], Some(7), true), Some(5));
+        assert_eq!(step(&[], Some(7), true), None);
+    }
+
+    #[test]
+    fn tables_are_read_and_columns_fit() {
+        let b = parse_md("| A | B |\n|---|---|\n| [[x]] | **đậm** |\n| một |\n");
+        let [Blk::Table(rows)] = &b[..] else { panic!("{b:?}") };
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][1][0].text, "B");
+        assert_eq!(rows[1][0][0].link.as_deref(), Some("note:x"));
+        assert!(rows[1][1][0].strong);
+        assert_eq!(fit_columns(&[50.0, 60.0], 200.0, 40.0), [50.0, 60.0]);
+        assert_eq!(fit_columns(&[50.0, 400.0, 100.0], 300.0, 40.0), [50.0, 150.0, 100.0]);
+        assert_eq!(fit_columns(&[100.0, 100.0], 60.0, 40.0), [40.0, 40.0]);
     }
 
     #[test]
