@@ -4289,7 +4289,8 @@ pub struct State {
     /// What "Xoá", an opened file or a generated schema took out of the CSV box, document B and
     /// the schema box, to put back.
     dropped: [String; 3],
-    action: Bg<u64, (String, Result<String, String>)>,
+    /// What was done, the new text, and whether it lost a `lone_surrogate`.
+    action: Bg<u64, (String, Result<String, String>, bool)>,
     seq: u64,
     jump: Option<usize>,
     force_edit: bool,
