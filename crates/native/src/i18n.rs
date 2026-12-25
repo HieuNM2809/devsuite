@@ -9194,6 +9194,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("chưa nhập được lệnh lấy một phần dữ liệu từ tệp hoặc stdin; chỉ nhận một tệp làm cả body (--data-binary @tệp) hoặc tệp trong form (-F tên=@tệp)", "a command that takes part of its data from a file or stdin cannot be imported; only one file as the whole body (--data-binary @file) or files in a form (-F name=@file)"),
             ("Chưa thấy khác biệt, nhưng có byte không đọc được nên hai tệp có thể vẫn khác nhau.", "No differences found, but some bytes could not be read, so the two files may still differ."),
             ("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm tiếp để lùi thêm, hết thì quay lại nội dung hiện tại)", "Undo: bring back what was here before clearing, pasting or opening a file (click again to go further back, then round to the present text)"),
+            ("File đã bị thay thế trong lúc đang đọc: hãy thử lại", "The file was replaced while it was being read: try again"),
+            ("Không đọc được dòng này", "This line could not be read"),
+            ("Chỉ tìm trong 256 KB đầu của {} dòng quá dài", "Searched only in their first 256 KB: {} lines"),
         ])
     })
 }
