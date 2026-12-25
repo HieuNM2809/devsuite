@@ -9178,6 +9178,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tạo bản sao .bad của file này, rồi lần lưu tới sẽ thay file", "Makes a .bad copy of this file; the next save then replaces it"),
             ("Đã giữ bản sao file giao diện ở {}", "A copy of the theme file was kept at {}"),
             ("Các kết quả", "Matches"),
+            ("Vẫn còn dòng giống dấu xung đột", "Some lines still look like conflict markers"),
+            ("Kết quả còn dòng ======= hoặc ||||||| có thể là dấu xung đột của git sót lại (F8 ở tab Kết quả để tìm). Chỉ lưu nếu các dòng đó là nội dung của file.", "The result still has ======= or ||||||| lines that may be left over from git's conflict markers (press F8 on the Result tab to find them). Save only if those lines belong to the file."),
         ])
     })
 }
