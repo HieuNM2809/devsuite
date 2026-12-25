@@ -44,7 +44,8 @@ impl Services {
         // reaches it through strata_url(), which carries the token.
         let token = strata_token(token);
         let strata_state = strata_server::build_state(&strata_server::ServerOptions {
-            data_dir: None, // share connection profiles with the standalone Strata app
+            // Shares connection profiles with the standalone Strata app, except in a test run.
+            data_dir: std::env::var_os("DEVSUITE_NATIVE_STRATA_DIR").map(std::path::PathBuf::from),
             token: token.clone(),
             save_dialog,
         })?;
