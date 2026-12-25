@@ -8399,6 +8399,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mỗi kết quả giống nhau chỉ hiện một lần", "List identical matches only once"),
             ("Hoàn tác: trả lại văn bản trước lần thay đổi gần nhất (bấm lần nữa để làm lại)", "Undo: bring back the text before the last change (click again to redo)"),
             ("Tìm ký tự và emoji theo tên tiếng Anh (hoặc vài từ khoá tiếng Việt).\n\nPhím tắt:\nCtrl+F: tới ô tìm theo tên\nEsc: xoá ô\nEnter: tra kết quả đầu tiên\nBấm một ô kết quả: tra mã; chuột phải: sao chép", "Find characters and emoji by English name (or a few Vietnamese keywords).\n\nShortcuts:\nCtrl+F: go to the name search\nEsc: clear the box\nEnter: look up the first result\nClick a result: look it up; right-click: copy"),
+            ("Tính cả ngày cuối", "Include the last day"),
+            ("Số ngày làm việc gồm cả ngày của mốc sau: từ thứ Hai đến thứ Sáu là 5 ngày thay vì 4.", "Working days include the day of the later time: Monday to Friday is 5 days instead of 4."),
         ])
     })
 }
