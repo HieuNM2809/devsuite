@@ -9036,6 +9036,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Ngày làm việc (trừ lễ)", "Working days (excluding holidays)"),
             ("{} ngày làm việc (trừ lễ)", "{} working days (excluding holidays)"),
             ("Đã nhận dạng: {} thời điểm", "Recognised: {} times"),
+            ("sau {} năm", "in {} years"),
+            ("{} năm trước", "{} years ago"),
+            ("Header không ghi alg: không biết token được ký bằng gì.", "The header names no alg: there is no telling how the token was signed."),
         ])
     })
 }
