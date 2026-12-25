@@ -16,16 +16,18 @@
 //!   20 newest of each computer are kept. Secrets never go along: DB connections lose their
 //!   passwords, Linux hosts their DPAPI-encrypted secrets (bound to this PC, useless elsewhere).
 //!   A backup counts only once its manifest is written, last and atomically. A restore is checked
-//!   before anything is touched, applied on the next start, keeps the current files in
-//!   `before-restore` (10 kept) and swaps each file in atomically; Linux hosts and DB connections
-//!   are only added when this PC lacks them.
+//!   before anything is touched and compared with this PC part by part (each part can be left
+//!   out, a damaged one always is), applied on the next start, keeps the current files in
+//!   `before-restore` (10 kept) and swaps each file in atomically; Linux hosts, DB connections and
+//!   what is kept per connection are only added when this PC lacks them. A record next to the
+//!   kept files lets the last restore be undone (and the undo undone) from the backup list.
 
 use crate::i18n::{t, tf};
 use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -553,7 +555,7 @@ impl Lock {
             // "close DevSuite" button must never fall off the bottom.
             // The help shown without Windows Hello makes the content taller: it starts higher, so a
             // small window holds all of it.
-            let content = if avail == Some(false) { 500.0 } else { 340.0 };
+            let content = if avail == Some(false) { 430.0 } else { 340.0 } + if self.err.is_some() { 60.0 } else { 0.0 };
             let top = ((ui.available_height() - content) * 0.45).max(32.0);
             egui::ScrollArea::vertical().id_salt("lock-screen").auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
@@ -572,17 +574,19 @@ impl Lock {
                     ui.add_space(2.0);
                     ui.label(RichText::new(tf(format!("Đã khoá lúc {}", locked_at(self.at, chrono::Local::now().naive_local())))).size(11.5).color(p.fg3));
                     ui.add_space(22.0);
-                    let label = if busy { t("Đang chờ Windows Hello…") } else { t("Mở khoá bằng Windows Hello") };
-                    if ui.add_enabled(!busy, kit::primary(label, p).corner_radius(8).min_size(egui::vec2(260.0, 40.0))).clicked() {
-                        go = true;
-                    }
                     if busy {
+                        // Not the button faded out: its white text on a pale fill could not be read.
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(260.0, 40.0), egui::Sense::hover());
+                        ui.painter().rect(r, 8.0, p.bg2, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Đang chờ Windows Hello…"), egui::FontId::proportional(13.0), p.fg2);
                         ui.add_space(10.0);
                         kit::spinner(ui, 16.0, p.accent);
+                    } else if ui.add(kit::primary(t("Mở khoá bằng Windows Hello"), p).corner_radius(8).min_size(egui::vec2(260.0, 40.0))).clicked() {
+                        go = true;
                     }
                     if let Some(e) = &self.err {
                         ui.add_space(14.0);
-                        error_line(ui, p, e);
+                        error_line(ui, p, e, 400.0);
                     }
                     if avail.is_none() && !busy {
                         ui.add_space(10.0);
@@ -638,8 +642,8 @@ impl Lock {
 }
 
 /// A red-tinted box for an error, readable on light and dark themes.
-fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    let w = ui.available_width().min(400.0);
+fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str, max: f32) {
+    let w = ui.available_width().min(max);
     egui::Frame::new()
         .fill(kit::mix(p.bg, kit::RED, if p.dark { 0.16 } else { 0.08 }))
         .stroke(egui::Stroke::new(1.0, kit::mix(p.border, kit::RED, 0.45)))
@@ -658,7 +662,17 @@ fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str) {
 
 /// Settings files copied as they are, relative to the data folder. Gõ Việt's file is safe here:
 /// main.rs applies a pending restore before Gõ Việt reads its settings.
-const FILES: [&str; 19] = ["native.json", "native-themes.json", "native-vietkey.json", "native-tb-cheat.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json", "native-linux.json", "native-linux-snippets.json", "native-toolbox.json", "native-tb-notes.json", "native-tb-snippets.json", "native-tb-color.json", "native-tb-time.json", "native-tb-encode.json", "native-tb-regex.json", "native-db-saved.json"];
+const FILES: [&str; 22] = ["native.json", "native-themes.json", "native-vietkey.json", "native-tb-cheat.json", "native-code.json", "native-git.json", "native-mermaid.json", "native-mermaid-history.json", "native-terminal.json", "native-linux.json", "native-linux-snippets.json", "native-toolbox.json", "native-tb-notes.json", "native-tb-snippets.json", "native-tb-color.json", "native-tb-time.json", "native-tb-encode.json", "native-tb-regex.json", "native-db-saved.json", "native-calendar.json", "native-tb-units.json", "native-tb-timer.json"];
+/// JSON objects keyed by DB connection: which connections are production, saved Elasticsearch
+/// searches. Merged like the connections themselves, never replaced: a backup without a
+/// connection's production mark must not take that mark (and its write guard) off this PC.
+const DB_ENV: &str = "native-db-env.json";
+const MERGED: [&str; 2] = [DB_ENV, "native-es-searches.json"];
+/// In a `before-restore` folder: what that restore did, so it can be undone. Folders from
+/// before this file existed cannot be.
+const RECORD: &str = "restore-record.json";
+/// How long after a restore the list still offers to undo it.
+const UNDO_HOURS: i64 = 7 * 24;
 /// Linux hosts in the data folder (each host's `secret` is a DPAPI blob of this PC).
 const HOSTS: &str = "linux/hosts.json";
 /// The same list in a backup, without secrets, under another name: an older DevSuite copies
@@ -967,6 +981,48 @@ fn unscrub_terminal(theirs: &mut Value, ours: Option<&Value>) -> bool {
     marked
 }
 
+/// What a file of a backup is called on screen.
+fn label(name: &str) -> &'static str {
+    match name {
+        "native.json" => t("Cài đặt chung"),
+        "native-themes.json" => t("Theme tự tạo"),
+        "native-vietkey.json" => t("Gõ Việt"),
+        "native-tb-cheat.json" => t("Tra cứu nhanh"),
+        "native-code.json" => "Code",
+        "native-git.json" => "Git",
+        "native-mermaid.json" => "Mermaid",
+        "native-mermaid-history.json" => t("Lịch sử Mermaid"),
+        TERMINAL => "Terminal",
+        "native-linux.json" => "Linux",
+        "native-linux-snippets.json" => t("Lệnh Linux đã lưu"),
+        "native-toolbox.json" => t("Tiện ích"),
+        "native-tb-notes.json" => t("Ghi chú"),
+        "native-tb-snippets.json" => "Snippets",
+        "native-tb-color.json" => t("Màu sắc"),
+        "native-tb-time.json" => t("Thời gian & Tạo mã"),
+        "native-tb-encode.json" => t("Mã hoá & Hash"),
+        "native-tb-regex.json" => t("Kiểm tra Regex"),
+        "native-db-saved.json" => t("Truy vấn DB đã lưu"),
+        "native-calendar.json" => t("Lịch"),
+        "native-tb-units.json" => t("Đổi đơn vị"),
+        "native-tb-timer.json" => t("Hẹn giờ"),
+        DB_ENV => t("Môi trường kết nối DB"),
+        "native-es-searches.json" => t("Tìm kiếm Elasticsearch"),
+        HOSTS => t("Máy Linux"),
+        STRATA => t("Kết nối DB"),
+        _ => t("Khác"),
+    }
+}
+
+/// An I/O error for the user: a full disk is said plainly, the rest is Windows' own text.
+fn why(e: &std::io::Error) -> String {
+    // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL.
+    match e.raw_os_error() {
+        Some(39 | 112) if cfg!(windows) => t("ổ đĩa đã đầy").to_string(),
+        _ => e.to_string(),
+    }
+}
+
 fn pretty(v: &Value) -> Vec<u8> {
     serde_json::to_vec_pretty(v).unwrap_or_default()
 }
@@ -980,6 +1036,11 @@ fn is_stamp(name: &str) -> bool {
     }
     let tail = &name[pat.len()..];
     tail.is_empty() || tail.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// The "%Y-%m-%d %H:%M" of a stamp name (see `is_stamp`).
+fn stamp_at(name: &str) -> String {
+    format!("{} {}:{}", &name[..10], &name[11..13], &name[13..15])
 }
 
 /// The names beyond the `keep` newest (stamps sort by time).
@@ -1098,7 +1159,7 @@ pub fn make(root: &Path) -> Result<PathBuf, String> {
 
 fn make_in(root: &Path, data: &Path, strata: &Path, machine: &str, stamp: &str, at: &str, spare: Option<&Path>) -> Result<PathBuf, String> {
     let mine = root.join(machine);
-    let dir = new_dir(&mine, stamp).map_err(|e| tf(format!("Không tạo được thư mục sao lưu: {e}")))?;
+    let dir = new_dir(&mine, stamp).map_err(|e| tf(format!("Không tạo được thư mục sao lưu: {}", why(&e))))?;
     cleanup_partial(&mine);
     if let Err(e) = fill(&dir, data, strata, machine, at) {
         let _ = std::fs::remove_dir_all(&dir);
@@ -1114,14 +1175,14 @@ fn fill(dir: &Path, data: &Path, strata: &Path, machine: &str, at: &str) -> Resu
     let put = |files: &mut Vec<String>, name: &str, bytes: &[u8]| -> Result<(), String> {
         let to = dir.join(name);
         if let Some(d) = to.parent() {
-            std::fs::create_dir_all(d).map_err(|e| tf(format!("Không ghi được {name}: {e}")))?;
+            std::fs::create_dir_all(d).map_err(|e| tf(format!("Không ghi được {name}: {}", why(&e))))?;
         }
-        std::fs::write(&to, bytes).map_err(|e| tf(format!("Không ghi được {name}: {e}")))?;
+        std::fs::write(&to, bytes).map_err(|e| tf(format!("Không ghi được {name}: {}", why(&e))))?;
         files.push(name.to_string());
         Ok(())
     };
     // (file in the data folder, name in the backup, secrets removed)
-    let mut items: Vec<(PathBuf, &str, bool)> = FILES.iter().map(|f| (data.join(f), *f, false)).collect();
+    let mut items: Vec<(PathBuf, &str, bool)> = FILES.iter().chain(&MERGED).map(|f| (data.join(f), *f, false)).collect();
     items.push((data.join(HOSTS), HOSTS_BAK, true));
     items.push((strata.to_path_buf(), STRATA, true));
     for (src, name, secret) in items {
@@ -1153,9 +1214,33 @@ fn fill(dir: &Path, data: &Path, strata: &Path, machine: &str, at: &str) -> Resu
             Err(_) => skipped.push(name),
         }
     }
+    if files.is_empty() {
+        return Err(t("Không có cài đặt nào đọc được để sao lưu.").into());
+    }
     let m = json!({ "version": VERSION, "machine": machine, "at": at, "app": env!("CARGO_PKG_VERSION"), "files": files, "skipped": skipped });
     // Last: a backup exists only once its manifest does.
-    write_atomic(&dir.join(MANIFEST), &pretty(&m)).map_err(|e| tf(format!("Không ghi được {MANIFEST}: {e}")))
+    write_atomic(&dir.join(MANIFEST), &pretty(&m)).map_err(|e| tf(format!("Không ghi được {MANIFEST}: {}", why(&e))))
+}
+
+/// What a finished backup says: where it is, and which files it had to leave out (a success note
+/// alone would hide that they are in no backup).
+fn made_note(dir: &Path) -> String {
+    let skipped: Vec<String> = std::fs::read(dir.join(MANIFEST))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|v| ids(&v["skipped"]))
+        .unwrap_or_default();
+    let note = tf(format!("Đã sao lưu vào {}", dir.display()));
+    if skipped.is_empty() {
+        return note;
+    }
+    let names: Vec<&str> = skipped.iter().map(|n| label(if n == HOSTS_BAK { HOSTS } else { n })).collect();
+    format!("{note}. {}", tf(format!("Bỏ qua vì file hỏng hoặc quá lớn: {}", names.join(", "))))
+}
+
+/// The strings of a JSON array.
+fn ids(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
 }
 
 struct Manifest {
@@ -1166,8 +1251,12 @@ struct Manifest {
 }
 
 fn read_manifest(dir: &Path) -> Result<Manifest, String> {
-    let s = std::fs::read_to_string(dir.join(MANIFEST)).map_err(|_| t("Không tìm thấy bản sao lưu để khôi phục").to_string())?;
-    let v: Value = serde_json::from_str(&s).map_err(|_| damaged(MANIFEST))?;
+    let s = std::fs::read(dir.join(MANIFEST)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => t("Không tìm thấy bản sao lưu để khôi phục").to_string(),
+        // There, but OneDrive cannot download it now (offline), or it is held.
+        _ => tf(format!("Không đọc được {MANIFEST}: {e}")),
+    })?;
+    let v: Value = serde_json::from_slice(&s).map_err(|_| damaged(MANIFEST))?;
     Ok(Manifest {
         version: v["version"].as_u64().unwrap_or(0),
         machine: v["machine"].as_str().unwrap_or_default().to_string(),
@@ -1185,7 +1274,18 @@ fn list_machine(dir: &Path) -> Vec<Backup> {
         if !p.is_dir() {
             continue;
         }
-        let Ok(m) = read_manifest(&p) else { continue };
+        let m = match read_manifest(&p) {
+            Ok(m) => m,
+            // Its manifest is there but unreadable: listed without files (its dialog says why)
+            // rather than gone without a word.
+            Err(_) => {
+                let name = b.file_name().to_string_lossy().into_owned();
+                if is_stamp(&name) && p.join(MANIFEST).is_file() {
+                    out.push(Backup { bytes: dir_size(&p), machine: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), at: stamp_at(&name), files: 0, dir: p });
+                }
+                continue;
+            }
+        };
         out.push(Backup { bytes: dir_size(&p), dir: p, machine: m.machine, at: m.at, files: m.files.len() });
     }
     out.sort_by(|a, b| b.dir.file_name().cmp(&a.dir.file_name()));
@@ -1215,7 +1315,7 @@ fn is_recent(at: &str, now: chrono::NaiveDateTime, hours: i64) -> bool {
 /// A backup of this computer was made within `hours`.
 pub fn recent(root: &Path, hours: i64) -> bool {
     let now = chrono::Local::now().naive_local();
-    list_machine(&root.join(machine())).iter().any(|b| is_recent(&b.at, now, hours))
+    list_machine(&root.join(machine())).iter().any(|b| b.files > 0 && is_recent(&b.at, now, hours))
 }
 
 /// Deletes a backup folder (only a real backup inside the backup root).
@@ -1232,14 +1332,32 @@ fn pending_file() -> PathBuf {
     data_dir().join("restore-pending.txt")
 }
 
-fn pending_target() -> Option<PathBuf> {
-    std::fs::read_to_string(pending_file()).ok().map(|s| PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty())
+/// The backup (or `before-restore` folder) waiting to be restored, and the parts left out.
+fn pending() -> Option<(PathBuf, Vec<String>)> {
+    parse_pending(&std::fs::read_to_string(pending_file()).ok()?)
 }
 
-/// Marks a backup to be restored on the next start, after checking it can be.
-pub fn stage_restore(b: &Path) -> Result<(), String> {
-    plan(b, &data_dir(), &strata_file())?;
-    write_atomic(&pending_file(), b.to_string_lossy().as_bytes()).map_err(|e| tf(format!("Không ghi được {}: {e}", pending_file().display())))
+fn pending_target() -> Option<PathBuf> {
+    pending().map(|p| p.0)
+}
+
+/// The folder on the first line, then one "skip <file>" line for each part left out.
+fn parse_pending(s: &str) -> Option<(PathBuf, Vec<String>)> {
+    let mut lines = s.trim().lines().map(str::trim);
+    let dir = lines.next().filter(|l| !l.is_empty())?;
+    Some((PathBuf::from(dir), lines.filter_map(|l| l.strip_prefix("skip ")).map(String::from).collect()))
+}
+
+/// Marks a backup to be restored on the next start, without the parts in `skip`, after checking
+/// it can be.
+fn stage_restore(b: &Path, skip: &[String]) -> Result<(), String> {
+    plan(b, &data_dir(), &strata_file(), skip)?;
+    let mut text = b.to_string_lossy().into_owned();
+    for s in skip {
+        text.push_str("\nskip ");
+        text.push_str(s);
+    }
+    write_atomic(&pending_file(), text.as_bytes()).map_err(|e| tf(format!("Không ghi được {}: {}", pending_file().display(), why(&e))))
 }
 
 /// Applies a staged restore (before anything is loaded). Returns a note for the user.
@@ -1249,19 +1367,37 @@ pub fn apply_pending() -> Option<Result<String, String>> {
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
         return None;
     }
-    let src = pending_target()?;
+    let (src, skip) = pending()?;
     // Gone first: a restore that crashes the app must not run again at every start.
     let _ = std::fs::remove_file(pending_file());
-    Some(restore(&src, &data_dir(), &strata_file()))
+    Some(restore_parts(&src, &data_dir(), &strata_file(), &skip))
+}
+
+/// One file a restore changes.
+struct Write {
+    to: PathBuf,
+    /// Its new contents; None: the file goes (undoing a restore that created it).
+    bytes: Option<Vec<u8>>,
+    /// Its name in the before-restore folder, which also names the part.
+    name: String,
+    /// Entries put in and taken out, by id, when the file is merged rather than replaced.
+    added: Vec<String>,
+    removed: Vec<String>,
+    /// What changes, for the comparison in the dialog.
+    note: String,
 }
 
 /// What a restore writes, worked out and checked before anything is touched.
 struct Plan {
-    /// Target file, its new contents, and its name in the before-restore folder.
-    writes: Vec<(PathBuf, Vec<u8>, String)>,
-    files: usize,
-    hosts: usize,
-    conns: usize,
+    writes: Vec<Write>,
+}
+
+impl Plan {
+    /// Settings files, Linux hosts added, DB connections added.
+    fn counts(&self) -> (usize, usize, usize) {
+        let added = |n: &str| self.writes.iter().filter(|w| w.name == n).map(|w| w.added.len()).sum();
+        (self.writes.iter().filter(|w| w.name != HOSTS && w.name != STRATA).count(), added(HOSTS), added(STRATA))
+    }
 }
 
 fn damaged(name: &str) -> String {
@@ -1307,7 +1443,127 @@ fn merge_by_id(ours: &mut Vec<Value>, theirs: &[Value]) -> usize {
     n
 }
 
-fn plan(src: &Path, data: &Path, strata: &Path) -> Result<Plan, String> {
+/// The entries of a file kept as a list: the hosts, or Strata's connections.
+fn list_of<'a>(name: &str, v: &'a mut Value) -> Option<&'a mut Vec<Value>> {
+    if name == STRATA {
+        v.get_mut("connections")?.as_array_mut()
+    } else {
+        v.as_array_mut()
+    }
+}
+
+/// Adds to `ours` the entries of `theirs` it lacks (only those of `only`, when given). Returns
+/// their ids; None when `ours` is not of the expected shape.
+fn add_missing(name: &str, ours: &mut Value, theirs: &Value, only: Option<&[String]>) -> Option<Vec<String>> {
+    let want = |id: &str| only.is_none_or(|o| o.iter().any(|x| x == id));
+    if MERGED.contains(&name) {
+        let o = ours.as_object_mut()?;
+        let mut new = vec![];
+        for (k, v) in theirs.as_object().into_iter().flatten() {
+            if want(k) && !o.contains_key(k) {
+                o.insert(k.clone(), v.clone());
+                new.push(k.clone());
+            }
+        }
+        return Some(new);
+    }
+    let from = if name == STRATA { &theirs["connections"] } else { theirs };
+    let from: Vec<Value> = from.as_array().into_iter().flatten().filter(|c| c["id"].as_str().is_some_and(|i| want(i))).cloned().collect();
+    let list = list_of(name, ours)?;
+    let old = list.len();
+    merge_by_id(list, &from);
+    Some(list[old..].iter().filter_map(|c| c["id"].as_str().map(String::from)).collect())
+}
+
+/// Takes the entries `gone` out of `ours`. Returns the ids that were there; None as above.
+fn drop_ids(name: &str, ours: &mut Value, gone: &[String]) -> Option<Vec<String>> {
+    if MERGED.contains(&name) {
+        let o = ours.as_object_mut()?;
+        return Some(gone.iter().filter(|k| o.remove(k.as_str()).is_some()).cloned().collect());
+    }
+    let mut out = vec![];
+    list_of(name, ours)?.retain(|c| match c["id"].as_str() {
+        Some(id) if gone.iter().any(|g| g == id) => {
+            out.push(id.to_string());
+            false
+        }
+        _ => true,
+    });
+    Some(out)
+}
+
+/// A merged file this PC does not have yet.
+fn empty_of(name: &str, theirs: &Value) -> Value {
+    if name == STRATA {
+        json!({ "version": theirs["version"].as_u64().unwrap_or(1), "connections": [] })
+    } else if MERGED.contains(&name) {
+        json!({})
+    } else {
+        json!([])
+    }
+}
+
+/// "+2: web, db": how many entries, and the names of those that have one.
+fn entries_note(sign: char, name: &str, from: &mut Value, which: &[String]) -> String {
+    let names: Vec<String> = match list_of(name, from) {
+        Some(l) if !MERGED.contains(&name) => l.iter().filter(|c| c["id"].as_str().is_some_and(|i| which.iter().any(|w| w == i))).filter_map(|c| c["name"].as_str().map(String::from)).collect(),
+        _ => vec![],
+    };
+    if names.is_empty() {
+        format!("{sign}{}", which.len())
+    } else {
+        format!("{sign}{}: {}", which.len(), names.join(", "))
+    }
+}
+
+/// What differs between two versions of a settings file: its top fields, with both lengths for a
+/// list ("notes 12 → 3" tells that a restore would lose nine).
+fn diff_note(ours: &Value, theirs: &Value) -> String {
+    let (Some(a), Some(b)) = (ours.as_object(), theirs.as_object()) else {
+        return match (ours.as_array(), theirs.as_array()) {
+            (Some(a), Some(b)) => format!("{} → {}", a.len(), b.len()),
+            _ => String::new(),
+        };
+    };
+    let len = |v: Option<&Value>| v.map_or(Some(0), |v| v.as_array().map(Vec::len));
+    let mut out = vec![];
+    for k in a.keys().chain(b.keys().filter(|k| !a.contains_key(*k))) {
+        let (x, y) = (a.get(k), b.get(k));
+        if x == y {
+            continue;
+        }
+        match (len(x), len(y)) {
+            (Some(n), Some(m)) if n != m => out.push(format!("{k} {n} → {m}")),
+            _ => out.push(k.clone()),
+        }
+    }
+    out.join(", ")
+}
+
+/// Each part of a backup: None when this PC already has it as it is there, or why it cannot be
+/// restored. The outer error is about the backup as a whole.
+type Items = Vec<(&'static str, Result<Option<Write>, String>)>;
+
+/// `src` is a `before-restore` folder of this PC: restoring it undoes a restore.
+fn is_undo(src: &Path, data: &Path) -> bool {
+    src.parent() == Some(data.join("before-restore").as_path())
+}
+
+fn target_of(name: &str, data: &Path, strata: &Path) -> PathBuf {
+    if name == STRATA {
+        strata.to_path_buf()
+    } else {
+        data.join(name)
+    }
+}
+
+fn items(src: &Path, data: &Path, strata: &Path, skip: &[String]) -> Result<Items, String> {
+    let wanted = |n: &str| !skip.iter().any(|s| s == n);
+    if is_undo(src, data) {
+        let rec = read_record(src).ok_or_else(|| t("Không tìm thấy bản sao lưu để khôi phục").to_string())?;
+        let known = FILES.into_iter().chain(MERGED).chain([HOSTS, STRATA]);
+        return Ok(known.filter(|n| wanted(n) && rec.touched(n)).map(|n| (n, undo_item(src, &rec, n, &target_of(n, data, strata)))).collect());
+    }
     let m = read_manifest(src)?;
     if m.version == 0 {
         return Err(damaged(MANIFEST));
@@ -1316,126 +1572,299 @@ fn plan(src: &Path, data: &Path, strata: &Path) -> Result<Plan, String> {
         return Err(tf(format!("Bản sao lưu được tạo bởi DevSuite mới hơn (định dạng {}). Hãy cập nhật DevSuite trước.", m.version)));
     }
     let listed = |n: &str| m.files.iter().any(|x| x == n);
-    let mut p = Plan { writes: vec![], files: 0, hosts: 0, conns: 0 };
     // Only names this version knows: a manifest never chooses where files go.
-    for f in FILES.into_iter().filter(|f| listed(f)) {
-        let (raw, v) = read_json(&src.join(f), f)?;
-        if !(v.is_object() || v.is_array()) {
-            return Err(damaged(f));
-        }
-        // Variables the backup left out come from this PC's own Terminal settings (an unreadable
-        // file gives none back: the before-restore copy keeps it).
-        let mut v = v;
-        let raw = if f == TERMINAL && unscrub_terminal(&mut v, read_current(&data.join(f)).ok().flatten().as_ref()) { pretty(&v) } else { raw };
-        p.writes.push((data.join(f), raw, f.to_string()));
-        p.files += 1;
-    }
+    let mut out: Items = FILES.into_iter().filter(|f| listed(f) && wanted(f)).map(|f| (f, file_item(src, data, f))).collect();
     // Hosts: `linux-hosts.json` since format 2, `linux/hosts.json` (with secrets) before.
-    if let Some(name) = [HOSTS_BAK, HOSTS].into_iter().find(|n| listed(n)) {
-        let (_, mut theirs) = read_json(&src.join(name), name)?;
-        scrub(&mut theirs);
-        let theirs = theirs.as_array().cloned().ok_or_else(|| damaged(name))?;
-        let target = data.join(HOSTS);
-        let mut ours = match read_current(&target)? {
-            None => vec![],
-            Some(Value::Array(a)) => a,
-            Some(_) => return Err(cannot_merge(&target)),
-        };
-        let n = merge_by_id(&mut ours, &theirs);
-        if n > 0 {
-            p.writes.push((target, pretty(&Value::Array(ours)), HOSTS.to_string()));
-            p.hosts = n;
-        }
+    let hosts = [HOSTS_BAK, HOSTS].into_iter().find(|n| listed(n)).map(|n| (HOSTS, n));
+    let rest = MERGED.into_iter().chain([STRATA]).filter(|f| listed(f)).map(|f| (f, f));
+    for (name, file) in hosts.into_iter().chain(rest).filter(|x| wanted(x.0)) {
+        out.push((name, merge_item(&src.join(file), file, name, &target_of(name, data, strata))));
     }
-    if listed(STRATA) {
-        let (_, mut theirs) = read_json(&src.join(STRATA), STRATA)?;
+    Ok(out)
+}
+
+/// A settings file, replaced as a whole.
+fn file_item(src: &Path, data: &Path, f: &str) -> Result<Option<Write>, String> {
+    let (mut raw, mut v) = read_json(&src.join(f), f)?;
+    if !(v.is_object() || v.is_array()) {
+        return Err(damaged(f));
+    }
+    let to = data.join(f);
+    // An unreadable one is replaced too: the before-restore copy keeps it.
+    let ours = read_current(&to).ok().flatten();
+    // Variables the backup left out come from this PC's own Terminal settings.
+    if f == TERMINAL && unscrub_terminal(&mut v, ours.as_ref()) {
+        raw = pretty(&v);
+    }
+    if ours.as_ref() == Some(&v) {
+        return Ok(None);
+    }
+    let note = match &ours {
+        Some(o) => diff_note(o, &v),
+        None if to.is_file() => t("file hiện tại không đọc được").to_string(),
+        None => t("máy này chưa có").to_string(),
+    };
+    Ok(Some(Write { to, bytes: Some(raw), name: f.to_string(), added: vec![], removed: vec![], note }))
+}
+
+/// Hosts, connections and what is kept per connection: only what this PC lacks is added.
+fn merge_item(path: &Path, file: &str, name: &str, target: &Path) -> Result<Option<Write>, String> {
+    let (_, mut theirs) = read_json(path, file)?;
+    let good = match name {
+        // Any other value makes the whole file unreadable for Database.
+        DB_ENV => theirs.as_object().is_some_and(|o| o.values().all(Value::is_string)),
+        HOSTS => theirs.is_array(),
+        _ => theirs.is_object(),
+    };
+    if !good {
+        return Err(damaged(file));
+    }
+    if name == HOSTS || name == STRATA {
         // Again here: an encrypted password from another PC would stop Strata opening any connection.
         scrub(&mut theirs);
-        let new = theirs["connections"].as_array().cloned().unwrap_or_default();
-        let mut ours = read_current(strata)?.unwrap_or_else(|| json!({ "version": theirs["version"].as_u64().unwrap_or(1), "connections": [] }));
-        let Some(list) = ours.get_mut("connections").and_then(Value::as_array_mut) else { return Err(cannot_merge(strata)) };
-        let n = merge_by_id(list, &new);
-        if n > 0 {
-            p.writes.push((strata.to_path_buf(), pretty(&ours), STRATA.to_string()));
-            p.conns = n;
-        }
     }
-    Ok(p)
+    let mut ours = read_current(target)?.unwrap_or_else(|| empty_of(name, &theirs));
+    let added = add_missing(name, &mut ours, &theirs, None).ok_or_else(|| cannot_merge(target))?;
+    if added.is_empty() {
+        return Ok(None);
+    }
+    let note = entries_note('+', name, &mut theirs, &added);
+    Ok(Some(Write { to: target.to_path_buf(), bytes: Some(pretty(&ours)), name: name.to_string(), added, removed: vec![], note }))
 }
 
-/// Copies back what `done` replaced (or removes what was new), after a failed restore.
-fn put_back(done: &[(PathBuf, Vec<u8>, String)], keep: Option<&Path>) {
-    for (to, _, name) in done {
-        match keep.map(|k| k.join(name)).filter(|k| k.is_file()) {
+/// Takes back what a restore did to one file. Merged files only lose what it added (and get back
+/// what an undo took out): hosts and connections made since stay.
+fn undo_item(src: &Path, rec: &Record, name: &str, target: &Path) -> Result<Option<Write>, String> {
+    let write = |bytes, added, removed, note| Ok(Some(Write { to: target.to_path_buf(), bytes, name: name.to_string(), added, removed, note }));
+    if FILES.contains(&name) {
+        if !rec.replaced.iter().any(|n| n == name) {
+            return if target.is_file() { write(None, vec![], vec![], t("gỡ bỏ, trước đó chưa có").to_string()) } else { Ok(None) };
+        }
+        // As it was, even if it was broken.
+        let old = std::fs::read(src.join(name)).map_err(|e| tf(format!("Không đọc được {name}: {e}")))?;
+        if std::fs::read(target).is_ok_and(|now| now == old) {
+            return Ok(None);
+        }
+        let v = serde_json::from_slice::<Value>(&old).ok();
+        let ours = read_current(target).ok().flatten();
+        if v.is_some() && v == ours {
+            return Ok(None);
+        }
+        let note = ours.zip(v).map(|(o, v)| diff_note(&o, &v)).unwrap_or_default();
+        return write(Some(old), vec![], vec![], note);
+    }
+    let mut ours = read_current(target)?.unwrap_or_else(|| empty_of(name, &Value::Null));
+    let mut before = ours.clone();
+    let list = |m: &Value| ids(&m[name]);
+    let removed = drop_ids(name, &mut ours, &list(&rec.added)).ok_or_else(|| cannot_merge(target))?;
+    let back = list(&rec.removed);
+    let mut notes = vec![];
+    if !removed.is_empty() {
+        notes.push(entries_note('−', name, &mut before, &removed));
+    }
+    let mut added = vec![];
+    if !back.is_empty() {
+        let (_, mut kept) = read_json(&src.join(name), name)?;
+        added = add_missing(name, &mut ours, &kept, Some(&back)).ok_or_else(|| cannot_merge(target))?;
+        if !added.is_empty() {
+            notes.push(entries_note('+', name, &mut kept, &added));
+        }
+    }
+    if notes.is_empty() {
+        return Ok(None);
+    }
+    write(Some(pretty(&ours)), added, removed, notes.join(", "))
+}
+
+/// Everything to write, or the first problem.
+fn plan(src: &Path, data: &Path, strata: &Path, skip: &[String]) -> Result<Plan, String> {
+    let mut writes = vec![];
+    for (_, r) in items(src, data, strata, skip)? {
+        writes.extend(r?);
+    }
+    Ok(Plan { writes })
+}
+
+/// What a restore did, kept with the files it replaced.
+struct Record {
+    /// It took back an earlier restore.
+    undo: bool,
+    at: String,
+    /// The backup restored: "2026-12-12 09:30 · PC-01".
+    from: String,
+    replaced: Vec<String>,
+    created: Vec<String>,
+    /// File name → entry ids.
+    added: Value,
+    removed: Value,
+}
+
+impl Record {
+    fn touched(&self, name: &str) -> bool {
+        self.replaced.iter().chain(&self.created).any(|n| n == name)
+    }
+}
+
+fn read_record(dir: &Path) -> Option<Record> {
+    let v: Value = serde_json::from_slice(&std::fs::read(dir.join(RECORD)).ok()?).ok()?;
+    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    Some(Record { undo: v["undo"].as_bool().unwrap_or(false), at: s("at"), from: s("from"), replaced: ids(&v["replaced"]), created: ids(&v["created"]), added: v["added"].clone(), removed: v["removed"].clone() })
+}
+
+/// The last restore of this PC, when it can still be undone: its `before-restore` folder shown as
+/// a backup (`machine` is the backup it came from), and whether it was itself an undo.
+fn last_restore(data: &Path, now: chrono::NaiveDateTime) -> Option<(Backup, bool)> {
+    let root = data.join("before-restore");
+    let name = std::fs::read_dir(&root).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| is_stamp(n)).max()?;
+    let dir = root.join(name);
+    let r = read_record(&dir)?;
+    is_recent(&r.at, now, UNDO_HOURS).then(|| (Backup { bytes: dir_size(&dir), machine: r.from, at: r.at, files: r.replaced.len() + r.created.len(), dir }, r.undo))
+}
+
+/// Puts back what `done` changed: the copies in `keep` of the files in `had`, nothing where there
+/// was no file. False when some could not be.
+fn put_back(done: &[Write], keep: &Path, had: &[String]) -> bool {
+    let mut ok = true;
+    for w in done {
+        ok &= if had.contains(&w.name) {
             // Through a temp file too: a copy cut short would leave half a settings file.
-            Some(k) => {
-                let _ = std::fs::read(&k).and_then(|b| write_atomic(to, &b));
-            }
-            None => {
-                let _ = std::fs::remove_file(to);
-            }
-        }
+            std::fs::read(keep.join(&w.name)).and_then(|b| write_atomic(&w.to, &b)).is_ok()
+        } else {
+            std::fs::remove_file(&w.to).is_ok() || !w.to.exists()
+        };
     }
+    ok
 }
 
-/// Writes a plan: every file it replaces is copied into a new folder of `keep_root` first, then
-/// each new file goes in through a temporary file and a rename. Returns that folder.
-fn apply(plan: &Plan, keep_root: &Path) -> Result<Option<PathBuf>, String> {
-    let olds: Vec<&(PathBuf, Vec<u8>, String)> = plan.writes.iter().filter(|w| w.0.is_file()).collect();
-    let keep = if olds.is_empty() {
-        None
-    } else {
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
-        let fail = |e: String| tf(format!("Không giữ được bản sao của cài đặt hiện tại ({e}), nên chưa khôi phục gì."));
-        let k = new_dir(keep_root, &stamp).map_err(|e| fail(e.to_string()))?;
-        for (to, _, name) in olds {
-            let dst = k.join(name);
-            let r = dst.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(to, &dst));
-            if let Err(e) = r {
-                let _ = std::fs::remove_dir_all(&k);
-                return Err(fail(e.to_string()));
-            }
-        }
-        Some(k)
+/// Writes a plan: every file it changes is copied into a new folder of `keep_root` first, with a
+/// record of the restore, then each new file goes in through a temporary file and a rename.
+/// Returns that folder (None: nothing to write).
+fn apply(plan: &Plan, keep_root: &Path, from: &str, undo: bool) -> Result<Option<PathBuf>, String> {
+    if plan.writes.is_empty() {
+        return Ok(None);
+    }
+    let now = chrono::Local::now();
+    let (olds, news): (Vec<&Write>, Vec<&Write>) = plan.writes.iter().partition(|w| w.to.is_file());
+    let had: Vec<String> = olds.iter().map(|w| w.name.clone()).collect();
+    let created: Vec<&str> = news.iter().map(|w| w.name.as_str()).collect();
+    let by_file = |f: fn(&Write) -> &Vec<String>| Value::Object(plan.writes.iter().filter(|w| !f(w).is_empty()).map(|w| (w.name.clone(), json!(f(w)))).collect());
+    let rec = json!({ "version": 1, "undo": undo, "at": now.format("%Y-%m-%d %H:%M").to_string(), "from": from, "replaced": had, "created": created, "added": by_file(|w| &w.added), "removed": by_file(|w| &w.removed) });
+    let fail = |e: std::io::Error| tf(format!("Không giữ được bản sao của cài đặt hiện tại ({}), nên chưa khôi phục gì.", why(&e)));
+    let keep = new_dir(keep_root, &now.format("%Y-%m-%d_%H%M%S").to_string()).map_err(fail)?;
+    let copied = olds
+        .iter()
+        .try_for_each(|w| {
+            let dst = keep.join(&w.name);
+            dst.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+            std::fs::copy(&w.to, &dst).map(|_| ())
+        })
+        .and_then(|_| write_atomic(&keep.join(RECORD), &pretty(&rec)));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_dir_all(&keep);
+        return Err(fail(e));
+    }
+    let mut tmps: Vec<Option<PathBuf>> = vec![];
+    let clean = |tmps: &[Option<PathBuf>]| {
+        tmps.iter().flatten().for_each(|t| {
+            let _ = std::fs::remove_file(t);
+        })
     };
-    let mut tmps = vec![];
-    for (to, bytes, _) in &plan.writes {
-        match write_tmp(to, bytes) {
+    for w in &plan.writes {
+        match w.bytes.as_ref().map(|b| write_tmp(&w.to, b)).transpose() {
             Ok(t) => tmps.push(t),
             Err(e) => {
-                tmps.iter().for_each(|t| {
-                    let _ = std::fs::remove_file(t);
-                });
-                return Err(tf(format!("Không ghi được {}: {e}", to.display())));
+                clean(&tmps);
+                // Nothing was changed: a folder left here would offer to undo a restore that
+                // never happened, and push an older copy out.
+                let _ = std::fs::remove_dir_all(&keep);
+                return Err(tf(format!("Không ghi được {}: {}", w.to.display(), why(&e))));
             }
         }
     }
-    for (i, tmp) in tmps.iter().enumerate() {
-        if let Err(e) = crate::theme::replace_file(tmp, &plan.writes[i].0) {
-            tmps[i..].iter().for_each(|t| {
-                let _ = std::fs::remove_file(t);
-            });
-            put_back(&plan.writes[..i], keep.as_deref());
-            return Err(match &keep {
-                Some(k) => tf(format!("Khôi phục dừng giữa chừng ({e}). Cài đặt cũ đã được đặt lại từ {}.", k.display())),
-                None => tf(format!("Không ghi được {}: {e}", plan.writes[i].0.display())),
+    for (i, w) in plan.writes.iter().enumerate() {
+        let r = match &tmps[i] {
+            Some(tmp) => crate::theme::replace_file(tmp, &w.to),
+            None => std::fs::remove_file(&w.to),
+        };
+        if let Err(e) = r {
+            clean(&tmps[i..]);
+            let e = why(&e);
+            return Err(if put_back(&plan.writes[..i], &keep, &had) {
+                // No record: there is nothing to undo. The copies stay all the same.
+                let _ = std::fs::remove_file(keep.join(RECORD));
+                tf(format!("Khôi phục dừng giữa chừng ({e}). Cài đặt cũ đã được đặt lại từ {}.", keep.display()))
+            } else {
+                tf(format!("Khôi phục dừng giữa chừng ({e}) và có file chưa đặt lại được. Bản cũ còn ở {}.", keep.display()))
             });
         }
     }
-    Ok(keep)
+    Ok(Some(keep))
 }
 
+#[cfg(test)]
 fn restore(src: &Path, data: &Path, strata: &Path) -> Result<String, String> {
-    let p = plan(src, data, strata)?;
-    let keep_root = data.join("before-restore");
-    apply(&p, &keep_root)?;
-    prune(&keep_root, KEEP_BEFORE, false, None);
-    Ok(tf(format!("Đã khôi phục {} file cài đặt, thêm {} máy Linux và {} kết nối DB", p.files, p.hosts, p.conns)))
+    restore_parts(src, data, strata, &[])
 }
 
-/// What restoring `dir` would do, or why it cannot be restored.
-fn check(dir: &Path) -> Result<String, String> {
-    plan(dir, &data_dir(), &strata_file()).map(|p| tf(format!("Sẽ thay {} file cài đặt, thêm {} máy Linux và {} kết nối DB.", p.files, p.hosts, p.conns)))
+/// Restores a backup, or undoes a restore (`is_undo`), without the parts in `skip`.
+fn restore_parts(src: &Path, data: &Path, strata: &Path, skip: &[String]) -> Result<String, String> {
+    let p = plan(src, data, strata, skip)?;
+    let rec = if is_undo(src, data) { read_record(src) } else { None };
+    let (undo, from) = match rec {
+        // Undoing an undo is the restore again.
+        Some(r) => (!r.undo, r.from),
+        None => (false, read_manifest(src).map(|m| format!("{} · {}", m.at, m.machine))?),
+    };
+    let keep_root = data.join("before-restore");
+    if apply(&p, &keep_root, &from, undo)?.is_none() {
+        return Ok(t("Cài đặt đã giống bản được chọn, không có gì phải đổi.").into());
+    }
+    prune(&keep_root, KEEP_BEFORE, false, None);
+    if undo {
+        return Ok(t("Đã hoàn tác lần khôi phục: cài đặt trở lại như trước đó.").into());
+    }
+    let (files, hosts, conns) = p.counts();
+    let done = tf(format!("Đã khôi phục {} file cài đặt, thêm {} máy Linux và {} kết nối DB", files, hosts, conns));
+    Ok(format!("{done}. {}", t("Có thể hoàn tác trong Cài đặt, mục Sao lưu.")))
+}
+
+/// One part of a backup that differs from this PC, as the restore dialog lists it.
+#[derive(Clone, Debug, PartialEq)]
+struct Change {
+    name: &'static str,
+    /// What differs, or why it cannot be restored.
+    note: String,
+    bad: bool,
+    /// To be restored.
+    on: bool,
+}
+
+/// What restoring `dir` would do, or why it cannot be restored; and the parts that differ.
+fn check(dir: &Path, data: &Path, strata: &Path) -> (Result<String, String>, Vec<Change>) {
+    let list = match items(dir, data, strata, &[]) {
+        Ok(l) => l,
+        Err(e) => return (Err(e), vec![]),
+    };
+    // Every part damaged, or none at all: the backup as a whole is no use.
+    if !list.iter().any(|(_, r)| r.is_ok()) {
+        let first = list.into_iter().find_map(|(_, r)| r.err());
+        return (Err(first.unwrap_or_else(|| damaged(MANIFEST))), vec![]);
+    }
+    let same = list.iter().filter(|(_, r)| matches!(r, Ok(None))).count();
+    let changes: Vec<Change> = list
+        .into_iter()
+        .filter_map(|(name, r)| match r {
+            Ok(None) => None,
+            Ok(Some(w)) => Some(Change { name, note: w.note, bad: false, on: true }),
+            Err(e) => Some(Change { name, note: e, bad: true, on: false }),
+        })
+        .collect();
+    let n = changes.iter().filter(|c| !c.bad).count();
+    let mut text = if n == 0 { t("Không có gì khác với cài đặt đã lưu trên máy này.").to_string() } else { tf(format!("{} mục khác với máy này, {} mục đã giống. Bỏ chọn mục không muốn đổi.", n, same)) };
+    if n < changes.len() {
+        text = format!("{text} {}", t("Mục không đọc được sẽ bị bỏ qua."));
+    }
+    (Ok(text), changes)
 }
 
 /// Starts a new copy of the app (after this one has saved and closed).
@@ -1480,7 +1909,7 @@ enum Confirm {
     Delete(Backup),
 }
 
-/// Test switch: DEVSUITE_NATIVE_PANEL=backup|backup-restore|backup-delete draws the backup list (and
+/// Test switch: DEVSUITE_NATIVE_PANEL=backup|backup-restore|backup-delete|backup-undo draws the backup list (and
 /// the confirmation of its first backup) on its own, as Settings is a menu no screenshot can open.
 /// Only with DEVSUITE_NATIVE_BACKUP_DIR set, so it never lists the user's own backups.
 fn demo() -> &'static str {
@@ -1514,21 +1943,32 @@ pub struct BackupPanel {
     again: bool,
     confirm: Option<Confirm>,
     checking: Option<Receiver<(PathBuf, Result<String, String>)>>,
+    /// The parts found different by the running check (sent before its answer), then those of the
+    /// open dialog with what is ticked.
+    comparing: Option<Receiver<Vec<Change>>>,
+    changes: Vec<Change>,
+    /// The last restore, while it can be undone (true: it was an undo), and its look-up.
+    last: Option<(Backup, bool)>,
+    finding: Option<Receiver<Option<(Backup, bool)>>>,
     job: Option<(Job, Receiver<Result<String, String>>)>,
     /// The test switch opened its dialog.
     demo_asked: bool,
 }
 
 /// The height of the backup list: four rows and half of the next, so it shows there is more.
-const LIST_H: f32 = 210.0;
+const LIST_H: f32 = 200.0;
 
 impl BackupPanel {
     /// Opens the confirmation; a restore is checked in the background meanwhile.
     fn ask(&mut self, ctx: &egui::Context, c: Confirm) {
         if let Confirm::Restore(b, None) = &c {
             let dir = b.dir.clone();
+            let (tx, rx) = channel();
+            self.changes.clear();
+            self.comparing = Some(rx);
             self.checking = Some(spawn(ctx, move || {
-                let r = check(&dir);
+                let (r, changes) = check(&dir, &data_dir(), &strata_file());
+                let _ = tx.send(changes);
                 (dir, r)
             }));
         }
@@ -1544,7 +1984,12 @@ impl BackupPanel {
                 self.ui(ui, p, &root);
             });
         });
-        if demo() != "backup" && !self.demo_asked {
+        if demo() == "backup-undo" && !self.demo_asked {
+            if let Some((b, _)) = self.last.clone() {
+                self.demo_asked = true;
+                self.ask(ctx, Confirm::Restore(b, None));
+            }
+        } else if demo() != "backup" && !self.demo_asked {
             if let Some(b) = self.list.first().cloned() {
                 self.demo_asked = true;
                 self.ask(ctx, if demo() == "backup-delete" { Confirm::Delete(b) } else { Confirm::Restore(b, None) });
@@ -1562,6 +2007,10 @@ impl BackupPanel {
             let l = list(&root);
             (root, l)
         }));
+        // Never in a unit test: it would read the real data folder.
+        if !cfg!(test) {
+            self.finding = Some(spawn(ctx, || last_restore(&data_dir(), chrono::Local::now().naive_local())));
+        }
     }
 
     /// Makes a backup in the background (the app has saved its own state first). A toast says
@@ -1575,7 +2024,7 @@ impl BackupPanel {
             kit::toast(ctx, kit::Kind::Error, t("Không thấy thư mục OneDrive trên máy này."));
             return;
         };
-        let rx = spawn(ctx, move || make(&root).map(|d| tf(format!("Đã sao lưu vào {}", d.display()))));
+        let rx = spawn(ctx, move || make(&root).map(|d| made_note(&d)));
         self.job = Some((Job::Make, rx));
     }
 
@@ -1603,6 +2052,16 @@ impl BackupPanel {
                 }
             }
         }
+        if let Some(rx) = &self.finding {
+            match take(rx) {
+                Ok(None) => {}
+                Ok(Some(l)) => {
+                    self.last = l;
+                    self.finding = None;
+                }
+                Err(()) => self.finding = None,
+            }
+        }
         if let Some(rx) = &self.checking {
             let got = match take(rx) {
                 Ok(None) => None,
@@ -1611,6 +2070,7 @@ impl BackupPanel {
             };
             if let Some(got) = got {
                 self.checking = None;
+                self.changes = self.comparing.take().and_then(|rx| rx.try_recv().ok()).unwrap_or_default();
                 if let Some(Confirm::Restore(b, res @ None)) = &mut self.confirm {
                     match got {
                         Some((dir, r)) if dir == b.dir => *res = Some(r),
@@ -1659,7 +2119,7 @@ impl BackupPanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, root: &Path) -> bool {
         let ctx = ui.ctx().clone();
         if self.root != root {
-            *self = Self { confirm: self.confirm.take(), checking: self.checking.take(), job: self.job.take(), ..Self::default() };
+            *self = Self { confirm: self.confirm.take(), checking: self.checking.take(), comparing: self.comparing.take(), changes: std::mem::take(&mut self.changes), job: self.job.take(), ..Self::default() };
             self.root = root.to_path_buf();
             self.refresh(&ctx);
         } else if self.listed.is_none_or(|t| t.elapsed() > STALE) {
@@ -1684,23 +2144,39 @@ impl BackupPanel {
             if !self.loaded || making {
                 kit::spinner(ui, 14.0, p.accent);
             }
-            if let Some(b) = self.list.first() {
-                // Cut to the row: a long computer name ran past the popup's right edge.
-                let full = tf(format!("Lần gần nhất: {} · {}", nice_at(&b.at, chrono::Local::now().date_naive()), b.machine));
-                let shown = kit::elide(ui, &full, ui.available_width(), 12.0);
-                let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg2));
+        });
+        let here = machine();
+        let today = chrono::Local::now().date_naive();
+        if !self.list.is_empty() {
+            // On its own line: beside the buttons its time was cut off. This computer's own: the
+            // newest of another one says nothing about whether this one is safe.
+            let text = match self.list.iter().find(|b| b.machine == here && b.files > 0) {
+                Some(b) => tf(format!("Bản gần nhất của máy này: {}", nice_at(&b.at, today))),
+                None => t("Máy này chưa có bản sao lưu nào.").to_string(),
+            };
+            ui.label(RichText::new(text).size(12.0).color(p.fg2));
+        }
+        if let Some((b, undone)) = self.last.clone() {
+            ui.horizontal(|ui| {
+                let go = ui.add_enabled(self.job.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, "history", if undone { t("Khôi phục lại…") } else { t("Hoàn tác khôi phục…") }));
+                let full = restored_text(&b, undone, today);
+                let shown = kit::elide(ui, &full, ui.available_width(), 11.5);
+                let r = ui.label(RichText::new(&shown).size(11.5).color(p.fg3));
                 if shown != full {
                     r.on_hover_text(full);
                 }
-            }
-        });
+                if go.clicked() {
+                    self.ask(&ctx, Confirm::Restore(b, None));
+                    ui.close();
+                }
+            });
+        }
         ui.add_space(4.0);
         if !self.loaded {
             ui.label(RichText::new(t("Đang đọc danh sách bản sao lưu…")).size(12.0).color(p.fg3));
         } else if self.list.is_empty() {
             ui.label(RichText::new(t("Chưa có bản sao lưu nào.")).size(12.0).color(p.fg3));
         } else {
-            let here = machine();
             let mut pick = None;
             // The minimum too: Settings scrolls itself, and this far down it has no height left to
             // offer, so the list shrank to a row and a half.
@@ -1731,18 +2207,32 @@ impl BackupPanel {
         }
         let Some(c) = self.confirm.clone() else { return false };
         let staging = self.job.as_ref().is_some_and(|j| j.0 == Job::Stage);
+        // Set when the dialog is about the last restore: whether that one was an undo.
+        let undone = match &c {
+            Confirm::Restore(b, _) => self.last.as_ref().filter(|l| l.0.dir == b.dir).map(|l| l.1),
+            Confirm::Delete(_) => None,
+        };
         let (b, title, text, danger) = match &c {
+            Confirm::Restore(b, _) if undone == Some(false) => (b, t("Hoàn tác lần khôi phục?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt trước lần khôi phục đó. Máy Linux và kết nối DB được thêm khi đó sẽ bị gỡ. Cài đặt hiện tại vẫn được giữ, nên có thể khôi phục lại."), false),
+            Confirm::Restore(b, _) if undone == Some(true) => (b, t("Khôi phục lại bản vừa hoàn tác?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt trước khi hoàn tác. Cài đặt hiện tại được giữ trong thư mục before-restore."), false),
             Confirm::Restore(b, _) => (b, t("Khôi phục bản sao lưu?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt của bản này. Cài đặt hiện tại được giữ trong thư mục before-restore. Máy Linux và kết nối DB chỉ được thêm nếu máy này chưa có, không kèm mật khẩu."), false),
             Confirm::Delete(b) => (b, t("Xoá bản sao lưu?"), t("Thư mục của bản này bị xoá khỏi OneDrive. OneDrive còn giữ nó trong Thùng rác một thời gian."), true),
         };
-        let ok = can_confirm(&c, self.job.is_some());
+        // Something left to restore (nothing listed: all the same, or a delete).
+        let some = self.changes.is_empty() || self.changes.iter().any(|c| c.on);
+        let ok = can_confirm(&c, self.job.is_some()) && some;
         let mut act = 0u8;
         let r = egui::Modal::new(egui::Id::NULL.with("backup-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             // Narrower than the window, frame and margins included.
             ui.set_width(440.0f32.min(ctx.content_rect().width() - 80.0).max(200.0));
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("{} · {}", nice_at(&b.at, chrono::Local::now().date_naive()), details(b))).color(p.fg2));
+            let today = chrono::Local::now().date_naive();
+            let what = match undone {
+                Some(u) => restored_text(b, u, today),
+                None => format!("{} · {}", nice_at(&b.at, today), details(b)),
+            };
+            ui.add(egui::Label::new(RichText::new(what).color(p.fg2)).wrap());
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(text).size(12.5).color(p.fg3)).wrap());
             let wait = match &c {
@@ -1760,11 +2250,21 @@ impl BackupPanel {
                 }
                 Confirm::Restore(_, Some(Ok(s))) => {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(s).size(12.5).color(p.fg2));
+                    ui.add(egui::Label::new(RichText::new(s).size(12.5).color(p.fg2)).wrap());
+                    if !self.changes.is_empty() {
+                        ui.add_space(4.0);
+                        // What is left of a short window beside the texts and buttons.
+                        let h = (ui.ctx().content_rect().height() - 350.0).clamp(84.0, 224.0);
+                        egui::ScrollArea::vertical().id_salt("backup-changes").min_scrolled_height(h).max_height(h).show(ui, |ui| {
+                            for c in &mut self.changes {
+                                change_row(ui, p, c);
+                            }
+                        });
+                    }
                 }
                 Confirm::Restore(_, Some(Err(e))) => {
                     ui.add_space(8.0);
-                    error_line(ui, p, e);
+                    error_line(ui, p, e, f32::INFINITY);
                 }
                 _ => {}
             }
@@ -1773,10 +2273,12 @@ impl BackupPanel {
             // centred the buttons in it with a gap above.
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut go = ui
-                    .add_enabled_ui(ok, |ui| if danger { kit::danger_btn(ui, p, "trash", t("Xoá")) } else { kit::primary_btn(ui, p, "history", t("Khôi phục và mở lại")) })
+                    .add_enabled_ui(ok, |ui| if danger { kit::danger_btn(ui, p, "trash", t("Xoá")) } else { kit::primary_btn(ui, p, "history", if undone == Some(false) { t("Hoàn tác và mở lại") } else { t("Khôi phục và mở lại") }) })
                     .inner;
                 if self.job.as_ref().is_some_and(|j| j.0 == Job::Make) {
                     go = go.on_disabled_hover_text(t("Đang sao lưu…"));
+                } else if !some {
+                    go = go.on_disabled_hover_text(t("Chọn ít nhất một mục để khôi phục"));
                 }
                 if ok && go.clicked() {
                     act = 1;
@@ -1797,7 +2299,8 @@ impl BackupPanel {
                 Confirm::Restore(b, _) => {
                     // Checked again on the worker: the backup may have changed since.
                     let dir = b.dir.clone();
-                    self.job = Some((Job::Stage, spawn(ctx, move || stage_restore(&dir).map(|_| String::new()))));
+                    let skip: Vec<String> = self.changes.iter().filter(|c| !c.on).map(|c| c.name.to_string()).collect();
+                    self.job = Some((Job::Stage, spawn(ctx, move || stage_restore(&dir, &skip).map(|_| String::new()))));
                 }
                 Confirm::Delete(b) => {
                     self.confirm = None;
@@ -1809,6 +2312,8 @@ impl BackupPanel {
                 self.confirm = None;
                 // A check still running is dropped with its dialog.
                 self.checking = None;
+                self.comparing = None;
+                self.changes.clear();
             }
             _ => {}
         }
@@ -1833,8 +2338,38 @@ fn nice_at(at: &str, today: chrono::NaiveDate) -> String {
     }
 }
 
+/// "Đã khôi phục bản 2026-12-12 09:30 · PC-01 (Hôm nay 10:00)", for `last_restore`.
+fn restored_text(b: &Backup, undone: bool, today: chrono::NaiveDate) -> String {
+    let at = nice_at(&b.at, today);
+    if undone {
+        tf(format!("Đã hoàn tác bản {} ({})", b.machine, at))
+    } else {
+        tf(format!("Đã khôi phục bản {} ({})", b.machine, at))
+    }
+}
+
+/// One part of the comparison: tick, name, what differs.
+fn change_row(ui: &mut egui::Ui, p: &Palette, c: &mut Change) {
+    ui.horizontal(|ui| {
+        // Names in a column of their own, so the notes line up.
+        ui.allocate_ui_with_layout(egui::vec2(196.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(196.0);
+            ui.add_enabled(!c.bad, egui::Checkbox::new(&mut c.on, RichText::new(label(c.name)).size(12.5)));
+        });
+        // Clear of the scroll bar.
+        let shown = kit::elide(ui, &c.note, ui.available_width() - 12.0, 11.5);
+        let r = ui.label(RichText::new(&shown).size(11.5).color(if c.bad { kit::RED } else { p.fg3 }));
+        if shown != c.note {
+            r.on_hover_text(&c.note);
+        }
+    });
+}
+
 /// "PC-01 · 7 file · 12.3 KB".
 fn details(b: &Backup) -> String {
+    if b.files == 0 {
+        return format!("{} · {}", b.machine, t("không đọc được"));
+    }
     format!("{} · {}", b.machine, tf(format!("{} file · {}", b.files, fmt_size(b.bytes))))
 }
 
@@ -2331,5 +2866,167 @@ mod tests {
         panel.job = Some((Job::Make, rx));
         assert!(!panel.poll(&ctx));
         assert!(panel.job.is_some());
+    }
+
+    fn at(s: &str) -> chrono::NaiveDateTime {
+        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    fn json_of(p: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_restore_can_be_undone_and_redone() {
+        let base = base("undo");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        std::fs::write(data.join("native-tb-notes.json"), r#"{"notes":[1,2]}"#).unwrap();
+        std::fs::write(data.join(DB_ENV), r#"{"a":"prod"}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        // Another PC, with its own of everything but notes.
+        let other = base.join("other");
+        let ostrata = other.join("strata.json");
+        std::fs::create_dir_all(other.join("linux")).unwrap();
+        std::fs::write(other.join("native.json"), r#"{"preset":"white"}"#).unwrap();
+        std::fs::write(other.join(HOSTS), r#"[{"id":"h9","name":"db","secret":"abcd"}]"#).unwrap();
+        std::fs::write(other.join(DB_ENV), r#"{"z":"prod"}"#).unwrap();
+        restore(&dir, &other, &ostrata).unwrap();
+        // A production mark of this PC survives, the backup's is added.
+        assert_eq!(json_of(&other.join(DB_ENV)), json!({ "a": "prod", "z": "prod" }));
+        assert!(other.join("native-tb-notes.json").is_file());
+
+        // A host added after the restore is not lost by undoing it.
+        let mut hosts = json_of(&other.join(HOSTS));
+        hosts.as_array_mut().unwrap().push(json!({ "id": "h10", "name": "later" }));
+        std::fs::write(other.join(HOSTS), pretty(&hosts)).unwrap();
+        let now = chrono::Local::now().naive_local();
+        let (last, undone) = last_restore(&other, now).unwrap();
+        assert!(!undone);
+        assert_eq!(last.machine, "2026-12-12 09:30 · PC1");
+        restore(&last.dir, &other, &ostrata).unwrap();
+        assert_eq!(json_of(&other.join("native.json")), json!({ "preset": "white" }));
+        assert!(!other.join("native-tb-notes.json").exists());
+        assert_eq!(json_of(&other.join(DB_ENV)), json!({ "z": "prod" }));
+        let h = json_of(&other.join(HOSTS));
+        assert_eq!(h.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()).collect::<Vec<_>>(), ["h9", "h10"]);
+        assert_eq!(h[0]["secret"], "abcd");
+        assert!(json_of(&ostrata)["connections"].as_array().unwrap().is_empty());
+
+        // The undo can be undone: the backup's settings, host and connection are back.
+        let (last, undone) = last_restore(&other, now).unwrap();
+        assert!(undone);
+        restore(&last.dir, &other, &ostrata).unwrap();
+        assert_eq!(json_of(&other.join("native.json")), json!({ "preset": "dark" }));
+        assert_eq!(json_of(&other.join("native-tb-notes.json")), json!({ "notes": [1, 2] }));
+        assert_eq!(json_of(&other.join(HOSTS)).as_array().unwrap().len(), 3);
+        assert_eq!(json_of(&ostrata)["connections"][0]["id"], "a");
+        assert!(!last_restore(&other, now).unwrap().1);
+        // Too long ago: no longer offered.
+        assert!(last_restore(&other, now + chrono::Duration::days(8)).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_restore_compares_first_and_leaves_parts_out() {
+        let base = base("parts");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        std::fs::write(data.join("native-git.json"), r#"{"recent":["a"]}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        // Nothing differs from the PC it was made on.
+        let (r, changes) = check(&dir, &data, &strata);
+        assert!(r.is_ok() && changes.is_empty());
+        assert_eq!(restore(&dir, &data, &strata).unwrap(), t("Cài đặt đã giống bản được chọn, không có gì phải đổi."));
+        assert!(!data.join("before-restore").exists());
+
+        std::fs::write(data.join("native.json"), r#"{"preset":"white"}"#).unwrap();
+        std::fs::write(data.join("native-git.json"), r#"{"recent":["a","b","c"]}"#).unwrap();
+        let (r, changes) = check(&dir, &data, &strata);
+        assert!(r.is_ok());
+        assert_eq!(changes.iter().map(|c| (c.name, c.note.as_str(), c.on)).collect::<Vec<_>>(), [("native.json", "preset", true), ("native-git.json", "recent 3 → 1", true)]);
+        // Only what is ticked is restored.
+        restore_parts(&dir, &data, &strata, &["native-git.json".to_string()]).unwrap();
+        assert_eq!(json_of(&data.join("native.json")), json!({ "preset": "dark" }));
+        assert_eq!(json_of(&data.join("native-git.json"))["recent"].as_array().unwrap().len(), 3);
+
+        // One damaged part does not hold back the others.
+        std::fs::write(dir.join("native.json"), "{").unwrap();
+        let (r, changes) = check(&dir, &data, &strata);
+        assert!(r.is_ok());
+        assert_eq!(changes.iter().map(|c| (c.name, c.bad, c.on)).collect::<Vec<_>>(), [("native.json", true, false), ("native-git.json", false, true)]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_restore_that_cannot_write_changes_nothing() {
+        let base = base("nowrite");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        seed(&data, &strata);
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("native.json"), r#"{"preset":"white"}"#).unwrap();
+        let p = plan(&dir, &other, &other.join("strata.json"), &[]).unwrap();
+        // The connections cannot be written: their folder's name is taken by a file.
+        std::fs::write(other.join("taken"), "x").unwrap();
+        let writes = p.writes.into_iter().map(|w| if w.name == STRATA { Write { to: other.join("taken").join("c.json"), ..w } } else { w }).collect();
+        assert!(apply(&Plan { writes }, &other.join("before-restore"), "x", false).is_err());
+        assert_eq!(json_of(&other.join("native.json")), json!({ "preset": "white" }));
+        assert!(!other.join(HOSTS).exists());
+        // No undo is offered for it, and no temporary file is left.
+        assert!(last_restore(&other, chrono::Local::now().naive_local()).is_none());
+        assert!(std::fs::read_dir(&other).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".tmp")));
+
+        // Half-way: what was replaced goes back, what was new goes.
+        let keep = base.join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("native.json"), "old").unwrap();
+        let w = |name: &str| Write { to: other.join(name), bytes: None, name: name.into(), added: vec![], removed: vec![], note: String::new() };
+        std::fs::write(other.join("native-git.json"), "new").unwrap();
+        let done = [w("native.json"), w("native-git.json")];
+        assert!(put_back(&done, &keep, &["native.json".to_string()]));
+        assert_eq!(std::fs::read_to_string(other.join("native.json")).unwrap(), "old");
+        assert!(!other.join("native-git.json").exists());
+        // A missing copy is reported, and never deletes the file.
+        assert!(!put_back(&done[..1], &base.join("none"), &["native.json".to_string()]));
+        assert!(other.join("native.json").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unreadable_backups_are_listed_and_empty_ones_refused() {
+        let base = base("listed");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).is_err());
+        assert!(list(&root).is_empty());
+        seed(&data, &strata);
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        // The seeded broken Git file is named.
+        assert!(made_note(&dir).contains("Git"), "{}", made_note(&dir));
+        std::fs::write(dir.join(MANIFEST), "{").unwrap();
+        let all = list(&root);
+        assert_eq!((all.len(), all[0].files, all[0].at.as_str(), all[0].machine.as_str()), (1, 0, "2026-12-12 09:30", "PC1"));
+        assert!(check(&all[0].dir, &data, &strata).0.is_err());
+        delete_in(&root, &all[0]).unwrap();
+        assert!(list(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn small_backup_texts() {
+        assert_eq!(parse_pending("C:/b/1\n"), Some((PathBuf::from("C:/b/1"), vec![])));
+        assert_eq!(parse_pending("C:/b/1\r\nskip native.json\nskip linux/hosts.json"), Some((PathBuf::from("C:/b/1"), vec!["native.json".to_string(), "linux/hosts.json".to_string()])));
+        assert_eq!(parse_pending(" \n"), None);
+        assert_eq!(diff_note(&json!({ "a": 1, "l": [1, 2] }), &json!({ "a": 1, "l": [], "n": true })), "l 2 → 0, n");
+        assert_eq!(diff_note(&json!([1]), &json!([])), "1 → 0");
+        assert_eq!(stamp_at("2026-12-12_093000-2"), "2026-12-12 09:30");
+        assert!(is_recent(&stamp_at("2026-12-12_093000"), at("2026-12-12 10:00"), 1));
+        for f in FILES.into_iter().chain(MERGED).chain([HOSTS, STRATA]) {
+            assert_ne!(label(f), t("Khác"), "{f}");
+        }
+        // Every way a settings file reaches a backup keeps it out of the merged ones.
+        assert!(MERGED.iter().all(|m| !FILES.contains(m)));
     }
 }
