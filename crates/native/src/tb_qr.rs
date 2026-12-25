@@ -1826,11 +1826,16 @@ fn filled_from_payload(payload: &str) -> Option<Filled> {
         Filled::Phone(Phone { number: number.into(), message: message.into() })
     } else if let Some(rest) = starts("sms:") {
         let (number, query) = rest.split_once('?').unwrap_or((rest, ""));
-        let message = query.split('&').find_map(|q| q.strip_prefix("body=")).map(unpct).unwrap_or_default();
+        let message = query.split('&').filter_map(|q| q.split_once('=')).find(|(k, _)| k.eq_ignore_ascii_case("body")).map(|(_, v)| unpct(v)).unwrap_or_default();
         Filled::Phone(Phone { number: unpct(number), message })
     } else {
         return None;
     };
+    // Several numbers (or a message glued on with "&"): the form keeps only the digits and would
+    // join them into one wrong number.
+    if matches!(&f, Filled::Phone(p) if p.number.contains([',', ';', '&'])) {
+        return None;
+    }
     (!f.payload().is_empty()).then_some(f)
 }
 
@@ -1908,7 +1913,12 @@ fn card_parts(s: &str) -> Vec<String> {
     parts
 }
 
-/// A vCard value as one text: its parts that are not empty, joined by ", ".
+/// A vCard value that is one text: a ";" its maker forgot to escape belongs to it.
+fn card_plain(s: &str) -> String {
+    card_parts(s).join(";").trim().to_string()
+}
+
+/// A vCard value made of parts (company, address): those that are not empty, joined by ", ".
 fn card_text(s: &str) -> String {
     card_parts(s).iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
 }
@@ -1927,18 +1937,18 @@ fn contact_from_vcard(text: &str) -> Option<Contact> {
         family: part(0).into(),
         given: [part(1), part(2)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" "),
         org: card_text(get("ORG")),
-        title: card_text(get("TITLE")),
-        phone: card_text(get("TEL")),
-        email: card_text(get("EMAIL")),
-        url: card_text(get("URL")),
+        title: card_plain(get("TITLE")),
+        phone: card_plain(get("TEL")),
+        email: card_plain(get("EMAIL")),
+        url: card_plain(get("URL")),
         address: card_text(get("ADR")),
-        note: card_text(get("NOTE")),
+        note: card_plain(get("NOTE")),
     };
     // Some phones write "tel:" links as the number.
     if let Some(p) = c.phone.strip_prefix("tel:") {
-        c.phone = p.to_string();
+        c.phone = p.split(';').next().unwrap_or("").to_string();
     }
-    let full = card_text(get("FN"));
+    let full = card_plain(get("FN"));
     // Our own nameless cards repeat the company, phone or e-mail as FN: that is no name.
     if c.family.is_empty() && c.given.is_empty() && ![&c.org, &c.phone, &c.email].contains(&&full) {
         c.given = full;
@@ -1951,10 +1961,20 @@ fn contact_from_vcard(text: &str) -> Option<Contact> {
 fn event_from_ical(text: &str) -> Option<Event> {
     let all = card_lines(text);
     let from = all.iter().position(|l| l.0 == "BEGIN" && l.2.trim().eq_ignore_ascii_case("VEVENT"))?;
-    let len = all[from..].iter().position(|l| l.0 == "END").unwrap_or(all.len() - from);
-    let lines = &all[from..from + len];
+    // Only the event's own lines: a reminder inside it (VALARM) has a DESCRIPTION too.
+    let mut depth = 0;
+    let mut lines = Vec::new();
+    for l in &all[from + 1..] {
+        match l.0.as_str() {
+            "BEGIN" => depth += 1,
+            "END" if depth == 0 => break,
+            "END" => depth -= 1,
+            _ if depth == 0 => lines.push(l),
+            _ => {}
+        }
+    }
     let get = |name: &str| lines.iter().find(|l| l.0 == name);
-    let text_of = |name: &str| get(name).map(|l| card_text(&l.2)).unwrap_or_default();
+    let text_of = |name: &str| get(name).map(|l| card_plain(&l.2)).unwrap_or_default();
     let (_, params, start) = get("DTSTART")?;
     if params.contains("TZID") {
         return None;
@@ -2145,7 +2165,9 @@ fn redact_wifi(payload: &str) -> String {
     let Some(body) = payload.strip_prefix("WIFI:") else { return payload.to_string() };
     let mut out = String::from("WIFI:");
     for field in wifi_fields(body) {
-        if !field.starts_with("P:") && !field.is_empty() {
+        // Other makers may write "p:" or a space before it: that is a password all the same.
+        let password = field.trim_start().get(..2).is_some_and(|k| k.eq_ignore_ascii_case("P:"));
+        if !password && !field.is_empty() {
             out.push_str(&field);
             out.push(';');
         }
@@ -2537,7 +2559,10 @@ fn batch_stem(i: usize, total: usize, line: &str, named: bool) -> String {
     let width = total.max(1).to_string().len().max(3);
     let n = format!("{:0width$}", i + 1);
     // A Wi-Fi password or a one-time-password secret in the list never reaches a file name.
-    let s = if named { history_safe(line).map(|l| slug(&l, 40)).unwrap_or_default() } else { String::new() };
+    // Behind other text (a table row kept whole) it cannot be cut out: the number alone.
+    let low = line.to_ascii_lowercase();
+    let inside = ["wifi:", "otpauth:", "otpauth-migration:"].iter().any(|k| low.rfind(k).is_some_and(|at| at > 0));
+    let s = if named && !inside { history_safe(line).map(|l| slug(&l, 40)).unwrap_or_default() } else { String::new() };
     if s.is_empty() {
         format!("qr-{n}")
     } else {
@@ -5003,6 +5028,21 @@ mod pass14_tests {
     }
 
     #[test]
+    fn sloppy_codes_are_not_misread() {
+        // Two numbers, or a message after "&", never become one long number.
+        for x in ["smsto:0911,0922:hi", "sms:0911;0922?body=hi", "sms:0911&body=call%20113"] {
+            assert_eq!(filled_from_payload(x), None, "{x}");
+        }
+        // A ";" that should have been escaped stays in a text or a link.
+        let card = "BEGIN:VCARD\nFN:B\nURL:https://a.vn/x;y=1\nNOTE:a; b\nTEL:tel:113;ext=2\nEND:VCARD";
+        let want = Contact { given: "B".into(), url: "https://a.vn/x;y=1".into(), note: "a; b".into(), phone: "113".into(), ..Default::default() };
+        assert_eq!(filled_from_payload(card), Some(Filled::Contact(want)));
+        // The reminder's text is not the event's, and what follows the reminder still counts.
+        let cal = "BEGIN:VEVENT\nDTSTART:20251231T090000\nBEGIN:VALARM\nDESCRIPTION:Reminder\nEND:VALARM\nSUMMARY:Hop\nEND:VEVENT";
+        assert_eq!(filled_from_payload(cal), Some(Filled::Event(Event { title: "Hop".into(), start: "2025-12-31 09:00".into(), ..Default::default() })));
+    }
+
+    #[test]
     fn modules_are_whole_pixels_and_do_not_shrink_twice() {
         for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
             for total in [29, 33, 45, 185] {
@@ -5035,6 +5075,8 @@ mod pass14_tests {
     fn batch_names_hold_no_secrets_and_utf16_lists_are_read() {
         assert_eq!(batch_stem(0, 2, "WIFI:T:WPA;S:Home;P:hunter2;;", true), "001-wifi-t-wpa-s-home");
         assert_eq!(batch_stem(1, 2, "otpauth://totp/x?secret=ABC", true), "qr-002");
+        assert_eq!(batch_stem(0, 1, "wifi:S:Home; p:hunter2;;", true), "001-wifi-s-home");
+        assert_eq!(batch_stem(0, 1, "a,b,WIFI:S:Home;P:hunter2;;", true), "qr-001");
         assert_eq!(batch_file_text(b"\xFF\xFEa\0\t\0\xe9\0"), "a\té");
         assert_eq!(batch_file_text(b"\xFE\xFF\0a\0\n\0b"), "a\nb");
     }
