@@ -3144,7 +3144,8 @@ impl Terminal {
                 // Cut at the sides only: the active tab reaches down into the pane.
                 ui.set_clip_rect(egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), outer_clip.y_range()));
                 // Many tabs share the strip: titles are cut so the buttons at its right stay in view.
-                let title_max = tab_title_room(ui.available_width() - self.strip_right_w, n_tabs + self.popped.len());
+                // `room` has the new-tab buttons off already, tab_title_room takes them off itself.
+                let title_max = tab_title_room(room + 72.0, n_tabs + self.popped.len());
                 for (i, t) in self.tabs.iter().enumerate() {
                     let on = i == self.active;
                     let done = t.done.load(Ordering::SeqCst);
@@ -3383,7 +3384,7 @@ impl Terminal {
                 }
                 }));
                 // Tabs hidden past an edge: the strip fades out there.
-                let (view, off) = (out.inner_rect, out.state.offset().x);
+                let (view, off) = (out.inner_rect, out.state.clamped_offset().x);
                 for (left, hidden) in [(true, off), (false, out.content_size.x - view.width() - off)] {
                     if hidden > 1.0 {
                         for k in 0..16 {
@@ -3890,7 +3891,6 @@ impl Terminal {
         if let Some((title, args)) = ssh_open {
             self.open_ssh(ctx, title, args);
         }
-
         if ssh_edit.is_some() {
             self.ssh_form = ssh_edit;
             self.ssh_focus = true;
