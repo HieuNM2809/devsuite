@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, Stroke};
 
+use crate::backend::{self, Pending};
 use crate::kit;
 use crate::theme::Palette;
 
@@ -42,10 +43,13 @@ enum Ask {
     Disk,
     /// Take the line-by-line merge for every open conflict that has one, over a hand-edited result.
     Simple,
+    /// Take the side that deleted the file, so it goes from the disk: ours (true) or theirs.
+    Drop(bool),
 }
 
 pub struct Merge {
     pub path: String,
+    repo: String,
     pub segs: Vec<Seg>,
     pub result: String,
     pub manual: bool,
@@ -77,6 +81,55 @@ pub struct Merge {
     stray: usize,
     /// Long unchanged runs shown whole, by segment index (folded to their ends otherwise).
     unfolded: std::collections::HashSet<usize>,
+    /// The file cannot be merged line by line: one side is taken whole instead.
+    whole: Option<Whole>,
+    /// Each segment's height as last drawn at `heights_w`, to skip those out of view in a file
+    /// with very many conflicts.
+    heights: Vec<f32>,
+    heights_w: f32,
+}
+
+/// Why a file has no blocks to merge.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Why {
+    Binary,
+    NotUtf8,
+    /// Not on the disk (deleted on one side or both).
+    Missing,
+    /// Text without conflict markers: usually deleted on one side.
+    NoMarks,
+}
+
+/// What to put in place of a file that is not merged line by line.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Take {
+    Ours,
+    Theirs,
+    /// The file as it is on the disk now.
+    Disk,
+}
+
+/// A conflict decided for the whole file (binary, not UTF-8, deleted on a side).
+struct Whole {
+    why: Why,
+    /// The commit merged in, shortened ("" when unknown).
+    theirs_ref: String,
+    step: Step,
+    /// Our and their version in the index: (object id, size once known); None: deleted there.
+    sides: [Option<(String, Option<u64>)>; 2],
+    /// Chosen, to run on this frame.
+    go: Option<Take>,
+    error: Option<String>,
+}
+
+/// Where a `Whole` is: reading the index, waiting for a choice, or running it.
+enum Step {
+    Start,
+    List(Pending),
+    Sizes(Pending),
+    Ready,
+    /// The git command running and those to run after it.
+    Run(Pending, std::collections::VecDeque<Vec<String>>),
 }
 
 /// The picks (and a hand-edited result they replaced) before one change.
@@ -130,8 +183,10 @@ pub fn parse(text: &str) -> Vec<Seg> {
             2 => base.get_or_insert_with(String::new).push_str(line),
             _ if marker(line, ">>>>>>>") => {
                 let merged = auto_merge(&ours, base.as_deref(), &theirs);
-                let changed = side_changes(&ours, base.as_deref(), &theirs);
+                let mut changed = side_changes(&ours, base.as_deref(), &theirs);
                 let words = side_words(&ours, base.as_deref(), &theirs);
+                mark_all(&mut changed.0, &words.0);
+                mark_all(&mut changed.1, &words.1);
                 segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None, merged, changed, words });
                 stage = 0;
             }
@@ -232,6 +287,66 @@ fn stray_opens(segs: &[Seg]) -> usize {
     segs.iter().map(|s| if let Seg::Same(t) = s { t.lines().filter(|l| marker(l, MARKERS[0])).count() } else { 0 }).sum()
 }
 
+/// The git answer's output, or its error text when it failed.
+fn git_out(r: Result<serde_json::Value, String>) -> Result<String, String> {
+    let v = r?;
+    if v["code"].as_i64() == Some(0) {
+        return Ok(v["stdout"].as_str().unwrap_or("").to_string());
+    }
+    let e = v["stderr"].as_str().unwrap_or("").trim();
+    Err(if e.is_empty() { format!("git: {}", v["code"]) } else { e.to_string() })
+}
+
+/// Our and their object ids (stages 2 and 3) in the output of `git ls-files -u -z` for one file.
+fn parse_stages(out: &str) -> [Option<String>; 2] {
+    let mut sides = [None, None];
+    for rec in out.split('\0') {
+        // "<mode> <object> <stage>\t<path>"
+        let head = rec.split('\t').next().unwrap_or("");
+        let mut it = head.split(' ').skip(1);
+        if let (Some(sha), Some(stage)) = (it.next(), it.next()) {
+            match stage {
+                "2" => sides[0] = Some(sha.to_string()),
+                "3" => sides[1] = Some(sha.to_string()),
+                _ => {}
+            }
+        }
+    }
+    sides
+}
+
+/// An object's size in the output of `git cat-file --batch-check` ("<object> blob <size>").
+fn parse_size(out: &str, sha: &str) -> Option<u64> {
+    out.lines().find_map(|l| l.strip_prefix(sha)?.strip_prefix(" blob ")?.trim().parse().ok())
+}
+
+/// The git commands that resolve `path` with `take`. `has`: whether our / their side still has
+/// the file; `on_disk`: whether it is in the working tree.
+fn take_cmds(path: &str, take: Take, has: [bool; 2], on_disk: bool) -> Vec<Vec<String>> {
+    // Literal: `[id].png` is also a pattern.
+    let lit = format!(":(literal){path}");
+    let cmd = |a: &[&str]| a.iter().map(|s| s.to_string()).chain([lit.clone()]).collect::<Vec<_>>();
+    let add = cmd(&["add", "--"]);
+    let (mine, other, flag) = match take {
+        Take::Disk => return vec![add],
+        Take::Ours => (has[0], has[1], "--ours"),
+        Take::Theirs => (has[1], has[0], "--theirs"),
+    };
+    if !mine {
+        vec![cmd(&["rm", "-q", "-f", "--"])]
+    } else if !other && on_disk {
+        // Git left the surviving version in place: a checkout would drop edits made to it since.
+        vec![add]
+    } else {
+        vec![cmd(&["checkout", flag, "--"]), add]
+    }
+}
+
+/// The commit being merged, rebased or picked, shortened; "" when git does not say.
+fn theirs_ref(repo: &std::path::Path) -> String {
+    ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().find_map(|f| std::fs::read_to_string(repo.join(".git").join(f)).ok()).map(|s| s.trim().chars().take(8).collect()).unwrap_or_default()
+}
+
 /// Reads a conflicted file as text: refuses binary files (a NUL byte, as git decides) and text
 /// that is not UTF-8, with a message saying what to do instead.
 fn read_text(full: &std::path::Path) -> Result<String, String> {
@@ -240,6 +355,17 @@ fn read_text(full: &std::path::Path) -> Result<String, String> {
         return Err(crate::i18n::tf(format!("{} là file nhị phân: không gộp từng dòng được. Hãy chọn bản của mình / của họ từ menu chuột phải của file.", full.display())));
     }
     String::from_utf8(bytes).map_err(|_| crate::i18n::tf(format!("{} không phải văn bản UTF-8: trình gộp không mở được mà không làm hỏng ký tự. Hãy sửa bằng trình soạn thảo khác hoặc chọn bản của mình / của họ từ menu chuột phải.", full.display())))
+}
+
+/// Why `read_text` refused a file, when one side of it can be taken whole; None for a file that
+/// cannot be read at all (no permission, a directory).
+fn whole_reason(full: &std::path::Path) -> Option<Why> {
+    match std::fs::read(full) {
+        Ok(b) if b.contains(&0) => Some(Why::Binary),
+        Ok(_) => Some(Why::NotUtf8),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Why::Missing),
+        Err(_) => None,
+    }
 }
 
 /// Line ends to write back: CRLF when most line ends in the file were CRLF, so a file with a
@@ -381,6 +507,14 @@ fn side_changes(ours: &str, base: Option<&str>, theirs: &str) -> (Vec<bool>, Vec
     }
 }
 
+/// A side whose every line differs has no line marks (see `changed_lines`). Next to marked words
+/// that would make its other lines look unchanged, so then all are marked.
+fn mark_all(marks: &mut Vec<bool>, words: &Words) {
+    if marks.is_empty() && !words.is_empty() {
+        *marks = vec![true; words.len()];
+    }
+}
+
 /// Sides longer than this get no word marks: nobody reads them word by word.
 const WORDS_MAX: usize = 200_000;
 
@@ -507,9 +641,21 @@ fn conflict_lines(segs: &[Seg]) -> Vec<usize> {
 impl Merge {
     pub fn open(repo: &str, path: &str) -> Result<Self, String> {
         let full = std::path::Path::new(repo).join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let raw = read_text(&full)?;
+        // Outside a repository there are no sides to take a file from.
+        let git = std::path::Path::new(repo).join(".git").exists();
+        let (raw, why) = match read_text(&full) {
+            Ok(raw) => (raw, Why::NoMarks),
+            Err(e) => match whole_reason(&full) {
+                Some(why) if git => (String::new(), why),
+                _ => return Err(e),
+            },
+        };
         let mut m = Self::from_text(path, &raw);
         m.full = full;
+        m.repo = repo.to_string();
+        if git && m.stray == 0 && m.counts().1 == 0 {
+            m.whole = Some(Whole { why, theirs_ref: theirs_ref(std::path::Path::new(repo)), step: Step::Start, sides: [None, None], go: None, error: None });
+        }
         // Test switch: DEVSUITE_NATIVE_GIT_MERGE=picked | result opens with every conflict taken from ours / on the result tab.
         match std::env::var("DEVSUITE_NATIVE_GIT_MERGE").as_deref() {
             Ok("picked") => m.set_all(Pick::Ours),
@@ -532,7 +678,7 @@ impl Merge {
         let base_marks = own_marks(&segs);
         let lines = conflict_lines(&segs);
         let stray = stray_opens(&segs);
-        Self { path: path.to_string(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false, stray, unfolded: Default::default() }
+        Self { path: path.to_string(), repo: String::new(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false, stray, unfolded: Default::default(), whole: None, heights: Vec::new(), heights_w: 0.0 }
     }
 
     /// The picks now, with the result text when it was edited by hand.
@@ -646,6 +792,7 @@ impl Merge {
         let raw = read_text(&self.full)?;
         let mut m = Self::from_text(&self.path, &raw);
         m.full = std::mem::take(&mut self.full);
+        m.repo = std::mem::take(&mut self.repo);
         *self = m;
         Ok(())
     }
@@ -725,6 +872,7 @@ impl Merge {
     fn request(&mut self, a: Ask) -> Option<Out> {
         let ask = match a {
             Ask::Back => self.dirty(),
+            Ask::Drop(_) => true,
             _ => self.manual,
         };
         if ask {
@@ -743,6 +891,11 @@ impl Merge {
             Ask::Disk => return Some(Out::Save(self.final_text())),
             Ask::Simple => {
                 self.set_simple();
+            }
+            Ask::Drop(ours) => {
+                if let Some(w) = &mut self.whole {
+                    w.go = Some(if ours { Take::Ours } else { Take::Theirs });
+                }
             }
         }
         None
@@ -878,6 +1031,32 @@ fn text_w(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, Color32::WHITE).size().x)
 }
 
+/// The undo arrow (mirrored for redo) `size` wide around `at`, as its head and its curved tail.
+/// Drawn here: the icon set has neither.
+fn turn_arrow(at: egui::Pos2, size: f32, redo: bool) -> [Vec<egui::Pos2>; 2] {
+    let pt = |x: f32, y: f32| at + egui::vec2(if redo { 12.0 - x } else { x - 12.0 }, y - 12.0) * (size / 24.0);
+    let mut tail = vec![pt(4.0, 9.0)];
+    tail.extend((0..=12).map(|k| {
+        let a = (k as f32 / 12.0 - 0.5) * std::f32::consts::PI;
+        pt(14.5 + 5.5 * a.cos(), 14.5 + 5.5 * a.sin())
+    }));
+    tail.push(pt(11.0, 20.0));
+    [vec![pt(9.0, 14.0), pt(4.0, 9.0), pt(9.0, 4.0)], tail]
+}
+
+/// The undo / redo button, as tall as the buttons beside it.
+fn turn_btn(ui: &mut egui::Ui, p: &Palette, redo: bool, name: &'static str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::Vec2::splat(30.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let (h, _) = kit::anim(ui, &resp);
+    ui.painter().rect_filled(rect, 7.0, p.fg2.gamma_multiply(0.16 * h));
+    kit::focus_ring(ui, p, &resp, rect, 7.0);
+    let line = Stroke::new(1.4, kit::mix(p.fg2, p.fg, h));
+    ui.painter().extend(turn_arrow(rect.center(), 16.0, redo).map(|pts| egui::Shape::line(pts, line)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    resp
+}
+
 /// One of the header's bulk actions.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Bulk {
@@ -924,13 +1103,13 @@ fn bulk_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, b: Bulk) {
     if let Bulk::Undo | Bulk::Redo = b {
         let redo = b == Bulk::Redo;
         let can = if redo { !m.redo.is_empty() } else { !m.undo.is_empty() };
-        let (icon, tip, off) = if redo {
-            ("refresh", crate::i18n::t("Làm lại lựa chọn vừa hoàn tác (Ctrl+Y)"), crate::i18n::t("Chưa hoàn tác gì để làm lại"))
+        let (tip, off) = if redo {
+            (crate::i18n::t("Làm lại lựa chọn vừa hoàn tác (Ctrl+Y)"), crate::i18n::t("Chưa hoàn tác gì để làm lại"))
         } else {
-            ("history", crate::i18n::t("Hoàn tác lựa chọn vừa rồi (Ctrl+Z)"), crate::i18n::t("Chưa có lựa chọn nào để hoàn tác"))
+            (crate::i18n::t("Hoàn tác lựa chọn vừa rồi (Ctrl+Z)"), crate::i18n::t("Chưa có lựa chọn nào để hoàn tác"))
         };
         // Not add_enabled_ui: its child ui cannot move to the next row when the buttons wrap.
-        let r = ui.add_enabled(can, |ui: &mut egui::Ui| kit::icon_btn(ui, p, icon, &if can { tip.to_string() } else { format!("{tip}\n{off}") }));
+        let r = ui.add_enabled(can, |ui: &mut egui::Ui| turn_btn(ui, p, redo, tip)).on_hover_text(tip).on_disabled_hover_text(format!("{tip}\n{off}"));
         if r.clicked() {
             if redo {
                 m.redo();
@@ -977,7 +1156,7 @@ fn card_btn(ui: &mut egui::Ui, p: &Palette, v: Pick, now: Pick) -> bool {
 /// the changed `words` in them a stronger one.
 fn code_block(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, chosen: bool, marks: &[bool], words: &[Vec<std::ops::Range<usize>>]) {
     let fill = if chosen { edge.gamma_multiply(if p.dark { 0.18 } else { 0.10 }) } else { p.bg2 };
-    let r = egui::Frame::new().fill(fill).stroke(Stroke::new(if chosen { 1.5 } else { 1.0 }, if chosen { edge } else { p.border })).corner_radius(4).inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
+    let r = egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, if chosen { edge } else { p.border })).corner_radius(4).inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         // Plain left-aligned text: in the justified layout of `ui.columns` egui drops the first
         // line's indentation and stretches the spaces of wrapped lines.
@@ -1057,6 +1236,7 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<Answer>
         ),
         Ask::All(_) | Ask::One(..) | Ask::Simple => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
         Ask::Back => (crate::i18n::t("Bỏ thay đổi chưa lưu?"), crate::i18n::tf(format!("Các lựa chọn và chỉnh sửa cho {} chưa được lưu. File trên đĩa giữ nguyên.", m.path)), crate::i18n::t("Bỏ và quay lại")),
+        Ask::Drop(_) => (crate::i18n::t("Xoá file này?"), crate::i18n::tf(format!("{} sẽ bị xoá khỏi thư mục làm việc và đánh dấu đã giải quyết. Các bản đã commit vẫn còn trong lịch sử git.", m.path)), crate::i18n::t("Xoá file")),
         Ask::Disk => (crate::i18n::t("File đã đổi trên đĩa"), crate::i18n::tf(format!("{} đã bị sửa (hoặc xoá) bên ngoài từ lúc mở trình gộp. Lưu sẽ ghi đè các thay đổi đó.", m.path)), crate::i18n::t("Vẫn lưu")),
     };
     let r = egui::Modal::new(egui::Id::NULL.with("git-merge-ask")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
@@ -1066,8 +1246,7 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<Answer>
         ui.add(egui::Label::new(RichText::new(text).color(p.fg2)).wrap());
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let go = egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
-            if ui.add(go).clicked() {
+            if kit::danger_btn(ui, p, "", ok).clicked() {
                 answer = Some(Answer::Go);
             }
             if a == Ask::Disk && kit::btn(ui, p, "refresh", crate::i18n::t("Tải lại")).on_hover_text(crate::i18n::t("Mở lại file như đang có trên đĩa và bỏ các lựa chọn ở đây")).clicked() {
@@ -1082,6 +1261,238 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<Answer>
         answer = Some(Answer::Cancel);
     }
     answer
+}
+
+/// A list with more segments than this draws only those in view.
+const CULL_FROM: usize = 60;
+
+/// Whether a segment `h` tall (0: not measured yet) from `top` down is well outside `view`.
+fn out_of_view(top: f32, h: f32, view: egui::Rangef) -> bool {
+    h > 0.0 && (top + h < view.min - 200.0 || top > view.max + 200.0)
+}
+
+/// One side of a `Whole` conflict as a card; true when its button is clicked.
+fn whole_card(ui: &mut egui::Ui, p: &Palette, w: &Whole, ours: bool, enabled: bool) -> bool {
+    let (title, name, color) = if ours { (crate::i18n::t("Của mình"), "HEAD", OURS) } else { (crate::i18n::t("Của họ"), w.theirs_ref.as_str(), THEIRS) };
+    let side = &w.sides[if ours { 0 } else { 1 }];
+    let mut clicked = false;
+    let r = egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin { left: 16, right: 14, top: 12, bottom: 12 }).show(ui, |ui| {
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).size(14.0).color(ink(p, color)).family(crate::theme::semibold()));
+                ui.label(RichText::new(name).size(12.0).monospace().color(p.fg3));
+            });
+            ui.add_space(2.0);
+            let (what, label, tip) = match side {
+                Some((_, size)) => (
+                    size.map_or_else(|| crate::i18n::t("Vẫn còn file").to_string(), crate::tb_image::human_size),
+                    crate::i18n::t("Lấy bản này"),
+                    crate::i18n::t("Dùng bản của bên này và đánh dấu đã giải quyết"),
+                ),
+                None => (crate::i18n::t("Đã xoá hoặc đổi tên file").to_string(), crate::i18n::t("Xoá file"), crate::i18n::t("Xoá file như bên này đã làm và đánh dấu đã giải quyết (hỏi lại trước)")),
+            };
+            ui.label(RichText::new(what).size(13.0).color(p.fg2));
+            ui.add_space(10.0);
+            let icon = if side.is_some() { "check" } else { "trash" };
+            let key = if ours { "Alt+1" } else { "Alt+2" };
+            clicked = ui.add_enabled(enabled, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label)).on_hover_text(format!("{tip} ({key})")).clicked();
+        });
+    });
+    let rr = r.response.rect;
+    ui.painter().rect_filled(egui::Rect::from_min_max(rr.min, egui::pos2(rr.left() + 4.0, rr.bottom())), egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, color);
+    clicked
+}
+
+/// The view for a file with no blocks to merge: take one side whole. The index is read first; a
+/// text file that both sides still have goes on to the normal editor.
+fn whole_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<Out> {
+    let ctx = ui.ctx().clone();
+    let (repo, path, asking) = (m.repo.clone(), m.path.clone(), m.ask.is_some());
+    let on_disk = m.full.exists();
+    let w = m.whole.as_mut()?;
+    let git = |args: &[String], input: Option<String>| {
+        let mut body = serde_json::json!({ "repo": repo, "args": args });
+        if let Some(i) = input {
+            body["input"] = serde_json::Value::String(i);
+        }
+        backend::post(&ctx, "/git/exec", body)
+    };
+    let mut plain = false;
+    w.step = match std::mem::replace(&mut w.step, Step::Ready) {
+        Step::Start => Step::List(git(&["ls-files".into(), "-u".into(), "-z".into(), "--".into(), format!(":(literal){path}")], None)),
+        Step::List(r) => match r.poll() {
+            None => Step::List(r),
+            Some(res) => match git_out(res) {
+                Ok(out) => {
+                    let sides = parse_stages(&out);
+                    // Text both sides have, or no longer in conflict: nothing to choose here.
+                    plain = w.why == Why::NoMarks && sides[0].is_some() == sides[1].is_some();
+                    if out.is_empty() {
+                        w.error = Some(crate::i18n::t("Git không còn báo file này xung đột. Quay lại và làm mới danh sách.").to_string());
+                    }
+                    let ids: String = sides.iter().flatten().map(|s| format!("{s}\n")).collect();
+                    w.sides = sides.map(|s| s.map(|s| (s, None)));
+                    if ids.is_empty() { Step::Ready } else { Step::Sizes(git(&["cat-file".into(), "--batch-check".into()], Some(ids))) }
+                }
+                Err(e) => {
+                    plain = w.why == Why::NoMarks;
+                    w.error = Some(e);
+                    Step::Ready
+                }
+            },
+        },
+        Step::Sizes(r) => match r.poll() {
+            None => Step::Sizes(r),
+            Some(res) => {
+                // Without sizes the choice still works.
+                let out = git_out(res).unwrap_or_default();
+                for (sha, size) in w.sides.iter_mut().flatten() {
+                    *size = parse_size(&out, sha);
+                }
+                Step::Ready
+            }
+        },
+        Step::Run(r, mut rest) => match r.poll() {
+            None => Step::Run(r, rest),
+            Some(res) => match (git_out(res), rest.pop_front()) {
+                (Err(e), _) => {
+                    kit::toast(&ctx, kit::Kind::Error, e);
+                    Step::Ready
+                }
+                (Ok(_), Some(next)) => Step::Run(git(&next, None), rest),
+                (Ok(_), None) => {
+                    kit::toast(&ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã giải quyết {path}")));
+                    return Some(Out::Close);
+                }
+            },
+        },
+        Step::Ready => Step::Ready,
+    };
+    if plain {
+        m.whole = None;
+        ctx.request_repaint();
+        return None;
+    }
+    let reading = matches!(w.step, Step::List(_) | Step::Start);
+    let running = matches!(w.step, Step::Run(..));
+    let can = matches!(w.step, Step::Ready | Step::Sizes(_)) && !reading && !busy && w.error.is_none();
+    let has = [w.sides[0].is_some(), w.sides[1].is_some()];
+    let (mut back, mut edit, mut take) = (false, false, None);
+    // Header: the editor's, without the line-by-line actions.
+    egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            // Leaving half way would skip the commands still to run.
+            back = ui.add_enabled(!running, |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-left", crate::i18n::t("Quay lại"))).on_disabled_hover_text(crate::i18n::t("Đang chạy…")).clicked();
+            crate::icons::show(ui, "merge", 16.0, p.accent);
+            ui.label(RichText::new(crate::i18n::t("Gộp 3 bên")).family(crate::theme::bold()).size(15.0));
+            let shown = kit::elide_middle(ui, &path, ui.available_width() - 4.0, 13.0);
+            let r = ui.label(RichText::new(&shown).color(p.fg2));
+            if shown != path {
+                r.on_hover_text(&path);
+            }
+        });
+    });
+    if let Some(e) = &w.error {
+        kit::empty_state(ui, p, "merge", RichText::new(crate::i18n::t("Không đọc được hai bên của file")).family(crate::theme::semibold()).size(15.0), e, |_| {});
+    } else if reading {
+        kit::loading(ui, p, crate::i18n::t("Đang đọc hai bên của file…"));
+    } else {
+        if can && !asking {
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::ALT, egui::Key::Num1) {
+                    take = Some(Take::Ours);
+                } else if i.consume_key(egui::Modifiers::ALT, egui::Key::Num2) {
+                    take = Some(Take::Theirs);
+                }
+            });
+        }
+        let pick_one = crate::i18n::t("Chọn một trong hai bản. Bản kia không vào kết quả gộp.");
+        let (title, help) = match (has, w.why) {
+            ([false, false], _) => (crate::i18n::t("Không bên nào còn giữ file này"), crate::i18n::t("Cả hai bên đã xoá hoặc đổi tên file. Xoá file để đánh dấu đã giải quyết.")),
+            ([true, false] | [false, true], _) => (crate::i18n::t("Một bên đã xoá hoặc đổi tên file này"), crate::i18n::t("Bên còn lại vẫn giữ file. Chọn giữ file hay xoá.")),
+            (_, Why::Binary) => (crate::i18n::t("File nhị phân: không gộp từng dòng được"), pick_one),
+            (_, Why::NotUtf8) => (crate::i18n::t("File không phải văn bản UTF-8: không gộp từng dòng được"), pick_one),
+            (_, Why::Missing | Why::NoMarks) => (crate::i18n::t("File không còn trên đĩa"), pick_one),
+        };
+        egui::ScrollArea::vertical().id_salt("merge-whole").auto_shrink(false).show(ui, |ui| {
+            let mut rect = ui.available_rect_before_wrap();
+            let width = rect.width().min(720.0);
+            rect.min.x += (rect.width() - width) / 2.0;
+            rect.max.x = rect.min.x + width;
+            rect.min.y += (ui.available_height() * 0.16).max(16.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                ui.add(egui::Label::new(RichText::new(title).family(crate::theme::semibold()).size(16.0)).wrap());
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(RichText::new(help).size(13.0).color(p.fg2)).wrap());
+                ui.add_space(14.0);
+                if width >= 480.0 {
+                    ui.columns(2, |cols| {
+                        for (c, (ours, t)) in cols.iter_mut().zip([(true, Take::Ours), (false, Take::Theirs)]) {
+                            if whole_card(c, p, w, ours, can) {
+                                take = Some(t);
+                            }
+                        }
+                    });
+                } else {
+                    for (ours, t) in [(true, Take::Ours), (false, Take::Theirs)] {
+                        if whole_card(ui, p, w, ours, can) {
+                            take = Some(t);
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if w.why == Why::NoMarks {
+                        edit = ui.add_enabled(can, |ui: &mut egui::Ui| kit::btn(ui, p, "edit", crate::i18n::t("Xem và sửa trước khi giữ"))).on_hover_text(crate::i18n::t("Mở nội dung file ở tab Kết quả; lưu ở đó là giữ file")).clicked();
+                    } else if on_disk && has == [true, true] {
+                        let r = ui.add_enabled(can, |ui: &mut egui::Ui| kit::btn(ui, p, "file", crate::i18n::t("Dùng file đang có trên đĩa")));
+                        if r.on_hover_text(crate::i18n::t("Khi bạn đã tự gộp file bằng chương trình khác: giữ nguyên file và đánh dấu đã giải quyết")).clicked() {
+                            take = Some(Take::Disk);
+                        }
+                    }
+                    if running {
+                        kit::spinner(ui, 14.0, p.accent);
+                    }
+                });
+            });
+        });
+    }
+    // Taking a side that deleted the file asks first; the answer comes back through `go`.
+    let confirmed = w.go.take();
+    let drops = |t: Take| (t == Take::Ours && !has[0]) || (t == Take::Theirs && !has[1]);
+    let run = match (confirmed, take) {
+        (Some(t), _) => Some(t),
+        (None, Some(t)) if !drops(t) => Some(t),
+        _ => None,
+    };
+    if let (Some(t), true) = (run, can) {
+        let mut cmds: std::collections::VecDeque<Vec<String>> = take_cmds(&path, t, has, on_disk).into();
+        if let Some(first) = cmds.pop_front() {
+            w.step = Step::Run(git(&first, None), cmds);
+        }
+    } else if let Some(t) = take.filter(|t| drops(*t)) {
+        m.ask = Some(Ask::Drop(t == Take::Ours));
+    }
+    if edit {
+        m.whole = None;
+        m.result_tab = true;
+    }
+    back.then_some(Out::Close)
+}
+
+/// The save button; true when clicked. Disabled, it says why.
+fn save_btn(ui: &mut egui::Ui, p: &Palette, busy: bool, unresolved: bool, label: &str) -> bool {
+    let r = ui.add_enabled(!busy && !unresolved, kit::primary(label, p)).on_hover_text(format!("{} (Ctrl+S)", crate::i18n::t("Lưu & đánh dấu đã giải quyết")));
+    let r = if unresolved {
+        r.on_disabled_hover_text(crate::i18n::t("Kết quả vẫn còn dấu xung đột <<<<<<< / >>>>>>>"))
+    } else {
+        r.on_disabled_hover_text(crate::i18n::t("Đang chạy…"))
+    };
+    r.clicked()
 }
 
 /// Draws the editor. Returns Close or Save(text) when the user acts.
@@ -1104,23 +1515,27 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             None => {}
         }
     }
+    if m.whole.is_some() {
+        return whole_ui(ui, p, m, busy).or(out);
+    }
     let (done, total) = m.counts();
     let remaining = m.remaining();
     // Marker lines that are the file's own (a Markdown "=======" underline) do not count.
     let unresolved_markers = remaining > 0;
     // Keyboard: F7 / Shift+F7 and Alt+↓ / Alt+↑ move between conflicts, F8 to the next open one.
-    if m.ask.is_none() && total > 0 {
+    // (F8 also for a file with nothing but an unclosed block.)
+    if m.ask.is_none() && (total > 0 || m.stray > 0) {
         let (next, prev, open) = ui.input_mut(|i| {
             let prev = i.consume_key(egui::Modifiers::SHIFT, egui::Key::F7) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
             let next = i.consume_key(egui::Modifiers::NONE, egui::Key::F7) || i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
             let open = i.consume_key(egui::Modifiers::NONE, egui::Key::F8);
             (next, prev, open)
         });
-        if next {
+        if next && total > 0 {
             m.go(true);
-        } else if prev {
+        } else if prev && total > 0 {
             m.go(false);
-        } else if open && (m.result_tab || m.manual) {
+        } else if open && (m.result_tab || m.manual || total == 0) {
             // A hand-edited result (or the result tab): find the marker lines left in the text.
             if remaining > 0 {
                 m.result_tab = true;
@@ -1128,7 +1543,11 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             } else {
                 kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Kết quả không còn dấu xung đột"));
             }
-        } else if open && !m.go_open() {
+        } else if open && !m.go_open() && remaining > 0 {
+            // Every conflict has a pick, but an unclosed block is left: it is fixed by hand.
+            m.result_tab = true;
+            m.jump = true;
+        } else if open && remaining == 0 {
             kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã chọn hết các xung đột"));
         }
         // Ctrl+Z steps back a pick on the conflicts tab (the result editor keeps its own undo).
@@ -1140,7 +1559,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             m.undo();
         }
         // Alt+1..4 pick for the current conflict (on the conflicts tab, where it is shown).
-        if !m.result_tab {
+        if !m.result_tab && total > 0 {
             let key = ui.input_mut(|i| PICK_KEYS.iter().find(|(k, _)| i.consume_key(egui::Modifiers::ALT, *k)).map(|(_, p)| *p));
             if let Some(pk) = key {
                 let cur = m.cur.min(total - 1);
@@ -1175,12 +1594,16 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     let fixed = text_w(ui, crate::i18n::t("Quay lại"), semi(13.0)) + 46.0 + 16.0 + 24.0 + text_w(ui, crate::i18n::t("Lưu & đánh dấu đã giải quyết"), semi(13.0)) + 22.0 + 5.0 * 8.0 + 22.0;
     let wide = ui.available_width() >= fixed + title_w + path_w + bulk_width(ui, &bulk);
     let titled = ui.available_width() >= fixed + title_w + path_w;
+    // In a split view not even the path fits beside save: save goes to the second row.
+    let tight = ui.available_width() < fixed + 90.0;
+    // Saving by button or by Ctrl+S.
+    let mut save_now = save_key && !busy && !unresolved_markers;
     // Header: back, title and file, the bulk picks and save.
     egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if kit::btn(ui, p, "chevron-left", crate::i18n::t("Quay lại")).on_hover_text(crate::i18n::t("Về danh sách thay đổi (hỏi trước nếu còn lựa chọn chưa lưu)")).clicked() {
+            if kit::btn(ui, p, "chevron-left", if tight { "" } else { crate::i18n::t("Quay lại") }).on_hover_text(crate::i18n::t("Về danh sách thay đổi (hỏi trước nếu còn lựa chọn chưa lưu)")).clicked() {
                 out = m.request(Ask::Back);
             }
             crate::icons::show(ui, "merge", 16.0, p.accent);
@@ -1190,16 +1613,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             }
             // Right side first, so the path gets what is left.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save = ui.add_enabled(!busy && !unresolved_markers, kit::primary(crate::i18n::t("Lưu & đánh dấu đã giải quyết"), p).min_size(egui::vec2(0.0, 30.0)));
-                let save = if unresolved_markers {
-                    save.on_disabled_hover_text(crate::i18n::t("Kết quả vẫn còn dấu xung đột <<<<<<< / >>>>>>>"))
-                } else if busy {
-                    save.on_disabled_hover_text(crate::i18n::t("Đang chạy…"))
-                } else {
-                    save
-                };
-                if save.clicked() || (save_key && !busy && !unresolved_markers) {
-                    out = m.save();
+                if !tight {
+                    save_now |= save_btn(ui, p, busy, unresolved_markers, crate::i18n::t("Lưu & đánh dấu đã giải quyết"));
                 }
                 kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt")).on_hover_ui(|ui| keys_card(ui, p));
                 if wide {
@@ -1219,16 +1634,22 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                 });
             });
         });
-        if !wide && !bulk.is_empty() {
+        if tight || (!wide && !bulk.is_empty()) {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                if tight {
+                    save_now |= save_btn(ui, p, busy, unresolved_markers, crate::i18n::t("Lưu"));
+                }
                 for b in &bulk {
                     bulk_ui(ui, p, m, *b);
                 }
             });
         }
     });
+    if save_now {
+        out = m.save();
+    }
     ui.add_space(6.0);
     // Second row: view tabs, conflict navigation and the counters; wraps when narrow.
     let row_wide = ui.available_width() >= 900.0;
@@ -1250,10 +1671,6 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             } else {
                 chip(ui, p, &crate::i18n::tf(format!("Còn {remaining} xung đột")), AMBER);
             }
-            // A narrow result tab needs the room for its two buttons.
-            if !m.manual && (row_wide || !m.result_tab) {
-                ui.label(RichText::new(crate::i18n::tf(format!("{done}/{total} đã chọn"))).size(12.0).color(p.fg3));
-            }
         }
         if m.manual {
             let hint = crate::i18n::t("chọn lại ở tab Xung đột sẽ hỏi trước khi ghi đè");
@@ -1265,21 +1682,29 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             }
         }
         if m.result_tab {
-            let mut tools = |ui: &mut egui::Ui| {
-                if kit::icon_btn(ui, p, "copy", crate::i18n::t("Copy toàn bộ kết quả")).clicked() {
-                    ui.ctx().copy_text(m.result.clone());
-                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã copy"));
-                }
+            let mut find = |ui: &mut egui::Ui| {
                 let tip = if remaining > 0 { crate::i18n::t("Chọn dấu xung đột tiếp theo trong kết quả (F8)") } else { crate::i18n::t("Kết quả không còn dấu xung đột") };
                 let r = ui.add_enabled(remaining > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "arrow-down", tip));
                 if r.clicked() {
                     m.jump = true;
                 }
             };
+            let result = &m.result;
+            let copy = |ui: &mut egui::Ui| {
+                if kit::icon_btn(ui, p, "copy", crate::i18n::t("Copy toàn bộ kết quả")).clicked() {
+                    ui.ctx().copy_text(result.clone());
+                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã copy"));
+                }
+            };
+            // The same order in both: find, then copy.
             if row_wide {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), tools);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    copy(ui);
+                    find(ui);
+                });
             } else {
-                tools(ui);
+                find(ui);
+                copy(ui);
             }
         }
     };
@@ -1300,7 +1725,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             };
             let out = egui::TextEdit::multiline(&mut m.result).id_salt("merge-result-edit").code_editor().layouter(&mut colours).margin(egui::Margin::symmetric(10, 8)).desired_width(f32::INFINITY).min_size(room).show(ui);
             if out.response.changed() {
-                m.manual = true;
+                // Typed and taken back again (Ctrl+Z here) is not an edit to ask about.
+                m.manual = m.result != build(&m.segs);
             }
             if std::mem::take(&mut m.jump) {
                 // From the cursor (the end of a selected marker line), so F8 again moves on.
@@ -1351,9 +1777,25 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     let cur = m.cur.min(total - 1);
     let mut scroll = std::mem::take(&mut m.scroll);
     let mut n = 0;
+    let mut heights = std::mem::take(&mut m.heights);
+    if m.heights_w != ui.available_width() || heights.len() != m.segs.len() {
+        m.heights_w = ui.available_width();
+        heights = vec![0.0; m.segs.len()];
+    }
+    // Only in a long list: text selected across labels is copied from the drawn ones.
+    let cull = m.segs.len() > CULL_FROM;
     egui::ScrollArea::vertical().id_salt("merge-hunks").auto_shrink(false).show(ui, |ui| {
         for (k, s) in m.segs.iter().enumerate() {
-            match s {
+            let top = ui.cursor().top();
+            let is_conflict = matches!(s, Seg::Conflict { .. });
+            if cull && !(scroll && is_conflict && n == cur) && out_of_view(top, heights[k], ui.clip_rect().y_range()) {
+                ui.add_space(heights[k]);
+                ui.skip_ahead_auto_ids(1);
+                n += is_conflict as usize;
+                continue;
+            }
+            // One child per segment, so skipping some leaves the ids of the others alone.
+            ui.scope(|ui| match s {
                 Seg::Same(t) => {
                     let lines: Vec<&str> = t.strip_suffix('\n').unwrap_or(t).split('\n').collect();
                     let show = |ui: &mut egui::Ui, ls: &[&str]| {
@@ -1379,7 +1821,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                     let here = i == cur;
                     ui.add_space(6.0);
                     let edge = if here { p.accent } else if *pick == Pick::None { AMBER.gamma_multiply(0.7) } else { p.border };
-                    let fr = egui::Frame::new().fill(p.bg).stroke(Stroke::new(if here { 2.0 } else { 1.0 }, edge)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                    let fr = egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, edge)).corner_radius(8).inner_margin(10).show(ui, |ui| {
                         let picks = card_picks(merged.is_some());
                         let w = ui.available_width();
                         // The pick buttons share the title row only when they fit beside it.
@@ -1474,14 +1916,21 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                             egui::CollapsingHeader::new(RichText::new(crate::i18n::t("Bản gốc (base)")).size(12.0).color(p.fg2)).id_salt(("merge-base", i)).show(ui, |ui| code_block(ui, p, b, p.fg3, false, &[], &[]));
                         }
                     });
+                    if here {
+                        // Drawn over the thin border, not a thicker one: that pushed the content in.
+                        ui.painter().rect_stroke(fr.response.rect, 8.0, Stroke::new(2.0, edge), egui::StrokeKind::Inside);
+                    }
+                    ui.add_space(4.0);
                     if here && scroll {
                         ui.scroll_to_rect(fr.response.rect, Some(egui::Align::TOP));
                         scroll = false;
                     }
                 }
-            }
+            });
+            heights[k] = ui.cursor().top() - top;
         }
     });
+    m.heights = heights;
     if let Some(k) = unfold {
         m.unfolded.insert(k);
     }
@@ -1791,6 +2240,67 @@ mod tests {
         assert!(Merge::open(&repo, "b.txt").is_err());
         assert!(Merge::open(&repo, "missing.txt").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_binary_or_missing_file_in_a_repository_opens_to_take_a_side() {
+        let dir = std::env::temp_dir().join(format!("devsuite-merge-whole-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git").join("MERGE_HEAD"), "0123456789abcdef\n").unwrap();
+        std::fs::write(dir.join("a.bin"), b"\0\x01").unwrap();
+        std::fs::write(dir.join("b.txt"), b"caf\xe9\n").unwrap();
+        std::fs::write(dir.join("c.txt"), b"kept\n").unwrap();
+        std::fs::write(dir.join("d.txt"), TWO).unwrap();
+        let repo = dir.to_string_lossy().to_string();
+        let why = |f: &str| Merge::open(&repo, f).unwrap().whole.map(|w| (w.why, w.theirs_ref));
+        let r = "01234567".to_string();
+        assert_eq!(why("a.bin"), Some((Why::Binary, r.clone())));
+        assert_eq!(why("b.txt"), Some((Why::NotUtf8, r.clone())));
+        assert_eq!(why("c.txt"), Some((Why::NoMarks, r.clone())));
+        assert_eq!(why("missing.txt"), Some((Why::Missing, r)));
+        assert_eq!(why("d.txt"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_the_sides_from_the_index() {
+        let out = "100644 aa1 1\tdir/a b.png\0100644 bb2 2\tdir/a b.png\0100644 cc3 3\tdir/a b.png\0";
+        assert_eq!(parse_stages(out), [Some("bb2".into()), Some("cc3".into())]);
+        assert_eq!(parse_stages("100644 aa1 1\tx\0100644 cc3 3\tx\0"), [None, Some("cc3".into())]);
+        assert_eq!(parse_stages(""), [None, None]);
+        assert_eq!(parse_size("bb2 blob 20480\ncc3 missing\n", "bb2"), Some(20480));
+        assert_eq!(parse_size("bb2 blob 20480\ncc3 missing\n", "cc3"), None);
+    }
+
+    #[test]
+    fn taking_a_side_runs_the_right_commands() {
+        let cmds = |t, has, disk| take_cmds("[id].png", t, has, disk).iter().map(|c| c.join(" ")).collect::<Vec<_>>();
+        assert_eq!(cmds(Take::Ours, [true, true], true), ["checkout --ours -- :(literal)[id].png", "add -- :(literal)[id].png"]);
+        assert_eq!(cmds(Take::Theirs, [true, true], false), ["checkout --theirs -- :(literal)[id].png", "add -- :(literal)[id].png"]);
+        // Deleted by them: keeping ours leaves the file on the disk alone, theirs removes it.
+        assert_eq!(cmds(Take::Ours, [true, false], true), ["add -- :(literal)[id].png"]);
+        assert_eq!(cmds(Take::Ours, [true, false], false), ["checkout --ours -- :(literal)[id].png", "add -- :(literal)[id].png"]);
+        assert_eq!(cmds(Take::Theirs, [true, false], true), ["rm -q -f -- :(literal)[id].png"]);
+        assert_eq!(cmds(Take::Disk, [true, true], true), ["add -- :(literal)[id].png"]);
+    }
+
+    #[test]
+    fn a_side_changed_throughout_marks_every_line_next_to_marked_words() {
+        let segs = parse("<<<<<<< a\nlet total = price * qty;\nround();\n=======\nlet total = price * count;\nfloor();\n>>>>>>> b\n");
+        let Some(Seg::Conflict { changed, words, .. }) = segs.first() else { panic!("no conflict") };
+        assert!(!words.0.is_empty());
+        assert_eq!(changed.0, [true, true]);
+        assert_eq!(changed.1, [true, true]);
+    }
+
+    #[test]
+    fn only_measured_segments_out_of_view_are_skipped() {
+        let view = egui::Rangef::new(100.0, 700.0);
+        assert!(!out_of_view(5000.0, 0.0, view));
+        assert!(out_of_view(5000.0, 50.0, view));
+        assert!(out_of_view(-300.0, 100.0, view));
+        assert!(!out_of_view(-300.0, 500.0, view));
+        assert!(!out_of_view(300.0, 50.0, view));
     }
 
     #[test]
