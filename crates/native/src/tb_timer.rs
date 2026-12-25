@@ -824,6 +824,11 @@ impl Timer {
             self.run.start(now);
         }
     }
+    /// Stopped on its way: neither running, finished nor still at its start.
+    fn paused(&self, now: Instant) -> bool {
+        !self.done && !self.run.running() && !self.run.elapsed(now).is_zero()
+    }
+
     /// Another length: this countdown starts over with it, running unless it was paused or not started.
     fn set_len(&mut self, len: Duration, now: Instant) {
         let go = self.run.running() || self.done;
@@ -1268,7 +1273,7 @@ impl State {
 
     /// Which sound, sound on / off, flash on / off and the shortcuts (in a right-to-left row).
     fn alert_controls(&mut self, ui: &mut egui::Ui, p: &Palette, sound_w: f32) {
-        kit::icon_btn(ui, p, "keyboard", t("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại"));
+        kit::icon_btn(ui, p, "keyboard", t("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy · Space tạm dừng / tiếp tục tất cả\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại"));
         if kit::icon_btn_on(ui, p, "zap", t("Nháy cửa sổ và thanh tác vụ khi hết giờ"), self.s.flash).clicked() {
             self.s.flash = !self.s.flash;
         }
@@ -1447,8 +1452,21 @@ impl State {
         self.next_id += 1;
     }
 
+    /// Pauses every running countdown; when none runs, goes on with those paused on their way.
+    fn toggle_timers(&mut self, now: Instant) {
+        if self.running_timers() > 0 {
+            self.timers.iter_mut().for_each(|x| x.run.pause(now));
+        } else {
+            self.timers.iter_mut().filter(|x| x.paused(now)).for_each(|x| x.run.start(now));
+        }
+    }
+
     fn countdown_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        // Space presses the button Tab went to, if any.
+        if !ctx.text_edit_focused() && ctx.memory(|m| m.focused()).is_none() && ctx.input_mut(|i| take_press(i, Key::Space)) {
+            self.toggle_timers(Instant::now());
+        }
         let parsed = parse_len(&self.new_len);
         let to_clock = parsed.is_some() && parse_duration(&self.new_len).is_none();
         card(ui, p, |ui| {
@@ -1585,11 +1603,11 @@ impl State {
             }
             let now = Instant::now();
             if self.running_timers() > 0 {
-                if kit::btn(ui, p, "pause", t("Tạm dừng tất cả")).clicked() {
-                    self.timers.iter_mut().for_each(|x| x.run.pause(now));
+                if kit::btn(ui, p, "pause", t("Tạm dừng tất cả")).on_hover_text(t("Phím Space")).clicked() {
+                    self.toggle_timers(now);
                 }
-            } else if self.timers.iter().any(|x| !x.done && !x.run.elapsed(now).is_zero()) && kit::btn(ui, p, "play", t("Tiếp tục tất cả")).on_hover_text(t("Chạy tiếp các hẹn giờ đang tạm dừng")).clicked() {
-                self.timers.iter_mut().filter(|x| !x.done && !x.run.elapsed(now).is_zero()).for_each(|x| x.run.start(now));
+            } else if self.timers.iter().any(|x| x.paused(now)) && kit::btn(ui, p, "play", t("Tiếp tục tất cả")).on_hover_text(format!("{} · {}", t("Chạy tiếp các hẹn giờ đang tạm dừng"), t("Phím Space"))).clicked() {
+                self.toggle_timers(now);
             }
         });
         ui.add_space(2.0);
@@ -1891,6 +1909,13 @@ fn timer_card(ui: &mut egui::Ui, p: &Palette, x: &mut Timer, now: Instant, confi
                 let base = short_len(x.base());
                 let r = ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(base).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(egui::FontId::new(14.0, crate::theme::semibold())));
                 if !r.has_focus() && kit::elide(ui, &x.label, w - 8.0, 14.0) != x.label {
+                    // The field cuts through a letter: "…" over its end. The fill of a finished one
+                    // is see-through and cannot cover it.
+                    if !x.done {
+                        let end = egui::Rect::from_min_max(egui::pos2(r.rect.right() - 16.0, r.rect.top()), r.rect.right_bottom());
+                        ui.painter().rect_filled(end, 0.0, p.bg2);
+                        ui.painter().text(end.left_center(), egui::Align2::LEFT_CENTER, "…", egui::FontId::new(14.0, crate::theme::semibold()), p.fg);
+                    }
                     r.on_hover_text(x.label.as_str());
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2186,6 +2211,20 @@ mod tests {
         assert_eq!(field_low(Duration::from_millis(25 * 60_000 + 40), 25), 25);
         assert_eq!(field_low(Duration::from_secs(10 * 60), 25), 11);
         assert_eq!(field_low(ZERO, 25), 1);
+    }
+
+    #[test]
+    fn only_a_countdown_stopped_on_its_way_is_paused() {
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_secs(n);
+        let mut x = Timer { id: 1, label: String::new(), total: Duration::from_secs(120), extra: ZERO, run: Run::default(), done: false, repeat: false, rounds: 0 };
+        assert!(!x.paused(at(5)), "not started");
+        x.run.start(t0);
+        assert!(!x.paused(at(5)), "running");
+        x.run.pause(at(10));
+        assert!(x.paused(at(20)));
+        x.done = true;
+        assert!(!x.paused(at(20)), "finished");
     }
 
     #[test]
