@@ -422,6 +422,17 @@ fn own_colours(p: &Palette, mut own: Palette) -> Palette {
     own
 }
 
+/// The palette before contrast mode (`high_contrast` of a preset, with or without the user's own
+/// background and accent), so a theme made from it does not keep the mode's text and borders.
+fn without_contrast(p: &Palette) -> Palette {
+    if !is_high_contrast(p) {
+        return *p;
+    }
+    let base = by_id(p.id);
+    let own = |c: Color32, of: Color32| (c != of).then(|| [c.r(), c.g(), c.b()]);
+    customize(base, own(p.bg, base.bg), own(p.accent, base.accent))
+}
+
 /// Relay's own colours: violet accent, a slightly blue-grey frame around white content.
 pub fn relay(p: &Palette) -> Palette {
     if !PRODUCT_COLORS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -714,7 +725,7 @@ pub fn auto_fix(t: &CustomTheme) -> CustomTheme {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The theme file. Written atomically (temp file + rename). A file that does not parse is copied to
+// The theme file. Written atomically (temp file + rename). A file that cannot be read is copied to
 // `native-themes.json.bad-<ms>` and the store refuses to write until the user reloads it (after
 // fixing it) or chooses to overwrite it, so a broken file never silently erases every theme.
 
@@ -726,6 +737,8 @@ struct Store {
     error: Option<String>,
     /// The file is unreadable: nothing is written until `reload_store` or `overwrite_bad_store`.
     blocked: bool,
+    /// The copy made of the broken file, when one could be made.
+    copy: Option<std::path::PathBuf>,
 }
 
 static STORE: std::sync::Mutex<Option<Store>> = std::sync::Mutex::new(None);
@@ -745,7 +758,8 @@ fn may_write() -> bool {
 }
 
 /// Reads a theme file: `{"themes": [...]}` (native-themes.json), a list, or a single exported
-/// theme. Entries without a name or with a bad colour are skipped.
+/// theme. Entries without a name or with a bad colour are skipped; a name used twice (older builds
+/// saved "X" and "X ") gets a free one, so editing or deleting one theme never touches the other.
 pub fn parse_themes(s: &str) -> Result<Vec<CustomTheme>, String> {
     parse_themes_counted(s).map(|(v, _)| v)
 }
@@ -774,7 +788,19 @@ fn parse_themes_counted(s: &str) -> Result<(Vec<CustomTheme>, usize), String> {
         t
     }).collect();
     let skipped = total - list.len();
-    Ok((list, skipped))
+    let mut taken: Vec<String> = list.iter().map(|t| t.name.clone()).collect();
+    let mut out: Vec<CustomTheme> = Vec::with_capacity(list.len());
+    for mut t in list {
+        if out.contains(&t) {
+            continue;
+        }
+        if out.iter().any(|x| x.name == t.name) {
+            t.name = unique_name(&t.name, &taken.iter().map(String::as_str).collect::<Vec<_>>());
+            taken.push(t.name.clone());
+        }
+        out.push(t);
+    }
+    Ok((out, skipped))
 }
 
 /// The JSON of native-themes.json (also what an export writes, with one theme).
@@ -837,39 +863,64 @@ pub(crate) fn replace_file(from: &std::path::Path, to: &std::path::Path) -> std:
 
 /// Copies a broken theme or settings file to `<name>.bad-<ms>` next to it; returns the copy's path.
 fn backup_bad(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let mut ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let bak = path.with_file_name(format!("{name}.bad-{ms}"));
+    let mut bak = path.with_file_name(format!("{name}.bad-{ms}"));
+    // Never over an earlier copy.
+    while bak.exists() {
+        ms += 1;
+        bak = path.with_file_name(format!("{name}.bad-{ms}"));
+    }
     std::fs::copy(path, &bak).map_err(|e| e.to_string())?;
     Ok(bak)
 }
 
+/// Whether `copy` holds exactly what the file at `path` holds now.
+fn is_copy_of(copy: &std::path::Path, path: &std::path::Path) -> bool {
+    matches!((std::fs::read(copy), std::fs::read(path)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Reads the theme file at `path`. A missing or blank file is an empty store; a file that does not
-/// parse (or cannot be read) blocks writing and, when `write` and `backup` allow, is copied aside.
-/// Entries skipped as invalid in a file that does parse are kept in a copy too, with a warning.
-fn load_store(path: &std::path::Path, write: bool, backup: bool) -> Store {
+/// parse (or cannot be read) blocks writing and, when `write` allows, is copied aside, unless `have`
+/// is already a copy of it. Entries skipped as invalid in a file that does parse are kept in a copy
+/// too, with a warning; without that copy the next save would lose them, so it blocks as well.
+fn load_store(path: &std::path::Path, write: bool, have: Option<&std::path::Path>) -> Store {
     use crate::i18n::tf;
-    let keep = |what: String| -> String {
-        if !(write && backup) {
-            return what;
+    let keep = |what: String| -> (Option<String>, Option<std::path::PathBuf>) {
+        if !write {
+            return (Some(what), None);
         }
-        match backup_bad(path) {
-            Ok(b) => tf(format!("{what}. Bản gốc được giữ ở {}", b.display())),
-            Err(e) => tf(format!("{what}. Không tạo được bản sao: {e}")),
+        let copy = match have.filter(|c| is_copy_of(c, path)) {
+            Some(c) => Ok(c.to_path_buf()),
+            None => backup_bad(path),
+        };
+        match copy {
+            Ok(b) => (Some(tf(format!("{what}. Bản gốc được giữ ở {}", b.display()))), Some(b)),
+            Err(e) => (Some(tf(format!("{what}. Không tạo được bản sao: {e}"))), None),
         }
     };
     let s = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Store::default(),
-        Err(e) => return Store { themes: Vec::new(), error: Some(tf(format!("Không đọc được {}: {e}", path.display()))), blocked: true },
+        // Not UTF-8 (saved as ANSI or UTF-16), or held by another program.
+        Err(e) => {
+            let (error, copy) = keep(tf(format!("Không đọc được {}: {e}", path.display())));
+            return Store { themes: Vec::new(), error, blocked: true, copy };
+        }
     };
     if s.trim_start_matches('\u{feff}').trim().is_empty() {
         return Store::default();
     }
     match parse_themes_counted(&s) {
-        Ok((themes, 0)) => Store { themes, error: None, blocked: false },
-        Ok((themes, n)) => Store { themes, error: Some(keep(tf(format!("Bỏ qua {n} giao diện hỏng trong {}", path.display())))), blocked: false },
-        Err(e) => Store { themes: Vec::new(), error: Some(keep(tf(format!("File giao diện {} bị hỏng ({e})", path.display())))), blocked: true },
+        Ok((themes, 0)) => Store { themes, ..Store::default() },
+        Ok((themes, n)) => {
+            let (error, copy) = keep(tf(format!("Bỏ qua {n} giao diện hỏng trong {}", path.display())));
+            Store { themes, error, blocked: write && copy.is_none(), copy }
+        }
+        Err(e) => {
+            let (error, copy) = keep(tf(format!("File giao diện {} bị hỏng ({e})", path.display())));
+            Store { themes: Vec::new(), error, blocked: true, copy }
+        }
     }
 }
 
@@ -891,7 +942,8 @@ impl Store {
 
     /// Reads the file again: themes in memory that the file lacks are merged in (and written).
     fn reload(&mut self, path: &std::path::Path, write: bool) -> Result<usize, String> {
-        let fresh = load_store(path, write, !self.blocked);
+        let fresh = load_store(path, write, self.copy.as_deref());
+        self.copy = fresh.copy;
         if fresh.blocked {
             self.error = fresh.error.clone();
             self.blocked = true;
@@ -909,12 +961,28 @@ impl Store {
         self.blocked = false;
         Ok(merged)
     }
+
+    /// Lets the next save replace the broken file at `path`, once a copy of it as it is now exists
+    /// (made here when there is none yet). Returns the copy made here.
+    fn allow_overwrite(&mut self, path: Option<&std::path::Path>) -> Result<Option<std::path::PathBuf>, String> {
+        let mut made = None;
+        if let Some(path) = path.filter(|_| self.blocked) {
+            let gone = matches!(path.try_exists(), Ok(false));
+            if !gone && !self.copy.as_deref().is_some_and(|c| is_copy_of(c, path)) {
+                made = Some(backup_bad(path).map_err(|e| crate::i18n::tf(format!("Không tạo được bản sao nên chưa ghi đè: {e}")))?);
+            }
+        }
+        self.blocked = false;
+        self.error = None;
+        self.copy = None;
+        Ok(made)
+    }
 }
 
 fn with_store<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     let mut g = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let store = g.get_or_insert_with(|| match store_path() {
-        Some(p) => load_store(&p, may_write(), true),
+        Some(p) => load_store(&p, may_write(), None),
         None => Store::default(),
     });
     f(store)
@@ -935,6 +1003,11 @@ pub fn store_status() -> (Option<String>, bool) {
     with_store(|s| (s.error.clone(), s.blocked))
 }
 
+/// Whether a copy of the broken native-themes.json was made.
+fn store_has_copy() -> bool {
+    with_store(|s| s.copy.is_some())
+}
+
 /// Reads native-themes.json again (after the user fixed it). Returns how many themes from memory
 /// were merged into it.
 pub fn reload_store() -> Result<usize, String> {
@@ -943,12 +1016,11 @@ pub fn reload_store() -> Result<usize, String> {
     with_store(|s| s.reload(&path, write))
 }
 
-/// Lets the next save replace a broken native-themes.json (its copy `.bad-<ms>` stays).
-pub fn overwrite_bad_store() {
-    with_store(|s| {
-        s.blocked = false;
-        s.error = None;
-    });
+/// Lets the next save replace a broken native-themes.json (its copy `.bad-<ms>` stays); refused when
+/// there is no copy and none can be made. Returns the copy made now, if any. Also hides a warning.
+pub fn overwrite_bad_store() -> Result<Option<std::path::PathBuf>, String> {
+    let path = store_path().filter(|_| may_write());
+    with_store(|s| s.allow_overwrite(path.as_deref()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1029,8 +1101,10 @@ pub fn all_themes() -> Vec<Palette> {
 
 /// `want` (trimmed, at most 40 characters) or, when taken, `want (2)`, `want (3)`…
 pub fn unique_name(want: &str, taken: &[&str]) -> String {
-    let base: String = want.trim().chars().take(34).collect();
-    let full: String = want.trim().chars().take(40).collect();
+    // Trimmed after the cut too: a name ending in a space was not "taken", but every save and load
+    // trims it to one that is.
+    let cut = |n: usize| want.trim().chars().take(n).collect::<String>().trim_end().to_string();
+    let (base, full) = (cut(34), cut(40));
     if !taken.contains(&full.as_str()) {
         return full;
     }
@@ -1237,7 +1311,9 @@ impl ThemeEditor {
             Some(n) => n.clone(),
             None => with_custom(|l| unique_name(crate::i18n::t("Giao diện của tôi"), &names(l))),
         };
-        let theme = CustomTheme::from_palette(&name, current);
+        // The saved theme as it was saved: `current` also has contrast mode and the Windows accent
+        // in it, and saving wrote those over the theme's own colours.
+        let theme = editing.as_deref().and_then(find_custom).unwrap_or_else(|| CustomTheme::from_palette(&name, &without_contrast(current)));
         let mut e = ThemeEditor {
             loaded: theme.clone(),
             theme,
@@ -1394,7 +1470,7 @@ impl ThemeEditor {
 
     /// The red banner shown while native-themes.json could not be read.
     fn store_banner(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        use crate::i18n::t;
+        use crate::i18n::{t, tf};
         use crate::kit;
         let (err, blocked) = store_status();
         let Some(err) = err else { return };
@@ -1402,8 +1478,14 @@ impl ThemeEditor {
         egui::Frame::new().fill(bad.gamma_multiply(if p.dark { 0.16 } else { 0.08 })).stroke(Stroke::new(1.0, bad.gamma_multiply(0.6))).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new(format!("⚠ {err}")).color(p.fg));
+            let copied = store_has_copy();
             if blocked {
-                ui.label(egui::RichText::new(t("Chưa ghi gì vào file này để không mất giao diện đã lưu. Sửa file rồi đọc lại, hoặc ghi đè (bản sao vẫn được giữ).")).size(12.0).color(p.fg2));
+                let text = if copied {
+                    t("Chưa ghi gì vào file này để không mất giao diện đã lưu. Sửa file rồi đọc lại, hoặc ghi đè (bản sao vẫn được giữ).")
+                } else {
+                    t("Chưa ghi gì vào file này để không mất giao diện đã lưu. File chưa có bản sao: hãy đọc lại, hoặc ghi đè (chỉ được khi tạo được bản sao trước).")
+                };
+                ui.label(egui::RichText::new(text).size(12.0).color(p.fg2));
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1415,11 +1497,17 @@ impl ThemeEditor {
                     }
                 }
                 if blocked {
-                    if kit::btn(ui, p, "", t("Ghi đè khi lưu")).on_hover_text(t("Lần lưu tới sẽ thay file hỏng (bản sao .bad vẫn còn)")).clicked() {
-                        overwrite_bad_store();
+                    let tip = if copied { t("Lần lưu tới sẽ thay file hỏng (bản sao .bad vẫn còn)") } else { t("Tạo bản sao .bad của file này, rồi lần lưu tới sẽ thay file") };
+                    if kit::btn(ui, p, "", t("Ghi đè khi lưu")).on_hover_text(tip).clicked() {
+                        match overwrite_bad_store() {
+                            Ok(Some(copy)) => kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã giữ bản sao file giao diện ở {}", copy.display()))),
+                            Ok(None) => {}
+                            Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, e),
+                        }
                     }
                 } else if kit::btn(ui, p, "", t("Ẩn")).clicked() {
-                    overwrite_bad_store();
+                    // Nothing is blocked here, so nothing can fail.
+                    let _ = overwrite_bad_store();
                 }
             });
         });
@@ -2117,12 +2205,12 @@ mod tests {
         let dir = temp_dir("bom");
         let path = dir.join("native-themes.json");
         std::fs::write(&path, &json).unwrap();
-        let st = load_store(&path, true, true);
+        let st = load_store(&path, true, None);
         assert!(!st.blocked && st.error.is_none(), "{:?}", st.error);
         assert_eq!(st.themes, vec![a]);
         // A file holding only a BOM is as blank as an empty one.
         std::fs::write(&path, "\u{feff}\n").unwrap();
-        let st = load_store(&path, true, true);
+        let st = load_store(&path, true, None);
         assert!(!st.blocked && st.themes.is_empty() && bad_copies(&dir).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2467,10 +2555,10 @@ mod tests {
     fn missing_or_blank_file_is_an_empty_store() {
         let dir = temp_dir("missing");
         let path = dir.join("native-themes.json");
-        let s = load_store(&path, true, true);
+        let s = load_store(&path, true, None);
         assert!(s.themes.is_empty() && s.error.is_none() && !s.blocked);
         std::fs::write(&path, "  \n").unwrap();
-        let s = load_store(&path, true, true);
+        let s = load_store(&path, true, None);
         assert!(s.themes.is_empty() && !s.blocked);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2483,7 +2571,7 @@ mod tests {
         let broken = format!("{}\n,,garbage", themes_json(std::slice::from_ref(&a)));
         std::fs::write(&path, &broken).unwrap();
 
-        let mut s = load_store(&path, true, true);
+        let mut s = load_store(&path, true, None);
         assert!(s.blocked && s.themes.is_empty());
         assert!(s.error.as_deref().unwrap_or("").contains(".bad-"), "{:?}", s.error);
         let copies = bad_copies(&dir);
@@ -2516,11 +2604,9 @@ mod tests {
         let dir = temp_dir("overwrite");
         let path = dir.join("native-themes.json");
         std::fs::write(&path, "{not json").unwrap();
-        let mut s = load_store(&path, true, true);
+        let mut s = load_store(&path, true, None);
         assert!(s.blocked);
-        // What `overwrite_bad_store` does.
-        s.blocked = false;
-        s.error = None;
+        assert_eq!(s.allow_overwrite(Some(&path)), Ok(None));
         let b = theme("Sand", 0xfbf6ec, 0xf1e9d8, 0x2b2620, 0xdccfb5, 0xb5571d);
         s.update(Some(&path), |l| op_save(l, &b)).unwrap();
         assert_eq!(parse_themes(&std::fs::read_to_string(&path).unwrap()).unwrap(), vec![b]);
@@ -2534,7 +2620,7 @@ mod tests {
         let path = dir.join("native-themes.json");
         let s = r##"{"themes":[{"name":"Ok","bg":"#fff","surface":"#eee","text":"#111","border":"#ccc","accent":"#06c"},{"name":"Bad","bg":"nope"}]}"##;
         std::fs::write(&path, s).unwrap();
-        let st = load_store(&path, true, true);
+        let st = load_store(&path, true, None);
         assert!(!st.blocked);
         assert_eq!(st.themes.len(), 1);
         assert!(st.error.is_some());
@@ -2543,11 +2629,89 @@ mod tests {
         let dir2 = temp_dir("partial-ro");
         let path2 = dir2.join("native-themes.json");
         std::fs::write(&path2, "[1, 2").unwrap();
-        let st = load_store(&path2, false, true);
+        let st = load_store(&path2, false, None);
         assert!(st.blocked);
         assert!(bad_copies(&dir2).is_empty());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_copied_before_it_is_replaced() {
+        let dir = temp_dir("not-utf8");
+        let path = dir.join("native-themes.json");
+        // "Nền" saved as Windows-1258: not UTF-8.
+        let ansi = b"{\"themes\":[{\"name\":\"N\xea\xccn\"}]}";
+        std::fs::write(&path, ansi).unwrap();
+        let mut s = load_store(&path, true, None);
+        assert!(s.blocked && s.copy.is_some());
+        assert_eq!(std::fs::read(&bad_copies(&dir)[0]).unwrap(), ansi);
+        // Edited since, still broken: the old copy is not a copy of it any more.
+        std::fs::write(&path, "{still not json").unwrap();
+        let copy = s.allow_overwrite(Some(&path)).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "{still not json");
+        assert!(!s.blocked && s.error.is_none());
+        assert_eq!(bad_copies(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_copy_no_overwrite() {
+        let dir = temp_dir("no-copy");
+        // A folder in the file's place can be neither read nor copied, like a locked file.
+        let path = dir.join("native-themes.json");
+        std::fs::create_dir(&path).unwrap();
+        let mut s = load_store(&path, true, None);
+        assert!(s.blocked && s.copy.is_none());
+        assert!(s.allow_overwrite(Some(&path)).is_err());
+        assert!(s.blocked && s.error.is_some());
+        // Once readable but broken, reading it again makes the copy that was missing.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(s.reload(&path, true).is_err());
+        assert!(s.copy.is_some());
+        assert_eq!(s.allow_overwrite(Some(&path)), Ok(None));
+        // Gone: nothing to lose.
+        let mut s = Store { blocked: true, ..Store::default() };
+        assert_eq!(s.allow_overwrite(Some(&dir.join("gone.json"))), Ok(None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repeated_names_in_a_file_get_free_ones() {
+        let a = theme("X", 0x101418, 0x181e24, 0xe8eaed, 0x2c343c, 0x5aa9ff);
+        let mut b = theme("X", 0xffffff, 0xf3f4f6, 0x1f2328, 0xd8dce1, 0x2f6fe4);
+        b.name = "X ".into();
+        let mut c = b.clone();
+        c.name = "X (2)".into();
+        // "X (2)" keeps its name (settings may name it); the second "X" goes round it. The same
+        // theme twice is one theme, not a broken entry.
+        let (l, skipped) = parse_themes_counted(&themes_json(&[a.clone(), b.clone(), c, a.clone()])).unwrap();
+        assert_eq!(names(&l), vec!["X", "X (3)", "X (2)"]);
+        assert_eq!(skipped, 0);
+        assert_eq!(l[0], a);
+        assert_eq!(l[1].colors(), b.colors());
+    }
+
+    #[test]
+    fn contrast_mode_stays_out_of_an_edited_theme() {
+        for p in PRESETS.iter() {
+            let hc = high_contrast(*p);
+            assert_eq!(CustomTheme::from_palette("T", &without_contrast(&hc)), CustomTheme::from_palette("T", p), "{}", p.id);
+            assert_eq!(ThemeEditor::new(&hc).theme.text, to_hex(p.fg), "{}", p.id);
+        }
+        // With the user's own background and accent.
+        let own = customize(PRESETS[0], Some([0x20, 0x30, 0x40]), Some([0xff, 0x88, 0x00]));
+        assert_eq!(CustomTheme::from_palette("T", &without_contrast(&high_contrast(own))), CustomTheme::from_palette("T", &own));
+        // A saved theme is edited as saved, whatever the palette on screen has on top. (The list of
+        // saved themes is shared by the tests: a name of its own, removed again.)
+        let t = theme("contrast-test", 0x101418, 0x181e24, 0xe8eaed, 0x2c343c, 0x5aa9ff);
+        with_custom(|l| l.push(t.clone()));
+        let e = ThemeEditor::new(&high_contrast(customize(palette_of(&t), None, Some([1, 2, 3]))));
+        with_custom(|l| l.retain(|x| x.name != t.name));
+        assert_eq!(e.theme, t);
+        assert!(!e.unsaved());
+        assert_eq!(e.editing.as_deref(), Some("contrast-test"));
     }
 
     #[test]
@@ -2564,7 +2728,7 @@ mod tests {
         let a = theme("A", 0x101418, 0x181e24, 0xe8eaed, 0x2c343c, 0x5aa9ff);
         let b = theme("B", 0xffffff, 0xf3f4f6, 0x1f2328, 0xd8dce1, 0x2f6fe4);
         std::fs::write(&path, themes_json(std::slice::from_ref(&a))).unwrap();
-        let mut s = Store { themes: vec![b.clone()], error: None, blocked: false };
+        let mut s = Store { themes: vec![b.clone()], ..Store::default() };
         assert_eq!(s.reload(&path, true).unwrap(), 1);
         assert_eq!(s.themes, vec![a.clone(), b.clone()]);
         assert_eq!(parse_themes(&std::fs::read_to_string(&path).unwrap()).unwrap(), vec![a, b]);
@@ -2593,6 +2757,11 @@ mod tests {
         assert_eq!(unique_name(" X ", &[]), "X");
         assert_eq!(unique_name("X", &["X"]), "X (2)");
         assert_eq!(unique_name("X", &["X", "X (2)"]), "X (3)");
+        // Cut right after a space: "N " would be trimmed to the taken "N" on saving.
+        let n39 = "b".repeat(39);
+        let copy = unique_name(&format!("{n39} (copy)"), &[n39.as_str()]);
+        assert_eq!(copy, format!("{} (2)", "b".repeat(34)));
+        assert_eq!(unique_name(&format!("{} {}", "c".repeat(33), "d".repeat(9)), &[format!("{} dddddd", "c".repeat(33)).as_str()]), format!("{} (2)", "c".repeat(33)));
         let long = "a".repeat(50);
         let n = unique_name(&long, &[]);
         assert_eq!(n.chars().count(), 40);

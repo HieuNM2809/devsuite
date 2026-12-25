@@ -347,6 +347,35 @@ fn default_limit() -> usize {
     2000
 }
 
+/// The history to show from the first `git log`: its output, or what a retry gives when it failed.
+/// One ref to a missing object (an interrupted fetch, a synced .git) fails the whole log although
+/// HEAD is fine, so that one is tried alone (`Retry::HeadOnly`); on an unborn branch git refuses
+/// HEAD, but the other branches may have a history (`Retry::NoHead`). The second value is git's
+/// message when part of the history is missing. Err when there is nothing to show at all.
+fn log_or_retry(first: Result<String, String>, all: bool, unborn: bool, retry: impl FnOnce(Retry) -> Result<String, String>) -> Result<(String, Option<String>), String> {
+    let e = match first {
+        Ok(out) => return Ok((out, None)),
+        Err(e) => e,
+    };
+    match (unborn, all) {
+        // No commit yet: an empty history is right.
+        (true, false) => Ok((String::new(), None)),
+        // Not an error: the first commit can still be made here.
+        (true, true) => Ok(match retry(Retry::NoHead) {
+            Ok(out) => (out, None),
+            Err(e) => (String::new(), Some(e)),
+        }),
+        (false, true) => retry(Retry::HeadOnly).map(|out| (out, Some(e))),
+        (false, false) => Err(e),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Retry {
+    HeadOnly,
+    NoHead,
+}
+
 async fn snapshot(Json(r): Json<SnapReq>) -> Response {
     blocking(move || {
         let repo = r.repo.as_str();
@@ -354,40 +383,38 @@ async fn snapshot(Json(r): Json<SnapReq>) -> Response {
         let limit = r.limit.clamp(1, MAX_ROWS);
         log_args.push((limit + 1).to_string());
         log_args.push(LOG_FORMAT.into());
-        if r.all {
-            log_args.extend(s(&["--branches", "--remotes", "--tags"]));
-        }
-        // Without HEAD, for a branch that has no commit yet (see below).
-        let mut unborn_args = log_args.clone();
-        unborn_args.push("--".into());
-        log_args.extend(s(&["HEAD", "--"]));
+        let log_of = |revs: &[&str]| {
+            let mut a = log_args.clone();
+            a.extend(s(revs));
+            a.push("--".into());
+            git_ok(repo, a)
+        };
+        let first: &[&str] = if r.all { &["--branches", "--remotes", "--tags", "HEAD"] } else { &["HEAD"] };
         let (st, refs, stash, remotes, log) = std::thread::scope(|sc| {
             let st = sc.spawn(|| git_ok(repo, s(&["status", "--porcelain=v2", "--branch", "-z", "-uall"])));
             let refs = sc.spawn(|| {
-                git_any(
-                    repo,
-                    s(&[
-                        "for-each-ref",
-                        "--format=%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)%1f%(HEAD)%1f%(*objectname)",
-                        "refs/heads",
-                        "refs/remotes",
-                        "refs/tags",
-                    ]),
-                )
-                .1
+                let list = |peeled: &str| {
+                    let format = format!("--format=%(refname)%1f%(objectname)%1f%(upstream:short)%1f%(upstream:track)%1f%(HEAD)%1f{peeled}");
+                    git_ok(repo, s(&["for-each-ref", &format, "refs/heads", "refs/remotes", "refs/tags"]))
+                };
+                // Peeling tags opens every ref's object: one that is missing fails the whole
+                // list, so the refs are then listed without it.
+                list("%(*objectname)").or_else(|_| list("")).unwrap_or_default()
             });
             let stash = sc.spawn(|| git_any(repo, s(&["stash", "list", "--format=%gd%x1f%H%x1f%s%x1f%ct"])).1);
             let remotes = sc.spawn(|| git_any(repo, s(&["remote", "-v"])).1);
-            let log = sc.spawn(|| git_any(repo, log_args));
+            let log = sc.spawn(|| log_of(first));
             (st.join().unwrap(), refs.join().unwrap(), stash.join().unwrap(), remotes.join().unwrap(), log.join().unwrap())
         });
         let status = parse_status(&st?);
         let refs = parse_refs(&refs, &stash, &remotes);
-        // On an unborn branch (`switch --orphan`, a fetch into a new repository) git refuses
-        // HEAD, but the other branches still have a history to show.
+        // `switch --orphan`, a fetch into a new repository.
         let unborn = status.oid.as_deref() == Some("(initial)");
-        let log = if log.0 != 0 && r.all && unborn { git_any(repo, unborn_args) } else { log };
-        let mut commits = if log.0 == 0 { parse_log(&log.1) } else { Vec::new() };
+        let (log, log_error) = log_or_retry(log, r.all, unborn, |how| match how {
+            Retry::HeadOnly => log_of(&["HEAD"]),
+            Retry::NoHead => log_of(&["--branches", "--remotes", "--tags"]),
+        })?;
+        let mut commits = parse_log(&log);
         let more = commits.len() > limit;
         commits.truncate(limit);
         let count = commits.len();
@@ -407,7 +434,7 @@ async fn snapshot(Json(r): Json<SnapReq>) -> Response {
         }
         rows.extend(commits);
         let lanes = layout_graph(&mut rows);
-        Ok(json!({ "status": status, "refs": refs, "rows": rows, "lanes": lanes, "count": count, "more": more }))
+        Ok(json!({ "status": status, "refs": refs, "rows": rows, "lanes": lanes, "count": count, "more": more, "logError": log_error }))
     })
     .await
 }
@@ -470,10 +497,10 @@ async fn commit(Json(r): Json<CommitReq>) -> Response {
         let msg = f[7].trim();
         let (subject, body) = msg.split_once('\n').map(|(a, b)| (a, b.trim())).unwrap_or((msg, ""));
         let base = parents.first().cloned();
-        let (mut files, extra) = std::thread::scope(|sc| {
+        let (files, extra) = std::thread::scope(|sc| {
             let main = sc.spawn(|| match &base {
-                Some(b) => git_any(repo, vec!["diff".into(), "--name-status".into(), "-M".into(), "-z".into(), b.clone(), r.sha.clone(), "--".into()]).1,
-                None => git_any(repo, vec!["diff-tree".into(), "--no-commit-id".into(), "--root".into(), "-r".into(), "--name-status".into(), "-M".into(), "-z".into(), r.sha.clone()]).1,
+                Some(b) => git_ok(repo, vec!["diff".into(), "--name-status".into(), "-M".into(), "-z".into(), b.clone(), r.sha.clone(), "--".into()]),
+                None => git_ok(repo, vec!["diff-tree".into(), "--no-commit-id".into(), "--root".into(), "-r".into(), "--name-status".into(), "-M".into(), "-z".into(), r.sha.clone()]),
             });
             // A stash keeps untracked files in its third parent.
             let extra = sc.spawn(|| match (r.stash, parents.get(2)) {
@@ -486,8 +513,10 @@ async fn commit(Json(r): Json<CommitReq>) -> Response {
                 }
                 _ => Vec::new(),
             });
-            (parse_name_status(&main.join().unwrap()), extra.join().unwrap())
+            (main.join().unwrap(), extra.join().unwrap())
         });
+        // A failed diff is an error, never a commit without files.
+        let mut files = parse_name_status(&files?);
         files.extend(extra);
         Ok(json!({
             "sha": f[0], "parents": parents, "author": f[2], "email": f[3], "time": f[4].parse::<i64>().unwrap_or(0),
@@ -961,11 +990,12 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
             let ns = sc.spawn(|| git_ok(repo, diff(&["--name-status", "-z"])));
             let num = sc.spawn(|| git_ok(repo, diff(&["--numstat", "-z"])));
             let patch = sc.spawn(|| git_ok(repo, diff(&["-U0"])));
-            let log = sc.spawn(|| if log_range.is_empty() { String::new() } else { git_any(repo, vec!["log".into(), LOG_FORMAT.into(), log_range.clone(), "--".into()]).1 });
+            let log = sc.spawn(|| if log_range.is_empty() { Ok(String::new()) } else { git_ok(repo, vec!["log".into(), LOG_FORMAT.into(), log_range.clone(), "--".into()]) });
             (ns.join().unwrap(), num.join().unwrap(), patch.join().unwrap(), log.join().unwrap())
         });
-        // A failed or oversized diff is an error, never a review with nothing to report.
-        let (ns, num, patch) = (ns?, num?, patch?);
+        // A failed or oversized diff is an error, never a review with nothing to report; nor is a
+        // failed log one without commits.
+        let (ns, num, patch, log) = (ns?, num?, patch?, log?);
         // numstat -z: "add\tdel\tpath\0", renames: "add\tdel\t\0old\0new\0"
         let mut stats: HashMap<String, (u32, u32, bool)> = HashMap::new();
         let t: Vec<&str> = num.split('\0').collect();
@@ -1099,6 +1129,31 @@ mod tests {
         assert_eq!(rows[1].g.idx, 1);
         assert_eq!(rows[2].g.idx, 0);
         assert_eq!(rows[3].g.idx, 0);
+    }
+
+    #[test]
+    fn a_failed_log_is_never_an_empty_history() {
+        let ok = |x: &str| Ok::<_, String>(x.to_string());
+        let bad = |x: &str| Err::<String, _>(x.to_string());
+        let none = |_: Retry| -> Result<String, String> { panic!("no retry expected") };
+        assert_eq!(log_or_retry(ok("log"), true, false, none), Ok(("log".into(), None)));
+        // One bad ref: HEAD's history, and what went wrong.
+        let r = log_or_retry(bad("fatal: bad object origin/x"), true, false, |how| {
+            assert_eq!(how, Retry::HeadOnly);
+            ok("head")
+        });
+        assert_eq!(r, Ok(("head".into(), Some("fatal: bad object origin/x".into()))));
+        // HEAD's own history cannot be read: an error.
+        assert_eq!(log_or_retry(bad("a"), true, false, |_| bad("b")), Err("b".into()));
+        assert_eq!(log_or_retry(bad("a"), false, false, none), Err("a".into()));
+        // No commit yet: empty is right, and the other branches still show.
+        assert_eq!(log_or_retry(bad("a"), false, true, none), Ok((String::new(), None)));
+        let r = log_or_retry(bad("a"), true, true, |how| {
+            assert_eq!(how, Retry::NoHead);
+            ok("others")
+        });
+        assert_eq!(r, Ok(("others".into(), None)));
+        assert_eq!(log_or_retry(bad("a"), true, true, |_| bad("b")), Ok((String::new(), Some("b".into()))));
     }
 
     #[test]

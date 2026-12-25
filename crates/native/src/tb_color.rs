@@ -318,6 +318,21 @@ pub fn nearest_name(c: Rgba) -> &'static str {
     best.0
 }
 
+/// The CSS names that hold what is being typed (those that start with it first), at most `max`.
+/// Nothing under two letters, for anything but letters, or when only the full name is left.
+pub fn name_matches(typed: &str, max: usize) -> Vec<(&'static str, Rgba)> {
+    let q: String = typed.trim().to_ascii_lowercase();
+    if q.len() < 2 || !q.chars().all(|c| c.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let mut v: Vec<_> = NAMES.iter().filter(|n| n.0.starts_with(&q)).collect();
+    v.extend(NAMES.iter().filter(|n| !n.0.starts_with(&q) && n.0.contains(&q)));
+    if v.len() == 1 && v[0].0 == q {
+        return Vec::new();
+    }
+    v.into_iter().take(max).map(|n| (n.0, from_hex24(n.1))).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Unit {
     None,
@@ -556,6 +571,16 @@ pub fn contrast(fg: Rgba, bg: Rgba) -> f64 {
     let fg = fg.over(bg);
     let (a, b) = (luminance(fg), luminance(bg));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Whether white text reads better than black on `c` (a see-through `c` sits on white for both).
+pub fn white_reads_better(c: Rgba) -> bool {
+    contrast(WHITE, c) >= contrast(BLACK, c)
+}
+
+/// A contrast ratio for display, cut to two decimals: 4.497 rounded to "4.5" beside a failed 4.5:1.
+pub fn ratio_str(x: f64) -> String {
+    num((x * 100.0 + 1e-6).floor() / 100.0, 2)
 }
 
 /// APCA lightness contrast (Lc, APCA-W3 0.0.98G-4g, the candidate for WCAG 3) of text `fg` on
@@ -1303,6 +1328,12 @@ pub struct State {
     hsva: Hsva,
     input: String,
     input_bad: bool,
+    /// The CSS names offered under the input box and the highlighted one (empty: closed).
+    names: Vec<(&'static str, Rgba)>,
+    name_sel: usize,
+    /// Bring the export card / the import box into view (they open from elsewhere on the page).
+    show_export: bool,
+    show_import: bool,
     fg: Rgba,
     bg: Rgba,
     fg_text: String,
@@ -1314,8 +1345,8 @@ pub struct State {
     swatches: Vec<Rgba>,
     /// The saved colours before the last delete or "clear all", for "Hoàn tác".
     swatch_undo: Option<Vec<Rgba>>,
-    /// The last deleted palette and where it was, for "Hoàn tác".
-    pal_undo: Option<(usize, NamedPalette)>,
+    /// The last deleted palette, or colour taken out of one, for "Hoàn tác".
+    pal_undo: Option<PalUndo>,
     /// The palette being renamed: its index, the text typed, and whether the box still has to be
     /// given the focus.
     pal_rename: Option<(usize, String, bool)>,
@@ -1389,6 +1420,32 @@ fn reinsert_palette(list: &mut Vec<NamedPalette>, at: usize, pal: NamedPalette) 
     at
 }
 
+/// The last thing taken out of the saved palettes.
+#[derive(Clone, Debug, PartialEq)]
+enum PalUndo {
+    /// A palette and where it was.
+    Palette(usize, NamedPalette),
+    /// A colour of palette `.0` that was at place `.1`.
+    Colour(usize, usize, String),
+}
+
+impl PalUndo {
+    /// The same after a new palette was put first in the list.
+    fn after_new_first(self) -> Self {
+        match self {
+            PalUndo::Palette(i, pal) => PalUndo::Palette(i + 1, pal),
+            PalUndo::Colour(i, k, c) => PalUndo::Colour(i + 1, k, c),
+        }
+    }
+    /// False when there is no room to put it back.
+    fn fits(&self, list: &[NamedPalette]) -> bool {
+        match self {
+            PalUndo::Palette(..) => list.len() < MAX_PALETTES,
+            PalUndo::Colour(i, ..) => list.get(*i).is_some_and(|p| p.colors.len() < MAX_SWATCHES),
+        }
+    }
+}
+
 /// A destructive action waiting for a yes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Confirm {
@@ -1420,8 +1477,12 @@ impl Default for State {
         let grad_hex = grad_stops.first().map(|s| fmt_hex(s.color)).unwrap_or_default();
         State {
             hsva: Hsva::from_rgba(color, None),
-            input: fmt_hex(color),
+            input: shot_input().unwrap_or_else(|| fmt_hex(color)),
             input_bad: false,
+            names: Vec::new(),
+            name_sel: 0,
+            show_export: false,
+            show_import: false,
             fg: color,
             bg,
             fg_text: fmt_hex(color),
@@ -1442,7 +1503,7 @@ impl Default for State {
             export_fmt: saved.export_fmt.unwrap_or_default(),
             export_name: saved.export_name.unwrap_or_else(|| "primary".into()),
             pal_name: String::new(),
-            confirm: None,
+            confirm: shot_show("confirm").then_some(Confirm::ClearSwatches),
             cvd_src: ExportSrc::Scale,
             grad_kind,
             grad_angle,
@@ -1453,8 +1514,8 @@ impl Default for State {
             grad_hex_edit: false,
             grad_tex: None,
             cvd_cache: None,
-            import_open: false,
-            import_text: String::new(),
+            import_open: shot_show("import"),
+            import_text: if shot_show("import") { "--primary: #1e90ff;\n--accent: rgb(255 99 71);\n--dark: hsl(210 40% 20%);".into() } else { String::new() },
             import_cache: None,
         }
     }
@@ -1719,6 +1780,17 @@ fn shot_scroll() -> Option<f32> {
     std::env::var("DEVSUITE_NATIVE_COLOR_SCROLL").ok()?.parse().ok()
 }
 
+/// Screenshot runs only: the text in the input box (DEVSUITE_NATIVE_COLOR_INPUT=blue).
+fn shot_input() -> Option<String> {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT")?;
+    std::env::var("DEVSUITE_NATIVE_COLOR_INPUT").ok()
+}
+
+/// Screenshot runs only: DEVSUITE_NATIVE_COLOR_SHOW=import,confirm opens these.
+fn shot_show(what: &str) -> bool {
+    std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() && std::env::var("DEVSUITE_NATIVE_COLOR_SHOW").is_ok_and(|v| v.split(',').any(|x| x == what))
+}
+
 fn small(text: &str, p: &Palette) -> RichText {
     RichText::new(text).size(11.5).color(p.fg2)
 }
@@ -1778,18 +1850,40 @@ impl State {
         }
     }
 
-    /// Puts the last deleted palette back. False when there is none or the list is full.
+    /// Puts the last deleted palette or palette colour back. False when there is none or no room.
     fn undo_palette(&mut self) -> bool {
-        if self.palettes.len() >= MAX_PALETTES {
+        if !self.pal_undo.as_ref().is_some_and(|u| u.fits(&self.palettes)) {
             return false;
         }
-        let Some((at, pal)) = self.pal_undo.take() else { return false };
-        self.commit_rename();
-        let at = reinsert_palette(&mut self.palettes, at, pal);
-        self.export_src = shift_for_insert(self.export_src, at);
-        self.cvd_src = shift_for_insert(self.cvd_src, at);
+        match self.pal_undo.take() {
+            Some(PalUndo::Palette(at, pal)) => {
+                self.commit_rename();
+                let at = reinsert_palette(&mut self.palettes, at, pal);
+                self.export_src = shift_for_insert(self.export_src, at);
+                self.cvd_src = shift_for_insert(self.cvd_src, at);
+            }
+            Some(PalUndo::Colour(i, k, c)) => {
+                let colors = &mut self.palettes[i].colors;
+                colors.insert(k.min(colors.len()), c);
+            }
+            None => return false,
+        }
         self.touch();
         true
+    }
+
+    /// Saves `colors` as the first palette, named as typed or by its number; its name.
+    fn save_palette(&mut self, colors: Vec<String>) -> String {
+        let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().chars().take(80).collect() };
+        self.commit_rename();
+        self.palettes.insert(0, NamedPalette { name: name.clone(), colors });
+        for src in [&mut self.export_src, &mut self.cvd_src] {
+            *src = shift_for_insert(*src, 0);
+        }
+        self.pal_undo = self.pal_undo.take().map(PalUndo::after_new_first);
+        self.pal_name.clear();
+        self.touch();
+        name
     }
 
     fn save_now(&mut self, wait: bool) {
@@ -1855,49 +1949,62 @@ impl State {
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p);
         ui.spacing_mut().item_spacing.y = gap;
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(y) = shot_scroll() {
-            area = area.vertical_scroll_offset(y);
-        }
-        area.show(ui, |ui| {
-            egui::Frame::new().inner_margin(12).show(ui, |ui| {
-                // Rows as tall as the 30 px controls: the first label of a row sat above the
-                // middle of the boxes after it, and the drop-downs were shorter than the buttons.
-                ui.spacing_mut().interact_size.y = 30.0;
-                let w = ui.available_width();
-                if w >= 760.0 {
-                    let left = 300.0;
-                    ui.horizontal_top(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(left);
-                            card(ui, p, t("Bộ chọn màu"), |ui| self.picker(ui, p));
-                            card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
-                            card(ui, p, t("Bảng màu đã lưu"), |ui| self.palettes_ui(ui, p));
-                        });
-                        ui.add_space(12.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(w - left - 12.0 - ui.spacing().item_spacing.x);
-                            card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
-                            card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
-                            card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
-                            card(ui, p, t("Mô phỏng mù màu"), |ui| self.cvd_ui(ui, p));
-                            card(ui, p, t("Dải chuyển màu (gradient)"), |ui| self.gradient_ui(ui, p));
-                            card(ui, p, t("Xuất CSS / Tailwind"), |ui| self.export_ui(ui, p));
-                        });
+        let area = |id: &str| {
+            let a = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]);
+            match shot_scroll() {
+                Some(y) if id != "tb-color-side" => a.vertical_scroll_offset(y),
+                _ => a,
+            }
+        };
+        let full = ui.available_rect_before_wrap();
+        if full.width() >= 784.0 {
+            // Two columns that scroll on their own: the picker stays in sight while the contrast,
+            // the gradient or the exported code further down is watched.
+            let (side, main) = full.split_left_right_at_x(full.left() + 318.0);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
+                area("tb-color-side").show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 6, top: 12, bottom: 0 }).show(ui, |ui| {
+                        // Rows as tall as the 30 px controls: the first label of a row sat above
+                        // the middle of the boxes after it.
+                        ui.spacing_mut().interact_size.y = 30.0;
+                        card(ui, p, t("Bộ chọn màu"), |ui| self.picker(ui, p));
+                        card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
+                        card(ui, p, t("Bảng màu đã lưu"), |ui| self.palettes_ui(ui, p));
                     });
-                } else {
+                });
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
+                area("tb-color-main").show(ui, |ui| {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 6, right: 12, top: 12, bottom: 0 }).show(ui, |ui| {
+                        ui.spacing_mut().interact_size.y = 30.0;
+                        self.main_cards(ui, p);
+                    });
+                });
+            });
+        } else {
+            area("tb-color-all").show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 12, bottom: 0 }).show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 30.0;
                     card(ui, p, t("Bộ chọn màu"), |ui| self.picker(ui, p));
-                    card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
-                    card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
-                    card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
-                    card(ui, p, t("Mô phỏng mù màu"), |ui| self.cvd_ui(ui, p));
-                    card(ui, p, t("Dải chuyển màu (gradient)"), |ui| self.gradient_ui(ui, p));
-                    card(ui, p, t("Xuất CSS / Tailwind"), |ui| self.export_ui(ui, p));
+                    self.main_cards(ui, p);
                     card(ui, p, t("Màu đã lưu"), |ui| self.saved_ui(ui, p));
                     card(ui, p, t("Bảng màu đã lưu"), |ui| self.palettes_ui(ui, p));
-                }
+                });
             });
-        });
+        }
+    }
+
+    /// The cards that work on the picked colour, in one column.
+    fn main_cards(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        card(ui, p, t("Định dạng"), |ui| self.formats(ui, p));
+        card(ui, p, t("Độ tương phản WCAG"), |ui| self.contrast_ui(ui, p));
+        card(ui, p, t("Bảng màu"), |ui| self.palette_ui(ui, p));
+        card(ui, p, t("Mô phỏng mù màu"), |ui| self.cvd_ui(ui, p));
+        card(ui, p, t("Dải chuyển màu (gradient)"), |ui| self.gradient_ui(ui, p));
+        if std::mem::take(&mut self.show_export) {
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
+        card(ui, p, t("Xuất CSS / Tailwind"), |ui| self.export_ui(ui, p));
     }
 
     /// Outside text boxes: Ctrl+V takes a pasted colour (several colours open the import box),
@@ -1927,6 +2034,7 @@ impl State {
                     n => {
                         self.import_text = s;
                         self.import_open = true;
+                        self.show_import = true;
                         kit::toast(ctx, kit::Kind::Info, tf(format!("Tìm thấy {n} màu — xem ở thẻ Bảng màu đã lưu")));
                     }
                 }
@@ -1951,13 +2059,64 @@ impl State {
                 if self.undo_palette() {
                     kit::toast(ctx, kit::Kind::Ok, t("Đã khôi phục bảng màu"));
                 } else {
-                    kit::toast(ctx, kit::Kind::Info, t("Đã đủ 32 bảng màu; hãy xoá bớt"));
+                    let colour = matches!(self.pal_undo, Some(PalUndo::Colour(..)));
+                    kit::toast(ctx, kit::Kind::Info, if colour { t("Bảng đã đủ 64 màu") } else { t("Đã đủ 32 bảng màu; hãy xoá bớt") });
                 }
             } else {
                 self.undo_swatches();
                 kit::toast(ctx, kit::Kind::Ok, t("Đã khôi phục màu đã lưu"));
             }
         }
+    }
+
+    /// Up / Down / Enter while CSS names are offered, taken before the text box sees them.
+    fn name_keys(&mut self, ctx: &egui::Context) -> Option<Rgba> {
+        if self.names.is_empty() {
+            return None;
+        }
+        use egui::{Key, Modifiers};
+        let (up, down, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowUp), i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::Enter)));
+        let n = self.names.len();
+        if down {
+            self.name_sel = (self.name_sel + 1) % n;
+        }
+        if up {
+            self.name_sel = (self.name_sel + n - 1) % n;
+        }
+        if enter { self.names.get(self.name_sel).map(|x| x.1) } else { None }
+    }
+
+    /// The CSS names matching the typed text, listed under the input box; the one pressed.
+    fn names_list(&mut self, ui: &egui::Ui, p: &Palette, field: &egui::Response) -> Option<Rgba> {
+        let now = if field.has_focus() || shot_input().is_some() { name_matches(&self.input, 8) } else { Vec::new() };
+        if now != self.names {
+            self.name_sel = 0;
+            self.names = now;
+        }
+        if self.names.is_empty() {
+            return None;
+        }
+        let mut hit = None;
+        egui::Area::new(egui::Id::NULL.with("tb-color-names")).order(egui::Order::Foreground).fixed_pos(field.rect.left_bottom() + vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(4).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (i, (name, c)) in self.names.iter().enumerate() {
+                    let (row, resp) = ui.allocate_exact_size(vec2(field.rect.width().max(230.0) - 10.0, 28.0), Sense::click());
+                    if i == self.name_sel || resp.hovered() {
+                        ui.painter().rect_filled(row, 5.0, p.bg3);
+                    }
+                    let sw = Rect::from_center_size(pos2(row.left() + 16.0, row.center().y), Vec2::splat(18.0));
+                    ui.painter().rect(sw, 4.0, c32(*c), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                    ui.painter().text(pos2(row.left() + 34.0, row.center().y), egui::Align2::LEFT_CENTER, *name, egui::FontId::proportional(13.0), p.fg);
+                    ui.painter().text(pos2(row.right() - 8.0, row.center().y), egui::Align2::RIGHT_CENTER, fmt_hex(*c), egui::FontId::monospace(11.5), p.fg2);
+                    // On the press: it takes the focus from the box, which closes this list.
+                    if resp.is_pointer_button_down_on() {
+                        hit = Some(*c);
+                    }
+                }
+            });
+        });
+        hit
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -1972,7 +2131,10 @@ impl State {
                 // bar stays one row.
                 let narrow = ui.available_width() < 745.0;
                 swatch(ui, p, cur, 30.0).on_hover_text(fmt_hex(cur));
-                let w = if narrow { (ui.available_width() - 404.0).clamp(120.0, 260.0) } else { 260.0 };
+                // Beside another tool even that takes two rows: icons only (the tooltips say what).
+                let tiny = ui.available_width() < 480.0;
+                let w = if tiny { (ui.available_width() - 215.0).clamp(110.0, 260.0) } else if narrow { (ui.available_width() - 404.0).clamp(120.0, 260.0) } else { 260.0 };
+                let mut named = self.name_keys(&ctx);
                 let r = field(ui, &mut self.input, w, t("#hex, rgb(), hsl(), oklch(), tên màu…"), self.input_bad);
                 if r.changed() {
                     if self.input.trim().is_empty() {
@@ -1983,10 +2145,15 @@ impl State {
                         // Keep what the user typed while they type.
                         self.input = text;
                     } else {
-                        self.input_bad = true;
+                        // The start of a colour name is not an error yet: the names are offered.
+                        self.input_bad = name_matches(&self.input, 1).is_empty();
                     }
                 }
-                if r.lost_focus() && !self.input_bad {
+                named = named.or(self.names_list(ui, p, &r));
+                if let Some(c) = named {
+                    self.set_color(c);
+                    self.names.clear();
+                } else if r.lost_focus() && !self.input_bad {
                     self.input = fmt_hex(self.color());
                 }
                 if self.input_bad {
@@ -1998,7 +2165,7 @@ impl State {
                 // column at the right edge. A disabled button only shows its disabled tooltip: the
                 // reason goes there.
                 let hold = ui
-                    .add_enabled(can_pick, |ui: &mut egui::Ui| kit::btn(ui, p, "color", t("Giữ để hút màu")))
+                    .add_enabled(can_pick, |ui: &mut egui::Ui| kit::btn(ui, p, "color", if tiny { "" } else { t("Giữ để hút màu") }))
                     .on_hover_text(t("Giữ chuột trên nút này, kéo con trỏ tới điểm cần lấy trên màn hình rồi thả"))
                     .on_disabled_hover_text(t("Chỉ có trên Windows"));
                 if hold.is_pointer_button_down_on() {
@@ -2009,12 +2176,14 @@ impl State {
                 } else if self.dropper.as_ref().is_some_and(|d| d.hold) {
                     self.finish_dropper(&ctx);
                 }
-                let timed = ui.add_enabled(can_pick, |ui: &mut egui::Ui| kit::btn(ui, p, "timer", if narrow { "3s" } else { t("Hút sau 3 giây") }));
+                let timed = ui.add_enabled(can_pick, |ui: &mut egui::Ui| kit::btn(ui, p, "timer", if tiny { "" } else if narrow { "3s" } else { t("Hút sau 3 giây") }));
                 if timed.on_hover_text(t("Đếm ngược 3 giây rồi lấy màu của điểm ảnh dưới con trỏ (Esc để huỷ)")).on_disabled_hover_text(t("Chỉ có trên Windows")).clicked() && self.dropper.is_none() {
                     self.dropper = Some(Dropper::start(&ctx, false));
                 }
-                if kit::btn(ui, p, "plus", t("Lưu màu")).on_hover_text(t("Thêm màu đang chọn vào Màu đã lưu (Ctrl+Shift+S)")).clicked() {
+                if kit::btn(ui, p, "plus", if tiny { "" } else { t("Lưu màu") }).on_hover_text(t("Thêm màu đang chọn vào Màu đã lưu (Ctrl+Shift+S)")).clicked() {
                     self.save_swatch(cur);
+                    // In one column the saved colours are far below: say it worked.
+                    kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu màu {}", fmt_hex(cur))));
                 }
                 crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t("Phím tắt (ngoài ô nhập)\nCtrl+V  dán màu; nhiều màu thì mở ô Nhập từ văn bản\nCtrl+Shift+C  sao chép mã hex\nCtrl+Shift+S  lưu màu đang chọn\nCtrl+Z  hoàn tác lần xoá màu / bảng màu\nPhím mũi tên  chỉnh ô màu / thanh đang chọn (Shift: bước lớn)\nEsc  huỷ hút màu"));
                 if let Some(d) = &self.dropper {
@@ -2074,7 +2243,7 @@ impl State {
                     None => tf(format!("gần giống {}", nearest_name(c))),
                 };
                 ui.label(small(&name, p));
-                let readable = if contrast(c, WHITE) >= contrast(c, BLACK) { t("Chữ trắng dễ đọc hơn") } else { t("Chữ đen dễ đọc hơn") };
+                let readable = if white_reads_better(c) { t("Chữ trắng dễ đọc hơn") } else { t("Chữ đen dễ đọc hơn") };
                 ui.label(small(readable, p));
             });
         });
@@ -2084,7 +2253,7 @@ impl State {
         let mut typed = false;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let w = ((ui.available_width() - 18.0) / 4.0).clamp(40.0, 90.0);
+            let w = ((ui.available_width() - 18.0) / 4.0).max(40.0);
             let cells: [(&str, &str, &mut f64, f64); 4] =
                 [("H", t("Sắc độ (hue)"), &mut v.h, 1.0), ("S", t("Độ bão hoà"), &mut v.s, 100.0), ("V", t("Độ sáng"), &mut v.v, 100.0), ("A", t("Độ trong suốt (alpha)"), &mut v.a, 100.0)];
             for (letter, tip, value, k) in cells {
@@ -2127,10 +2296,9 @@ impl State {
         // Code for app platforms (alpha first on Android and Flutter / Compose).
         rows.push(("Android", fmt_android(c)));
         rows.push(("Flutter", fmt_flutter(c)));
-        rows.push(("SwiftUI", fmt_swiftui(c)));
         rows.push(("GLSL", fmt_glsl(c)));
-        // Two columns in a wide window: the copy button was a whole screen away from its value.
-        if ui.available_width() >= 940.0 {
+        // Two columns when the longest of these fits half the card.
+        if ui.available_width() >= 700.0 {
             let half = rows.len().div_ceil(2);
             let (left, right) = rows.split_at(half);
             ui.columns(2, |cols| {
@@ -2140,14 +2308,17 @@ impl State {
         } else {
             Self::format_rows(ui, p, &rows);
         }
+        // Twice as long as the others: a row of its own.
+        Self::format_rows(ui, p, &[("SwiftUI", fmt_swiftui(c))]);
     }
 
     fn format_rows(ui: &mut egui::Ui, p: &Palette, rows: &[(&str, String)]) {
-        // The copy button stays near its value: across a wide card it was a screen away.
-        ui.set_max_width(ui.available_width().min(560.0));
+        // The copy button stays near its value: across a wide card it was a screen away. Each row
+        // gets the width itself: the card's minimum width overrules set_max_width.
+        let w = ui.available_width().min(if rows.len() == 1 { 560.0 } else { 440.0 });
         for (label, value) in rows {
             let label = *label;
-            ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(w, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_height(30.0);
                 let lresp = cell(ui, 64.0, label, egui::FontId::new(11.5, crate::theme::semibold()), p.fg3);
                 match label {
@@ -2178,7 +2349,8 @@ impl State {
     fn contrast_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let cur = self.color();
         if self.fg_link && self.fg.to_u8() != cur.to_u8() {
-            self.fg = cur;
+            // The 8-bit colour its hex says, so the ratio is the ratio of that code.
+            self.fg = cur.quantized();
             self.fg_text = fmt_hex(cur);
             self.fg_bad = false;
         }
@@ -2248,7 +2420,7 @@ impl State {
 
         let ratio = contrast(fg, bg);
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{} : 1", num(ratio, 2))).family(crate::theme::bold()).size(22.0).color(p.fg));
+            ui.label(RichText::new(format!("{} : 1", ratio_str(ratio))).family(crate::theme::bold()).size(22.0).color(p.fg));
             ui.add_space(8.0);
             for (label, need) in [(t("AA thường"), 4.5), (t("AA lớn"), 3.0), (t("AAA thường"), 7.0), (t("AAA lớn"), 4.5)] {
                 pass_pill(ui, p, ratio >= need, label)
@@ -2299,7 +2471,7 @@ impl State {
                     apply = Some(s);
                 }
                 ui.label(RichText::new(fmt_hex(s)).monospace().color(p.fg));
-                cell(ui, 50.0, &format!("{} : 1", num(contrast(s, bg), 2)), egui::FontId::proportional(11.5), p.fg2);
+                cell(ui, 50.0, &format!("{} : 1", ratio_str(contrast(s, bg))), egui::FontId::proportional(11.5), p.fg2);
                 if kit::btn(ui, p, "check", t("Dùng")).clicked() {
                     apply = Some(s);
                 }
@@ -2344,6 +2516,8 @@ impl State {
             Self::palette_row(ui, p, label, colors, &mut pick);
         }
         if ui.available_width() >= 520.0 {
+            // As far from the scale as the pairs are from each other.
+            ui.add_space(ui.spacing().item_spacing.y);
             for pair in rest.chunks(2) {
                 ui.columns(2, |cols| {
                     for (col, (label, colors)) in cols.iter_mut().zip(pair) {
@@ -2506,6 +2680,10 @@ impl State {
                         checker_round(ui, r, 6.0, 3.0);
                     }
                     ui.painter().rect_filled(r, 3.0, c32(shown));
+                    // Outlined: near-white cells were lost on the light card. Thin cells have no room.
+                    if w >= 8.0 {
+                        ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                    }
                     let tip = if kind.is_some() { format!("{} · {} → {}", i + 1, fmt_hex(*c), fmt_hex(shown)) } else { format!("{} · {}", i + 1, fmt_hex(*c)) };
                     if resp.on_hover_text(tip).clicked() {
                         pick = Some(*c);
@@ -2518,6 +2696,8 @@ impl State {
                     let shown: Vec<String> = list.iter().take(6).map(|(a, b)| format!("{}–{}", a + 1, b + 1)).collect();
                     let more = if list.len() > 6 { ", …" } else { "" };
                     ui.horizontal(|ui| {
+                        // Close under the row it is about, not halfway to the next one.
+                        ui.spacing_mut().interact_size.y = 18.0;
                         ui.add_space(label_w);
                         crate::icons::show(ui, "alert", 13.0, AMBER);
                         ui.add(egui::Label::new(small(&tf(format!("{} cặp khó phân biệt: {}{more}", list.len(), shown.join(", "))), p)).wrap());
@@ -2707,7 +2887,7 @@ impl State {
                 }
             }
             let mut pos = stop.pos;
-            if ui.add_sized([72.0, 30.0], egui::DragValue::new(&mut pos).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix("%")).on_hover_text(t("Vị trí")).changed() {
+            if ui.add_sized([72.0, 30.0], egui::DragValue::new(&mut pos).range(0.0..=100.0).speed(0.5).max_decimals(1).custom_formatter(|x, _| num(x, 1)).suffix("%")).on_hover_text(t("Vị trí")).changed() {
                 self.grad_stops[i].pos = pos;
                 changed = true;
             }
@@ -2795,7 +2975,7 @@ impl State {
 
     /// A drop-down of the colour sources (scale, harmonies, swatches, saved palettes).
     fn src_combo(&self, ui: &mut egui::Ui, id: &str, src: &mut ExportSrc) {
-        egui::ComboBox::from_id_salt(id).selected_text(self.src_label(*src)).width(170.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(id).selected_text(self.src_label(*src)).width(170.0).truncate().show_ui(ui, |ui| {
             ui.selectable_value(src, ExportSrc::Scale, t("Thang 50–950"));
             for h in Harmony::ALL {
                 ui.selectable_value(src, ExportSrc::Harmony(h), harmony_label(h));
@@ -2863,7 +3043,7 @@ impl State {
         let code = export_text(self.export_fmt, &self.export_name, &entries);
         egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt("tb-color-export-code").max_height(220.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("tb-color-export-code").max_height(220.0).min_scrolled_height(220.0).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(&code).monospace().size(12.0).color(p.fg)).selectable(true));
             });
         });
@@ -2892,17 +3072,7 @@ impl State {
             let r = ui.add_enabled(!full, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu bảng màu")));
             let r = r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt"));
             if r.clicked() {
-                let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
-                self.commit_rename();
-                self.palettes.insert(0, NamedPalette { name: name.clone(), colors: entries.iter().map(|(_, c)| fmt_hex8(*c)).collect() });
-                if let ExportSrc::Saved(i) = self.export_src {
-                    self.export_src = ExportSrc::Saved(i + 1);
-                }
-                if let ExportSrc::Saved(i) = self.cvd_src {
-                    self.cvd_src = ExportSrc::Saved(i + 1);
-                }
-                self.pal_name.clear();
-                self.touch();
+                let name = self.save_palette(entries.iter().map(|(_, c)| fmt_hex8(*c)).collect());
                 kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu bảng màu {name}")));
             }
         });
@@ -2911,6 +3081,9 @@ impl State {
     /// Pasted CSS, Tailwind, JSON or a list of codes → a saved palette or saved colours.
     fn import_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        if std::mem::take(&mut self.show_import) {
+            ui.scroll_to_cursor(Some(egui::Align::Min));
+        }
         ui.horizontal_wrapped(|ui| {
             let r = kit::btn(ui, p, "import", if self.import_open { t("Đóng nhập") } else { t("Nhập từ văn bản…") });
             if r.on_hover_text(t("Dán CSS, SCSS, Tailwind, JSON, mã Flutter / GLSL hoặc danh sách mã màu; mọi mã #hex, rgb(), hsl(), oklch(), Color(0x…), vec3() được lấy ra")).clicked() {
@@ -2922,7 +3095,7 @@ impl State {
         }
         ui.add_space(4.0);
         // A long paste scrolls in its box instead of pushing the colours found off the page.
-        egui::ScrollArea::vertical().id_salt("tb-color-import").max_height(180.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("tb-color-import").max_height(180.0).min_scrolled_height(180.0).show(ui, |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut self.import_text)
                     .font(egui::TextStyle::Monospace)
@@ -2954,18 +3127,9 @@ impl State {
             let full = self.palettes.len() >= MAX_PALETTES;
             let r = ui.add_enabled(!full, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu bảng màu")));
             if r.on_hover_text(t("Giữ các màu này trong Bảng màu đã lưu")).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt")).clicked() {
-                let name = if self.pal_name.trim().is_empty() { tf(format!("Bảng màu {}", self.palettes.len() + 1)) } else { self.pal_name.trim().to_string() };
-                self.commit_rename();
-                self.palettes.insert(0, NamedPalette { name: name.clone(), colors: found.iter().map(|c| fmt_hex8(*c)).collect() });
-                for src in [&mut self.export_src, &mut self.cvd_src] {
-                    if let ExportSrc::Saved(i) = *src {
-                        *src = ExportSrc::Saved(i + 1);
-                    }
-                }
-                self.pal_name.clear();
+                let name = self.save_palette(found.iter().map(|c| fmt_hex8(*c)).collect());
                 self.import_text.clear();
                 self.import_open = false;
-                self.touch();
                 kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã lưu bảng màu {name}")));
             }
             if kit::btn(ui, p, "plus", t("Thêm vào Màu đã lưu")).clicked() {
@@ -2988,16 +3152,14 @@ impl State {
 
     fn palettes_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.import_ui(ui, p);
-        if let Some((_, pal)) = &self.pal_undo {
-            let full = self.palettes.len() >= MAX_PALETTES;
-            let mut undo = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(!full, |ui| {
-                    let tip = tf(format!("Đưa lại bảng màu “{}” vừa xoá (Ctrl+Z)", pal.name));
-                    undo = kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(tip).on_disabled_hover_text(t("Đã đủ 32 bảng màu; hãy xoá bớt")).clicked();
-                });
-            });
-            if undo {
+        if let Some(gone) = &self.pal_undo {
+            let (tip, full) = match gone {
+                PalUndo::Palette(_, pal) => (tf(format!("Đưa lại bảng màu “{}” vừa xoá (Ctrl+Z)", pal.name)), t("Đã đủ 32 bảng màu; hãy xoá bớt")),
+                PalUndo::Colour(_, _, c) => (tf(format!("Đưa lại màu {c} vừa bỏ khỏi bảng màu (Ctrl+Z)")), t("Bảng đã đủ 64 màu")),
+            };
+            let fits = gone.fits(&self.palettes);
+            let r = ui.add_enabled(fits, |ui: &mut egui::Ui| kit::btn(ui, p, "history", t("Hoàn tác")));
+            if r.on_hover_text(tip).on_disabled_hover_text(full).clicked() {
                 self.undo_palette();
             }
             ui.add_space(6.0);
@@ -3087,6 +3249,8 @@ impl State {
                 Ok(c) => self.palettes[i].colors.push(fmt_hex8(c)),
                 Err(k) => {
                     let gone = self.palettes[i].colors.remove(k);
+                    self.pal_undo = Some(PalUndo::Colour(i, k, gone.clone()));
+                    self.undo_pal_last = true;
                     kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã bỏ {gone} khỏi bảng màu")));
                 }
             }
@@ -3098,6 +3262,7 @@ impl State {
         if let Some(i) = export {
             self.export_src = ExportSrc::Saved(i);
             self.export_name = css_ident(&self.palettes[i].name);
+            self.show_export = true;
             self.touch();
         }
     }
@@ -3143,7 +3308,7 @@ impl State {
                     Confirm::DeletePalette(i) => {
                         self.commit_rename();
                         // Kept (one level) so the delete can be undone.
-                        self.pal_undo = Some((i, self.palettes.remove(i)));
+                        self.pal_undo = Some(PalUndo::Palette(i, self.palettes.remove(i)));
                         self.undo_pal_last = true;
                         let shift = |s: ExportSrc| match s {
                             ExportSrc::Saved(j) if j == i => ExportSrc::Scale,
@@ -3630,6 +3795,41 @@ mod tests {
         // The limit holds.
         assert_eq!(extract_colors("#100 #200 #300 #400", 2).len(), 2);
         assert!(extract_colors("", 64).is_empty());
+    }
+
+    #[test]
+    fn names_are_offered_while_typing() {
+        let names = |q: &str, n: usize| name_matches(q, n).into_iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(names("toma", 8), ["tomato"]);
+        // The full name alone is not worth a list; one letter or a hex code neither.
+        assert!(names("tomato", 8).is_empty());
+        assert!(names("t", 8).is_empty() && names("#1e90ff", 8).is_empty() && names("đỏ", 8).is_empty());
+        // Names that start with the text come first.
+        assert_eq!(names("Blue", 3), ["blue", "blueviolet", "aliceblue"]);
+    }
+
+    #[test]
+    fn black_reads_better_on_a_see_through_colour_over_white() {
+        assert!(white_reads_better(rgb(0x11, 0x18, 0x27)) && !white_reads_better(WHITE));
+        // Black at 20 % on white is a light grey.
+        assert!(!white_reads_better(BLACK.with_alpha(0.2)));
+        assert!(!white_reads_better(parse("#e11d48b0").unwrap()));
+    }
+
+    #[test]
+    fn a_ratio_is_not_rounded_up_to_a_pass() {
+        assert_eq!(ratio_str(4.497), "4.49");
+        assert_eq!(ratio_str(4.5), "4.5");
+        assert_eq!(ratio_str(21.0), "21");
+    }
+
+    #[test]
+    fn a_colour_taken_out_keeps_its_palette_after_a_new_one() {
+        let pal = |n: usize| NamedPalette { name: "x".into(), colors: vec!["#000000ff".into(); n] };
+        let u = PalUndo::Colour(0, 1, "#ffffffff".into()).after_new_first();
+        assert_eq!(u, PalUndo::Colour(1, 1, "#ffffffff".into()));
+        assert!(u.fits(&[pal(1), pal(2)]));
+        assert!(!u.fits(&[pal(1), pal(MAX_SWATCHES)]) && !u.fits(&[pal(1)]));
     }
 
     #[test]

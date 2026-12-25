@@ -224,7 +224,7 @@ static ANGLE: [Unit; 6] = [
     u("deg", "Độ", 1.0, &["°", "degree", "degrees", "độ"]),
     u("rad", "Radian", 180.0 / std::f64::consts::PI, &["radian", "radians"]),
     u("grad", "Gradian", 0.9, &["gon", "gradian", "gradians"]),
-    u("turn", "Vòng", 360.0, &["turns", "rev", "revolution", "vòng"]),
+    u("turn", "Vòng tròn", 360.0, &["turns", "rev", "revolution", "vòng"]),
     u("arcmin", "Phút cung", 1.0 / 60.0, &["′"]),
     u("arcsec", "Giây cung", 1.0 / 3600.0, &["″"]),
 ];

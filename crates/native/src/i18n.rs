@@ -111,8 +111,12 @@ fn english_of(s: String) -> String {
                 };
                 if let Some(v) = idx.and_then(|x| c.get(x + 1)) {
                     r.push_str(v.as_str());
+                    rest = &rest[i + j + 1..];
+                } else {
+                    // A brace of the text itself ("{{variables}}", "\\u{"), not a placeholder.
+                    r.push('{');
+                    rest = &rest[i + 1..];
                 }
-                rest = &rest[i + j + 1..];
             }
             r.push_str(&singular(&r, rest));
             out = r;
@@ -713,7 +717,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hoàn tác lựa chọn vừa rồi (Ctrl+Z)", "Undo the last pick (Ctrl+Z)"),
             ("Hoàn tác lựa chọn vừa rồi", "Undo the last pick"),
             ("Xung đột chưa chọn tiếp theo", "Next unresolved conflict"),
-            ("Đã chọn hết các xung đột", "All conflicts are resolved"),
+            ("Đã chọn hết các xung đột", "Every conflict has a pick"),
             ("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới", "Keyboard: ↑ ↓ select (Shift: several) · Enter open · Backspace parent folder · Alt+← / Alt+→ back / forward · Del: Recycle Bin · F2 rename · Ctrl+A select all · Ctrl+C / Ctrl+X / Ctrl+V copy, cut, paste · Ctrl+Shift+C copy path · Ctrl+Shift+N new folder · Ctrl+F filter · Esc clear selection, cancel cut · type a name to jump to it"),
             ("Hôm qua %H:%M", "Yesterday %H:%M"),
             ("Thư mục mới… (Ctrl+Shift+N)", "New folder… (Ctrl+Shift+N)"),
@@ -1102,7 +1106,6 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("· hiển thị {:.0}%", "· shown at {:.0}%"),
             ("Tổng {total:.0} ms", "Total {total:.0} ms"),
             ("Tổng {total:.0} ms (gửi lại để xem chi tiết)", "Total {total:.0} ms (send again for the breakdown)"),
-            ("{h} không phân giải ra địa chỉ nào (DNS). Kiểm tra tên máy chủ và các {{{{biến}}}} trong URL, và bạn đang ở đúng mạng hoặc VPN.", "{h} did not resolve to an address (DNS). Check the host name and the {{{{variables}}}} in the URL, and that you are on the right network or VPN."),
             ("Không tải được workspace Relay: {e}", "Could not load the Relay workspace: {e}"),
             ("Workspace Relay của bạn chỉ đọc: chưa lưu", "Your Relay workspace is read-only: not saved"),
             ("Đã lưu vào Relay", "Saved to Relay"),
@@ -6006,8 +6009,6 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã sao chép {text}", "Copied {text}"),
             ("Không mở được tệp: {e}", "Could not open the file: {e}"),
             ("Base64 không hợp lệ: {other}", "Invalid Base64: {other}"),
-            ("Thiếu '}}' sau \\u{{ ở vị trí {pos}", "Missing '}}' after \\u{{ at position {pos}"),
-            ("\\u{{{h}}} ở vị trí {pos} không phải ký tự hợp lệ", "\\u{{{h}}} at position {pos} is not a valid character"),
             ("\\u ở vị trí {pos} cần đúng 4 chữ số hex", "\\u at position {pos} needs exactly 4 hex digits"),
             ("Nửa cặp surrogate \\u{v:04x} ở vị trí {pos} thiếu nửa sau", "High surrogate \\u{v:04x} at position {pos} has no low half"),
             ("Nửa sau surrogate \\u{v:04x} ở vị trí {pos} đứng một mình", "Low surrogate \\u{v:04x} at position {pos} stands alone"),
@@ -9150,6 +9151,33 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Nhân đôi {} dòng đã chọn", "Duplicate {} selected rows"),
             ("Đã sao chép {} ô kèm tiêu đề", "Copied {} cells with headers"),
             ("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", "Table too large: about {} cells, the limit is {} cells."),
+            ("Bảng đã đủ 64 màu", "The palette already has 64 colours"),
+            ("Đưa lại màu {c} vừa bỏ khỏi bảng màu (Ctrl+Z)", "Bring back the colour {c} removed from the palette (Ctrl+Z)"),
+            ("Thêm alias", "Add alias"),
+            ("Vòng tròn", "Turn"),
+            ("Chỉ so sánh 64 KB đầu của nội dung", "Only the first 64 KB of the body were compared"),
+            ("Mật khẩu trong câu lệnh đã được ẩn: nhập lại mật khẩu rồi lưu", "The password in this statement was hidden: type it again, then save"),
+            ("Chưa chạy: giao dịch không kết thúc. Hãy chạy cả giao dịch trong một lần, có COMMIT (ghi) hoặc ROLLBACK (chỉ xem thử) ở cuối", "Not run: the transaction is left open. Run the whole transaction at once, with COMMIT (write) or ROLLBACK (just look) at the end"),
+            ("Script dừng ở lỗi: giao dịch còn mở đã bị huỷ, nhưng phần đã COMMIT hoặc chạy ngoài giao dịch vẫn được ghi", "Script stopped at an error: the open transaction was rolled back, but what was committed or ran outside a transaction stays written"),
+            ("Script dừng ở lỗi: PostgreSQL đã huỷ mọi thay đổi của script", "Script stopped at an error: PostgreSQL rolled back every change of the script"),
+            ("Script dừng ở lỗi: các câu trước câu lỗi đã chạy và được ghi, đừng chạy lại chúng", "Script stopped at an error: the statements before it ran and were written, do not run them again"),
+            ("Đóng tab đang ghi dữ liệu?", "Close the tab while it is writing data?"),
+            ("Đóng tab đang xuất dữ liệu?", "Close the tab while it is exporting data?"),
+            ("“{title}” đang ghi vào bảng. Lệnh đã gửi vẫn chạy tới hết trên server, và kết quả hay lỗi sẽ không hiện ra.", "“{title}” is writing to the table. The command already sent runs to its end on the server, and no result or error will be shown."),
+            ("“{title}” đang xuất dữ liệu. File vẫn được ghi tiếp, nhưng nếu có lỗi thì sẽ không hiện ra.", "“{title}” is exporting data. The file is still written, but an error would not be shown."),
+            ("Đã dán vào {n} ô, thêm {added} dòng, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng", "Pasted into {n} cells, added {added} rows, skipped {skipped} read-only or binary cells; press Save to write them to the table"),
+            ("Đã dán vào {n} ô, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng", "Pasted into {n} cells, skipped {skipped} read-only or binary cells; press Save to write them to the table"),
+            ("Khôi phục dừng giữa chừng ({e}). Cài đặt cũ đã được đặt lại.", "The restore stopped partway ({e}). The old settings were put back."),
+            ("Có nhánh hoặc tag hỏng nên chỉ hiện lịch sử của HEAD: {e}", "A branch or tag is broken, so only the history of HEAD is shown: {e}"),
+            ("Câu trả lời của AI bị cắt giữa chừng, sơ đồ được giữ nguyên", "The AI's answer was cut off, so the diagram was left as it is"),
+            ("Sơ đồ {} / {}", "Diagram {} / {}"),
+            ("Sơ đồ trước trong file", "Previous diagram in the file"),
+            ("Sơ đồ sau trong file", "Next diagram in the file"),
+            ("Không tạo được bản sao nên chưa ghi đè: {e}", "Could not create a copy, so the file was not overwritten: {e}"),
+            ("Chưa ghi gì vào file này để không mất giao diện đã lưu. File chưa có bản sao: hãy đọc lại, hoặc ghi đè (chỉ được khi tạo được bản sao trước).", "Nothing has been written to this file, so your saved themes are not lost. There is no copy of it yet: reload it, or overwrite it (only possible once a copy can be made)."),
+            ("Tạo bản sao .bad của file này, rồi lần lưu tới sẽ thay file", "Makes a .bad copy of this file; the next save then replaces it"),
+            ("Đã giữ bản sao file giao diện ở {}", "A copy of the theme file was kept at {}"),
+            ("Các kết quả", "Matches"),
         ])
     })
 }
@@ -9420,5 +9448,13 @@ mod tests {
         assert_eq!(english_of("12 kết quả trong 3 file (đã giới hạn)".into()), "12 results in 3 files (limit reached)");
         assert_eq!(english_of("Rebase main lên topic? Các commit của main sẽ được viết lại.".into()), "Rebase main onto topic? The commits of main will be rewritten.");
         assert_eq!(english_of("SSH connection lost".into()), "SSH connection lost");
+    }
+
+    #[test]
+    fn braces_of_the_text_itself_are_kept() {
+        let dns = english_of("x.test không phân giải ra địa chỉ nào (DNS). Kiểm tra tên máy chủ và các {{biến}} trong URL, và bạn đang ở đúng mạng hoặc VPN.".into());
+        assert!(dns.starts_with("x.test did not resolve") && dns.contains("the {{variables}} in the URL"), "{dns}");
+        assert_eq!(english_of("\\u{110000} ở vị trí 5 không phải ký tự hợp lệ".into()), "\\u{110000} at position 5 is not a valid character");
+        assert_eq!(english_of("Thiếu '}' sau \\u{ ở vị trí 7".into()), "Missing '}' after \\u{ at position 7");
     }
 }

@@ -243,6 +243,20 @@ fn loose_json(s: &str) -> Option<Value> {
     serde_json::from_str(&re.replace_all(&fixed, "$1\"$2\":")).ok()
 }
 
+/// The Config tab's text as an object; any other JSON value is no configuration.
+fn config_object(s: &str) -> Option<Value> {
+    loose_json(s).filter(Value::is_object)
+}
+
+/// The configuration a mermaid.live link carries: the Config tab's, with a theme.
+fn live_config(config: &str, theme: &str) -> Value {
+    let mut cfg = config_object(config).unwrap_or_else(|| serde_json::json!({}));
+    if cfg.get("theme").is_none() {
+        cfg["theme"] = Value::from(if theme == "auto" { "default" } else { theme });
+    }
+    cfg
+}
+
 /// The `%%{init: {...}}%%` object in the text, if any.
 fn init_directive(code: &str) -> Option<Value> {
     for line in code.lines().take(20) {
@@ -2470,18 +2484,22 @@ fn label_end(lines: &[String], i: usize, close: &str) -> Option<usize> {
 }
 
 fn join_quoted(lines: &mut [String]) {
-    let mut i = 0;
+    // `from`: the first line not yet taken by the label(s) of line `i`.
+    let (mut i, mut from) = (0, 1);
     while i < lines.len() {
         let odd = |l: &str| l.matches('"').count() % 2 == 1;
         let opens = !lines[i].trim_start().starts_with("%%") && odd(&lines[i]) && lines[i].rfind('"').is_some_and(|q| lines[i][..q].trim_end_matches([' ', '/', '\\']).ends_with(['[', '(', '{', '|']));
         // The next line with a quote must close it, right before a bracket.
-        let end = (i + 1..lines.len().min(i + 40)).find(|&j| lines[j].contains('"')).filter(|&j| opens && lines[j].split_once('"').is_some_and(|x| x.1.trim_start().starts_with([']', ')', '}', '|', '/', '\\'])));
+        from = from.max(i + 1);
+        let end = (from..lines.len().min(from + 39)).find(|&j| lines[j].contains('"')).filter(|&j| opens && lines[j].split_once('"').is_some_and(|x| x.1.trim_start().starts_with([']', ')', '}', '|', '/', '\\'])));
         if let Some(j) = end {
-            for k in i + 1..=j {
+            for k in from..=j {
                 let part = std::mem::take(&mut lines[k]);
                 lines[i] = format!("{}<br/>{}", lines[i].trim_end(), part.trim());
             }
-            i = j;
+            // The same line again: it may now end in the next open label.
+            from = j + 1;
+            continue;
         }
         i += 1;
     }
@@ -2508,14 +2526,154 @@ fn parse_error(src: &str, msg: &str) -> String {
     msg.to_string()
 }
 
-/// The text's lines; for Markdown (a ```mermaid fence) only the fenced ones, the rest blanked so
-/// line numbers stay those of the editor.
+/// A Markdown fence line: its character, how many of them, and the words after them.
+fn fence(line: &str) -> Option<(char, usize, &str)> {
+    let l = line.trim_start_matches('\u{feff}').trim();
+    let c = l.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let n = l.chars().take_while(|x| *x == c).count();
+    let info = l[n..].trim();
+    // ```x``` on one line is inline code.
+    (n >= 3 && !(c == '`' && info.contains('`'))).then_some((c, n, info))
+}
+
+/// The diagrams of a Markdown text: (line of the opening fence, line of the closing one, or the
+/// number of lines when it is never closed). Empty for a plain Mermaid text.
+fn blocks(code: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = code.split('\n').collect();
+    // `nested`: look inside other code blocks too.
+    let walk = |nested: bool| {
+        let (mut out, mut i) = (vec![], 0);
+        while i < lines.len() {
+            let Some((c, n, info)) = fence(lines[i]) else {
+                i += 1;
+                continue;
+            };
+            let ours = info.to_ascii_lowercase().contains("mermaid");
+            if !ours && nested {
+                i += 1;
+                continue;
+            }
+            // A diagram whose fence was forgotten ends at the next one, whatever that opens.
+            let close = (i + 1..lines.len()).find(|&j| fence(lines[j]).is_some_and(|f| f.0 == c && f.1 >= n && (ours || f.2.is_empty())));
+            if ours {
+                let end = close.unwrap_or(lines.len());
+                out.push((i, end));
+                i = if close.is_some_and(|j| fence(lines[j]).is_some_and(|f| !f.2.is_empty())) { end } else { end + 1 };
+            } else {
+                i = close.map_or(i + 1, |j| j + 1);
+            }
+        }
+        out
+    };
+    let mut out = walk(false);
+    if out.is_empty() {
+        out = walk(true);
+    }
+    // A text that is one fenced block, without the word.
+    if out.is_empty() {
+        if let Some(i) = lines.iter().position(|l| !l.trim().is_empty()).filter(|&i| fence(lines[i]).is_some()) {
+            out.push((i, (i + 1..lines.len()).find(|&j| fence(lines[j]).is_some()).unwrap_or(lines.len())));
+        }
+    }
+    out
+}
+
+/// Block `n` of the text (the last one when there are fewer).
+fn block_at(code: &str, n: usize) -> Option<(usize, usize)> {
+    let all = blocks(code);
+    all.get(n.min(all.len().saturating_sub(1))).copied()
+}
+
+/// The text with everything outside block `n` turned into spaces: line numbers and char positions
+/// stay those of the editor, and all that reads a diagram sees this one only.
+fn only_block(code: &str, n: usize) -> std::borrow::Cow<'_, str> {
+    let Some((open, close)) = block_at(code, n) else { return code.into() };
+    let mut out = String::with_capacity(code.len());
+    for (i, l) in code.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if (open..=close).contains(&i) {
+            out.push_str(l);
+        } else {
+            out.extend(l.chars().map(|c| if c == '\r' { c } else { ' ' }));
+        }
+    }
+    out.into()
+}
+
+/// `code` with block `n` as it is in `edited`, an edited [`only_block`] text: every other line
+/// stays as it was.
+fn merge_block(code: &str, n: usize, edited: &str) -> String {
+    let Some((open, close)) = block_at(code, n) else { return edited.to_string() };
+    let (old, new): (Vec<&str>, Vec<&str>) = (code.split('\n').collect(), edited.split('\n').collect());
+    let tail = old.len() - close;
+    if new.len() < open + 1 + tail {
+        return code.to_string();
+    }
+    [&old[..=open], &new[open + 1..new.len() - tail], &old[close..]].concat().join("\n")
+}
+
+/// The Mermaid code of block `n`, without the indentation of its fence; a plain text as it is.
+fn block_text(code: &str, n: usize) -> String {
+    let Some((open, close)) = block_at(code, n) else { return code.to_string() };
+    let lines: Vec<&str> = code.split('\n').collect();
+    let indent = fence_indent(lines[open]).chars().count();
+    lines[open + 1..close].iter().map(|l| {
+        let own = l.chars().take(indent).take_while(|c| matches!(c, ' ' | '\t')).count();
+        format!("{}\n", l[own..].trim_end_matches('\r'))
+    }).collect()
+}
+
+fn fence_indent(line: &str) -> &str {
+    let l = line.trim_start_matches('\u{feff}');
+    &l[..l.len() - l.trim_start_matches([' ', '\t']).len()]
+}
+
+/// `code` with `new` between the fences of block `n`, or `new` alone for a plain Mermaid text. None
+/// when it is not clear where the diagram ends: prose would be lost.
+fn put_block(code: &str, n: usize, new: &str) -> Option<String> {
+    let Some((open, close)) = block_at(code, n) else {
+        return (!code.replace('\r', "\n").split('\n').any(|l| fence(l).is_some())).then(|| new.to_string());
+    };
+    let lines: Vec<&str> = code.split('\n').collect();
+    if close >= lines.len() {
+        return None;
+    }
+    let (indent, cr) = (fence_indent(lines[open]), if lines[open].ends_with('\r') { "\r" } else { "" });
+    let body: Vec<String> = new.trim_end().lines().map(|l| if l.trim().is_empty() { cr.to_string() } else { format!("{indent}{l}{cr}") }).collect();
+    Some(lines[..=open].iter().copied().chain(body.iter().map(String::as_str)).chain(lines[close..].iter().copied()).collect::<Vec<_>>().join("\n"))
+}
+
+/// [`insert_line`] inside block `n`: a cursor outside it (or none) means the block's end.
+fn insert_in_block(code: &str, n: usize, cursor: Option<usize>, insert: &str) -> (String, usize, usize) {
+    let Some((open, close)) = block_at(code, n) else { return insert_line(code, cursor, insert) };
+    let lines: Vec<&str> = code.split('\n').collect();
+    let line_of = |at: usize| code.chars().take(at).filter(|&c| c == '\n').count();
+    let at = cursor.filter(|&c| (open + 1..close).contains(&line_of(c))).unwrap_or_else(|| {
+        let last = (open..close).rev().find(|&i| !lines[i].trim().is_empty()).unwrap_or(open);
+        lines[..=last].iter().map(|l| l.chars().count() + 1).sum::<usize>() - 1
+    });
+    let (edited, a, b) = insert_line(&only_block(code, n), Some(at), insert);
+    (merge_block(code, n, &edited), a, b)
+}
+
+/// An error's line numbers counted from the diagram's first line instead of the file's, for an
+/// AI that only gets the diagram.
+fn shift_lines(e: &str, by: usize) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)(\b(?:line|dòng) |\bat )(\d+)").unwrap());
+    re.replace_all(e, |c: &regex::Captures| match c[2].parse::<usize>() {
+        Ok(n) if n > by => format!("{}{}", &c[1], n - by),
+        _ => c[0].to_string(),
+    }).into_owned()
+}
+
+/// The text's lines; for Markdown (a ```mermaid fence) only those of its first diagram, the rest
+/// blanked so line numbers stay those of the editor.
 fn diagram_lines(code: &str) -> Vec<&str> {
     let lines: Vec<&str> = code.trim_start_matches('\u{feff}').split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let fence = |l: &str| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~");
-    let first = lines.iter().position(|l| !l.trim().is_empty());
-    let Some(open) = lines.iter().enumerate().position(|(i, l)| fence(l) && (l.to_ascii_lowercase().contains("mermaid") || Some(i) == first)) else { return lines };
-    let close = lines[open + 1..].iter().position(|l| fence(l)).map_or(lines.len(), |j| open + 1 + j);
+    let Some(&(open, close)) = blocks(code).first() else { return lines };
     lines.iter().enumerate().map(|(i, l)| if i > open && i < close { *l } else { "" }).collect()
 }
 
@@ -2924,13 +3082,29 @@ fn ai_prompt(ask: &str, current: Option<&str>, error: Option<&str>) -> String {
     s
 }
 
+fn ai_cut() -> String {
+    t("Câu trả lời của AI bị cắt giữa chừng, sơ đồ được giữ nguyên").to_string()
+}
+
+/// The diagram in a reply of the Messages API; one stopped by the token limit is an error.
+fn api_answer(v: &Value) -> Result<String, String> {
+    if v["stop_reason"] == "max_tokens" {
+        return Err(ai_cut());
+    }
+    match v["content"][0]["text"].as_str() {
+        Some(a) => ai_extract(a),
+        None => Err(v["error"]["message"].as_str().unwrap_or("API error").to_string()),
+    }
+}
+
 /// The Mermaid code in an answer: the first fenced block, or the whole text.
 fn ai_extract(answer: &str) -> Result<String, String> {
     let body = match answer.find("```") {
         Some(i) => {
             let rest = &answer[i + 3..];
             let rest = rest.split_once('\n').map_or("", |(_, r)| r);
-            rest.split("```").next().unwrap_or(rest)
+            // Never closed: the answer was cut off, and half a diagram must not replace a whole one.
+            rest.split_once("```").ok_or_else(ai_cut)?.0
         }
         None => answer,
     };
@@ -3014,7 +3188,7 @@ fn ai_run(prompt: &str) -> Result<String, String> {
     let Ok(key) = std::env::var("ANTHROPIC_API_KEY") else {
         return Err(format!("{} {}", t("Không gọi được Claude CLI:"), cli.lines().next().unwrap_or("")));
     };
-    let body = serde_json::json!({"model": "claude-sonnet-5-5", "max_tokens": 4096, "messages": [{"role": "user", "content": prompt}]}).to_string();
+    let body = serde_json::json!({"model": "claude-sonnet-5-5", "max_tokens": 16000, "messages": [{"role": "user", "content": prompt}]}).to_string();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let text = rt.block_on(async move {
         let r = reqwest::Client::new()
@@ -3029,10 +3203,7 @@ fn ai_run(prompt: &str) -> Result<String, String> {
         r.text().await.map_err(|e| e.to_string())
     })?;
     let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    match v["content"][0]["text"].as_str() {
-        Some(a) => ai_extract(a),
-        None => Err(v["error"]["message"].as_str().unwrap_or("API error").to_string()),
-    }
+    api_answer(&v)
 }
 
 /// A diagram as pixels on the page color `bg` (Markdown previews in Code).
@@ -3182,6 +3353,10 @@ fn line_changes(old: &str, new: &str) -> (usize, usize) {
     let added = m.values().filter(|v| **v < 0).map(|v| v.unsigned_abs()).sum();
     let removed = m.values().filter(|v| **v > 0).map(|v| v.unsigned_abs()).sum();
     (added, removed)
+}
+
+fn is_markdown_path(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
 /// A file the editor opens when dropped on it.
@@ -3437,7 +3612,8 @@ fn line_pos(lines: &[String], line: usize, col: usize) -> usize {
 /// The scale `pixmap` really draws at: `scale`, made smaller when the picture would pass
 /// PIXMAP_MAX pixels on a side (GPU texture and memory limits).
 fn capped_scale(size: egui::Vec2, scale: f32) -> f32 {
-    scale.min(PIXMAP_MAX / size.x.max(size.y).max(1.0)).max(0.05)
+    // The cap comes last: a texture over the GPU's limit is a panic.
+    scale.max(0.05).min(PIXMAP_MAX / size.x.max(size.y).max(1.0))
 }
 
 /// The longest side, in pixels, of a picture drawn from an SVG.
@@ -3503,6 +3679,10 @@ enum Side {
 
 pub struct Mermaid {
     code: String,
+    /// Which diagram of a Markdown file is shown (0-based; see [`block_at`]).
+    block: usize,
+    /// The text now belongs to another file: the editor's undo steps of the old one go.
+    undo_reset: bool,
     path: Option<PathBuf>,
     dirty: bool,
     split: f32,
@@ -3551,6 +3731,8 @@ pub struct Mermaid {
     ai_keep: bool,
     /// The file and text the request was made for: an answer never goes into another one.
     ai_for: (Option<PathBuf>, String),
+    /// The diagram of that text it was made for.
+    ai_block: usize,
     ai_rx: Option<Receiver<Result<String, String>>>,
     ai_at: Option<Instant>,
     /// The open completion list in the editor.
@@ -3741,6 +3923,8 @@ impl Mermaid {
         });
         Self {
             code,
+            block: 0,
+            undo_reset: false,
             path: s.path,
             dirty: false,
             // A hand-edited or broken value would push the preview off screen.
@@ -3805,6 +3989,7 @@ impl Mermaid {
             ai_edit: false,
             ai_keep: false,
             ai_for: Default::default(),
+            ai_block: 0,
             ai_rx: None,
             ai_at: None,
         }
@@ -3835,6 +4020,8 @@ impl Mermaid {
         let (text, dirty) = boot_merge(&b.start, &self.code, b.blank, &file);
         if let Some(text) = text {
             self.code = text;
+            // Ctrl+Z must not bring the sample back under the file's name.
+            self.undo_reset = true;
             self.fit = true;
             self.changed_at = Some(Instant::now() - Duration::from_secs(1));
             self.persist();
@@ -3919,12 +4106,43 @@ impl Mermaid {
         self.persist_now();
     }
 
+    /// The text with only the shown diagram in it (see [`only_block`]).
+    fn view(&self) -> std::borrow::Cow<'_, str> {
+        only_block(&self.code, self.block)
+    }
+
+    /// Shows diagram `n` of a Markdown file; `jump` also takes the editor to it.
+    fn pick_block(&mut self, n: usize, jump: bool) {
+        self.block = n;
+        self.outline_cache = None;
+        self.outline_hover = None;
+        self.fix_for = None;
+        // Nothing of the other diagram stays: it would be exported under this one's name when this
+        // one has an error, and a render still under way is of the other one.
+        self.seq += 1;
+        self.rx = None;
+        self.tex = None;
+        self.svg.clear();
+        self.natural = egui::Vec2::ZERO;
+        self.hits.clear();
+        self.error = None;
+        self.fit = true;
+        self.pan = egui::Vec2::ZERO;
+        self.changed_at = Some(Instant::now() - Duration::from_secs(1));
+        self.force = true;
+        if jump {
+            let line = header_index(&diagram_lines(&self.view())).or_else(|| block_at(&self.code, n).map(|b| b.0));
+            self.goto = line.map(|l| (l, None));
+            self.sel_after = None;
+        }
+    }
+
     /// Starts drawing the current text (and pixels at `scale`) on a worker thread.
     fn render(&mut self, ctx: &egui::Context, look: &Look, scale: f32) {
         self.render_at = Some(Instant::now());
         self.seq += 1;
         let seq = self.seq;
-        let code = self.code.clone();
+        let code = self.view().into_owned();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         let ctx = ctx.clone();
@@ -3963,8 +4181,11 @@ impl Mermaid {
     fn ai_start(&mut self, fix: bool) {
         self.ai_keep = self.ai_edit || fix;
         self.ai_for = (self.path.clone(), self.code.clone());
-        let current = (self.ai_edit || fix).then(|| self.code.clone());
-        let error = if fix { self.error.clone() } else { None };
+        self.ai_block = self.block;
+        // Of a Markdown file only the diagram goes out, and only the diagram is replaced.
+        let current = (self.ai_edit || fix).then(|| block_text(&self.code, self.block));
+        let first = block_at(&self.code, self.block).map_or(0, |b| b.0 + 1);
+        let error = if fix { self.error.as_ref().map(|e| shift_lines(e, first)) } else { None };
         let prompt = ai_prompt(if fix { "" } else { &self.ai_ask }, current.as_deref(), error.as_deref());
         let (tx, rx) = channel();
         self.ai_rx = Some(rx);
@@ -3980,6 +4201,7 @@ impl Mermaid {
         self.code = code.to_string();
         if as_new {
             self.path = None;
+            self.block = 0;
         }
         self.dirty = as_new;
         self.fit = true;
@@ -4039,6 +4261,10 @@ impl Mermaid {
     }
 
     fn apply(&mut self, what: Pending) {
+        // A question about saving the text that goes now would write the new one over its file.
+        if matches!(self.confirm, Some(Confirm::Overwrite(_))) {
+            self.confirm = None;
+        }
         match what {
             Pending::Code(c, as_new) => {
                 self.set_code(&c, as_new);
@@ -4069,6 +4295,11 @@ impl Mermaid {
                 self.boot = None;
                 self.disk_rx = None;
                 self.set_code(&t, false);
+                if self.path.as_ref() != Some(&p) {
+                    // Ctrl+Z must not bring the previous file's text back under this file's name.
+                    self.undo_reset = true;
+                    self.block = 0;
+                }
                 push_recent(&mut self.recent, p.clone());
                 self.disk_mtime = mtime(&p);
                 self.path = Some(p);
@@ -4137,18 +4368,20 @@ impl Mermaid {
     }
 
     /// Saves to `p`; asks first when `p` is the open file and it changed on disk meanwhile.
-    fn save_to(&mut self, p: PathBuf) {
+    /// True once the text is written.
+    fn save_to(&mut self, p: PathBuf) -> bool {
         // The start-up read not in yet: whether the file changed is not known, so ask.
         self.settle_boot(BOOT_WAIT);
         if self.path.as_ref() == Some(&p) && (changed_on_disk(self.disk_mtime, mtime(&p)) || self.boot.as_ref().is_some_and(|b| b.path == p)) {
             self.confirm = Some(Confirm::Overwrite(p));
-            return;
+            return false;
         }
-        self.write_file(p);
+        self.write_file(p)
     }
 
     /// Writes the text to `p` (whole or not at all: a temp file renamed over it).
-    fn write_file(&mut self, p: PathBuf) {
+    /// True when that worked.
+    fn write_file(&mut self, p: PathBuf) -> bool {
         match crate::theme::write_atomic(&p, &self.code) {
             Ok(()) => {
                 if self.boot.as_ref().is_some_and(|b| b.path == p) {
@@ -4163,8 +4396,12 @@ impl Mermaid {
                 self.dirty = false;
                 self.snapshot(false);
                 self.persist();
+                true
             }
-            Err(e) => self.status = Some((crate::i18n::tf(format!("Không lưu được: {e}")), true)),
+            Err(e) => {
+                self.status = Some((crate::i18n::tf(format!("Không lưu được: {e}")), true));
+                false
+            }
         }
     }
 
@@ -4236,25 +4473,23 @@ impl Mermaid {
                 });
             }
             "png" => self.png_job(ctx, Some(p)),
-            _ => self.save_to(p),
+            _ => {
+                self.save_to(p);
+            }
         }
     }
 
     /// The mermaid.live editor state as a `#base64:` link.
     fn live_link(&self) -> String {
         use base64::Engine;
-        let theme = if self.theme == "auto" { "default".to_string() } else { self.theme.clone() };
-        let mut cfg = loose_json(&self.config).unwrap_or_else(|| serde_json::json!({}));
-        if cfg.get("theme").is_none() {
-            cfg["theme"] = Value::String(theme);
-        }
-        let state = serde_json::json!({ "code": self.code, "mermaid": serde_json::to_string_pretty(&cfg).unwrap_or_default(), "autoSync": true, "updateDiagram": true });
+        let cfg = live_config(&self.config, &self.theme);
+        let state = serde_json::json!({ "code": block_text(&self.code, self.block), "mermaid": serde_json::to_string_pretty(&cfg).unwrap_or_default(), "autoSync": true, "updateDiagram": true });
         format!("https://mermaid.live/edit#base64:{}", base64::engine::general_purpose::STANDARD.encode(state.to_string()))
     }
 
     fn ink_link(&self, kind: &str) -> String {
         use base64::Engine;
-        format!("https://mermaid.ink/{kind}/{}", base64::engine::general_purpose::URL_SAFE.encode(self.code.as_bytes()))
+        format!("https://mermaid.ink/{kind}/{}", base64::engine::general_purpose::URL_SAFE.encode(block_text(&self.code, self.block)))
     }
 
     fn note(&mut self, m: impl Into<String>) {
@@ -4265,7 +4500,7 @@ impl Mermaid {
     /// shows the Code tab there and selects the snippet's placeholder.
     fn insert_snippet(&mut self, ctx: &egui::Context, text: &str) {
         let cursor: Option<usize> = self.editor_id.and_then(|id| egui::TextEdit::load_state(ctx, id)).and_then(|st| st.cursor.char_range()).map(|r| r.primary.index.into());
-        let (code, a, b) = insert_line(&self.code, cursor, text);
+        let (code, a, b) = insert_in_block(&self.code, self.block, cursor, text);
         self.code = code;
         let line = self.code.chars().take(a).filter(|&c| c == '\n').count();
         self.goto = Some((line, None));
@@ -4281,7 +4516,7 @@ impl Mermaid {
     /// the line in the editor, hovering a row outlines its shapes in the diagram.
     fn outline_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if self.outline_cache.as_ref().is_none_or(|c| c.0 != self.code) {
-            self.outline_cache = Some((self.code.clone(), outline(&self.code)));
+            self.outline_cache = Some((self.code.clone(), outline(&self.view())));
         }
         let items = self.outline_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
         let mut jump = None;
@@ -4297,7 +4532,7 @@ impl Mermaid {
             });
             ui.add_space(4.0);
             if items.is_empty() {
-                let (title, help) = if kind_of(&self.code).is_none() { (t("Chưa có sơ đồ"), t("Dòng đầu phải là loại sơ đồ, vd. flowchart LR")) } else { (t("Chưa có phần tử nào"), t("Thêm nút, participant… bằng nút Chèn trên thanh công cụ")) };
+                let (title, help) = if kind_of(&self.view()).is_none() { (t("Chưa có sơ đồ"), t("Dòng đầu phải là loại sơ đồ, vd. flowchart LR")) } else { (t("Chưa có phần tử nào"), t("Thêm nút, participant… bằng nút Chèn trên thanh công cụ")) };
                 kit::empty_state(ui, p, "list", RichText::new(title).family(crate::theme::semibold()).size(14.0), help, |_| {});
                 return;
             }
@@ -4398,13 +4633,21 @@ impl Mermaid {
                     // Edits keep the file; a new diagram starts untitled. Either way the old text is in History.
                     // (Not by the error showing now: a new diagram must never be saved over the open file.)
                     self.ai_open = false;
-                    if answer_fits(self.ai_keep, &self.ai_for, self.path.as_deref(), &self.code) {
-                        self.set_code(&code, false);
-                        self.dirty = true;
-                    } else {
-                        // A new diagram, or the file or text changed while Claude worked: it starts
-                        // untitled, after asking about unsaved changes of an open file.
-                        self.request(Pending::Code(code, true));
+                    let fits = answer_fits(self.ai_keep, &self.ai_for, self.path.as_deref(), &self.code);
+                    // A Markdown file without a diagram block is prose: nothing in it to replace.
+                    let prose = self.path.as_deref().is_some_and(is_markdown_path) && blocks(&self.code).is_empty();
+                    match Some(()).filter(|_| fits && !prose).and_then(|_| put_block(&self.code, self.ai_block, &code)) {
+                        Some(text) => {
+                            self.set_code(&text, false);
+                            self.dirty = true;
+                            if self.block != self.ai_block {
+                                self.pick_block(self.ai_block, true);
+                            }
+                        }
+                        // A new diagram, or the file or text changed while Claude worked, or its place
+                        // is not clear: it starts untitled, after asking about unsaved changes of an
+                        // open file.
+                        None => self.request(Pending::Code(code, true)),
                     }
                     if self.confirm.is_none() {
                         self.note(t("AI đã vẽ xong — bản cũ nằm trong Lịch sử"));
@@ -4466,7 +4709,9 @@ impl Mermaid {
         }
         if self.confirm.is_none() && ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::S)) {
             match self.path.clone() {
-                Some(p) => self.save_to(p),
+                Some(p) => {
+                    self.save_to(p);
+                }
                 None => self.ask("save", format!("{}.mmd", self.base_name())),
             }
         }
@@ -4664,7 +4909,9 @@ impl Mermaid {
             Cancel,
         }
         let Some(c) = self.confirm.as_ref() else { return };
-        let name = self.path.as_ref().and_then(|x| x.file_name()).map_or_else(|| "Untitled.mmd".to_string(), |s| s.to_string_lossy().into_owned());
+        // The file the answer is about.
+        let about = if let Confirm::Overwrite(f) = c { Some(f) } else { self.path.as_ref() };
+        let name = about.and_then(|x| x.file_name()).map_or_else(|| "Untitled.mmd".to_string(), |s| s.to_string_lossy().into_owned());
         let unpinned = self.history.iter().filter(|s| !s.pinned).count();
         let (title, body) = match c {
             Confirm::Replace(_) => (t("Có thay đổi chưa lưu"), crate::i18n::tf(format!("{name} có thay đổi chưa lưu. Nếu bỏ qua, nội dung hiện tại vẫn nằm trong Lịch sử."))),
@@ -4717,11 +4964,9 @@ impl Mermaid {
         let Some(c) = self.confirm.take() else { return };
         match (c, a) {
             (Confirm::Replace(what), Answer::Yes) => {
-                if let Some(path) = self.path.clone() {
-                    self.save_to(path);
-                }
                 // Not saved (an error, or the file changed on disk and that is asked now): stop here.
-                if !self.dirty {
+                // (Not by `dirty`: it is not known while the start-up read is out.)
+                if self.path.clone().is_some_and(|path| self.save_to(path)) {
                     self.apply(what);
                 }
             }
@@ -4731,7 +4976,9 @@ impl Mermaid {
                 self.save_history();
                 self.note(t("Đã xoá lịch sử (giữ bản đã ghim)"));
             }
-            (Confirm::Overwrite(path), Answer::Yes) => self.write_file(path),
+            (Confirm::Overwrite(path), Answer::Yes) => {
+                self.write_file(path);
+            }
             (Confirm::Overwrite(path), Answer::Alt) => {
                 self.load_file(path);
             }
@@ -4812,12 +5059,12 @@ impl Mermaid {
             ui.close();
         }
         if ui.button(t("Sao chép Markdown")).on_hover_text("```mermaid … ```").clicked() {
-            ctx.copy_text(format!("```mermaid\n{}\n```\n", self.code.trim_end()));
+            ctx.copy_text(format!("```mermaid\n{}\n```\n", block_text(&self.code, self.block).trim_end()));
             self.note(t("Đã copy Markdown"));
             ui.close();
         }
         if ui.button(t("Sao chép mã Mermaid")).clicked() {
-            ctx.copy_text(self.code.clone());
+            ctx.copy_text(block_text(&self.code, self.block));
             self.note(t("Đã copy mã"));
             ui.close();
         }
@@ -4921,7 +5168,7 @@ impl Mermaid {
                     self.ai_open = true;
                 }
                 // Insert: line snippets for the diagram type, put after the cursor's line.
-                let kind = kind_of(&self.code).map(|k| k.0);
+                let kind = kind_of(&self.view()).map(|k| k.0);
                 let ins = kit::tb_btn(ui, p, "snippet", t("Chèn"), true).on_hover_text(t("Chèn dòng mẫu (nút, cạnh, participant…) sau dòng đang đứng"));
                 let mut insert = None;
                 egui::Popup::menu(&ins).show(|ui| {
@@ -4964,7 +5211,9 @@ impl Mermaid {
                 }
                 if kit::tb_btn(ui, p, "save", t("Lưu"), true).on_hover_text("Ctrl+S").clicked() {
                     match self.path.clone() {
-                        Some(p) => self.save_to(p),
+                        Some(p) => {
+                            self.save_to(p);
+                        }
                         None => self.ask("save", format!("{}.mmd", self.base_name())),
                     }
                 }
@@ -5055,7 +5304,7 @@ impl Mermaid {
                                 self.persist();
                             }
                             ui.separator();
-                            if let Some((_, page)) = kind_of(&self.code) {
+                            if let Some((_, page)) = kind_of(&self.view()) {
                                 if ui.button(t("Tài liệu")).on_hover_text(format!("mermaid.js.org/syntax/{page}")).clicked() {
                                     ctx.open_url(egui::OpenUrl::new_tab(format!("https://mermaid.js.org/syntax/{page}.html")));
                                     ui.close();
@@ -5075,7 +5324,7 @@ impl Mermaid {
                         }
                     }
                     2 => {
-                        if let Some((_, page)) = kind_of(&self.code) {
+                        if let Some((_, page)) = kind_of(&self.view()) {
                             if kit::tb_btn(ui, p, "info", t("Tài liệu"), true).on_hover_text(format!("mermaid.js.org/syntax/{page}")).clicked() {
                                 ctx.open_url(egui::OpenUrl::new_tab(format!("https://mermaid.js.org/syntax/{page}.html")));
                             }
@@ -5182,7 +5431,7 @@ impl Mermaid {
         let sr = egui::Rect::from_min_max(egui::pos2(body.min.x, body.max.y - status_h), body.max);
         ui.painter().rect_filled(sr, 0.0, p.bg2);
         ui.painter().hline(sr.x_range(), sr.top(), egui::Stroke::new(1.0, p.border));
-        let kind = kind_of(&self.code).map_or("?", |k| k.0);
+        let kind = kind_of(&self.view()).map_or("?", |k| k.0);
         let lines = self.code.lines().count();
         let mut left = format!("{kind} · {lines} {} · {} {}", t("dòng"), self.code.chars().count(), t("ký tự"));
         if let Some((l, c, sel)) = self.caret.filter(|_| self.side == Side::Code) {
@@ -5327,6 +5576,12 @@ impl Mermaid {
                     ui.memory_mut(|m| m.request_focus(id));
                     self.flash = Some((l, Instant::now()));
                 }
+                if std::mem::take(&mut self.undo_reset) {
+                    if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                        st.clear_undoer();
+                        st.store(ui.ctx(), id);
+                    }
+                }
                 let mut out = egui::TextEdit::multiline(&mut self.code)
                     .id(id)
                     .font(egui::TextStyle::Monospace)
@@ -5356,6 +5611,13 @@ impl Mermaid {
                     let lc = out.galley.layout_from_cursor(c.primary);
                     let [a, b] = c.sorted_cursors();
                     self.caret = Some((lc.row, usize::from(lc.column) + 1, usize::from(b.index) - usize::from(a.index)));
+                }
+                // The caret in another diagram of the file: that one is shown (and gets the inserts).
+                if let Some((l, ..)) = self.caret {
+                    let all = blocks(&self.code);
+                    if let Some(k) = all.iter().position(|b| (b.0..=b.1).contains(&l)).filter(|&k| k != self.block.min(all.len() - 1)) {
+                        self.pick_block(k, false);
+                    }
                 }
                 let clip = ui.clip_rect();
                 for (i, row) in out.galley.rows.iter().enumerate() {
@@ -5434,13 +5696,13 @@ impl Mermaid {
                         let at: usize = cc.index.into();
                         let was = self.comp.as_ref().map(|c| (c.anchor(), c.end, c.explicit, c.sel));
                         let next = if explicit {
-                            completions(&self.code, at, true).map(|r| (r, true))
+                            completions(&self.view(), at, true).map(|r| (r, true))
                         } else if changed {
                             match was {
                                 // Typing on in a Ctrl+Space list: close once nothing matches any more.
-                                Some((anchor, _, true, _)) => completions(&self.code, at, true).filter(|r| r.iter().any(|x| x.0 != at) || at == anchor).map(|r| (r, true)),
+                                Some((anchor, _, true, _)) => completions(&self.view(), at, true).filter(|r| r.iter().any(|x| x.0 != at) || at == anchor).map(|r| (r, true)),
                                 _ if self.comp_quiet => None,
-                                _ => completions(&self.code, at, false).map(|r| (r, false)),
+                                _ => completions(&self.view(), at, false).map(|r| (r, false)),
                             }
                         } else {
                             // Only the cursor moved: keep the list while it stays put.
@@ -5663,7 +5925,7 @@ impl Mermaid {
             ui.label(RichText::new(t("Cấu hình Mermaid (JSON), giống tab Config của mermaid.live.")).size(12.0).color(p.fg2));
             ui.label(RichText::new(t("Hỗ trợ: theme, themeVariables (primaryColor, lineColor, textColor, background, fontSize…), nodeSpacing, rankSpacing.")).size(11.5).color(p.fg3));
             ui.add_space(6.0);
-            let valid = self.config.trim().is_empty() || loose_json(&self.config).is_some();
+            let valid = self.config.trim().is_empty() || config_object(&self.config).is_some();
             if !valid {
                 ui.label(RichText::new(t("⚠ JSON không hợp lệ: đang bỏ qua cấu hình")).size(12.0).color(err_red(p)));
             }
@@ -5842,6 +6104,41 @@ impl Mermaid {
         }
     }
 
+    /// "Diagram 1 / 3" with previous and next at the preview's bottom left (`up` above its edge),
+    /// for a Markdown file with several diagrams.
+    fn block_bar(&mut self, ui: &mut egui::Ui, p: &Palette, pv_rect: egui::Rect, up: f32) {
+        let n = blocks(&self.code).len();
+        if n < 2 {
+            return;
+        }
+        let cur = self.block.min(n - 1);
+        let mut to = None;
+        let r = egui::Rect::from_min_size(pv_rect.left_bottom() + egui::vec2(14.0, -up), egui::vec2(200.0, 38.0));
+        let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        egui::Frame::new()
+            .fill(p.bg)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(19)
+            .shadow(egui::epaint::Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(if p.dark { 80 } else { 22 }) })
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(&mut bui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.add_enabled(cur > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-left", t("Sơ đồ trước trong file"))).clicked() {
+                        to = Some(cur - 1);
+                    }
+                    ui.label(RichText::new(crate::i18n::tf(format!("Sơ đồ {} / {}", cur + 1, n))).size(12.5).color(p.fg2));
+                    if ui.add_enabled(cur + 1 < n, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "chevron-right", t("Sơ đồ sau trong file"))).clicked() {
+                        to = Some(cur + 1);
+                    }
+                });
+            });
+        if let Some(k) = to {
+            self.pick_block(k, true);
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn preview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, pv_rect: egui::Rect, ppp: f32) {
         let dark = p.dark;
         // Preview: dotted canvas, diagram on a card.
@@ -5942,7 +6239,8 @@ impl Mermaid {
                 self.pan = egui::Vec2::ZERO;
                 ui.close();
             }
-            if let Some(code) = flip_direction(&self.code) {
+            let turned = flip_direction(&self.view()).map(|v| merge_block(&self.code, self.block, &v));
+            if let Some(code) = turned {
                 if ui.button(t("Đổi hướng sơ đồ (ngang / dọc)")).on_hover_text(t("Sửa LR ↔ TD, RL ↔ BT ở dòng đầu")).clicked() {
                     self.code = code;
                     self.dirty = true;
@@ -6068,13 +6366,14 @@ impl Mermaid {
         }
 
         self.minimap_ui(ui, p, pv_rect, base);
+        self.block_bar(ui, p, pv_rect, if pv_rect.width() < zw + 230.0 { 98.0 } else { 52.0 });
 
         // Error banner (the last good diagram stays visible); click for the full text.
         if let Some(e) = self.error.clone() {
             let full = self.error_open;
             // A missing bracket or `end` needs no AI. Worked out once per text, not every frame.
             if self.fix_for.as_ref().is_none_or(|f| f.0 != self.code) {
-                self.fix_for = Some((self.code.clone(), Some(&self.code).filter(|c| c.len() < 50_000).and_then(|c| quick_fix(c))));
+                self.fix_for = Some((self.code.clone(), Some(&self.code).filter(|c| c.len() < 50_000).and_then(|_| quick_fix(&self.view())).map(|(what, v)| (what, merge_block(&self.code, self.block, &v)))));
             }
             let fix = self.fix_for.as_ref().and_then(|f| f.1.clone());
             let place = error_pos(&e).filter(|_| !self.present);
@@ -8259,6 +8558,102 @@ mod tests {
         let (pm, n) = pixmap(r#"<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="100"/>"#, 4.0, None).unwrap();
         assert_eq!((pm.width(), pm.height()), ((n.x * capped_scale(n, 4.0)).ceil() as u32, (n.y * capped_scale(n, 4.0)).ceil() as u32));
         assert_eq!(pm.width(), 8000);
+        // A very long picture stays under the cap too: a wider texture is a panic.
+        let (pm, _) = pixmap(r#"<svg xmlns="http://www.w3.org/2000/svg" width="700000" height="10"/>"#, 2.0, None).unwrap();
+        assert!(pm.width() <= 8001 && pm.height() == 1, "{} x {}", pm.width(), pm.height());
+    }
+
+    #[test]
+    fn a_config_that_is_no_object_is_ignored() {
+        for odd in ["[]", "1", "\"x\"", "true", "null", "{", ""] {
+            assert!(config_object(odd).is_none(), "{odd}");
+            assert_eq!(live_config(odd, "auto"), serde_json::json!({ "theme": "default" }), "{odd}");
+        }
+        assert_eq!(live_config("{\"a\": 1}", "dark"), serde_json::json!({ "a": 1, "theme": "dark" }));
+        assert_eq!(live_config("{\"theme\": \"base\"}", "dark")["theme"], "base");
+    }
+
+    #[test]
+    fn a_cut_off_answer_is_an_error() {
+        let v = |stop: &str, text: &str| serde_json::json!({ "stop_reason": stop, "content": [{ "type": "text", "text": text }] });
+        let whole = "```mermaid\nflowchart LR\n A --> B\n```";
+        assert_eq!(api_answer(&v("end_turn", whole)).unwrap(), "flowchart LR\n A --> B\n");
+        assert!(api_answer(&v("max_tokens", whole)).is_err());
+        assert!(ai_extract("```mermaid\nflowchart LR\n A --> B").is_err());
+        assert_eq!(ai_extract("flowchart LR\n A --> B").unwrap(), "flowchart LR\n A --> B\n");
+        assert_eq!(api_answer(&serde_json::json!({ "error": { "message": "no" } })), Err("no".to_string()));
+    }
+
+    #[test]
+    fn quoted_labels_in_a_row_may_span_lines() {
+        let code = "flowchart LR\n    A[\"one\n    two\"] --> B[\"three\n    four\"]\n    B --> C";
+        assert_eq!(prepare(code), "flowchart LR\n    A[\"one<br/>two\"] --> B[\"three<br/>four\"]\n\n\n    B --> C");
+        assert!(to_svg(code, &look("auto", "")).is_ok());
+    }
+
+    const DOC: &str = "# Tài liệu\n\n```mermaid\nflowchart LR\n    A --> B\n```\nGiữa\n```js\nlet a;\n```\n  ~~~mermaid\n  sequenceDiagram\n      X->>Y: chào\n  ~~~\nCuối\n";
+
+    #[test]
+    fn markdown_diagrams_are_found() {
+        assert_eq!(blocks(DOC), [(2, 5), (10, 13)]);
+        assert!(blocks("flowchart LR\n    A --> B\n").is_empty());
+        // One block without the word; other code blocks are no diagrams once there is one.
+        assert_eq!(blocks("\u{feff}```\npie\n```"), [(0, 2)]);
+        assert_eq!(blocks("```js\n1\n```\n```mermaid\r\npie\r\n```"), [(3, 5)]);
+        // Never closed: up to the next fence, or the end.
+        assert_eq!(blocks("```mermaid\npie\n```mermaid\npie"), [(0, 2), (2, 4)]);
+        // An example of Markdown in Markdown counts only when there is nothing else.
+        let sample = "x\n````md\n```mermaid\npie\n```\n````\n";
+        assert_eq!(blocks(sample), [(2, 4)]);
+        assert_eq!(blocks(&format!("{sample}```mermaid\npie\n```")), [(6, 8)]);
+    }
+
+    #[test]
+    fn each_diagram_is_read_on_its_own() {
+        for (n, kind) in [(0, "Flowchart"), (1, "Sequence"), (9, "Sequence")] {
+            let v = only_block(DOC, n);
+            assert_eq!(kind_of(&v).map(|k| k.0), Some(kind));
+            assert_eq!((v.chars().count(), v.lines().count()), (DOC.chars().count(), DOC.lines().count()));
+            assert_eq!(merge_block(DOC, n, &v), DOC);
+            assert!(to_svg(&v, &look("auto", "")).is_ok());
+        }
+        assert_eq!(block_text(DOC, 0), "flowchart LR\n    A --> B\n");
+        assert_eq!(block_text(DOC, 1), "sequenceDiagram\n    X->>Y: chào\n");
+        assert_eq!((only_block("pie", 3).as_ref(), block_text("pie", 3).as_str()), ("pie", "pie"));
+    }
+
+    #[test]
+    fn writes_go_into_the_right_diagram_only() {
+        // An AI answer: the prose and the other diagram stay, the fence's indentation is kept.
+        assert_eq!(put_block(DOC, 0, "pie\n    \"A\" : 1\n").unwrap(), DOC.replace("flowchart LR\n    A --> B", "pie\n    \"A\" : 1"));
+        assert_eq!(put_block(DOC, 1, "pie\n    \"A\" : 1\n").unwrap(), DOC.replace("  sequenceDiagram\n      X->>Y: chào", "  pie\n      \"A\" : 1"));
+        assert_eq!(put_block("a\r\n```mermaid\r\nx\r\n```\r\nb", 0, "p\nq\n").unwrap(), "a\r\n```mermaid\r\np\r\nq\r\n```\r\nb");
+        assert_eq!(put_block("flowchart LR\n", 0, "pie\n").unwrap(), "pie\n");
+        // Where the diagram ends is not known.
+        assert_eq!(put_block("```mermaid\npie\n\nprose", 0, "pie\n"), None);
+        assert_eq!(put_block("a\r```mermaid\rpie\r```\rb", 0, "pie\n"), None);
+        // The one-click repair and the turned direction.
+        let open = DOC.replace("A --> B", "A --> B[x").replace("Cuối", "```mermaid\nflowchart TD\n    C[y\n```");
+        let fix = |n: usize| merge_block(&open, n, &quick_fix(&only_block(&open, n)).unwrap().1);
+        assert_eq!(fix(0), open.replace("B[x", "B[x]"));
+        assert_eq!(fix(2), open.replace("C[y", "C[y]"));
+        assert_eq!(merge_block(&open, 2, &flip_direction(&only_block(&open, 2)).unwrap()), open.replace("flowchart TD", "flowchart LR"));
+        // Insert: at the cursor inside the diagram, else at its end.
+        let end = DOC.replace("A --> B\n", "A --> B\n    C\n");
+        for cursor in [None, Some(0), Some(DOC.chars().count())] {
+            let (s, a, b) = insert_in_block(DOC, 0, cursor, "${C}");
+            assert_eq!(s, end);
+            assert_eq!(s.chars().skip(a).take(b - a).collect::<String>(), "C");
+        }
+        let at = DOC.chars().collect::<Vec<_>>().windows(3).position(|w| w == ['c', 'h', 'à']).unwrap();
+        assert_eq!(insert_in_block(DOC, 1, Some(at), "Y->>X: ok").0, DOC.replace("chào\n", "chào\n      Y->>X: ok\n"));
+    }
+
+    #[test]
+    fn errors_for_the_ai_count_from_the_diagram() {
+        assert_eq!(shift_lines("Dòng 12, cột 4: x", 10), "Dòng 2, cột 4: x");
+        assert_eq!(shift_lines("unexpected '-->' at 13:5", 10), "unexpected '-->' at 3:5");
+        assert_eq!(shift_lines("Line 3: x", 0), "Line 3: x");
     }
 
     #[test]

@@ -3427,6 +3427,10 @@ impl Repo {
             }
             match r {
                 Ok(v) => {
+                    // A broken branch or tag: only the history of HEAD could be read. Said once.
+                    if let Some(e) = v["logError"].as_str().filter(|e| self.snap.as_ref().is_none_or(|s| s["logError"].as_str() != Some(*e))) {
+                        crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::tf(format!("Có nhánh hoặc tag hỏng nên chỉ hiện lịch sử của HEAD: {e}")));
+                    }
                     self.snap = Some(Arc::new(v));
                     self.snap_err = None;
                     self.load_ahead_behind(ctx);
