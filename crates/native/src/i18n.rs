@@ -8876,6 +8876,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã khôi phục: {at}", "Restored: {at}"),
             ("Mọi máy", "All computers"),
             ("Chỉ máy này", "This computer only"),
+            ("Thống kê của bảng có thể đã cũ: chạy ANALYZE cho bảng rồi xem lại kế hoạch", "The table's statistics may be out of date: run ANALYZE on the table, then look at the plan again"),
+            ("Dữ liệu sắp xếp không vừa bộ nhớ: thêm index theo thứ tự cần, hoặc tăng work_mem", "The sorted data did not fit in memory: add an index in the order you need, or raise work_mem"),
+            ("Kết quả trung gian được ghi ra bảng tạm: lọc bớt dòng trước, hoặc thêm index cho cột nhóm", "The intermediate result goes into a temporary table: filter rows earlier, or add an index on the grouped columns"),
+            ("Một index đúng các cột sắp xếp / nhóm, theo đúng thứ tự, giúp bỏ được bước này", "An index on exactly the sorted / grouped columns, in the same order, removes this step"),
+            ("Dòng {}: {}", "Line {}: {}"),
+            ("Dấu nháy mở ở dòng {line} không được đóng: phần còn lại của file bị đọc thành một ô", "The quote opened on line {line} is never closed: the rest of the file was read as one cell"),
         ])
     })
 }
