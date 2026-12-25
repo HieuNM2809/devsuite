@@ -8545,6 +8545,21 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mở shell trong container (docker exec)", "Open a shell in the container (docker exec)"),
             ("Thử lại với sudo", "Retry with sudo"),
             ("Đã dừng chờ kết quả. Lệnh có thể vẫn đang chạy trên server.", "Stopped waiting for the result. The command may still be running on the server."),
+            ("Phím tắt\nCtrl+O   Mở file\nCtrl+S / Ctrl+Shift+S   Lưu bảng vào file / Lưu thành file khác\nCtrl+V   Dán bảng mới (khi chưa có bảng) hoặc dán vào ô đang chọn (thêm dòng nếu cần)\nCtrl+F   Lọc dòng (Enter: về bảng)\nCtrl+G   Tới dòng theo số\nCtrl+H   Tìm và thay thế trong các dòng đang hiện\nMũi tên, Tab, PgUp/PgDn, Home/End   Di chuyển giữa các ô\nCtrl+mũi tên, Ctrl+Home/End   Tới mép bảng\nShift+di chuyển, Shift+nhấp, kéo chuột   Chọn vùng; Ctrl+A chọn tất cả\nNhấp hoặc kéo trên số dòng   Chọn cả dòng; nhấp # chọn tất cả\nCtrl+Space / Shift+Space   Chọn cả cột / cả dòng\nEnter, F2 hoặc gõ phím   Sửa ô (Enter lưu, Esc huỷ)\nDelete   Xoá nội dung ô / vùng chọn\nCtrl+D   Điền xuống: chép dòng đầu của vùng chọn (hoặc dòng phía trên) xuống\nCtrl+C / Ctrl+X   Sao chép / cắt ô hoặc vùng chọn (TSV, dán được vào Excel)\nCtrl+Z / Ctrl+Y   Hoàn tác / làm lại\nCtrl+Enter   Nạp văn bản nguồn vào bảng\nCtrl+S (tab Chuyển đổi)   Lưu kết quả chuyển đổi\nCtrl+Shift+C   Sao chép kết quả chuyển đổi\nNhấp tiêu đề cột để sắp xếp; kéo mép tiêu đề để đổi độ rộng, nhấp đúp để vừa khít", "Shortcuts\nCtrl+O   Open file\nCtrl+S / Ctrl+Shift+S   Save table to its file / Save as another file\nCtrl+V   Paste a new table (when none is open) or paste into the selected cell (adds rows if needed)\nCtrl+F   Filter rows (Enter: back to the table)\nCtrl+G   Go to a row by number\nCtrl+H   Find and replace in the shown rows\nArrows, Tab, PgUp/PgDn, Home/End   Move between cells\nCtrl+arrow, Ctrl+Home/End   Jump to the table edge\nShift+move, Shift+click, mouse drag   Select a block; Ctrl+A selects all\nClick or drag on the row numbers   Select whole rows; click # to select all\nCtrl+Space / Shift+Space   Select the whole column / row\nEnter, F2 or start typing   Edit cell (Enter saves, Esc cancels)\nDelete   Clear cell / selection\nCtrl+D   Fill down: copy the selection's first row (or the row above) down\nCtrl+C / Ctrl+X   Copy / cut cell or selection (TSV, pastes into Excel)\nCtrl+Z / Ctrl+Y   Undo / redo\nCtrl+Enter   Load the source text into the table\nCtrl+S (Convert tab)   Save the conversion result\nCtrl+Shift+C   Copy the conversion result\nClick a column header to sort; drag its edge to resize, double-click to fit"),
+            ("Nhập một số dòng có trong bảng", "Enter a row number that is in the table"),
+            ("Dòng {} đang bị bộ lọc ẩn", "Row {} is hidden by the filter"),
+            ("Chèn dòng hoặc cột cạnh ô đang chọn", "Insert a row or column next to the selected cell"),
+            ("Xoá dòng hoặc cột đang chọn", "Delete the selected row or column"),
+            ("Tới dòng theo số  (Ctrl+G)", "Go to a row by number  (Ctrl+G)"),
+            ("Tới dòng…  (Ctrl+G)", "Go to row…  (Ctrl+G)"),
+            ("Tới dòng (1–{})", "Go to row (1–{})"),
+            ("Tới", "Go"),
+            ("{} · {} dòng văn bản", "{} · {} lines"),
+            ("Bảng chưa có dòng nào: bấm “Chèn” hoặc dán (Ctrl+V) để thêm", "The table has no rows yet: click “Insert” or paste (Ctrl+V) to add some"),
+            ("Tên cột", "Column"),
+            ("Nhấp để lọc các dòng trống ở cột này", "Click to show the rows where this column is empty"),
+            ("File đã thay đổi trên đĩa", "The file has changed on disk"),
+            ("Chương trình khác đã sửa file này sau khi bạn mở. Ghi đè sẽ mất các thay đổi đó; để giữ cả hai, bấm Huỷ rồi chọn “Lưu thành…”.", "Another program changed this file after you opened it. Overwriting loses those changes; to keep both, click Cancel and choose “Save as…”."),
         ])
     })
 }
