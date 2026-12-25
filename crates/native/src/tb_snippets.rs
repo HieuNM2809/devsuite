@@ -1335,11 +1335,13 @@ impl State {
                     r.request_focus();
                     self.focus_search = false;
                 }
-                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // egui takes the focus away on Escape before the field is drawn.
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.query.clear();
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if let Some(id) = self.selected {
+                    // Only what the list shows: with no match, the snippet picked before stays open.
+                    if let Some(id) = self.selected.filter(|id| self.view.iter().any(|&v| self.snippets.get(v).is_some_and(|s| s.id == *id))) {
                         let ctx = ui.ctx().clone();
                         self.copy(&ctx, id);
                     }
@@ -1436,8 +1438,11 @@ impl State {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
                     ui.spacing_mut().interact_size.y = 24.0;
-                    if favs > 0 {
-                        if chip(ui, p, &star, favs, self.fav_only, None).on_hover_text(t("Chỉ hiện đoạn mã đã gắn sao")).clicked() {
+                    // With one row per group the star leads the folders, after their label, so the
+                    // chips of every row start in one column.
+                    let star_in = !flow && groups[0].0 == t("Thư mục");
+                    if favs > 0 && !star_in {
+                        if star_chip(ui, p, &star, favs, self.fav_only) {
                             self.fav_only ^= true;
                         }
                         ui.add_space(6.0);
@@ -1458,6 +1463,9 @@ impl State {
                                 ui.end_row();
                             }
                             chips_label(ui, p, label, Some(label_w), 0.0);
+                        }
+                        if g == 0 && star_in && favs > 0 && star_chip(ui, p, &star, favs, self.fav_only) {
+                            self.fav_only ^= true;
                         }
                         for c in chips.iter().zip(&shown).filter(|x| *x.1).map(|x| x.0) {
                             let r = chip(ui, p, &c.text, c.count, c.on, c.dot);
@@ -1629,8 +1637,31 @@ impl State {
         let (mut do_copy, mut do_dup, mut do_del, mut do_fav, mut do_md) = (false, false, false, false, false);
         let pad = if narrow { 8 } else { 0 };
         egui::Frame::new().inner_margin(egui::Margin::same(pad)).show(ui, |ui| {
-            // Title and actions.
+            // Title and actions; in a small pane, where they left the title a word, the actions go
+            // on a line of their own, "Sao chép" as wide as the room left.
             ui.spacing_mut().interact_size.y = 30.0;
+            let compact = ui.available_width() < 480.0;
+            let fav = self.snippets[i].favorite;
+            let mut actions = |ui: &mut egui::Ui| {
+                do_del = kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá")).clicked();
+                do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản (Ctrl+D)")).clicked();
+                // As big as its neighbours; the star is gold when set.
+                let r = kit::btn(ui, p, "", "").on_hover_text(if fav { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao — vào mục Yêu thích (Ctrl+Shift+S)") });
+                if fav {
+                    ui.painter().text(r.rect.center(), egui::Align2::CENTER_CENTER, "★", egui::FontId::proportional(17.0), STAR);
+                } else {
+                    crate::icons::paint(ui, egui::Rect::from_center_size(r.rect.center(), Vec2::splat(15.0)), "star", 15.0, p.fg2);
+                }
+                do_fav = r.clicked();
+                let cb = ui.add_sized([if compact { ui.available_width() } else { 104.0 }, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text(t("Sao chép mã (Ctrl+Enter); chuột phải: dạng khối Markdown"));
+                do_copy = cb.clicked();
+                cb.context_menu(|ui| {
+                    if ui.button(t("Sao chép dạng khối Markdown")).clicked() {
+                        do_md = true;
+                        ui.close();
+                    }
+                });
+            };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if narrow && kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Quay lại")).clicked() {
@@ -1641,7 +1672,7 @@ impl State {
                 let s = &mut self.snippets[i];
                 // An id per snippet: with a shared one, Ctrl+Z after picking another snippet put
                 // the title of the one left behind into it.
-                let width = (ui.available_width() - actions_w).max(80.0);
+                let width = (ui.available_width() - if compact { 4.0 } else { actions_w }).max(80.0);
                 let r = crate::tb_notes::title_edit(ui, p, egui::Id::NULL.with(("tb-snip-title", id)), &mut s.title, 16.0, width);
                 if self.focus_title {
                     r.request_focus();
@@ -1652,24 +1683,16 @@ impl State {
                     self.focus_title = false;
                 }
                 changed |= r.changed();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    do_del = kit::btn(ui, p, "trash", "").on_hover_text(t("Xoá")).clicked();
-                    do_dup = kit::btn(ui, p, "copy", "").on_hover_text(t("Nhân bản (Ctrl+D)")).clicked();
-                    let fav = self.snippets[i].favorite;
-                    // As big as its neighbours; the star is gold when set.
-                    let r = kit::btn(ui, p, "", "").on_hover_text(if fav { t("Bỏ sao (Ctrl+Shift+S)") } else { t("Gắn sao — vào mục Yêu thích (Ctrl+Shift+S)") });
-                    crate::icons::paint(ui, egui::Rect::from_center_size(r.rect.center(), Vec2::splat(15.0)), "star", 15.0, if fav { STAR } else { p.fg2 });
-                    do_fav = r.clicked();
-                    let cb = ui.add_sized([104.0, 30.0], kit::primary(t("Sao chép"), p)).on_hover_text(t("Sao chép mã (Ctrl+Enter); chuột phải: dạng khối Markdown"));
-                    do_copy = cb.clicked();
-                    cb.context_menu(|ui| {
-                        if ui.button(t("Sao chép dạng khối Markdown")).clicked() {
-                            do_md = true;
-                            ui.close();
-                        }
-                    });
-                });
+                if !compact {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut actions);
+                }
             });
+            if compact {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), &mut actions);
+                });
+            }
             ui.add_space(6.0);
             // Folder, language and tags.
             let folders = folder_counts(&self.snippets);
@@ -1918,9 +1941,16 @@ impl State {
                 let field_id = |k: usize| egui::Id::NULL.with(("tb-snip-fill-field", k));
                 // Many fields scroll: the preview and the buttons (about 350 px with the margins)
                 // must stay inside the window.
-                let fields_h = (ctx.content_rect().height() - 370.0).max(114.0);
+                // A field is 30 px and its gap 8: cut in the middle of one, so it is plain that there
+                // are more (a cut in a gap looked like the end).
+                let room = (ctx.content_rect().height() - 370.0).max(114.0);
+                let all = n as f32 * 38.0 - 8.0;
+                let scrolls = all > room;
+                let fields_h = if scrolls { ((room - 15.0) / 38.0).floor() * 38.0 + 15.0 } else { all };
+                // The fields end where the preview does, or before the scroll bar.
+                let field_w = w - 122.0 - if scrolls { 12.0 } else { 0.0 };
                 egui::ScrollArea::vertical().id_salt("tb-snip-fill-fields").max_height(fields_h).auto_shrink([false, true]).show(ui, |ui| {
-                egui::Grid::new("tb-snip-fill-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                egui::Grid::new("tb-snip-fill-grid").num_columns(2).min_col_width(112.0).spacing([10.0, 8.0]).show(ui, |ui| {
                     for (k, (ph, v)) in form.fields.iter_mut().enumerate() {
                         // A long `${1:text}` label is shortened so the field keeps its room.
                         let full = ph.label();
@@ -1928,7 +1958,7 @@ impl State {
                         let tip = if ph.number().is_some() { tf(format!("Vị trí ${}", ph.name)) } else { format!("${{{}}}", ph.name) };
                         let tip = if shown != full { format!("{full}\n{tip}") } else { tip };
                         ui.label(RichText::new(shown).size(13.0).color(p.fg2)).on_hover_text(tip);
-                        let r = ui.add_sized([w - 130.0, 30.0], egui::TextEdit::singleline(v).id(field_id(k)).hint_text(ph.default.as_str()).align(egui::Align2::LEFT_CENTER));
+                        let r = ui.add_sized([field_w, 30.0], egui::TextEdit::singleline(v).id(field_id(k)).hint_text(ph.default.as_str()).align(egui::Align2::LEFT_CENTER));
                         if k == 0 && form.focus {
                             r.request_focus();
                         }
@@ -1936,13 +1966,7 @@ impl State {
                             r.scroll_to_me(None);
                         }
                         // Enter goes to the next field, and copies from the last one.
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            if k + 1 == n {
-                                copy = true;
-                            } else {
-                                ui.memory_mut(|m| m.request_focus(field_id(k + 1)));
-                            }
-                        }
+                        copy |= enter_moves_on(ui, &r, (k + 1 < n).then(|| field_id(k + 1)));
                         ui.end_row();
                     }
                 });
@@ -2109,6 +2133,24 @@ fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool, dot:
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Enter in the field `r` goes to the field `next`. Returns true when there is none: the form is done.
+fn enter_moves_on(ui: &egui::Ui, r: &egui::Response, next: Option<egui::Id>) -> bool {
+    if !r.lost_focus() || !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        return false;
+    }
+    let Some(next) = next else { return true };
+    // The next field is drawn later in this pass: seeing the same Enter it would give the focus
+    // away again.
+    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    ui.memory_mut(|m| m.request_focus(next));
+    false
+}
+
+/// The "Yêu thích" chip. Returns whether it was clicked.
+fn star_chip(ui: &mut egui::Ui, p: &Palette, text: &str, count: usize, on: bool) -> bool {
+    chip(ui, p, text, count, on, None).on_hover_text(t("Chỉ hiện đoạn mã đã gắn sao")).clicked()
+}
+
 /// A tag of the open snippet with a × that removes it.
 fn tag_chip(ui: &mut egui::Ui, p: &Palette, tag: &str) -> egui::Response {
     let font = egui::FontId::proportional(12.0);
@@ -2153,7 +2195,7 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool, query: &str) -> (
     // A starred snippet has a small star before its title.
     let star_w = if s.favorite { 16.0 } else { 0.0 };
     if s.favorite {
-        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(left + 6.0, rect.top() + 15.0), Vec2::splat(12.0)), "star", 12.0, STAR);
+        ui.painter().text(egui::pos2(left + 6.0, rect.top() + 15.0), egui::Align2::CENTER_CENTER, "★", egui::FontId::proportional(13.0), STAR);
     }
     let full = display_title(&s.title);
     let title = crate::tb_notes::elide_semibold(ui, &full, (right - left - side - star_w).max(10.0), 13.0);
@@ -2226,6 +2268,35 @@ mod tests {
         assert_eq!(remember_key(1, &ph("base")), remember_key(2, &ph("base")));
         assert_ne!(remember_key(1, &ph("1")), remember_key(2, &ph("1")));
         assert_eq!(remember_key(7, &ph("1")), "7:1");
+    }
+
+    #[test]
+    fn enter_walks_the_fill_fields_and_ends_at_the_last() {
+        let ctx = egui::Context::default();
+        let ids = [egui::Id::NULL.with("f0"), egui::Id::NULL.with("f1")];
+        let mut vals = [String::new(), String::new()];
+        let mut frame = |events: Vec<egui::Event>, focus: bool| {
+            let mut done = false;
+            let raw = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                for k in 0..2 {
+                    let r = ui.add(egui::TextEdit::singleline(&mut vals[k]).id(ids[k]));
+                    if focus && k == 0 {
+                        r.request_focus();
+                    }
+                    done |= enter_moves_on(ui, &r, ids.get(k + 1).copied());
+                }
+            });
+            out.textures_delta.clear();
+            (done, ctx.memory(|m| m.focused()))
+        };
+        let enter = || vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+        frame(vec![], true);
+        assert_eq!(frame(vec![egui::Event::Text("a".into())], false), (false, Some(ids[0])));
+        assert_eq!(frame(enter(), false), (false, Some(ids[1])));
+        assert_eq!(frame(vec![egui::Event::Text("b".into())], false), (false, Some(ids[1])));
+        assert!(frame(enter(), false).0, "Enter in the last field copies");
+        assert_eq!(vals, ["a", "b"]);
     }
 
     #[test]

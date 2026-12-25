@@ -249,15 +249,16 @@ enum Block {
     Quote { kind: Option<BlockQuoteKind>, blocks: Vec<Block> },
     /// A callout as Obsidian writes them: `> [!kind] Title`, any kind, `fold` for `[!kind]+` (open)
     /// and `[!kind]-` (closed). The five bare GitHub alerts stay `Quote`.
-    Callout { kind: String, title: Vec<Run>, fold: Option<bool>, blocks: Vec<Block> },
+    /// `no`: its number among the document's callouts and `<details>`: what its open state goes by.
+    Callout { no: usize, kind: String, title: Vec<Run>, fold: Option<bool>, blocks: Vec<Block> },
     /// `loose`: items were separated by blank lines, so they get paragraph spacing.
     List { start: Option<u64>, loose: bool, items: Vec<Item> },
     Rule,
     Table { align: Vec<Alignment>, head: Vec<Vec<Run>>, rows: Vec<Vec<Vec<Run>>> },
     /// HTML `align="center"` or `<center>`.
     Center(Vec<Block>),
-    /// HTML `<details>` with its `<summary>`.
-    Details { summary: Vec<Run>, open: bool, blocks: Vec<Block> },
+    /// HTML `<details>` with its `<summary>`; `no` as in `Callout`.
+    Details { no: usize, summary: Vec<Run>, open: bool, blocks: Vec<Block> },
     /// Footnote definitions by label, in the order they are first referenced (number = index + 1).
     Footnotes(Vec<(String, Vec<Block>)>),
     /// A definition list: each term with its definitions (`Term` then `: definition` lines).
@@ -270,13 +271,13 @@ type DefEntry = (Vec<Run>, Vec<Vec<Block>>);
 enum Frame {
     Root(Vec<Block>),
     Quote(Option<BlockQuoteKind>, Vec<Block>),
-    /// A quote whose first line turned out to be a callout head: (kind, title, fold, blocks).
-    Callout(String, Vec<Run>, Option<bool>, Vec<Block>),
+    /// A quote whose first line turned out to be a callout head: (number, kind, title, fold, blocks).
+    Callout(usize, String, Vec<Run>, Option<bool>, Vec<Block>),
     List(Option<u64>, bool, Vec<Item>),
     Item(Option<bool>, usize, Vec<Block>),
     Note(String, Vec<Block>),
     Center(Vec<Block>),
-    Details(Vec<Run>, bool, Vec<Block>),
+    Details(usize, Vec<Run>, bool, Vec<Block>),
     DefList(Vec<DefEntry>),
     Def(Vec<Block>),
 }
@@ -284,7 +285,7 @@ enum Frame {
 impl Frame {
     fn blocks(&mut self) -> Option<&mut Vec<Block>> {
         match self {
-            Frame::Root(b) | Frame::Quote(_, b) | Frame::Callout(_, _, _, b) | Frame::Item(_, _, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, b) | Frame::Def(b) => Some(b),
+            Frame::Root(b) | Frame::Quote(_, b) | Frame::Callout(_, _, _, _, b) | Frame::Item(_, _, b) | Frame::Note(_, b) | Frame::Center(b) | Frame::Details(_, _, _, b) | Frame::Def(b) => Some(b),
             Frame::List(..) | Frame::DefList(_) => None,
         }
     }
@@ -333,6 +334,8 @@ struct Parse {
     slugs: HashMap<String, usize>,
     /// Task markers seen so far.
     tasks: usize,
+    /// Callouts and `<details>` seen so far.
+    folds: usize,
     /// Containers not opened because the nesting was already `MAX_NEST` deep (their content
     /// goes into the innermost container that was opened).
     flat: usize,
@@ -384,7 +387,8 @@ impl Parse {
         first.text.drain(..at);
         let title = self.take_runs();
         if let Some(f) = self.stack.last_mut() {
-            *f = Frame::Callout(kind, title, fold, vec![]);
+            *f = Frame::Callout(self.folds, kind, title, fold, vec![]);
+            self.folds += 1;
         }
         true
     }
@@ -631,7 +635,7 @@ impl Parse {
                 self.close_md();
                 match self.pop_if(|f| matches!(f, Frame::Quote(..) | Frame::Callout(..))) {
                     Some(Frame::Quote(kind, blocks)) => self.push(Block::Quote { kind, blocks }),
-                    Some(Frame::Callout(kind, title, fold, blocks)) => self.push(Block::Callout { kind, title, fold, blocks }),
+                    Some(Frame::Callout(no, kind, title, fold, blocks)) => self.push(Block::Callout { no, kind, title, fold, blocks }),
                     _ => {}
                 }
             }
@@ -880,7 +884,8 @@ impl Parse {
         let frame = if depth > MAX_NEST {
             false
         } else if name == "details" {
-            self.stack.push(Frame::Details(vec![], attr(rest, "open").is_some(), vec![]));
+            self.stack.push(Frame::Details(self.folds, vec![], attr(rest, "open").is_some(), vec![]));
+            self.folds += 1;
             true
         } else if center {
             self.stack.push(Frame::Center(vec![]));
@@ -920,7 +925,7 @@ impl Parse {
         if o.frame && self.stack.len() > o.depth && self.stack.last().is_some_and(Frame::is_html) {
             match self.stack.pop() {
                 Some(Frame::Center(b)) if !b.is_empty() => self.push(Block::Center(b)),
-                Some(Frame::Details(summary, open, blocks)) => self.push(Block::Details { summary, open, blocks }),
+                Some(Frame::Details(no, summary, open, blocks)) => self.push(Block::Details { no, summary, open, blocks }),
                 _ => {}
             }
         }
@@ -929,7 +934,7 @@ impl Parse {
     fn end_summary(&mut self) {
         self.in_summary = false;
         let runs = self.take_runs();
-        if let Some(Frame::Details(summary, _, _)) = self.stack.last_mut() {
+        if let Some(Frame::Details(_, summary, _, _)) = self.stack.last_mut() {
             *summary = runs;
         } else if !runs.is_empty() {
             self.push(Block::Para(runs));
@@ -948,11 +953,11 @@ impl Parse {
         while self.stack.len() > 1 {
             let b = match self.stack.pop() {
                 Some(Frame::Quote(kind, blocks)) => Block::Quote { kind, blocks },
-                Some(Frame::Callout(kind, title, fold, blocks)) => Block::Callout { kind, title, fold, blocks },
+                Some(Frame::Callout(no, kind, title, fold, blocks)) => Block::Callout { no, kind, title, fold, blocks },
                 Some(Frame::List(start, loose, items)) => Block::List { start, loose, items },
                 Some(Frame::Item(task, no, blocks)) => Block::List { start: None, loose: false, items: vec![Item { task, no, blocks }] },
                 Some(Frame::Center(b)) => Block::Center(b),
-                Some(Frame::Details(summary, open, blocks)) => Block::Details { summary, open, blocks },
+                Some(Frame::Details(no, summary, open, blocks)) => Block::Details { no, summary, open, blocks },
                 Some(Frame::Note(label, blocks)) => {
                     self.notes.push((label, blocks));
                     continue;
@@ -1070,9 +1075,8 @@ fn front_matter(text: &str) -> Option<(&str, &str)> {
 fn trim_runs(mut runs: Vec<Run>) -> Vec<Run> {
     let plain = |r: &Run| r.image.is_none() && !r.code && !r.math;
     let blank = |r: &Run| plain(r) && r.text.trim().is_empty();
-    while runs.first().is_some_and(blank) {
-        runs.remove(0);
-    }
+    let lead = runs.iter().take_while(|r| blank(r)).count();
+    runs.drain(..lead);
     while runs.last().is_some_and(blank) {
         runs.pop();
     }
@@ -1090,9 +1094,10 @@ fn trim_runs(mut runs: Vec<Run>) -> Vec<Run> {
 /// for other text.
 pub fn callout_head(s: &str) -> Option<(String, Option<bool>, usize)> {
     let rest = s.strip_prefix("[!")?;
-    let end = rest.find(']')?;
+    // Only as far as a kind can go: this runs again at every line of a quote.
+    let end = rest.bytes().take(25).position(|b| b == b']')?;
     let kind = &rest[..end];
-    if kind.is_empty() || kind.len() > 24 || !kind.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+    if kind.is_empty() || !kind.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
         return None;
     }
     let after = &rest[end + 1..];
@@ -1128,6 +1133,11 @@ pub fn mark_split(text: &str) -> Option<Vec<(bool, &str)>> {
         } else {
             None
         };
+        // Whether a mark closes does not depend on where the text opened: none after this one means
+        // none for the later ones, and looking again for each would be quadratic.
+        if opens && close.is_none() {
+            break;
+        }
         match close {
             Some(k) => {
                 if i > last {
@@ -1164,6 +1174,10 @@ fn mark_runs(runs: Vec<Run>) -> Vec<Run> {
     out
 }
 
+/// How many addresses that are not links after all are tried in one word: each try reads the rest
+/// of the word, so without a limit `(http://(http://…` would take quadratic time.
+const URL_TRIES: usize = 32;
+
 /// Bare `http(s)://` and `www.` URLs in text become links, like GitHub's autolinks.
 fn autolink(runs: Vec<Run>) -> Vec<Run> {
     let mut out = Vec::with_capacity(runs.len());
@@ -1173,19 +1187,25 @@ fn autolink(runs: Vec<Run>) -> Vec<Run> {
             continue;
         }
         let t = r.text.as_str();
-        let (mut last, mut i) = (0, 0);
+        let (mut last, mut i, mut tries) = (0, 0, 0);
         while i < t.len() {
             let rest = &t[i..];
+            if rest.starts_with(char::is_whitespace) {
+                tries = 0;
+            }
             let starts = rest.starts_with("https://") || rest.starts_with("http://") || rest.starts_with("www.");
             let edge = t[..i].chars().next_back().is_none_or(|c| c.is_whitespace() || "*_~(\"'".contains(c));
-            if starts && edge {
+            if starts && edge && tries < URL_TRIES {
+                tries += 1;
                 let end = rest.find(|c: char| c.is_whitespace() || c == '<').unwrap_or(rest.len());
                 let mut url = &rest[..end];
+                let mut extra = url.matches(')').count().saturating_sub(url.matches('(').count());
                 loop {
                     let n = url.len();
                     url = url.trim_end_matches(['?', '!', '.', ',', ':', ';', '*', '_', '~', '\'', '"']);
-                    if url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
+                    if extra > 0 && url.ends_with(')') {
                         url = &url[..url.len() - 1];
+                        extra -= 1;
                     }
                     if url.len() == n {
                         break;
@@ -1549,8 +1569,10 @@ fn html_tokens(s: &str) -> Vec<Tok<'_>> {
     let b = s.as_bytes();
     let mut out = vec![];
     let mut i = 0;
+    // Tags that never end: each was read to the end of the text, so after some the rest is text.
+    let mut open = 0;
     while i < b.len() {
-        if b[i] == b'<' {
+        if b[i] == b'<' && open < 64 {
             if s[i..].starts_with("<!--") {
                 i = s[i + 4..].find("-->").map_or(b.len(), |k| i + 4 + k + 3);
                 continue;
@@ -1578,6 +1600,7 @@ fn html_tokens(s: &str) -> Vec<Tok<'_>> {
                     i = j + 1;
                     continue;
                 }
+                open += 1;
             }
         }
         let j = s[i..].char_indices().skip(1).find(|&(_, c)| c == '<').map_or(s.len(), |(k, _)| i + k);
@@ -2095,7 +2118,7 @@ fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
         Block::Math { tex, text } => math_block_ui(ui, tex, text, env, cx, key_of(("math", tex, i, cx.depth))),
         Block::Code { lang, text } => code_ui(ui, lang, text, env, cx, key_of(("code", text, lang, i, cx.depth))),
         Block::Quote { kind, blocks } => quote_ui(ui, *kind, blocks, env, cx),
-        Block::Callout { kind, title, fold, blocks } => callout_ui(ui, callout_style(kind, p.dark, p.fg2), title, *fold, blocks, env, cx, key_of(("callout", kind, blocks.len(), i, cx.depth))),
+        Block::Callout { no, kind, title, fold, blocks } => callout_ui(ui, callout_style(kind, p.dark, p.fg2), title, *fold, blocks, env, cx, key_of(("callout", kind, blocks.len(), no))),
         Block::List { start, loose, items } => list_ui(ui, *start, *loose, items, env, cx),
         Block::Rule => {
             let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), (cx.size * 0.25).round()), egui::Sense::hover());
@@ -2106,7 +2129,7 @@ fn block_ui(ui: &mut egui::Ui, b: &Block, i: usize, env: &mut Env, cx: Cx) {
             table_ui(ui, align, head, rows, env, cx, key_of(("table", names, rows.len(), i, cx.depth)));
         }
         Block::Center(inner) => blocks_ui(ui, inner, env, Cx { center: true, tight: false, ..cx }, None),
-        Block::Details { summary, open, blocks } => details_ui(ui, summary, *open, blocks, env, cx, key_of(("details", i, cx.depth))),
+        Block::Details { no, summary, open, blocks } => details_ui(ui, summary, *open, blocks, env, cx, key_of(("details", no))),
         Block::Footnotes(notes) => footnotes_ui(ui, notes, env, cx),
         Block::DefList(entries) => deflist_ui(ui, entries, env, cx),
     }
@@ -3556,7 +3579,7 @@ mod tests {
     #[test]
     fn html_details_and_comments() {
         let b = parse("<!-- hidden -->\n\n<details>\n<summary>More</summary>\n\nHidden text\n\n</details>\n");
-        assert_eq!(b, vec![Block::Details { summary: vec![run("More")], open: false, blocks: vec![para("Hidden text")] }]);
+        assert_eq!(b, vec![Block::Details { no: 0, summary: vec![run("More")], open: false, blocks: vec![para("Hidden text")] }]);
     }
 
     #[test]
@@ -3988,14 +4011,61 @@ mod tests {
         assert_eq!(
             b,
             vec![
-                Block::Callout { kind: "tip".into(), title: vec![run("Dùng "), Run { strong: true, ..run("make") }], fold: None, blocks: vec![para("Nhanh hơn.")] },
-                Block::Callout { kind: "question".into(), title: vec![run("Vì sao?")], fold: Some(false), blocks: vec![para("Vì thế.")] },
-                Block::Callout { kind: "info".into(), title: vec![], fold: None, blocks: vec![para("Chữ")] },
+                Block::Callout { no: 0, kind: "tip".into(), title: vec![run("Dùng "), Run { strong: true, ..run("make") }], fold: None, blocks: vec![para("Nhanh hơn.")] },
+                Block::Callout { no: 1, kind: "question".into(), title: vec![run("Vì sao?")], fold: Some(false), blocks: vec![para("Vì thế.")] },
+                Block::Callout { no: 2, kind: "info".into(), title: vec![], fold: None, blocks: vec![para("Chữ")] },
                 Block::Quote { kind: None, blocks: vec![para("Chữ [!note] giữa câu")] },
             ]
         );
         // Headings inside keep their anchors.
         assert!(anchors("> [!info] A\n> ## Trong\n").contains("trong"));
+    }
+
+    #[test]
+    fn every_fold_has_a_number_of_its_own() {
+        fn walk(bs: &[Block], out: &mut Vec<usize>) {
+            for b in bs {
+                match b {
+                    Block::Callout { no, blocks, .. } | Block::Details { no, blocks, .. } => {
+                        out.push(*no);
+                        walk(blocks, out);
+                    }
+                    Block::Quote { blocks, .. } | Block::Center(blocks) => walk(blocks, out),
+                    Block::List { items, .. } => items.iter().for_each(|it| walk(&it.blocks, out)),
+                    _ => {}
+                }
+            }
+        }
+        // The same callout in two items, in a quote and in another callout.
+        let b = parse("- > [!tip]- A\n  > x\n- > [!tip]- A\n  > x\n\n> > [!tip]- A\n> > x\n\n> [!note]- B\n>\n> > [!tip]- A\n> > x\n\n<details><summary>A</summary>\n\nx\n\n</details>\n");
+        let mut nos = vec![];
+        walk(&b, &mut nos);
+        nos.sort();
+        assert_eq!(nos, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn hostile_text_is_read_in_linear_time() {
+        let t0 = std::time::Instant::now();
+        let n = 20_000;
+        // Marks that never close, after one that does.
+        let s = format!("==a== {}", "==b ".repeat(n));
+        assert_eq!(mark_split(&s).map(|v| v.len()), Some(2));
+        // Addresses that are no links, brackets after one that is.
+        assert_eq!(autolink(vec![run(&"(http://".repeat(n))]).len(), 1);
+        let v = autolink(vec![run(&format!("http://a.vn/x{}", ")".repeat(n)))]);
+        assert_eq!((v[0].text.as_str(), v.len()), ("http://a.vn/x", 2));
+        // Tags that never end; a callout head that never ends.
+        assert_eq!(html_tokens(&"<a ".repeat(n)).len(), n);
+        assert_eq!(parse(&format!("> [!a\n{}", "> b\n".repeat(n))).len(), 1);
+        assert!(t0.elapsed().as_secs() < 10, "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn a_failed_address_does_not_hide_the_next() {
+        let v = autolink(vec![run("(http://x(http://y.vn/a_(b)) và www.z.vn).")]);
+        let links: Vec<&str> = v.iter().filter_map(|r| r.link.as_deref()).collect();
+        assert_eq!(links, ["http://y.vn/a_(b)", "http://www.z.vn"]);
     }
 
     #[test]

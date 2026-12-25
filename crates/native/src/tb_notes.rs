@@ -84,7 +84,7 @@ impl Prio {
     fn label(self) -> &'static str {
         match self {
             Prio::Low => t("Thấp"),
-            Prio::Normal => t("Vừa"),
+            Prio::Normal => t("Thường"),
             Prio::High => t("Cao"),
         }
     }
@@ -875,6 +875,11 @@ pub fn when(ms: i64, now: i64) -> String {
     }
 }
 
+/// `when` in the middle of a sentence: "hôm qua".
+fn when_inline(ms: i64, now: i64) -> String {
+    when(ms, now).to_lowercase()
+}
+
 fn parse_iso(s: &str) -> Option<NaiveDate> {
     let mut it = s.trim().splitn(3, '-');
     let y = it.next()?.parse().ok()?;
@@ -954,6 +959,15 @@ pub fn quick_task(line: &str, today: NaiveDate) -> (String, Option<NaiveDate>, P
         i += 1;
     }
     (words.join(" "), due, prio)
+}
+
+/// The days the due date menu offers: today, tomorrow, next Monday.
+fn due_choices(today: NaiveDate) -> Vec<(&'static str, NaiveDate)> {
+    let to_monday = 7 - i64::from(today.weekday().num_days_from_monday());
+    [(t("Hôm nay"), 0), (t("Ngày mai"), 1), (t("Thứ Hai tuần sau"), to_monday)]
+        .into_iter()
+        .filter_map(|(name, n)| today.checked_add_signed(chrono::Duration::days(n)).map(|d| (name, d)))
+        .collect()
 }
 
 /// How a due date reads in a chip.
@@ -1068,9 +1082,19 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
     for (ev, range) in Parser::new_ext(text, Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES).into_offset_iter() {
         match ev {
             Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => heading = level as u8,
-                Tag::BlockQuote(_) => quote += 1,
-                Tag::CodeBlock(_) => code = Some(String::new()),
+                // Inside a list item these come after the item's own text.
+                Tag::Heading { level, .. } => {
+                    emit_item(&mut out, &mut item, &mut spans);
+                    heading = level as u8;
+                }
+                Tag::BlockQuote(_) => {
+                    emit_item(&mut out, &mut item, &mut spans);
+                    quote += 1;
+                }
+                Tag::CodeBlock(_) => {
+                    emit_item(&mut out, &mut item, &mut spans);
+                    code = Some(String::new());
+                }
                 Tag::List(start) => {
                     emit_item(&mut out, &mut item, &mut spans);
                     lists.push(start);
@@ -1109,6 +1133,12 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
                     heading = 0;
                 }
                 TagEnd::Paragraph => {
+                    if item.is_none() && !spans.is_empty() {
+                        out.push(Blk::Para(take(&mut spans), quote > 0));
+                    }
+                }
+                // Its text went into the heading after it.
+                TagEnd::HtmlBlock => {
                     if item.is_none() && !spans.is_empty() {
                         out.push(Blk::Para(take(&mut spans), quote > 0));
                     }
@@ -1153,7 +1183,10 @@ pub fn parse_md(text: &str) -> Vec<Blk> {
                     spans.push(Span { text: s.to_string(), code: true, ..Default::default() });
                 }
             }
-            Event::Rule => out.push(Blk::Rule),
+            Event::Rule => {
+                emit_item(&mut out, &mut item, &mut spans);
+                out.push(Blk::Rule);
+            }
             Event::TaskListMarker(done) => {
                 if let Some((_, m)) = item.as_mut() {
                     if let Some(off) = text.get(range.clone()).and_then(|s| s.find('[')) {
@@ -1337,16 +1370,22 @@ pub enum BodyKey {
     Bold,
     /// Ctrl+I: `*…*` around the selection, or off again.
     Italic,
+    /// Tab: nests the list item or indents the selected lines; elsewhere it types a tab.
+    Indent,
+    /// Shift+Tab: the other way.
+    Outdent,
 }
 
 /// The body after `key` with the selection `sel` (char indexes), or None when the key should do
 /// what it always does (Enter outside a list). Same rules as the Markdown page.
 pub fn body_edit(body: &str, sel: (usize, usize), key: BodyKey) -> Option<crate::tb_markdown::Edited> {
-    use crate::tb_markdown::{enter_list, wrap_inline};
+    use crate::tb_markdown::{enter_list, indent_lines, wrap_inline};
     match key {
         BodyKey::Enter => enter_list(body, sel),
         BodyKey::Bold => Some(wrap_inline(body, sel, "**", t("chữ đậm"))),
         BodyKey::Italic => Some(wrap_inline(body, sel, "*", t("chữ nghiêng"))),
+        BodyKey::Indent => indent_lines(body, sel, false),
+        BodyKey::Outdent => indent_lines(body, sel, true),
     }
 }
 
@@ -1371,12 +1410,22 @@ fn body_keys(ctx: &egui::Context, id: egui::Id, body: &mut String) -> bool {
         BodyKey::Italic
     } else if !typing && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none()) {
         BodyKey::Enter
+    } else if !typing && ctx.input(|i| i.key_pressed(Key::Tab) && i.modifiers.is_none()) {
+        BodyKey::Indent
+    } else if !typing && ctx.input(|i| i.key_pressed(Key::Tab) && i.modifiers.shift_only()) {
+        BodyKey::Outdent
     } else {
         return false;
     };
     let Some(e) = body_edit(body, sel, key) else { return false };
-    if key == BodyKey::Enter {
-        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    match key {
+        BodyKey::Enter => ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)),
+        BodyKey::Indent => ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)),
+        BodyKey::Outdent => ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)),
+        BodyKey::Bold | BodyKey::Italic => true,
+    };
+    if e.text == *body {
+        return false;
     }
     *body = e.text;
     let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -1394,6 +1443,10 @@ struct Links<'a> {
 /// Draws the rendered note. Returns the checkbox offset to toggle, if one was clicked.
 fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk], lk: &mut Links) -> Option<usize> {
     let mut toggle = None;
+    // Rows as tall as their text, set before any row starts: with a control-high first row the
+    // text sat lower than its bullet or box, and list items stood far apart.
+    ui.spacing_mut().interact_size.y = 0.0;
+    let line_h = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(14.0)));
     for (i, b) in blocks.iter().enumerate() {
         match b {
             Blk::Heading(l, s) => {
@@ -1428,10 +1481,11 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk], lk: &mut Links) -> Opti
             Blk::Item(depth, m, s) => {
                 ui.horizontal_top(|ui| {
                     ui.add_space(4.0 + *depth as f32 * 20.0);
+                    // Every marker takes 20 px (a long number more), so the texts of a level line up.
                     match m {
                         Marker::Bullet => {
-                            let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), Sense::hover());
-                            let c = egui::pos2(r.center().x, r.top() + 10.0);
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(20.0, line_h), Sense::hover());
+                            let c = r.center();
                             if *depth == 0 {
                                 ui.painter().circle_filled(c, 2.6, p.fg2);
                             } else {
@@ -1439,10 +1493,12 @@ fn md_ui(ui: &mut egui::Ui, p: &Palette, blocks: &[Blk], lk: &mut Links) -> Opti
                             }
                         }
                         Marker::Num(n) => {
-                            ui.add_sized(egui::vec2(22.0, 20.0), egui::Label::new(RichText::new(format!("{n}.")).size(14.0).color(p.fg2)));
+                            let g = ui.painter().layout_no_wrap(format!("{n}."), egui::FontId::proportional(14.0), p.fg2);
+                            let (r, _) = ui.allocate_exact_size(egui::vec2(g.size().x.max(20.0), line_h), Sense::hover());
+                            ui.painter().galley(r.center() - g.size() / 2.0, g, p.fg2);
                         }
                         Marker::Task(done, off) => {
-                            let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, line_h), Sense::click());
                             check_box(ui, p, egui::Rect::from_center_size(r.center(), Vec2::splat(15.0)), *done, resp.hovered());
                             if resp.on_hover_text(t("Đánh dấu xong / chưa xong")).clicked() {
                                 toggle = Some(*off);
@@ -1573,9 +1629,6 @@ fn table_ui(ui: &mut egui::Ui, p: &Palette, lk: &mut Links, rows: &[Vec<Vec<Span
 fn spans_ui(ui: &mut egui::Ui, p: &Palette, lk: &mut Links, spans: &[Span], size: f32, heading: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
-        // Rows as tall as their text: a control-high first row sat lower than its bullet or box
-        // and left a gap before the second line.
-        ui.spacing_mut().interact_size.y = 0.0;
         for s in spans {
             let mut rt = RichText::new(&s.text).size(if s.code { size * 0.92 } else { size });
             if s.strong || heading {
@@ -1653,6 +1706,25 @@ pub fn checklist(body: &str) -> (usize, usize) {
     })
 }
 
+/// The width of a `kit::btn` with an icon.
+fn btn_width(ui: &egui::Ui, label: &str) -> f32 {
+    if label.is_empty() {
+        return 30.0;
+    }
+    ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), Color32::WHITE).size().x) + 46.0
+}
+
+/// The width `kit::seg` takes for these labels when it has the room.
+fn seg_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    let font = egui::FontId::new(12.5, crate::theme::semibold());
+    labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x) + 22.0).sum::<f32>() + 6.0
+}
+
+/// A `kit::btn`, or only its icon (the label on hover) where there is no room.
+fn fit_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, wide: bool) -> egui::Response {
+    if wide { kit::btn(ui, p, icon, label) } else { kit::icon_btn(ui, p, icon, label) }
+}
+
 /// The width of a `chip`.
 fn chip_width(ui: &egui::Ui, text: &str) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), Color32::WHITE).size().x) + 16.0
@@ -1660,8 +1732,13 @@ fn chip_width(ui: &egui::Ui, text: &str) -> f32 {
 
 /// A small rounded chip (priority, due date). Returns its response.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str) -> egui::Response {
+    chip_min(ui, p, text, fg, tip, 0.0)
+}
+
+/// A `chip` at least `min` wide, for chips under each other in a column.
+fn chip_min(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str, min: f32) -> egui::Response {
     let font = egui::FontId::proportional(11.5);
-    let w = chip_width(ui, text);
+    let w = chip_width(ui, text).max(min);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::click());
     let (h, _) = kit::anim(ui, &resp);
     let fill = kit::mix(fg.gamma_multiply(if p.dark { 0.18 } else { 0.11 }), fg.gamma_multiply(0.26), h);
@@ -2204,6 +2281,10 @@ impl State {
     }
 
     fn shortcuts(&mut self, ui: &mut egui::Ui) {
+        // Not behind a question.
+        if self.confirm_empty || self.purge_one.is_some() {
+            return;
+        }
         use egui::{Key, KeyboardShortcut, Modifiers};
         let ctx = ui.ctx().clone();
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::N))) {
@@ -2241,15 +2322,50 @@ impl State {
         let todo_label = if todo_open == 0 { t("Việc cần làm").to_string() } else { tf(format!("Việc cần làm ({})", todo_open)) };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            let done = self.data.tasks.iter().filter(|t| t.done).count();
+            let done_label = tf(format!("Dọn {} việc đã xong", done));
+            // The buttons used to run over the tabs in a split view: when they do not fit they
+            // become icons, then the tabs drop their counts, then the lesser ones go into a menu.
+            let (full, icons_w, least) = match self.view {
+                View::Notes => (btn_width(ui, t("Ghi chú mới")) + 3.0 * 32.0, 4.0 * 24.0 + 3.0 * 8.0, 2.0 * 24.0 + 8.0),
+                View::Todo if done > 0 => (btn_width(ui, &done_label), 24.0, 24.0),
+                View::Trash if !self.data.trash.is_empty() => (btn_width(ui, t("Dọn sạch thùng rác")), 24.0, 24.0),
+                _ => (0.0, 0.0, 0.0),
+            };
+            let room = ui.available_width() - 8.0;
+            let mut labels = [t("Sổ ghi chú"), todo_label.as_str(), trash_label.as_str()];
+            if room - seg_width(ui, &labels) < least {
+                labels = [t("Sổ ghi chú"), t("Việc cần làm"), t("Thùng rác")];
+            }
+            let left = room - seg_width(ui, &labels);
+            let (wide, menu) = (left >= full, left < icons_w);
             let mut v = self.view;
-            if kit::seg(ui, p, &mut v, &[(View::Notes, t("Sổ ghi chú")), (View::Todo, &todo_label), (View::Trash, &trash_label)]) {
+            if kit::seg(ui, p, &mut v, &[(View::Notes, labels[0]), (View::Todo, labels[1]), (View::Trash, labels[2])]) {
                 self.view = v;
                 self.commit_edits();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match self.view {
+                View::Notes if menu => {
+                    let ctx = ui.ctx().clone();
+                    let more = kit::icon_btn(ui, p, "more", t("Thao tác khác"));
+                    egui::Popup::menu(&more).show(|ui| {
+                        if ui.button(t("Nhập tệp Markdown (.md) thành ghi chú…")).clicked() {
+                            ui.close();
+                            self.import_md(&ctx);
+                        }
+                        if ui.add_enabled(!self.data.notes.is_empty(), egui::Button::new(t("Xuất mọi ghi chú ra thư mục (mỗi ghi chú một tệp .md)…"))).clicked() {
+                            ui.close();
+                            self.export_all(&ctx);
+                        }
+                    });
+                    if kit::icon_btn(ui, p, "plus", &format!("{} (Ctrl+N)", t("Ghi chú mới"))).clicked() {
+                        self.new_note(&ctx);
+                    }
+                }
                 View::Notes => {
-                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)"));
-                    if kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N").clicked() {
+                    kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem trước\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\nTab / Shift+Tab trong danh sách — thụt vào / lùi ra\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem trước để mở; chưa có thì tạo mới)"));
+                    let new = if wide { kit::btn(ui, p, "plus", t("Ghi chú mới")).on_hover_text("Ctrl+N") } else { kit::icon_btn(ui, p, "plus", &format!("{} (Ctrl+N)", t("Ghi chú mới"))) };
+                    if new.clicked() {
                         let ctx = ui.ctx().clone();
                         self.new_note(&ctx);
                     }
@@ -2267,8 +2383,7 @@ impl State {
                     }
                 }
                 View::Todo => {
-                    let done = self.data.tasks.iter().filter(|t| t.done).count();
-                    if done > 0 && kit::btn(ui, p, "trash", &tf(format!("Dọn {} việc đã xong", done))).clicked() {
+                    if done > 0 && fit_btn(ui, p, "trash", &done_label, wide).clicked() {
                         let now = now_ms();
                         let items: Vec<(u64, usize)> = self.data.tasks.iter().enumerate().filter(|(_, t)| t.done).map(|(i, t)| (t.id, i)).collect();
                         for (id, _) in &items {
@@ -2280,7 +2395,7 @@ impl State {
                     }
                 }
                 View::Trash => {
-                    if !self.data.trash.is_empty() && kit::btn(ui, p, "trash", t("Dọn sạch thùng rác")).clicked() {
+                    if !self.data.trash.is_empty() && fit_btn(ui, p, "trash", t("Dọn sạch thùng rác"), wide).clicked() {
                         self.confirm_empty = true;
                     }
                 }
@@ -2480,8 +2595,10 @@ impl State {
             if r.changed() {
                 self.picked = false;
             }
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // egui takes the focus away on Escape before the field is drawn.
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.search.clear();
+                self.picked = false;
             }
             // Enter opens the note picked, else the first match.
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -2650,10 +2767,9 @@ impl State {
         }
     }
 
-    /// The open note's buttons, right to left. Returns whether the note changed.
-    fn note_actions(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize, delete: &mut bool) -> bool {
+    /// The open note's buttons, right to left.
+    fn note_actions(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize, delete: &mut bool) {
         let ctx = ui.ctx().clone();
-        let mut changed = false;
         if kit::icon_btn(ui, p, "trash", t("Chuyển vào Thùng rác")).clicked() {
             *delete = true;
         }
@@ -2666,14 +2782,14 @@ impl State {
         }
         let pinned = self.data.notes[idx].pinned;
         if kit::icon_btn_on(ui, p, "pin", if pinned { t("Bỏ ghim (Ctrl+Shift+P)") } else { t("Ghim lên đầu (Ctrl+Shift+P)") }, pinned).clicked() {
+            // Not an edit: the note keeps its place by time, as with the shortcut and the menu.
             self.data.notes[idx].pinned ^= true;
-            changed = true;
+            self.touch(&ctx);
         }
         let mut r = self.rendered;
-        if kit::seg(ui, p, &mut r, &[(false, t("Soạn")), (true, t("Xem"))]) {
+        if kit::seg(ui, p, &mut r, &[(false, t("Soạn")), (true, t("Xem trước"))]) {
             self.rendered = r;
         }
-        changed
     }
 
     /// The open note's title field, as wide as the room left. Returns whether it changed.
@@ -2693,6 +2809,8 @@ impl State {
         // Enter in the title moves on to the body.
         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.rendered = false;
+            // The body is drawn later in this pass: it would type the same Enter as a new line.
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             ui.memory_mut(|m| m.request_focus(body_id(note_id)));
         }
         r.changed()
@@ -2715,14 +2833,15 @@ impl State {
             ui.spacing_mut().interact_size.y = 30.0;
             let n = &self.data.notes[idx];
             let now = now_ms();
-            let mut info = tf(format!("Sửa lúc {} · tạo lúc {} · {} từ", when(n.updated, now), when(n.created, now), word_count(&n.body)));
+            // In a small pane the buttons left the title a few letters: they go to the line below.
+            let compact = ui.available_width() < 520.0;
+            let mut info = tf(format!("Sửa lúc {} · tạo lúc {} · {} từ", when_inline(n.updated, now), when_inline(n.created, now), word_count(&n.body)));
             let (done, total) = checklist(&n.body);
             if total > 0 {
                 info = format!("{info} · {}", tf(format!("{}/{} mục đã xong", done, total)));
             }
-            let info = RichText::new(info).size(11.0).color(p.fg3);
-            // In a small pane the buttons left the title a few letters: they go to the line below.
-            let compact = ui.available_width() < 520.0;
+            // Beside the buttons there is room for the time and the length; the rest shows on hover.
+            let short = format!("{} · {}", when(n.updated, now), tf(format!("{} từ", word_count(&n.body))));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if narrow && kit::icon_btn(ui, p, "chevron-left", t("Danh sách ghi chú")).clicked() {
@@ -2732,7 +2851,7 @@ impl State {
                     changed |= self.title_ui(ui, p, idx);
                 } else {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        changed |= self.note_actions(ui, p, idx, &mut delete);
+                        self.note_actions(ui, p, idx, &mut delete);
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| changed |= self.title_ui(ui, p, idx));
                     });
                 }
@@ -2741,12 +2860,12 @@ impl State {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        changed |= self.note_actions(ui, p, idx, &mut delete);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(info).truncate()));
+                        self.note_actions(ui, p, idx, &mut delete);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(RichText::new(short).size(11.0).color(p.fg3)).truncate()).on_hover_text(info));
                     });
                 });
             } else {
-                ui.label(info);
+                ui.label(RichText::new(info).size(11.0).color(p.fg3));
             }
             // The chip rows below are lower than the buttons.
             ui.spacing_mut().interact_size.y = 24.0;
@@ -2766,7 +2885,7 @@ impl State {
                 }
                 // Before the edit: Backspace may have just removed the field's last char.
                 let was_empty = self.tag_input.is_empty();
-                let r = ui.add(egui::TextEdit::singleline(&mut self.tag_input).id(egui::Id::NULL.with("tb-notes-tag")).hint_text(t("+ thẻ")).desired_width(110.0).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.tag_input).id(egui::Id::NULL.with("tb-notes-tag")).hint_text(t("+ thẻ")).desired_width(if compact { 76.0 } else { 110.0 }).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.tag_input.clear();
@@ -2812,8 +2931,10 @@ impl State {
             let mut lk = Links { exists: &exists, open: None };
             let mut toggle = None;
             egui::ScrollArea::vertical().id_salt(("tb-notes-view", self.sel)).auto_shrink([false; 2]).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                // The same left edge as the title and the editor.
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 12)).show(ui, |ui| {
+                    // Lines of a readable length on a wide screen.
+                    ui.set_width(ui.available_width().min(900.0));
                     if blocks.is_empty() {
                         ui.label(RichText::new(t("Ghi chú trống. Chuyển sang Soạn để viết.")).color(p.fg3).italics());
                     }
@@ -2891,8 +3012,9 @@ impl State {
             ui.set_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal(|ui| {
-                // The "Thêm" button's own width (as kit::btn sizes it), so it is never clipped.
-                let bw = ui.fonts_mut(|f| f.layout_no_wrap(t("Thêm").to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
+                // The button's own width, so it is never clipped; in a small pane only its icon.
+                let add_label = if ui.available_width() < 420.0 { "" } else { t("Thêm việc") };
+                let bw = btn_width(ui, add_label);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.new_task).align(egui::Align2::LEFT_CENTER)
                         .id(egui::Id::NULL.with("tb-notes-newtask"))
@@ -2906,7 +3028,7 @@ impl State {
                     r.request_focus();
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if kit::btn(ui, p, "plus", t("Thêm")).clicked() || enter {
+                if kit::btn(ui, p, "plus", add_label).on_hover_text(t("Thêm việc")).clicked() || enter {
                     self.add_task(&ctx);
                 }
             });
@@ -3009,6 +3131,8 @@ impl State {
                                 mv = Some((id, ids[k - 1], false));
                             }
                         }
+                        // With room, the chips of every row form two columns.
+                        let (prio_w, due_w) = if row_w >= 420.0 { (62.0, 84.0) } else { (0.0, 0.0) };
                         // Due date: a chip, or a small field while editing.
                         let editing_due = self.edit_due.as_ref().is_some_and(|e| e.0 == id);
                         if editing_due {
@@ -3056,7 +3180,33 @@ impl State {
                                 }
                                 None => (t("+ Hạn").to_string(), p.fg3),
                             };
-                            if chip(ui, p, &label, color, t("Đặt hạn: dd/mm, dd/mm/yyyy, hôm nay, mai, +3 (để trống để bỏ hạn)")).clicked() {
+                            // The usual days are one click away; any other is typed.
+                            let r = chip_min(ui, p, &label, color, t("Đặt hạn"), due_w);
+                            let (mut set, mut typed) = (None, false);
+                            egui::Popup::menu(&r).show(|ui| {
+                                ui.set_min_width(170.0);
+                                for (name, d) in due_choices(today) {
+                                    let b = egui::Button::selectable(task.due_date() == Some(d), name).shortcut_text(d.format("%d/%m").to_string());
+                                    if ui.add(b).clicked() {
+                                        set = Some(Some(iso(d)));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button(t("Ngày khác…")).on_hover_text(t("Đặt hạn: dd/mm, dd/mm/yyyy, hôm nay, mai, +3 (để trống để bỏ hạn)")).clicked() {
+                                    typed = true;
+                                    ui.close();
+                                }
+                                if task.due.is_some() && ui.button(t("Bỏ hạn")).clicked() {
+                                    set = Some(None);
+                                    ui.close();
+                                }
+                            });
+                            if let Some(due) = set {
+                                changed |= task.due != due;
+                                self.data.tasks[ti].due = due;
+                            }
+                            if typed {
                                 let cur = task.due_date().map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default();
                                 self.commit_edits();
                                 self.edit_due = Some((id, cur));
@@ -3067,7 +3217,7 @@ impl State {
                             Prio::Normal => p.accent,
                             Prio::Low => p.fg3,
                         };
-                        if chip(ui, p, task.prio.label(), if task.done { p.fg3 } else { pc }, t("Mức ưu tiên (nhấn để đổi)")).clicked() {
+                        if chip_min(ui, p, task.prio.label(), if task.done { p.fg3 } else { pc }, t("Mức ưu tiên (nhấn để đổi)"), prio_w).clicked() {
                             self.data.tasks[ti].prio = task.prio.next();
                             changed = true;
                         }
@@ -3197,7 +3347,7 @@ impl State {
                             if shown != name {
                                 r.on_hover_text(&name);
                             }
-                            ui.label(RichText::new(tf(format!("{} · xoá lúc {}", kind, when(it.at, now)))).size(11.0).color(p.fg3));
+                            ui.label(RichText::new(tf(format!("{} · xoá lúc {}", kind, when_inline(it.at, now)))).size(11.0).color(p.fg3));
                         });
                     });
                 }
@@ -3395,6 +3545,14 @@ mod tests {
     }
 
     #[test]
+    fn the_due_menu_offers_the_next_monday() {
+        // 12/12/2026 is a Saturday, 14/12/2026 a Monday.
+        let days = |t| due_choices(t).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(days(d(2026, 12, 12)), [d(2026, 12, 12), d(2026, 12, 13), d(2026, 12, 14)]);
+        assert_eq!(days(d(2026, 12, 14)), [d(2026, 12, 14), d(2026, 12, 15), d(2026, 12, 21)]);
+    }
+
+    #[test]
     fn quick_add_reads_due_and_priority() {
         let today = d(2026, 12, 12);
         assert_eq!(quick_task("Mua sữa @mai !", today), ("Mua sữa".into(), Some(d(2026, 12, 13)), Prio::High));
@@ -3425,6 +3583,17 @@ mod tests {
         assert!(toggle_task(&mut text, off));
         assert_eq!(text, src);
         assert!(!toggle_task(&mut text, 0));
+    }
+
+    #[test]
+    fn blocks_inside_a_list_item_come_after_its_text() {
+        let b = parse_md("1. chạy lệnh\n\n   ```\n   ls\n   ```\n2. xong\n");
+        assert!(matches!(&b[0], Blk::Item(0, Marker::Num(1), s) if s[0].text == "chạy lệnh"), "{b:?}");
+        assert!(matches!(&b[1], Blk::Code(c) if c == "ls"), "{b:?}");
+        assert!(matches!(&b[2], Blk::Item(0, Marker::Num(2), _)), "{b:?}");
+        let b = parse_md("<hr>\n\n# Tiêu đề\n");
+        assert!(matches!(&b[0], Blk::Para(s, false) if s[0].text == "<hr>"), "{b:?}");
+        assert!(matches!(&b[1], Blk::Heading(1, s) if s.len() == 1 && s[0].text == "Tiêu đề"), "{b:?}");
     }
 
     #[test]
@@ -3671,6 +3840,11 @@ mod tests {
         assert_eq!(e.text, "say hello now", "a second Ctrl+B takes it off");
         let e = body_edit("một từ", (4, 6), BodyKey::Italic).unwrap();
         assert_eq!((e.text.as_str(), e.sel), ("một *từ*", (5, 7)));
+        let e = body_edit("- a\n- b", (7, 7), BodyKey::Indent).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("- a\n  - b", (9, 9)));
+        let e = body_edit(&e.text, e.sel, BodyKey::Outdent).unwrap();
+        assert_eq!((e.text.as_str(), e.sel), ("- a\n- b", (7, 7)));
+        assert!(body_edit("chữ", (1, 1), BodyKey::Indent).is_none(), "outside a list Tab types a tab");
     }
 
     fn temp(name: &str) -> PathBuf {
