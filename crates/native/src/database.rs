@@ -120,6 +120,11 @@ struct QueryX {
     plan_req: Option<Pending>,
     /// What the last run sent: (char offset in the editor, text), to place its error.
     ran: Option<(usize, String)>,
+    /// The text of `ran` may write: found out once when it is sent, a dump takes long to read.
+    ran_write: bool,
+    /// The table the result shown reads (for copied INSERTs), with the result it is of:
+    /// (result index, generation).
+    table: Option<((usize, u64), String)>,
     /// Char index in the editor where the last error points.
     err_at: Option<usize>,
     /// History popup: search text, and every connection instead of this one.
@@ -250,20 +255,21 @@ fn tag_block(resp: &mut Value, stmts: &[String]) {
 }
 
 /// Starts a script run statement by statement (the old results go, the new ones come in one by one).
-fn batch_start(ctx: &egui::Context, x: &mut QueryX, results: &mut Option<Value>) -> Option<Pending> {
+fn batch_start(ctx: &egui::Context, x: &mut QueryX, engine: &str, results: &mut Option<Value>) -> Option<Pending> {
     *results = None;
     x.failed = None;
-    batch_next(ctx, x)
+    batch_next(ctx, x, engine)
 }
 
 /// Sends the current statement of the running script; `None` when it is done.
-fn batch_next(ctx: &egui::Context, x: &mut QueryX) -> Option<Pending> {
+fn batch_next(ctx: &egui::Context, x: &mut QueryX, engine: &str) -> Option<Pending> {
     let (b, path, body) = x.batch.as_ref()?;
     let (off, st) = b.current()?.clone();
     let mut body = body.clone();
     body["query"] = json!(st);
     let pend = backend::post(ctx, path, body);
     // Its errors point into the editor from where it starts.
+    x.ran_write = crate::dbx::is_write(&st, engine);
     x.ran = Some((off, st));
     Some(pend)
 }
@@ -1559,7 +1565,7 @@ impl Database {
                             self.new_query(&id, Some(db.to_string()));
                             let engine = self.tabs.last().map(|t| t.engine.clone()).unwrap_or_default();
                             if let (Some(TabKind::Query { sql, x, .. }), Some(e)) = (self.tabs.last_mut().map(|t| &mut t.kind), crate::dbx::explain_sql(&engine, q)) {
-                                *sql = crate::dbx::format_sql(q);
+                                *sql = crate::dbx::format_sql(q, &engine);
                                 x.plan_req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&id)), json!({ "db": db, "query": e })));
                             }
                         }
@@ -1601,9 +1607,11 @@ impl Database {
                             }
                             if let Some(q) = sql {
                                 self.new_query(&id, Some(db.to_string()));
+                                let engine = self.tabs.last().map(|t| t.engine.clone()).unwrap_or_default();
                                 if let Some(TabKind::Query { sql, req, x, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
                                     *sql = q.clone();
                                     // As a real run, so its error is placed.
+                                    x.ran_write = crate::dbx::is_write(&q, &engine);
                                     x.ran = Some((0, q.clone()));
                                     *req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&id)), json!({ "db": db, "query": q })));
                                 }
@@ -1686,11 +1694,11 @@ impl Database {
                                     if b.done() {
                                         if let Some((q, _)) = x.hist.take() {
                                             let (ms, rows) = crate::dbx::run_stats(&b.results());
-                                            history_record(&q, ms, rows, None);
+                                            history_record(&t.conn, &q, ms, rows, None);
                                         }
                                         x.batch = None;
                                     } else {
-                                        *req = batch_next(ctx, x);
+                                        *req = batch_next(ctx, x, &t.engine);
                                     }
                                 } else {
                                     let block = x.block.take();
@@ -1702,7 +1710,7 @@ impl Database {
                                     }
                                     if let Some((q, _)) = x.hist.take() {
                                         let (ms, rows) = crate::dbx::run_stats(&v);
-                                        history_record(&q, ms, rows, None);
+                                        history_record(&t.conn, &q, ms, rows, None);
                                     }
                                     *result_idx = block.map_or(0, |_| v["results"].as_array().map_or(0, |a| a.len().saturating_sub(1)));
                                     *results = Some(v);
@@ -1724,7 +1732,7 @@ impl Database {
                                 }
                                 if let Some((q, at)) = x.hist.take() {
                                     let ms = ((ctx.input(|i| i.time) - at).max(0.0) * 1000.0).round() as u64;
-                                    history_record(&q, ms, 0, Some(&e));
+                                    history_record(&t.conn, &q, ms, 0, Some(&e));
                                 }
                                 // Mark where the error points, in editor coordinates.
                                 x.err_at = x.ran.as_ref().and_then(|(base, q)| crate::dbx::error_pos(q, &e).map(|k| base + k));
@@ -4232,7 +4240,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     } else {
         x.started = None;
     }
-    let running_write = x.ran.as_ref().is_some_and(|(_, q)| crate::dbx::is_write(q, &engine));
+    let running_write = x.ran_write;
     let mut cancel_run = false;
     // Wraps in a narrow tab (a popped-out window, a wide tree) instead of cutting off the right end.
     tool_row(ui, |ui| {
@@ -4258,7 +4266,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             explain = true;
         }
         if is_sql(&engine) && gated(ui, !sql.trim().is_empty(), crate::i18n::t("Định dạng"), |ui| kit::btn(ui, p, "brackets", crate::i18n::t("Định dạng"))).on_hover_text(crate::i18n::t("Định dạng SQL (Ctrl+Shift+F)")).clicked() && !sql.trim().is_empty() {
-            *sql = crate::dbx::format_sql(sql);
+            *sql = crate::dbx::format_sql(sql, &engine);
         }
         if is_sql(&engine) {
             let b = kit::btn(ui, p, "snippet", crate::i18n::t("Mẫu")).on_hover_text(crate::i18n::t("Chèn một câu lệnh mẫu tại con trỏ (thay đoạn đang chọn)"));
@@ -4337,7 +4345,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let star = ui.add(egui::Label::new(RichText::new(if pinned { "★" } else { "☆" }).size(14.0).color(if pinned { amber } else { p.fg3 })).sense(egui::Sense::click()));
                         if star.on_hover_text(if pinned { crate::i18n::t("Bỏ ghim") } else { crate::i18n::t("Ghim lên đầu") }).clicked() {
-                            pin = Some(q.to_string());
+                            pin = Some((h["conn"].as_str().unwrap_or("").to_string(), q.to_string()));
                         }
                         // How its last run went: time and rows, or that it failed.
                         let err = h["err"].as_str();
@@ -4373,8 +4381,8 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     });
                 }
             });
-            if let Some(q) = pin {
-                history_toggle_pin(&q);
+            if let Some((c, q)) = pin {
+                history_toggle_pin(&c, &q);
             }
             if !all.is_empty() {
                 ui.separator();
@@ -4544,7 +4552,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         complete.after(ui, p, &out, te_id, sql, tables, words);
     }
     if te.has_focus() && ui.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) && is_sql(&engine) {
-        *sql = crate::dbx::format_sql(sql);
+        *sql = crate::dbx::format_sql(sql, &engine);
     }
     // Ctrl+/: comment out (or back in) the lines the cursor or selection touches.
     if te.has_focus() && is_sql(&engine) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Slash)) {
@@ -4639,6 +4647,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             let (sent_at, sent) = if block { (base, one_script(base, &q, &batch.stmts)) } else if is_sql(&engine) { single_stmt(base, &q, &batch.stmts) } else { (base, q.clone()) };
             let body = json!({ "db": db, "query": sent, "max_rows": 5000 });
             x.plan = None;
+            x.ran_write = crate::dbx::is_write(&sent, &engine);
             x.ran = Some((sent_at, sent));
             x.err_at = None;
             x.failed = None;
@@ -4649,7 +4658,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             if confirm_writes && crate::dbx::is_write(&q, &engine) || !danger.is_empty() {
                 *guard = Some(Guard { what: q, kind: if many { "script" } else { "query" }, path, body, prod, danger });
             } else if many {
-                *req = batch_start(ctx, x, results);
+                *req = batch_start(ctx, x, &engine, results);
             } else {
                 *req = Some(backend::post(ctx, &path, body));
             }
@@ -4809,7 +4818,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 ui.add_enabled_ui(t.job.is_none(), |ui| {
                     let b = kit::btn(ui, p, "export", crate::i18n::t("Xuất")).on_hover_text(crate::i18n::t("Lưu kết quả đang xem (đã lọc, sắp xếp) ra file"));
                     egui::Popup::menu(&b).show(|ui| {
-                        let table = set["_sql"].as_str().and_then(crate::dbx::first_table).unwrap_or_else(|| "result".to_string());
+                        let table = set["_sql"].as_str().and_then(|s| crate::dbx::first_table(s, &engine)).unwrap_or_else(|| "result".to_string());
                         for (fmt, label, ext) in crate::dbx::EXPORT_AS {
                             if ui.button(label).clicked() {
                                 ui.close();
@@ -4845,24 +4854,23 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             });
         }
     });
-    // INSERTs copied from the result go into the table its statement reads.
-    let stmts: Vec<String> = x
-        .ran
-        .as_ref()
-        .map(|(_, q)| {
-            let c: Vec<char> = q.chars().collect();
-            crate::dbx::statements(q, &engine).into_iter().map(|(a, b)| c[a..b].iter().collect()).collect()
-        })
-        .unwrap_or_default();
-    let table = set["_sql"]
-        .as_str()
-        .map(str::to_string)
-        .or_else(|| (if stmts.len() == sets.len() { stmts.get(idx) } else { stmts.first() }).cloned())
-        .and_then(|s| crate::dbx::first_table(&s))
-        .unwrap_or_else(|| "result".to_string());
+    // INSERTs copied from the result go into the table its statement reads: found once per result,
+    // reading a long statement on every frame would freeze the window.
+    let of = (idx, x.gen);
+    if x.table.as_ref().is_none_or(|(k, _)| *k != of) {
+        let from_ran = || {
+            let (_, q) = x.ran.as_ref()?;
+            let st = crate::dbx::statements(q, &engine);
+            let (a, b) = *(if st.len() == sets.len() { st.get(idx) } else { st.first() })?;
+            Some(q.chars().skip(a).take(b - a).collect::<String>())
+        };
+        let table = set["_sql"].as_str().map(str::to_string).or_else(from_ran).and_then(|s| crate::dbx::first_table(&s, &engine));
+        x.table = Some((of, table.unwrap_or_else(|| "result".to_string())));
+    }
+    let table = x.table.as_ref().map_or("result", |t| t.1.as_str());
     let mut gout = GridOut::default();
     let shown = if local { x.view.as_ref().map_or(set, |(_, v)| v) } else { set };
-    grid_ui_ex(ui, p, shown, ("query", gid.as_str()), &x.sort, &mut gout, None, (&table, &engine));
+    grid_ui_ex(ui, p, shown, ("query", gid.as_str()), &x.sort, &mut gout, None, (table, &engine));
     if let Some((c, desc, add)) = gout.sort {
         if gout.sort_as_is {
             x.sort = vec![(c, desc)];
@@ -4918,7 +4926,7 @@ const CLOSED_MAX: usize = 20;
 /// A script, or a statement that may write, is running in the tab (not one waiting for a
 /// confirmation, which was not sent).
 fn tab_running(t: &Tab) -> bool {
-    matches!(&t.kind, TabKind::Query { req: Some(_), x, .. } if x.batch.is_some() || x.block.is_some() || x.ran.as_ref().is_some_and(|(_, q)| crate::dbx::is_write(q, &t.engine)))
+    matches!(&t.kind, TabKind::Query { req: Some(_), x, .. } if x.batch.is_some() || x.block.is_some() || x.ran_write)
 }
 
 /// Closing the tab would lose something: it is asked about first, and left open by the closes of
@@ -5041,7 +5049,7 @@ fn tab_body(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, tab: &mut Tab, 
                     restart_hist(&mut x.hist, now);
                 }
                 match (&mut tab.kind, g.kind) {
-                    (TabKind::Query { req, results, x, .. }, "script") => *req = batch_start(ctx, x, results),
+                    (TabKind::Query { req, results, x, .. }, "script") => *req = batch_start(ctx, x, &tab.engine, results),
                     (TabKind::Query { req, .. }, "query") => *req = Some(backend::post(ctx, &g.path, g.body)),
                     (_, k) => tab.job = Some((k, backend::post(ctx, &g.path, g.body))),
                 }
@@ -5620,11 +5628,12 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             if st.nums != st.filled {
                                 item(ui, crate::i18n::t("Số"), st.nums.to_string(), st.nums.to_string());
                             }
-                            item(ui, crate::i18n::t("Tổng"), crate::dbx::fmt_num(st.sum), st.sum.to_string());
+                            let [sum, min, max] = st.totals();
+                            item(ui, crate::i18n::t("Tổng"), sum.0, sum.1);
                             let avg = st.avg().unwrap_or(0.0);
                             item(ui, crate::i18n::t("TB"), crate::dbx::fmt_num(avg), avg.to_string());
-                            item(ui, crate::i18n::t("Nhỏ nhất"), crate::dbx::fmt_num(st.min), st.min.to_string());
-                            item(ui, crate::i18n::t("Lớn nhất"), crate::dbx::fmt_num(st.max), st.max.to_string());
+                            item(ui, crate::i18n::t("Nhỏ nhất"), min.0, min.1);
+                            item(ui, crate::i18n::t("Lớn nhất"), max.0, max.1);
                         } else {
                             ui.label(RichText::new(crate::i18n::t("Không có ô số để tính tổng")).size(11.5).color(p.fg3));
                         }
@@ -5637,6 +5646,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     // new columns, new widths.
     let widths = crate::dbx::col_widths(&cols, rows, if s.fit > 0 { 1000 } else { 50 }, 7.6, 26.0, (64.0, 360.0));
     let nums: Vec<bool> = (0..ncols).map(|c| num_col(&types[c], rows.iter().take(50).map(|r| &r[c]))).collect();
+    // Two columns can share a name (a join): sorting needs to know which one.
+    let keys = crate::dbx::unique_names(&cols);
     let mut fit_req = false;
     let mut col_in: Option<usize> = None;
     let cols_key = {
@@ -5664,7 +5675,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             });
             for (ci, c) in cols.iter().enumerate() {
                 h.col(|ui| {
-                    let pos = sort.iter().position(|(s, _)| s == c);
+                    let key = &keys[ci];
+                    let pos = sort.iter().position(|(s, _)| s == key);
                     let arrow = match pos {
                         Some(k) => {
                             let a = if sort[k].1 { " ▼" } else { " ▲" };
@@ -5682,7 +5694,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             col_sel = Some((ci, shift));
                         } else {
                             let desc = pos.is_some_and(|k| !sort[k].1);
-                            out.sort = Some((c.clone(), desc, shift));
+                            out.sort = Some((key.clone(), desc, shift));
                         }
                     }
                     r.context_menu(|ui| {
@@ -5691,12 +5703,12 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             ui.close();
                         }
                         if ui.button(crate::i18n::t("Sắp xếp tăng dần")).clicked() {
-                            out.sort = Some((c.clone(), false, false));
+                            out.sort = Some((key.clone(), false, false));
                             out.sort_as_is = true;
                             ui.close();
                         }
                         if ui.button(crate::i18n::t("Sắp xếp giảm dần")).clicked() {
-                            out.sort = Some((c.clone(), true, false));
+                            out.sort = Some((key.clone(), true, false));
                             out.sort_as_is = true;
                             ui.close();
                         }
@@ -6456,14 +6468,14 @@ fn history_save(list: &[Value]) {
     let _ = crate::theme::write_atomic(&history_path(), &serde_json::to_string(list).unwrap_or_default());
 }
 
-/// Notes on the history entry of `sql` how its run went (time, rows or the error).
-fn history_record(sql: &str, ms: u64, rows: u64, err: Option<&str>) {
+/// Notes on the history entry of `sql` on `conn` how its run went (time, rows or the error).
+fn history_record(conn: &str, sql: &str, ms: u64, rows: u64, err: Option<&str>) {
     if sql.len() > HISTORY_SQL_MAX {
         return;
     }
     let sql = mask_sql_secrets(sql);
     with_history(|l| {
-        if crate::dbx::history_result(l, &sql, ms, rows, err) {
+        if crate::dbx::history_result(l, conn, &sql, ms, rows, err) {
             history_save(l);
         }
     });
@@ -6487,9 +6499,9 @@ fn history_push(conn: &str, db: Option<&str>, sql: &str) {
     });
 }
 
-fn history_toggle_pin(sql: &str) {
+fn history_toggle_pin(conn: &str, sql: &str) {
     with_history(|l| {
-        crate::dbx::history_pin(l, sql);
+        crate::dbx::history_pin(l, conn, sql);
         history_save(l);
     });
 }

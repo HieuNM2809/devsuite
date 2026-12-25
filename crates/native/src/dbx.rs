@@ -180,19 +180,48 @@ fn dash_comment(c: &[char], i: usize, engine: &str) -> bool {
     c[i] == '-' && c.get(i + 1) == Some(&'-') && (!bs_escapes(engine) || c.get(i + 2).is_none_or(|x| x.is_whitespace() || x.is_control()))
 }
 
+/// The quote at `c[i]` opens a PostgreSQL `E'…'` string (only PostgreSQL has them: elsewhere
+/// reading `e'a\'` as one string would hide the statements after it).
+fn e_string(c: &[char], i: usize, engine: &str) -> bool {
+    engine.starts_with("postgres") && c[i] == '\'' && i > 0 && matches!(c[i - 1], 'e' | 'E') && (i < 2 || !(c[i - 2].is_alphanumeric() || c[i - 2] == '_'))
+}
+
+/// PostgreSQL joins `'a'` and a `'b'` on a later line into one string, and the escapes of an
+/// `E'…'` go on in it: where that text starts, when the string closed before `c[i]` goes on.
+fn e_goes_on(c: &[char], mut i: usize) -> Option<usize> {
+    let mut line = false;
+    while i < c.len() {
+        if c[i] == '-' && c.get(i + 1) == Some(&'-') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if c[i].is_whitespace() {
+            line |= matches!(c[i], '\n' | '\r');
+            i += 1;
+        } else {
+            return (line && c[i] == '\'').then_some(i + 1);
+        }
+    }
+    None
+}
+
 /// The end (exclusive) of the quoted text starting at `c[i]` (a quote); `None` when it is never
-/// closed. Backslash escapes: MySQL, and PostgreSQL `E'…'` strings (only PostgreSQL has them:
-/// elsewhere reading `e'a\'` as one string would hide the statements after it).
+/// closed. Backslash escapes: MySQL, and PostgreSQL `E'…'` strings.
 fn quote_end(c: &[char], i: usize, engine: &str) -> Option<usize> {
     let q = c[i];
-    let e_str = engine.starts_with("postgres") && q == '\'' && i > 0 && matches!(c[i - 1], 'e' | 'E') && (i < 2 || !(c[i - 2].is_alphanumeric() || c[i - 2] == '_'));
+    let e_str = e_string(c, i, engine);
     let bs = q != '`' && (bs_escapes(engine) || e_str);
     let mut j = i + 1;
     while j < c.len() {
         if bs && c[j] == '\\' {
             j += 2;
         } else if c[j] == q {
-            return Some(j + 1);
+            // An E-string goes on after `''`: read as a new string, a `\'` in it would close it.
+            // (Elsewhere the two halves read the same way, so stopping here is right too.)
+            match e_str.then(|| if c.get(j + 1) == Some(&q) { Some(j + 2) } else { e_goes_on(c, j + 1) }).flatten() {
+                Some(k) => j = k,
+                None => return Some(j + 1),
+            }
         } else {
             j += 1;
         }
@@ -909,6 +938,7 @@ pub fn statement_at(sql: &str, cursor: usize, engine: &str) -> Option<(usize, us
 
 /// Why running `sql` deserves a confirmation, per risky statement: UPDATE or DELETE without WHERE,
 /// DROP, TRUNCATE, ALTER … DROP, SHUTDOWN, EXPLAIN ANALYZE of such an UPDATE / DELETE (it runs),
+/// also when it stands inside a `WITH … AS (…)`,
 /// Redis FLUSHALL / FLUSHDB (one command per line), MongoDB drops
 /// and deleteMany / updateMany with an empty filter, and a quote left open (the script cannot be
 /// split safely, so it is held). Returns (reason, statement); the reasons are Vietnamese source
@@ -935,50 +965,84 @@ pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
     }
     let texts: Vec<String> = ranges.into_iter().map(|(a, b)| chars[a..b].iter().collect()).collect();
     for text in texts {
-        // Words outside parentheses, so a WHERE in a subquery does not count.
-        let mut top: Vec<String> = vec![];
-        let (mut depth, mut w) = (0i32, String::new());
-        for ch in strip(&text, engine).chars().chain([' ']) {
-            if ch.is_alphanumeric() || ch == '_' {
-                w.push(ch);
-                continue;
-            }
-            if !w.is_empty() && depth == 0 {
-                top.push(w.to_lowercase());
-            }
-            w.clear();
-            match ch {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                _ => {}
-            }
-        }
-        // WITH … AS (…) DELETE: the statement after the CTEs. EXPLAIN ANALYZE runs the
-        // statement it explains (ANALYZE may sit in `(…)` options, hence every word).
-        let analyze = || strip(&text, engine).split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("analyze") || w.eq_ignore_ascii_case("analyse"));
-        let k = match top.first().map(String::as_str) {
-            Some("with") => top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")),
-            // MariaDB: `ANALYZE DELETE FROM t` runs it.
-            Some("explain" | "analyze" | "analyse" | "describe" | "desc") if analyze() => top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")),
-            _ => Some(0),
-        };
-        let Some(k) = k.filter(|k| *k < top.len()) else { continue };
-        let rest = &top[k + 1..];
-        let no_where = !rest.iter().any(|w| w == "where");
-        let why = match top[k].as_str() {
-            "delete" if no_where => "DELETE không có WHERE: xoá mọi dòng",
-            "update" if no_where => "UPDATE không có WHERE: sửa mọi dòng",
-            "drop" => "DROP không hoàn tác được",
-            "truncate" => "TRUNCATE xoá mọi dòng",
-            // Not DROP DEFAULT / NOT NULL / EXPRESSION / IDENTITY, which only change a column.
-            "alter" if rest.windows(2).any(|p| p[0] == "drop" && !matches!(p[1].as_str(), "default" | "not" | "expression" | "identity")) => "ALTER … DROP xoá một cột hoặc một khoá",
-            "flushall" | "flushdb" => "FLUSH xoá mọi khoá",
-            "shutdown" => SHUTDOWN,
-            _ => continue,
-        };
-        out.push((why, text));
+        let mut why = vec![];
+        risks(&strip(&text, engine), &mut why);
+        out.extend(why.into_iter().map(|w| (w, text.clone())));
     }
     out
+}
+
+/// Adds why running `st` (one statement, without strings and comments) deserves a confirmation.
+fn risks(st: &str, out: &mut Vec<&'static str>) {
+    // Words outside parentheses, so a WHERE in a subquery does not count; and the text of each
+    // `AS (…)` group (a CTE).
+    let mut top: Vec<String> = vec![];
+    let mut groups: Vec<&str> = vec![];
+    let (mut depth, mut w, mut open) = (0i32, String::new(), None);
+    for (at, ch) in st.char_indices().chain([(st.len(), ' ')]) {
+        if ch.is_alphanumeric() || ch == '_' {
+            w.push(ch);
+            continue;
+        }
+        if !w.is_empty() && depth == 0 {
+            top.push(w.to_lowercase());
+        }
+        w.clear();
+        match ch {
+            '(' => {
+                // PostgreSQL also has `AS [NOT] MATERIALIZED (`.
+                if depth == 0 && top.last().is_some_and(|w| w == "as" || w == "materialized") {
+                    open = Some(at + 1);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    groups.extend(open.take().map(|a| &st[a..at]));
+                }
+            }
+            _ => {}
+        }
+    }
+    // WITH … AS (…) DELETE: the statement after the CTEs. EXPLAIN ANALYZE runs the
+    // statement it explains (ANALYZE may sit in `(…)` options, hence every word).
+    let analyze = || st.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("analyze") || w.eq_ignore_ascii_case("analyse"));
+    let verb = || top.iter().position(|w| matches!(w.as_str(), "with" | "select" | "insert" | "update" | "delete"));
+    let k = match top.first().map(String::as_str) {
+        // MariaDB: `ANALYZE DELETE FROM t` runs it.
+        Some("explain" | "analyze" | "analyse" | "describe" | "desc") if analyze() => verb(),
+        _ => Some(0),
+    };
+    let Some(mut k) = k.filter(|k| *k < top.len()) else { return };
+    let mut add = |why| {
+        if !out.contains(&why) {
+            out.push(why);
+        }
+    };
+    if top[k] == "with" {
+        // PostgreSQL runs a DELETE inside a CTE whatever the statement after it is.
+        let mut inner = vec![];
+        for g in groups {
+            risks(g, &mut inner);
+        }
+        inner.into_iter().for_each(&mut add);
+        let Some(n) = top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")) else { return };
+        k = n;
+    }
+    let rest = &top[k + 1..];
+    let no_where = !rest.iter().any(|w| w == "where");
+    add(match top[k].as_str() {
+        "delete" if no_where => "DELETE không có WHERE: xoá mọi dòng",
+        "update" if no_where => "UPDATE không có WHERE: sửa mọi dòng",
+        "drop" => "DROP không hoàn tác được",
+        "truncate" => "TRUNCATE xoá mọi dòng",
+        // Not DROP DEFAULT / NOT NULL / EXPRESSION / IDENTITY, which only change a column.
+        "alter" if rest.windows(2).any(|p| p[0] == "drop" && !matches!(p[1].as_str(), "default" | "not" | "expression" | "identity")) => "ALTER … DROP xoá một cột hoặc một khoá",
+        "flushall" | "flushdb" => "FLUSH xoá mọi khoá",
+        "shutdown" => SHUTDOWN,
+        _ => return,
+    });
 }
 
 // ---------- errors ----------
@@ -1139,21 +1203,9 @@ pub fn copy_as(fmt: CopyAs, engine: &str, table: &str, cols: &[String], rows: &[
                 return "[]".into();
             }
             // Written by hand to keep the column order; a name seen twice (joins) gets a suffix.
+            let names = unique_names(cols);
             let obj = |r: &Vec<Value>| -> String {
-                let mut seen: Vec<String> = vec![];
-                let fields: Vec<String> = cols
-                    .iter()
-                    .zip(r)
-                    .map(|(c, v)| {
-                        let (mut k, mut n) = (c.clone(), 2);
-                        while seen.contains(&k) {
-                            k = format!("{c}_{n}");
-                            n += 1;
-                        }
-                        seen.push(k.clone());
-                        format!("    {}: {v}", Value::String(k))
-                    })
-                    .collect();
+                let fields: Vec<String> = names.iter().zip(r).map(|(k, v)| format!("    {}: {v}", Value::String(k.clone()))).collect();
                 format!("  {{\n{}\n  }}", fields.join(",\n"))
             };
             format!("[\n{}\n]", rows.iter().map(obj).collect::<Vec<_>>().join(",\n"))
@@ -1290,8 +1342,8 @@ pub fn can_write() -> bool {
 /// The longest query kept in the history, in bytes.
 const HISTORY_MAX_SQL: usize = 100_000;
 
-/// Adds a query to the history (newest last). Running it again moves it to the end and keeps its
-/// pin; past `max`, the oldest entries that are not pinned go (pinned ones may pass it). A script
+/// Adds a query to the history (newest last). Running it again on the same connection moves it to
+/// the end and keeps its pin (another connection has its own entry); past `max`, the oldest entries that are not pinned go (pinned ones may pass it). A script
 /// above `HISTORY_MAX_SQL` (a pasted dump) is not kept: it made the history file, written after
 /// every run, huge; and a shortened one would be run again incomplete.
 pub fn history_add(list: &mut Vec<Value>, conn: &str, db: Option<&str>, sql: &str, at: &str, max: usize) {
@@ -1299,8 +1351,8 @@ pub fn history_add(list: &mut Vec<Value>, conn: &str, db: Option<&str>, sql: &st
     if sql.len() > HISTORY_MAX_SQL {
         return;
     }
-    let pin = list.iter().any(|h| h["sql"].as_str() == Some(sql) && h["pin"].as_bool().unwrap_or(false));
-    list.retain(|h| h["sql"].as_str() != Some(sql));
+    let pin = list.iter().any(|h| history_is(h, conn, sql) && h["pin"].as_bool().unwrap_or(false));
+    list.retain(|h| !history_is(h, conn, sql));
     let mut h = serde_json::json!({ "sql": sql, "conn": conn, "db": db, "at": at });
     if pin {
         h["pin"] = Value::Bool(true);
@@ -1317,10 +1369,15 @@ pub fn history_add(list: &mut Vec<Value>, conn: &str, db: Option<&str>, sql: &st
     }
 }
 
-/// Pins or unpins the history entry of `sql`. Returns the new state.
-pub fn history_pin(list: &mut [Value], sql: &str) -> bool {
+/// The history entry of `sql` on `conn`.
+fn history_is(h: &Value, conn: &str, sql: &str) -> bool {
+    h["sql"].as_str() == Some(sql) && h["conn"].as_str().unwrap_or("") == conn
+}
+
+/// Pins or unpins the history entry of `sql` on `conn`. Returns the new state.
+pub fn history_pin(list: &mut [Value], conn: &str, sql: &str) -> bool {
     let mut on = false;
-    for h in list.iter_mut().filter(|h| h["sql"].as_str() == Some(sql)) {
+    for h in list.iter_mut().filter(|h| history_is(h, conn, sql)) {
         on = !h["pin"].as_bool().unwrap_or(false);
         h["pin"] = Value::Bool(on);
     }
@@ -1346,11 +1403,11 @@ pub fn run_stats(resp: &Value) -> (u64, u64) {
     (ms, rows)
 }
 
-/// Records how the last run of `sql` went on its history entry: its time and row count, or its
+/// Records how the last run of `sql` on `conn` went on its history entry: its time and row count, or its
 /// error (first line, at most 200 characters). Returns false when `sql` is not in the history.
-pub fn history_result(list: &mut [Value], sql: &str, ms: u64, rows: u64, err: Option<&str>) -> bool {
+pub fn history_result(list: &mut [Value], conn: &str, sql: &str, ms: u64, rows: u64, err: Option<&str>) -> bool {
     let sql = sql.trim();
-    let Some(h) = list.iter_mut().rev().find(|h| h["sql"].as_str() == Some(sql)) else { return false };
+    let Some(h) = list.iter_mut().rev().find(|h| history_is(h, conn, sql)) else { return false };
     let Some(o) = h.as_object_mut() else { return false };
     o.insert("ms".into(), Value::from(ms));
     match err {
@@ -1380,11 +1437,30 @@ pub fn fmt_ms(ms: u64) -> String {
     }
 }
 
-/// A row of a result as an object, column name → value (the row detail panel copies this).
+/// The column names, each once: a repeated one (`SELECT a.id, b.id`) becomes `id_2`, or the next
+/// number no other column has. Unique names stay as they are.
+pub fn unique_names(cols: &[String]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let real: std::collections::HashSet<&String> = cols.iter().collect();
+    cols.iter()
+        .map(|c| {
+            let (mut k, mut n) = (c.clone(), 2);
+            while seen.contains(&k) || n > 2 && real.contains(&k) {
+                k = format!("{c}_{n}");
+                n += 1;
+            }
+            seen.insert(k.clone());
+            k
+        })
+        .collect()
+}
+
+/// A row of a result as an object, column name (see `unique_names`) → value (the row detail panel
+/// copies this).
 pub fn row_object(cols: &[String], row: &Value) -> Value {
     let mut m = serde_json::Map::new();
-    for (i, c) in cols.iter().enumerate() {
-        m.insert(c.clone(), row.get(i).cloned().unwrap_or(Value::Null));
+    for (i, c) in unique_names(cols).into_iter().enumerate() {
+        m.insert(c, row.get(i).cloned().unwrap_or(Value::Null));
     }
     Value::Object(m)
 }
@@ -1610,44 +1686,143 @@ pub fn saved_of(conn: &str) -> Vec<Value> {
     saved_list(&saved_store().lock().unwrap_or_else(|e| e.into_inner()).data, conn)
 }
 
-/// The first table a query reads (`FROM x`), without quotes: the target of copied INSERTs.
-pub fn first_table(sql: &str) -> Option<String> {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)\bfrom\s+((?:(?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+)\s*\.\s*)*(?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+))"#).unwrap());
-    // Each part on its own: a quoted name may hold spaces (`"Order details"`).
-    static PART: OnceLock<regex::Regex> = OnceLock::new();
-    let part = PART.get_or_init(|| regex::Regex::new(r#"`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+"#).unwrap());
-    let m = re.captures(sql)?.get(1)?.as_str();
-    Some(part.find_iter(m).map(|x| unquote(x.as_str())).collect::<Vec<_>>().join("."))
+/// The table a query reads (`FROM x`), without quotes: the target of copied INSERTs. The FROM of the
+/// statement itself counts, not one in a comment, a string, a function (`EXTRACT(YEAR FROM d)`),
+/// `IS DISTINCT FROM` or a subquery beside it. Reading from a subquery or a CTE gives the table
+/// that one reads.
+pub fn first_table(sql: &str, engine: &str) -> Option<String> {
+    let toks: Vec<Tok> = tokens_gap(sql, engine).into_iter().map(|t| t.0).filter(|t| !matches!(t, Tok::Comment(_))).collect();
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word(w)) => w.to_lowercase(),
+        _ => String::new(),
+    };
+    // FROMs of statements: (the token after it, depth in parentheses); CTEs: (name, its token).
+    let mut froms: Vec<(usize, usize)> = vec![];
+    let mut ctes: Vec<(String, usize)> = vec![];
+    // For each open parenthesis: it holds a statement, whose CTEs are being listed, and the next
+    // name is one. The first entry is the statement itself.
+    let mut open = vec![(true, false, false)];
+    for (i, t) in toks.iter().enumerate() {
+        let depth = open.len() - 1;
+        let (stmt, listing, naming) = &mut open[depth];
+        match t {
+            Tok::Punct('(') => open.push((false, false, false)),
+            Tok::Punct(')') if depth > 0 => {
+                open.pop();
+            }
+            Tok::Punct(',') if *listing => *naming = true,
+            Tok::Word(_) | Tok::Str(_) if *naming => {
+                if word(i) != "recursive" {
+                    *naming = false;
+                    ctes.push((if let Tok::Word(w) | Tok::Str(w) = t { unquote(w).to_lowercase() } else { String::new() }, i));
+                }
+            }
+            Tok::Word(w) => match w.to_lowercase().as_str() {
+                "with" if i == 0 || toks[i - 1] == Tok::Punct('(') => (*stmt, *listing, *naming) = (true, true, true),
+                "select" | "insert" | "update" | "delete" | "values" => (*stmt, *listing) = (true, false),
+                "from" if *stmt && (i == 0 || word(i - 1) != "distinct") => froms.push((i + 1, depth)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    // The end of the group whose `(` is token `k`.
+    let close = |k: usize| {
+        let mut depth = 0;
+        for (i, t) in toks.iter().enumerate().skip(k) {
+            match t {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return i;
+            }
+        }
+        toks.len()
+    };
+    let (mut from, mut to) = (0, toks.len() + 1);
+    // Each step goes into a subquery or a CTE; a recursive one could go round for ever.
+    for _ in 0..=froms.len() {
+        let at = froms.iter().filter(|f| from < f.0 && f.0 < to).min_by_key(|f| f.1)?.0;
+        let mut k = at;
+        while toks.get(k) == Some(&Tok::Punct('(')) || word(k) == "lateral" || engine.starts_with("postgres") && word(k) == "only" {
+            k += 1;
+        }
+        if matches!(word(k).as_str(), "select" | "with" | "values") {
+            (from, to) = (at, close(at + usize::from(word(at) == "lateral")));
+            continue;
+        }
+        // The parts of the name: words (they may hold dots), quoted names, dots.
+        let (mut parts, mut more): (Vec<String>, bool) = (vec![], true);
+        loop {
+            match toks.get(k) {
+                Some(Tok::Word(w)) if more && !w.starts_with(['@', ':']) => {
+                    parts.extend(w.split('.').filter(|p| !p.is_empty()).map(str::to_string));
+                    more = w.ends_with('.');
+                }
+                Some(Tok::Str(s)) if more && s.starts_with(['"', '`', '[']) => {
+                    parts.push(unquote(s));
+                    more = false;
+                }
+                Some(Tok::Op(o)) if o == "." && !more => more = true,
+                _ => break,
+            }
+            k += 1;
+        }
+        let cte = ctes.iter().find(|c| parts.len() == 1 && c.0 == parts[0].to_lowercase());
+        let Some(&(_, name)) = cte else { return (!parts.is_empty()).then(|| parts.join(".")) };
+        let body = (name + 1..toks.len()).find(|&i| toks[i] == Tok::Punct('(') && matches!(word(i - 1).as_str(), "as" | "materialized"))?;
+        (from, to) = (body, close(body));
+    }
+    None
 }
 
-/// Orders grid cells: NULL first, then booleans, numbers, numeric text by value, other text
-/// without case. A total order (the sort may panic otherwise).
-pub fn cmp_cells(a: &Value, b: &Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering::{Greater, Less};
-    let rank = |v: &Value| match v {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Number(_) => 2,
-        Value::String(_) => 3,
-        _ => 4,
-    };
-    let num = |s: &str| s.trim().parse::<f64>().ok().filter(|f| f.is_finite());
-    match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64().unwrap_or(0.0).total_cmp(&y.as_f64().unwrap_or(0.0)),
-        (Value::String(x), Value::String(y)) => match (num(x), num(y)) {
-            (Some(p), Some(q)) => p.total_cmp(&q),
-            (Some(_), None) => Less,
-            (None, Some(_)) => Greater,
-            (None, None) => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
-        },
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        _ => rank(a).cmp(&rank(b)).then_with(|| a.to_string().cmp(&b.to_string())),
+/// A cell that is a whole number, exact.
+fn whole(v: &Value) -> Option<i128> {
+    match v {
+        Value::Number(n) => n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from)),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
     }
 }
 
-/// Sorts result rows (JSON arrays) by (column, descending) keys, in the grid, without a query.
+/// From here on not every whole number has an f64 of its own.
+const F64_EXACT: f64 = 9_007_199_254_740_992.0;
+
+/// Orders grid cells: NULL first, then booleans, numbers and numeric text by value, other text
+/// without case. (Strata sends the whole numbers an f64 cannot hold as text, in the same column as
+/// the others.) A total order (the sort may panic otherwise).
+pub fn cmp_cells(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let num = |v: &Value| match v {
+        Value::Number(n) => Some(n.as_f64().unwrap_or(0.0)),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    };
+    let (p, q) = (num(a), num(b));
+    let rank = |v: &Value, n: Option<f64>| match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        _ if n.is_some() => 2,
+        Value::String(_) => 3,
+        _ => 4,
+    };
+    match (a, b) {
+        // Large whole numbers that share an f64: by their exact value.
+        _ if p.is_some() && q.is_some() => {
+            let (p, q) = (p.unwrap_or(0.0), q.unwrap_or(0.0));
+            p.total_cmp(&q).then_with(|| if p.abs() >= F64_EXACT { whole(a).cmp(&whole(b)) } else { std::cmp::Ordering::Equal })
+        }
+        (Value::String(x), Value::String(y)) if p.is_none() && q.is_none() => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => rank(a, p).cmp(&rank(b, q)).then_with(|| a.to_string().cmp(&b.to_string())),
+    }
+}
+
+/// Sorts result rows (JSON arrays) by (column, descending) keys, in the grid, without a query. The
+/// keys name columns as `unique_names` does, so the second `id` of a join can be sorted too.
 pub fn sort_rows(cols: &[String], rows: &mut [Value], sort: &[(String, bool)]) {
+    let cols = unique_names(cols);
     let keys: Vec<(usize, bool)> = sort.iter().filter_map(|(c, d)| cols.iter().position(|x| x == c).map(|i| (i, *d))).collect();
     if keys.is_empty() {
         return;
@@ -1681,18 +1856,22 @@ enum Tok {
     Op(String),
 }
 
-/// The end (exclusive) of the quoted text that starts at `c[i]` for the formatter, which does not
-/// know the engine: a doubled quote stays inside (`'it''s'`), and so does a backslash-escaped one
-/// (MySQL). Reading `\'` as an escape when the engine does not only keeps more text verbatim,
-/// never splits a string. `[…]` (SQL Server names) ends at `]`, with `]]` inside. Unclosed: the end.
-fn fmt_quote_end(c: &[char], i: usize) -> usize {
-    quote_close(c, i).unwrap_or(c.len())
+/// The end (exclusive) of the quoted text that starts at `c[i]` for the formatter: a doubled quote
+/// stays inside (`'it''s'`), and so does a backslash-escaped one where `engine` reads it so (see
+/// `quote_end`; elsewhere `'C:\'` is a whole string). `[…]` (SQL Server names) ends at `]`, with `]]`
+/// inside; in PostgreSQL it is a subscript or an array. Unclosed: the end.
+fn fmt_quote_end(c: &[char], i: usize, engine: &str) -> usize {
+    quote_close(c, i, engine).map_or(c.len(), |e| e.min(c.len()))
 }
 
 /// `fmt_quote_end`, `None` when the quote is never closed.
-fn quote_close(c: &[char], i: usize) -> Option<usize> {
+fn quote_close(c: &[char], i: usize, engine: &str) -> Option<usize> {
+    if c[i] == '[' && engine.starts_with("postgres") {
+        return bracket_close(c, i, engine);
+    }
     let close = if c[i] == '[' { ']' } else { c[i] };
-    let bs = matches!(c[i], '\'' | '"');
+    let e_str = e_string(c, i, engine);
+    let bs = matches!(c[i], '\'' | '"') && bs_escapes(engine) || e_str;
     let mut j = i + 1;
     while j < c.len() {
         if bs && c[j] == '\\' {
@@ -1700,12 +1879,44 @@ fn quote_close(c: &[char], i: usize) -> Option<usize> {
         } else if c[j] == close {
             if c.get(j + 1) == Some(&close) {
                 j += 2;
+            } else if let Some(k) = e_goes_on(c, j + 1).filter(|_| e_str) {
+                j = k;
             } else {
                 return Some(j + 1);
             }
         } else {
             j += 1;
         }
+    }
+    None
+}
+
+/// The end (exclusive) of a PostgreSQL `[…]` at `c[i]`: brackets nest, and a `]` in a string or a
+/// comment closes nothing (`ARRAY['x]  y']`).
+fn bracket_close(c: &[char], i: usize, engine: &str) -> Option<usize> {
+    let (mut depth, mut j) = (0, i);
+    while j < c.len() {
+        match c[j] {
+            '\'' | '"' => {
+                j = quote_close(c, j, engine)?;
+                continue;
+            }
+            '-' if c.get(j + 1) == Some(&'-') => {
+                while j < c.len() && c[j] != '\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
     }
     None
 }
@@ -1751,13 +1962,15 @@ fn delimiter_line(c: &[char], i: usize) -> Option<String> {
 }
 
 /// Tokens of SQL for the formatter, each with whether whitespace came before it in the source.
-/// Strings, quoted names, comments and `$tag$` bodies are kept whole and verbatim.
-fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
+/// Strings, quoted names, comments and `$tag$` bodies are kept whole and verbatim, as `engine`
+/// reads them.
+fn tokens_gap(s: &str, engine: &str) -> Vec<(Tok, bool)> {
     let c: Vec<char> = s.chars().collect();
     let n = c.len();
     let mut out = vec![];
     let mut i = 0;
     let mut gap = false;
+    let pg = engine.starts_with("postgres");
     let push = |out: &mut Vec<(Tok, bool)>, t: Tok, gap: &mut bool| {
         out.push((t, *gap));
         *gap = false;
@@ -1767,9 +1980,10 @@ fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
         if ch.is_whitespace() {
             gap = true;
             i += 1;
-        } else if ch == '-' && c.get(i + 1) == Some(&'-') || ch == '#' {
-            // A `#` is a MySQL comment, or a PostgreSQL operator: kept verbatim to the end of its
-            // line either way, which is right for both.
+        } else if ch == '-' && c.get(i + 1) == Some(&'-') || ch == '#' && !pg {
+            // A `#` is a MySQL comment (or starts a SQL Server `#temp` name): kept verbatim to the
+            // end of its line. In PostgreSQL it is an operator: a string after it may go on in the
+            // next line.
             let st = i;
             while i < n && c[i] != '\n' {
                 i += 1;
@@ -1785,7 +1999,7 @@ fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
             push(&mut out, Tok::Comment(c[st..i].iter().collect()), &mut gap);
         } else if matches!(ch, '\'' | '"' | '`' | '[') {
             let st = i;
-            i = fmt_quote_end(&c, i);
+            i = fmt_quote_end(&c, i, engine);
             push(&mut out, Tok::Str(c[st..i].iter().collect()), &mut gap);
         } else if ch == '$' && dollar_end(&c, i).is_some() {
             let st = i;
@@ -1808,7 +2022,11 @@ fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
             // E'…' (PostgreSQL escapes), N'…' (national), X'…' / B'…' (hex, bits): one string; a
             // space between would change what it is.
             if i - st == 1 && c.get(i) == Some(&'\'') && matches!(ch, 'e' | 'E' | 'n' | 'N' | 'x' | 'X' | 'b' | 'B') {
-                i = fmt_quote_end(&c, i);
+                i = fmt_quote_end(&c, i, engine);
+                push(&mut out, Tok::Str(c[st..i].iter().collect()), &mut gap);
+            } else if pg && i - st == 1 && matches!(ch, 'u' | 'U') && c.get(i) == Some(&'&') && matches!(c.get(i + 1), Some('\'' | '"')) {
+                // U&'\0041' (Unicode escapes): one string too.
+                i = fmt_quote_end(&c, i + 1, engine);
                 push(&mut out, Tok::Str(c[st..i].iter().collect()), &mut gap);
             } else {
                 push(&mut out, Tok::Word(c[st..i].iter().collect()), &mut gap);
@@ -1820,7 +2038,7 @@ fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
             let st = i;
             i += 1;
             // Not into a comment that starts right after an operator (`=--x`, `*/*`).
-            while i < n && "<>=!|&+-*/%:~^".contains(c[i]) && !(c[i] == '-' && c.get(i + 1) == Some(&'-')) && !(c[i] == '/' && c.get(i + 1) == Some(&'*')) && c[st] != '.' {
+            while i < n && ("<>=!|&+-*/%:~^".contains(c[i]) || pg && c[i] == '#') && !(c[i] == '-' && c.get(i + 1) == Some(&'-')) && !(c[i] == '/' && c.get(i + 1) == Some(&'*')) && c[st] != '.' {
                 i += 1;
             }
             push(&mut out, Tok::Op(c[st..i].iter().collect()), &mut gap);
@@ -1830,14 +2048,14 @@ fn tokens_gap(s: &str) -> Vec<(Tok, bool)> {
 }
 
 #[cfg(test)]
-fn tokens(s: &str) -> Vec<Tok> {
-    tokens_gap(s).into_iter().map(|t| t.0).collect()
+fn tokens(s: &str, engine: &str) -> Vec<Tok> {
+    tokens_gap(s, engine).into_iter().map(|t| t.0).collect()
 }
 
 /// Formats SQL: keywords upper case, one clause per line, select lists and AND/OR conditions
 /// indented. Text inside parentheses stays on its line.
-pub fn format_sql(sql: &str) -> String {
-    let (toks, gaps): (Vec<Tok>, Vec<bool>) = tokens_gap(sql).into_iter().unzip();
+pub fn format_sql(sql: &str, engine: &str) -> String {
+    let (toks, gaps): (Vec<Tok>, Vec<bool>) = tokens_gap(sql, engine).into_iter().unzip();
     let is_kw = |w: &str| KEYWORDS.contains(&w.to_lowercase().as_str());
     let up = |w: &str| if is_kw(w) { w.to_uppercase() } else { w.to_string() };
     let word = |i: usize| match toks.get(i) {
@@ -2077,7 +2295,8 @@ fn unquote(s: &str) -> String {
 /// (the last part of the name, without quotes), keys in lower case. Names inside strings and
 /// comments are not read.
 fn aliases(sql: &str) -> HashMap<String, String> {
-    let toks: Vec<Tok> = tokens_gap(sql).into_iter().map(|t| t.0).filter(|t| !matches!(t, Tok::Comment(_))).collect();
+    // The completion does not know the engine: `\'` is read as an escape.
+    let toks: Vec<Tok> = tokens_gap(sql, "mysql").into_iter().map(|t| t.0).filter(|t| !matches!(t, Tok::Comment(_))).collect();
     let lower = |t: Option<&Tok>| match t {
         Some(Tok::Word(w)) => w.to_lowercase(),
         _ => String::new(),
@@ -2187,13 +2406,13 @@ fn in_text_or_comment(c: &[char], pos: usize) -> bool {
                 _ => return true,
             }
         } else if ch == '\'' {
-            match quote_close(c, i) {
+            match quote_close(c, i, "mysql") {
                 Some(e) if pos >= e => i = e,
                 _ => return true,
             }
         } else if ch == '"' || ch == '`' {
             // Skipped (a `'` or `--` inside is not read), but the inside counts as code.
-            match quote_close(c, i) {
+            match quote_close(c, i, "mysql") {
                 Some(e) if pos >= e => i = e,
                 _ => return false,
             }
@@ -3136,54 +3355,112 @@ fn full_name(t: &Value) -> String {
     }
 }
 
-/// The same table on both sides: name without case, and schema when both have one (`a.t` and `b.t`
-/// are two tables; MySQL and SQLite tables have none).
-fn same_table(a: &Value, b: &Value) -> bool {
-    let schema = |t: &Value| t["table"]["schema"].as_str().filter(|s| !s.is_empty()).map(str::to_lowercase);
-    let name = |t: &Value| t["table"]["name"].as_str().unwrap_or("").to_lowercase();
-    name(a) == name(b) && match (schema(a), schema(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => true,
+/// Which of `b` entries each of `a` entries is, each used once: the first test of `same` for all of
+/// them, then the next one for those left.
+fn pair_up(a: usize, b: usize, same: &[&dyn Fn(usize, usize) -> bool]) -> Vec<Option<usize>> {
+    let (mut out, mut used) = (vec![None; a], vec![false; b]);
+    for f in same {
+        for (i, o) in out.iter_mut().enumerate().filter(|(_, o)| o.is_none()) {
+            *o = (0..b).find(|&j| !used[j] && f(i, j));
+            if let Some(j) = *o {
+                used[j] = true;
+            }
+        }
     }
+    out
 }
 
-/// What the target lacks or has extra compared with the source.
+/// What the target lacks or has extra compared with the source. A table or column is the one with
+/// exactly its name, else one that differs only in case and is nobody else's (PostgreSQL can have
+/// both `"Users"` and `users`). Schemas count when both sides have one (`a.t` and `b.t` are two
+/// tables; MySQL and SQLite tables have none).
 pub fn diff(source: &[Value], target: &[Value]) -> Vec<Diff> {
-    let is_pk = |t: &Value, c: &str| t["columns"].as_array().into_iter().flatten().any(|x| x["primary_key"] == true && x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(c)));
+    let is_pk = |t: &Value, c: &str| t["columns"].as_array().into_iter().flatten().any(|x| x["primary_key"] == true && x["name"].as_str() == Some(c));
+    let names = |l: &[Value]| -> Vec<(String, String, String)> { l.iter().map(|t| (full_name(t), t["table"]["schema"].as_str().unwrap_or("").to_string(), t["table"]["name"].as_str().unwrap_or("").to_string())).collect() };
+    let (a, b) = (names(source), names(target));
+    let low = |l: &[(String, String, String)]| -> Vec<(String, String)> { l.iter().map(|x| (x.1.to_lowercase(), x.2.to_lowercase())).collect() };
+    let (al, bl) = (low(&a), low(&b));
+    let schema = |x: &str, y: &str| x.is_empty() || y.is_empty() || x == y;
+    let exact = |i: usize, j: usize| a[i].2 == b[j].2 && schema(&a[i].1, &b[j].1);
+    let loose = |i: usize, j: usize| al[i].1 == bl[j].1 && schema(&al[i].0, &bl[j].0);
+    let pairs = pair_up(a.len(), b.len(), &[&|i, j| a[i].0 == b[j].0 && exact(i, j), &exact, &loose]);
     let mut out = vec![];
-    for s in source {
-        let n = full_name(s);
-        match target.iter().find(|t| same_table(s, t)) {
-            None => out.push(Diff::TableMissing(n)),
-            Some(t) => {
-                let tc = cols(t);
-                for (c, ty, null) in cols(s) {
-                    match tc.iter().find(|x| x.0.eq_ignore_ascii_case(&c)) {
-                        None => out.push(Diff::ColumnMissing(n.clone(), c, ty)),
-                        Some(x) => {
-                            // Not for key columns: engines report those either way.
-                            let nulls = null != x.2 && !is_pk(s, &c) && !is_pk(t, &c);
-                            if nulls || !x.1.eq_ignore_ascii_case(&ty) {
-                                let side = |ty: &str, null: bool| if nulls && !null { format!("{ty}{NOT_NULL}") } else { ty.to_string() };
-                                out.push(Diff::TypeDiffers(n.clone(), c, side(&ty, null), side(&x.1, x.2)));
-                            }
-                        }
-                    }
-                }
-                for (c, _, _) in tc {
-                    if !cols(s).iter().any(|x| x.0.eq_ignore_ascii_case(&c)) {
-                        out.push(Diff::ColumnExtra(n.clone(), c));
+    for (i, s) in source.iter().enumerate() {
+        let n = a[i].0.clone();
+        let Some(t) = pairs[i].map(|j| &target[j]) else {
+            out.push(Diff::TableMissing(n));
+            continue;
+        };
+        let (sc, tc) = (cols(s), cols(t));
+        let same = pair_up(sc.len(), tc.len(), &[&|i, j| sc[i].0 == tc[j].0, &|i, j| sc[i].0.eq_ignore_ascii_case(&tc[j].0)]);
+        for ((c, ty, null), to) in sc.iter().zip(&same) {
+            match to.map(|j| &tc[j]) {
+                None => out.push(Diff::ColumnMissing(n.clone(), c.clone(), ty.clone())),
+                Some(x) => {
+                    // Not for key columns: engines report those either way.
+                    let nulls = *null != x.2 && !is_pk(s, c) && !is_pk(t, &x.0);
+                    if nulls || !x.1.eq_ignore_ascii_case(ty) {
+                        let side = |ty: &str, null: bool| if nulls && !null { format!("{ty}{NOT_NULL}") } else { ty.to_string() };
+                        out.push(Diff::TypeDiffers(n.clone(), c.clone(), side(ty, *null), side(&x.1, x.2)));
                     }
                 }
             }
         }
+        for (j, (c, _, _)) in tc.into_iter().enumerate() {
+            if !same.contains(&Some(j)) {
+                out.push(Diff::ColumnExtra(n.clone(), c));
+            }
+        }
     }
-    for t in target {
-        if !source.iter().any(|s| same_table(s, t)) {
-            out.push(Diff::TableExtra(full_name(t)));
+    for (j, x) in b.into_iter().enumerate() {
+        if !pairs.contains(&Some(j)) {
+            out.push(Diff::TableExtra(x.0));
         }
     }
     out
+}
+
+/// What the statements for `diffs` need to exist in PostgreSQL: the schemas of the missing tables
+/// the target shows nothing of, and the sequences behind `serial` defaults (`nextval('t_id_seq')`).
+fn pg_needs(source: &[Value], diffs: &[Diff]) -> String {
+    let missing: std::collections::HashSet<&str> = diffs.iter().filter_map(|d| if let Diff::TableMissing(t) = d { Some(t.as_str()) } else { None }).collect();
+    let schema = |t: &Value| t["table"]["schema"].as_str().filter(|s| !s.is_empty() && *s != "public").map(str::to_string);
+    let there: Vec<String> = source.iter().filter(|t| !missing.contains(full_name(t).as_str())).filter_map(schema).collect();
+    let mut out: Vec<String> = vec![];
+    let mut add = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    for s in source.iter().filter(|t| missing.contains(full_name(t).as_str())).filter_map(schema).filter(|s| !there.contains(s)) {
+        add(format!("CREATE SCHEMA IF NOT EXISTS {};\n", ident("postgres", &s)));
+    }
+    for t in source {
+        let n = full_name(t);
+        let new = |c: &Value| missing.contains(n.as_str()) || diffs.iter().any(|d| matches!(d, Diff::ColumnMissing(t, x, _) if *t == n && c["name"].as_str() == Some(x.as_str())));
+        for c in t["columns"].as_array().into_iter().flatten().filter(|c| c["default"].as_str().is_some_and(|d| d.contains("nextval("))).filter(|c| new(c)) {
+            for seq in sequences(c["default"].as_str().unwrap_or("")) {
+                add(format!("CREATE SEQUENCE IF NOT EXISTS {seq};\n"));
+            }
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    out.concat() + "\n"
+}
+
+/// The sequences a default reads: the text of each `nextval('…'`, already quoted as SQL needs it.
+fn sequences(default: &str) -> Vec<String> {
+    default
+        .split("nextval(")
+        .skip(1)
+        .filter_map(|s| {
+            let c: Vec<char> = s.trim_start_matches(['(', ' ']).chars().collect();
+            let e = (c.first() == Some(&'\'')).then(|| quote_close(&c, 0, "postgres")).flatten()?;
+            Some(c[1..e - 1].iter().collect::<String>().replace("''", "'"))
+        })
+        .collect()
 }
 
 /// SQL that brings the target closer to the source: CREATE TABLE (from the source's DDL when
@@ -3199,7 +3476,8 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
     };
     let column = |t: &str, c: &str| table(t).and_then(|x| x["columns"].as_array()?.iter().find(|x| x["name"].as_str() == Some(c)));
     let mysql = matches!(engine, "mysql" | "mariadb");
-    let mut out = String::new();
+    let pg = engine.starts_with("postgres");
+    let mut out = if pg { pg_needs(source, diffs) } else { String::new() };
     for d in create_order(source, diffs) {
         match d {
             Diff::TableMissing(t) => {
@@ -3207,7 +3485,7 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
                 if let Some(ddl) = src.and_then(|s| s["ddl"].as_str()).filter(|d| !d.trim().is_empty()) {
                     out += &format!("{};\n\n", ddl.trim().trim_end_matches(';'));
                 } else if let Some(s) = src {
-                    let body: Vec<String> = cols(s).iter().map(|(c, ty, null)| format!("  {} {}{}", q(c), ty, if *null { "" } else { " NOT NULL" })).collect();
+                    let body: Vec<String> = s["columns"].as_array().into_iter().flatten().map(|c| format!("  {}", column_full(engine, c))).collect();
                     let pk: Vec<String> = s["columns"].as_array().into_iter().flatten().filter(|c| c["primary_key"].as_bool().unwrap_or(false)).filter_map(|c| c["name"].as_str().map(|n| q(n))).collect();
                     let mut lines = body;
                     if !pk.is_empty() {
@@ -3221,13 +3499,20 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
                 let add = if matches!(engine, "mssql" | "sqlserver") { "ADD" } else { "ADD COLUMN" };
                 let src = column(t, c).cloned().unwrap_or_else(|| serde_json::json!({ "name": c, "data_type": ty }));
                 // NOT NULL without a default fails on a table with rows (MySQL fills in a zero).
-                let bare = src["nullable"] == false && default_sql(engine, &src).is_none();
+                // An identity column fills itself in.
+                let identity = is_identity(&src);
+                let bare = src["nullable"] == false && default_sql(engine, &src).is_none() && !(pg && identity);
                 if mysql {
                     out += &mysql_column_sql(&format!("ALTER TABLE {} {add}", qt(t)), engine, table(t), &src);
                     continue;
                 }
                 let def = if bare { format!("{} {ty}", q(c)) } else { column_full(engine, &src) };
-                out += &format!("ALTER TABLE {} {add} {def};{}\n", qt(t), if bare { " -- NOT NULL in the source" } else { "" });
+                out += &format!("ALTER TABLE {} {add} {def};{}\n", qt(t), match (bare, identity && !pg) {
+                    (true, false) => " -- NOT NULL in the source",
+                    (true, true) => " -- NOT NULL, identity in the source",
+                    (false, true) => " -- identity in the source",
+                    (false, false) => "",
+                });
             }
             Diff::TypeDiffers(t, c, ty, was) => {
                 let (base, not_null) = ty.strip_suffix(NOT_NULL).map_or((ty.as_str(), false), |b| (b, true));
@@ -3508,9 +3793,18 @@ fn default_sql(engine: &str, c: &Value) -> Option<String> {
     })
 }
 
-/// `column_def` with what else a MySQL column has: AUTO_INCREMENT, ON UPDATE and its comment.
+/// A PostgreSQL identity column (`GENERATED … AS IDENTITY`).
+fn is_identity(c: &Value) -> bool {
+    c["extra"].as_str().is_some_and(|e| e.to_uppercase().contains("AS IDENTITY"))
+}
+
+/// `column_def` with what else a MySQL column has (AUTO_INCREMENT, ON UPDATE and its comment), or a
+/// PostgreSQL one (its identity).
 fn column_full(engine: &str, c: &Value) -> String {
     let mut s = column_def(engine, c);
+    if engine.starts_with("postgres") && is_identity(c) {
+        s.push_str(&format!(" {}", c["extra"].as_str().unwrap_or("")));
+    }
     if matches!(engine, "mysql" | "mariadb") {
         let extra = c["extra"].as_str().unwrap_or("").to_lowercase();
         if extra.contains("auto_increment") {
@@ -3538,16 +3832,26 @@ pub struct SelStats {
     pub sum: f64,
     pub min: f64,
     pub max: f64,
+    /// Sum, min and max while every number is a whole one: exact, an f64 loses digits above 2^53.
+    pub int: Option<(i128, i128, i128)>,
 }
 
 impl SelStats {
     pub fn avg(&self) -> Option<f64> {
         (self.nums > 0).then(|| self.sum / self.nums as f64)
     }
+
+    /// Sum, min and max, each as (text shown, text copied).
+    pub fn totals(&self) -> [(String, String); 3] {
+        match self.int {
+            Some((sum, min, max)) => [sum, min, max].map(|n| (group_digits(&n.to_string()), n.to_string())),
+            None => [self.sum, self.min, self.max].map(|f| (fmt_num(f), f.to_string())),
+        }
+    }
 }
 
 pub fn sel_stats<'a>(cells: impl IntoIterator<Item = &'a Value>) -> SelStats {
-    let mut s = SelStats { min: f64::INFINITY, max: f64::NEG_INFINITY, ..Default::default() };
+    let mut s = SelStats { min: f64::INFINITY, max: f64::NEG_INFINITY, int: Some((0, i128::MAX, i128::MIN)), ..Default::default() };
     for v in cells {
         s.cells += 1;
         let n = match v {
@@ -3562,11 +3866,13 @@ pub fn sel_stats<'a>(cells: impl IntoIterator<Item = &'a Value>) -> SelStats {
             s.sum += f;
             s.min = s.min.min(f);
             s.max = s.max.max(f);
+            s.int = s.int.zip(whole(v)).and_then(|((sum, min, max), n)| Some((sum.checked_add(n)?, min.min(n), max.max(n))));
         }
     }
     if s.nums == 0 {
         s.min = 0.0;
         s.max = 0.0;
+        s.int = None;
     }
     s
 }
@@ -3579,8 +3885,12 @@ pub fn fmt_num(f: f64) -> String {
     }
     let raw = if f.fract() == 0.0 && f.abs() < 1e15 { format!("{f:.0}") } else { format!("{f:.4}").trim_end_matches('0').trim_end_matches('.').to_string() };
     // -0.0, or a tiny negative rounded away: no "-0".
-    let raw = if raw == "-0" { "0".to_string() } else { raw };
-    let (sign, body) = raw.strip_prefix('-').map_or(("", raw.as_str()), |b| ("-", b));
+    group_digits(if raw == "-0" { "0" } else { &raw })
+}
+
+/// A number's text with its thousands separated by spaces.
+fn group_digits(raw: &str) -> String {
+    let (sign, body) = raw.strip_prefix('-').map_or(("", raw), |b| ("-", b));
     let (int, frac) = body.split_once('.').map_or((body, None), |(a, b)| (a, Some(b)));
     let mut grouped = String::new();
     for (i, ch) in int.chars().enumerate() {
@@ -3823,7 +4133,7 @@ fn ddl_line(st: &str) -> String {
     while i < c.len() {
         if matches!(c[i], '\'' | '"' | '`' | '[') {
             // Never closed: it goes on in the next line.
-            let Some(e) = quote_close(&c, i).map(|e| e.clamp(i + 1, c.len())) else { return st.to_string() };
+            let Some(e) = quote_close(&c, i, "sqlite").map(|e| e.clamp(i + 1, c.len())) else { return st.to_string() };
             out.extend(&c[i..e]);
             i = e;
             continue;
@@ -3968,6 +4278,15 @@ fn read_raw(path: &std::path::Path) -> Result<Sheet, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Most tests below read SQL as MySQL does.
+    fn format_sql(sql: &str) -> String {
+        super::format_sql(sql, "mysql")
+    }
+
+    fn first_table(sql: &str) -> Option<String> {
+        super::first_table(sql, "mysql")
+    }
     use serde_json::json;
 
     #[test]
@@ -4414,7 +4733,7 @@ mod tests {
         history_add(&mut l, "a", Some("shop"), " select 1 ", "01/01 10:00", 3);
         history_add(&mut l, "a", None, "select 2", "01/01 10:01", 3);
         history_add(&mut l, "b", None, "select 3", "01/01 10:02", 3);
-        assert!(history_pin(&mut l, "select 1"));
+        assert!(history_pin(&mut l, "a", "select 1"));
         // A fourth entry drops the oldest unpinned one (select 2), not the pinned one.
         history_add(&mut l, "a", None, "select 4", "01/01 10:03", 3);
         let sqls = |v: &[Value]| v.iter().map(|h| h["sql"].as_str().unwrap().to_string()).collect::<Vec<_>>();
@@ -4422,18 +4741,18 @@ mod tests {
         // Running a pinned query again keeps the pin.
         history_add(&mut l, "a", None, "select 1", "01/01 10:04", 3);
         assert_eq!(l[2]["pin"], json!(true));
-        history_pin(&mut l, "select 4");
+        history_pin(&mut l, "a", "select 4");
         assert_eq!(sqls(&history_view(&l, "a", false, "")), vec!["select 1", "select 4"]);
-        assert!(!history_pin(&mut l, "select 1"));
+        assert!(!history_pin(&mut l, "a", "select 1"));
         assert_eq!(sqls(&history_view(&l, "a", false, "")), vec!["select 4", "select 1"]);
         assert_eq!(sqls(&history_view(&l, "a", true, "")), vec!["select 4", "select 1", "select 3"]);
         assert_eq!(sqls(&history_view(&l, "a", true, "SELECT 3")), vec!["select 3"]);
         // All the others pinned: nothing is dropped, the new one stays too.
         let mut p = vec![];
         history_add(&mut p, "a", None, "x", "", 1);
-        history_pin(&mut p, "x");
+        history_pin(&mut p, "a", "x");
         history_add(&mut p, "a", None, "y", "", 1);
-        history_pin(&mut p, "y");
+        history_pin(&mut p, "a", "y");
         history_add(&mut p, "a", None, "z", "", 1);
         assert_eq!(sqls(&p), vec!["x", "y", "z"]);
     }
@@ -4446,17 +4765,17 @@ mod tests {
         let mut l = vec![];
         history_add(&mut l, "a", None, "select 1", "", 10);
         history_add(&mut l, "a", None, "select 2", "", 10);
-        assert!(history_result(&mut l, " select 1\n", 40, 1, None));
+        assert!(history_result(&mut l, "a", " select 1\n", 40, 1, None));
         assert_eq!((l[0]["ms"].clone(), l[0]["rows"].clone()), (json!(40), json!(1)));
-        assert!(history_result(&mut l, "select 1", 7, 0, Some("syntax error\nat line 2")));
+        assert!(history_result(&mut l, "a", "select 1", 7, 0, Some("syntax error\nat line 2")));
         assert_eq!(l[0]["err"], json!("syntax error"));
         assert!(l[0].get("rows").is_none());
-        assert!(history_result(&mut l, "select 1", 5, 3, None));
+        assert!(history_result(&mut l, "a", "select 1", 5, 3, None));
         assert!(l[0].get("err").is_none());
-        assert!(history_result(&mut l, "select 1", 7, 0, Some("denied: IDENTIFIED BY 'hunter2'")));
+        assert!(history_result(&mut l, "a", "select 1", 7, 0, Some("denied: IDENTIFIED BY 'hunter2'")));
         assert!(!l[0]["err"].as_str().unwrap().contains("hunter2"), "{}", l[0]["err"]);
-        assert!(history_result(&mut l, "select 1", 5, 3, None));
-        assert!(!history_result(&mut l, "select 9", 1, 1, None));
+        assert!(history_result(&mut l, "a", "select 1", 5, 3, None));
+        assert!(!history_result(&mut l, "a", "select 9", 1, 1, None));
         // Running it again keeps the stats until the new result comes.
         history_add(&mut l, "a", None, "select 1", "", 10);
         assert_eq!(l[1]["sql"], json!("select 1"));
@@ -4678,7 +4997,7 @@ mod tests {
 
     /// The tokens a formatter must keep: words without case, the rest exactly.
     fn norm(s: &str) -> Vec<String> {
-        tokens(s)
+        tokens(s, "mysql")
             .into_iter()
             .map(|t| match t {
                 Tok::Word(w) => format!("w:{}", w.to_lowercase()),
@@ -5273,5 +5592,161 @@ mod tests {
         assert_eq!(d("-0.50").as_deref(), Some("-0.50"));
         assert_eq!(default_sql("sqlite", &json!({"name":"c","default":""})), None);
         assert!(diff_sql("mssql", &without, &diff(&without, &old)).contains("ALTER COLUMN [s] varchar(9) NOT NULL;"));
+    }
+
+    #[test]
+    fn fix_formatter_reads_strings_as_the_engine() {
+        for engine in ["postgres", "sqlite", "mssql"] {
+            assert_eq!(super::format_sql("SELECT 'C:\\', 'a  b' from t", engine), "SELECT\n  'C:\\',\n  'a  b'\nFROM t\n");
+        }
+        assert_eq!(format_sql("select 'a\\'  from  b'"), "SELECT\n  'a\\'  from  b'\n");
+        let pg = |s: &str| super::format_sql(s, "postgres");
+        for lit in ["E'a''\\'  from  b'", "E'a'\n  '\\'  from  b'", "'a\\'", "U&'a  \\0041'", "ARRAY['x]  from  y', '[']", "arr[idx[1]]"] {
+            assert_eq!(pg(&format!("select {lit}, 'c  d'")), format!("SELECT\n  {lit},\n  'c  d'\n"));
+        }
+        // `#>>` is an operator there: the string after it may go on in the next line.
+        assert_eq!(pg("select b #>> '{a,\n  b}', c # 2"), "SELECT\n  b #>> '{a,\n  b}',\n  c # 2\n");
+    }
+
+    #[test]
+    fn fix_guard_sees_past_e_strings() {
+        for sql in ["SELECT E'a''\\'x'; DROP TABLE t; SELECT E'b''\\'y'", "SELECT E'a'\n'\\'x'; DROP TABLE t; SELECT E'b' -- c\n'\\'y'"] {
+            assert_eq!(texts(sql, "postgres").len(), 3, "{sql}");
+            assert!(is_write(sql, "postgres"), "{sql}");
+            assert_eq!(dangers(sql, "postgres").len(), 1, "{sql}");
+        }
+        // Text that only looks like a DROP, and two strings on one line, stay free.
+        for sql in ["select E'a''\\'; drop table t' from x", "select E'a' 'b'", "select 'it''s', E'\\n' from t"] {
+            assert!(!is_write(sql, "postgres") && dangers(sql, "postgres").is_empty(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn fix_risks_inside_ctes() {
+        let why = |s: &str| dangers(s, "postgres").into_iter().map(|d| d.0).collect::<Vec<_>>();
+        let (del, upd) = ("DELETE không có WHERE: xoá mọi dòng", "UPDATE không có WHERE: sửa mọi dòng");
+        assert_eq!(why("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"), vec![del]);
+        assert_eq!(why("with a(x) as (select 1), d as not materialized (update t set a = (select 1 where true) returning *) select * from d where x"), vec![upd]);
+        assert_eq!(why("with d as (delete from t returning *) update u set a = 1"), vec![del, upd]);
+        assert_eq!(why("with d as (delete from t returning *) delete from u"), vec![del]);
+        assert_eq!(why("explain (analyze) with d as (delete from t returning *) select * from d"), vec![del]);
+        assert!(why("explain with d as (delete from t returning *) select * from d").is_empty());
+        assert!(why("with d as (delete from t where id = 1 returning *) select * from d").is_empty());
+        assert!(why("with d as (select cast(a as int) from t) select * from d").is_empty());
+    }
+
+    #[test]
+    fn fix_first_table() {
+        for (sql, want) in [
+            ("SELECT EXTRACT(YEAR FROM created_at) y, total FROM orders", Some("orders")),
+            ("select substring(x from 2), trim(both ' ' from name) from app.users u", Some("app.users")),
+            ("select a is distinct from b from t", Some("t")),
+            ("select 1 -- from x\n, ' from y ' /* from z */ from t", Some("t")),
+            ("select (select max(x) from a) m from b", Some("b")),
+            ("select * from (select extract(year from d) from t) s", Some("t")),
+            ("select (select max(x) from a) m from (select * from t) s", Some("t")),
+            ("select * from ((select (select 1 from q) from t)) s", Some("t")),
+            ("select * from (a join b on a.id = b.id)", Some("a")),
+            ("with x as (select * from orders where a in (select 1 from z)) select * from x", Some("orders")),
+            ("with recursive x(a) as (select a from o), \"Y\" as (select * from x) select * from \"Y\"", Some("o")),
+            ("select * from (with x as (select * from o) select * from x) s", Some("o")),
+            ("with x as (select * from x) select * from x", None),
+            ("with x as (select 1) select * from t join x on true", Some("t")),
+            ("select * from (values (1)) v", None),
+            ("select extract(year from d)", None),
+            ("select * from shop . users", Some("shop.users")),
+            ("delete from only t", Some("t")),
+        ] {
+            assert_eq!(super::first_table(sql, "postgres").as_deref(), want, "{sql}");
+        }
+        assert_eq!(super::first_table("select 'C:\\', a from t where b = ' from x'", "sqlite").as_deref(), Some("t"));
+        assert_eq!(super::first_table("select * from [dbo].[My t]", "mssql").as_deref(), Some("dbo.My t"));
+    }
+
+    #[test]
+    fn fix_large_whole_numbers() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        assert_eq!(cmp_cells(&json!("9007199254740993"), &json!("9007199254740992")), Greater);
+        assert_eq!(cmp_cells(&json!("-9007199254740993"), &json!(-5)), Less);
+        assert_eq!(cmp_cells(&json!("9007199254740993"), &json!(5)), Greater);
+        assert_eq!(cmp_cells(&json!("1.0"), &json!("1")), Equal);
+        assert_eq!(cmp_cells(&json!("x"), &json!("9007199254740993")), Greater);
+        // A total order, also with values that share an f64.
+        let v = [json!(null), json!(true), json!(5), json!("5"), json!("9007199254740992.5"), json!("9007199254740992"), json!("9007199254740993"), json!(9007199254740992i64), json!("9e15"), json!("a"), json!("B"), json!([1])];
+        for a in &v {
+            for b in &v {
+                assert_eq!(cmp_cells(a, b), cmp_cells(b, a).reverse(), "{a} {b}");
+                for c in &v {
+                    assert!(!(cmp_cells(a, b).is_le() && cmp_cells(b, c).is_le()) || cmp_cells(a, c).is_le(), "{a} {b} {c}");
+                }
+            }
+        }
+        let s = sel_stats([json!("9007199254740993"), json!(2), Value::Null, json!("x")].iter());
+        assert_eq!(s.totals()[0], ("9 007 199 254 740 995".to_string(), "9007199254740995".to_string()));
+        assert_eq!(s.totals()[1].1, "2");
+        assert_eq!(s.totals()[2].1, "9007199254740993");
+        let s = sel_stats([json!(1), json!("2.5")].iter());
+        assert_eq!((s.int, s.totals()[0].0.as_str(), s.totals()[2].1.as_str()), (None, "3.5", "2.5"));
+        assert_eq!(sel_stats([json!("x")].iter()).int, None);
+    }
+
+    #[test]
+    fn fix_columns_with_one_name() {
+        let names = |l: &[&str]| unique_names(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(names(&["id", "a", "id", "id"]), vec!["id", "a", "id_2", "id_3"]);
+        assert_eq!(names(&["id", "id", "id_2"]), vec!["id", "id_3", "id_2"]);
+        let cols = vec!["id".to_string(), "id".to_string()];
+        assert_eq!(row_object(&cols, &json!([1, 2])), json!({ "id": 1, "id_2": 2 }));
+        let mut rows = vec![json!([1, 9]), json!([2, 8])];
+        sort_rows(&cols, &mut rows, &[("id_2".into(), false)]);
+        assert_eq!(rows, vec![json!([2, 8]), json!([1, 9])]);
+        sort_rows(&cols, &mut rows, &[("id".into(), false)]);
+        assert_eq!(rows, vec![json!([1, 9]), json!([2, 8])]);
+    }
+
+    #[test]
+    fn fix_postgres_compare_sql() {
+        let src = vec![
+            json!({"table":{"name":"old","schema":"app"},"columns":[{"name":"id","data_type":"int","nullable":false,"default":"nextval('app.\"Old_seq\"'::regclass)"}],"ddl":"CREATE TABLE \"app\".\"old\" (…);"}),
+            json!({"table":{"name":"new","schema":"crm"},"columns":[{"name":"id","data_type":"bigint","nullable":false,"primary_key":true,"extra":"GENERATED ALWAYS AS IDENTITY"}]}),
+            json!({"table":{"name":"t","schema":"app"},"columns":[
+                {"name":"a","data_type":"int","nullable":true},
+                {"name":"id","data_type":"bigint","nullable":false,"extra":"GENERATED BY DEFAULT AS IDENTITY"},
+                {"name":"n","data_type":"int","nullable":false,"default":"nextval('t_n_seq'::regclass)"}]}),
+        ];
+        let dst = vec![json!({"table":{"name":"t","schema":"app"},"columns":[{"name":"a","data_type":"int","nullable":true}]})];
+        let d = diff(&src, &dst);
+        let sql = diff_sql("postgres", &src, &d);
+        // `app` is there already: the target has `app.t`.
+        assert!(sql.starts_with("CREATE SCHEMA IF NOT EXISTS \"crm\";\nCREATE SEQUENCE IF NOT EXISTS app.\"Old_seq\";\nCREATE SEQUENCE IF NOT EXISTS t_n_seq;\n\n"), "{sql}");
+        assert!(sql.contains("\"id\" bigint NOT NULL GENERATED ALWAYS AS IDENTITY,\n  PRIMARY KEY (\"id\")"), "{sql}");
+        assert!(sql.contains("ADD COLUMN \"id\" bigint NOT NULL GENERATED BY DEFAULT AS IDENTITY;\n"), "{sql}");
+        assert!(sql.contains("ADD COLUMN \"n\" int NOT NULL DEFAULT nextval('t_n_seq'::regclass);\n"), "{sql}");
+        // Elsewhere the identity is not lost without a word.
+        let lite = diff_sql("sqlite", &src, &d);
+        assert!(lite.contains("ADD COLUMN \"id\" bigint; -- NOT NULL, identity in the source\n") && !lite.contains("SEQUENCE"), "{lite}");
+    }
+
+    #[test]
+    fn fix_history_by_connection() {
+        let mut l = vec![];
+        history_add(&mut l, "a", None, "select 1", "", 9);
+        history_pin(&mut l, "a", "select 1");
+        history_add(&mut l, "b", None, "select 1", "", 9);
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0]["conn"].clone(), l[0]["pin"].clone(), l[1].get("pin")), (json!("a"), json!(true), None));
+        assert!(history_result(&mut l, "a", "select 1", 7, 1, None));
+        assert!(l[0]["ms"] == 7 && l[1].get("ms").is_none());
+        assert!(!history_result(&mut l, "c", "select 1", 7, 1, None));
+    }
+
+    #[test]
+    fn fix_compare_names_by_case() {
+        let t = |name: &str, cols: &[&str]| json!({"table":{"name":name},"columns":cols.iter().map(|c| json!({"name":c,"data_type":"int","nullable":true})).collect::<Vec<_>>()});
+        let d = diff(&[t("Users", &["x"]), t("users", &["Id", "id"])], &[t("users", &["id"])]);
+        assert_eq!(d, vec![Diff::TableMissing("Users".into()), Diff::ColumnMissing("users".into(), "Id".into(), "int".into())]);
+        // Only the case differs and there is no other: the same.
+        assert!(diff(&[t("Users", &["Id"])], &[t("users", &["id"])]).is_empty());
+        assert_eq!(diff(&[t("users", &["id"])], &[t("Users", &["id"]), t("users", &["id", "ID"])]), vec![Diff::ColumnExtra("users".into(), "ID".into()), Diff::TableExtra("Users".into())]);
     }
 }
