@@ -47,6 +47,8 @@ enum Ask {
     Simple,
     /// Take the side that deleted the file, so it goes from the disk: ours (true) or theirs.
     Drop(bool),
+    /// Which "=======" parts the sides of a block that has several: (conflict index, which one).
+    Cut(usize, usize),
 }
 
 pub struct Merge {
@@ -89,6 +91,16 @@ pub struct Merge {
     /// with very many conflicts.
     heights: Vec<f32>,
     heights_w: f32,
+    /// How long git's markers are in this file: 7, or its `conflict-marker-size` attribute.
+    size: usize,
+    /// Per conflict, which of its "=======" lines is git's own (0 = the first), once that is
+    /// certain. Only blocks with several of them need it.
+    cuts: Vec<Option<usize>>,
+    /// Blocks whose "=======" the user chose: the choice stays on their card.
+    asked: std::collections::HashSet<usize>,
+    /// A rebase (or a history rewrite) is running: "ours" is the branch the commits go onto and
+    /// "theirs" the user's own commit, so the sides are named by what they are.
+    pub rebase: bool,
 }
 
 /// Why a file has no blocks to merge.
@@ -139,6 +151,7 @@ struct Snap {
     picks: Vec<Pick>,
     manual: Option<String>,
     cur: usize,
+    cuts: Vec<Option<usize>>,
 }
 
 /// How many pick changes Ctrl+Z can step back through.
@@ -149,17 +162,45 @@ pub enum Out {
     Save(String),
 }
 
-fn marker(line: &str, m: &str) -> bool {
-    line.starts_with(m) && (line.len() == m.len() || line[m.len()..].starts_with([' ', '\r', '\n']))
+/// Whether `line` starts with exactly `n` of `c`, as git writes its markers.
+fn marker(line: &str, c: char, n: usize) -> bool {
+    let rest = line.trim_start_matches(c);
+    line.len() - rest.len() == n && (rest.is_empty() || rest.starts_with([' ', '\r', '\n']))
 }
 
-/// Splits a file with git conflict markers into common text and conflicts, each compared.
-pub fn parse(text: &str) -> Vec<Seg> {
-    let mut segs = split(text);
+/// The marker length in the output of `git check-attr conflict-marker-size -- <file>`.
+fn attr_size(out: &str) -> usize {
+    out.trim().rsplit(": ").next().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(SIZE)
+}
+
+/// How long git's markers are in `path`. Git is asked only when a line looks like an opening
+/// marker of another length.
+fn marker_size(repo: &str, path: &str, raw: &str) -> usize {
+    let odd = |l: &str| {
+        let rest = l.trim_start_matches(MARKERS[0]);
+        rest.len() != l.len() && l.len() - rest.len() != SIZE && rest.starts_with(' ')
+    };
+    if !raw.trim_start_matches('\u{feff}').lines().any(odd) {
+        return SIZE;
+    }
+    git_text(repo, &["check-attr", "conflict-marker-size", "--", path]).map_or(SIZE, |o| attr_size(&o))
+}
+
+/// What a quick git command prints; None when it fails.
+fn git_text(repo: &str, args: &[&str]) -> Option<String> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    devsuite_server::git::run_git(repo, &args, None).ok().filter(|o| o.code == 0).map(|o| o.stdout)
+}
+
+/// Splits a file with git conflict markers (`n` characters long) into common text and conflicts,
+/// each compared. `cuts`: see `Merge::cuts`.
+fn parse(text: &str, n: usize, cuts: &[Option<usize>]) -> Vec<Seg> {
+    let mut segs = split(text, n, cuts);
+    let mut known = cuts.iter().map(Option::is_some);
     for s in &mut segs {
         if let Seg::Conflict { ours, base, theirs, merged, changed, words, .. } = s {
             // Where the sides part is a guess then: nothing to merge without the user.
-            if !unsure_split(theirs) {
+            if known.next().unwrap_or(false) || !unsure_split(theirs, n) {
                 *merged = auto_merge(ours, base.as_deref(), theirs);
             }
             *changed = side_changes(ours, base.as_deref(), theirs);
@@ -173,12 +214,44 @@ pub fn parse(text: &str) -> Vec<Seg> {
 
 /// A second "=======" in the block, all of them read as theirs after the first: one may be the
 /// file's own line (a heading underline) and the other git's.
-fn unsure_split(theirs: &str) -> bool {
-    theirs.lines().any(|l| marker(l, MARKERS[2]))
+fn unsure_split(theirs: &str, n: usize) -> bool {
+    theirs.lines().any(|l| marker(l, MARKERS[2], n))
+}
+
+/// The ways a block can part: for each "=======" after the base's start (or ours, without a
+/// base), the text before it and the text after it.
+fn middles(seg: &Seg, n: usize) -> Vec<(String, String)> {
+    let Seg::Conflict { ours, base, theirs, .. } = seg else { return Vec::new() };
+    let all = format!("{}{}\n{theirs}", base.as_ref().unwrap_or(ours), "=".repeat(n));
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in all.split_inclusive('\n') {
+        if marker(line, MARKERS[2], n) {
+            out.push((all[..at].to_string(), all[at + line.len()..].to_string()));
+        }
+        at += line.len();
+    }
+    out
+}
+
+/// Whether `part` (whole lines) is in `text` as consecutive lines.
+fn has_lines(text: &str, part: &str) -> bool {
+    part.is_empty() || format!("\n{}", end_with(text, "\n")).contains(&format!("\n{part}"))
+}
+
+/// The one way of `middles` that fits the two whole files the block was made from; None when no
+/// way or more than one does.
+fn proved(ways: &[(String, String)], before: &str, after: &str) -> Option<usize> {
+    let mut fit = ways.iter().enumerate().filter(|(_, (a, b))| has_lines(before, a) && has_lines(after, b)).map(|(k, _)| k);
+    let first = fit.next()?;
+    fit.next().is_none().then_some(first)
 }
 
 /// The blocks of `parse`, not compared yet.
-fn split(text: &str) -> Vec<Seg> {
+fn split(text: &str, n: usize, cuts: &[Option<usize>]) -> Vec<Seg> {
+    let [open, mid_base, middle, close] = MARKERS;
+    // Of the block being read: its number, and the "=======" lines passed in its last section.
+    let (mut block, mut seen) = (0, 0);
     let mut segs = Vec::new();
     let mut same = String::new();
     let (mut ours, mut base, mut theirs) = (String::new(), None::<String>, String::new());
@@ -192,35 +265,44 @@ fn split(text: &str) -> Vec<Seg> {
         }
         raw.push_str(line);
         match stage {
-            0 if marker(line, "<<<<<<<") => {
+            0 if marker(line, open, n) => {
                 if !same.is_empty() {
                     segs.push(Seg::Same(std::mem::take(&mut same)));
                 }
-                ours_name = line[7..].trim().to_string();
+                ours_name = line[n..].trim().to_string();
                 stage = 1;
+                seen = 0;
             }
             0 => same.push_str(line),
             // Not in stage 2: a second one would drop the base text read so far.
-            1 if marker(line, "|||||||") => {
+            1 if marker(line, mid_base, n) => {
                 base = Some(String::new());
                 stage = 2;
+                seen = 0;
             }
-            1 | 2 if marker(line, "=======") => {
+            1 | 2 if marker(line, middle, n) && seen < cuts.get(block).copied().flatten().unwrap_or(0) => {
+                // The file's own line: git's comes later.
+                seen += 1;
+                base.as_mut().unwrap_or(&mut ours).push_str(line);
+            }
+            1 | 2 if marker(line, middle, n) => {
                 sep = line;
                 stage = 3;
             }
             1 => ours.push_str(line),
             2 => base.get_or_insert_with(String::new).push_str(line),
             // Git writes the base right after ours, so the "=======" before it was a line of ours.
-            3 if base.is_none() && marker(line, "|||||||") => {
+            3 if base.is_none() && marker(line, mid_base, n) => {
                 ours.push_str(sep);
                 ours.push_str(&std::mem::take(&mut theirs));
                 base = Some(String::new());
                 stage = 2;
+                seen = 0;
             }
-            _ if marker(line, ">>>>>>>") => {
-                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None, merged: None, changed: Default::default(), words: Default::default() });
+            _ if marker(line, close, n) => {
+                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[n..].trim().to_string(), pick: Pick::None, merged: None, changed: Default::default(), words: Default::default() });
                 stage = 0;
+                block += 1;
             }
             _ => theirs.push_str(line),
         }
@@ -245,12 +327,13 @@ fn end_with(s: &str, nl: &str) -> String {
 }
 
 /// The merged text; unresolved conflicts keep their markers.
-pub fn build(segs: &[Seg]) -> String {
-    build_with(segs, "\n")
+fn build(segs: &[Seg], n: usize) -> String {
+    build_with(segs, "\n", n)
 }
 
 /// `build` with `nl` as the end of the lines it adds.
-fn build_with(segs: &[Seg], nl: &str) -> String {
+fn build_with(segs: &[Seg], nl: &str, n: usize) -> String {
+    let [open, mid_base, middle, close] = MARKERS.map(|c| c.to_string().repeat(n));
     let ensure_nl = |s: &str| end_with(s, nl);
     let mut out = String::new();
     for s in segs {
@@ -269,11 +352,11 @@ fn build_with(segs: &[Seg], nl: &str) -> String {
                     out.push_str(ours);
                 }
                 Pick::None | Pick::Auto => {
-                    out.push_str(&format!("<<<<<<< {ours_name}{nl}{}", ensure_nl(ours)));
+                    out.push_str(&format!("{open} {ours_name}{nl}{}", ensure_nl(ours)));
                     if let Some(b) = base {
-                        out.push_str(&format!("||||||| base{nl}{}", ensure_nl(b)));
+                        out.push_str(&format!("{mid_base} base{nl}{}", ensure_nl(b)));
                     }
-                    out.push_str(&format!("======={nl}{}>>>>>>> {theirs_name}{nl}", ensure_nl(theirs)));
+                    out.push_str(&format!("{middle}{nl}{}{close} {theirs_name}{nl}", ensure_nl(theirs)));
                 }
             },
         }
@@ -319,27 +402,31 @@ fn with_ends(text: &str, like: &str, crlf: bool) -> String {
 /// leaves the block unresolved: the most of any one kind.
 #[cfg(test)]
 pub fn marker_count(text: &str) -> usize {
-    markers_beyond(text, &[0; 4])
+    markers_beyond(text, &[0; 4], SIZE)
 }
 
-const MARKERS: [&str; 4] = ["<<<<<<<", "|||||||", "=======", ">>>>>>>"];
+/// What git's markers are made of: ours, base, the middle, the end.
+const MARKERS: [char; 4] = ['<', '|', '=', '>'];
+/// Their usual length.
+const SIZE: usize = 7;
 
 /// Marker lines in `text`, per kind (in `MARKERS` order).
-fn marker_kinds(text: &str) -> [usize; 4] {
-    MARKERS.map(|m| text.lines().filter(|l| marker(l, m)).count())
+fn marker_kinds(text: &str, n: usize) -> [usize; 4] {
+    MARKERS.map(|m| text.lines().filter(|l| marker(l, m, n)).count())
 }
 
 /// Like `marker_count`, but only the marker lines beyond `known` of each kind (lines that
 /// belong to the file itself, such as a Markdown "=======" underline).
-fn markers_beyond(text: &str, known: &[usize; 4]) -> usize {
-    marker_kinds(text).iter().zip(known).map(|(n, k)| n.saturating_sub(*k)).max().unwrap_or(0)
+fn markers_beyond(text: &str, known: &[usize; 4], n: usize) -> usize {
+    marker_kinds(text, n).iter().zip(known).map(|(n, k)| n.saturating_sub(*k)).max().unwrap_or(0)
 }
 
 /// Marker-like lines that are the file's own content ("|||||||" and "=======" only): in the common
 /// text and inside the sides. A text with an opening or closing marker is what is left of a block,
 /// so its "=======" may be git's and is not counted.
-fn own_marks(segs: &[Seg]) -> [usize; 4] {
-    let own = |t: &str| if edge_marks(t) > 0 { [0; 4] } else { marker_kinds(t) };
+fn own_marks(segs: &[Seg], n: usize, cuts: &[Option<usize>]) -> [usize; 4] {
+    let own = |t: &str| if edge_marks(t, n) > 0 { [0; 4] } else { marker_kinds(t, n) };
+    let mut known = cuts.iter().map(Option::is_some);
     let mut all = [0; 4];
     for s in segs {
         let k = match s {
@@ -349,7 +436,9 @@ fn own_marks(segs: &[Seg]) -> [usize; 4] {
                 let (o, mut t) = (own(ours), own(theirs));
                 // The split is at the first "=======", so with a heading also in ours or the base
                 // theirs holds that one or git's as well as its own.
-                t[2] = t[2].div_ceil(2);
+                if !known.next().unwrap_or(false) {
+                    t[2] = t[2].div_ceil(2);
+                }
                 std::array::from_fn(|i| o[i].max(t[i]))
             }
         };
@@ -361,27 +450,27 @@ fn own_marks(segs: &[Seg]) -> [usize; 4] {
 }
 
 /// Blocks opened or closed in `text`, whichever is more.
-fn edge_marks(text: &str) -> usize {
-    let k = marker_kinds(text);
+fn edge_marks(text: &str, n: usize) -> usize {
+    let k = marker_kinds(text, n);
     k[0].max(k[3])
 }
 
 /// Markers left in the common text: `parse` keeps a block that never closes as it was, and one
 /// that lost its opening line (or was nested in another) leaves its end there.
-fn stray_marks(segs: &[Seg]) -> usize {
-    segs.iter().map(|s| if let Seg::Same(t) = s { edge_marks(t) } else { 0 }).sum()
+fn stray_marks(segs: &[Seg], n: usize) -> usize {
+    segs.iter().map(|s| if let Seg::Same(t) = s { edge_marks(t, n) } else { 0 }).sum()
 }
 
 /// Markers inside the text the picks take: a block nested in another, still to fix by hand.
-fn nested_marks(segs: &[Seg]) -> usize {
+fn nested_marks(segs: &[Seg], n: usize) -> usize {
     segs.iter()
         .map(|s| match s {
             Seg::Conflict { ours, theirs, merged, pick, .. } => match pick {
                 Pick::None => 0,
-                Pick::Ours => edge_marks(ours),
-                Pick::Theirs => edge_marks(theirs),
-                Pick::Both | Pick::BothRev => edge_marks(ours) + edge_marks(theirs),
-                Pick::Auto => edge_marks(merged.as_deref().unwrap_or_default()),
+                Pick::Ours => edge_marks(ours, n),
+                Pick::Theirs => edge_marks(theirs, n),
+                Pick::Both | Pick::BothRev => edge_marks(ours, n) + edge_marks(theirs, n),
+                Pick::Auto => edge_marks(merged.as_deref().unwrap_or_default(), n),
             },
             Seg::Same(_) => 0,
         })
@@ -659,15 +748,15 @@ enum Zone {
 }
 
 /// Each line of `text` (with its line end) and its zone. "=======" outside a block is text.
-fn zones(text: &str) -> Vec<(Zone, &str)> {
+fn zones(text: &str, n: usize) -> Vec<(Zone, &str)> {
     let mut at = Zone::Plain;
     text.split_inclusive('\n')
         .map(|line| {
             let next = match at {
-                Zone::Plain if marker(line, MARKERS[0]) => Some(Zone::Ours),
-                Zone::Ours if marker(line, MARKERS[1]) => Some(Zone::Base),
-                Zone::Ours | Zone::Base if marker(line, MARKERS[2]) => Some(Zone::Theirs),
-                Zone::Theirs if marker(line, MARKERS[3]) => Some(Zone::Plain),
+                Zone::Plain if marker(line, MARKERS[0], n) => Some(Zone::Ours),
+                Zone::Ours if marker(line, MARKERS[1], n) => Some(Zone::Base),
+                Zone::Ours | Zone::Base if marker(line, MARKERS[2], n) => Some(Zone::Theirs),
+                Zone::Theirs if marker(line, MARKERS[3], n) => Some(Zone::Plain),
                 _ => None,
             };
             match next {
@@ -682,11 +771,11 @@ fn zones(text: &str) -> Vec<(Zone, &str)> {
 }
 
 /// The result editor's text: the blocks still open stand out in the sides' colours.
-fn result_job(text: &str, p: &Palette, font: egui::FontId) -> egui::text::LayoutJob {
+fn result_job(text: &str, p: &Palette, font: egui::FontId, n: usize) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let tint = |c: Color32| c.gamma_multiply(if p.dark { 0.20 } else { 0.13 });
     let fmt = |color, background| egui::TextFormat { font_id: font.clone(), color, background, ..Default::default() };
-    for (zone, line) in zones(text) {
+    for (zone, line) in zones(text, n) {
         let f = match zone {
             Zone::Plain => fmt(p.fg, Color32::TRANSPARENT),
             Zone::Marker => fmt(ink(p, AMBER), tint(AMBER)),
@@ -707,10 +796,10 @@ fn fold_ends(first: bool, last: bool) -> (usize, usize) {
 
 /// The next marker line at or after char `from` (going round to the first), as a char range
 /// without its line end, to select in the result editor.
-fn next_marker(text: &str, from: usize) -> Option<(usize, usize)> {
+fn next_marker(text: &str, from: usize, n: usize) -> Option<(usize, usize)> {
     let (mut at, mut first) = (0, None);
     for line in text.split_inclusive('\n') {
-        if MARKERS.iter().any(|m| marker(line, m)) {
+        if MARKERS.iter().any(|m| marker(line, *m, n)) {
             let r = (at, at + line.trim_end_matches(['\n', '\r']).chars().count());
             if at >= from {
                 return Some(r);
@@ -751,9 +840,12 @@ impl Merge {
                 _ => return Err(e),
             },
         };
-        let mut m = Self::from_text(path, &raw);
+        let mut m = Self::load(path, &raw, if git { marker_size(repo, path, &raw) } else { SIZE });
         m.full = full;
         m.repo = repo.to_string();
+        if git {
+            m.settle();
+        }
         if git && m.stray == 0 && m.counts().1 == 0 {
             m.whole = Some(Whole { why, theirs_ref: theirs_ref(std::path::Path::new(repo)), step: Step::Start, sides: [None, None], go: None, error: None });
         }
@@ -766,25 +858,94 @@ impl Merge {
         Ok(m)
     }
 
+    #[cfg(test)]
     fn from_text(path: &str, raw: &str) -> Self {
+        Self::load(path, raw, SIZE)
+    }
+
+    /// The editor for `raw`, whose markers are `size` characters long.
+    fn load(path: &str, raw: &str, size: usize) -> Self {
         let crlf = crlf_mostly(raw);
-        // A BOM before "<<<<<<<" on the first line would hide that marker.
-        let (bom, body) = match raw.strip_prefix('\u{feff}') {
-            Some(rest) => (true, rest),
-            None => (false, raw),
-        };
-        let text = body.replace("\r\n", "\n");
-        let segs = parse(&text);
-        let result = build(&segs);
-        let base_marks = own_marks(&segs);
-        let lines = conflict_lines(&segs);
-        let stray = stray_marks(&segs);
-        Self { path: path.to_string(), repo: String::new(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false, stray, unfolded: Default::default(), whole: None, heights: Vec::new(), heights_w: 0.0 }
+        let bom = raw.starts_with('\u{feff}');
+        let mut m = Self { path: path.to_string(), repo: String::new(), segs: Vec::new(), result: String::new(), manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks: [0; 4], undo: Vec::new(), redo: Vec::new(), lines: Vec::new(), jump: false, stray: 0, unfolded: Default::default(), whole: None, heights: Vec::new(), heights_w: 0.0, size, cuts: Vec::new(), asked: Default::default(), rebase: false };
+        m.reparse();
+        m
+    }
+
+    /// The file as opened without its byte-order mark, which would hide a marker on line 1.
+    fn body(&self) -> &str {
+        self.disk.strip_prefix('\u{feff}').unwrap_or(&self.disk)
+    }
+
+    /// Reads the blocks from the file as opened, with the middles known now. The picks stay.
+    fn reparse(&mut self) {
+        let picks = self.picks();
+        self.segs = parse(&self.body().replace("\r\n", "\n"), self.size, &self.cuts);
+        let blocks = self.segs.iter_mut().filter_map(|s| if let Seg::Conflict { pick, .. } = s { Some(pick) } else { None });
+        for (pick, was) in blocks.zip(picks) {
+            *pick = was;
+        }
+        let total = self.counts().1;
+        self.cuts.resize(total, None);
+        self.base_marks = own_marks(&self.segs, self.size, &self.cuts);
+        self.lines = conflict_lines(&self.segs);
+        self.stray = stray_marks(&self.segs, self.size);
+        self.heights.clear();
+        self.rebuild();
+    }
+
+    fn block(&self, i: usize) -> Option<&Seg> {
+        self.segs.iter().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i)
+    }
+
+    /// Conflict `i` has several "=======" lines and which one is git's is not known.
+    fn unsure(&self, i: usize) -> bool {
+        self.cuts.get(i) == Some(&None) && matches!(self.block(i), Some(Seg::Conflict { theirs, .. }) if unsure_split(theirs, self.size))
+    }
+
+    /// Finds out which "=======" is git's in the blocks that have several, from the versions of
+    /// the file in the index: each side of a block is a run of lines of its version.
+    fn settle(&mut self) {
+        let open: Vec<usize> = (0..self.cuts.len()).filter(|i| self.unsure(*i)).collect();
+        if open.is_empty() {
+            return;
+        }
+        let stage = |k: u8| git_text(&self.repo, &["cat-file", "blob", &format!(":{k}:{}", self.path)]).map(|t| t.replace("\r\n", "\n"));
+        let [base, ours, theirs] = [stage(1), stage(2), stage(3)];
+        let found: Vec<(usize, usize)> = open
+            .into_iter()
+            .filter_map(|i| {
+                let seg = self.block(i)?;
+                let before = if matches!(seg, Seg::Conflict { base: Some(_), .. }) { &base } else { &ours };
+                proved(&middles(seg, self.size), before.as_deref()?, theirs.as_deref()?).map(|k| (i, k))
+            })
+            .collect();
+        for (i, k) in &found {
+            self.cuts[*i] = Some(*k);
+        }
+        if !found.is_empty() {
+            self.reparse();
+        }
+    }
+
+    /// The user's answer: "=======" number `k` parts conflict `i`. A pick of it was about other text.
+    fn set_cut(&mut self, i: usize, k: usize) {
+        if i >= self.cuts.len() || (self.cuts[i] == Some(k) && !self.manual) {
+            return;
+        }
+        self.push_undo();
+        self.cuts[i] = Some(k);
+        self.asked.insert(i);
+        if let Some(Seg::Conflict { pick, .. }) = self.segs.iter_mut().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i) {
+            *pick = Pick::None;
+        }
+        self.reparse();
+        self.cur = i;
     }
 
     /// The picks now, with the result text when it was edited by hand.
     fn snap(&self) -> Snap {
-        Snap { picks: self.picks(), manual: self.manual.then(|| self.result.clone()), cur: self.cur }
+        Snap { picks: self.picks(), manual: self.manual.then(|| self.result.clone()), cur: self.cur, cuts: self.cuts.clone() }
     }
 
     /// Remembers the picks (and a hand-edited result) before a change, for Ctrl+Z. A new change
@@ -815,6 +976,10 @@ impl Merge {
     }
 
     fn restore(&mut self, s: Snap) {
+        if s.cuts != self.cuts {
+            self.cuts = s.cuts;
+            self.reparse();
+        }
         let mut it = s.picks.into_iter();
         for seg in &mut self.segs {
             if let Seg::Conflict { pick, .. } = seg {
@@ -834,7 +999,7 @@ impl Merge {
 
     /// Conflict `i` has a line-by-line merge to take.
     fn can_auto(&self, i: usize) -> bool {
-        self.segs.iter().filter(|s| matches!(s, Seg::Conflict { .. })).nth(i).is_some_and(|s| matches!(s, Seg::Conflict { merged: Some(_), .. }))
+        self.block(i).is_some_and(|s| matches!(s, Seg::Conflict { merged: Some(_), .. }))
     }
 
     /// Open conflicts that merge cleanly line by line (see `auto_merge`).
@@ -891,9 +1056,14 @@ impl Merge {
     /// Starts over from the file as it is on disk now.
     fn reload(&mut self) -> Result<(), String> {
         let raw = read_text(&self.full)?;
-        let mut m = Self::from_text(&self.path, &raw);
+        let git = std::path::Path::new(&self.repo).join(".git").exists();
+        let mut m = Self::load(&self.path, &raw, if git { marker_size(&self.repo, &self.path, &raw) } else { SIZE });
         m.full = std::mem::take(&mut self.full);
         m.repo = std::mem::take(&mut self.repo);
+        m.rebase = self.rebase;
+        if git {
+            m.settle();
+        }
         *self = m;
         Ok(())
     }
@@ -930,16 +1100,16 @@ impl Merge {
     /// in a hand-edited result.
     fn remaining(&self) -> usize {
         if self.manual {
-            markers_beyond(&self.result, &self.base_marks)
+            markers_beyond(&self.result, &self.base_marks, self.size)
         } else {
-            self.picks().iter().filter(|p| **p == Pick::None).count() + self.stray + nested_marks(&self.segs)
+            self.picks().iter().filter(|p| **p == Pick::None).count() + self.stray + nested_marks(&self.segs, self.size)
         }
     }
 
     /// Saving is refused: conflicts are open, or a hand-edited result has "<<<<<<<" or ">>>>>>>"
     /// left. With only "=======" or "|||||||" lines left, which may be the file's own, `save` asks.
     fn blocked(&self) -> bool {
-        if self.manual { edge_marks(&self.result) > 0 } else { self.remaining() > 0 }
+        if self.manual { edge_marks(&self.result, self.size) > 0 } else { self.remaining() > 0 }
     }
 
     /// Something would be lost by leaving: a pick made or the result edited by hand.
@@ -947,14 +1117,18 @@ impl Merge {
         self.manual || self.picks().iter().any(|p| *p != Pick::None)
     }
 
+    /// Picks `p` for every conflict but those whose sides are not known (see `unsure`).
     fn set_all(&mut self, p: Pick) {
-        if !self.manual && self.picks().iter().all(|x| *x == p) {
+        let now = self.picks();
+        let want: Vec<Pick> = now.iter().enumerate().map(|(i, x)| if p != Pick::None && self.unsure(i) { *x } else { p }).collect();
+        if !self.manual && now == want {
             return;
         }
         self.push_undo();
+        let mut want = want.into_iter();
         for s in &mut self.segs {
             if let Seg::Conflict { pick, .. } = s {
-                *pick = p;
+                *pick = want.next().unwrap_or(p);
             }
         }
         self.rebuild();
@@ -1009,6 +1183,7 @@ impl Merge {
             Ask::Simple => {
                 self.set_simple();
             }
+            Ask::Cut(i, k) => self.set_cut(i, k),
             Ask::Drop(ours) => {
                 if let Some(w) = &mut self.whole {
                     w.go = Some(if ours { Take::Ours } else { Take::Theirs });
@@ -1026,14 +1201,14 @@ impl Merge {
     }
 
     fn rebuild(&mut self) {
-        self.result = build(&self.segs);
+        self.result = build(&self.segs, self.size);
         self.manual = false;
     }
 
     /// The result of the picks with every line ended as in the file opened, which may mix line
     /// ends (ours CRLF, theirs LF).
     fn exact(&self) -> String {
-        let mut raw = split(self.disk.strip_prefix('\u{feff}').unwrap_or(&self.disk));
+        let mut raw = split(self.body(), self.size, &self.cuts);
         // The same blocks as `segs`: line ends do not change what is a marker.
         for (r, s) in raw.iter_mut().zip(&self.segs) {
             if let (Seg::Conflict { ours, base, theirs, merged, pick, .. }, Seg::Conflict { merged: want, pick: now, .. }) = (r, s) {
@@ -1044,7 +1219,7 @@ impl Merge {
                 }
             }
         }
-        build_with(&raw, if self.crlf { "\r\n" } else { "\n" })
+        build_with(&raw, if self.crlf { "\r\n" } else { "\n" }, self.size)
     }
 
     fn final_text(&self) -> String {
@@ -1084,11 +1259,16 @@ fn key_help() -> [(&'static str, &'static str); 9] {
     ]
 }
 
-fn keys_card(ui: &mut egui::Ui, p: &Palette) {
+fn keys_card(ui: &mut egui::Ui, p: &Palette, rebase: bool) {
     ui.label(RichText::new(crate::i18n::t("Phím tắt")).family(crate::theme::semibold()));
     ui.add_space(4.0);
     egui::Grid::new("merge-keys").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
         for (keys, what) in key_help() {
+            let what = match keys {
+                "Alt+1 / Alt+2" if rebase => crate::i18n::t("Lấy nền mới / commit đang áp dụng cho xung đột đang chọn"),
+                "Alt+3 / Alt+4" if rebase => crate::i18n::t("Lấy cả hai (nền mới trước / commit trước)"),
+                _ => what,
+            };
             ui.label(RichText::new(keys).monospace().size(12.0).color(p.accent));
             ui.label(RichText::new(what).size(12.5).color(p.fg2));
             ui.end_row();
@@ -1112,8 +1292,12 @@ fn pick_color(p: Pick) -> Color32 {
     }
 }
 
-fn pick_label(p: Pick) -> &'static str {
+/// `rebase`: see `Merge::rebase`.
+fn pick_label(p: Pick, rebase: bool) -> &'static str {
     match p {
+        Pick::Ours if rebase => crate::i18n::t("Nền mới (ours)"),
+        Pick::Theirs if rebase => crate::i18n::t("Commit đang áp dụng (theirs)"),
+        Pick::BothRev if rebase => crate::i18n::t("Cả hai (commit trước)"),
         Pick::Ours => crate::i18n::t("Của mình"),
         Pick::Theirs => crate::i18n::t("Của họ"),
         Pick::Both => crate::i18n::t("Cả hai"),
@@ -1219,8 +1403,10 @@ fn bulk_items(m: &Merge, done: usize) -> Vec<Bulk> {
 }
 
 /// A bulk pick's label and colour; None for the undo / redo icon buttons.
-fn bulk_text(b: Bulk) -> Option<(String, Color32)> {
+fn bulk_text(b: Bulk, rebase: bool) -> Option<(String, Color32)> {
     match b {
+        Bulk::Ours if rebase => Some((crate::i18n::t("Lấy hết nền mới").to_string(), OURS)),
+        Bulk::Theirs if rebase => Some((crate::i18n::t("Lấy hết commit đang áp dụng").to_string(), THEIRS)),
         Bulk::Ours => Some((crate::i18n::t("Lấy hết của mình").to_string(), OURS)),
         Bulk::Theirs => Some((crate::i18n::t("Lấy hết của họ").to_string(), THEIRS)),
         Bulk::Clear => Some((crate::i18n::t("Bỏ chọn hết").to_string(), AMBER)),
@@ -1230,8 +1416,8 @@ fn bulk_text(b: Bulk) -> Option<(String, Color32)> {
 }
 
 /// The room a row of bulk actions takes (8 px apart).
-fn bulk_width(ui: &egui::Ui, items: &[Bulk]) -> f32 {
-    items.iter().map(|b| bulk_text(*b).map_or(30.0, |(l, _)| pick_w(ui, &l)) + 8.0).sum()
+fn bulk_width(ui: &egui::Ui, items: &[Bulk], rebase: bool) -> f32 {
+    items.iter().map(|b| bulk_text(*b, rebase).map_or(30.0, |(l, _)| pick_w(ui, &l)) + 8.0).sum()
 }
 
 fn bulk_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, b: Bulk) {
@@ -1254,8 +1440,10 @@ fn bulk_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, b: Bulk) {
         }
         return;
     }
-    let Some((label, c)) = bulk_text(b) else { return };
+    let Some((label, c)) = bulk_text(b, m.rebase) else { return };
     let (tip, ask) = match b {
+        Bulk::Ours if m.rebase => (crate::i18n::t("Khi rebase, git gọi branch mà các commit được xếp lên là ours"), Ask::All(Pick::Ours)),
+        Bulk::Theirs if m.rebase => (crate::i18n::t("Khi rebase, git gọi commit của branch đang được rebase là theirs"), Ask::All(Pick::Theirs)),
         Bulk::Ours => (crate::i18n::t("Chọn bản của mình cho mọi xung đột"), Ask::All(Pick::Ours)),
         Bulk::Theirs => (crate::i18n::t("Chọn bản của họ cho mọi xung đột"), Ask::All(Pick::Theirs)),
         Bulk::Clear => (crate::i18n::t("Bỏ mọi lựa chọn, trả các xung đột về chưa chọn"), Ask::All(Pick::None)),
@@ -1263,6 +1451,9 @@ fn bulk_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, b: Bulk) {
     };
     if pick_btn(ui, p, &label, c, false).on_hover_text(tip).clicked() {
         let _ = m.request(ask);
+        if matches!(ask, Ask::All(k) if k != Pick::None) && (0..m.cuts.len()).any(|i| m.unsure(i)) {
+            kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Có khối chưa rõ chỗ tách hai bên nên được để lại: chọn dòng ======= trong khối đó."));
+        }
     }
 }
 
@@ -1276,7 +1467,7 @@ fn card_picks(auto: bool) -> Vec<Pick> {
 }
 
 /// One pick button on a conflict card; true when clicked.
-fn card_btn(ui: &mut egui::Ui, p: &Palette, v: Pick, now: Pick) -> bool {
+fn card_btn(ui: &mut egui::Ui, p: &Palette, v: Pick, now: Pick, rebase: bool) -> bool {
     let tip = if now == v {
         crate::i18n::t("Nhấp lần nữa để bỏ chọn")
     } else if v == Pick::Auto {
@@ -1284,7 +1475,7 @@ fn card_btn(ui: &mut egui::Ui, p: &Palette, v: Pick, now: Pick) -> bool {
     } else {
         crate::i18n::t("Dùng phần này trong kết quả")
     };
-    pick_btn(ui, p, pick_label(v), pick_color(v), now == v).on_hover_text(tip).clicked()
+    pick_btn(ui, p, pick_label(v, rebase), pick_color(v), now == v).on_hover_text(tip).clicked()
 }
 
 /// A side's text in a framed block; lines flagged in `marks` (see `side_changes`) get a tint and
@@ -1366,10 +1557,10 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<Answer>
     let (title, text, ok) = match a {
         Ask::All(pk) if pk != Pick::None => (
             crate::i18n::t("Ghi đè kết quả đã sửa tay?"),
-            crate::i18n::tf(format!("Bạn đã sửa tay tab Kết quả. Lấy hết {} sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.", pick_label(pk).to_lowercase())),
+            crate::i18n::tf(format!("Bạn đã sửa tay tab Kết quả. Lấy hết {} sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.", pick_label(pk, m.rebase).to_lowercase())),
             crate::i18n::t("Ghi đè"),
         ),
-        Ask::All(_) | Ask::One(..) | Ask::Simple => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
+        Ask::All(_) | Ask::One(..) | Ask::Cut(..) | Ask::Simple => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
         Ask::Back => (crate::i18n::t("Bỏ thay đổi chưa lưu?"), crate::i18n::tf(format!("Các lựa chọn và chỉnh sửa cho {} chưa được lưu. File trên đĩa giữ nguyên.", m.path)), crate::i18n::t("Bỏ và quay lại")),
         Ask::Drop(_) => (crate::i18n::t("Xoá file này?"), crate::i18n::tf(format!("{} sẽ bị xoá khỏi thư mục làm việc và đánh dấu đã giải quyết. Các bản đã commit vẫn còn trong lịch sử git.", m.path)), crate::i18n::t("Xoá file")),
         Ask::Marks => (
@@ -1412,8 +1603,9 @@ fn out_of_view(top: f32, h: f32, view: egui::Rangef) -> bool {
 }
 
 /// One side of a `Whole` conflict as a card; true when its button is clicked.
-fn whole_card(ui: &mut egui::Ui, p: &Palette, w: &Whole, ours: bool, enabled: bool) -> bool {
-    let (title, name, color) = if ours { (crate::i18n::t("Của mình"), "HEAD", OURS) } else { (crate::i18n::t("Của họ"), w.theirs_ref.as_str(), THEIRS) };
+fn whole_card(ui: &mut egui::Ui, p: &Palette, w: &Whole, ours: bool, enabled: bool, rebase: bool) -> bool {
+    let (side, name, color) = if ours { (Pick::Ours, "HEAD", OURS) } else { (Pick::Theirs, w.theirs_ref.as_str(), THEIRS) };
+    let title = pick_label(side, rebase);
     let side = &w.sides[if ours { 0 } else { 1 }];
     let mut clicked = false;
     let r = egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin { left: 16, right: 14, top: 12, bottom: 12 }).show(ui, |ui| {
@@ -1450,6 +1642,7 @@ fn whole_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option
     let ctx = ui.ctx().clone();
     let (repo, path, asking) = (m.repo.clone(), m.path.clone(), m.ask.is_some());
     let on_disk = m.full.exists();
+    let rebase = m.rebase;
     let w = m.whole.as_mut()?;
     let git = |args: &[String], input: Option<String>| {
         let mut body = serde_json::json!({ "repo": repo, "args": args });
@@ -1571,14 +1764,14 @@ fn whole_ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option
                 if width >= 480.0 {
                     ui.columns(2, |cols| {
                         for (c, (ours, t)) in cols.iter_mut().zip([(true, Take::Ours), (false, Take::Theirs)]) {
-                            if whole_card(c, p, w, ours, can) {
+                            if whole_card(c, p, w, ours, can, rebase) {
                                 take = Some(t);
                             }
                         }
                     });
                 } else {
                     for (ours, t) in [(true, Take::Ours), (false, Take::Theirs)] {
-                        if whole_card(ui, p, w, ours, can) {
+                        if whole_card(ui, p, w, ours, can, rebase) {
                             take = Some(t);
                         }
                         ui.add_space(4.0);
@@ -1703,7 +1896,10 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         // Alt+1..4 pick for the current conflict (on the conflicts tab, where it is shown).
         if !m.result_tab && total > 0 {
             let key = ui.input_mut(|i| PICK_KEYS.iter().find(|(k, _)| i.consume_key(egui::Modifiers::ALT, *k)).map(|(_, p)| *p));
-            if let Some(pk) = key {
+            let pick_first = crate::i18n::t("Chọn dòng ======= ngăn cách hai bên của khối này trước");
+            if key.is_some() && m.unsure(m.cur.min(total - 1)) {
+                kit::toast(ui.ctx(), kit::Kind::Info, pick_first);
+            } else if let Some(pk) = key {
                 let cur = m.cur.min(total - 1);
                 let r = m.request(Ask::One(cur, pk));
                 out = out.or(r);
@@ -1711,7 +1907,9 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             // Alt+5: the current conflict's line-by-line merge, when it has one.
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Num5)) {
                 let cur = m.cur.min(total - 1);
-                if m.can_auto(cur) {
+                if m.unsure(cur) {
+                    kit::toast(ui.ctx(), kit::Kind::Info, pick_first);
+                } else if m.can_auto(cur) {
                     let r = m.request(Ask::One(cur, Pick::Auto));
                     out = out.or(r);
                 } else {
@@ -1734,7 +1932,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     let path_w = text_w(ui, &m.path, semi(13.0)).min(220.0);
     // Back, the merge icon, the keys button and save, the gaps between them and the frame's margins.
     let fixed = text_w(ui, crate::i18n::t("Quay lại"), semi(13.0)) + 46.0 + 16.0 + 24.0 + text_w(ui, crate::i18n::t("Lưu & đánh dấu đã giải quyết"), semi(13.0)) + 22.0 + 5.0 * 8.0 + 22.0;
-    let wide = ui.available_width() >= fixed + title_w + path_w + bulk_width(ui, &bulk);
+    let wide = ui.available_width() >= fixed + title_w + path_w + bulk_width(ui, &bulk, m.rebase);
     let titled = ui.available_width() >= fixed + title_w + path_w;
     // In a split view not even the path fits beside save: save goes to the second row.
     let tight = ui.available_width() < fixed + 90.0;
@@ -1758,7 +1956,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                 if !tight {
                     save_now |= save_btn(ui, p, busy, unresolved_markers, crate::i18n::t("Lưu & đánh dấu đã giải quyết"));
                 }
-                kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt")).on_hover_ui(|ui| keys_card(ui, p));
+                kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt")).on_hover_ui(|ui| keys_card(ui, p, m.rebase));
                 if wide {
                     // Right to left: the last in reading order goes first.
                     for b in bulk.iter().rev() {
@@ -1860,20 +2058,21 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         egui::ScrollArea::vertical().id_salt("merge-result").auto_shrink(false).show(ui, |ui| {
             // At least as tall as the pane, so a short file's box does not end half way down.
             let room = egui::vec2(0.0, ui.available_height());
+            let size = m.size;
             let mut colours = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-                let mut job = result_job(buf.as_str(), p, egui::TextStyle::Monospace.resolve(ui.style()));
+                let mut job = result_job(buf.as_str(), p, egui::TextStyle::Monospace.resolve(ui.style()), size);
                 job.wrap.max_width = wrap;
                 ui.fonts_mut(|f| f.layout_job(job))
             };
             let out = egui::TextEdit::multiline(&mut m.result).id_salt("merge-result-edit").code_editor().layouter(&mut colours).margin(egui::Margin::symmetric(10, 8)).desired_width(f32::INFINITY).min_size(room).show(ui);
             if out.response.changed() {
                 // Typed and taken back again (Ctrl+Z here) is not an edit to ask about.
-                m.manual = m.result != build(&m.segs);
+                m.manual = m.result != build(&m.segs, m.size);
             }
             if std::mem::take(&mut m.jump) {
                 // From the cursor (the end of a selected marker line), so F8 again moves on.
                 let from: usize = out.cursor_range.map_or(0, |c| c.primary.index.into());
-                if let Some((a, b)) = next_marker(&m.result, from) {
+                if let Some((a, b)) = next_marker(&m.result, from, m.size) {
                     let id = out.response.id;
                     let mut st = out.state;
                     st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
@@ -1916,6 +2115,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     }
     let mut chosen: Option<(usize, Pick)> = None;
     let mut unfold: Option<usize> = None;
+    let mut cut: Option<(usize, usize)> = None;
+    let rebase = m.rebase;
     let cur = m.cur.min(total - 1);
     let mut scroll = std::mem::take(&mut m.scroll);
     let mut n = 0;
@@ -1964,17 +2165,19 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                     ui.add_space(6.0);
                     let edge = if here { p.accent } else if *pick == Pick::None { AMBER.gamma_multiply(0.7) } else { p.border };
                     let fr = egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, edge)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-                        let picks = card_picks(merged.is_some());
+                        // Which part is whose is not known yet: nothing to pick, only where they part.
+                        let unsure = m.unsure(i);
+                        let picks = if unsure { Vec::new() } else { card_picks(merged.is_some()) };
                         let w = ui.available_width();
                         // The pick buttons share the title row only when they fit beside it.
-                        let fits = w >= picks.iter().map(|v| pick_w(ui, pick_label(*v)) + 6.0).sum::<f32>() + 240.0;
+                        let fits = w >= picks.iter().map(|v| pick_w(ui, pick_label(*v, rebase)) + 6.0).sum::<f32>() + if rebase { 370.0 } else { 240.0 };
                         // As tall as the buttons from the start: the labels, placed first, are
                         // then centred on them.
                         let row_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, if fits { 30.0 } else { 26.0 });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(RichText::new(crate::i18n::tf(format!("Xung đột {}/{total}", i + 1))).family(crate::theme::semibold()));
-                            chip(ui, p, pick_label(*pick), pick_color(*pick));
+                            chip(ui, p, pick_label(*pick, rebase), pick_color(*pick));
                             if let Some(l) = m.lines.get(i) {
                                 ui.label(RichText::new(crate::i18n::tf(format!("dòng {l}"))).size(12.0).color(p.fg3)).on_hover_text(crate::i18n::t("Dòng bắt đầu xung đột trong file lúc mở"));
                             }
@@ -1982,7 +2185,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     // Right to left: the last in reading order goes first.
                                     for v in picks.iter().rev() {
-                                        if card_btn(ui, p, *v, *pick) {
+                                        if card_btn(ui, p, *v, *pick, rebase) {
                                             chosen = Some((i, *v));
                                         }
                                     }
@@ -1995,15 +2198,46 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                                 for v in &picks {
-                                    if card_btn(ui, p, *v, *pick) {
+                                    if card_btn(ui, p, *v, *pick, rebase) {
                                         chosen = Some((i, *v));
                                     }
                                 }
                             });
                         }
-                        if unsure_split(theirs) {
+                        if unsure || m.asked.contains(&i) {
+                            // The file's lines with a "=======" that can be the middle.
+                            let sect = base.as_ref().unwrap_or(ours);
+                            let from = m.lines.get(i).copied().unwrap_or(1) + 1 + if base.is_some() { ours.matches('\n').count() + 1 } else { 0 };
+                            let all = format!("{sect}{}\n{theirs}", "=".repeat(m.size));
+                            let at: Vec<usize> = all.lines().enumerate().filter(|(_, l)| marker(l, MARKERS[2], m.size)).map(|(k, _)| from + k).collect();
                             ui.add_space(4.0);
-                            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khối này có nhiều dòng =======: chỗ tách hai bên có thể sai. Xem kỹ hai bên, hoặc sửa tay ở tab Kết quả.")).size(12.5).color(ink(p, AMBER))).wrap());
+                            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khối này có nhiều dòng ======= và git không cho biết dòng nào ngăn cách hai bên. Chọn dòng đó, hoặc sửa tay ở tab Kết quả.")).size(12.5).color(ink(p, AMBER))).wrap());
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for (k, line) in at.iter().enumerate() {
+                                    let on = m.cuts.get(i) == Some(&Some(k));
+                                    if pick_btn(ui, p, &crate::i18n::tf(format!("Tách ở dòng {line}")), p.accent, on).clicked() && !on {
+                                        cut = Some((i, k));
+                                    }
+                                }
+                            });
+                            if unsure {
+                                let mut k = 0;
+                                let text: String = all
+                                    .lines()
+                                    .map(|l| match at.get(k).filter(|_| marker(l, MARKERS[2], m.size)) {
+                                        Some(line) => {
+                                            k += 1;
+                                            format!("{l}  ← {}\n", crate::i18n::tf(format!("dòng {line}")))
+                                        }
+                                        None => format!("{l}\n"),
+                                    })
+                                    .collect();
+                                ui.add_space(6.0);
+                                code_block(ui, p, &text, AMBER, false, &[], &[]);
+                                return;
+                            }
                         }
                         ui.add_space(6.0);
                         let on = |a: Pick| *pick == a || *pick == Pick::Both || *pick == Pick::BothRev;
@@ -2038,17 +2272,17 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                         let ours_shown = if ours_name.is_empty() { "HEAD" } else { ours_name.as_str() };
                         if w >= 560.0 {
                             ui.columns(2, |cols| {
-                                side(&mut cols[0], crate::i18n::t("Của mình"), ours_shown, OURS, ours, &changed.0);
+                                side(&mut cols[0], pick_label(Pick::Ours, rebase), ours_shown, OURS, ours, &changed.0);
                                 code_block(&mut cols[0], p, ours, OURS, on(Pick::Ours), &changed.0, &words.0);
-                                side(&mut cols[1], crate::i18n::t("Của họ"), theirs_name, THEIRS, theirs, &changed.1);
+                                side(&mut cols[1], pick_label(Pick::Theirs, rebase), theirs_name, THEIRS, theirs, &changed.1);
                                 code_block(&mut cols[1], p, theirs, THEIRS, on(Pick::Theirs), &changed.1, &words.1);
                             });
                         } else {
                             // Narrow: one side above the other, so code is not squeezed into half the width.
-                            side(ui, crate::i18n::t("Của mình"), ours_shown, OURS, ours, &changed.0);
+                            side(ui, pick_label(Pick::Ours, rebase), ours_shown, OURS, ours, &changed.0);
                             code_block(ui, p, ours, OURS, on(Pick::Ours), &changed.0, &words.0);
                             ui.add_space(4.0);
-                            side(ui, crate::i18n::t("Của họ"), theirs_name, THEIRS, theirs, &changed.1);
+                            side(ui, pick_label(Pick::Theirs, rebase), theirs_name, THEIRS, theirs, &changed.1);
                             code_block(ui, p, theirs, THEIRS, on(Pick::Theirs), &changed.1, &words.1);
                         }
                         if let (Pick::Auto, Some(t)) = (*pick, merged) {
@@ -2080,6 +2314,10 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     if let Some(k) = unfold {
         m.unfolded.insert(k);
     }
+    if let Some((i, k)) = cut {
+        m.cur = i;
+        let _ = m.request(Ask::Cut(i, k));
+    }
     if let Some((i, v)) = chosen {
         m.cur = i;
         if out.is_none() {
@@ -2092,6 +2330,127 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Markers of the usual length, no middle known.
+    fn parse(t: &str) -> Vec<Seg> {
+        super::parse(t, SIZE, &[])
+    }
+    fn build(s: &[Seg]) -> String {
+        super::build(s, SIZE)
+    }
+    fn own_marks(s: &[Seg]) -> [usize; 4] {
+        super::own_marks(s, SIZE, &[])
+    }
+    fn zones(t: &str) -> Vec<(Zone, &str)> {
+        super::zones(t, SIZE)
+    }
+    fn next_marker(t: &str, from: usize) -> Option<(usize, usize)> {
+        super::next_marker(t, from, SIZE)
+    }
+    fn unsure_split(t: &str) -> bool {
+        super::unsure_split(t, SIZE)
+    }
+
+    /// Both sides hold a heading underlined with seven "=".
+    const HEADS: &str = "a\n<<<<<<< HEAD\nT\n=======\no\n=======\nT2\n=======\nt\n>>>>>>> c\nz\n";
+
+    #[test]
+    fn the_middle_is_found_from_the_two_versions() {
+        let s = parse(HEADS);
+        let ways = middles(&s[1], SIZE);
+        assert_eq!(ways.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), vec!["T\n", "T\n=======\no\n", "T\n=======\no\n=======\nT2\n"]);
+        assert_eq!(ways[1].1, "T2\n=======\nt\n");
+        let (ours, theirs) = ("a\nT\n=======\no\nz\n", "a\nT2\n=======\nt\nz");
+        assert_eq!(proved(&ways, ours, theirs), Some(1));
+        // Not the versions the block came from, or several ways fit: no guess.
+        assert_eq!(proved(&ways, "x\n", theirs), None);
+        let same = [("a\n".to_string(), "b\n".to_string()), ("a\n".to_string(), String::new())];
+        assert_eq!(proved(&same, "a\n", "b"), None);
+        // Whole lines only.
+        assert!(has_lines("ab\nc", "c\n") && has_lines("x\n", ""));
+        assert!(!has_lines("ab\n", "b\n"));
+    }
+
+    #[test]
+    fn a_real_conflict_with_headings_takes_the_right_side() {
+        let dir = std::env::temp_dir().join(format!("devsuite-merge-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.to_string_lossy().into_owned();
+        let git = |a: &[&str]| devsuite_server::git::run_git(&repo, &a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None).unwrap().code;
+        if git(&["init", "-q", "-b", "main"]) != 0 {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // No git on this machine.
+        }
+        for kv in [["user.name", "t"], ["user.email", "t@t"], ["commit.gpgsign", "false"], ["core.autocrlf", "false"], ["merge.conflictStyle", "merge"]] {
+            git(&["config", kv[0], kv[1]]);
+        }
+        let write = |t: &str| std::fs::write(dir.join("f.md"), format!("a\n{t}z\n")).unwrap();
+        write("T0\n=======\nb\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["checkout", "-q", "-b", "side"]);
+        write("T2\n=======\nt\n");
+        git(&["commit", "-q", "-a", "-m", "side"]);
+        git(&["checkout", "-q", "main"]);
+        write("T\n=======\no\n");
+        git(&["commit", "-q", "-a", "-m", "main"]);
+        assert_ne!(git(&["merge", "side"]), 0);
+        let mut m = Merge::open(&repo, "f.md").unwrap();
+        assert_eq!((m.counts().1, m.unsure(0)), (1, false));
+        m.set_all(Pick::Theirs);
+        assert_eq!((m.remaining(), m.final_text()), (0, "a\nT2\n=======\nt\nz\n".to_string()));
+        m.set_all(Pick::Ours);
+        assert_eq!(m.final_text(), "a\nT\n=======\no\nz\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_middle_is_asked_for() {
+        let mut m = Merge::from_text("f.md", HEADS);
+        assert!(m.unsure(0));
+        // "All theirs" leaves it alone.
+        m.set_all(Pick::Theirs);
+        assert_eq!((m.remaining(), m.undo.len()), (1, 0));
+        m.apply(Ask::Cut(0, 1));
+        assert!(!m.unsure(0));
+        m.set_all(Pick::Theirs);
+        assert_eq!((m.remaining(), m.final_text()), (0, "a\nT2\n=======\nt\nz\n".to_string()));
+        m.set_all(Pick::Ours);
+        assert_eq!(m.final_text(), "a\nT\n=======\no\nz\n");
+        // Another middle drops the pick made for the first; undo brings both back.
+        m.apply(Ask::Cut(0, 2));
+        assert_eq!(m.remaining(), 1);
+        assert!(m.undo());
+        assert_eq!(m.final_text(), "a\nT\n=======\no\nz\n");
+        // CRLF files keep their line ends.
+        let mut m = Merge::from_text("f.md", &HEADS.replace('\n', "\r\n"));
+        m.set_cut(0, 1);
+        m.set_all(Pick::Theirs);
+        assert_eq!(m.final_text(), "a\r\nT2\r\n=======\r\nt\r\nz\r\n");
+    }
+
+    #[test]
+    fn a_middle_after_the_base_can_be_chosen() {
+        let mut m = Merge::from_text("f.md", "<<<<<<< a\no\n||||||| b\nT\n=======\nb\n=======\nT\n=======\nt\n>>>>>>> c\n");
+        assert!(m.unsure(0));
+        m.set_cut(0, 1);
+        assert!(matches!(&m.segs[0], Seg::Conflict { ours, base: Some(b), theirs, .. } if ours == "o\n" && b == "T\n=======\nb\n" && theirs == "T\n=======\nt\n"));
+    }
+
+    #[test]
+    fn markers_of_another_length() {
+        assert_eq!(attr_size("a: conflict-marker-size: 12\n"), 12);
+        assert_eq!(attr_size("a: conflict-marker-size: unspecified\n"), 7);
+        assert_eq!(attr_size("a: conflict-marker-size: 0\n"), 7);
+        // The usual markers are the file's own text then.
+        let t = "<<<<<<< sample\n<<<<<<<<< HEAD\no\n=======\n=========\nt\n>>>>>>>>> c\n>>>>>>> sample\n";
+        let mut m = Merge::load("f.md", t, 9);
+        assert_eq!((m.counts().1, m.remaining()), (1, 1));
+        assert_eq!(super::build(&m.segs, 9), t);
+        m.set_one(0, Pick::Ours);
+        assert_eq!((m.remaining(), m.final_text()), (0, "<<<<<<< sample\no\n=======\n>>>>>>> sample\n".to_string()));
+    }
 
     const TWO: &str = "a\n<<<<<<< HEAD\no1\n=======\nt1\n>>>>>>> feat\nb\n<<<<<<< HEAD\no2\n=======\nt2\n>>>>>>> feat\nc\n";
 
