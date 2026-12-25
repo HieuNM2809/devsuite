@@ -6,7 +6,8 @@
 //! line-by-line test (each line matches or not, "contains" or "whole line"), find-all snippets
 //! for JavaScript / Python / Go / Java / C# / PHP, and saved patterns (native-tb-regex.json).
 //!
-//! The `regex` crate matches in linear time, so there is no catastrophic backtracking to fear; the
+//! The `regex` crate finds one match in linear time (no catastrophic backtracking), but finding all
+//! of them can still be quadratic on a big text: a long search shows its time and can be stopped. The
 //! work still runs on a worker thread (debounced for big texts) and only the first `MAX_KEEP`
 //! matches are kept for the list and the colours.
 
@@ -182,8 +183,9 @@ pub mod engine {
         find_all_stop(re, text, keep, count_cap, &|| false).unwrap_or_default()
     }
 
-    /// How often (in matches or lines) a long loop asks whether its job is still wanted.
-    const STOP_EVERY: usize = 512;
+    /// How often (in matches or lines) a long loop asks whether its job is still wanted. Often:
+    /// asking is one atomic read, while a slow pattern can take a while for each match.
+    const STOP_EVERY: usize = 4;
 
     /// [`find_all`] that gives up (None) as soon as `stop` says the result is no longer wanted
     /// (the inputs changed while it ran): a stale search over a big text then no longer holds
@@ -346,6 +348,37 @@ pub mod engine {
         v
     }
 
+    /// For a pattern that matches nothing: the flags (of i, m, s, x) that would each make it match
+    /// when turned on. Only flags the pattern can depend on are tried. None when `stop` says so.
+    pub fn flag_hints(pat: &str, f: Flags, text: &str, stop: &dyn Fn() -> bool) -> Option<Vec<char>> {
+        let mut v = Vec::new();
+        for (c, on, may) in [
+            ('i', f.i, pat.chars().any(char::is_alphabetic)),
+            ('m', f.m, pat.contains(['^', '$'])),
+            ('s', f.s, pat.contains('.')),
+            ('x', f.x, pat.contains(char::is_whitespace)),
+        ] {
+            if on || !may {
+                continue;
+            }
+            if stop() {
+                return None;
+            }
+            let mut g = f;
+            match c {
+                'i' => g.i = true,
+                'm' => g.m = true,
+                's' => g.s = true,
+                _ => g.x = true,
+            }
+            // A match of nothing (all of the pattern became a comment, say) is no help.
+            if build(pat, g).is_ok_and(|re| re.find(text).is_some_and(|h| !h.is_empty())) {
+                v.push(c);
+            }
+        }
+        Some(v)
+    }
+
     /// Split mode: the first `keep` pieces and their number.
     pub fn split(re: &Regex, text: &str, keep: usize) -> (Vec<String>, usize) {
         split_stop(re, text, keep, &|| false).unwrap_or_default()
@@ -407,7 +440,12 @@ pub mod engine {
     /// nothing), with the usual fix for "$1a".
     pub fn template_warnings(tpl: &str, ngroups: usize, names: &[Option<String>]) -> Vec<String> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for r in template_refs(tpl) {
+            // One warning per reference, however often the template uses it.
+            if !seen.insert(r.clone()) {
+                continue;
+            }
             if let Ok(n) = r.parse::<usize>() {
                 if n > ngroups {
                     out.push(tf(format!("Không có nhóm #{} — sẽ thay bằng chuỗi rỗng", n)));
@@ -490,7 +528,8 @@ pub mod engine {
         let at = |k: usize| if k < n { cs[k].0 } else { pat.len() };
         let ch = |k: usize| cs.get(k).map(|c| c.1);
         let mut out: Vec<Tok> = Vec::new();
-        let mut stack: Vec<Option<usize>> = Vec::new();
+        // Each open group with the flags outside it: `(?s)` inside a group ends with the group.
+        let mut stack: Vec<(Option<usize>, (bool, bool, bool, bool))> = Vec::new();
         let mut ngroups = 0usize;
         let (mut x, mut s, mut m, mut swap) = (f.x, f.s, f.m, f.u);
         let mut i = 0;
@@ -498,6 +537,7 @@ pub mod engine {
             let c = cs[i].1;
             let start = at(i);
             let depth = stack.len();
+            let outer = (x, s, m, swap);
             let push = |out: &mut Vec<Tok>, j: usize, kind: Tk, desc: String| out.push(Tok { start, end: at(j), kind, depth, desc });
             if x && c.is_whitespace() {
                 let mut j = i;
@@ -599,32 +639,32 @@ pub mod engine {
                 '(' => {
                     if ch(i + 1) != Some('?') {
                         ngroups += 1;
-                        stack.push(Some(ngroups));
+                        stack.push((Some(ngroups), outer));
                         push(&mut out, i + 1, Tk::Open, tf(format!("Nhóm bắt #{}", ngroups)));
                         i += 1;
                         continue;
                     }
                     match ch(i + 2) {
                         Some(':') => {
-                            stack.push(None);
+                            stack.push((None, outer));
                             push(&mut out, i + 3, Tk::Open, t("Nhóm không bắt").to_string());
                             i += 3;
                         }
                         Some('=') | Some('!') => {
                             push(&mut out, i + 3, Tk::Bad, t("Lookahead không được hỗ trợ trong regex của Rust").to_string());
-                            stack.push(None);
+                            stack.push((None, outer));
                             i += 3;
                         }
                         Some('<') if matches!(ch(i + 3), Some('=') | Some('!')) => {
                             push(&mut out, i + 4, Tk::Bad, t("Lookbehind không được hỗ trợ trong regex của Rust").to_string());
-                            stack.push(None);
+                            stack.push((None, outer));
                             i += 4;
                         }
                         Some('<') | Some('P') => {
                             let k0 = if ch(i + 2) == Some('P') { i + 3 } else { i + 2 };
                             if ch(k0) != Some('<') {
                                 push(&mut out, k0, Tk::Bad, t("Cú pháp nhóm không hợp lệ").to_string());
-                                stack.push(None);
+                                stack.push((None, outer));
                                 i = k0;
                                 continue;
                             }
@@ -638,7 +678,7 @@ pub mod engine {
                                 continue;
                             }
                             ngroups += 1;
-                            stack.push(Some(ngroups));
+                            stack.push((Some(ngroups), outer));
                             let name = &pat[at(k0 + 1)..at(j)];
                             push(&mut out, j + 1, Tk::Open, tf(format!("Nhóm bắt #{} tên “{}”", ngroups, name)));
                             i = j + 1;
@@ -657,7 +697,7 @@ pub mod engine {
                                         'x' => x = !neg,
                                         's' => s = !neg,
                                         'm' => m = !neg,
-                                        'U' => swap = if neg { f.u } else { !f.u },
+                                        'U' => swap = !neg,
                                         _ => {}
                                     }
                                 } else {
@@ -681,7 +721,7 @@ pub mod engine {
                             if close == Some(')') {
                                 push(&mut out, j + 1, Tk::Flags, tf(format!("Cờ từ đây: {}", parts.join("; "))));
                             } else {
-                                stack.push(None);
+                                stack.push((None, outer));
                                 push(&mut out, j + 1, Tk::Open, tf(format!("Nhóm không bắt, cờ: {}", parts.join("; "))));
                             }
                             i = j + 1;
@@ -690,7 +730,8 @@ pub mod engine {
                 }
                 ')' => {
                     match stack.pop() {
-                        Some(g) => {
+                        Some((g, flags)) => {
+                            (x, s, m, swap) = flags;
                             let d = match g {
                                 Some(k) => tf(format!("Kết thúc nhóm #{}", k)),
                                 None => t("Kết thúc nhóm").to_string(),
@@ -1241,6 +1282,24 @@ pub mod engine {
         /// The unit tests kept with the pattern, and whether they match the whole input.
         pub tests: Vec<Case>,
         pub tests_whole: bool,
+        /// The test text (its start, see [`sample_of`]).
+        pub text: String,
+    }
+
+    /// The most bytes of test text kept with a saved pattern.
+    pub const MAX_SAMPLE: usize = 20 << 10;
+
+    /// The part of a test text kept with a saved pattern: its first `MAX_SAMPLE` bytes, cut
+    /// between characters; nothing when it is blank.
+    pub fn sample_of(text: &str) -> String {
+        if text.trim().is_empty() {
+            return String::new();
+        }
+        let mut e = text.len().min(MAX_SAMPLE);
+        while !text.is_char_boundary(e) {
+            e -= 1;
+        }
+        text[..e].to_string()
     }
 
     #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
@@ -1491,6 +1550,8 @@ struct Found {
     /// Line by line: (whole line, lines kept, lines that match, lines), or why the whole-line
     /// form of the pattern does not build.
     lines: Option<Result<LineRes, String>>,
+    /// Nothing matched: the flags that would change that.
+    hints: Vec<char>,
 }
 
 /// Line-by-line results: (whole line, lines kept, lines that match, lines).
@@ -1539,7 +1600,8 @@ fn work(j: Job) -> Option<Done> {
                     }
                 }),
             };
-            Ok(Found { names, hits, total, capped, replaced, pieces, lines })
+            let hints = if total == 0 && !j.text.is_empty() { flag_hints(&j.pat, j.flags, &j.text, &stop)? } else { Vec::new() };
+            Ok(Found { names, hits, total, capped, replaced, pieces, lines, hints })
         }
     };
     Some(Done { gen: j.gen, ms: t0.elapsed().as_secs_f64() * 1000.0, res })
@@ -1622,7 +1684,25 @@ pub struct State {
     /// The pattern field lost focus: the pattern goes into the recent list once the worker says
     /// it builds (building it on the UI thread could take long for a huge pattern).
     remember_pending: bool,
+    /// When the running (or last) search started.
+    started: f64,
+    /// The user stopped the search for the current inputs.
+    stopped: bool,
+    /// Searches for older inputs that did not stop in time and were left behind.
+    old_flights: Vec<Arc<AtomicBool>>,
+    /// A char range of the test text to select and scroll to (a line clicked in the list).
+    reveal_span: Option<(usize, usize)>,
+    /// Screenshot runs: the toolbar popup to show open.
+    demo_popup: Option<&'static str>,
 }
+
+/// A search for older inputs that still runs after this many seconds no longer holds back the
+/// next one: `regex` cannot be interrupted inside a single match attempt.
+const STUCK_AFTER: f64 = 2.0;
+/// The most searches left behind at a time.
+const MAX_LEFT: usize = 2;
+/// A search shorter than this shows no spinner: it blinked with every key typed.
+const SLOW_AFTER: f64 = 0.3;
 
 type TextKey = (u64, Option<usize>, bool);
 
@@ -1720,6 +1800,11 @@ impl Default for State {
             out_tab: true,
             saved_gone: None,
             remember_pending: false,
+            started: 0.0,
+            stopped: false,
+            old_flights: Vec::new(),
+            reveal_span: None,
+            demo_popup: None,
             pattern: String::new(),
             flags: Flags::default(),
             text: String::new(),
@@ -1750,6 +1835,9 @@ impl Default for State {
         st
     }
 }
+
+/// A pattern that is valid but slow, for the screenshot of a long search.
+const SLOW_PAT: &str = r"(?s)(d).*?@@|d";
 
 const MONO: f32 = 13.0;
 
@@ -1810,6 +1898,12 @@ fn chip_rows(ui: &mut egui::Ui, salt: &str, max_h: f32, add: impl FnOnce(&mut eg
 const MARK_W: f32 = 10.0;
 const FIELD_H: f32 = 30.0;
 
+/// Room above and below the text of a field: a pattern that wraps then keeps its first line level
+/// with the marks and flags beside it, and off the border (one line is as high as before).
+fn field_frame() -> egui::Frame {
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 7))
+}
+
 /// A mark (`/`, `→`) level with the first line of the field beside it.
 fn field_mark(ui: &mut egui::Ui, p: &Palette, s: &str) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(MARK_W, FIELD_H), Sense::hover());
@@ -1824,7 +1918,7 @@ fn low(ui: &egui::Ui) -> bool {
 /// A text field in a box of its own height, `w` wide. Long text wraps; past a few lines the field
 /// scrolls, so a huge pattern cannot push the panels out of the window.
 fn field_scroll(ui: &mut egui::Ui, salt: &str, w: f32, te: egui::TextEdit<'_>) -> egui::Response {
-    let max = if low(ui) { 54.0 } else { 120.0 };
+    let max = if low(ui) { 62.0 } else { 120.0 };
     ui.allocate_ui_with_layout(Vec2::new(w, max), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_width(w);
         egui::ScrollArea::vertical().id_salt(salt).max_height(max).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| ui.add(te)).inner
@@ -1919,7 +2013,8 @@ fn tok_color(p: &Palette, k: Tk) -> Color32 {
 
 impl State {
     /// Fills the page with made-up content for a screenshot. Words (separated by commas):
-    /// replace, list, split; lines, tests, explain, tree; error, nomatch, text (no pattern), long.
+    /// replace, list, split; lines, tests, explain, tree; error, nomatch, hint (no match, a flag
+    /// would help), text (no pattern), long, slow; library, saved, recent, cheat (open popups).
     fn demo(&mut self, words: &str) {
         let has = |w: &str| words.split(',').any(|x| x.trim() == w);
         self.set_pattern(r"(?<user>[\w.]+)@(?<host>[\w-]+)\.(com|vn)(:\d+)?", "i");
@@ -1931,6 +2026,24 @@ impl State {
         if has("nomatch") {
             self.pattern = r"^\d{20}$".to_string();
         }
+        if has("hint") {
+            self.set_pattern(r"^liên hệ: .+$", "");
+        }
+        if has("slow") {
+            self.set_pattern(SLOW_PAT, "");
+            self.text = "một dòng văn bản khá dài để thử ".repeat(20_000);
+        }
+        if has("saved") {
+            for (n, pat, fl) in [("Số hoá đơn", r"HD-(?<nam>\d{4})-(?<so>\d{6})", ""), ("Email nội bộ, bỏ qua hoa thường, cả tên miền phụ của công ty", r"[\w.]+@(?:[\w-]+\.)*example\.com", "i")] {
+                self.saved.patterns.push(SavedPat { name: n.into(), pattern: pat.into(), flags: fl.into(), ..Default::default() });
+            }
+        }
+        if has("recent") {
+            for (pat, fl) in [(r"\d{4}-\d{2}", ""), (r"(?<user>[\w.]+)@(?<host>[\w-]+)", "im")] {
+                push_recent(&mut self.saved.recent, pat, fl);
+            }
+        }
+        self.demo_popup = ["library", "saved", "recent", "cheat"].into_iter().find(|w| has(w));
         if has("text") {
             self.pattern.clear();
         }
@@ -1952,6 +2065,49 @@ impl State {
         self.latest.store(self.gen, Ordering::Relaxed);
         // Negative: "changed, time not known yet"; `pump` stamps it with the frame time.
         self.dirty_at = Some(-1.0);
+        self.stopped = false;
+    }
+
+    /// Gives up the search for the current inputs; the next change starts a new one.
+    fn stop_search(&mut self) {
+        self.latest.store(u64::MAX, Ordering::Relaxed);
+        self.dirty_at = None;
+        self.stopped = true;
+        self.remember_pending = false;
+    }
+
+    /// The results shown are those of the current inputs.
+    fn fresh(&self) -> bool {
+        self.done.as_ref().is_some_and(|d| d.gen == self.gen)
+    }
+
+    /// Turns the flag with this letter on or off.
+    fn toggle_flag(&mut self, c: char) {
+        let f = &mut self.flags;
+        match c {
+            'i' => f.i = !f.i,
+            'm' => f.m = !f.m,
+            's' => f.s = !f.s,
+            'x' => f.x = !f.x,
+            _ => f.u = !f.u,
+        }
+        self.mark();
+    }
+
+    /// Puts a library pattern in the page, with its sample text when there is no text yet.
+    fn use_library(&mut self, k: usize) {
+        let (_, pat, fl, sample) = LIBRARY[k];
+        self.set_pattern(pat, fl);
+        if self.text.trim().is_empty() {
+            self.text = sample.to_string();
+        }
+    }
+
+    /// Screenshot runs: keeps the popup of the button `r` open when it was asked for.
+    fn demo_open(&self, what: &str, r: &egui::Response) {
+        if self.demo_popup == Some(what) {
+            egui::Popup::open_id(&r.ctx, egui::Popup::default_response_id(r));
+        }
     }
 
     fn found(&self) -> Option<&Found> {
@@ -1978,6 +2134,7 @@ impl State {
                 if d.gen == self.gen {
                     let old = self.done.as_ref().and_then(|o| o.res.as_ref().ok()).map(|f| f.hits.len());
                     self.done = Some(d);
+                    self.stopped = false;
                     self.rows = self.make_rows();
                     let n = self.found().map_or(0, |f| f.hits.len());
                     if self.sel.is_some_and(|s| s >= n) || old.is_none() {
@@ -2012,9 +2169,16 @@ impl State {
         // One search at a time: while one runs, newer edits wait (the finished job asks for a
         // repaint, which starts the newest). Without this, typing over a big text started a
         // thread, and a copy of the text, per keystroke, all running at once.
+        self.old_flights.retain(|f| f.load(Ordering::SeqCst));
         if self.in_flight.load(Ordering::SeqCst) {
-            return;
+            if now - self.started < STUCK_AFTER || self.old_flights.len() >= MAX_LEFT {
+                return;
+            }
+            // Stuck inside one match attempt of an older pattern: leave it behind, or a fixed
+            // pattern would wait for the slow one to finish.
+            self.old_flights.push(std::mem::replace(&mut self.in_flight, Arc::new(AtomicBool::new(false))));
         }
+        self.started = now;
         self.dirty_at = None;
         self.in_flight.store(true, Ordering::SeqCst);
         let flight = Busy(self.in_flight.clone());
@@ -2035,7 +2199,7 @@ impl State {
     }
 
     fn busy(&self) -> bool {
-        !self.pattern.is_empty() && self.done.as_ref().is_none_or(|d| d.gen != self.gen)
+        !self.pattern.is_empty() && !self.stopped && !self.fresh()
     }
 
     fn make_rows(&self) -> Vec<Row> {
@@ -2085,6 +2249,8 @@ impl State {
         self.pattern = pat.to_string();
         self.flags = Flags { i: flags.contains('i'), m: flags.contains('m'), s: flags.contains('s'), x: flags.contains('x'), u: flags.contains('U') };
         self.sel = None;
+        // Another pattern: saving it must not offer the name of the last one.
+        self.save_name.clear();
         self.mark();
     }
 
@@ -2106,30 +2272,10 @@ impl State {
             if self.mode == Mode::Replace {
                 self.template_row(ui, p);
             }
-            // Nothing typed yet: the empty state below says what to do.
-            if !(self.pattern.is_empty() && self.text.is_empty()) {
-                self.status_line(ui, p);
-                ui.add_space(2.0);
-            }
-            if self.pattern.is_empty() && self.text.is_empty() {
-                kit::empty_state(ui, p, "search", RichText::new(t("Kiểm tra biểu thức chính quy")).size(15.0).family(crate::theme::semibold()), t("Nhập mẫu ở trên và văn bản thử bên dưới; kết quả được tô màu ngay khi gõ."), |ui| {
-                    kit::centered_row(ui, |ui| {
-                        if kit::btn(ui, p, "play", t("Dùng ví dụ")).clicked() {
-                            let (_, pat, fl, sample) = LIBRARY[0];
-                            self.set_pattern(pat, fl);
-                            self.text = sample.to_string();
-                            self.mark();
-                        }
-                        if kit::btn(ui, p, "edit", t("Nhập văn bản")).clicked() {
-                            // The editor shows once there is some text: start with an empty line.
-                            self.text.push('\n');
-                            ui.memory_mut(|m| m.request_focus(wid("tbre-text")));
-                            self.mark();
-                        }
-                    });
-                });
-                return;
-            }
+            // The panels show from the start (a blank page left nowhere to type or paste the text);
+            // the list panel offers patterns to try while there is none.
+            self.status_line(ui, p);
+            ui.add_space(2.0);
             self.body(ui, p);
         });
     }
@@ -2153,15 +2299,7 @@ impl State {
             self.step(-1);
         }
         if let Some(c) = flags {
-            let f = &mut self.flags;
-            match c {
-                'i' => f.i = !f.i,
-                'm' => f.m = !f.m,
-                's' => f.s = !f.s,
-                'x' => f.x = !f.x,
-                _ => f.u = !f.u,
-            }
-            self.mark();
+            self.toggle_flag(c);
         }
     }
 
@@ -2177,6 +2315,7 @@ impl State {
             }
             ui.add_space(6.0);
             let lib = kit::btn(ui, p, "folder", t("Mẫu có sẵn")).on_hover_text(t("Chèn một mẫu thông dụng"));
+            self.demo_open("library", &lib);
             let mut pick = None;
             egui::Popup::from_toggle_button_response(&lib).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(pop_frame(ui)).show(|ui| {
                 ui.set_width(380.0);
@@ -2193,17 +2332,13 @@ impl State {
                 });
             });
             if let Some(k) = pick {
-                let (_, pat, fl, sample) = LIBRARY[k];
-                self.set_pattern(pat, fl);
-                if self.text.trim().is_empty() {
-                    self.text = sample.to_string();
-                    self.mark();
-                }
+                self.use_library(k);
                 egui::Popup::close_all(ui.ctx());
             }
             self.saved_menu(ui, p);
             self.recent_menu(ui, p);
             let cheat = kit::btn(ui, p, "info", t("Tra cứu")).on_hover_text(t("Bảng cú pháp: bấm một mục để chèn vào mẫu"));
+            self.demo_open("cheat", &cheat);
             let mut ins = None;
             egui::Popup::from_toggle_button_response(&cheat).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(pop_frame(ui)).show(|ui| {
                 ui.set_width(440.0);
@@ -2281,6 +2416,7 @@ impl State {
         let n = self.saved.patterns.len();
         let label = if n == 0 { t("Đã lưu").to_string() } else { tf(format!("Đã lưu ({})", n)) };
         let b = kit::btn(ui, p, "star", &label).on_hover_text(t("Mẫu bạn đã lưu"));
+        self.demo_open("saved", &b);
         let mut load = None;
         let mut del = None;
         let mut undel = false;
@@ -2299,12 +2435,14 @@ impl State {
                     }
                 });
                 ui.add_enabled_ui(can, |ui| {
-                    if ui.add_sized([90.0, 30.0], kit::primary(t("Lưu"), p)).clicked() {
+                    let name = if self.save_name.trim().is_empty() { default_name(&self.pattern) } else { self.save_name.trim().to_string() }.to_lowercase();
+                    let over = self.saved.patterns.iter().any(|x| x.name.to_lowercase() == name);
+                    if ui.add_sized([90.0, 30.0], kit::primary(if over { t("Ghi đè") } else { t("Lưu") }, p)).clicked() {
                         save = true;
                     }
                 });
             });
-            ui.label(RichText::new(t("Lưu cả cờ, chuỗi thay thế và các ca kiểm thử; trùng tên thì ghi đè.")).size(11.5).color(p.fg3));
+            ui.label(RichText::new(t("Lưu cả cờ, chuỗi thay thế, ca kiểm thử và văn bản thử (20 KB đầu); trùng tên thì ghi đè.")).size(11.5).color(p.fg3));
             ui.add_space(6.0);
             if let Some((_, g)) = &self.saved_gone {
                 ui.horizontal(|ui| {
@@ -2323,7 +2461,7 @@ impl State {
             egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
                 for (k, sp) in self.saved.patterns.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        let w = ui.available_width() - 30.0;
+                        let w = ui.available_width() - 24.0 - ui.spacing().item_spacing.x;
                         let r = ui.allocate_ui(Vec2::new(w, 42.0), |ui| lib_row(ui, p, &sp.name, &sp.pattern, &sp.flags)).inner;
                         if r.clicked() {
                             load = Some(k);
@@ -2336,7 +2474,7 @@ impl State {
             });
         });
         if save {
-            let sp = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone(), tests: self.cases.clone(), tests_whole: self.cases_whole };
+            let sp = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone(), tests: self.cases.clone(), tests_whole: self.cases_whole, text: sample_of(&self.text) };
             let replaced = upsert(&mut self.saved.patterns, sp);
             self.save_name.clear();
             store_saved(&self.saved);
@@ -2345,6 +2483,12 @@ impl State {
         if let Some(k) = load {
             let sp = self.saved.patterns[k].clone();
             self.set_pattern(&sp.pattern, &sp.flags);
+            // Saving again after an edit updates the same entry.
+            self.save_name = sp.name;
+            // Like the library: a text being worked on is never replaced.
+            if self.text.trim().is_empty() && !sp.text.is_empty() {
+                self.text = sp.text;
+            }
             if !sp.tpl.is_empty() {
                 self.tpl = sp.tpl;
             }
@@ -2396,6 +2540,7 @@ impl State {
         let has = !self.saved.recent.is_empty();
         let b = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "history", ""));
         let b = b.on_hover_text(t("Mẫu dùng gần đây")).on_disabled_hover_text(t("Chưa có mẫu gần đây: mẫu hợp lệ được ghi lại khi bạn rời ô nhập mẫu"));
+        self.demo_open("recent", &b);
         let mut load = None;
         let mut del = None;
         egui::Popup::from_toggle_button_response(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).frame(pop_frame(ui)).show(|ui| {
@@ -2405,7 +2550,7 @@ impl State {
             let font = egui::FontId::monospace(12.0);
             for (k, sp) in self.saved.recent.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    let w = ui.available_width() - 30.0;
+                    let w = ui.available_width() - 24.0 - ui.spacing().item_spacing.x;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
                     let (h, _) = kit::anim(ui, &resp);
                     if h > 0.0 {
@@ -2471,7 +2616,7 @@ impl State {
                     .align(egui::Align2::LEFT_CENTER)
                     .id(wid("tbre-pat"))
                     .font(egui::FontId::monospace(14.0))
-                    .frame(egui::Frame::NONE)
+                    .frame(field_frame())
                     .min_size(Vec2::new(0.0, FIELD_H))
                     .desired_width(w)
                     .hint_text(t("Biểu thức chính quy, ví dụ (\\w+)@(\\w+)\\.com"))
@@ -2524,7 +2669,7 @@ impl State {
                     .align(egui::Align2::LEFT_CENTER)
                     .id(wid("tbre-tpl"))
                     .font(egui::FontId::monospace(14.0))
-                    .frame(egui::Frame::NONE)
+                    .frame(field_frame())
                     .min_size(Vec2::new(0.0, FIELD_H))
                     .desired_width(w)
                     .hint_text(t("Chuỗi thay thế: $1, ${tên}, $0 (cả kết quả), $$ (dấu $)"))
@@ -2536,10 +2681,16 @@ impl State {
             });
         });
         if let Some(f) = self.found() {
-            for w in template_warnings(&self.tpl, f.names.len(), &f.names) {
+            // A line or two at most: a template with many wrong references must not push the
+            // panels down; hovering lists them all.
+            let ws = template_warnings(&self.tpl, f.names.len(), &f.names);
+            let show = if low(ui) { 1 } else { 2 };
+            let col = hue(p, 0x9a6700, 0xe3b341);
+            for (i, w) in ws.iter().take(show).enumerate() {
                 ui.horizontal(|ui| {
-                    crate::icons::show(ui, "alert", 14.0, hue(p, 0x9a6700, 0xe3b341));
-                    ui.label(RichText::new(w).size(12.0).color(hue(p, 0x9a6700, 0xe3b341)));
+                    crate::icons::show(ui, "alert", 14.0, col);
+                    let more = if i + 1 == show && ws.len() > show { format!(" · {}", tf(format!("và {} cảnh báo nữa", ws.len() - show))) } else { String::new() };
+                    ui.label(RichText::new(format!("{}{}", w, more)).size(12.0).color(col)).on_hover_text(ws.join("\n"));
                 });
             }
         }
@@ -2591,39 +2742,62 @@ impl State {
     fn status_line(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if self.busy() {
+            if self.stopped {
+                crate::icons::show(ui, "info", 14.0, p.fg3);
+                ui.label(RichText::new(t("Đã dừng tìm.")).size(12.5).color(p.fg2));
+                if ui.link(RichText::new(t("Chạy lại")).size(12.5)).clicked() {
+                    self.mark();
+                }
+                return;
+            }
+            self.status_text(ui, p);
+            // After the text, so nothing moves when it comes and goes.
+            let secs = ui.input(|i| i.time) - self.started;
+            if self.busy() && self.in_flight.load(Ordering::SeqCst) && secs > SLOW_AFTER {
                 ui.add(egui::Spinner::new().size(12.0).color(p.accent));
-                ui.label(RichText::new(t("Đang tìm…")).size(12.0).color(p.fg3));
+                ui.label(RichText::new(format!("{} {:.0} s", t("Đang tìm…"), secs)).size(12.0).color(p.fg3));
+                if ui.link(RichText::new(t("Dừng tìm")).size(12.5)).on_hover_text(t("Bỏ lần tìm này; sửa mẫu hoặc văn bản sẽ tìm lại")).clicked() {
+                    self.stop_search();
+                }
             }
-            if let Some(e) = self.error() {
-                crate::icons::show(ui, "alert", 14.0, kit::RED);
-                let pos = if e.span.is_some() { tf(format!("Lỗi ở dòng {}, cột {}: ", e.line, e.col)) } else { t("Lỗi: ").to_string() };
-                ui.label(RichText::new(format!("{}{}", pos, e.msg)).size(12.5).color(kit::RED));
-                return;
-            }
-            if self.pattern.is_empty() {
-                ui.label(RichText::new(t("Nhập mẫu để bắt đầu.")).size(12.0).color(p.fg3));
-                return;
-            }
-            let Some(d) = &self.done else { return };
-            let Ok(f) = &d.res else { return };
-            let ok = if f.total > 0 { kit::GREEN } else { p.fg3 };
-            crate::icons::show(ui, if f.total > 0 { "ok" } else { "info" }, 14.0, ok);
-            let count = if f.capped { tf(format!("Tìm thấy ≥ {} kết quả", f.total)) } else { tf(format!("Tìm thấy {} kết quả", f.total)) };
-            ui.label(RichText::new(count).size(12.5).color(p.fg));
-            let mut extra = vec![tf(format!("nhóm bắt: {}", f.names.len()))];
-            if f.total > f.hits.len() {
-                extra.push(tf(format!("hiển thị {} đầu tiên", f.hits.len())));
-            }
-            if let Some(rep) = &f.replaced {
-                extra.push(tf(format!("số chỗ thay: {}", rep.2)));
-            }
-            if let Some(pc) = &f.pieces {
-                extra.push(tf(format!("số phần: {}", pc.1)));
-            }
-            extra.push(format!("{:.1} ms", d.ms));
-            ui.label(RichText::new(format!("· {}", extra.join(" · "))).size(12.0).color(p.fg3));
         });
+    }
+
+    /// The status line's text: the error, or what was found.
+    fn status_text(&self, ui: &mut egui::Ui, p: &Palette) {
+        if let Some(e) = self.error() {
+            crate::icons::show(ui, "alert", 14.0, kit::RED);
+            let pos = if e.span.is_some() { tf(format!("Lỗi ở dòng {}, cột {}: ", e.line, e.col)) } else { t("Lỗi: ").to_string() };
+            let r = ui.add(egui::Label::new(RichText::new(format!("{}{}", pos, e.msg)).size(12.5).color(kit::RED)).sense(Sense::click()));
+            if let Some((a, b)) = e.span {
+                if r.on_hover_text(t("Bấm để tới chỗ lỗi trong mẫu")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.select_in_pattern(ui.ctx(), a, b);
+                }
+            }
+            return;
+        }
+        if self.pattern.is_empty() {
+            ui.label(RichText::new(t("Nhập mẫu để bắt đầu.")).size(12.0).color(p.fg3));
+            return;
+        }
+        let Some(d) = &self.done else { return };
+        let Ok(f) = &d.res else { return };
+        let ok = if f.total > 0 { kit::GREEN } else { p.fg3 };
+        crate::icons::show(ui, if f.total > 0 { "ok" } else { "info" }, 14.0, ok);
+        let count = if f.capped { tf(format!("Tìm thấy ≥ {} kết quả", f.total)) } else { tf(format!("Tìm thấy {} kết quả", f.total)) };
+        ui.label(RichText::new(count).size(12.5).color(p.fg));
+        let mut extra = vec![tf(format!("nhóm bắt: {}", f.names.len()))];
+        if f.total > f.hits.len() {
+            extra.push(tf(format!("hiển thị {} đầu tiên", f.hits.len())));
+        }
+        if let Some(rep) = &f.replaced {
+            extra.push(tf(format!("số chỗ thay: {}", rep.2)));
+        }
+        if let Some(pc) = &f.pieces {
+            extra.push(tf(format!("số phần: {}", pc.1)));
+        }
+        extra.push(format!("{:.1} ms", d.ms));
+        ui.label(RichText::new(format!("· {}", extra.join(" · "))).size(12.0).color(p.fg3));
     }
 
     fn body(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2701,7 +2875,7 @@ impl State {
                 self.counts = (self.gen, self.text.chars().count(), self.text.lines().count().max(1));
             }
             let (n, lines) = (self.counts.1, self.counts.2);
-            let info = tf(format!("{} ký tự · {} dòng", n, lines));
+            let info = if n == 0 { String::new() } else { tf(format!("{} ký tự · {} dòng", n, lines)) };
             let mut clear = false;
             let mut copy = false;
             let mut undo = false;
@@ -2714,13 +2888,13 @@ impl State {
             let text_sel = text_sel.filter(|(a, b)| a < b && *b <= n);
             let mut esc = false;
             Self::panel_head(ui, p, t("Văn bản thử"), &info, |ui| {
-                if kit::icon_btn(ui, p, "trash", t("Xoá văn bản (có thể hoàn tác)")).clicked() {
+                if ui.add_enabled(n > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "trash", t("Xoá văn bản (có thể hoàn tác)"))).clicked() {
                     clear = true;
                 }
                 if can_undo && kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại văn bản trước đó")).clicked() {
                     undo = true;
                 }
-                if kit::icon_btn(ui, p, "copy", t("Sao chép văn bản")).clicked() {
+                if ui.add_enabled(n > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", t("Sao chép văn bản"))).clicked() {
                     copy = true;
                 }
                 let r = ui.add_enabled_ui(text_sel.is_some(), |ui| kit::icon_btn(ui, p, "regex", t("Chèn đoạn đang bôi đen vào mẫu, các ký tự đặc biệt đã được thoát")));
@@ -2773,12 +2947,12 @@ impl State {
             let id = wid("tbre-text");
             // Programmatic selection: put the text cursor over the chosen match.
             let sel_hit = self.sel.and_then(|k| self.found().and_then(|f| f.hits.get(k)).cloned());
-            if self.reveal_text {
-                if let Some(h) = &sel_hit {
-                    let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-                    st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(h.cs), CCursor::new(h.ce))));
-                    egui::TextEdit::store_state(ui.ctx(), id, st);
-                }
+            let by_sel = std::mem::take(&mut self.reveal_text);
+            let goto = self.reveal_span.take().or_else(|| sel_hit.filter(|_| by_sel).map(|h| (h.cs, h.ce)));
+            if let Some((a, b)) = goto {
+                let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                egui::TextEdit::store_state(ui.ctx(), id, st);
             }
             // Results for an older text still colour it (`text_job` skips spans that no longer
             // fit), so typing does not make the colours blink while the worker catches up.
@@ -2807,7 +2981,6 @@ impl State {
             };
             let mut clicked_at = None;
             let mut changed = false;
-            let reveal = std::mem::take(&mut self.reveal_text);
             egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(6).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("tbre-text-scroll").auto_shrink(false).show(ui, |ui| {
                     let out = egui::TextEdit::multiline(&mut self.text)
@@ -2837,17 +3010,16 @@ impl State {
                         let r = out.galley.pos_from_cursor(CCursor::new(h.cs)).translate(out.galley_pos.to_vec2());
                         ui.painter().vline(r.left(), r.y_range(), Stroke::new(2.0, p.accent.gamma_multiply(0.8)));
                     }
-                    if reveal {
-                        if let Some(h) = &sel_hit {
-                            let r = out.galley.pos_from_cursor(CCursor::new(h.cs)).translate(out.galley_pos.to_vec2());
-                            ui.scroll_to_rect(r.expand(20.0), Some(egui::Align::Center));
-                        }
+                    if let Some((a, _)) = goto {
+                        let r = out.galley.pos_from_cursor(CCursor::new(a)).translate(out.galley_pos.to_vec2());
+                        ui.scroll_to_rect(r.expand(20.0), Some(egui::Align::Center));
                     }
                 });
             });
             self.text_gal = cache;
             // A click in the text selects the match under it.
-            let clicked = clicked_at.and_then(|c| hits.iter().position(|h| h.cs <= c && c <= h.ce));
+            // Between two matches that touch, the one after the cursor.
+            let clicked = clicked_at.and_then(|c| hits.iter().position(|h| h.cs <= c && c < h.ce).or_else(|| hits.iter().position(|h| h.cs <= c && c <= h.ce)));
             if changed {
                 self.mark();
             } else if let Some(k) = clicked {
@@ -2873,7 +3045,7 @@ impl State {
         let mut copy = false;
         let mut apply = false;
         // Only results of the current text can replace it.
-        let current = !self.busy();
+        let current = self.fresh();
         let cut = rep.as_ref().is_some_and(|r| r.3);
         let mut list = self.list_out;
         let title = if list { t("Danh sách") } else { t("Kết quả thay thế") };
@@ -2980,21 +3152,41 @@ impl State {
             ui.ctx().copy_text(s);
             copied(ui.ctx(), v.len(), pc.1);
         }
-        let row_h = 22.0;
+        // Painted rows of an exact height: as `ui.horizontal` rows they came out higher than
+        // `show_rows` was told, and the last pieces of a long list could not be scrolled to.
+        let row_h = 24.0;
+        let num_w = mono_w(ui, &"0".repeat(v.len().saturating_sub(1).to_string().len().max(2)), MONO);
         egui::ScrollArea::vertical().id_salt("tbre-split-scroll").auto_shrink(false).show_rows(ui, row_h, v.len(), |ui, range| {
             for k in range {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(row_h);
-                    ui.add_sized([40.0, row_h], egui::Label::new(RichText::new(format!("{}", k)).font(mono()).color(p.fg3)));
-                    let s = &v[k];
-                    if s.is_empty() {
-                        ui.label(RichText::new(t("(rỗng)")).italics().color(p.fg3));
-                    } else {
-                        let shown = one_line(s, 400);
-                        let w = ui.available_width() - 4.0;
-                        ui.label(RichText::new(elide_mono(ui, &shown, w, MONO)).font(mono()).background_color(p.bg2)).on_hover_text(s.chars().take(1200).collect::<String>());
+                let s = &v[k];
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                let (hv, _) = kit::anim(ui, &resp);
+                let painter = ui.painter_at(rect);
+                if hv > 0.0 {
+                    painter.rect_filled(rect, 5.0, p.bg2.gamma_multiply(hv));
+                }
+                let cy = rect.center().y;
+                painter.text(egui::pos2(rect.left() + 6.0 + num_w, cy), egui::Align2::RIGHT_CENTER, k.to_string(), mono(), p.fg3);
+                let x = rect.left() + 6.0 + num_w + 14.0;
+                if s.is_empty() {
+                    painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, t("(rỗng)"), egui::FontId::proportional(12.5), p.fg3);
+                } else {
+                    let shown = elide_mono(ui, &one_line(s, 400), rect.right() - x - 6.0, MONO);
+                    // The tint shows the spaces at both ends.
+                    let g = ui.fonts_mut(|f| f.layout_no_wrap(shown, mono(), p.fg));
+                    let r = egui::Rect::from_min_size(egui::pos2(x, cy - g.size().y / 2.0), g.size());
+                    painter.rect_filled(r.expand2(Vec2::new(2.0, 1.0)), 3.0, p.bg3);
+                    painter.galley(r.min, g, p.fg);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(t("Sao chép giá trị")).clicked() {
+                        ui.ctx().copy_text(s.clone());
+                        ui.close();
                     }
                 });
+                if !s.is_empty() {
+                    resp.on_hover_text(RichText::new(s.chars().take(1200).collect::<String>()).font(mono()));
+                }
             }
         });
     }
@@ -3057,9 +3249,27 @@ impl State {
         });
     }
 
+    /// No pattern yet: common patterns to try with one click, with their sample text.
+    fn quick_start(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.label(RichText::new(t("Bắt đầu nhanh")).family(crate::theme::semibold()));
+        ui.add(egui::Label::new(RichText::new(t("Gõ mẫu vào ô trên cùng, hoặc chọn một mẫu thông dụng để thử.")).size(12.0).color(p.fg3)).wrap());
+        let mut pick = None;
+        egui::ScrollArea::vertical().id_salt("tbre-quick").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (k, (name, pat, fl, _)) in LIBRARY.iter().enumerate() {
+                if lib_row(ui, p, t(name), pat, fl).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    pick = Some(k);
+                }
+            }
+        });
+        if let Some(k) = pick {
+            self.use_library(k);
+        }
+    }
+
     fn match_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if self.pattern.is_empty() {
-            nothing(ui, p, "regex", t("Chưa có mẫu."), "");
+            self.quick_start(ui, p);
             return;
         }
         if self.error().is_some() {
@@ -3069,11 +3279,35 @@ impl State {
         let reveal_list = std::mem::take(&mut self.reveal_list);
         let cur_sel = self.sel;
         let Some(f) = self.found() else {
-            kit::skeleton(ui, p, 4);
+            if self.stopped {
+                nothing(ui, p, "info", t("Đã dừng tìm."), "");
+            } else {
+                kit::skeleton(ui, p, 4);
+            }
             return;
         };
         if f.hits.is_empty() {
-            nothing(ui, p, "search", t("Không có kết quả nào khớp."), "");
+            if self.text.is_empty() {
+                nothing(ui, p, "text", t("Chưa có văn bản thử."), t("Dán hoặc gõ văn bản để xem mẫu khớp ở đâu."));
+                return;
+            }
+            // Often only a flag is missing: say which, with a button that turns it on.
+            let hints = if self.fresh() { f.hints.clone() } else { Vec::new() };
+            nothing(ui, p, "search", t("Không có kết quả nào khớp."), if hints.is_empty() { "" } else { t("Sẽ có kết quả nếu bật thêm cờ:") });
+            let mut on = None;
+            if !hints.is_empty() {
+                ui.add_space(4.0);
+                kit::centered_row(ui, |ui| {
+                    for c in &hints {
+                        if kit::btn(ui, p, "", &tf(format!("Bật cờ {}", c))).clicked() {
+                            on = Some(*c);
+                        }
+                    }
+                });
+            }
+            if let Some(c) = on {
+                self.toggle_flag(c);
+            }
             return;
         }
         let text = &self.text;
@@ -3134,8 +3368,10 @@ impl State {
                         Some(n) => format!("{} {}", g + 1, n),
                         None => format!("{}", g + 1),
                     };
-                    let faint = if seen[g] < hits.len() { p.fg2 } else { p.fg3 };
-                    let resp = chip(ui, &label, crate::theme::readable(col, p.bg, p.fg, 3.0), &format!("{}/{}", seen[g], hits.len()), faint, group_bg(p, g));
+                    // Both texts are read on the tinted chip, not on the panel behind it.
+                    let bg = kit::mix(p.bg, col, if p.dark { 0.40 } else { 0.24 });
+                    let faint = crate::theme::readable(p.fg2, bg, p.fg, 4.5);
+                    let resp = chip(ui, &label, crate::theme::readable(col, bg, p.fg, 4.5), &format!("{}/{}", seen[g], hits.len()), faint, group_bg(p, g));
                     let name = names[g].as_deref().map_or(String::new(), |n| format!(" “{}”", n));
                     let tip = tf(format!("Nhóm #{}{}: có giá trị ở {} / {} kết quả đang liệt kê. Bấm để chọn nhóm trong mẫu.", g + 1, name, seen[g], hits.len()));
                     if resp.on_hover_text(tip).clicked() {
@@ -3221,9 +3457,11 @@ impl State {
                 let sw = if span_s.is_empty() { 0.0 } else { painter.text(egui::pos2(rect.right() - 6.0, cy), egui::Align2::RIGHT_CENTER, &span_s, small.clone(), p.fg3).width() + 12.0 };
                 let room = rect.right() - 6.0 - sw - value_x;
                 let shown = if val.is_empty() && span.is_some() { t("(chuỗi rỗng)").to_string() } else { one_line(&val, 300) };
-                let shown = kit::elide_with(&shown, room, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(), p.fg).size().x));
+                // "(empty)" and "(took no part)" are notes, not text that was matched: not in monospace.
+                let vfont = if span.is_none() || val.is_empty() { egui::FontId::proportional(12.5) } else { mono() };
+                let shown = kit::elide_with(&shown, room, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), vfont.clone(), p.fg).size().x));
                 let vc = if val.is_empty() { p.fg3 } else { col };
-                painter.text(egui::pos2(value_x, cy), egui::Align2::LEFT_CENTER, shown, mono(), vc);
+                painter.text(egui::pos2(value_x, cy), egui::Align2::LEFT_CENTER, shown, vfont, vc);
                 // The whole value (the row may cut it) and where it is.
                 let resp = resp.on_hover_ui(|ui| {
                     ui.set_max_width(460.0);
@@ -3293,7 +3531,13 @@ impl State {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             kit::seg(ui, p, &mut whole, &[(false, t("Chứa mẫu")), (true, t("Khớp cả dòng"))]);
-            kit::seg(ui, p, &mut show, &[(LineShow::All, t("Tất cả")), (LineShow::Match, "✓"), (LineShow::NoMatch, "✗")]);
+            // The filter says how many lines each choice has.
+            let (hit, n) = match &lines {
+                Some(Ok((_, _, hit, n))) => (*hit, *n),
+                _ => (0, 0),
+            };
+            let (la, lm, ln) = (format!("{} ({})", t("Tất cả"), n), format!("{} ({})", t("Khớp"), hit), format!("{} ({})", t("Không khớp"), n.saturating_sub(hit)));
+            kit::seg(ui, p, &mut show, &[(LineShow::All, la.as_str()), (LineShow::Match, lm.as_str()), (LineShow::NoMatch, ln.as_str())]);
             if matches!(lines, Some(Ok(_))) {
                 let b = kit::icon_btn(ui, p, "copy", t("Sao chép"));
                 egui::Popup::menu(&b).show(|ui| {
@@ -3319,6 +3563,10 @@ impl State {
                 return;
             }
             None => {
+                if self.stopped {
+                    nothing(ui, p, "info", t("Đã dừng tìm."), "");
+                    return;
+                }
                 // Results made before this tab was opened carry no lines: ask again, never spin.
                 if !self.busy() {
                     self.mark();
@@ -3327,7 +3575,7 @@ impl State {
                 return;
             }
         };
-        if was_whole != whole && !self.busy() {
+        if was_whole != whole && !self.busy() && !self.stopped {
             self.mark();
         }
         let text = &self.text;
@@ -3342,11 +3590,10 @@ impl State {
                 kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", s.len())));
             }
         }
-        let mut info = tf(format!("{} / {} dòng khớp", hit, n));
         if n > v.len() {
-            info.push_str(&tf(format!(" · hiển thị {} dòng đầu", v.len())));
+            let info = format!("{}{}", tf(format!("{} / {} dòng khớp", hit, n)), tf(format!(" · hiển thị {} dòng đầu", v.len())));
+            ui.label(RichText::new(info).size(12.0).color(p.fg3));
         }
-        ui.label(RichText::new(info).size(12.0).color(p.fg3));
         let rows: Vec<usize> = (0..v.len())
             .filter(|&i| match show {
                 LineShow::All => true,
@@ -3360,27 +3607,57 @@ impl State {
         }
         let row_h = 22.0;
         let digits = n.to_string().len().max(2) as f32;
+        let mut pick = None;
         egui::ScrollArea::vertical().id_salt("tbre-lines").auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
             for i in range {
                 let (a, b, ok) = v[rows[i]];
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                let (hv, _) = kit::anim(ui, &resp);
                 let painter = ui.painter_at(rect);
                 let cy = rect.center().y;
                 let col = if ok { kit::GREEN } else { p.fg3 };
                 if ok {
                     painter.rect_filled(rect, 4.0, kit::GREEN.gamma_multiply(if p.dark { 0.12 } else { 0.08 }));
                 }
-                painter.text(egui::pos2(rect.left() + 6.0, cy), egui::Align2::LEFT_CENTER, if ok { "✓" } else { "✗" }, egui::FontId::proportional(12.5), col);
+                if hv > 0.0 {
+                    painter.rect_filled(rect, 4.0, p.bg3.gamma_multiply(hv * 0.6));
+                }
+                crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 11.0, cy), Vec2::splat(13.0)), if ok { "check" } else { "x" }, 13.0, col);
                 let num_x = rect.left() + 22.0;
                 painter.text(egui::pos2(num_x + digits * 8.0, cy), egui::Align2::RIGHT_CENTER, (rows[i] + 1).to_string(), egui::FontId::monospace(11.5), p.fg3);
                 let x = num_x + digits * 8.0 + 10.0;
                 let line = text.get(a..b).unwrap_or("");
                 let shown: String = line.chars().take(400).collect();
                 let shown = if shown.is_empty() { t("(dòng trống)").to_string() } else { shown };
-                let shown = kit::elide_with(&shown, rect.right() - x - 4.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(), p.fg).size().x));
-                painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, shown, mono(), if ok { p.fg } else { p.fg2 });
+                let vfont = if line.is_empty() { egui::FontId::proportional(12.5) } else { mono() };
+                let fit = kit::elide_with(&shown, rect.right() - x - 4.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), vfont.clone(), p.fg).size().x));
+                let cut = fit != shown || line.len() > shown.len();
+                painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, fit, vfont, if line.is_empty() { p.fg3 } else if ok { p.fg } else { p.fg2 });
+                let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if cut && !line.is_empty() {
+                    resp = resp.on_hover_text(RichText::new(line.chars().take(1200).collect::<String>()).font(mono()));
+                }
+                if resp.clicked() {
+                    pick = Some((a, b));
+                }
             }
         });
+        // A click shows the line in the test text: its first match, or all of it.
+        if let Some((a, b)) = pick {
+            let first = self.found().and_then(|f| {
+                let k = f.hits.partition_point(|h| h.start < a);
+                f.hits.get(k).filter(|h| h.start <= b).map(|_| k)
+            });
+            match first {
+                Some(k) => self.select(k),
+                None => {
+                    let c = char_at(&self.text, 0, 0, a);
+                    self.sel = None;
+                    self.reveal_span = Some((c, char_at(&self.text, a, c, b)));
+                }
+            }
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Unit tests: rows of input → should match (yes / no), each marked pass or fail against the
@@ -3400,7 +3677,9 @@ impl State {
             _ => {}
         }
         let running = self.case_job.is_some();
-        if self.case_res.as_ref().is_none_or(|r| r.0 != key) && self.case_job.as_ref().is_none_or(|j| j.0 != key) {
+        // One run at a time: its end asks for a repaint, which starts the newest (a thread per key
+        // typed piled up with a slow pattern).
+        if self.case_res.as_ref().is_none_or(|r| r.0 != key) && self.case_job.is_none() {
             let (tx, rx) = mpsc::channel();
             let (pat, flags, whole, cases, ctx) = (self.pattern.clone(), self.flags, self.cases_whole, self.cases.clone(), ui.ctx().clone());
             std::thread::spawn(move || {
@@ -3477,8 +3756,9 @@ impl State {
         let results = match res {
             Ok(v) => v,
             Err(msg) => {
+                // The tests stay in view and editable, without a verdict.
                 ui.label(RichText::new(tf(format!("Không dựng được mẫu: {}", msg))).color(kit::RED));
-                return;
+                Vec::new()
             }
         };
         if self.cases.is_empty() {
@@ -3486,14 +3766,17 @@ impl State {
             return;
         }
         let pass = self.cases.iter().zip(&results).filter(|(c, m)| c.expect == **m).count();
-        let total = self.cases.len();
+        // Only tests that have run count: a new one must not flash red until its result is in.
+        let total = self.cases.len().min(results.len());
         ui.horizontal(|ui| {
+            if total > 0 {
+                let ok = pass == total;
+                crate::icons::show(ui, if ok { "ok" } else { "alert" }, 14.0, if ok { kit::GREEN } else { kit::RED });
+                ui.label(RichText::new(tf(format!("{} / {} ca đạt", pass, total))).size(12.5).color(if ok { kit::GREEN } else { kit::RED }));
+            }
             if stale || running {
                 ui.add(egui::Spinner::new().size(13.0).color(p.accent));
             }
-            let ok = pass == total;
-            crate::icons::show(ui, if ok { "ok" } else { "alert" }, 14.0, if ok { kit::GREEN } else { kit::RED });
-            ui.label(RichText::new(tf(format!("{} / {} ca đạt", pass, total))).size(12.5).color(if ok { kit::GREEN } else { kit::RED }));
         });
         ui.add_space(2.0);
         let mut del = None;
@@ -3505,19 +3788,25 @@ impl State {
         egui::ScrollArea::vertical().id_salt("tbre-cases").auto_shrink(false).show(ui, |ui| {
             for (k, c) in self.cases.iter_mut().enumerate() {
                 let got = results.get(k).copied();
-                let ok = got == Some(c.expect);
+                let ok = got.is_none_or(|g| g == c.expect);
                 // An id per row: the switches of all rows had the same one.
                 let row = egui::UiBuilder::new().id_salt(("tbre-case-row", k)).layout(egui::Layout::left_to_right(egui::Align::Center)).max_rect(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 30.0)));
                 ui.scope_builder(row, |ui| {
                     ui.set_min_height(30.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let (icon, col) = if ok { ("✓", kit::GREEN) } else { ("✗", kit::RED) };
+                    let (icon, col) = match got {
+                        None => ("minus", p.fg3),
+                        Some(_) if ok => ("check", kit::GREEN),
+                        Some(_) => ("x", kit::RED),
+                    };
                     let tip = match got {
                         Some(true) => t("Hiện tại: khớp"),
                         Some(false) => t("Hiện tại: không khớp"),
-                        None => "",
+                        None => t("Chưa có kết quả"),
                     };
-                    ui.add_sized([16.0, 30.0], egui::Label::new(RichText::new(icon).size(14.0).color(col))).on_hover_text(tip);
+                    let (ir, resp) = ui.allocate_exact_size(Vec2::new(16.0, 30.0), Sense::hover());
+                    crate::icons::paint(ui, ir, icon, 15.0, col);
+                    resp.on_hover_text(tip);
                     // Around it: its own frame (14), the switch, the × (30) and the two gaps.
                     let w = (ui.available_width() - 14.0 - seg_w - 30.0 - 12.0).floor().max(40.0);
                     egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, if ok { crate::theme::border2(p) } else { kit::RED.gamma_multiply(0.6) })).corner_radius(6).inner_margin(egui::Margin::symmetric(6, 0)).show(ui, |ui| {
@@ -3597,17 +3886,19 @@ impl State {
                             _ => None,
                         };
                         let room = ui.available_width();
-                        let (vtext, vcol) = match val {
-                            Some(Some((a, b))) => (format!("= “{}”", one_line(self.text.get(a..b).unwrap_or(""), 120)), p.fg),
-                            Some(None) => (t("(không tham gia)").to_string(), p.fg3),
-                            None => (String::new(), p.fg3),
+                        let (vtext, vcol, vfont) = match val {
+                            Some(Some((a, b))) => (format!("= “{}”", one_line(self.text.get(a..b).unwrap_or(""), 120)), p.fg, mono()),
+                            Some(None) => (t("(không tham gia)").to_string(), p.fg3, egui::FontId::proportional(12.0)),
+                            None => (String::new(), p.fg3, mono()),
                         };
-                        let src_w = if vtext.is_empty() { room } else { room * 0.55 };
-                        let shown = kit::elide_with(&src, src_w - 8.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), mono(), p.fg).size().x));
+                        let measure = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), vfont.clone(), p.fg).size().x);
+                        // The value gets the room it needs, up to 45% of the row; the source the rest.
+                        let vw = if vtext.is_empty() { 0.0 } else { (measure(&vtext) + 1.0).min(room * 0.45) };
+                        let vtext = kit::elide_with(&vtext, vw, measure);
+                        let shown = elide_mono(ui, &src, (room - vw - 14.0).max(20.0), MONO);
                         ui.label(RichText::new(shown).font(mono()).color(p.fg2)).on_hover_text(src.clone());
                         if !vtext.is_empty() {
-                            let w = ui.available_width() - 4.0;
-                            ui.label(RichText::new(elide_mono(ui, &vtext, w, MONO)).font(mono()).color(vcol));
+                            ui.label(RichText::new(vtext).font(vfont.clone()).color(vcol));
                         }
                     })
                     .response;
@@ -4136,6 +4427,39 @@ mod tests {
     }
 
     #[test]
+    fn inline_flags_end_with_their_group() {
+        let dots = |pat: &str, f: Flags| explain(pat, f).into_iter().filter(|t| t.kind == Tk::Dot).map(|t| t.desc.contains("kể cả xuống dòng")).collect::<Vec<_>>();
+        assert_eq!(dots("(?s:.).", Flags::default()), vec![true, false]);
+        assert_eq!(dots("(.(?s).).", Flags::default()), vec![false, true, false]);
+        assert_eq!(dots("(?-s:.).", Flags { s: true, ..Default::default() }), vec![false, true]);
+        // After (?x:…) a space is a character again.
+        assert_eq!(kinds("(?x:a b)c d", Flags::default()).iter().map(|k| k.0).collect::<Vec<_>>(), vec![Tk::Open, Tk::Literal, Tk::Space, Tk::Literal, Tk::Close, Tk::Literal]);
+        // (?U) sets the swap, it does not toggle the U of the toolbar.
+        let lazy = |pat: &str, u: bool| explain(pat, Flags { u, ..Default::default() }).iter().any(|t| t.kind == Tk::Quant && t.desc.contains("lười"));
+        assert!(lazy("(?U)a+", false) && lazy("(?U)a+", true) && !lazy("(?-U)a+", true));
+    }
+
+    #[test]
+    fn flags_that_would_help() {
+        let h = |pat: &str, text: &str| flag_hints(pat, Flags::default(), text, &|| false).unwrap();
+        assert_eq!(h("^b$", "a\nb"), vec!['m']);
+        assert_eq!(h("AB", "ab"), vec!['i']);
+        assert_eq!(h("a.b", "a\nb"), vec!['s']);
+        assert_eq!(h("a b", "ab"), vec!['x']);
+        assert!(h("zz+", "ab").is_empty());
+        assert!(flag_hints("AB", Flags::default(), "ab", &|| true).is_none());
+    }
+
+    #[test]
+    fn repeated_references_warn_once_and_samples_are_cut() {
+        assert_eq!(template_warnings("$9 $9 $9 $8", 1, &[None]).len(), 2);
+        assert_eq!(sample_of(" \n"), "");
+        assert_eq!(sample_of("abc"), "abc");
+        let long = sample_of(&format!("a{}", "ộ".repeat(MAX_SAMPLE)));
+        assert!(long.len() <= MAX_SAMPLE && long.len() > MAX_SAMPLE - 3);
+    }
+
+    #[test]
     fn tokens_cover_the_pattern_in_order() {
         for (pat, x) in [(LIBRARY[0].1, false), (r"(?x) a \# [ a-z ] # c", true), ("((a)|b)+?", false), ("[a-]\\-", false)] {
             let toks = explain(pat, Flags { x, ..Default::default() });
@@ -4242,7 +4566,7 @@ mod tests {
         assert!(!upsert(&mut list, SavedPat { name: "  ".into(), pattern: "a   b\nc".into(), ..Default::default() }));
         assert_eq!(list[0].name, "a b c");
         assert!(!upsert(&mut list, SavedPat { name: "Email".into(), pattern: "x".into(), ..Default::default() }));
-        assert!(upsert(&mut list, SavedPat { name: "email".into(), pattern: "y".into(), flags: "i".into(), tpl: "$1".into(), tests: vec![Case { input: "a".into(), expect: true }], tests_whole: true }));
+        assert!(upsert(&mut list, SavedPat { name: "email".into(), pattern: "y".into(), flags: "i".into(), tpl: "$1".into(), tests: vec![Case { input: "a".into(), expect: true }], tests_whole: true, text: String::new() }));
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].name.as_str(), list[0].pattern.as_str()), ("email", "y"));
         assert!(default_name(&"x".repeat(50)).ends_with('…'));
