@@ -172,6 +172,9 @@ struct Settings {
     split: Option<Tool>,
     #[serde(default = "half")]
     split_frac: f32,
+    /// The tool that left when split view was last closed: Ctrl+\ brings the same pair back.
+    #[serde(default, deserialize_with = "lenient::opt")]
+    split_last: Option<Tool>,
     /// Tools shown in their own window instead of the main one.
     #[serde(default, deserialize_with = "lenient::list")]
     popouts: Vec<Tool>,
@@ -354,8 +357,75 @@ fn sidebar_mode(saved: &str, width: f32) -> &'static str {
 /// Between two sidebar tools, and the height of the arrows row under a list that does not fit.
 const NAV_GAP: f32 = 2.0;
 const NAV_MORE: f32 = 20.0;
-/// Width of the settings popup's content.
-const SETTINGS_W: f32 = 330.0;
+/// Size of the settings popup's content (less in a short window) and the margin around it. The
+/// height is the same on every tab: the tabs stay under the pointer when switching.
+const SETTINGS_W: f32 = 384.0;
+const SETTINGS_H: f32 = 540.0;
+const SETTINGS_PAD: f32 = 12.0;
+
+/// The settings popup's content height in a window `window` points high: 8 points stay free above
+/// and below, the padding and border (1 px each side) included.
+fn settings_height(window: f32) -> f32 {
+    (window - 16.0 - 2.0 * SETTINGS_PAD - 2.0).clamp(160.0, SETTINGS_H)
+}
+
+/// The tabs of the settings popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    Look,
+    Display,
+    Sidebar,
+    Security,
+    Backup,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 5] = [SettingsTab::Look, SettingsTab::Display, SettingsTab::Sidebar, SettingsTab::Security, SettingsTab::Backup];
+    fn id(self) -> &'static str {
+        match self {
+            SettingsTab::Look => "look",
+            SettingsTab::Display => "display",
+            SettingsTab::Sidebar => "sidebar",
+            SettingsTab::Security => "security",
+            SettingsTab::Backup => "backup",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::Look => crate::i18n::t("Giao diện"),
+            SettingsTab::Display => crate::i18n::t("Hiển thị"),
+            SettingsTab::Sidebar => crate::i18n::t("Thanh bên"),
+            SettingsTab::Security => crate::i18n::t("Bảo mật"),
+            SettingsTab::Backup => crate::i18n::t("Sao lưu"),
+        }
+    }
+    fn by_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id() == id)
+    }
+}
+
+/// A theme's name in the app's language; the user's own themes keep theirs, marked ★.
+fn theme_name(t: &theme::Palette) -> String {
+    match t.id {
+        "white" => crate::i18n::t("Trắng").into(),
+        "paper" => crate::i18n::t("Giấy (ấm)").into(),
+        "mist" => crate::i18n::t("Sương (xanh nhạt)").into(),
+        "mint" => crate::i18n::t("Bạc hà").into(),
+        "rose" => crate::i18n::t("Hoa hồng").into(),
+        "dark" => crate::i18n::t("Tối").into(),
+        "midnight" => crate::i18n::t("Xanh đêm (navy)").into(),
+        "graphite" => crate::i18n::t("Than chì (đen)").into(),
+        id if id.starts_with(theme::CUSTOM_PREFIX) => format!("★ {}", t.label),
+        _ => t.label.into(),
+    }
+}
+
+/// The tool Ctrl+\ opens on the right of `left`: the one there last time, else the first of
+/// `others` (sidebar order), leaving out tools in their own window (`popped`).
+fn split_partner(left: Tool, last: Option<Tool>, others: &[Tool], popped: &[Tool]) -> Option<Tool> {
+    let fits = |t: &Tool| splittable(*t) && *t != left && !popped.contains(t);
+    last.filter(|t| fits(t)).or_else(|| others.iter().copied().find(|t| fits(t)))
+}
 /// The narrowest a split pane gets, when the window has room for two that wide.
 const SPLIT_MIN: f32 = 320.0;
 
@@ -368,6 +438,12 @@ fn nav_fit(n: usize, room: f32, row: f32) -> (usize, bool) {
     } else {
         (rows(room - NAV_GAP - NAV_MORE), true)
     }
+}
+
+/// Whether the `foot` buttons under the icon-over-label rail go two to a row: when, stacked, they
+/// leave too little of `room` for every tool.
+fn foot_paired(tools: usize, room: f32, row: f32, foot: usize) -> bool {
+    nav_fit(tools, room - foot as f32 * 36.0 - 6.0, row).1
 }
 
 /// The first tool to show so that tool `i` is among the `fit` on screen, moving as little as possible.
@@ -499,6 +575,16 @@ struct ArkeDock {
     popped: bool,
     last: Option<egui::Rect>,
     pending: Option<PathBuf>,
+    /// Hidden for now because a popup or dialog of DevSuite is over it (`cover`).
+    covered: bool,
+    /// Frames still to draw so an overlay's closing is noticed.
+    follow: u8,
+}
+
+/// The overlays of the shell and the tools on screen (this frame or the last): menus, popups,
+/// dialogs and windows, not tooltips and toasts.
+fn overlays(ctx: &egui::Context) -> Vec<egui::LayerId> {
+    ctx.memory(|m| m.areas().visible_layer_ids()).into_iter().filter(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground)).collect()
 }
 
 impl ArkeDock {
@@ -574,7 +660,7 @@ impl ArkeDock {
                 }
             }
         });
-        Self { exe, tx, phase, error, shown: false, popped: false, last: None, pending: None }
+        Self { exe, tx, phase, error, shown: false, popped: false, last: None, pending: None, covered: false, follow: 0 }
     }
 
     fn send(&self, action: &str, rect: Option<egui::Rect>, ppp: f32, path: Option<PathBuf>) {
@@ -594,6 +680,33 @@ impl ArkeDock {
             self.send("hide", None, 1.0, None);
             self.shown = false;
             self.last = None;
+            self.covered = false;
+        }
+    }
+
+    /// Arke's window is a native one: it lies over everything egui draws, so the command palette,
+    /// the settings popup and every dialog opened under it. It steps aside while one of them is
+    /// over its area. Called at the end of each frame.
+    fn cover(&mut self, ctx: &egui::Context) {
+        let Some(rect) = self.last.filter(|_| self.shown) else { return };
+        let over = overlays(ctx).into_iter().any(|l| egui::AreaState::load(ctx, l.id).is_some_and(|s| s.rect().intersects(rect)));
+        let before = self.covered;
+        if over && !self.covered && self.view() == ArkeView::Docked {
+            self.send("hide", None, 1.0, None);
+            self.covered = true;
+        } else if !over && self.covered {
+            // Placing it shows it again.
+            self.send("bounds", Some(rect), ctx.pixels_per_point(), None);
+            self.covered = false;
+        }
+        // An overlay that closes stays in egui's list for one more frame: two frames follow a
+        // change or input, then nothing is redrawn while the overlay just stays open.
+        if self.covered != before || (self.covered && ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving())) {
+            self.follow = 2;
+        }
+        if self.follow > 0 {
+            self.follow -= 1;
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
 
@@ -630,7 +743,8 @@ impl ArkeDock {
         // Drawn under Arke's window, so only seen while Arke is not docked.
         let mut start = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| match &view {
-            ArkeView::Docked => {}
+            // Hidden under a popup: its icon rather than an empty page.
+            ArkeView::Docked => icons::paint(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 40.0)), "arke", 40.0, p.fg3),
             ArkeView::Starting => kit::loading(ui, p, crate::i18n::t("Đang mở Arke…")),
             ArkeView::Missing => kit::empty_state(ui, p, "arke", RichText::new(crate::i18n::t("Chưa cài Arke")).size(16.0).family(theme::semibold()), crate::i18n::t("Hãy tải Arke ở tab Arke của bản WebView."), |_| {}),
             ArkeView::PoppedOut => kit::empty_state(ui, p, "external", RichText::new(crate::i18n::t("Arke đang ở cửa sổ riêng")).size(16.0).family(theme::semibold()), crate::i18n::t("Gắn lại để dùng Arke ngay trong DevSuite."), |ui| {
@@ -657,6 +771,7 @@ impl ArkeDock {
         if popout {
             self.send("release", None, ppp, None);
             self.shown = false;
+            self.covered = false;
             self.popped = true;
             return;
         }
@@ -671,9 +786,13 @@ impl ArkeDock {
         if (!self.shown && !self.popped) || start || path.is_some() {
             self.send("show", Some(rect), ppp, path);
             self.shown = true;
+            self.covered = false;
             self.last = Some(rect);
         } else if self.shown && self.last != Some(rect) {
-            self.send("bounds", Some(rect), ppp, None);
+            // While covered the new place is only kept: sending it would show Arke again.
+            if !self.covered {
+                self.send("bounds", Some(rect), ppp, None);
+            }
             self.last = Some(rect);
         }
         // No polling: the dock thread asks for a frame when the phase changes.
@@ -725,8 +844,17 @@ struct App {
     restart: bool,
     /// Settings → Backup: the list and its confirmation dialog.
     backups: secure::BackupPanel,
-    /// The palette asked for the settings popup: opened by the sidebar next frame.
+    /// A key or the palette asked for the settings popup: opened (or closed) by the sidebar.
     open_settings: bool,
+    /// The settings tab shown, kept while DevSuite runs.
+    settings_tab: SettingsTab,
+    /// The colour picker open in the settings: false for the background, true for the accent.
+    settings_pick: Option<bool>,
+    /// Settings changed in the popup and not written yet (a colour being dragged).
+    settings_unsaved: bool,
+    /// Popups and dialogs on screen in split view and the tool that had the keyboard when each
+    /// opened: a click in one gives the keyboard to that tool, whichever pane lies under it.
+    overlay_owner: Vec<(egui::LayerId, Tool)>,
     /// The custom theme editor window (not saved).
     theme_editor_open: bool,
     /// native.json could not be read or parsed: what went wrong and where the broken file was
@@ -770,7 +898,7 @@ impl App {
             settings.tool = t;
         }
         // Test switches: DEVSUITE_NATIVE_SPLIT=<tool>, DEVSUITE_NATIVE_SIDEBAR=compact|normal|wide,
-        // DEVSUITE_NATIVE_PANEL=shortcuts|notes|settings.
+        // DEVSUITE_NATIVE_PANEL=shortcuts|notes|settings|settings-<tab id>|settings-color.
         if let Ok(s) = std::env::var("DEVSUITE_NATIVE_SPLIT") {
             settings.split = Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&s));
         }
@@ -818,7 +946,11 @@ impl App {
             lock: secure::Lock::new(locked),
             restart: false,
             backups: secure::BackupPanel::default(),
-            open_settings: panel == "settings",
+            open_settings: panel.starts_with("settings"),
+            settings_tab: panel.strip_prefix("settings-").and_then(SettingsTab::by_id).unwrap_or(SettingsTab::Look),
+            settings_pick: (panel == "settings-color").then_some(false),
+            settings_unsaved: false,
+            overlay_owner: vec![],
             theme_editor_open: false,
             settings_bad,
             win_w: f32::INFINITY,
@@ -1000,8 +1132,9 @@ impl App {
     }
 
     fn close_split(&mut self) {
-        if self.right_active {
-            if let Some(s) = self.split_tool() {
+        if let Some(s) = self.split_tool() {
+            self.settings.split_last = Some(if self.right_active { self.settings.tool } else { s });
+            if self.right_active {
                 self.settings.tool = s;
             }
         }
@@ -1133,6 +1266,9 @@ impl App {
                 _ => 48.0,
             };
             let pitch = row_h + NAV_GAP;
+            let foot_n = 4 + vietkey::running() as usize + split.is_some() as usize;
+            // In a short window the foot buttons go two to a row, which shows two or three more tools.
+            let paired = mode == "normal" && foot_paired(tools.len(), ui.available_height() - 6.0, row_h, foot_n);
             let (fit, more) = nav_fit(tools.len(), ui.available_height() - self.foot_h - 6.0, row_h);
             let last_first = tools.len() - fit;
             // A tool picked by key or palette (or pushed out by a shorter window) is scrolled into view.
@@ -1375,18 +1511,21 @@ impl App {
             let vk = vietkey::running();
             // The wide sidebar has room for the foot buttons in one row, which leaves the height to
             // the tools; the rails stack them.
-            let bw = if mode == "wide" { ((side_w - 8.0) / (4.0 + vk as u8 as f32 + split.is_some() as u8 as f32)).floor().min(40.0) } else { 40.0 };
+            let bw = if mode == "wide" { ((side_w - 8.0) / foot_n as f32).floor().min(40.0) } else if paired { ((side_w - 8.0) / 2.0).floor() - 0.5 } else { 40.0 };
             let mut foot_items = |ui: &mut egui::Ui| {
                 let tip = format!("{} (Ctrl+,)", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, thanh bên, hiển thị"));
                 let btn = rail_btn(ui, &p, "settings", &tip, bw, egui::Popup::is_id_open(ui.ctx(), settings_id));
                 // Asked for by the command palette.
                 if std::mem::take(&mut self.open_settings) {
-                    egui::Popup::open_id(ui.ctx(), settings_id);
+                    egui::Popup::toggle_id(ui.ctx(), settings_id);
                 }
-                // Beside the sidebar, so a change of its order or style is seen at once. Plain
-                // widgets, not menu rows: buttons keep their frame and their own width.
-                let anchor = egui::Rect::from_x_y_ranges(side_x, btn.rect.y_range());
-                egui::Popup::menu(&btn).id(settings_id).anchor(anchor).align(egui::RectAlign::RIGHT_END).gap(6.0).layout(egui::Layout::top_down(egui::Align::Min)).style(|_: &mut egui::Style| {}).width(SETTINGS_W).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
+                // Beside the sidebar, so a change of its order or style is seen at once, and up
+                // from the window's foot wherever the button is. Plain widgets, not menu rows:
+                // buttons keep their frame and their own width.
+                let foot_y = ui.ctx().content_rect().bottom() - 8.0;
+                let anchor = egui::Rect::from_x_y_ranges(side_x, egui::Rangef::new(foot_y - 30.0, foot_y));
+                let frame = egui::Frame::popup(ui.style()).inner_margin(SETTINGS_PAD);
+                egui::Popup::menu(&btn).id(settings_id).anchor(anchor).align(egui::RectAlign::RIGHT_END).gap(6.0).layout(egui::Layout::top_down(egui::Align::Min)).style(|_: &mut egui::Style| {}).frame(frame).width(SETTINGS_W + 2.0 * SETTINGS_PAD + 2.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
                 // Notification centre, with the unread count.
                 let (_, unread) = kit::notes(ui.ctx());
                 let bell = rail_btn(ui, &p, "bell", crate::i18n::t("Thông báo (Ctrl+Shift+N)"), bw, self.notes);
@@ -1411,7 +1550,7 @@ impl App {
                     }
                     None => {
                         let tip = crate::i18n::tf(format!("{} không mở được trong cửa sổ riêng", active_tool.display()));
-                        ui.add_enabled_ui(false, |ui| rail_btn(ui, &p, "external", &tip, bw, false).on_disabled_hover_text(tip.as_str()));
+                        ui.add_enabled(false, |ui: &mut egui::Ui| rail_btn(ui, &p, "external", &tip, bw, false)).on_disabled_hover_text(tip.as_str());
                     }
                 }
                 // Gõ Việt: V / E, click to switch (right-click opens its tab).
@@ -1441,6 +1580,12 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         foot_items(ui);
                     });
+                } else if paired {
+                    let rows = foot_n.div_ceil(2) as f32;
+                    ui.allocate_ui_with_layout(egui::vec2(side_w - 8.0, rows * 36.0 - 2.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        foot_items(ui);
+                    });
                 } else {
                     foot_items(ui);
                 }
@@ -1453,146 +1598,194 @@ impl App {
         });
     }
 
-    /// The settings popup: language, appearance, sidebar, display.
+    /// The settings popup: tabs of a fixed size, so nothing moves under the pointer.
     fn settings_menu(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        // A fixed width: long notes wrap, and the popup never changes width while it is open.
         ui.set_width(SETTINGS_W);
-        let mut changed = false;
-        let head = |ui: &mut egui::Ui, t: &str| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(t).size(11.0).family(theme::semibold()).color(p.fg3));
-        };
-        egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() - 80.0).auto_shrink([false, true]).show(ui, |ui| {
+        // Set, not asked for: egui offers a popup 400 px at first, however tall the window is, and
+        // the last rows were cut there.
+        ui.set_height(settings_height(ui.ctx().content_rect().height()));
+        let tabs = SettingsTab::ALL.map(|t| (t, t.label()));
+        kit::seg_fill(ui, &p, &mut self.settings_tab, &tabs);
+        ui.add_space(4.0);
+        let tab = self.settings_tab;
+        let changed = egui::ScrollArea::vertical().id_salt(("settings", tab.id())).auto_shrink(false).show(ui, |ui| {
             // Clear of the floating scroll bar.
-            ui.set_width(ui.available_width() - 10.0);
-            head(ui, crate::i18n::t("Ngôn ngữ"));
-            let mut lang = if self.settings.lang == "en" { "en" } else { "vi" };
-            if kit::seg(ui, &p, &mut lang, &[("vi", "Tiếng Việt"), ("en", "English")]) {
-                self.settings.lang = lang.into();
-                crate::i18n::set_english(lang == "en");
-                changed = true;
+            ui.set_width(SETTINGS_W - 10.0);
+            match tab {
+                SettingsTab::Look => self.settings_look(ui),
+                SettingsTab::Display => self.settings_display(ui),
+                SettingsTab::Sidebar => self.settings_sidebar(ui),
+                SettingsTab::Security => self.settings_security(ui),
+                SettingsTab::Backup => self.settings_backup(ui),
             }
-            ui.separator();
-            head(ui, crate::i18n::t("Giao diện"));
-            // The presets, then the user's own themes (marked ★).
-            for preset in theme::all_themes() {
-                let on = preset.id == self.settings.preset;
-                let custom = preset.id.starts_with(theme::CUSTOM_PREFIX);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    ui.painter().rect(r, 3.0, preset.bg, egui::Stroke::new(1.0, preset.border), egui::StrokeKind::Inside);
-                    ui.painter().circle_filled(r.center(), 2.5, preset.accent);
-                    let label = if custom { format!("★ {}", preset.label) } else { preset.label.to_string() };
-                    if ui.selectable_label(on, label).clicked() && !on {
+        }).inner;
+        if changed {
+            self.reapply(ui.ctx());
+            self.settings_unsaved = true;
+        }
+        // A colour being dragged changes every frame: written once, when the button is let go.
+        if self.settings_unsaved && !ui.input(|i| i.pointer.any_down()) {
+            self.settings_unsaved = false;
+            self.save_settings();
+        }
+    }
+
+    /// Themes and colours. Like the other tabs: true when a setting changed.
+    fn settings_look(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.palette;
+        let mut changed = false;
+        settings_head(ui, &p, crate::i18n::t("Giao diện"));
+        // The presets, then the user's own themes (marked ★), two to a row.
+        let gap = 8.0;
+        let w = ((ui.available_width() - gap) / 2.0).floor();
+        for pair in theme::all_themes().chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for preset in pair {
+                    let on = preset.id == self.settings.preset;
+                    if theme_card(ui, &p, preset, on, w).clicked() && !on {
                         self.settings.preset = preset.id.into();
                         self.settings.bg = None;
-                        if custom {
+                        if preset.id.starts_with(theme::CUSTOM_PREFIX) {
                             self.settings.accent = None;
                         }
                         changed = true;
                     }
-                });
-            }
-            if ui.button(crate::i18n::t("Tuỳ chỉnh giao diện…")).clicked() {
-                self.theme_editor_open = true;
-                ui.close();
-            }
-            if ui.checkbox(&mut self.settings.follow_system, crate::i18n::t("Sáng/tối theo Windows")).on_hover_text(crate::i18n::t("Windows đang tối thì dùng Dark, đang sáng thì dùng White (nếu giao diện đang chọn khác kiểu)")).changed() {
-                changed = true;
-            }
-            ui.separator();
-            head(ui, crate::i18n::t("Nền"));
-            ui.horizontal(|ui| {
-                let mut c = self.settings.bg.unwrap_or_else(|| {
-                    let b = theme::by_id(&self.settings.preset).bg;
-                    [b.r(), b.g(), b.b()]
-                });
-                if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
-                    self.settings.bg = Some(c);
-                    changed = true;
                 }
-                ui.label(crate::i18n::t("Màu nền tuỳ chỉnh"));
             });
-            ui.horizontal(|ui| {
-                let mut c = self.settings.accent.unwrap_or_else(|| {
-                    let a = theme::by_id(&self.settings.preset).accent;
-                    [a.r(), a.g(), a.b()]
-                });
-                ui.add_enabled_ui(!self.settings.system_accent, |ui| {
-                    if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
+        }
+        ui.add_space(2.0);
+        if kit::btn(ui, &p, "palette", crate::i18n::t("Tuỳ chỉnh giao diện…")).clicked() {
+            self.theme_editor_open = true;
+            ui.close();
+        }
+        if ui.checkbox(&mut self.settings.follow_system, crate::i18n::t("Sáng/tối theo Windows")).on_hover_text(crate::i18n::t("Windows đang tối thì dùng giao diện Tối, đang sáng thì dùng Trắng (nếu giao diện đang chọn khác kiểu)")).changed() {
+            changed = true;
+        }
+        ui.separator();
+        settings_head(ui, &p, crate::i18n::t("Màu"));
+        let base = theme::by_id(&self.settings.preset);
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+        for accent in [false, true] {
+            let mut c = if accent { self.settings.accent.unwrap_or(rgb(base.accent)) } else { self.settings.bg.unwrap_or(rgb(base.bg)) };
+            // Windows' accent is in use: the own one would change nothing.
+            let enabled = !(accent && self.settings.system_accent);
+            let open = enabled && self.settings_pick == Some(accent);
+            let label = if accent { crate::i18n::t("Màu nhấn") } else { crate::i18n::t("Màu nền tuỳ chỉnh") };
+            let row = ui.add_enabled(enabled, |ui: &mut egui::Ui| color_row(ui, &p, c, label, open)).on_disabled_hover_text(crate::i18n::t("Đang dùng màu nhấn của Windows"));
+            let toggled = row.clicked();
+            if toggled {
+                self.settings_pick = (!open).then_some(accent);
+            }
+            if !open {
+                continue;
+            }
+            // In place, not `color_edit_button`: its picker is a popup of its own, and egui keeps one
+            // popup open at a time, so opening it closed these settings (and itself with them).
+            let block = ui.indent(("settings-pick", accent), |ui| {
+                ui.spacing_mut().slider_width = 200.0;
+                let mut col = Color32::from_rgb(c[0], c[1], c[2]);
+                if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
+                    c = rgb(col);
+                    if accent {
                         self.settings.accent = Some(c);
-                        changed = true;
+                    } else {
+                        self.settings.bg = Some(c);
                     }
-                });
-                ui.label(crate::i18n::t("Màu nhấn"));
-            });
-            if ui.checkbox(&mut self.settings.system_accent, crate::i18n::t("Dùng màu nhấn của Windows")).changed() {
-                self.sys_accent = if self.settings.system_accent { shell::windows_accent() } else { None };
-                changed = true;
-            }
-            if (self.settings.bg.is_some() || self.settings.accent.is_some()) && ui.button(crate::i18n::t("Bỏ màu tuỳ chỉnh")).clicked() {
-                self.settings.bg = None;
-                self.settings.accent = None;
-                changed = true;
-            }
-            let mut shared = !self.settings.product_colors;
-            if ui.checkbox(&mut shared, crate::i18n::t("Dùng nền chung cho mọi tool")).on_hover_text(crate::i18n::t("Database và API dùng màu riêng (giống bản web)")).changed() {
-                self.settings.product_colors = !shared;
-                theme::set_product_colors(self.settings.product_colors);
-                changed = true;
-            }
-            ui.separator();
-            head(ui, crate::i18n::t("Hiển thị"));
-            ui.horizontal(|ui| {
-                // One column for the labels, so the two controls line up.
-                let w = ui.label(crate::i18n::t("Mật độ")).rect.width();
-                ui.add_space((60.0 - w).max(0.0));
-                let mut d = match self.settings.density.as_str() { "compact" => "compact", "comfy" => "comfy", _ => "normal" };
-                if kit::seg(ui, &p, &mut d, &[("compact", crate::i18n::t("Gọn")), ("normal", crate::i18n::t("Vừa")), ("comfy", crate::i18n::t("Thoáng"))]) {
-                    self.settings.density = d.into();
                     changed = true;
                 }
             });
-            ui.horizontal(|ui| {
-                let w = ui.label(crate::i18n::t("Cỡ chữ")).rect.width();
-                ui.add_space((60.0 - w).max(0.0));
-                let mut sc = [0.9f32, 1.0, 1.1, 1.25].into_iter().map(|s| (s * 100.0).round() as u32).find(|s| (self.settings.ui_scale * 100.0 - *s as f32).abs() < 1.0).unwrap_or(0);
-                if kit::seg(ui, &p, &mut sc, &[(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%")]) {
-                    self.settings.ui_scale = sc as f32 / 100.0;
-                    changed = true;
-                }
-            });
-            if ui.checkbox(&mut self.settings.contrast, crate::i18n::t("Tương phản cao")).changed() {
-                changed = true;
+            // Just opened: the whole picker comes into view.
+            let seen = egui::Id::NULL.with("settings-pick-seen");
+            if ui.data(|d| d.get_temp::<bool>(seen)) != Some(accent) && !toggled {
+                ui.data_mut(|d| d.insert_temp(seen, accent));
+                ui.scroll_to_rect(block.response.rect, None);
             }
-            ui.separator();
-            head(ui, crate::i18n::t("Thanh bên"));
-            let mut sb = match self.settings.sidebar.as_str() { "compact" => "compact", "wide" => "wide", _ => "normal" };
-            if kit::seg(ui, &p, &mut sb, &[("compact", crate::i18n::t("Chỉ icon")), ("normal", crate::i18n::t("Icon + chữ")), ("wide", crate::i18n::t("Rộng"))]) {
-                self.settings.sidebar = sb.into();
-                changed = true;
-            }
-            if sb == "wide" && self.side_mode() != "wide" {
-                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Cửa sổ đang hẹp: thanh bên tạm hiện kiểu Icon + chữ.")).size(11.5).color(p.fg3)).wrap());
-            }
-            ui.label(RichText::new(crate::i18n::t("Công cụ trên thanh bên (kéo hoặc dùng mũi tên để đổi thứ tự):")).size(11.5).color(p.fg3));
-            let order = self.settings.order.clone();
-            let mut moved: Option<(usize, usize)> = None;
+        }
+        if self.settings_pick.is_none() {
+            ui.data_mut(|d| d.remove::<bool>(egui::Id::NULL.with("settings-pick-seen")));
+        }
+        if ui.checkbox(&mut self.settings.system_accent, crate::i18n::t("Dùng màu nhấn của Windows")).changed() {
+            self.sys_accent = if self.settings.system_accent { shell::windows_accent() } else { None };
+            changed = true;
+        }
+        let mut shared = !self.settings.product_colors;
+        if ui.checkbox(&mut shared, crate::i18n::t("Dùng nền chung cho mọi tool")).on_hover_text(crate::i18n::t("Database và API dùng màu riêng (giống bản web)")).changed() {
+            self.settings.product_colors = !shared;
+            theme::set_product_colors(self.settings.product_colors);
+            changed = true;
+        }
+        if (self.settings.bg.is_some() || self.settings.accent.is_some()) && kit::btn(ui, &p, "refresh", crate::i18n::t("Bỏ màu tuỳ chỉnh")).clicked() {
+            self.settings.bg = None;
+            self.settings.accent = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Language, density, text size, contrast.
+    fn settings_display(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.palette;
+        let mut changed = false;
+        settings_head(ui, &p, crate::i18n::t("Ngôn ngữ"));
+        let mut lang = if self.settings.lang == "en" { "en" } else { "vi" };
+        if kit::seg(ui, &p, &mut lang, &[("vi", "Tiếng Việt"), ("en", "English")]) {
+            self.settings.lang = lang.into();
+            crate::i18n::set_english(lang == "en");
+            changed = true;
+        }
+        ui.add_space(6.0);
+        settings_head(ui, &p, crate::i18n::t("Mật độ"));
+        let mut d = match self.settings.density.as_str() { "compact" => "compact", "comfy" => "comfy", _ => "normal" };
+        if kit::seg(ui, &p, &mut d, &[("compact", crate::i18n::t("Gọn")), ("normal", crate::i18n::t("Vừa")), ("comfy", crate::i18n::t("Thoáng"))]) {
+            self.settings.density = d.into();
+            changed = true;
+        }
+        ui.add_space(6.0);
+        settings_head(ui, &p, crate::i18n::t("Cỡ chữ"));
+        let now = (self.settings.ui_scale.clamp(0.75, 1.5) * 100.0).round() as u32;
+        // A size set with Ctrl+= / Ctrl+- shows as a choice of its own.
+        let own = format!("{now}%");
+        let mut sizes = vec![(90, "90%"), (100, "100%"), (110, "110%"), (125, "125%")];
+        if !sizes.iter().any(|(s, _)| *s == now) {
+            sizes.push((now, own.as_str()));
+            sizes.sort();
+        }
+        let mut sc = now;
+        if kit::seg(ui, &p, &mut sc, &sizes) {
+            self.settings.ui_scale = sc as f32 / 100.0;
+            changed = true;
+        }
+        ui.add_space(6.0);
+        changed |= ui.checkbox(&mut self.settings.contrast, crate::i18n::t("Tương phản cao")).changed();
+        changed
+    }
+
+    /// The sidebar's style, and its tools: which show and in what order.
+    fn settings_sidebar(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.palette;
+        let mut changed = false;
+        let mut sb = match self.settings.sidebar.as_str() { "compact" => "compact", "wide" => "wide", _ => "normal" };
+        if kit::seg(ui, &p, &mut sb, &[("compact", crate::i18n::t("Chỉ icon")), ("normal", crate::i18n::t("Icon + chữ")), ("wide", crate::i18n::t("Rộng"))]) {
+            self.settings.sidebar = sb.into();
+            changed = true;
+        }
+        if sb == "wide" && self.side_mode() != "wide" {
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Cửa sổ đang hẹp: thanh bên tạm hiện kiểu Icon + chữ.")).size(11.5).color(p.fg3)).wrap());
+        }
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t("Công cụ trên thanh bên (kéo hoặc dùng mũi tên để đổi thứ tự):")).size(11.5).color(p.fg3)).wrap());
+        let order = self.settings.order.clone();
+        let mut moved: Option<(usize, usize)> = None;
+        ui.scope(|ui| {
+            // Twelve rows fit the popup in the smallest window without scrolling.
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().interact_size.y = 26.0;
             for (i, t) in order.iter().copied().enumerate() {
                 let mut on = !self.settings.hidden.contains(&t);
                 let last = on && self.settings.visible().len() <= 1;
-                ui.horizontal(|ui| {
-                    // Arrows first (a right-aligned group would widen the popup): order without a
-                    // mouse drag on the sidebar, and for hidden tools too.
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if ui.add_enabled(i > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, &p, "arrow-up", crate::i18n::t("Lên trên"))).clicked() {
-                        moved = Some((i, i - 1));
-                    }
-                    if ui.add_enabled(i + 1 < order.len(), |ui: &mut egui::Ui| kit::icon_btn(ui, &p, "arrow-down", crate::i18n::t("Xuống dưới"))).clicked() {
-                        moved = Some((i, i + 1));
-                    }
-                    ui.add_space(4.0);
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_height(28.0);
                     let r = ui.add_enabled(!last, egui::Checkbox::new(&mut on, t.display())).on_disabled_hover_text(crate::i18n::t("Thanh bên cần ít nhất một tool"));
                     if r.changed() {
                         if on {
@@ -1602,69 +1795,84 @@ impl App {
                         }
                         changed = true;
                     }
+                    // Order without a mouse drag on the sidebar, and for hidden tools too.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if ui.add_enabled(i + 1 < order.len(), |ui: &mut egui::Ui| kit::icon_btn(ui, &p, "arrow-down", crate::i18n::t("Xuống dưới"))).clicked() {
+                            moved = Some((i, i + 1));
+                        }
+                        if ui.add_enabled(i > 0, |ui: &mut egui::Ui| kit::icon_btn(ui, &p, "arrow-up", crate::i18n::t("Lên trên"))).clicked() {
+                            moved = Some((i, i - 1));
+                        }
+                    });
                 });
-            }
-            if let Some((a, b)) = moved {
-                self.settings.order.swap(a, b);
-                changed = true;
-            }
-            if ui.button(crate::i18n::t("Khôi phục thứ tự mặc định")).clicked() {
-                self.settings.order = Tool::ALL.to_vec();
-                self.settings.hidden.clear();
-                changed = true;
-            }
-            ui.separator();
-            head(ui, crate::i18n::t("Bảo mật"));
-            let hello = secure::hello_state();
-            ui.horizontal(|ui| {
-                let (c, m) = match hello {
-                    Some(true) => (kit::GREEN, crate::i18n::t("Windows Hello sẵn sàng")),
-                    Some(false) => (kit::RED, crate::i18n::t("Windows Hello chưa được thiết lập")),
-                    None => (p.fg3, crate::i18n::t("Đang kiểm tra Windows Hello…")),
-                };
-                ui.label(RichText::new("●").size(9.0).color(c));
-                ui.label(RichText::new(m).size(12.0).color(p.fg2));
-            });
-            ui.add_enabled_ui(hello == Some(true), |ui| {
-                if ui.checkbox(&mut self.settings.lock_on_start, crate::i18n::t("Khoá khi mở DevSuite")).changed() {
-                    changed = true;
-                }
-                // Under its label: five choices beside it would be cut.
-                ui.label(crate::i18n::t("Tự khoá sau"));
-                ui.horizontal(|ui| {
-                    if kit::seg(ui, &p, &mut self.settings.lock_idle, &[(0u32, crate::i18n::t("Tắt")), (5, crate::i18n::t("5 phút")), (15, crate::i18n::t("15 phút")), (30, crate::i18n::t("30 phút")), (60, crate::i18n::t("1 giờ"))]) {
-                        changed = true;
-                    }
-                });
-                if ui.button(crate::i18n::t("Khoá ngay (Ctrl+Alt+L)")).clicked() {
-                    self.lock.lock();
-                    ui.close();
-                }
-            });
-            ui.label(RichText::new(crate::i18n::t("Mật khẩu DB nằm trong Windows Credential Manager; mật khẩu máy Linux mã hoá bằng DPAPI. Cả hai chỉ tài khoản Windows này mở được.")).size(11.5).color(p.fg3));
-            ui.separator();
-            head(ui, crate::i18n::t("Sao lưu (OneDrive)"));
-            // A screenshot never shows the user's own OneDrive folder and backups.
-            match secure::backup_root().filter(|_| self.shot.is_none()) {
-                None => {
-                    ui.label(RichText::new(crate::i18n::t("Không thấy thư mục OneDrive trên máy này.")).size(12.0).color(p.fg3));
-                }
-                Some(root) => {
-                    ui.label(RichText::new(root.display().to_string()).size(11.5).color(p.fg3)).on_hover_text(crate::i18n::t("OneDrive đồng bộ thư mục này sang máy khác"));
-                    if self.backups.ui(ui, &p, &root) {
-                        self.backup_now(ui.ctx());
-                    }
-                    if ui.checkbox(&mut self.settings.backup_auto, crate::i18n::t("Tự sao lưu khi thoát (mỗi ngày một lần)")).changed() {
-                        changed = true;
-                    }
-                    ui.label(RichText::new(crate::i18n::t("Gồm cài đặt các tool, máy Linux và kết nối DB (không kèm mật khẩu).")).size(11.5).color(p.fg3));
-                }
             }
         });
-        if changed {
-            self.reapply(ui.ctx());
-            self.save_settings();
+        if let Some((a, b)) = moved {
+            self.settings.order.swap(a, b);
+            changed = true;
         }
+        if kit::btn(ui, &p, "refresh", crate::i18n::t("Khôi phục thứ tự mặc định")).clicked() {
+            self.settings.order = Tool::ALL.to_vec();
+            self.settings.hidden.clear();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Windows Hello and the lock.
+    fn settings_security(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.palette;
+        let mut changed = false;
+        let hello = secure::hello_state();
+        ui.horizontal(|ui| {
+            let (c, m) = match hello {
+                Some(true) => (kit::GREEN, crate::i18n::t("Windows Hello sẵn sàng")),
+                Some(false) => (kit::RED, crate::i18n::t("Windows Hello chưa được thiết lập")),
+                None => (p.fg3, crate::i18n::t("Đang kiểm tra Windows Hello…")),
+            };
+            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, c);
+            ui.label(RichText::new(m).size(13.0).color(p.fg2));
+        });
+        ui.add_enabled_ui(hello == Some(true), |ui| {
+            changed |= ui.checkbox(&mut self.settings.lock_on_start, crate::i18n::t("Khoá khi mở DevSuite")).changed();
+            // Under its label: five choices beside it would be cut.
+            ui.label(crate::i18n::t("Tự khoá sau"));
+            changed |= kit::seg(ui, &p, &mut self.settings.lock_idle, &[(0u32, crate::i18n::t("Tắt")), (5, crate::i18n::t("5 phút")), (15, crate::i18n::t("15 phút")), (30, crate::i18n::t("30 phút")), (60, crate::i18n::t("1 giờ"))]);
+            ui.add_space(4.0);
+            if kit::btn(ui, &p, "lock", crate::i18n::t("Khoá ngay (Ctrl+Alt+L)")).clicked() {
+                self.lock.lock();
+                ui.close();
+            }
+        });
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t("Mật khẩu DB nằm trong Windows Credential Manager; mật khẩu máy Linux mã hoá bằng DPAPI. Cả hai chỉ tài khoản Windows này mở được.")).size(11.5).color(p.fg3)).wrap());
+        changed
+    }
+
+    /// Backups in OneDrive.
+    fn settings_backup(&mut self, ui: &mut egui::Ui) -> bool {
+        let p = self.palette;
+        let mut changed = false;
+        settings_head(ui, &p, crate::i18n::t("Sao lưu (OneDrive)"));
+        // A screenshot never shows the user's own OneDrive folder and backups, only a test folder.
+        match secure::backup_root().filter(|_| self.shot.is_none() || std::env::var_os("DEVSUITE_NATIVE_BACKUP_DIR").is_some()) {
+            None => {
+                ui.label(RichText::new(crate::i18n::t("Không thấy thư mục OneDrive trên máy này.")).size(12.0).color(p.fg3));
+            }
+            Some(root) => {
+                let path = root.display().to_string();
+                let shown = kit::elide_middle(ui, &path, ui.available_width(), 11.5);
+                ui.label(RichText::new(shown).size(11.5).color(p.fg3)).on_hover_text(format!("{path}\n{}", crate::i18n::t("OneDrive đồng bộ thư mục này sang máy khác")));
+                if self.backups.ui(ui, &p, &root) {
+                    self.backup_now(ui.ctx());
+                }
+                changed |= ui.checkbox(&mut self.settings.backup_auto, crate::i18n::t("Tự sao lưu khi thoát (mỗi ngày một lần)")).changed();
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gồm cài đặt các tool, máy Linux và kết nối DB (không kèm mật khẩu).")).size(11.5).color(p.fg3)).wrap());
+            }
+        }
+        changed
     }
 
     fn backup_now(&mut self, ctx: &egui::Context) {
@@ -1911,6 +2119,7 @@ impl App {
         let main = self.settings.tool;
         let fill = |t: Tool| if t == Tool::OneDrive { p.bg2 } else { p.bg };
         let Some(right) = self.split_tool() else {
+            self.overlay_owner.clear();
             ui.painter().rect_filled(area, 0.0, fill(main));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(("pane", main.label())).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(area);
@@ -1923,11 +2132,26 @@ impl App {
         // The pane clicked last gets the keyboard.
         if ctx.input(|i| i.pointer.any_pressed()) {
             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                if lr.contains(pos) {
-                    self.right_active = false;
-                } else if rr.contains(pos) {
-                    self.right_active = true;
+                // A popup or dialog can lie over the other tool's pane: a click in it must not
+                // hand the keyboard to the pane underneath, or its text boxes take no typing.
+                match ctx.layer_id_at(pos).filter(|l| l.order > egui::Order::Background) {
+                    Some(l) => match self.overlay_owner.iter().find(|(id, _)| *id == l) {
+                        Some((_, t)) if *t == right => self.right_active = true,
+                        Some((_, t)) if *t == main => self.right_active = false,
+                        _ => {}
+                    },
+                    None if lr.contains(pos) => self.right_active = false,
+                    None if rr.contains(pos) => self.right_active = true,
+                    None => {}
                 }
+            }
+        }
+        let seen = overlays(&ctx);
+        self.overlay_owner.retain(|(l, _)| seen.contains(l));
+        let owner = self.active_tool();
+        for l in seen {
+            if !self.overlay_owner.iter().any(|(id, _)| *id == l) {
+                self.overlay_owner.push((l, owner));
             }
         }
         let head_h = 30.0;
@@ -2050,6 +2274,9 @@ impl App {
             items.push(cmd("vietkey", t("Gõ Việt: chạy bộ gõ"), "", "vk:start").kw("Vietkey telex vni"));
         }
         items.push(cmd("settings", t("Mở cài đặt"), "Ctrl+,", "app:settings").kw("settings preferences cài đặt"));
+        for tab in SettingsTab::ALL {
+            items.push(cmd("settings", &crate::i18n::tf(format!("Cài đặt: {}", tab.label())), "", &format!("set:tab:{}", tab.id())).kw("settings preferences cài đặt"));
+        }
         items.push(cmd("keyboard", t("Xem phím tắt"), "F1", "app:shortcuts"));
         items.push(cmd("bell", t("Mở thông báo"), "Ctrl+Shift+N", "app:notes"));
         items.push(cmd("lock", t("Khoá DevSuite (Windows Hello)"), "Ctrl+Alt+L", "app:lock"));
@@ -2061,11 +2288,13 @@ impl App {
             items.push(Item::new("external", t("Cửa sổ riêng: mở tool đang xem").to_string(), tl.display(), "Ctrl+Alt+P", "app:popout").group("Lệnh").kw("popout window cửa sổ current"));
         }
         let active = self.active_tool();
-        for tl in self.settings.visible().into_iter().filter(|x| splittable(*x)) {
+        // A hidden tool in its own window can come back too.
+        let hidden_out = self.settings.hidden.iter().copied().filter(|x| self.popped(*x));
+        for tl in self.settings.visible().into_iter().chain(hidden_out).filter(|x| splittable(*x)) {
             if self.popped(tl) {
                 items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: đưa {} về cửa sổ chính", tl.display())), "", "", format!("popin:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
             } else {
-                items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: mở {}", tl.display())), if tl == active { "Ctrl+Alt+P" } else { "" }, "", format!("popout:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
+                items.push(Item::new("external", crate::i18n::tf(format!("Cửa sổ riêng: mở {}", tl.display())), "", if tl == active { "Ctrl+Alt+P" } else { "" }, format!("popout:{}", tl.label())).group("Lệnh").kw("popout window cửa sổ"));
             }
         }
         if self.split_tool().is_some() {
@@ -2146,6 +2375,9 @@ impl App {
         } else if let Some(pg) = id.strip_prefix("util:") {
             self.toolbox.get_or_insert_with(toolbox::Toolbox::new).palette_open(pg);
             self.select(Tool::Toolbox);
+        } else if let Some(tab) = id.strip_prefix("set:tab:").and_then(SettingsTab::by_id) {
+            self.settings_tab = tab;
+            self.open_settings = true;
         } else if id == "split:swap" {
             self.swap_split();
         } else if id == "split:close" {
@@ -2269,6 +2501,13 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.win_w = ctx.content_rect().width();
         self.take_shot(&ctx);
+        // Ctrl+= / Ctrl+- / Ctrl+0 zoom the whole app (egui's own keys, where the tool on screen does
+        // not use them): kept as the text size, which the next change of any setting undid before.
+        if let Some(z) = zoomed(ctx.zoom_factor(), self.settings.ui_scale) {
+            self.settings.ui_scale = z;
+            ctx.set_zoom_factor(z);
+            self.save_settings();
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::L)) {
             self.lock.lock();
         }
@@ -2345,8 +2584,7 @@ impl eframe::App for App {
             if self.split_tool().is_some() {
                 self.close_split();
             } else {
-                let other = self.settings.visible().into_iter().find(|t| splittable(*t) && *t != self.settings.tool && !self.popped(*t));
-                if let Some(o) = other {
+                if let Some(o) = split_partner(self.settings.tool, self.settings.split_last, &self.settings.visible(), &self.settings.popouts) {
                     self.open_split(o);
                 }
             }
@@ -2404,6 +2642,9 @@ impl eframe::App for App {
         if self.backups.dialog(&ctx, &p) {
             self.restart = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.settings.tool == Tool::Arke {
+            self.arke.cover(&ctx);
         }
         // The Gõ Việt tray menu asked for its settings.
         if vietkey::take_open_request() {
@@ -2497,6 +2738,14 @@ fn save_bmp(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
     std::fs::write(path, out)
 }
 
+/// The text size to keep when the zoom on screen is no longer the saved one, within the sizes the
+/// settings allow.
+fn zoomed(now: f32, saved: f32) -> Option<f32> {
+    let saved = saved.clamp(0.75, 1.5);
+    let z = ((now * 100.0).round() / 100.0).clamp(0.75, 1.5);
+    ((now - saved).abs() > 0.005).then_some(z)
+}
+
 fn main() -> eframe::Result {
     // One DevSuite at a time (two would install two keyboard hooks): a second start brings the
     // first window forward and ends. Screenshot runs are left alone.
@@ -2554,6 +2803,55 @@ fn rail_btn(ui: &mut egui::Ui, p: &theme::Palette, icon: &str, tip: &str, width:
 }
 
 const RAIL_ICON: f32 = 20.0;
+
+/// A small heading in the settings popup.
+fn settings_head(ui: &mut egui::Ui, p: &theme::Palette, text: &str) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(text).size(11.5).family(theme::semibold()).color(p.fg3));
+}
+
+/// A theme in the settings: its colours beside its name, outlined when it is the one in use.
+fn theme_card(ui: &mut egui::Ui, p: &theme::Palette, t: &theme::Palette, on: bool, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    let fill = if on { kit::accent_bg(p) } else { kit::mix(p.bg, p.bg3, h) };
+    ui.painter().rect(rect, 7.0, fill, egui::Stroke::new(1.0, if on { p.accent } else { p.border }), egui::StrokeKind::Inside);
+    // The theme in small: its background and side bar, and its accent.
+    let sw = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, rect.center().y - 10.0), egui::vec2(28.0, 20.0));
+    ui.painter().rect_filled(sw, 4.0, t.bg);
+    ui.painter().rect_filled(egui::Rect::from_min_size(sw.min, egui::vec2(9.0, sw.height())), egui::CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 }, t.bg3);
+    ui.painter().circle_filled(egui::pos2(sw.left() + 18.5, sw.center().y), 4.0, t.accent);
+    ui.painter().rect_stroke(sw, 4.0, egui::Stroke::new(1.0, theme::border2(p)), egui::StrokeKind::Inside);
+    if on {
+        icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), egui::vec2(14.0, 14.0)), "check", 14.0, p.accent);
+    }
+    let name = theme_name(t);
+    let shown = kit::elide(ui, &name, rect.width() - 44.0 - 24.0, 13.0);
+    ui.painter().text(egui::pos2(rect.left() + 44.0, rect.center().y), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(13.0), p.fg);
+    kit::focus_ring(ui, p, &resp, rect, 7.0);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    if shown != name { resp.on_hover_text(name) } else { resp }
+}
+
+/// A colour of the settings: swatch, name, hex code and an arrow; a click opens its picker below.
+fn color_row(ui: &mut egui::Ui, p: &theme::Palette, c: [u8; 3], label: &str, open: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    let (h, _) = if enabled { kit::anim(ui, &resp) } else { (0.0, 0.0) };
+    let h = if open { 1.0 } else { h };
+    if h > 0.0 {
+        ui.painter().rect_filled(rect, 6.0, p.bg3.gamma_multiply(h));
+    }
+    let y = rect.center().y;
+    let sw = egui::Rect::from_min_size(egui::pos2(rect.left() + 8.0, y - 10.0), egui::vec2(28.0, 20.0));
+    ui.painter().rect(sw, 4.0, Color32::from_rgb(c[0], c[1], c[2]), egui::Stroke::new(1.0, theme::border2(p)), egui::StrokeKind::Inside);
+    ui.painter().text(egui::pos2(rect.left() + 44.0, y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(13.0), p.fg);
+    ui.painter().text(egui::pos2(rect.right() - 30.0, y), egui::Align2::RIGHT_CENTER, theme::to_hex(Color32::from_rgb(c[0], c[1], c[2])), egui::FontId::monospace(12.0), p.fg2);
+    icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, y), egui::vec2(14.0, 14.0)), if open { "chevron-up" } else { "chevron-down" }, 14.0, p.fg2);
+    kit::focus_ring(ui, p, &resp, rect, 6.0);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    resp
+}
 
 /// The font size and text of a rail label under its icon: 10.5 px, smaller (down to 9 px) when
 /// that is what it takes to fit `room`, else cut with "…" at 9 px. `measure(text, size)` gives a
@@ -2691,6 +2989,49 @@ mod shell_tests {
         // AltGr+2 types @ on many layouts.
         assert_eq!(nav_key(Modifiers::CTRL | Modifiers::ALT, Key::Num2), None);
         assert_eq!(nav_key(Modifiers::CTRL, Key::A), None);
+    }
+
+    #[test]
+    fn the_settings_popup_fits_every_window() {
+        assert_eq!(settings_height(900.0), SETTINGS_H);
+        // 600 less 8 above and below, 24 of padding and 2 of border.
+        assert_eq!(settings_height(600.0), 540.0);
+        assert_eq!(settings_height(560.0), 518.0);
+        assert_eq!(settings_height(100.0), 160.0);
+        for t in SettingsTab::ALL {
+            assert_eq!(SettingsTab::by_id(t.id()), Some(t));
+        }
+        assert_eq!(SettingsTab::by_id("color"), None);
+    }
+
+    #[test]
+    fn split_view_comes_back_with_the_same_pair() {
+        let vis = [Tool::Database, Tool::Code, Tool::Git];
+        assert_eq!(split_partner(Tool::Code, Some(Tool::Git), &vis, &[]), Some(Tool::Git));
+        // Nothing remembered, the tool itself, in its own window, or unable to share: the first.
+        assert_eq!(split_partner(Tool::Code, None, &vis, &[]), Some(Tool::Database));
+        assert_eq!(split_partner(Tool::Code, Some(Tool::Code), &vis, &[]), Some(Tool::Database));
+        assert_eq!(split_partner(Tool::Code, Some(Tool::Git), &vis, &[Tool::Git]), Some(Tool::Database));
+        assert_eq!(split_partner(Tool::Code, Some(Tool::Calendar), &vis, &[Tool::Database]), Some(Tool::Git));
+        assert_eq!(split_partner(Tool::Code, None, &[Tool::Code, Tool::Arke], &[]), None);
+    }
+
+    #[test]
+    fn foot_buttons_pair_up_only_when_tools_do_not_fit() {
+        // 12 tools take 598 points, four stacked buttons 150.
+        assert!(!foot_paired(12, 748.0, 48.0, 4));
+        assert!(foot_paired(12, 747.0, 48.0, 4));
+        assert!(!foot_paired(6, 540.0, 48.0, 4));
+    }
+
+    #[test]
+    fn a_keyboard_zoom_is_kept_as_the_text_size() {
+        assert_eq!(zoomed(1.0, 1.0), None);
+        assert_eq!(zoomed(1.1, 1.0), Some(1.1));
+        assert_eq!(zoomed(1.25, 1.25), None);
+        // Past the limits of the settings.
+        assert_eq!(zoomed(3.0, 1.5), Some(1.5));
+        assert_eq!(zoomed(0.75, 0.2), None);
     }
 
     #[test]
