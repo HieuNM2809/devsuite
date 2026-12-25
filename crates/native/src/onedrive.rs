@@ -208,9 +208,11 @@ const MAX_FOUND: usize = 1000;
 /// Folders kept in the Back / Forward history.
 const HISTORY: usize = 50;
 const ROW_H: f32 = 36.0;
+/// The list is never narrower than this because of a side panel.
+const LIST_MIN_W: f32 = 380.0;
 /// Grid tiles, the gap between them and the square the picture sits in.
 const TILE_W: f32 = 112.0;
-const TILE_H: f32 = 132.0;
+const TILE_H: f32 = 144.0;
 const GRID_GAP: f32 = 8.0;
 const THUMB_BOX: f32 = 68.0;
 /// Thumbnails are decoded at twice the box (sharp on high-DPI screens); the details panel
@@ -991,148 +993,188 @@ impl OneDrive {
         let width = ui.available_width();
         let (icons_only, two_rows) = toolbar_mode(width);
         let roomy = width >= 1000.0;
+        // Too narrow for two whole rows: everything wraps.
+        let compact = width < 650.0;
+        // Side panels only while the list keeps LIST_MIN_W; short of room for both, one closes
+        // the other.
+        let (can_side, can_details) = (width >= LIST_MIN_W + 180.0, width >= LIST_MIN_W + 240.0);
+        let one_panel = width < LIST_MIN_W + 440.0;
+        let too_narrow = crate::i18n::t("Tab quá hẹp để hiện bảng này");
         // Toolbar
-        egui::Frame::new().fill(card_bg).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+        let bar = egui::Frame::new().fill(card_bg).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             // One height (30 px) for the root picker, the buttons and the filter box.
             ui.spacing_mut().interact_size.y = 30.0;
-            // Narrow tabs wrap the row instead of clipping the "more" menu off the right edge.
-            let row = |ui: &mut egui::Ui| {
-                let r = crate::kit::btn(ui, p, "menu", "").on_hover_text(crate::i18n::t("Thanh bên: Truy cập nhanh, Mở gần đây"));
-                if self.sidebar {
-                    ui.painter().rect_stroke(r.rect, 7.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
-                }
-                if r.clicked() {
-                    self.sidebar = !self.sidebar;
-                    self.save();
-                }
-                crate::icons::show(ui, "onedrive", 18.0, brand_blue(p));
-                if roomy {
-                    ui.label(RichText::new("OneDrive").family(crate::theme::semibold()).size(15.0));
-                }
-                let cur_root = self.cwd.as_deref().and_then(|c| self.root_of(c)).map(|(n, _)| n.clone()).unwrap_or_default();
-                let mut pick: Option<PathBuf> = None;
-                // Cut, not wrapped: in a wrapping toolbar a long account name ("OneDrive - Company")
-                // broke onto a second line and made the box taller than the buttons.
-                let root_tip = cur_root.clone();
-                let rw = if roomy { 190.0 } else { 140.0 };
-                // In a slot, as the kind filter below: it moves to the next line as a whole.
-                let cr = crate::tb_net::slot(ui, rw, egui::Layout::left_to_right(egui::Align::Center), |ui| egui::ComboBox::from_id_salt("od-root").selected_text(cur_root).width(rw).truncate().show_ui(ui, |ui| {
-                    for (name, path) in &self.roots {
-                        if ui.selectable_label(false, name).clicked() {
-                            pick = Some(path.clone());
+            // Going around and filtering (`nav`), then the view and the tools: one row, two in a
+            // medium tab, wrapped in a narrow one (never clipped at the right edge).
+            let mut row = |ui: &mut egui::Ui, nav: bool, tools: bool| {
+                if nav {
+                    let r = ui.add_enabled(can_side, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "menu", "").on_hover_text(crate::i18n::t("Thanh bên: Truy cập nhanh, Mở gần đây")).on_disabled_hover_text(too_narrow));
+                    if self.sidebar && can_side {
+                        ui.painter().rect_stroke(r.rect, 7.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
+                    }
+                    if r.clicked() {
+                        self.sidebar = !self.sidebar;
+                        if self.sidebar && one_panel {
+                            self.details = false;
+                        }
+                        self.save();
+                    }
+                    crate::icons::show(ui, "onedrive", 18.0, brand_blue(p));
+                    if roomy {
+                        ui.label(RichText::new("OneDrive").family(crate::theme::semibold()).size(15.0));
+                    }
+                    let cur_root = self.cwd.as_deref().and_then(|c| self.root_of(c)).map(|(n, _)| n.clone()).unwrap_or_default();
+                    let mut pick: Option<PathBuf> = None;
+                    // Cut, not wrapped: in a wrapping toolbar a long account name ("OneDrive - Company")
+                    // broke onto a second line and made the box taller than the buttons.
+                    let root_tip = cur_root.clone();
+                    let rw = if roomy { 190.0 } else { 140.0 };
+                    // In a slot, as the kind filter below: it moves to the next line as a whole.
+                    let cr = crate::tb_net::slot(ui, rw, egui::Layout::left_to_right(egui::Align::Center), |ui| egui::ComboBox::from_id_salt("od-root").selected_text(cur_root).width(rw).truncate().show_ui(ui, |ui| {
+                        for (name, path) in &self.roots {
+                            if ui.selectable_label(false, name).clicked() {
+                                pick = Some(path.clone());
+                            }
+                        }
+                    }));
+                    cr.response.on_hover_text(root_tip);
+                    if let Some(pth) = pick {
+                        self.go(pth);
+                    }
+                    let (can_back, can_fwd) = (!self.back.is_empty(), !self.fwd.is_empty());
+                    if ui.add_enabled(can_back, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "chevron-left", "").on_hover_text(crate::i18n::t("Quay lại (Alt+←)"))).clicked() {
+                        self.history(false);
+                    }
+                    if ui.add_enabled(can_fwd, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("Tiến tới (Alt+→)"))).clicked() {
+                        self.history(true);
+                    }
+                    let can_up = self.cwd.as_deref().is_some_and(|c| self.root_of(c).is_some_and(|(_, r)| !eq_ci(r, c)));
+                    if ui.add_enabled(can_up, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "push", "")).on_hover_text(crate::i18n::t("Lên thư mục cha (Backspace)")).clicked() {
+                        self.up();
+                    }
+                    if crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() {
+                        self.reload();
+                    }
+                    // On its own row it takes what the search button leaves.
+                    let fw = if compact {
+                        150.0
+                    } else if two_rows {
+                        (ui.available_width() - 30.0 - ui.spacing().item_spacing.x).max(110.0)
+                    } else {
+                        220.0
+                    };
+                    let fr = ui
+                        .add(egui::TextEdit::singleline(&mut self.filter).id(filter_id()).hint_text(crate::i18n::t("Lọc trong thư mục…")).desired_width(fw).min_size(egui::vec2(0.0, 30.0)).margin(egui::Margin { left: 10, right: 28, top: 5, bottom: 5 }).align(egui::Align2::LEFT_CENTER))
+                        .on_hover_text(crate::i18n::t("Gõ để lọc thư mục này (Ctrl+F); Enter: tìm cả trong thư mục con"));
+                    if fr.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                        search_req = true;
+                    }
+                    if fr.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        fr.surrender_focus();
+                        to_list = true;
+                    }
+                    if !self.filter.is_empty() {
+                        // Over the box's right end, which its margin keeps free of text.
+                        let xr = egui::Rect::from_center_size(fr.rect.right_center() - egui::vec2(15.0, 0.0), egui::Vec2::splat(20.0));
+                        let x = ui.interact(xr, filter_id().with("x"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::t("Xoá bộ lọc"));
+                        crate::icons::paint(ui, xr, "x", 13.0, if x.hovered() { p.fg } else { p.fg3 });
+                        if x.clicked() {
+                            self.filter.clear();
+                            self.search = None;
                         }
                     }
-                }));
-                cr.response.on_hover_text(root_tip);
-                if let Some(pth) = pick {
-                    self.go(pth);
+                    if crate::kit::btn(ui, p, "search", "").on_hover_text(crate::i18n::t("Tìm cả trong thư mục con (Enter)")).clicked() {
+                        search_req = true;
+                    }
                 }
-                let (can_back, can_fwd) = (!self.back.is_empty(), !self.fwd.is_empty());
-                if ui.add_enabled(can_back, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "chevron-left", "").on_hover_text(crate::i18n::t("Quay lại (Alt+←)"))).clicked() {
-                    self.history(false);
-                }
-                if ui.add_enabled(can_fwd, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "chevron-right", "").on_hover_text(crate::i18n::t("Tiến tới (Alt+→)"))).clicked() {
-                    self.history(true);
-                }
-                let can_up = self.cwd.as_deref().is_some_and(|c| self.root_of(c).is_some_and(|(_, r)| !eq_ci(r, c)));
-                if ui.add_enabled(can_up, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "push", "")).on_hover_text(crate::i18n::t("Lên thư mục cha (Backspace)")).clicked() {
-                    self.up();
-                }
-                if crate::kit::btn(ui, p, "refresh", "").on_hover_text(crate::i18n::t("Làm mới (F5)")).clicked() {
-                    self.reload();
-                }
-                let fw = if roomy { 220.0 } else { (width - 600.0).clamp(110.0, 220.0) };
-                let fr = ui
-                    .add(egui::TextEdit::singleline(&mut self.filter).id(filter_id()).hint_text(crate::i18n::t("Lọc trong thư mục…")).desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER))
-                    .on_hover_text(crate::i18n::t("Gõ để lọc thư mục này (Ctrl+F); Enter: tìm cả trong thư mục con"));
-                if fr.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                    search_req = true;
-                }
-                if fr.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-                    fr.surrender_focus();
-                    to_list = true;
-                }
-                if crate::kit::btn(ui, p, "search", "").on_hover_text(crate::i18n::t("Tìm cả trong thư mục con (Enter)")).clicked() {
-                    search_req = true;
-                }
-                // The kind filter: folders, pictures, documents…
-                // …and the sync state, in the same menu.
-                let any = self.kind != Kind::All || self.sync != SyncFilter::All;
-                let flabel = filter_label(self.kind, self.sync);
-                let kind_txt = RichText::new(flabel.as_str()).color(if any { p.accent } else { p.fg2 });
-                let both = self.kind != Kind::All && self.sync != SyncFilter::All;
-                let kw = if both { if roomy { 190.0 } else { 150.0 } } else if roomy { 120.0 } else { 100.0 };
-                // In a slot: a combo box drawn straight into a wrapping row never moves to the next
-                // line, the right edge cut it.
-                let kr = crate::tb_net::slot(ui, kw, egui::Layout::left_to_right(egui::Align::Center), |ui| egui::ComboBox::from_id_salt("od-kind").selected_text(kind_txt).width(kw).truncate().show_ui(ui, |ui| {
-                    for k in KINDS {
-                        if ui.selectable_label(self.kind == k, kind_label(k)).clicked() {
-                            self.kind = k;
-                            self.reveal = true;
+                if tools {
+                    // The kind filter: folders, pictures, documents…
+                    // …and the sync state, in the same menu.
+                    let any = self.kind != Kind::All || self.sync != SyncFilter::All;
+                    let flabel = filter_label(self.kind, self.sync);
+                    let kind_txt = RichText::new(flabel.as_str()).color(if any { p.accent } else { p.fg2 });
+                    let both = self.kind != Kind::All && self.sync != SyncFilter::All;
+                    let kw = if both { if roomy { 190.0 } else { 150.0 } } else if roomy { 120.0 } else { 100.0 };
+                    // In a slot: a combo box drawn straight into a wrapping row never moves to the next
+                    // line, the right edge cut it.
+                    let kr = crate::tb_net::slot(ui, kw, egui::Layout::left_to_right(egui::Align::Center), |ui| egui::ComboBox::from_id_salt("od-kind").selected_text(kind_txt).width(kw).truncate().show_ui(ui, |ui| {
+                        for k in KINDS {
+                            if ui.selectable_label(self.kind == k, kind_label(k)).clicked() {
+                                self.kind = k;
+                                self.reveal = true;
+                            }
                         }
-                    }
-                    ui.separator();
-                    for s in SYNC_FILTERS {
-                        if ui.selectable_label(self.sync == s, sync_label(s)).clicked() {
-                            self.sync = s;
-                            self.reveal = true;
+                        ui.separator();
+                        for s in SYNC_FILTERS {
+                            if ui.selectable_label(self.sync == s, sync_label(s)).clicked() {
+                                self.sync = s;
+                                self.reveal = true;
+                            }
                         }
+                    }));
+                    let tip = crate::i18n::t("Chỉ hiện một loại mục hoặc một trạng thái đồng bộ");
+                    kr.response.on_hover_text(if any { format!("{flabel}\n{tip}") } else { tip.to_string() });
+                    if crate::kit::btn(ui, p, "new-folder", "").on_hover_text(crate::i18n::t("Thư mục mới… (Ctrl+Shift+N)")).clicked() {
+                        self.start_new_folder();
                     }
-                }));
-                let tip = crate::i18n::t("Chỉ hiện một loại mục hoặc một trạng thái đồng bộ");
-                kr.response.on_hover_text(if any { format!("{flabel}\n{tip}") } else { tip.to_string() });
-                if crate::kit::btn(ui, p, "new-folder", "").on_hover_text(crate::i18n::t("Thư mục mới… (Ctrl+Shift+N)")).clicked() {
-                    self.start_new_folder();
-                }
-                crate::kit::tb_sep(ui, p);
-                let mut v = self.view;
-                if crate::kit::seg(ui, p, &mut v, &[(View::List, crate::i18n::t("Danh sách")), (View::Grid, crate::i18n::t("Lưới"))]) {
-                    self.view = v;
-                    self.reveal = true;
-                    self.save();
-                }
-                let r = crate::kit::btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Bảng chi tiết"));
-                if self.details {
-                    ui.painter().rect_stroke(r.rect, 7.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
-                }
-                if r.clicked() {
-                    self.details = !self.details;
-                    self.save();
-                }
-                let more = crate::kit::btn(ui, p, "more", "").on_hover_text(crate::i18n::t("Thêm: file lớn nhất, file trùng nhau, cột hiển thị"));
-                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    let t = crate::i18n::t;
-                    if ui.button(t("Đi tới đường dẫn…    Ctrl+L")).on_hover_text(t("Dán đường dẫn một thư mục hoặc file trong OneDrive để tới thẳng đó")).clicked() {
-                        goto_req = true;
-                        ui.close();
+                    crate::kit::tb_sep(ui, p);
+                    let mut v = self.view;
+                    if crate::kit::seg(ui, p, &mut v, &[(View::List, crate::i18n::t("Danh sách")), (View::Grid, crate::i18n::t("Lưới"))]) {
+                        self.view = v;
+                        self.reveal = true;
+                        self.save();
                     }
-                    ui.separator();
-                    if ui.button(t("File lớn nhất ở đây…")).on_hover_text(t("100 file lớn nhất trong thư mục này và mọi thư mục con. Chỉ đọc tên và kích thước, không tải gì về.")).clicked() {
-                        report_req = Some(ReportKind::Large);
-                        ui.close();
+                    let r = ui.add_enabled(can_details, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "info", "").on_hover_text(crate::i18n::t("Bảng chi tiết")).on_disabled_hover_text(too_narrow));
+                    if self.details && can_details {
+                        ui.painter().rect_stroke(r.rect, 7.0, egui::Stroke::new(1.5, p.accent), egui::StrokeKind::Inside);
                     }
-                    if ui.button(t("Tìm file trùng nhau…")).on_hover_text(t("So kích thước rồi nội dung (SHA-256) các file có trên máy này. Chỉ đọc, không xoá gì; file chỉ trên mạng không được so.")).clicked() {
-                        report_req = Some(ReportKind::Dupes);
-                        ui.close();
+                    if r.clicked() {
+                        self.details = !self.details;
+                        if self.details && one_panel {
+                            self.sidebar = false;
+                        }
+                        self.save();
                     }
-                    ui.separator();
-                    self.cols_menu(ui);
-                });
-                if !two_rows {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.links(ui, p, actions, icons_only, true));
+                    let more = crate::kit::btn(ui, p, "more", "").on_hover_text(crate::i18n::t("Thêm: file lớn nhất, file trùng nhau, cột hiển thị"));
+                    egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                        let t = crate::i18n::t;
+                        if ui.button(t("Đi tới đường dẫn…    Ctrl+L")).on_hover_text(t("Dán đường dẫn một thư mục hoặc file trong OneDrive để tới thẳng đó")).clicked() {
+                            goto_req = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(t("File lớn nhất ở đây…")).on_hover_text(t("100 file lớn nhất trong thư mục này và mọi thư mục con. Chỉ đọc tên và kích thước, không tải gì về.")).clicked() {
+                            report_req = Some(ReportKind::Large);
+                            ui.close();
+                        }
+                        if ui.button(t("Tìm file trùng nhau…")).on_hover_text(t("So kích thước rồi nội dung (SHA-256) các file có trên máy này. Chỉ đọc, không xoá gì; file chỉ trên mạng không được so.")).clicked() {
+                            report_req = Some(ReportKind::Dupes);
+                            ui.close();
+                        }
+                        ui.separator();
+                        self.cols_menu(ui);
+                    });
+                    if compact {
+                        self.links(ui, p, actions, true, false);
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.links(ui, p, actions, icons_only, true));
+                    }
                 }
             };
-            if two_rows {
-                ui.horizontal_wrapped(row);
+            if compact {
+                ui.horizontal_wrapped(|ui| row(ui, true, true));
+            } else if two_rows {
+                ui.horizontal(|ui| row(ui, true, false));
+                ui.add_space(2.0);
+                ui.horizontal(|ui| row(ui, false, true));
             } else {
-                ui.horizontal(row);
-            }
-            if two_rows {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| self.links(ui, p, actions, width < 600.0, false));
+                ui.horizontal(|ui| row(ui, true, true));
             }
         });
-        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border));
+        // The line on the toolbar's own edge, and what follows right under it.
+        ui.add_space(-ui.spacing().item_spacing.y);
+        ui.painter().hline(ui.max_rect().x_range(), bar.response.rect.bottom() - 0.5, egui::Stroke::new(1.0, p.border));
         if search_req {
             if self.filter.trim().is_empty() {
                 ctx.memory_mut(|m| m.request_focus(filter_id()));
@@ -1150,20 +1192,21 @@ impl OneDrive {
         let sizes = self.size_snapshot();
         let mut rq = Reqs::default();
         // Details side panel (hidden while the tab is too narrow for it).
-        if self.details && width >= 560.0 {
+        if self.details && can_details {
             egui::Panel::right("od-details")
                 .resizable(true)
                 .default_size(300.0)
-                .size_range(240.0..=520.0)
+                .size_range(240.0..=(width - LIST_MIN_W).clamp(240.0, 520.0))
                 .frame(egui::Frame::new().fill(card_bg).stroke(egui::Stroke::new(1.0, p.border)).inner_margin(14))
                 .show(ui, |ui| self.details_ui(ui, p, &shown, &sizes, &mut rq));
         }
         // Quick access sidebar (hidden while the tab is too narrow for it).
-        if self.sidebar && width >= 760.0 {
+        let left = ui.available_width();
+        if self.sidebar && left >= LIST_MIN_W + 180.0 {
             egui::Panel::left("od-side")
                 .resizable(true)
                 .default_size(220.0)
-                .size_range(170.0..=380.0)
+                .size_range(170.0..=(left - LIST_MIN_W).clamp(170.0, 380.0))
                 .frame(egui::Frame::new().fill(card_bg).stroke(egui::Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(8, 10)))
                 .show(ui, |ui| self.sidebar_ui(ui, p, &mut rq));
         }
@@ -1203,8 +1246,9 @@ impl OneDrive {
                     let cloud = shown.iter().filter(|e| e.state == "cloud").count();
                     ui.label(small(crate::i18n::tf(format!("{} mục · {} · {} chỉ trên mạng", shown.len(), fmt_size(total), cloud)), p.fg3));
                 }
+                // Several: the selection bar says it.
                 let picked: Vec<&Entry> = shown.iter().filter(|e| self.selected.contains(&e.path)).collect();
-                if !picked.is_empty() {
+                if picked.len() == 1 && ui.available_width() > 320.0 {
                     let bytes: u64 = picked.iter().map(|e| entry_bytes(e, &sizes)).sum();
                     ui.label(small(crate::i18n::tf(format!("Đã chọn {} ({}) ·", picked.len(), fmt_size(bytes))), p.fg2));
                 }
@@ -1226,16 +1270,37 @@ impl OneDrive {
                 s.cancel.store(true, Ordering::Relaxed);
             }
         }
-        if let Some((m, is_err)) = &self.message {
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                ui.add(egui::Label::new(RichText::new(m).color(if *is_err { crate::kit::bad_text(p) } else { ok_green(p) })).wrap());
-            });
-        }
         ui.add_space(4.0);
+        let mut close_message = false;
+        if let Some((m, is_err)) = &self.message {
+            let fg = if *is_err { crate::kit::bad_text(p) } else { ok_green(p) };
+            egui::Frame::new()
+                .fill(fg.gamma_multiply(0.10))
+                .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.45)))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .outer_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 6 })
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 24.0), Sense::hover());
+                        crate::icons::paint(ui, r, if *is_err { "alert" } else { "check" }, 16.0, fg);
+                        let w = (ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(40.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(w);
+                            ui.add_space(3.0);
+                            ui.add(egui::Label::new(RichText::new(m).color(fg)).wrap());
+                        });
+                        close_message = crate::kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng")).clicked();
+                    });
+                });
+        }
+        if close_message {
+            self.message = None;
+        }
         self.paste_bar(ui, p);
         self.selection_bar(ui, p, &shown, &sizes, &mut rq);
 
+        let mut clear_filter = false;
         // Card with the list or the grid
         egui::Frame::new()
             .fill(card_bg)
@@ -1270,7 +1335,11 @@ impl OneDrive {
                         }
                     } else if let Some(s) = &self.search {
                         if s.progress.done {
-                            crate::kit::empty_state(ui, p, "search", title(crate::i18n::tf(format!("Không tìm thấy “{}”", s.query.trim()))), crate::i18n::t("Đã tìm trong thư mục này và mọi thư mục con."), |_| {});
+                            crate::kit::empty_state(ui, p, "search", title(crate::i18n::tf(format!("Không tìm thấy “{}”", s.query.trim()))), crate::i18n::t("Đã tìm trong thư mục này và mọi thư mục con."), |ui| {
+                                if crate::kit::btn(ui, p, "x", crate::i18n::t("Xoá bộ lọc")).clicked() {
+                                    clear_filter = true;
+                                }
+                            });
                         } else {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(30.0);
@@ -1302,12 +1371,18 @@ impl OneDrive {
                 }
             });
 
-        // Legend
+        if clear_filter {
+            self.filter.clear();
+            self.search = None;
+        }
+
+        // Legend: icons with the words on hover when they would not fit (too wide a row pushed
+        // the whole list sideways).
         ui.horizontal(|ui| {
             ui.add_space(12.0);
+            let full = ui.available_width() >= 480.0;
             for st in ["cloud", "local", "pinned"] {
-                let (txt, fg, bg) = badge(st, p.dark);
-                pill(ui, txt, fg, bg);
+                pill(ui, p, st, full);
             }
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chuột phải: giữ trên máy / giải phóng dung lượng, mở bằng Code, Arke…")).size(12.0).color(p.fg2)).truncate())
                 .on_hover_text(crate::i18n::t("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Ctrl+L đi tới đường dẫn · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới"));
@@ -1377,9 +1452,10 @@ impl OneDrive {
         }
         // F2 renames the selected item.
         if !self.modal_open() && self.selected.len() == 1 && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
-            let path = self.selected.iter().next().cloned().unwrap();
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            self.start_rename(path, name);
+            // Only an item in view: one the filter hides would be renamed unseen.
+            if let Some(e) = shown.iter().find(|e| self.selected.contains(&e.path)) {
+                self.start_rename(e.path.clone(), e.name.clone());
+            }
         }
         if rq.new_folder {
             self.start_new_folder();
@@ -1581,6 +1657,7 @@ impl OneDrive {
             .outer_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 6 })
             .show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = 30.0;
+                ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     if crate::kit::btn(ui, p, "x", "").on_hover_text(t("Bỏ chọn (Esc)")).clicked() {
                         rq.clear_sel = true;
@@ -1633,22 +1710,34 @@ impl OneDrive {
         let (r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 10.0), Sense::hover());
         ui.painter().rect_filled(r, 5.0, p.bg3);
         if total > 0 {
+            // Whole and round in the last part's colour, each part square on top but for the
+            // round left end of the first.
+            let last = if b.cloud > 0 { "cloud" } else if b.local > 0 { "local" } else { "pinned" };
+            ui.painter().rect_filled(r, 5.0, badge(last, p.dark).1);
             let mut x = r.left();
             for (bytes, st) in [(b.pinned, "pinned"), (b.local, "local"), (b.cloud, "cloud")] {
                 let w = r.width() * share(bytes, total);
-                if w > 0.0 {
+                if w > 0.0 && st != last {
                     let seg = egui::Rect::from_min_size(egui::pos2(x, r.top()), egui::vec2(w, r.height()));
-                    ui.painter().with_clip_rect(r).rect_filled(seg, 0.0, badge(st, p.dark).1);
-                    x += w;
+                    let end = if x == r.left() { 5 } else { 0 };
+                    ui.painter().rect_filled(seg, egui::CornerRadius { nw: end, sw: end, ne: 0, se: 0 }, badge(st, p.dark).1);
                 }
+                x += w;
             }
         }
         ui.add_space(8.0);
         egui::Grid::new("od-folder-sum").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             field(ui, p, t("Nội dung"), crate::i18n::tf(format!("{} file · {} thư mục", b.files, b.dirs)));
-            field(ui, p, t("Trên máy này"), fmt_size(b.local + b.pinned));
-            field(ui, p, t("Luôn giữ"), fmt_size(b.pinned));
-            field(ui, p, t("Chỉ trên mạng"), fmt_size(b.cloud));
+            for (st, label, bytes) in [("local", t("Trên máy này"), b.local + b.pinned), ("pinned", t("Luôn giữ"), b.pinned), ("cloud", t("Chỉ trên mạng"), b.cloud)] {
+                // The dot is the part's colour in the bar.
+                ui.horizontal(|ui| {
+                    let (d, _) = ui.allocate_exact_size(egui::vec2(8.0, 12.0), Sense::hover());
+                    ui.painter().circle_filled(d.center(), 4.0, badge(st, p.dark).1);
+                    ui.label(RichText::new(label).size(12.0).color(p.fg3));
+                });
+                ui.label(RichText::new(fmt_size(bytes)).color(p.fg));
+                ui.end_row();
+            }
             if let Some((free, all)) = self.disk_space() {
                 field(ui, p, t("Ổ đĩa còn trống"), crate::i18n::tf(format!("{} / {}", fmt_size(free), fmt_size(all))));
             }
@@ -1678,9 +1767,8 @@ impl OneDrive {
         let base = self.cwd.clone().unwrap_or_default();
         let focus_idx = self.focus.as_ref().and_then(|f| shown.iter().position(|e| &e.path == f));
         let cut: HashSet<PathBuf> = self.clip.as_ref().filter(|c| c.cut).map(|c| c.paths.iter().cloned().collect()).unwrap_or_default();
-        let header = |ui: &mut egui::Ui, me: &mut Self, label: &str, key: SortKey| {
-            let arrow = if me.sort.0 == key { if me.sort.1 { " ▲" } else { " ▼" } } else { "" };
-            let r = ui.add(egui::Label::new(RichText::new(format!("{label}{arrow}")).family(crate::theme::semibold()).color(p.fg2)).sense(Sense::click()));
+        let header = |ui: &mut egui::Ui, me: &mut Self, icon: &str, label: &str, key: SortKey| {
+            let r = head_cell(ui, p, icon, label, (me.sort.0 == key).then_some(me.sort.1), key == SortKey::Size);
             let r = r.on_hover_text(crate::i18n::t("Bấm: sắp xếp · Chuột phải: chọn cột"));
             if r.clicked() {
                 me.sort = (key, if me.sort.0 == key { !me.sort.1 } else { true });
@@ -1703,7 +1791,7 @@ impl OneDrive {
         }
         table = table.column(Column::exact(30.0)).column(Column::remainder().at_least(120.0).clip(true));
         if sc.state {
-            table = table.column(Column::exact(if state_full { 190.0 } else { 36.0 }));
+            table = table.column(Column::exact(if state_full { 190.0 } else { 44.0 }));
         }
         if sc.kind {
             table = table.column(Column::exact(90.0));
@@ -1719,8 +1807,8 @@ impl OneDrive {
                 // The icon column sorts by type (extension).
                 h.col(|ui| {
                     let on = self.sort.0 == SortKey::Type;
-                    let txt = if on { if self.sort.1 { "▲" } else { "▼" } } else { "◇" };
-                    let r = ui.add(egui::Label::new(RichText::new(txt).family(crate::theme::semibold()).color(if on { p.fg2 } else { p.fg3 })).sense(Sense::click()));
+                    // Marked only when the Type column is not there to say it.
+                    let r = head_cell(ui, p, if on && !sc.kind { "" } else { "sort" }, "", (on && !sc.kind).then_some(self.sort.1), false);
                     let r = r.on_hover_text(crate::i18n::t("Sắp xếp theo loại · Chuột phải: chọn cột"));
                     if r.clicked() {
                         self.sort = (SortKey::Type, if on { !self.sort.1 } else { true });
@@ -1728,19 +1816,19 @@ impl OneDrive {
                     }
                     r.context_menu(|ui| self.cols_menu(ui));
                 });
-                h.col(|ui| header(ui, self, crate::i18n::t("Tên"), SortKey::Name));
+                h.col(|ui| header(ui, self, "", crate::i18n::t("Tên"), SortKey::Name));
                 if sc.state {
-                    h.col(|ui| header(ui, self, if state_full { crate::i18n::t("Trạng thái") } else { "☁" }, SortKey::State));
+                    h.col(|ui| header(ui, self, if state_full { "" } else { "cloud" }, if state_full { crate::i18n::t("Trạng thái") } else { "" }, SortKey::State));
                 }
                 if sc.kind {
-                    h.col(|ui| header(ui, self, crate::i18n::t("Loại"), SortKey::Type));
+                    h.col(|ui| header(ui, self, "", crate::i18n::t("Loại"), SortKey::Type));
                 }
                 if sc.modified {
-                    h.col(|ui| header(ui, self, crate::i18n::t("Sửa đổi"), SortKey::Modified));
+                    h.col(|ui| header(ui, self, "", crate::i18n::t("Sửa đổi"), SortKey::Modified));
                 }
                 if sc.size {
                     h.col(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| header(ui, self, crate::i18n::t("Kích thước"), SortKey::Size));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| header(ui, self, "", crate::i18n::t("Kích thước"), SortKey::Size));
                     });
                 }
             })
@@ -1755,8 +1843,8 @@ impl OneDrive {
                         row.set_hovered(true);
                     }
                     row.col(|ui| {
-                        let (g, c) = icon(e, p);
-                        ui.label(RichText::new(g).size(16.0).color(c));
+                        let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::hover());
+                        paint_icon(ui, r.center(), 18.0, e, p);
                     });
                     row.col(|ui| {
                         // Cut items are dimmed until pasted, as in Explorer.
@@ -1777,12 +1865,7 @@ impl OneDrive {
                     });
                     if sc.state {
                         row.col(|ui| {
-                            let (txt, fg, bg) = badge(e.state, p.dark);
-                            if state_full {
-                                pill(ui, txt, fg, bg);
-                            } else {
-                                pill(ui, state_glyph(e.state), fg, bg).on_hover_text(txt);
-                            }
+                            pill(ui, p, e.state, state_full);
                         });
                     }
                     if sc.kind {
@@ -1833,8 +1916,11 @@ impl OneDrive {
     fn grid_ui(&mut self, ui: &mut egui::Ui, p: &Palette, shown: &[Entry], sizes: &HashMap<PathBuf, SizeSum>, avail: f32, actions: &mut Vec<Action>, rq: &mut Reqs) {
         // Sorting, as the list's column headers do. Between the two side panels the row wraps.
         let top = ui.cursor().top();
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(6.0);
+            // One height for the label, the choices and the button, so they sit level.
+            ui.spacing_mut().interact_size.y = 30.0;
+            ui.add_space(8.0);
             ui.label(RichText::new(crate::i18n::t("Sắp xếp")).size(12.0).color(p.fg3));
             let mut k = self.sort.0;
             let keys = [(SortKey::Name, crate::i18n::t("Tên")), (SortKey::Modified, crate::i18n::t("Sửa đổi")), (SortKey::Size, crate::i18n::t("Kích thước")), (SortKey::Type, crate::i18n::t("Loại")), (SortKey::State, crate::i18n::t("Trạng thái"))];
@@ -1842,8 +1928,8 @@ impl OneDrive {
                 self.sort = (k, true);
                 self.save();
             }
-            let (arrow, tip) = if self.sort.1 { ("▲", crate::i18n::t("Tăng dần")) } else { ("▼", crate::i18n::t("Giảm dần")) };
-            if crate::kit::btn(ui, p, "", arrow).on_hover_text(tip).clicked() {
+            let (arrow, tip) = if self.sort.1 { ("arrow-up", crate::i18n::t("Tăng dần")) } else { ("arrow-down", crate::i18n::t("Giảm dần")) };
+            if crate::kit::btn(ui, p, arrow, "").on_hover_text(tip).clicked() {
                 self.sort.1 = !self.sort.1;
                 self.save();
             }
@@ -1932,23 +2018,24 @@ impl OneDrive {
             painter.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
         } else {
-            let (g, c) = icon(e, p);
-            painter.text(pic.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(40.0), c);
+            paint_icon(ui, pic.center(), 48.0, e, p);
         }
         // The sync state: a small dot at the picture's corner.
         let (_, fg, bg) = badge(e.state, p.dark);
         let dot = pic.right_top() + egui::vec2(-2.0, 6.0);
         painter.circle_filled(dot, 9.0, surfaces(p).1);
         painter.circle_filled(dot, 9.0, bg);
-        painter.text(dot, egui::Align2::CENTER_CENTER, state_glyph(e.state), egui::FontId::proportional(10.5), fg);
+        crate::icons::paint(ui, egui::Rect::from_center_size(dot, egui::Vec2::splat(12.0)), state_icon(e.state), 12.0, fg);
         let mut job = egui::text::LayoutJob::single_section(e.name.clone(), egui::TextFormat::simple(egui::FontId::proportional(12.5), p.fg));
         job.wrap = egui::text::TextWrapping { max_width: TILE_W - 12.0, max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
         job.halign = egui::Align::Center;
         let g = painter.layout_job(job);
+        // The size under the name, whether that takes one line or two.
+        let meta_y = pic.bottom() + 8.0 + g.size().y + 9.0;
         painter.galley(egui::pos2(rect.center().x, pic.bottom() + 8.0), g, p.fg);
         let meta = if e.dir { size.map(size_label).unwrap_or_default() } else { fmt_size(e.size) };
         if !meta.is_empty() {
-            painter.text(egui::pos2(rect.center().x, rect.bottom() - 10.0), egui::Align2::CENTER_CENTER, meta, egui::FontId::proportional(11.0), p.fg3);
+            painter.text(egui::pos2(rect.center().x, meta_y), egui::Align2::CENTER_CENTER, meta, egui::FontId::proportional(11.0), p.fg3);
         }
         resp
     }
@@ -2139,8 +2226,7 @@ impl OneDrive {
                 let ir = fit(tex.resolution_vec2(), r.shrink(10.0), 1.0);
                 ui.painter().image(tex.id(), ir, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
             } else {
-                let (g, c) = icon(&e, p);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(56.0), c);
+                paint_icon(ui, r.center(), 64.0, &e, p);
                 if e.state == "cloud" && is_image_ext(&ext_of(&e.path)) {
                     ui.painter().text(egui::pos2(r.center().x, r.bottom() - 14.0), egui::Align2::CENTER_CENTER, t("Chưa có trên máy này: không xem trước"), egui::FontId::proportional(11.0), p.fg3);
                 }
@@ -2148,8 +2234,7 @@ impl OneDrive {
             ui.add_space(10.0);
             ui.add(egui::Label::new(RichText::new(&e.name).family(crate::theme::semibold()).size(15.0)).wrap());
             ui.add_space(4.0);
-            let (txt, fg, bg) = badge(e.state, p.dark);
-            pill(ui, txt, fg, bg);
+            pill(ui, p, e.state, true);
             ui.add_space(10.0);
             let created = self.created_of(&e.path);
             egui::Grid::new("od-details-grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -2178,7 +2263,7 @@ impl OneDrive {
                         field(ui, p, t("Nội dung"), crate::i18n::tf(format!("{} file · {} thư mục", s.files, s.dirs)));
                     }
                 } else {
-                    field(ui, p, t("Kích thước"), crate::i18n::tf(format!("{} ({} byte)", fmt_size(e.size), e.size)));
+                    field(ui, p, t("Kích thước"), crate::i18n::tf(format!("{} ({} byte)", fmt_size(e.size), crate::tb_net::group_digits(e.size.into()))));
                 }
                 field(ui, p, t("Sửa đổi"), fmt_date(e.mtime));
                 if let Some(c) = created {
@@ -2558,22 +2643,61 @@ fn modal_w(ctx: &egui::Context, want: f32) -> f32 {
     want.min(ctx.content_rect().width() - 80.0).max(240.0)
 }
 
-/// A Files On-Demand state pill: a 20 px tinted capsule with coloured text, centred in its row.
-fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
-    let g = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), fg);
-    let (r, resp) = ui.allocate_exact_size(egui::vec2((g.size().x + 16.0).max(20.0), 20.0), Sense::hover());
+/// A Files On-Demand state pill: a 20 px tinted capsule with the state's icon and name, centred
+/// in its row; the icon alone (the name on hover) when not `full`.
+fn pill(ui: &mut egui::Ui, p: &Palette, state: &str, full: bool) -> egui::Response {
+    let (txt, fg, bg) = badge(state, p.dark);
+    let g = full.then(|| ui.painter().layout_no_wrap(state_name(txt).to_string(), egui::FontId::proportional(12.0), fg));
+    let w = g.as_ref().map_or(28.0, |g| g.size().x + 34.0);
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 20.0), Sense::hover());
+    // On the card's colour first: the tint alone faded into a selected row.
+    ui.painter().rect_filled(r, 10.0, surfaces(p).1);
     ui.painter().rect_filled(r, 10.0, bg);
-    ui.painter().galley(r.center() - g.size() / 2.0, g, fg);
-    resp
+    let ix = if full { r.left() + 15.0 } else { r.center().x };
+    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(ix, r.center().y), egui::Vec2::splat(13.0)), state_icon(state), 13.0, fg);
+    match g {
+        Some(g) => {
+            ui.painter().galley(egui::pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0), g, fg);
+            resp
+        }
+        None => resp.on_hover_text(state_name(txt)),
+    }
 }
 
-/// The sync state as one glyph (narrow list, grid tiles).
-fn state_glyph(state: &str) -> &'static str {
+/// The sync state's icon.
+fn state_icon(state: &str) -> &'static str {
     match state {
-        "cloud" => "☁",
-        "pinned" => "●",
-        _ => "✓",
+        "cloud" => "cloud",
+        "pinned" => "pin",
+        _ => "check",
     }
+}
+
+/// A badge text without the glyph it starts with (an icon is drawn instead).
+fn state_name(badge: &str) -> &str {
+    badge.trim_start_matches(['☁', '●', '✓', ' '])
+}
+
+/// A column header: an icon or a label, and a chevron when the list is sorted by it (before the
+/// label in a right-aligned column, so the label stays over its numbers).
+fn head_cell(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, sorted: Option<bool>, right: bool) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::new(13.0, crate::theme::semibold()), Color32::PLACEHOLDER);
+    let main = if icon.is_empty() { g.size().x } else { 16.0 };
+    let gap = if sorted.is_some() && main > 0.0 { 4.0 } else { 0.0 };
+    let mark = if sorted.is_some() { 13.0 } else { 0.0 };
+    let (r, resp) = ui.allocate_exact_size(egui::vec2((main + gap + mark).max(16.0), 24.0), Sense::click());
+    let fg = if resp.hovered() { p.fg } else if icon == "sort" { p.fg3 } else { p.fg2 };
+    let (x, mark_x) = if right { (r.right() - main, r.left()) } else { (r.left(), r.left() + main + gap) };
+    if icon.is_empty() {
+        ui.painter().galley(egui::pos2(x, r.center().y - g.size().y / 2.0), g, fg);
+    } else {
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(x + 8.0, r.center().y), egui::Vec2::splat(15.0)), icon, 15.0, fg);
+    }
+    if let Some(asc) = sorted {
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(mark_x + 6.5, r.center().y), egui::Vec2::splat(13.0)), if asc { "chevron-up" } else { "chevron-down" }, 13.0, p.accent);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp
 }
 
 /// What the sync state means, for the details panel.
@@ -2618,7 +2742,7 @@ fn toolbar_mode(w: f32) -> (bool, bool) {
     } else if w >= 1240.0 {
         (true, false)
     } else {
-        (false, true)
+        (w < 960.0, true)
     }
 }
 
@@ -2848,22 +2972,50 @@ fn badge(state: &str, dark: bool) -> (&'static str, Color32, Color32) {
     }
 }
 
+/// An item's line icon and its colour, by type (readable on the page and the card).
 fn icon(e: &Entry, p: &Palette) -> (&'static str, Color32) {
     if e.dir {
-        return ("📁", folder_color(p));
+        return ("folder", folder_color(p));
     }
-    let g = match e.path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("pdf") => "📕",
-        Some("doc" | "docx") => "📘",
-        Some("xls" | "xlsx" | "csv") => "📗",
-        Some("ppt" | "pptx") => "📙",
-        Some("zip" | "rar" | "7z") => "🗜",
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") => "🖼",
-        Some("mp4" | "mov" | "mkv" | "avi") => "🎞",
-        Some("mp3" | "wav" | "flac") => "🎵",
-        _ => "📄",
+    let (name, rgb) = match ext_of(&e.path).as_str() {
+        "pdf" => ("file", 0xd1_3b_3b),
+        "doc" | "docx" | "odt" | "rtf" => ("file", 0x2b_7c_d3),
+        "xls" | "xlsx" | "xlsm" | "csv" | "ods" => ("table", 0x1f_9d_57),
+        "ppt" | "pptx" | "odp" => ("file", 0xd3_5a_30),
+        _ => match kind_of(e) {
+            Kind::Archive => ("stash", 0x9a_7b_3c),
+            Kind::Image => ("image", 0x8e_5b_d0),
+            Kind::Media => ("play", 0xc2_47_8f),
+            Kind::Code => ("code", 0x0e_8f_9c),
+            _ => ("file", 0x6b_8a_b8),
+        },
     };
-    (g, Color32::from_rgb(0x6b, 0x8a, 0xb8))
+    let c = Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+    let (page, card) = surfaces(p);
+    (name, crate::theme::readable_on(c, &[page, card], p.fg, 3.0))
+}
+
+/// Draws `e`'s icon `size` px square around `c`; folders and pages lightly filled, so the two
+/// tell apart at a glance.
+fn paint_icon(ui: &egui::Ui, c: egui::Pos2, size: f32, e: &Entry, p: &Palette) {
+    let (name, color) = icon(e, p);
+    let u = size / 24.0;
+    let at = |x: f32, y: f32| c + egui::vec2((x - 12.0) * u, (y - 12.0) * u);
+    let part = |a: egui::Pos2, b: egui::Pos2| {
+        ui.painter().rect_filled(egui::Rect::from_two_pos(a, b), 0.0, color.gamma_multiply(if e.dir { 0.35 } else { 0.12 }));
+    };
+    match name {
+        "folder" => {
+            part(at(3.0, 6.0), at(10.0, 8.0));
+            part(at(3.0, 8.0), at(21.0, 19.0));
+        }
+        "file" => {
+            part(at(6.0, 3.0), at(14.0, 7.0));
+            part(at(6.0, 7.0), at(18.0, 21.0));
+        }
+        _ => {}
+    }
+    crate::icons::paint(ui, egui::Rect::from_center_size(c, egui::Vec2::splat(size)), name, size, color);
 }
 
 pub fn fmt_size(n: u64) -> String {
@@ -3370,7 +3522,8 @@ impl OneDrive {
                 ui.label(RichText::new(if target.is_some() { crate::i18n::t("Đổi tên") } else { crate::i18n::t("Thư mục mới") }).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
                 let r = ui.add(egui::TextEdit::singleline(name).id(edit_id).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-                if !r.has_focus() && !r.lost_focus() {
+                // On opening, and when nothing has it (a refused Enter): Tab still reaches the buttons.
+                if sel.is_some() || (!r.lost_focus() && ui.memory(|m| m.focused().is_none())) {
                     r.request_focus();
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -3550,7 +3703,8 @@ impl OneDrive {
     fn goto_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(text) = self.goto_input.as_mut() else { return };
         let edit_id = egui::Id::NULL.with("od-goto-edit");
-        if std::mem::take(&mut self.goto_sel) {
+        let opening = std::mem::take(&mut self.goto_sel);
+        if opening {
             let mut st = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
             let n = text.chars().count();
             st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
@@ -3566,7 +3720,7 @@ impl OneDrive {
                 ui.label(RichText::new(crate::i18n::t("Đi tới đường dẫn")).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
                 let r = ui.add(egui::TextEdit::singleline(text).id(edit_id).hint_text(r"C:\Users\…\OneDrive\…").desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-                if !r.has_focus() && !r.lost_focus() {
+                if opening || (!r.lost_focus() && ui.memory(|m| m.focused().is_none())) {
                     r.request_focus();
                 }
                 if r.changed() {
@@ -3642,12 +3796,10 @@ impl OneDrive {
             ui.add(egui::Label::new(RichText::new(s).size(11.5).color(p.fg3)).wrap());
         };
         egui::ScrollArea::vertical().id_salt("od-side-scroll").auto_shrink(false).show(ui, |ui| {
-            let w = (ui.available_width() - 44.0).max(40.0);
             let (open, _) = crate::kit::section(ui, p, "od-side-roots", "OneDrive", self.roots.len(), true, None);
             if open {
                 for (name, path) in &self.roots {
-                    let label = crate::kit::elide(ui, name, w, 13.0);
-                    if crate::kit::tree_row(ui, p, "cloud", &label, "", false, is_cwd(path)).on_hover_text(path.display().to_string()).clicked() {
+                    if crate::kit::tree_row(ui, p, "cloud", name, "", false, is_cwd(path)).on_hover_text(path.display().to_string()).clicked() {
                         rq.goto = Some(path.clone());
                     }
                 }
@@ -3664,9 +3816,8 @@ impl OneDrive {
                 }
                 for f in &self.favs {
                     let there = dir_exists(f);
-                    let label = crate::kit::elide(ui, &name_of(f), w, 13.0);
                     let extra = if there { "" } else { t("(không còn)") };
-                    let r = crate::kit::tree_row(ui, p, "star", &label, extra, false, is_cwd(f)).on_hover_text(f.display().to_string());
+                    let r = crate::kit::tree_row(ui, p, "star", &name_of(f), extra, false, is_cwd(f)).on_hover_text(f.display().to_string());
                     if r.clicked() {
                         rq.goto = Some(f.clone());
                     }
@@ -3689,8 +3840,7 @@ impl OneDrive {
                     hint(ui, t("Các file mở từ tab này sẽ hiện ở đây."));
                 }
                 for f in &self.recent {
-                    let label = crate::kit::elide(ui, &name_of(f), w, 13.0);
-                    let r = crate::kit::tree_row(ui, p, "history", &label, "", false, false).on_hover_text(f.display().to_string());
+                    let r = crate::kit::tree_row(ui, p, "history", &name_of(f), "", false, false).on_hover_text(f.display().to_string());
                     if r.clicked() {
                         rq.open_path = Some(f.clone());
                     }
@@ -3993,6 +4143,10 @@ impl OneDrive {
                 // Progress, then the summary.
                 ui.horizontal_wrapped(|ui| {
                     let small = |s: String, col: Color32| RichText::new(s).size(12.0).color(col);
+                    if c.done {
+                        // The notes start with their own " · ".
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                    }
                     if !c.done {
                         ui.add(egui::Spinner::new().size(12.0).color(p.accent));
                         let s = if c.hashing { crate::i18n::tf(format!("Đang so nội dung… {}/{} file", c.hashed, c.to_hash)) } else { crate::i18n::tf(format!("Đang đọc… {} thư mục · {} file", c.dirs, c.files)) };
@@ -4051,8 +4205,8 @@ impl OneDrive {
                             });
                             return;
                         }
-                        let mut row = |ui: &mut egui::Ui, e: &Entry, right: String| {
-                            let r = report_row(ui, p, e, &base, &right).on_hover_text(e.path.display().to_string());
+                        let mut row = |ui: &mut egui::Ui, e: &Entry, right: String, state: bool| {
+                            let r = report_row(ui, p, e, &base, &right, state).on_hover_text(e.path.display().to_string());
                             if r.clicked() {
                                 locate = Some(e.path.clone());
                             }
@@ -4071,8 +4225,7 @@ impl OneDrive {
                         match kind {
                             ReportKind::Large => {
                                 for e in large {
-                                    let right = format!("{}  {}", fmt_size(e.size), state_glyph(e.state));
-                                    row(ui, e, right);
+                                    row(ui, e, fmt_size(e.size), true);
                                 }
                             }
                             ReportKind::Dupes => {
@@ -4086,7 +4239,7 @@ impl OneDrive {
                                         ui.label(RichText::new(head).size(12.0).family(crate::theme::semibold()).color(p.fg2));
                                     });
                                     for e in &g.items {
-                                        row(ui, e, fmt_time(e.mtime));
+                                        row(ui, e, fmt_time(e.mtime), false);
                                     }
                                 }
                             }
@@ -4126,8 +4279,9 @@ impl OneDrive {
     }
 }
 
-/// A row of a report: the icon, the name (and where it is under `base`), `right` at the end.
-fn report_row(ui: &mut egui::Ui, p: &Palette, e: &Entry, base: &Path, right: &str) -> egui::Response {
+/// A row of a report: the icon, the name (and where it is under `base`), `right` at the end
+/// and after it, with `state`, the sync state's icon.
+fn report_row(ui: &mut egui::Ui, p: &Palette, e: &Entry, base: &Path, right: &str, state: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::click());
     if !ui.is_rect_visible(rect) {
         return resp;
@@ -4137,13 +4291,17 @@ fn report_row(ui: &mut egui::Ui, p: &Palette, e: &Entry, base: &Path, right: &st
     }
     let cy = rect.center().y;
     let right_g = ui.painter().layout_no_wrap(right.to_string(), egui::FontId::proportional(12.5), p.fg2);
-    let right_w = right_g.size().x;
+    // The icon has a place of its own, so the sizes line up.
+    let state_w = if state { 22.0 } else { 0.0 };
+    let right_w = right_g.size().x + state_w;
     let avail = (rect.width() - 30.0 - right_w - 24.0).max(40.0);
     let name = crate::kit::elide(ui, &e.name, (avail * 0.6).max(60.0), 13.0);
     let rel = rel_parent(&e.path, base);
     let painter = ui.painter();
-    let (g, c) = icon(e, p);
-    painter.text(egui::pos2(rect.left() + 14.0, cy), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(15.0), c);
+    paint_icon(ui, egui::pos2(rect.left() + 15.0, cy), 16.0, e, p);
+    if state {
+        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, cy), egui::Vec2::splat(14.0)), state_icon(e.state), 14.0, badge(e.state, p.dark).1);
+    }
     painter.galley(egui::pos2(rect.right() - 8.0 - right_w, cy - right_g.size().y / 2.0), right_g, p.fg2);
     let name_g = painter.layout_no_wrap(name, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
     let name_w = name_g.size().x;
@@ -4830,22 +4988,25 @@ fn cmp_entries(a: &Entry, b: &Entry, k: SortKey, asc: bool, sizes: &HashMap<Path
 /// "007" = "7" then the shorter first); fully equal ones by their exact text.
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let (la, lb) = (a.to_lowercase(), b.to_lowercase());
-    let (mut x, mut y) = (la.chars().peekable(), lb.chars().peekable());
+    // Lower-cased as it goes, not into two new strings: this runs for every pair of a sort, and
+    // the list is sorted again each frame.
+    fn low(s: &str) -> impl Iterator<Item = char> + '_ {
+        s.chars().flat_map(char::to_lowercase)
+    }
+    fn run(it: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> String {
+        let mut s = String::new();
+        while let Some(c) = it.next_if(char::is_ascii_digit) {
+            s.push(c);
+        }
+        s
+    }
+    let (mut x, mut y) = (low(a).peekable(), low(b).peekable());
     loop {
         match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return la.cmp(&lb).then_with(|| a.cmp(b)),
+            (None, None) => return low(a).cmp(low(b)).then_with(|| a.cmp(b)),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut s = String::new();
-                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
-                        s.push(c);
-                        it.next();
-                    }
-                    s
-                };
                 let (ra, rb) = (run(&mut x), run(&mut y));
                 let (ta, tb) = (ra.trim_start_matches('0'), rb.trim_start_matches('0'));
                 let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| ra.len().cmp(&rb.len()));
@@ -5060,7 +5221,8 @@ fn is_text_file(path: &std::path::Path, ext: &str, size: u64) -> bool {
     if TEXT.contains(&ext) {
         return true;
     }
-    if !ext.is_empty() || size > 2 * 1024 * 1024 {
+    // One that is online only is not read here: that would download it on the UI thread.
+    if !ext.is_empty() || size > 2 * 1024 * 1024 || demo::on() || !on_device(path) {
         return false;
     }
     use std::io::Read;
@@ -5366,6 +5528,12 @@ mod tests {
         assert_eq!(toolbar_mode(1300.0), (true, false));
         assert_eq!(toolbar_mode(1200.0), (false, true));
         assert_eq!(toolbar_mode(800.0).1, true);
+        assert_eq!(toolbar_mode(960.0), (false, true));
+        assert_eq!(toolbar_mode(959.0), (true, true));
+        // The badge texts lose the glyph an icon stands for, in any language.
+        assert_eq!(state_name("☁ Chỉ trên mạng"), "Chỉ trên mạng");
+        assert_eq!(state_name("● Always on this device"), "Always on this device");
+        assert_eq!(state_name("On this device"), "On this device");
         let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 50.0));
         let f = fit(egui::vec2(400.0, 100.0), r, 1.0);
         assert_eq!((f.width(), f.height(), f.center()), (100.0, 25.0, r.center()));
