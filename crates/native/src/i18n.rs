@@ -8847,6 +8847,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Commit tất cả", "Commit all"),
             ("Stage mọi thay đổi, kể cả file mới, rồi commit (Ctrl+Enter)", "Stage every change, including new files, then commit (Ctrl+Enter)"),
             ("Dòng cuối cũ không có ký tự xuống dòng nên không thể tách riêng các dòng này: hãy chọn cả các dòng + ngay sau nó.", "The old last line has no newline at its end, so these lines cannot be separated: also select the + lines right after it."),
+            ("# Body không được lưu vì có thể chứa mật khẩu hoặc khoá.", "# The body was not saved because it may contain a password or key."),
+            ("Sao chép _id", "Copy _id"),
+            ("Số index", "Indices"),
+            ("Số document", "Documents"),
+            ("Đĩa", "Disk"),
+            ("Nhấp: sắp xếp theo cột này\nChuột phải: di chuyển hoặc bỏ cột", "Click: sort by this column\nRight-click: move or remove the column"),
+            ("Bỏ cột", "Remove column"),
+            ("Chỉ xoá được khi tìm trong một index cụ thể: qua mẫu, alias hay data stream, cùng một _id có thể nằm ở nhiều index.", "Documents can be deleted only when searching one concrete index: behind a pattern, alias or data stream, the same _id may be in several indices."),
+            ("Gỡ alias {alias} khỏi {index}? Document không bị xoá, nhưng ứng dụng đọc / ghi qua alias này sẽ không thấy index nữa.", "Remove alias {alias} from {index}? No documents are deleted, but apps that read or write through this alias will no longer see the index."),
+            ("Số ở trường {at} dài hơn mức giữ được chính xác, có thể đã bị làm tròn: lưu sẽ ghi số như hiện ở trên.", "The number in field {at} is longer than can be kept exactly and may have been rounded: saving writes it as shown above."),
+            ("Tôi đã kiểm tra, vẫn lưu", "I have checked it, save anyway"),
+            ("Xác nhận số có thể đã bị làm tròn trước", "First confirm the number that may have been rounded"),
         ])
     })
 }
