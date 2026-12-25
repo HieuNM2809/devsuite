@@ -207,8 +207,9 @@ fn parse_refs(refs_out: &str, stash_out: &str, remote_out: &str) -> Refs {
         if !r.remote_names.iter().any(|x| x == name) {
             r.remote_names.push(name.into());
         }
-        if rest.ends_with("(fetch)") {
-            r.remote_urls.insert(name.into(), rest.trim_end_matches("(fetch)").trim().into());
+        // A partial clone has its filter after it: "url (fetch) [blob:none]".
+        if let Some((url, _)) = rest.rsplit_once(" (fetch)") {
+            r.remote_urls.insert(name.into(), url.trim().into());
         }
     }
     r
@@ -356,6 +357,9 @@ async fn snapshot(Json(r): Json<SnapReq>) -> Response {
         if r.all {
             log_args.extend(s(&["--branches", "--remotes", "--tags"]));
         }
+        // Without HEAD, for a branch that has no commit yet (see below).
+        let mut unborn_args = log_args.clone();
+        unborn_args.push("--".into());
         log_args.extend(s(&["HEAD", "--"]));
         let (st, refs, stash, remotes, log) = std::thread::scope(|sc| {
             let st = sc.spawn(|| git_ok(repo, s(&["status", "--porcelain=v2", "--branch", "-z", "-uall"])));
@@ -379,6 +383,10 @@ async fn snapshot(Json(r): Json<SnapReq>) -> Response {
         });
         let status = parse_status(&st?);
         let refs = parse_refs(&refs, &stash, &remotes);
+        // On an unborn branch (`switch --orphan`, a fetch into a new repository) git refuses
+        // HEAD, but the other branches still have a history to show.
+        let unborn = status.oid.as_deref() == Some("(initial)");
+        let log = if log.0 != 0 && r.all && unborn { git_any(repo, unborn_args) } else { log };
         let mut commits = if log.0 == 0 { parse_log(&log.1) } else { Vec::new() };
         let more = commits.len() > limit;
         commits.truncate(limit);
@@ -453,7 +461,7 @@ async fn commit(Json(r): Json<CommitReq>) -> Response {
     blocking(move || {
         let repo = r.repo.as_str();
         rev_arg(&r.sha)?;
-        let meta = git_ok(repo, vec!["show".into(), "-s".into(), "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B".into(), r.sha.clone()])?;
+        let meta = git_ok(repo, vec!["show".into(), "-s".into(), "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%cn%x1f%ct%x1f%B".into(), r.sha.clone(), "--".into()])?;
         let f: Vec<&str> = meta.splitn(8, '\x1f').collect();
         if f.len() < 8 {
             return Err("unexpected git show output".into());
@@ -464,7 +472,7 @@ async fn commit(Json(r): Json<CommitReq>) -> Response {
         let base = parents.first().cloned();
         let (mut files, extra) = std::thread::scope(|sc| {
             let main = sc.spawn(|| match &base {
-                Some(b) => git_any(repo, vec!["diff".into(), "--name-status".into(), "-M".into(), "-z".into(), b.clone(), r.sha.clone()]).1,
+                Some(b) => git_any(repo, vec!["diff".into(), "--name-status".into(), "-M".into(), "-z".into(), b.clone(), r.sha.clone(), "--".into()]).1,
                 None => git_any(repo, vec!["diff-tree".into(), "--no-commit-id".into(), "--root".into(), "-r".into(), "--name-status".into(), "-M".into(), "-z".into(), r.sha.clone()]).1,
             });
             // A stash keeps untracked files in its third parent.
@@ -509,11 +517,17 @@ struct DiffOut {
 }
 
 fn parse_hunk_head(l: &str) -> (u32, u32) {
-    // @@ -a[,b] +c[,d] @@
-    let mut it = l.split_whitespace().skip(1);
+    // @@ -a[,b] +c[,d] @@, or for a conflicted file @@@ -a,b -c,d +e,f @@@
+    let mut it = l.split_whitespace().skip(1).take_while(|x| !x.starts_with("@@"));
     // `get`: a line of a `show --format` message may start with "@@ é", not a hunk head.
     let num = |x: Option<&str>| x.and_then(|v| v.get(1..)?.split(',').next()?.parse().ok()).unwrap_or(0);
-    (num(it.next()), num(it.next()))
+    (num(it.next()), num(it.find(|x| x.starts_with('+'))))
+}
+
+/// Number of new-side lines in a hunk, from its `@@` line.
+fn hunk_new_count(l: &str) -> u32 {
+    let new = l.split_whitespace().skip(1).find(|x| x.starts_with('+')).unwrap_or("+0,0");
+    new.split_once(',').map_or(1, |(_, n)| n.parse().unwrap_or(0))
 }
 
 fn parse_diff(text: &str) -> DiffOut {
@@ -522,7 +536,8 @@ fn parse_diff(text: &str) -> DiffOut {
     let mut in_hunk = false;
     for raw in text.split('\n') {
         let l = raw.strip_suffix('\r').unwrap_or(raw);
-        if raw.starts_with("diff --git") {
+        // "--cc" / "--combined": a file with merge conflicts.
+        if ["diff --git ", "diff --cc ", "diff --combined "].iter().any(|p| raw.starts_with(p)) {
             header = vec![raw.to_string()];
             in_hunk = false;
             continue;
@@ -614,7 +629,8 @@ async fn gutter(Json(r): Json<GutterReq>) -> Response {
         let p = std::path::Path::new(&r.path);
         let dir = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (code, out) = git_any(&dir, vec!["diff".into(), "--no-color".into(), "--no-ext-diff".into(), "-U0".into(), "HEAD".into(), "--".into(), name]);
+        // Literal: "[id].tsx" is a file name here, not a pattern that also matches "i.tsx".
+        let (code, out) = git_any(&dir, vec!["--literal-pathspecs".into(), "diff".into(), "--no-color".into(), "--no-ext-diff".into(), "--no-textconv".into(), "-U0".into(), "HEAD".into(), "--".into(), name]);
         let mut v: Vec<[u32; 3]> = Vec::new();
         if code == 0 {
             for l in out.lines().filter(|l| l.starts_with("@@")) {
@@ -717,6 +733,7 @@ fn default_hist() -> usize {
 async fn history(Json(r): Json<HistReq>) -> Response {
     blocking(move || {
         let args = vec![
+            "--literal-pathspecs".into(),
             "log".into(),
             "--follow".into(),
             "-M".into(),
@@ -830,6 +847,26 @@ fn rules() -> &'static [Rule] {
 
 const MAX_FINDINGS: usize = 800;
 
+fn is_secret_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or("");
+    name == ".env"
+        || (name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".sample"))
+        || name.ends_with(".pem")
+        || name.ends_with(".pfx")
+        || name.ends_with(".p12")
+        || name == "id_rsa"
+}
+
+/// Secret files in a change, from the file list: a binary key store (.pfx, .p12) or an empty
+/// file has no `+++` line in the patch.
+fn secret_findings(files: &[ReviewFile]) -> Vec<Finding> {
+    files
+        .iter()
+        .filter(|f| f.st != "D" && is_secret_file(&f.path))
+        .map(|f| Finding { path: f.path.clone(), line: 0, sev: "error", rule: "secret-file", msg: "File bí mật (.env / khoá) không nên commit", text: String::new() })
+        .collect()
+}
+
 /// Runs the review rules over the added lines of a `-U0` patch.
 fn review_findings(patch: &str) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -837,32 +874,28 @@ fn review_findings(patch: &str) -> Vec<Finding> {
     let mut ext = String::new();
     let mut line = 0u32;
     let mut trailing = 0u32;
+    // Added lines still to come in this hunk: "+++ x" there is a line of code ("++ x").
+    let mut left = 0u32;
     for raw in patch.split('\n') {
         let l = raw.strip_suffix('\r').unwrap_or(raw);
-        if let Some(p) = l.strip_prefix("+++ ") {
+        if let Some(p) = l.strip_prefix("+++ ").filter(|_| left == 0) {
+            // git ends a name that has a space in it with a tab.
+            let p = p.strip_suffix('\t').unwrap_or(p);
             path = p.strip_prefix("b/").unwrap_or(p).to_string();
             ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
             trailing = 0;
-            let name = path.rsplit('/').next().unwrap_or("");
-            let secret_file = name == ".env"
-                || (name.starts_with(".env.") && !name.ends_with(".example") && !name.ends_with(".sample"))
-                || name.ends_with(".pem")
-                || name.ends_with(".pfx")
-                || name.ends_with(".p12")
-                || name == "id_rsa";
-            if secret_file {
-                out.push(Finding { path: path.clone(), line: 0, sev: "error", rule: "secret-file", msg: "File bí mật (.env / khoá) không nên commit", text: String::new() });
-            }
             continue;
         }
         if l.starts_with("@@") {
             line = parse_hunk_head(l).1;
+            left = hunk_new_count(l);
             continue;
         }
         if l.starts_with("diff --git") || l.starts_with("--- ") || l.starts_with("index ") {
             continue;
         }
         let Some(code) = l.strip_prefix('+') else { continue };
+        left = left.saturating_sub(1);
         if out.len() >= MAX_FINDINGS {
             break;
         }
@@ -917,18 +950,22 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
             (mb, spec, range)
         };
         let diff = |extra: &[&str]| {
-            let mut a = s(&["diff", "-M", "--no-color", "--no-ext-diff"]);
+            let mut a = s(&["diff", "-M", "--no-color", "--no-ext-diff", "--no-textconv"]);
             a.extend(s(extra));
             a.extend(spec.iter().cloned());
+            // A branch may have the name of a folder ("docs"): git refuses it without "--".
+            a.push("--".into());
             a
         };
         let (ns, num, patch, log) = std::thread::scope(|sc| {
-            let ns = sc.spawn(|| git_any(repo, diff(&["--name-status", "-z"])).1);
-            let num = sc.spawn(|| git_any(repo, diff(&["--numstat", "-z"])).1);
-            let patch = sc.spawn(|| git_any(repo, diff(&["-U0"])).1);
-            let log = sc.spawn(|| if log_range.is_empty() { String::new() } else { git_any(repo, vec!["log".into(), LOG_FORMAT.into(), log_range.clone()]).1 });
+            let ns = sc.spawn(|| git_ok(repo, diff(&["--name-status", "-z"])));
+            let num = sc.spawn(|| git_ok(repo, diff(&["--numstat", "-z"])));
+            let patch = sc.spawn(|| git_ok(repo, diff(&["-U0"])));
+            let log = sc.spawn(|| if log_range.is_empty() { String::new() } else { git_any(repo, vec!["log".into(), LOG_FORMAT.into(), log_range.clone(), "--".into()]).1 });
             (ns.join().unwrap(), num.join().unwrap(), patch.join().unwrap(), log.join().unwrap())
         });
+        // A failed or oversized diff is an error, never a review with nothing to report.
+        let (ns, num, patch) = (ns?, num?, patch?);
         // numstat -z: "add\tdel\tpath\0", renames: "add\tdel\t\0old\0new\0"
         let mut stats: HashMap<String, (u32, u32, bool)> = HashMap::new();
         let t: Vec<&str> = num.split('\0').collect();
@@ -956,7 +993,8 @@ async fn review(Json(r): Json<ReviewReq>) -> Response {
                 ReviewFile { st: f.st, path: f.path, orig: f.orig, add, del, binary }
             })
             .collect();
-        let findings = review_findings(&patch);
+        let mut findings = secret_findings(&files);
+        findings.extend(review_findings(&patch));
         let commits = parse_log(&log);
         let (add, del) = files.iter().fold((0, 0), |(a, d), f| (a + f.add, d + f.del));
         Ok(json!({
@@ -1079,6 +1117,33 @@ mod tests {
         let f = review_findings(patch);
         assert!(f.iter().any(|x| x.rule == "console-log" && x.line == 2));
         assert!(f.iter().any(|x| x.rule == "hardcoded-secret" && x.line == 3));
+    }
+
+    #[test]
+    fn review_reads_odd_patches() {
+        // A name with a space ends with a tab; a line "++ b" is code, not a file header.
+        let patch = "diff --git a/my x.js b/my x.js\n--- a/my x.js\t\n+++ b/my x.js\t\n@@ -0,0 +1,3 @@\n+a\n+++ b\n+console.log(a);\ndiff --git a/y.js b/y.js\n--- a/y.js\n+++ b/y.js\n@@ -4 +4 @@\n-a\n+debugger\n";
+        let f: Vec<_> = review_findings(patch).iter().map(|x| (x.path.clone(), x.line, x.rule)).collect();
+        assert_eq!(f, vec![("my x.js".to_string(), 3, "console-log"), ("y.js".to_string(), 4, "debugger")]);
+        let file = |st: &str, path: &str| ReviewFile { st: st.into(), path: path.into(), orig: None, add: 0, del: 0, binary: false };
+        let f = secret_findings(&[file("A", "keys/a.pfx"), file("D", ".env"), file("A", ".env.example"), file("M", "a/.env")]);
+        assert_eq!(f.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(), ["keys/a.pfx", "a/.env"]);
+    }
+
+    #[test]
+    fn combined_diffs_split_by_file() {
+        let d = parse_diff("diff --cc a\n--- a/a\n+++ b/a\n@@@ -1,2 -3,2 +5,6 @@@ fn x\n++<<<<<<< HEAD\ndiff --cc b\n--- a/b\n+++ b/b\n@@@ -1 -1 +1,3 @@@\n++x\n");
+        assert_eq!(d.hunks.len(), 2);
+        assert_eq!((d.hunks[0].old, d.hunks[0].new), (1, 5));
+        assert_eq!(d.hunks[0].lines, vec!["++<<<<<<< HEAD"]);
+        assert_eq!(d.hunks[1].header, vec!["--- a/b", "+++ b/b"]);
+    }
+
+    #[test]
+    fn partial_clone_remote_url() {
+        let r = parse_refs("", "", "origin\thttps://x/y (fetch) [blob:none]\norigin\thttps://x/z (push)\n");
+        assert_eq!(r.remote_names, vec!["origin"]);
+        assert_eq!(r.remote_urls["origin"], "https://x/y");
     }
 
     #[test]
