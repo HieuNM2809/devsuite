@@ -216,7 +216,7 @@ const TILE_H: f32 = 144.0;
 const GRID_GAP: f32 = 8.0;
 const THUMB_BOX: f32 = 68.0;
 /// Thumbnails are decoded at twice the box (sharp on high-DPI screens); the details panel
-/// preview larger. At most THUMB_CAP / PREVIEW_CAP are kept, THUMB_JOBS decoded at a time.
+/// preview larger. At most THUMB_CAP (more in a large grid) / PREVIEW_CAP are kept, THUMB_JOBS decoded at a time.
 const THUMB_PX: u32 = 136;
 const PREVIEW_PX: u32 = 480;
 const THUMB_CAP: usize = 160;
@@ -422,6 +422,13 @@ struct ThumbCache<V> {
     tick: u64,
     done: HashMap<ThumbKey, (Option<V>, u64)>,
     pending: HashSet<ThumbKey>,
+}
+
+/// How many thumbnails to keep for a grid of `cols` by `rows` tiles: always more than are on
+/// screen (two rows can show in part), or the ones in view push each other out and are decoded
+/// again without end.
+fn thumb_cap(cols: usize, rows: usize) -> usize {
+    THUMB_CAP.max(2 * cols * (rows + 2))
 }
 
 impl<V: Clone> ThumbCache<V> {
@@ -1011,6 +1018,7 @@ impl OneDrive {
         self.poll_search(&ctx);
         self.poll_thumbs(&ctx);
         self.poll_sizes(&ctx);
+        self.drops_ui(ui, p, modal_before);
         // Mouse side buttons: Back / Forward. Not under a dialog: "New folder" would then be made
         // in another folder than the one it was asked for.
         if !modal_before && ui.rect_contains_pointer(ui.max_rect()) {
@@ -1991,6 +1999,7 @@ impl OneDrive {
         let stride = TILE_H + GRID_GAP;
         let h = (avail - (ui.cursor().top() - top).max(34.0)).max(120.0);
         self.page = ((h / stride).floor() as usize).max(1);
+        self.thumbs.cap = thumb_cap(cols, self.page);
         let focus_idx = self.focus.as_ref().and_then(|f| shown.iter().position(|e| &e.path == f));
         let searching = self.search.is_some();
         let base = self.cwd.clone().unwrap_or_default();
@@ -3105,12 +3114,57 @@ fn eq_ci(a: &Path, b: &Path) -> bool {
     if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
         return true;
     }
-    let norm = |p: &Path| {
-        let s = p.to_string_lossy().to_lowercase().replace('/', "\\");
-        s.trim_end_matches('\\').to_string()
-    };
-    norm(a) == norm(b)
+    path_key(a).trim_end_matches('\\') == path_key(b).trim_end_matches('\\')
 }
+
+/// A path as Windows compares it: capitals, `/` as `\`. Not `to_lowercase`, which makes one name
+/// of ß and ẞ, of K and the Kelvin sign, of Ω and the Ohm sign: those are different files.
+fn path_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .chars()
+        .map(|c| match c {
+            '/' => '\\',
+            _ if c.is_ascii() => c.to_ascii_uppercase(),
+            _ => {
+                let mut up = c.to_uppercase();
+                match (up.next(), up.next()) {
+                    // Only a real pair (đ / Đ), one letter each way.
+                    (Some(u), None) if u.to_lowercase().eq([c]) => u,
+                    _ => c,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Renames `old` to `new` and never replaces anything (`std::fs::rename` does): another item of
+/// that name is an AlreadyExists error, decided by Windows itself in one step. A change of case
+/// only is the same item and goes through.
+#[cfg(windows)]
+fn rename_new(old: &Path, new: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    // Past MAX_PATH only the \\?\ form works.
+    let wide = |p: &Path| {
+        let s = p.to_string_lossy();
+        if s.chars().count() < 240 || s.starts_with(r"\\?\") {
+            return windows::core::HSTRING::from(p.as_os_str());
+        }
+        let mut long = std::ffi::OsString::from(if s.starts_with(r"\\") { r"\\?\UNC\" } else { r"\\?\" });
+        long.push(s.strip_prefix(r"\\").unwrap_or(&s).replace('/', "\\"));
+        windows::core::HSTRING::from(long.as_os_str())
+    };
+    // The Win32 code inside the HRESULT, for the message and the kind of the error.
+    unsafe { MoveFileExW(&wide(old), &wide(new), MOVE_FILE_FLAGS(0)) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
+
+#[cfg(not(windows))]
+fn rename_new(old: &Path, new: &Path) -> std::io::Result<()> {
+    if new.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(old, new)
+}
+
 /// The OneDrive folder `p` is in (or is): whole folder names only, so "OneDrive - Contoso" is not
 /// taken for "OneDrive"; the longest one when they nest.
 fn root_for<'a>(roots: &'a [(String, PathBuf)], p: &Path) -> Option<&'a (String, PathBuf)> {
@@ -3119,15 +3173,14 @@ fn root_for<'a>(roots: &'a [(String, PathBuf)], p: &Path) -> Option<&'a (String,
 
 /// `p` is strictly under `root` (never `root` itself), compared without case as Windows does.
 fn inside(p: &Path, root: &Path) -> bool {
-    let p = p.to_string_lossy().to_lowercase().replace('/', "\\");
-    let r = root.to_string_lossy().to_lowercase().replace('/', "\\");
+    let (p, r) = (path_key(p), path_key(root));
     let r = r.trim_end_matches('\\');
     !r.is_empty() && p.len() > r.len() + 1 && p.starts_with(r) && p[r.len()..].starts_with('\\')
 }
 
 /// `paths` without those inside another of them.
 fn outermost(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let key = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string();
+    let key = |p: &Path| path_key(p).trim_end_matches('\\').to_string();
     let all: HashSet<String> = paths.iter().map(|p| key(p)).collect();
     paths.into_iter().filter(|p| !p.ancestors().skip(1).any(|a| all.contains(&key(a)))).collect()
 }
@@ -3638,13 +3691,7 @@ impl OneDrive {
         let result = match &target {
             _ if shot_run() => Err(crate::i18n::t("Không ghi trong chế độ chụp màn hình.").to_string()),
             Some(old) => {
-                let new = old.with_file_name(&name);
-                // A change of case only ("bao cao" to "Bao cao", "đ" to "Đ") is the same item.
-                if new.symlink_metadata().is_ok() && !eq_ci(&new, old) {
-                    Err(crate::i18n::tf(format!("{name} đã tồn tại")))
-                } else {
-                    std::fs::rename(old, &new).map_err(|e| e.to_string())
-                }
+                rename_new(old, &old.with_file_name(&name)).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { crate::i18n::tf(format!("{name} đã tồn tại")) } else { e.to_string() })
             }
             None => std::fs::create_dir(cwd.join(&name)).map_err(|e| e.to_string()),
         };
@@ -3929,7 +3976,9 @@ impl OneDrive {
     }
 
     /// Ctrl+C / Ctrl+X: keeps the items (inside a OneDrive folder) for Ctrl+V, and puts their
-    /// paths on the system clipboard (so Ctrl+V arrives, and other apps get the paths).
+    /// paths on the system clipboard (so Ctrl+V arrives, and other apps get the paths). A copy
+    /// also puts the files themselves there, for Explorer, mail and chat; a cut does not: another
+    /// app would only copy them, and the cut would look done.
     fn set_clip(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, cut: bool) {
         let mut paths: Vec<PathBuf> = paths.into_iter().filter(|p| self.in_onedrive(p)).collect();
         if paths.is_empty() {
@@ -3939,7 +3988,11 @@ impl OneDrive {
             // An item cut with its folder moves inside it, not out of it.
             paths = outermost(paths);
         }
-        ctx.copy_text(paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n"));
+        let text = paths.iter().map(|x| x.display().to_string()).collect::<Vec<_>>().join("\r\n");
+        // Not both: `copy_text` runs at the end of the frame and empties the clipboard first.
+        if cut || demo::on() || shot_run() || !clip_files::put(&paths, &text) {
+            ctx.copy_text(text);
+        }
         let n = paths.len();
         self.clip = Some(Clip { paths, cut });
         let msg = if cut { crate::i18n::tf(format!("Đã cắt {n} mục: mở thư mục đích rồi Ctrl+V")) } else { crate::i18n::tf(format!("Đã sao chép {n} mục: mở thư mục đích rồi Ctrl+V")) };
@@ -3958,20 +4011,82 @@ impl OneDrive {
             crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Chưa có gì để dán: chọn mục rồi Ctrl+C hoặc Ctrl+X."));
             return;
         };
-        let dest_ok = dir_exists(&dest) && self.roots.iter().any(|(_, r)| eq_ci(r, &dest) || inside(&dest, r));
-        if !dest_ok {
+        if !self.can_paste_into(&dest) {
             return err(crate::i18n::t("Chỉ dán được vào một thư mục OneDrive.").into());
         }
         let srcs: Vec<PathBuf> = srcs.into_iter().filter(|s| self.in_onedrive(s) && item_kind(s).is_some()).collect();
         if srcs.is_empty() {
             return err(crate::i18n::t("Các mục đã sao chép không còn, hoặc không nằm trong OneDrive.").into());
         }
-        match plan_paste(&srcs, &dest, cut, &item_kind) {
-            Err(e) => err(e),
-            Ok(items) if items.is_empty() => crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Không có gì để chuyển: các mục đã ở thư mục này.")),
+        self.follow_plan(ctx, plan_paste(&srcs, &dest, cut, &item_kind), cut);
+    }
+
+    /// A folder that is there, inside a OneDrive folder or the OneDrive folder itself.
+    fn can_paste_into(&self, dest: &Path) -> bool {
+        dir_exists(dest) && self.roots.iter().any(|(_, r)| eq_ci(r, dest) || inside(dest, r))
+    }
+
+    /// Starts a planned paste, or asks first when something of the same name is there.
+    fn follow_plan(&mut self, ctx: &egui::Context, plan: Result<Vec<PasteItem>, String>, cut: bool) {
+        match plan {
+            Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, e),
+            Ok(items) if items.is_empty() => crate::kit::toast(ctx, crate::kit::Kind::Info, if cut { crate::i18n::t("Không có gì để chuyển: các mục đã ở thư mục này.") } else { crate::i18n::t("Không có gì để sao chép: các mục đã ở thư mục này.") }),
             Ok(items) if items.iter().any(|i| i.conflict) => self.paste_confirm = Some(PastePending { items, cut }),
             Ok(items) => self.start_paste(ctx, items, cut, false),
         }
+    }
+
+    /// Files dragged over the page from Explorer: a hint naming the folder they would go to; once
+    /// dropped they are copied into it (never moved). `blocked`: a dialog is open.
+    fn drops_ui(&mut self, ui: &egui::Ui, p: &Palette, blocked: bool) {
+        let ctx = ui.ctx();
+        let (hovering, dropping) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), !i.raw.dropped_files.is_empty()));
+        if !hovering && !dropping {
+            return;
+        }
+        if hovering {
+            // The pointer sends no events while another app drags: the hint has to follow it.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let area = ui.max_rect();
+        // In a split window files dropped on the other tool are not for this page.
+        if drag_pos(ctx).is_some_and(|q| !area.contains(q)) {
+            return;
+        }
+        let Some(dest) = self.cwd.clone() else { return };
+        if dropping {
+            // Taken: a tool drawn after this one must not open them as well.
+            let files: Vec<PathBuf> = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)).iter().map(|f| f.path().to_path_buf()).filter(|f| !f.as_os_str().is_empty()).collect();
+            if files.is_empty() {
+                return;
+            }
+            let say = |kind, s: &str| crate::kit::toast(ctx, kind, s);
+            if blocked {
+                say(crate::kit::Kind::Info, crate::i18n::t("Chưa sao chép: đóng hộp thoại đang mở rồi thả lại."));
+            } else if self.pasting.is_some() {
+                say(crate::kit::Kind::Info, crate::i18n::t("Đang dán: chờ xong lần trước đã."));
+            } else if !self.can_paste_into(&dest) {
+                say(crate::kit::Kind::Error, crate::i18n::t("Chỉ dán được vào một thư mục OneDrive."));
+            } else {
+                self.follow_plan(ctx, plan_drop(&files, &dest, &item_kind), false);
+            }
+            return;
+        }
+        if blocked {
+            return;
+        }
+        let r = area.shrink(8.0);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("od-drop"))).with_clip_rect(area);
+        painter.rect(r, 10.0, crate::kit::mix(p.bg, p.accent, 0.08).gamma_multiply(0.94), egui::Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+        let (title, note) = if self.pasting.is_some() {
+            (crate::i18n::t("Đang dán: chờ xong lần trước đã.").to_string(), "")
+        } else {
+            // The folder's name gives way in a narrow tab, not the words around it.
+            let name = crate::kit::elide(ui, &name_of(&dest), (r.width() - 240.0).max(60.0), 15.0);
+            (crate::i18n::tf(format!("Thả để sao chép vào “{name}”")), crate::i18n::t("Bản gốc giữ nguyên chỗ cũ"))
+        };
+        painter.text(r.center() - egui::vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, title, egui::FontId::new(15.0, crate::theme::semibold()), p.fg);
+        painter.text(r.center() + egui::vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, note, egui::FontId::proportional(12.5), p.fg2);
     }
 
     /// Runs a paste on its own thread (`overwrite`: replace files and merge folders of the same
@@ -4255,7 +4370,7 @@ impl OneDrive {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(40.0);
                                 if c.done {
-                                    let s = if kind == ReportKind::Large { t("Không có file nào ở đây.") } else { t("Không có file trùng nhau.") };
+                                    let s = if c.stopped { t("Đã dừng trước khi tìm thấy gì.") } else if kind == ReportKind::Large { t("Không có file nào ở đây.") } else { t("Không có file trùng nhau.") };
                                     ui.label(RichText::new(s).color(p.fg2));
                                 } else {
                                     ui.add(egui::Spinner::new().size(18.0).color(p.accent));
@@ -4542,6 +4657,158 @@ fn plan_paste(srcs: &[PathBuf], dest: &Path, cut: bool, probe: &dyn Fn(&Path) ->
         out.push(PasteItem { src: s.clone(), dst, conflict });
     }
     Ok(out)
+}
+
+/// Where files dropped from another app go when copied into `dest`: a paste of a copy, from any
+/// folder. Those already in `dest` are left out (a drop on their own folder makes no "- Copy").
+fn plan_drop(srcs: &[PathBuf], dest: &Path, probe: &dyn Fn(&Path) -> Option<bool>) -> Result<Vec<PasteItem>, String> {
+    // A whole drive has no name to copy it under; something else may be gone by now.
+    if let Some(bad) = srcs.iter().find(|s| s.file_name().is_none() || probe(s).is_none()) {
+        return Err(crate::i18n::tf(format!("Không sao chép được “{}”: chỉ nhận file và thư mục còn trên máy.", name_of(bad))));
+    }
+    let from_elsewhere: Vec<PathBuf> = srcs.iter().filter(|s| !s.parent().is_some_and(|d| eq_ci(d, dest))).cloned().collect();
+    plan_paste(&from_elsewhere, dest, false, probe)
+}
+
+/// Where the mouse is in this window, also while another app drags files over it (egui gets no
+/// pointer events then). None when it cannot be told.
+fn drag_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
+    #[cfg(windows)]
+    if let Some(win) = ctx.input(|i| i.viewport().inner_rect) {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.is_ok() {
+            return Some(in_window(pt.x, pt.y, win, ctx.pixels_per_point()));
+        }
+    }
+    ctx.input(|i| i.pointer.latest_pos())
+}
+
+/// A screen position in pixels as a position in the window whose content is `win` (screen points).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_window(x: i32, y: i32, win: egui::Rect, ppp: f32) -> egui::Pos2 {
+    (egui::pos2(x as f32 / ppp, y as f32 / ppp) - win.min).to_pos2()
+}
+
+/// The CF_HDROP clipboard block for `paths`: a DROPFILES header (20 bytes: where the list starts,
+/// a point, two flags), then the paths in UTF-16, each ending with a NUL, and one more NUL.
+#[cfg(windows)]
+fn hdrop_block(paths: &[PathBuf]) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut out = Vec::new();
+    // pFiles, pt.x, pt.y, fNC, fWide (the paths are UTF-16).
+    for v in [20u32, 0, 0, 0, 1] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for p in paths {
+        // The shell takes only "\".
+        for c in p.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c }) {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Files and text on the system clipboard at once, which egui cannot do. Declared by hand: these
+/// parts of the `windows` crate are not turned on.
+#[cfg(windows)]
+mod clip_files {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+    const GMEM_MOVEABLE: u32 = 2;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    /// A global memory block, freed unless the clipboard took it.
+    struct Block(*mut c_void);
+
+    impl Block {
+        fn new(data: &[u8]) -> Option<Block> {
+            // SAFETY: the block is as long as `data`, and written only while locked.
+            unsafe {
+                let b = Block(GlobalAlloc(GMEM_MOVEABLE, data.len()));
+                if b.0.is_null() {
+                    return None;
+                }
+                let to = GlobalLock(b.0);
+                if to.is_null() {
+                    return None;
+                }
+                std::ptr::copy_nonoverlapping(data.as_ptr(), to.cast::<u8>(), data.len());
+                GlobalUnlock(b.0);
+                Some(b)
+            }
+        }
+
+        /// Hands the block to the open clipboard.
+        fn give(mut self, format: u32) -> bool {
+            // SAFETY: a block of this struct; once taken it belongs to Windows and is not freed here.
+            let ok = !unsafe { SetClipboardData(format, self.0) }.is_null();
+            if ok {
+                self.0 = std::ptr::null_mut();
+            }
+            ok
+        }
+    }
+
+    impl Drop for Block {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: allocated by `new` and not taken by the clipboard.
+                unsafe { GlobalFree(self.0) };
+            }
+        }
+    }
+
+    /// Replaces the clipboard with `paths` as files and `text`. False when either is missing
+    /// there: the caller then copies the text alone.
+    pub fn put(paths: &[PathBuf], text: &str) -> bool {
+        let utf16: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        // Both made before the clipboard is emptied.
+        let (Some(files), Some(text)) = (Block::new(&super::hdrop_block(paths)), Block::new(&utf16)) else { return false };
+        // SAFETY: called on the UI thread; the window handle is its own active window, or null.
+        unsafe {
+            let owner = windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow().0;
+            // Another app may hold the clipboard for a moment.
+            let open = (0..5).any(|n| {
+                if n > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                OpenClipboard(owner) != 0
+            });
+            if !open {
+                return false;
+            }
+            let ok = EmptyClipboard() != 0 && files.give(CF_HDROP) && text.give(CF_UNICODETEXT);
+            CloseClipboard();
+            ok
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod clip_files {
+    pub fn put(_paths: &[std::path::PathBuf], _text: &str) -> bool {
+        false
+    }
 }
 
 /// Bytes under `p` (a file's own size; links are not followed).
@@ -4884,6 +5151,7 @@ fn hash_file(path: &Path, cancel: &AtomicBool) -> Option<[u8; 32]> {
 
 /// The duplicates report: files of the same size, then the same SHA-256. Only files on this
 /// device are read (`local`, checked again just before); online-only ones are counted, not read.
+/// Stopped while comparing, it keeps the groups found so far.
 fn dupes_report(root: &Path, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<Entry>>, unpop: &dyn Fn(&Entry) -> bool, local: &dyn Fn(&Path) -> bool, cancel: &AtomicBool, st: &Mutex<ReportState>) {
     let mut files = Vec::new();
     let mut capped = false;
@@ -4923,13 +5191,13 @@ fn dupes_report(root: &Path, list: &mut dyn FnMut(&Path) -> std::io::Result<Vec<
     }
     let mut out = Vec::new();
     for group in groups {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut hashed = Vec::new();
         for e in group {
             if cancel.load(Ordering::Relaxed) {
-                if let Ok(mut g) = st.lock() {
-                    g.c.stopped = true;
-                }
-                return;
+                break;
             }
             if !local(&e.path) {
                 cloud += 1;
@@ -5918,6 +6186,57 @@ mod tests {
     }
 
     #[test]
+    fn dropped_files_are_copied_and_never_replace_unasked() {
+        let d = temp_dir("drop");
+        let (from, dst) = (d.join("Downloads"), d.join("od"));
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(from.join("a.txt"), "new").unwrap();
+        std::fs::write(from.join("b.txt"), "b").unwrap();
+        std::fs::write(from.join("sub").join("c.txt"), "c").unwrap();
+        std::fs::write(dst.join("a.txt"), "old").unwrap();
+        let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
+        let items = plan_drop(&[from.join("a.txt"), from.join("b.txt"), from.join("sub")], &dst, &probe).unwrap();
+        assert_eq!(items.iter().map(|i| i.conflict).collect::<Vec<_>>(), [true, false, false]);
+        // "Skip": the file there stays, the others are copied, the originals stay too.
+        let prog = Mutex::new(PasteProg::default());
+        run_paste(&items, false, false, &prog, &AtomicBool::new(false));
+        let g = prog.lock().unwrap().clone();
+        assert_eq!((g.items_done, g.skipped, g.errors.len()), (2, 1, 0));
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(dst.join("b.txt")).unwrap(), "b");
+        assert_eq!(std::fs::read_to_string(dst.join("sub").join("c.txt")).unwrap(), "c");
+        assert!(from.join("a.txt").is_file() && from.join("b.txt").is_file() && from.join("sub").join("c.txt").is_file());
+        // Dropped on the folder they are in: nothing to do, no "- Copy".
+        assert!(plan_drop(&[dst.join("a.txt"), dst.join("b.txt")], &dst, &probe).unwrap().is_empty());
+        // A folder into itself, something gone, a path without a name: refused.
+        assert!(plan_drop(&[from.clone()], &from.join("sub"), &probe).is_err());
+        assert!(plan_drop(&[from.join("b.txt"), from.join("gone.txt")], &dst, &probe).is_err());
+        assert!(plan_drop(&[d.ancestors().last().unwrap().to_path_buf()], &dst, &probe).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_drag_is_placed_in_its_window() {
+        // At 150 %, a window whose content starts at pixel (300, 150).
+        let win = egui::Rect::from_min_size(egui::pos2(200.0, 100.0), egui::vec2(800.0, 600.0));
+        assert_eq!(in_window(450, 300, win, 1.5), egui::pos2(100.0, 100.0));
+        // On a screen to the left of the main one.
+        let win = egui::Rect::from_min_size(egui::pos2(-1000.0, 0.0), egui::vec2(800.0, 600.0));
+        assert_eq!(in_window(-990, 20, win, 1.0), egui::pos2(10.0, 20.0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hdrop_block_is_a_header_and_a_double_nul_list() {
+        let b = hdrop_block(&[PathBuf::from(r"C:\od\Báo cáo.txt"), PathBuf::from("C:/od/b")]);
+        let head: Vec<u32> = b[..20].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert_eq!(head, [20, 0, 0, 0, 1]);
+        let list: Vec<u16> = b[20..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&list).unwrap(), "C:\\od\\Báo cáo.txt\0C:\\od\\b\0\0");
+    }
+
+    #[test]
     fn paste_copies_overwrites_skips_and_moves_in_a_temp_folder() {
         let d = temp_dir("paste");
         let (src, dst) = (d.join("src"), d.join("dst"));
@@ -6021,6 +6340,72 @@ mod tests {
         let st = Mutex::new(ReportState::default());
         large_report(Path::new(r"C:\od"), &mut |d| fake_list(&t, d), &unpop, &AtomicBool::new(true), &st);
         assert!(st.lock().unwrap().c.stopped);
+    }
+
+    #[test]
+    fn rename_never_replaces_another_file() {
+        let d = temp_dir("rename");
+        // Names Windows keeps apart although their lower case is the same.
+        for (a, b) in [("stra\u{1E9E}e.txt", "stra\u{DF}e.txt"), ("\u{212A}.txt", "K.txt"), ("\u{2126}.txt", "\u{3A9}.txt")] {
+            std::fs::write(d.join(a), "one").unwrap();
+            std::fs::write(d.join(b), "two").unwrap();
+            assert!(!eq_ci(&d.join(a), &d.join(b)));
+            assert_eq!(rename_new(&d.join(a), &d.join(b)).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(d.join(a)).unwrap(), "one");
+            assert_eq!(std::fs::read_to_string(d.join(b)).unwrap(), "two");
+        }
+        // A change of case only, Vietnamese letters too, and a new name.
+        std::fs::write(d.join("đơn.txt"), "x").unwrap();
+        assert!(eq_ci(&d.join("đơn.txt"), &d.join("ĐƠN.TXT")));
+        rename_new(&d.join("đơn.txt"), &d.join("Đơn.txt")).unwrap();
+        assert!(std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name() == "Đơn.txt"));
+        rename_new(&d.join("Đơn.txt"), &d.join("khác.txt")).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("khác.txt")).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_large_grid_decodes_each_picture_once() {
+        assert_eq!(thumb_cap(5, 4), THUMB_CAP);
+        // 4K: 30 x 13 tiles in view, each asked for in every frame.
+        let mut c: ThumbCache<u32> = ThumbCache::new(thumb_cap(30, 13), 3);
+        let keys: Vec<ThumbKey> = (0..30 * 13).map(|i| key(&format!("p{i}"), 1)).collect();
+        let mut made = 0;
+        for _ in 0..200 {
+            let todo: Vec<ThumbKey> = keys.iter().filter(|k| c.get(k).is_none() && c.claim(k)).cloned().collect();
+            made += todo.len();
+            for k in todo {
+                c.finish(k, Some(0));
+            }
+        }
+        assert_eq!(made, keys.len());
+    }
+
+    #[test]
+    fn a_stopped_duplicates_report_keeps_what_it_found() {
+        let d = temp_dir("dupes-stop");
+        for (n, body) in [("a.txt", "a long body"), ("b.txt", "a long body"), ("c.txt", "short"), ("d.txt", "short")] {
+            std::fs::write(d.join(n), body).unwrap();
+        }
+        let mut list = |dir: &Path| -> std::io::Result<Vec<Entry>> {
+            Ok(std::fs::read_dir(dir)?.flatten().map(|c| Entry { name: c.file_name().to_string_lossy().into_owned(), path: c.path(), dir: false, size: c.metadata().unwrap().len(), mtime: 0, state: "local" }).collect())
+        };
+        // Stopped at the first small file: the large pair was compared by then.
+        let cancel = AtomicBool::new(false);
+        let local = |p: &Path| {
+            if matches!(name_of(p).as_str(), "c.txt" | "d.txt") {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            true
+        };
+        let st = Mutex::new(ReportState::default());
+        dupes_report(&d, &mut list, &|_: &Entry| false, &local, &cancel, &st);
+        let g = st.lock().unwrap();
+        assert!(g.c.stopped);
+        assert_eq!(g.groups.len(), 1);
+        assert_eq!(g.groups[0].items.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
