@@ -5,12 +5,12 @@
 DevSuite là ứng dụng desktop Windows viết bằng **Rust**, gộp một bộ công cụ lập trình vào một cửa sổ. Có hai giao diện dùng chung một backend Rust (`devsuite-server`):
 
 - **Bản native** (`devsuite-native.exe`): Rust tự vẽ bằng GPU với egui, không dùng WebView. Có mọi công cụ bên dưới, kể cả Tiện ích và Gõ Việt.
-- **Bản WebView** (`devsuite.exe`, Tauri v2 + Axum + WebView2): bản được đóng gói thành bộ cài. Có mười công cụ đầu tiên bên dưới.
+- **Bản WebView** (`devsuite.exe`, Tauri v2 + Axum + WebView2): bản mà các lối tắt chính mở. Có mười công cụ đầu tiên bên dưới.
 
 | Thanh bên | Bản native | Bản WebView | Làm gì |
 |---|---|---|---|
-| **Database** | Ctrl+1 | Ctrl+1 | Strata DB Studio (`navicat_fake`), liên kết dạng thư viện Rust: MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, MongoDB, Redis và **Elasticsearch / OpenSearch** (trang xem cụm và REST console). Tab truy vấn, lưới kết quả sửa được, tự tải lại, nhân đôi bảng hoặc database, chốt chặn trước khi ghi vào kết nối production |
-| **API** | Ctrl+2 | Ctrl+2 | Relay (`fakepostman`), mở ra là đã đăng nhập. Collection, environment, test, lịch sử, dán và nhập cURL, sinh code, xuất Postman v2.1 |
+| **Database** | Ctrl+1 | Ctrl+1 | Strata DB Studio (`navicat_fake`), liên kết dạng thư viện Rust: MySQL/MariaDB, PostgreSQL, SQLite, MongoDB, Redis và **Elasticsearch / OpenSearch** (trang xem cụm và REST console). Tab truy vấn, lưới kết quả sửa được, tự tải lại, nhân đôi bảng hoặc database, chốt chặn trước khi ghi vào kết nối production |
+| **API** | Ctrl+2 | Ctrl+2 | Relay (`fakepostman`), mở ra là đã đăng nhập. Collection, environment, test, lịch sử, dán và nhập cURL, sinh code, xuất Postman v2.1; bản native còn nhập file OpenAPI, Insomnia, HAR, `.http` và mở phiên WebSocket / SSE |
 | **Code** | Ctrl+3 | Ctrl+3 | Editor có Explorer, mở nhanh file, tìm và thay trong thư mục, Source Control, chia đôi editor, đi tới symbol, xem trước Markdown và ảnh, tự lưu, terminal tích hợp |
 | **Git** | Ctrl+4 | Ctrl+4 | **Review code** cho branch và working tree với trình so sánh hai bên, phân tích code trước khi commit, đồ thị commit, stage file và hunk, blame, lịch sử file, branch, remote, tag, stash, trình gộp 3 chiều |
 | **Terminal** | Ctrl+5 | Ctrl+5 | Tab cmd, PowerShell, PowerShell 7, Git Bash và WSL trên ConPTY thật: chia khung, khối lệnh, đoạn lệnh đã lưu, SSH, mở nhanh CLI AI agent |
@@ -20,11 +20,11 @@ DevSuite là ứng dụng desktop Windows viết bằng **Rust**, gộp một b�
 | **OneDrive** | Ctrl+9 | Ctrl+9 | Thư mục OneDrive kèm trạng thái Files On-Demand: giữ trên máy hoặc giải phóng dung lượng, mở, đổi tên, sao chép và di chuyển |
 | **Tiện ích** | Ctrl+0 | – | 24 trang tiện ích: JSON, máy tính, định dạng mã, dữ liệu mẫu, hash, đổi đơn vị, thời gian, văn bản, Unicode, regex, so sánh văn bản, Markdown, Bảng CSV, giám sát hệ thống, xem log, biến môi trường, mạng, màu sắc, ảnh, mã QR, hẹn giờ, tra cứu nhanh, ghi chú, đoạn mã |
 | **Arke** | (thanh bên) | Ctrl+0 | Trình khởi chạy [Arke](https://github.com/Koimsurai/Arke), trình quản lý file nhanh viết bằng Rust, vẽ bằng GPU. Tìm bản đã cài hoặc tải bản portable chính thức từ GitHub Releases (kiểm tra SHA-256) và gắn cửa sổ của nó vào tab |
-| **Gõ Việt** | (thanh bên) | – | Bộ gõ tiếng Việt cho mọi ứng dụng: Telex và VNI, kiểu đặt dấu, kiểm tra chính tả, từ tắt, chuyển đổi văn bản |
+| **Gõ Việt** | (thanh bên) | – | Bộ gõ tiếng Việt cho mọi ứng dụng: Telex và VNI, kiểu đặt dấu, kiểm tra chính tả (không đụng vào từ tiếng Anh), từ tắt, chuyển đổi văn bản |
 
-Trong bản native, Ctrl+1 … Ctrl+9 và Ctrl+0 theo thứ tự trên thanh bên, có thể đổi bằng cách kéo thả; bảng trên là thứ tự mặc định. Ctrl+K mở command palette, F1 liệt kê mọi phím tắt, và mọi công cụ trừ Lịch và Arke đều tách được ra cửa sổ riêng (Ctrl+Alt+P).
+Trong bản native, Ctrl+1 … Ctrl+9 và Ctrl+0 theo thứ tự trên thanh bên, có thể đổi bằng cách kéo thả; bảng trên là thứ tự mặc định. Ctrl+K mở command palette, F1 liệt kê mọi phím tắt, Ctrl+\ đặt hai công cụ cạnh nhau, và mọi công cụ trừ Lịch và Arke đều tách được ra cửa sổ riêng (Ctrl+Alt+P).
 
-**Giao diện:** mặc định nền trắng; nút mặt trăng chọn nền (White, Paper, Mist, Mint, Rose, Dark, Midnight, Graphite) hoặc Auto theo Windows.
+**Giao diện:** mặc định nền trắng; nút mặt trăng chọn nền (White, Paper, Mist, Mint, Rose, Dark, Midnight, Graphite) hoặc Auto theo Windows. Ở bản native, phần này nằm trong Cài đặt (Ctrl+,), cùng theme tự tạo, cỡ chữ, chế độ tương phản cao và ngôn ngữ (tiếng Việt hoặc tiếng Anh).
 
 Các công cụ gọi được nhau: mở file từ Git sang Code, mở repository của thư mục Code sang Git, mở terminal tại repository, v.v.
 
@@ -34,13 +34,13 @@ Các công cụ gọi được nhau: mở file từ Git sang Code, mở reposito
 
 ## Cài đặt
 
-Tải `DevSuite-<phiên bản>-setup.exe` rồi chạy. Bộ cài cài bản WebView cho người dùng hiện tại (không cần quyền quản trị) vào `%LOCALAPPDATA%\Programs\DevSuite`, tạo lối tắt trong Start menu (và Desktop nếu chọn) và một mục trong *Settings → Apps* để gỡ cài đặt. Bộ cài có tiếng Anh và tiếng Việt.
+Tải `DevSuite-<phiên bản>-setup.exe` rồi chạy. Bộ cài cài cả hai bản cho người dùng hiện tại (không cần quyền quản trị) vào `%LOCALAPPDATA%\Programs\DevSuite`. Lối tắt **DevSuite** trong Start menu (và trên Desktop nếu chọn) mở bản WebView, còn **DevSuite Native** trong Start menu mở bản native. Ngoài ra có một mục trong *Settings → Apps* để gỡ cài đặt. Bộ cài có tiếng Anh và tiếng Việt.
 
 Yêu cầu: Windows 10/11 x64, Microsoft Edge WebView2 Runtime (Windows 11 có sẵn; nếu thiếu, bộ cài sẽ mở trang tải), và **Git for Windows** trong `PATH` để dùng công cụ Git.
 
-Bản build cũng tạo gói portable `dist\DevSuite.zip`: giải nén ở đâu cũng được rồi chạy `devsuite.exe`.
+Bản build cũng tạo gói portable `dist\DevSuite.zip`: giải nén ở đâu cũng được rồi chạy `devsuite.exe` hoặc `devsuite-native.exe`.
 
-Bản native chưa có trong bộ cài: hãy build từ mã nguồn (bên dưới).
+Nếu DevSuite đang chạy từ thư mục cài đặt, bộ cài và trình gỡ cài đặt sẽ hỏi trước, rồi đóng nó theo cách bình thường để nó kịp lưu trạng thái. Nếu nó vẫn mở, chúng dừng lại và không thay đổi gì. Gỡ cài đặt vẫn giữ dữ liệu của bạn, trừ khi bạn chọn xoá.
 
 ## Kiến trúc
 
@@ -73,7 +73,7 @@ Mọi xử lý nặng — phân tích output git, bố cục đồ thị commit,
 | `crates/native` (`devsuite-native`) | Ứng dụng native egui: mọi công cụ vẽ bằng Rust, thêm Tiện ích và Gõ Việt (xem [docs/native-ui.md](docs/native-ui.md)) |
 | `crates/relay` (`relay-server`) | Build server Relay trực tiếp từ `..\fakepostman\server-rs\src` |
 
-Giao diện Relay (`fakepostman\public`) và dữ liệu mẫu (`fakepostman\seed`) được nhúng lúc build và giải nén vào `%APPDATA%\DevSuite\relay`. Lần chạy đầu, DevSuite tự tạo tài khoản Relay riêng (`devsuite`, mật khẩu ngẫu nhiên lưu ở `%APPDATA%\DevSuite\relay\devsuite-account.json`) và tự đăng nhập tab API. Kết nối database dùng chung với ứng dụng Strata chạy riêng.
+Giao diện Relay (`fakepostman\public`) được nhúng lúc build và giải nén vào `%APPDATA%\DevSuite\relay`. Thư mục `seed` của Relay cố ý không được nhúng vì chứa collection riêng của người phát triển, nên bản cài mới bắt đầu với workspace trống. Lần chạy đầu, DevSuite tự tạo tài khoản Relay riêng (`devsuite`, mật khẩu ngẫu nhiên lưu ở `%APPDATA%\DevSuite\relay\devsuite-account.json`) và tự đăng nhập tab API. Kết nối database dùng chung với ứng dụng Strata chạy riêng.
 
 ## Build từ mã nguồn
 
@@ -86,7 +86,7 @@ git clone https://github.com/HieuNM2809/relay-api-client.git ..\fakepostman
 
 Giao diện Strata (`navicat_fake\web\dist`) phải được build trước (`npm run build` trong `navicat_fake\web`).
 
-Bản WebView:
+Tất cả (cả hai bản, `devsuite-web.exe` và `relay-server.exe`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1                       # bản release
@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -TargetDir C:\build\d
 
 `scripts\vendor.ps1` tải các script editor, terminal và Mermaid mà giao diện web dùng vào `web\public\vendor` (tự chạy khi thiếu).
 
-Bản native:
+Chỉ bản native:
 
 ```powershell
 cargo build --release -p devsuite-native
@@ -112,7 +112,7 @@ Unit test Rust: `cargo test -p devsuite-server` và `cargo test -p devsuite-nati
 
 ## Chạy
 
-- Bản native: `devsuite-native.exe` (công cụ API cần `relay-server.exe` cùng thư mục; công cụ Lịch cần WebView2 runtime).
+- Bản native: `devsuite-native.exe` (`WebView2Loader.dll` phải nằm cùng thư mục, và cả `relay-server.exe` để dùng công cụ API; công cụ Lịch cần WebView2 runtime).
 - Bản WebView: `devsuite.exe` (`relay-server.exe` và `WebView2Loader.dll` phải nằm cùng thư mục).
 - Trình duyệt: `devsuite-web.exe [--port 5180] [--no-open] [--no-token]` rồi mở địa chỉ được in ra (có kèm token).
 
