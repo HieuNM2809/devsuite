@@ -145,6 +145,8 @@ struct QueryX {
     /// The text of the last run as the history has it, and when it was sent (egui time), to note
     /// its time and row count there.
     hist: Option<(String, f64)>,
+    /// Colours of the editor's text.
+    hl: crate::syntax::Cache,
 }
 
 type ResultView = ((usize, Vec<(String, bool)>, String, u64), Value);
@@ -311,6 +313,8 @@ struct NavUi {
     conds: Vec<Cond>,
     /// Sort rows being edited (applied with Apply).
     sorts: Vec<(String, bool)>,
+    /// Colours of the DDL shown.
+    ddl_hl: crate::syntax::Cache,
 }
 
 fn is_sql(engine: &str) -> bool {
@@ -422,6 +426,10 @@ fn build_where(engine: &str, conds: &[Cond]) -> String {
 pub(crate) struct GridOut {
     sort: Option<(String, bool, bool)>,
     filter: Option<Cond>,
+    /// Set by the caller: the foreign keys whose rows can be opened from their cells.
+    fks: Vec<FkLink>,
+    /// Open the row that a foreign key points to: (row, index in `fks`).
+    goto: Option<(usize, usize)>,
 }
 
 /// Unsaved changes in a table's Data view.
@@ -435,6 +443,158 @@ pub(crate) struct Edit {
     /// The cell being typed in: (row, column, text, focus requested).
     editing: Option<(usize, usize, String, bool)>,
     preview: Option<Vec<String>>,
+    /// A row was just added: the grid scrolls to it and selects it (it is below the last row).
+    added: bool,
+}
+
+/// A foreign key of the table shown, to open the row it points to.
+#[derive(Clone, PartialEq, Debug)]
+struct FkLink {
+    cols: Vec<String>,
+    schema: Option<String>,
+    table: String,
+    refs: Vec<String>,
+}
+
+/// A table to open on the row a foreign key points to.
+struct RefOpen {
+    db: String,
+    schema: Option<String>,
+    table: String,
+    /// The key there: (column, value).
+    key: Vec<(String, Value)>,
+}
+
+/// The foreign keys of a `/describe` answer that name the columns they point to (SQLite leaves
+/// them out of `REFERENCES t`: which column that is cannot be told from here).
+fn fk_links(structure: &Value) -> Vec<FkLink> {
+    let names = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|c| c.as_str().filter(|c| !c.is_empty()).map(str::to_string)).collect() };
+    structure["foreign_keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| FkLink { cols: names(&f["columns"]), schema: f["ref_schema"].as_str().filter(|s| !s.is_empty()).map(str::to_string), table: f["ref_table"].as_str().unwrap_or("").to_string(), refs: names(&f["ref_columns"]) })
+        .filter(|f| !f.table.is_empty() && !f.cols.is_empty() && f.cols.len() == f.refs.len())
+        .collect()
+}
+
+/// Puts a value in a cell of the pending edits: a new row's cell, or a loaded one (no edit is
+/// kept when it is the loaded value again).
+fn put_cell(e: &mut Edit, rows: &[Value], r: usize, c: usize, v: Value) {
+    match r.checked_sub(rows.len()) {
+        Some(k) => {
+            if let Some(x) = e.inserts.get_mut(k).and_then(|row| row.get_mut(c)) {
+                *x = Some(v);
+            }
+        }
+        None => {
+            if rows[r][c] == v {
+                e.cells.remove(&(r, c));
+            } else {
+                e.cells.insert((r, c), v);
+            }
+        }
+    }
+}
+
+/// What the text typed in a cell showing `shown` makes of it. `None` when it was not changed:
+/// opening a NULL cell and leaving it must not turn it into '' (nor "12.50" into 12.5).
+fn typed_value(text: &str, ty: &str, shown: &Value, loaded: &Value) -> Option<Value> {
+    (text != cell_text(shown)).then(|| parse_val(text, ty, Some(loaded)))
+}
+
+/// Ends the typing in a cell, keeping what was typed as a pending edit.
+fn commit_typing(e: &mut Edit, rs: &Value) {
+    let Some((r, c, text, _)) = e.editing.take() else { return };
+    let no_rows = vec![];
+    let rows = rs["rows"].as_array().unwrap_or(&no_rows);
+    let ty = rs["columns"][c]["type_name"].as_str().unwrap_or("");
+    let shown = shown_value(rows, Some(e), r, c);
+    let loaded = rows.get(r).map_or(Value::Null, |x| x[c].clone());
+    if let Some(v) = typed_value(&text, ty, &shown, &loaded) {
+        put_cell(e, rows, r, c, v);
+    }
+}
+
+/// Pastes cells copied from a spreadsheet or a grid at the selection (`bounds`: first row, last
+/// row, first column, last column). One value fills the whole selection; more go down and right
+/// from its first cell, adding new rows past the last one. An empty cell is NULL in a loaded row
+/// and the default in a new one. Nothing is written until Save. Returns (cells filled, rows
+/// added, cells that cannot be edited).
+fn paste_cells(e: &mut Edit, rows: &[Value], types: &[String], (r0, r1, c0, c1): (usize, usize, usize, usize), keyed: bool, text: &str) -> (usize, usize, usize) {
+    let grid = crate::dbx::paste_grid(text);
+    let one = matches!(grid.as_slice(), [r] if r.len() == 1);
+    let (mut done, mut added, mut skipped) = (0, 0, 0);
+    for dr in 0..if one { r1 - r0 + 1 } else { grid.len() } {
+        let r = r0 + dr;
+        if r >= rows.len() + e.inserts.len() {
+            e.inserts.push(vec![None; types.len()]);
+            added += 1;
+        }
+        let can = r >= rows.len() || keyed && !e.deletes.contains(&r);
+        let width = if one { c1 - c0 + 1 } else { grid[dr].len() };
+        for (dc, c) in (c0..types.len()).take(width).enumerate() {
+            let t = if one { &grid[0][0] } else { &grid[dr][dc] };
+            if !can {
+                skipped += 1;
+                continue;
+            }
+            if t.is_empty() && r >= rows.len() {
+                continue;
+            }
+            let loaded = rows.get(r).map_or(Value::Null, |x| x[c].clone());
+            let v = if t.is_empty() {
+                Value::Null
+            } else if *t == cell_text(&loaded) {
+                loaded
+            } else {
+                parse_val(t, &types[c], Some(&loaded))
+            };
+            put_cell(e, rows, r, c, v);
+            done += 1;
+        }
+    }
+    (done, added, skipped)
+}
+
+/// How much of a cell the grid lays out: a cell holding megabytes made every frame slow.
+const CELL_SHOWN: usize = 300;
+
+/// A cell's text on one line, cut to `CELL_SHOWN` characters.
+fn cell_preview(s: &str) -> String {
+    let mut out = String::new();
+    for (k, c) in s.chars().enumerate() {
+        if k >= CELL_SHOWN {
+            out.push('…');
+            break;
+        }
+        match c {
+            '\n' => out.push_str(" ⏎ "),
+            '\r' => {}
+            '\t' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The colouring of an engine's query text.
+fn query_lang(engine: &str) -> crate::syntax::Lang {
+    if is_sql(engine) {
+        crate::syntax::Lang::Sql
+    } else if engine.starts_with("mongo") {
+        crate::syntax::Lang::JavaScript
+    } else {
+        crate::syntax::Lang::Plain
+    }
+}
+
+/// A coloured, wrapped layout of a query for a TextEdit's layouter.
+fn query_layout(ui: &egui::Ui, p: &Palette, hl: &mut crate::syntax::Cache, text: &str, lang: crate::syntax::Lang, wrap: f32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job = hl.get(text, lang, p.dark, p.fg, &font);
+    job.wrap.max_width = wrap;
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 impl Edit {
@@ -498,6 +658,10 @@ fn parse_val(text: &str, ty: &str, old: Option<&Value>) -> Value {
     let numeric = ["int", "serial", "numeric", "decimal", "float", "double", "real", "number", "money"].iter().any(|k| t.contains(k)) || matches!(old, Some(Value::Number(_)));
     if numeric {
         let tt = text.trim();
+        // A number cleared: no engine reads '' as one.
+        if tt.is_empty() {
+            return Value::Null;
+        }
         if let Ok(i) = tt.parse::<i64>() {
             return json!(i);
         }
@@ -842,10 +1006,44 @@ impl Database {
     }
 
     fn open_table(&mut self, ctx: &egui::Context, conn: &str, db: &str, o: &Value) {
+        self.open_table_at(ctx, conn, db, o, None);
+    }
+
+    /// Opens the table a foreign key points to, filtered to the row it means.
+    fn open_ref(&mut self, ctx: &egui::Context, conn: &str, r: RefOpen) {
+        let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
+        // MySQL's "schema" of a referenced table is its database.
+        let (db, schema) = match r.schema {
+            Some(s) if is_mysql(&engine) => (s, None),
+            s => (r.db, s),
+        };
+        let conds: Vec<Cond> = r.key.iter().map(|(c, v)| Cond { on: true, col: c.clone(), a: cell_text(v), ..Default::default() }).collect();
+        // Literals by the value's own type: a text key "42" is not compared as a number.
+        let filter = r.key.iter().map(|(c, v)| format!("{} = {}", quote_ident(&engine, c), crate::dbx::sql_literal(&engine, v))).collect::<Vec<_>>().join(" AND ");
+        self.open_table_at(ctx, conn, &db, &json!({ "name": r.table, "schema": schema }), Some((conds, filter)));
+    }
+
+    /// `at`: the filter to open it with, as builder conditions and as their WHERE clause.
+    fn open_table_at(&mut self, ctx: &egui::Context, conn: &str, db: &str, o: &Value, at: Option<(Vec<Cond>, String)>) {
         let name = o["name"].as_str().unwrap_or("").to_string();
         let schema = o["schema"].as_str().map(str::to_string);
         if let Some(i) = self.tabs.iter().position(|t| t.conn == conn && matches!(&t.kind, TabKind::Table { db: d, name: n, schema: s, .. } if d == db && *n == name && *s == schema)) {
             self.active = i;
+            let Some((conds, w)) = at else { return };
+            let t = &mut self.tabs[i];
+            if t.edit.unsaved() > 0 || t.job.is_some() || t.guard.is_some() {
+                kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
+                return;
+            }
+            t.nav.raw = false;
+            t.nav.show_filter = true;
+            t.nav.conds = conds;
+            if let TabKind::Table { view, page, filter, .. } = &mut t.kind {
+                *view = TableView::Data;
+                *page = 0;
+                *filter = w;
+            }
+            load_data(ctx, t);
             return;
         }
         let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
@@ -884,6 +1082,13 @@ impl Database {
             t.nav.conds.push(Cond { on: true, col: c.clone(), op: 6, a: "Lê".into(), ..Default::default() });
             t.nav.conds.push(Cond { on: true, or: true, col: c.clone(), op: 10, ..Default::default() });
             t.nav.sorts.push((c, true));
+        }
+        if let Some((conds, w)) = at {
+            t.nav.show_filter = true;
+            t.nav.conds = conds;
+            if let TabKind::Table { filter, .. } = &mut t.kind {
+                *filter = w;
+            }
         }
         load_data(ctx, &mut t);
         // The primary key comes from the table's structure; load it now so rows can be edited.
@@ -1153,8 +1358,10 @@ impl Database {
                             }
                             if let Some(q) = sql {
                                 self.new_query(&id, Some(db.to_string()));
-                                if let Some(TabKind::Query { sql, req, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
+                                if let Some(TabKind::Query { sql, req, x, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
                                     *sql = q.clone();
+                                    // As a real run, so its error is placed.
+                                    x.ran = Some((0, q.clone()));
                                     *req = Some(backend::post(ctx, &format!("strata:/connections/{}/execute", enc(&id)), json!({ "db": db, "query": q })));
                                 }
                             }
@@ -1462,6 +1669,11 @@ impl Database {
             crate::dbx::tree_match(hit(db), objs.as_deref())
         };
         let mut actions: Vec<TreeAct> = vec![];
+        // The table of the active tab is marked in the tree.
+        let current: Option<(String, String, Option<String>, String)> = self.tabs.get(self.active).and_then(|t| match &t.kind {
+            TabKind::Table { db, schema, name, .. } => Some((t.conn.clone(), db.clone(), schema.clone(), name.clone())),
+            _ => None,
+        });
         // Test switch DEVSUITE_NATIVE_DB_VIEW=tree: the loaded nodes are shown open.
         let demo_tree = std::env::var("DEVSUITE_NATIVE_DB_VIEW").is_ok_and(|v| v == "tree");
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -1591,8 +1803,9 @@ impl Database {
                                             let name = o["name"].as_str().unwrap_or("");
                                             let okind = o["kind"].as_str().unwrap_or("table");
                                             let label = obj_label(o);
+                                            let is_open = current.as_ref().is_some_and(|(c, d, s, n)| *c == id && *d == db && n == name && s.as_deref() == o["schema"].as_str());
                                             let rows = o["rows"].as_u64().map(short_count).unwrap_or_default();
-                                            let (r, cut) = hl_row(ui, p, icon, &label, &rows, &f);
+                                            let (r, cut) = hl_row(ui, p, icon, &label, &rows, &f, is_open);
                                             // A cut name is shown whole on hover, above the row count.
                                             let tip = o["rows"].as_u64().map(|n| crate::i18n::tf(format!("{okind} · ~{n} dòng · bấm để mở")));
                                             let r = match (cut, tip) {
@@ -2258,6 +2471,9 @@ impl Database {
         if let Some((conn, db, sql)) = out.open_sql {
             self.open_sql(&conn, db, sql);
         }
+        if let Some((conn, r)) = out.open_ref {
+            self.open_ref(ctx, &conn, r);
+        }
     }
 
     /// Moves tab `i` into its own window; the main view goes to the next tab still in the strip.
@@ -2574,8 +2790,8 @@ fn hl_append(job: &mut egui::text::LayoutJob, text: &str, q: &str, fmt: egui::te
 
 /// A tree row (as kit::tree_row) whose name shows the search match. A name too long for the row
 /// is cut with "…" (it ran past the panel edge and hid the row count); true when it was cut.
-fn hl_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &str, q: &str) -> (egui::Response, bool) {
-    let r = kit::tree_row(ui, p, icon, "", "", false, false);
+fn hl_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &str, q: &str, sel: bool) -> (egui::Response, bool) {
+    let r = kit::tree_row(ui, p, icon, "", "", false, sel);
     let (font, xfont) = (egui::FontId::proportional(13.0), egui::FontId::proportional(11.5));
     let measure = |t: &str, f: &egui::FontId| ui.fonts_mut(|fs| fs.layout_no_wrap(t.to_string(), f.clone(), p.fg).size().x);
     let name_w = measure(text, &font);
@@ -2730,9 +2946,11 @@ fn load_data(ctx: &egui::Context, t: &mut Tab) {
     t.error = None;
 }
 
-/// Draws a table tab; returns SQL to open in a new query tab: (database, text).
-fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab) -> Option<(String, String)> {
+/// Draws a table tab; returns SQL to open in a new query tab, (database, text), and the row of
+/// another table to open (a foreign key followed).
+fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab) -> (Option<(String, String)>, Option<RefOpen>) {
     let mut open_sql = None;
+    let mut open_ref = None;
     let mut reload = false;
     let conn = t.conn.clone();
     if let Some((kind, v)) = job_poll(t) {
@@ -2750,7 +2968,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     let (edit, note, job, nav, guard) = (&mut t.edit, &mut t.note, &mut t.job, &mut t.nav, &mut t.guard);
     let engine = t.engine.clone();
     let sql_engine = is_sql(&engine);
-    let TabKind::Table { db, schema, name, view, page, page_size, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return None };
+    let TabKind::Table { db, schema, name, view, page, page_size, filter, sort, data, data_req, structure, structure_req, ddl, ddl_req } = &mut t.kind else { return (None, None) };
     // The page shown before this frame: a reload that would drop unsaved edits goes back to it.
     let (page_before, size_before) = (*page, *page_size);
     let mut fetch = None;
@@ -2826,6 +3044,13 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                 }
             }
+            // Ctrl+S while typing in a cell: what was typed is part of the save (it was left out, and
+            // then dropped by the answer).
+            if edit.editing.is_some() && !busy && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+                if let Some(d) = data.as_ref() {
+                    commit_typing(edit, &d["result"]);
+                }
+            }
             let pending = edit.count();
             // With the cell being typed in: filters and sorts wait for it too (see the reload below).
             let held = edit.unsaved();
@@ -2867,6 +3092,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 kit::tb_sep(ui, p);
                 if gated(ui, ncols > 0 && !busy && !loading, crate::i18n::t("Dòng"), |ui| kit::flat_btn(ui, p, "plus", crate::i18n::t("Dòng"))).on_hover_text(crate::i18n::t("Thêm dòng mới")).on_disabled_hover_text(crate::i18n::t("Chờ tải xong trang dữ liệu")).clicked() && !loading {
                     edit.inserts.push(vec![None; ncols]);
+                    edit.added = true;
                 }
                 let w = text_w(ui, crate::i18n::t("Xuất"), &egui::FontId::proportional(13.0)) + 46.0;
                 wrap_for(ui, w);
@@ -2977,7 +3203,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                                 }
                                 if n == 2 {
                                     ui.label(RichText::new(crate::i18n::t("và")).color(p.fg3));
-                                    ui.add(egui::TextEdit::singleline(&mut c.b).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("giá trị")).desired_width(120.0));
+                                    let r = ui.add(egui::TextEdit::singleline(&mut c.b).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("giá trị")).desired_width(120.0));
+                                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                        apply = true;
+                                    }
                                 }
                                 if kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ điều kiện")).clicked() {
                                     remove = Some(k);
@@ -3114,9 +3343,11 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             }
             let total = data.as_ref().and_then(|d| d["total"].as_u64());
             let pages = total.map(|t| t.div_ceil((*page_size).max(1)).max(1));
-            if let Some(d) = data.clone() {
+            // Taken for this block and put back after it: a copy of the page on every frame was slow.
+            if let Some(d) = data.take() {
                 let r = &d["result"];
-                let mut out = GridOut::default();
+                let fks = structure.as_ref().map(fk_links).unwrap_or_default();
+                let mut out = GridOut { fks: fks.clone(), ..Default::default() };
                 let foot = 30.0;
                 let h = (ui.available_height() - foot).max(80.0);
                 // Copied INSERTs go into this table (schema-qualified when there is one).
@@ -3130,8 +3361,30 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     // Also while a save is on its way: its answer clears the edits, so one made
                     // meanwhile would be lost without a word.
                     let ed = if loading || saving { None } else { Some((&mut *edit, !pk.is_empty())) };
-                    grid_ui_ex(ui, p, r, ("table", name.as_str()), sort, &mut out, ed, (&target, &engine));
+                    grid_ui_ex(ui, p, r, ("table", &format!("{conn}/{db}/{target}")), sort, &mut out, ed, (&target, &engine));
                 });
+                // Test switch DEVSUITE_NATIVE_DB_FK=1: follows the first foreign key of the first row.
+                static FK_DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !fks.is_empty() && std::env::var_os("DEVSUITE_NATIVE_DB_FK").is_some() && !FK_DEMO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    out.goto = Some((0, 0));
+                }
+                if let Some((row, f)) = out.goto.and_then(|(row, k)| Some((row, fks.get(k)?))) {
+                    let no_rows = vec![];
+                    let rows = r["rows"].as_array().unwrap_or(&no_rows);
+                    let key: Option<Vec<(String, Value)>> = f
+                        .cols
+                        .iter()
+                        .zip(&f.refs)
+                        .map(|(c, to)| {
+                            let i = col_list.iter().position(|x| x.0 == *c)?;
+                            Some((to.clone(), shown_value(rows, Some(edit), row, i))).filter(|(_, v)| !v.is_null())
+                        })
+                        .collect();
+                    match key {
+                        Some(key) => open_ref = Some(RefOpen { db: db.clone(), schema: f.schema.clone().or_else(|| schema.clone()), table: f.table.clone(), key }),
+                        None => kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Khoá ngoại của dòng này là NULL: không trỏ tới dòng nào")),
+                    }
+                }
                 if held > 0 && (out.sort.is_some() || out.filter.is_some()) {
                     // Sorting or filtering reloads the page, which would drop the edits.
                     kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Còn thay đổi chưa lưu: Lưu hoặc Bỏ thay đổi trước khi lọc hay sắp xếp"));
@@ -3160,14 +3413,13 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if kit::icon_btn(ui, p, "plus", crate::i18n::t("Thêm dòng")).clicked() && ncols > 0 && !busy && !loading {
                         edit.inserts.push(vec![None; ncols]);
+                        edit.added = true;
                     }
                     let can_save = pending > 0 && !busy;
                     let none = crate::i18n::t("Không có thay đổi nào chưa lưu");
                     if ui.add_enabled(can_save, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "check", crate::i18n::t("Lưu thay đổi (Ctrl+S)"))).on_disabled_hover_text(none).clicked() && can_save {
-                        if let Some(d) = data.as_ref() {
-                            let b = json!({ "table": table_ref(db, schema, name), "changes": build_changes(&d["result"], &pk, edit) });
-                            post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
-                        }
+                        let b = json!({ "table": table_ref(db, schema, name), "changes": build_changes(r, &pk, edit) });
+                        post_write(ctx, &conn, job, guard, "save", format!("strata:/connections/{}/changes", enc(&conn)), b, format!("{} {name}", crate::i18n::t("Lưu thay đổi vào bảng")));
                     }
                     // Not while a save is on its way: its answer clears the edits and reloads.
                     if ui.add_enabled(can_save, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "x", crate::i18n::t("Bỏ thay đổi"))).on_disabled_hover_text(none).clicked() && can_save {
@@ -3250,6 +3502,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         }
                     });
                 });
+                *data = Some(d);
             }
         }
         TableView::Structure => {
@@ -3261,8 +3514,8 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
                 *structure_req = Some(backend::get(ctx, &format!("strata:/connections/{}/describe?{q}", enc(&conn))));
             }
-            if let Some(s) = structure.clone() {
-                structure_ui(ui, p, &s, &engine, schema.as_deref(), name);
+            if let Some(s) = structure.as_ref() {
+                structure_ui(ui, p, s, &engine, schema.as_deref(), name);
             }
         }
         TableView::Ddl => {
@@ -3274,7 +3527,8 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(name));
                 *ddl_req = Some(backend::get(ctx, &format!("strata:/connections/{}/ddl?{q}", enc(&conn))));
             }
-            if let Some(d) = ddl.as_ref().filter(|_| ddl_req.is_none()) {
+            // SQLite keeps the CREATE as it was typed, often on one line: a column per line here.
+            if let Some(d) = ddl.as_ref().filter(|_| ddl_req.is_none()).map(|d| if sql_engine { crate::dbx::ddl_lines(d) } else { d.clone() }) {
                 line(ui, 30.0, |ui| {
                     if kit::btn(ui, p, "copy", crate::i18n::t("Sao chép DDL")).clicked() {
                         ctx.copy_text(d.clone());
@@ -3286,8 +3540,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 });
                 ui.add_space(4.0);
                 // Read only (selectable): text typed here went nowhere.
+                let hl = &mut nav.ddl_hl;
+                let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| query_layout(ui, p, hl, buf.as_str(), query_lang(&engine), wrap);
                 egui::ScrollArea::vertical().id_salt("ddl").auto_shrink(false).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut d.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                    ui.add(egui::TextEdit::multiline(&mut d.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, ui.available_height() - 4.0)).layouter(&mut lay));
                 });
             }
         }
@@ -3298,9 +3554,12 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             ui.label(RichText::new(crate::i18n::t("SQL sẽ chạy khi Lưu")).family(crate::theme::semibold()).size(16.0));
             ui.add_space(8.0);
             let joined: String = list.iter().map(|x| format!("{};", x.trim_end().trim_end_matches(';'))).collect::<Vec<_>>().join("\n");
-            let mut text = joined.clone();
-            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(true));
+            // Read only (selectable), coloured as in the editor.
+            let hl = &mut t.nav.ddl_hl;
+            let lang = query_lang(&t.engine);
+            let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| query_layout(ui, p, hl, buf.as_str(), lang, wrap);
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 220.0).clamp(120.0, 360.0)).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut joined.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).layouter(&mut lay));
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -3328,7 +3587,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         t.edit.clear();
         load_data(ctx, t);
     }
-    open_sql
+    (open_sql, open_ref)
 }
 
 /// Rows `from–to` (from 1) of the table that page `page` holds with `n` rows on it; none when empty.
@@ -3363,6 +3622,14 @@ fn view_select_sql(engine: &str, schema: Option<&str>, name: &str, filter: &str,
     }
     s.push_str(";\n");
     s
+}
+
+/// Widths of the structure's columns (key marks, name, type, null, default, notes) in `room`:
+/// they share it, and under 420 px the table scrolls sideways instead of squeezing them.
+fn structure_widths(room: f32) -> [f32; 6] {
+    let (keys, null) = (44.0, 66.0);
+    let rest = (room - keys - null).max(310.0);
+    [keys, rest * 0.30, rest * 0.24, null, rest * 0.24, rest * 0.22]
 }
 
 /// A table's structure: columns (with a filter and a copy of their definitions), then the indexes
@@ -3413,18 +3680,23 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
         if shown.is_empty() {
             ui.label(RichText::new(if cols.is_empty() { crate::i18n::t("Không đọc được cột của bảng này") } else { crate::i18n::t("Không có cột nào khớp") }).color(p.fg3));
         } else {
-            let h = (shown.len() as f32 * 26.0 + 30.0).min(520.0);
-            ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
+            // The room rows and columns really take, cell margins included: counted without them the
+            // last columns of the table were hidden and the right ones ran past the edge.
+            let m = ui.visuals().table.cell_margin.sum();
+            // Every row is shown and the page scrolls; a very long list scrolls in its own box.
+            let h = (shown.len() as f32 * (26.0 + m.y) + 26.0 + m.y + 4.0).min(if shown.len() > 200 { 520.0 } else { f32::INFINITY });
+            let w = structure_widths(ui.available_width() - 5.0 * m.x);
+            egui::ScrollArea::horizontal().id_salt("structure-h").max_height(h).auto_shrink([false, true]).show(ui, |ui| ui.allocate_ui(egui::vec2(w.iter().sum::<f32>() + 5.0 * m.x, h), |ui| {
                 TableBuilder::new(ui)
                     .id_salt("structure-cols")
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                     .striped(true)
-                    .column(Column::exact(44.0))
-                    .column(Column::initial(200.0).at_least(80.0).clip(true))
-                    .column(Column::initial(180.0).at_least(60.0).clip(true))
-                    .column(Column::exact(70.0))
-                    .column(Column::initial(160.0).at_least(60.0).clip(true))
-                    .column(Column::remainder())
+                    .column(Column::exact(w[0]))
+                    .column(Column::exact(w[1]).clip(true))
+                    .column(Column::exact(w[2]).clip(true))
+                    .column(Column::exact(w[3]))
+                    .column(Column::exact(w[4]).clip(true))
+                    .column(Column::exact(w[5]).clip(true))
                     .header(26.0, |mut h| {
                         for t in ["", "Tên", "Kiểu", "Null", "Mặc định", "Thêm / ghi chú"] {
                             h.col(|ui| {
@@ -3466,7 +3738,7 @@ fn structure_ui(ui: &mut egui::Ui, p: &Palette, s: &Value, engine: &str, schema:
                             });
                         });
                     });
-            });
+            }));
         }
         // A card per index / foreign key: what it is, its columns, its DDL to copy.
         let card = |ui: &mut egui::Ui, tag: &str, tag_col: Color32, name: &str, what: String, ddl: String| {
@@ -3634,6 +3906,8 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     ("Ctrl+/", "Bật / tắt chú thích -- cho các dòng"),
                     ("Tab / Enter", "Nhận gợi ý bảng, cột, từ khoá"),
                     ("Ctrl+F", "Lọc dòng kết quả"),
+                    ("F4", "Trong bảng: mở dòng mà khoá ngoại trỏ tới"),
+                    ("Ctrl+V", "Trong bảng: dán ô từ Excel vào vùng đang chọn"),
                     ("Ctrl+C / Ctrl+Shift+C", "Sao chép ô đã chọn / kèm tiêu đề"),
                     ("Shift+Enter", "Xem giá trị của ô"),
                     ("Ctrl+D", "Bật / tắt bảng chi tiết dòng"),
@@ -3813,35 +4087,6 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 cancel_run = true;
             }
         }
-        if let Some(r) = results {
-            let set = r["results"].as_array().and_then(|a| a.get((*result_idx).min(a.len().saturating_sub(1)))).cloned();
-            if let Some(set) = set.filter(|s| s["columns"].as_array().is_some_and(|c| !c.is_empty())) {
-                let w = text_w(ui, crate::i18n::t("Xuất"), &egui::FontId::proportional(13.0)) + 50.0;
-                wrap_for(ui, w);
-                ui.add_enabled_ui(t.job.is_none(), |ui| {
-                    let b = kit::btn(ui, p, "export", crate::i18n::t("Xuất")).on_hover_text(crate::i18n::t("Lưu kết quả đang xem (đã lọc, sắp xếp) ra file"));
-                    egui::Popup::menu(&b).show(|ui| {
-                        let cols: Vec<String> = set["columns"].as_array().map(|a| a.iter().map(|c| c["name"].as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
-                        let table = set["_sql"].as_str().and_then(crate::dbx::first_table).unwrap_or_else(|| "result".to_string());
-                        for (fmt, label, ext) in crate::dbx::EXPORT_AS {
-                            if ui.button(label).clicked() {
-                                ui.close();
-                                let rows = view_rows(&cols, &set, &x.sort, &x.find);
-                                export_result(ctx, fmt, ext, &engine, &table, &cols, &rows);
-                            }
-                        }
-                        if ui.button("Excel").clicked() {
-                            ui.close();
-                            let rows = view_rows(&cols, &set, &x.sort, &x.find);
-                            let body = json!({ "columns": cols, "rows": rows, "format": "xlsx", "name": "result" });
-                            if let Some(pend) = start_export(ctx, "result", "xlsx", "POST", "strata:/export/rows".into(), Some(body)) {
-                                t.job = Some(("export", pend));
-                            }
-                        }
-                    });
-                });
-            }
-        }
         if let Some((m, e)) = t.note.as_ref() {
             note_label(ui, p, m, *e);
         }
@@ -3856,8 +4101,12 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     // Painted under the text once its layout is known: the current statement's bar, the error line.
     let marks = ui.painter().add(egui::Shape::Noop);
     let resp = egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 4)).stroke(egui::Stroke::new(1.0, if prod { crate::dbx::env_color("prod").unwrap_or(p.border) } else { p.border })).corner_radius(6).show(ui, |ui| {
+        let hl = &mut x.hl;
+        let lang = query_lang(&engine);
+        let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| query_layout(ui, p, hl, buf.as_str(), lang, wrap);
         egui::ScrollArea::vertical().id_salt("sql").max_height(editor_h).min_scrolled_height(editor_h).show(ui, |ui| {
             egui::TextEdit::multiline(sql)
+                .layouter(&mut lay)
                 .id(te_id)
                 .font(egui::TextStyle::Monospace)
                 .hint_text(crate::i18n::t("SELECT * FROM …   (Ctrl+Enter chạy câu lệnh tại con trỏ hoặc đoạn đang chọn; Ctrl+Shift+Enter chạy tất cả; gợi ý bảng và cột khi gõ)"))
@@ -4081,7 +4330,14 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         return;
     }
     ui.add_space(6.0);
-    let Some(res) = results.as_ref() else { return };
+    let Some(res) = results.as_ref() else {
+        // Nothing run yet: how to, where the rows will be.
+        if t.error.is_none() {
+            ui.add_space((ui.available_height() * 0.3).max(8.0));
+            ui.vertical_centered(|ui| ui.label(RichText::new(format!("Ctrl+Enter · {}", crate::i18n::t("Chạy câu lệnh tại con trỏ hoặc đoạn đang chọn"))).color(p.fg3)));
+        }
+        return;
+    };
     let no_sets = vec![];
     let sets = res["results"].as_array().unwrap_or(&no_sets);
     if sets.len() > 1 || x.failed.is_some() && !sets.is_empty() {
@@ -4123,6 +4379,28 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         }
         if !cols.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Beside the rows it writes (in the toolbar it took a row of its own).
+                ui.add_enabled_ui(t.job.is_none(), |ui| {
+                    let b = kit::btn(ui, p, "export", crate::i18n::t("Xuất")).on_hover_text(crate::i18n::t("Lưu kết quả đang xem (đã lọc, sắp xếp) ra file"));
+                    egui::Popup::menu(&b).show(|ui| {
+                        let table = set["_sql"].as_str().and_then(crate::dbx::first_table).unwrap_or_else(|| "result".to_string());
+                        for (fmt, label, ext) in crate::dbx::EXPORT_AS {
+                            if ui.button(label).clicked() {
+                                ui.close();
+                                let rows = view_rows(&cols, set, &x.sort, &x.find);
+                                export_result(ctx, fmt, ext, &engine, &table, &cols, &rows);
+                            }
+                        }
+                        if ui.button("Excel").clicked() {
+                            ui.close();
+                            let rows = view_rows(&cols, set, &x.sort, &x.find);
+                            let body = json!({ "columns": cols, "rows": rows, "format": "xlsx", "name": "result" });
+                            if let Some(pend) = start_export(ctx, "result", "xlsx", "POST", "strata:/export/rows".into(), Some(body)) {
+                                t.job = Some(("export", pend));
+                            }
+                        }
+                    });
+                });
                 let find_id = egui::Id::NULL.with(("db-find", gid.as_str()));
                 // Ctrl+F: to the filter box; Esc in it clears it.
                 if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::F)) {
@@ -4163,7 +4441,6 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
     }
 }
 
-/// A held run is sent: its history timing starts at `now`.
 /// What a tab's body asks of the tool once drawn.
 #[derive(Default)]
 struct TabOut {
@@ -4171,6 +4448,8 @@ struct TabOut {
     es_open: Option<(String, String, String)>,
     /// SQL for a new query tab: (connection, database, text).
     open_sql: Option<(String, Option<String>, String)>,
+    /// Open a table on the row a foreign key points to: (connection, table and key).
+    open_ref: Option<(String, RefOpen)>,
 }
 
 /// Can this tab go into its own window: query tabs and table tabs.
@@ -4283,9 +4562,9 @@ fn tab_body(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, tab: &mut Tab, 
                 out.open_sql = Some((v.dst.0.clone(), Some(v.dst.1.clone()), sql));
             }
         } else if matches!(tab.kind, TabKind::Table { .. }) {
-            if let Some((db, sql)) = table_tab_ui(ui, p, ctx, tab) {
-                out.open_sql = Some((tab.conn.clone(), Some(db), sql));
-            }
+            let (sql, to) = table_tab_ui(ui, p, ctx, tab);
+            out.open_sql = sql.map(|(db, sql)| (tab.conn.clone(), Some(db), sql));
+            out.open_ref = to.map(|r| (tab.conn.clone(), r));
         } else {
             let mut nt = None;
             query_tab_ui(ui, p, ctx, tab, &mut nt);
@@ -4337,6 +4616,7 @@ fn single_stmt(base: usize, q: &str, stmts: &[(usize, String)]) -> (usize, Strin
     }
 }
 
+/// A held run is sent: its history timing starts at `now`.
 fn restart_hist(hist: &mut Option<(String, f64)>, now: f64) {
     if let Some((_, at)) = hist.as_mut() {
         *at = now;
@@ -4596,6 +4876,14 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     // Server-side filters exist only for a table's data.
     let filterable = edit.is_some();
     let mut commit: Option<(usize, usize, Value)> = None;
+    // The cell typed in was left (its value, when changed, is in `commit`), and was drawn at all.
+    let mut left = false;
+    let mut edit_drawn = false;
+    // Tab in a cell: the next one to type in.
+    let mut next_edit: Option<(usize, usize)> = None;
+    // One value for every editable cell of a range (first row, last row, first column, last column).
+    let mut fill: Option<((usize, usize, usize, usize), Value)> = None;
+    let fks = std::mem::take(&mut out.fks);
     // A cell put back to its loaded value (from its menu).
     let mut reverted = false;
     let sel_id = egui::Id::NULL.with(("grid-sel", id));
@@ -4615,6 +4903,14 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     }
     let sel_fill = if focused { p.sel } else { p.sel.gamma_multiply(0.6) };
     let mut focus = false;
+    // A row just added is the last one, often far below: go to it.
+    if let Some((e, _)) = edit.as_mut() {
+        if std::mem::take(&mut e.added) && !e.inserts.is_empty() {
+            s.set((last.0, 0), false);
+            s.reveal = true;
+            focus = true;
+        }
+    }
     let mut copy_req: Option<Option<crate::dbx::CopyAs>> = None;
     let mut view_req: Option<(usize, usize)> = None;
     let mut next_row: Option<(usize, usize)> = None;
@@ -4675,11 +4971,34 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
         if let Some(header) = copy_key {
             copy_req = Some(header.then_some(crate::dbx::CopyAs::Tsv));
         }
+        // F4: the row this foreign key points to.
+        if s.on && ui.input(|i| i.key_pressed(egui::Key::F4)) {
+            out.goto = fks.iter().position(|f| f.cols.contains(&cols[s.cur.1])).map(|k| (s.cur.0, k));
+        }
+        // Ctrl+V: cells from a spreadsheet or a grid.
+        let pasted = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None }));
+        if let (Some(text), Some((e, keyed)), true) = (pasted, edit.as_mut(), s.on) {
+            let (n, added, skipped) = paste_cells(e, rows, &types, s.bounds(), *keyed, &text);
+            s.stats = None;
+            ui.ctx().request_repaint();
+            if n > 0 && added > 0 {
+                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã dán vào {n} ô, thêm {added} dòng; bấm Lưu để ghi vào bảng")));
+            } else if n > 0 {
+                kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã dán vào {n} ô; bấm Lưu để ghi vào bảng")));
+            } else if skipped > 0 {
+                kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Không dán được: các dòng này không sửa được (bảng không có khoá chính, hoặc dòng đang chờ xoá)"));
+            }
+        }
         if edit_key && s.on {
             if editable(&edit, rows.len(), s.cur.0) {
-                let v = shown_value(rows, edit.as_ref().map(|e| &*e.0), s.cur.0, s.cur.1);
-                if let Some((e, _)) = edit.as_mut() {
-                    e.editing = Some((s.cur.0, s.cur.1, cell_text(&v), false));
+                let v = cell_text(&shown_value(rows, edit.as_ref().map(|e| &*e.0), s.cur.0, s.cur.1));
+                if v.contains('\n') {
+                    // Several lines do not fit a one-line box.
+                    view_req = Some(s.cur);
+                } else if let Some((e, _)) = edit.as_mut() {
+                    e.editing = Some((s.cur.0, s.cur.1, v, false));
+                    // It may have been scrolled away.
+                    s.reveal = true;
                 }
             } else {
                 view_req = Some(s.cur);
@@ -4835,7 +5154,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
         cols.hash(&mut h);
         h.finish()
     };
-    egui::ScrollArea::horizontal().id_salt(("grid-h", id)).auto_shrink(false).show(ui, |ui| {
+    let area = egui::ScrollArea::horizontal().id_salt(("grid-h", id)).auto_shrink(false).show(ui, |ui| {
         let mut tb = TableBuilder::new(ui).id_salt(("grid", id, cols_key, s.fit)).min_scrolled_height(60.0).striped(true).resizable(true).cell_layout(egui::Layout::left_to_right(egui::Align::Center)).column(Column::exact(44.0));
         for w in &widths {
             tb = tb.column(Column::initial(*w).at_least(40.0).clip(true));
@@ -4956,7 +5275,11 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         if let Some((e, _)) = edit.as_mut() {
                             if let Some((er, ec, text, has_focus)) = e.editing.as_mut() {
                                 if *er == i && *ec == ci {
+                                    edit_drawn = true;
                                     let r = ui.add(egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                                    if std::mem::take(&mut s.reveal) {
+                                        r.scroll_to_me(None);
+                                    }
                                     if !*has_focus {
                                         r.request_focus();
                                         *has_focus = true;
@@ -4965,7 +5288,14 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                         e.editing = None;
                                         focus = true;
                                     } else if r.lost_focus() {
-                                        commit = Some((i, ci, parse_val(text, &types[ci], Some(&orig))));
+                                        left = true;
+                                        commit = typed_value(text, &types[ci], &v, &orig).map(|v| (i, ci, v));
+                                        // Tab, Shift+Tab: on to the next cell, or the one before.
+                                        let (tab, shift) = ui.input(|x| (x.key_pressed(egui::Key::Tab), x.modifiers.shift));
+                                        if tab {
+                                            next_edit = tab_cell((i, ci), last, shift);
+                                            focus = true;
+                                        }
                                         // Enter: back to the grid, one row down, as in a spreadsheet.
                                         if ui.input(|x| x.key_pressed(egui::Key::Enter)) {
                                             focus = true;
@@ -4992,8 +5322,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                         let (text, dim) = match (&v, default) {
                             (_, true) => (crate::i18n::t("(mặc định)").to_string(), true),
                             (Value::Null, _) => ("NULL".to_string(), true),
-                            (Value::String(s), _) => (s.replace('\n', " ⏎ "), false),
-                            (other, _) => (other.to_string(), false),
+                            (Value::String(s), _) => (cell_preview(s), false),
+                            (other, _) => (cell_preview(&other.to_string()), false),
                         };
                         let long = text.chars().count() > 40;
                         let mut rt = if dim { RichText::new(&text).italics().color(p.fg3) } else { RichText::new(&text).monospace() };
@@ -5012,9 +5342,10 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             focus = true;
                         }
                         if resp.double_clicked() {
-                            if can_edit {
+                            let t = cell_text(&v);
+                            if can_edit && !t.contains('\n') {
                                 if let Some((e, _)) = edit.as_mut() {
-                                    e.editing = Some((i, ci, cell_text(&v), false));
+                                    e.editing = Some((i, ci, t, false));
                                 }
                             } else {
                                 view_req = Some((i, ci));
@@ -5029,15 +5360,29 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                             if let Some((e, keyed)) = edit.as_mut() {
                                 if can_edit {
                                     if ui.add(egui::Button::new(crate::i18n::t("Sửa")).shortcut_text("F2")).clicked() {
-                                        e.editing = Some((i, ci, cell_text(&v), false));
+                                        let t = cell_text(&v);
+                                        if t.contains('\n') {
+                                            view_req = Some((i, ci));
+                                        } else {
+                                            e.editing = Some((i, ci, t, false));
+                                        }
                                         ui.close();
                                     }
                                     if ui.add(egui::Button::new(crate::i18n::t("Sửa trong trình xem…")).shortcut_text("Shift+Enter")).clicked() {
                                         view_req = Some((i, ci));
                                         ui.close();
                                     }
-                                    if ui.button(crate::i18n::t("Đặt NULL")).clicked() {
-                                        commit = Some((i, ci, Value::Null));
+                                    // On every selected cell when this one is among them.
+                                    let range = if s.has(i, ci) { s.bounds() } else { (i, i, ci, ci) };
+                                    let n = (range.1 + 1 - range.0) * (range.3 + 1 - range.2);
+                                    let null = if n > 1 { crate::i18n::tf(format!("Đặt NULL cho {n} ô đã chọn")) } else { crate::i18n::t("Đặt NULL").to_string() };
+                                    if ui.button(null).clicked() {
+                                        fill = Some((range, Value::Null));
+                                        ui.close();
+                                    }
+                                    let empty = if n > 1 { crate::i18n::tf(format!("Đặt chuỗi rỗng cho {n} ô đã chọn")) } else { crate::i18n::t("Đặt chuỗi rỗng").to_string() };
+                                    if ui.button(empty).clicked() {
+                                        fill = Some((range, Value::String(String::new())));
                                         ui.close();
                                     }
                                     if changed && ui.button(crate::i18n::t("Hoàn lại ô")).clicked() {
@@ -5073,6 +5418,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                                 }
                                             }
                                             e.inserts.push(r);
+                                            e.added = true;
                                             ui.close();
                                         }
                                         if *keyed {
@@ -5128,6 +5474,13 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                 focus = true;
                                 ui.close();
                             }
+                            for (k, f) in fks.iter().enumerate().filter(|(_, f)| f.cols.contains(&cols[ci])) {
+                                let b = egui::Button::new(crate::i18n::tf(format!("Mở dòng trong bảng {}", f.table))).shortcut_text("F4");
+                                if ui.add_enabled(!v.is_null(), b).on_hover_text(crate::i18n::t("Mở bảng được khoá ngoại trỏ tới, lọc đúng dòng đó")).on_disabled_hover_text(crate::i18n::t("Khoá ngoại của dòng này là NULL: không trỏ tới dòng nào")).clicked() {
+                                    out.goto = Some((i, k));
+                                    ui.close();
+                                }
+                            }
                             if ins.is_none() && filterable {
                                 let col = cols[ci].clone();
                                 let quick = |op: usize, a: String| Cond { on: true, col: col.clone(), op, a, ..Default::default() };
@@ -5165,9 +5518,21 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             });
         });
     });
-    if let Some(to) = next_row {
+    if total == 0 {
+        // Under the header: an empty grid looked like one still loading.
+        ui.painter().text(area.inner_rect.center(), egui::Align2::CENTER_CENTER, crate::i18n::t("Không có dòng nào"), egui::FontId::proportional(13.0), p.fg3);
+    }
+    if let Some(to) = next_row.or(next_edit) {
         s.set(to, false);
         s.reveal = true;
+    }
+    // The cell typed in was scrolled out of the view: keep its value as if it had been left (its
+    // box is gone, and with it the keyboard).
+    if let Some((e, _)) = edit.as_mut() {
+        if !edit_drawn && !left && e.editing.as_ref().is_some_and(|x| x.3) {
+            commit_typing(e, rs);
+            ui.ctx().request_repaint();
+        }
     }
     if fit_req {
         s.fit = s.fit.wrapping_add(1).max(1);
@@ -5247,7 +5612,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                     }
                     if can {
                         if kit::primary_btn(ui, p, "check", crate::i18n::t("Áp dụng")).on_hover_text(crate::i18n::t("Đưa giá trị vào ô; Lưu mới ghi vào bảng")).clicked() {
-                            commit = Some((r, c, parse_val(&text, &ty, Some(&loaded))));
+                            let shown = shown_value(rows, edit.as_ref().map(|e| &*e.0), r, c);
+                            commit = typed_value(&text, &ty, &shown, &loaded).map(|v| (r, c, v));
                             keep = false;
                         }
                         if kit::btn(ui, p, "", crate::i18n::t("Đặt NULL")).clicked() {
@@ -5290,27 +5656,49 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     }
     // A value typed, set to NULL or put back changes what the footer counted, though the number
     // of edited cells (part of its key) may stay the same: count again.
-    if commit.is_some() || reverted {
+    if commit.is_some() || fill.is_some() || reverted {
         s.stats = None;
         ui.ctx().request_repaint();
     }
     ui.ctx().data_mut(|d| d.insert_temp(sel_id, s));
-    if let (Some((i, ci, v)), Some((e, _))) = (commit, edit) {
-        e.editing = None;
-        match i.checked_sub(rows.len()) {
-            Some(k) => {
-                if let Some(x) = e.inserts.get_mut(k).and_then(|r| r.get_mut(ci)) {
-                    *x = Some(v);
-                }
+    if let Some((e, _)) = edit.as_mut() {
+        if left || commit.is_some() {
+            e.editing = None;
+        }
+        if let Some((i, ci, v)) = commit {
+            put_cell(e, rows, i, ci, v);
+        }
+    }
+    if let Some(((r0, r1, c0, c1), v)) = fill {
+        for r in (r0..=r1).filter(|r| *r < total) {
+            if !editable(&edit, rows.len(), r) {
+                continue;
             }
-            None => {
-                if rows[i][ci] == v {
-                    e.cells.remove(&(i, ci));
-                } else {
-                    e.cells.insert((i, ci), v);
+            if let Some((e, _)) = edit.as_mut() {
+                for c in c0..=c1.min(last.1) {
+                    put_cell(e, rows, r, c, v.clone());
                 }
             }
         }
+    }
+    if let Some((r, c)) = next_edit.filter(|to| editable(&edit, rows.len(), to.0)) {
+        if let Some((e, _)) = edit {
+            let t = cell_text(&shown_value(rows, Some(e), r, c));
+            if !t.contains('\n') {
+                e.editing = Some((r, c, t, false));
+            }
+        }
+    }
+}
+
+/// The cell Tab goes to from `at` (`back`: Shift+Tab), on to the next row at the end of one;
+/// `None` past the first or the last cell. `last`: the last row and column.
+fn tab_cell(at: (usize, usize), last: (usize, usize), back: bool) -> Option<(usize, usize)> {
+    match (back, at) {
+        (false, (r, c)) if c < last.1 => Some((r, c + 1)),
+        (false, (r, _)) => (r < last.0).then_some((r + 1, 0)),
+        (true, (r, c)) if c > 0 => Some((r, c - 1)),
+        (true, (r, _)) => r.checked_sub(1).map(|r| (r, last.1)),
     }
 }
 
@@ -5818,7 +6206,10 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, v: &mut Compa
     ui.add_space(6.0);
     let pick = |ui: &mut egui::Ui, label: &'static str, sel: &mut (String, String), dbs: &mut DbPick, id: &str| {
         tool_row(ui, |ui| {
-            ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(crate::i18n::t(label)).color(p.fg2)));
+            ui.allocate_ui_with_layout(egui::vec2(60.0, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(60.0);
+                ui.label(RichText::new(crate::i18n::t(label)).color(p.fg2));
+            });
             let name = conns.iter().find(|c| c.0 == sel.0).map(|c| c.1.clone()).unwrap_or_default();
             egui::ComboBox::from_id_salt(id).selected_text(name).width(220.0).show_ui(ui, |ui| {
                 for (cid, cname, _) in conns {
@@ -6292,5 +6683,69 @@ mod tests {
         assert_eq!(hl_room(200.0, 500.0, 30.0), (162.0, true));
         // Too narrow for both: the name takes the row and the count goes.
         assert_eq!(hl_room(90.0, 500.0, 30.0), (90.0, false));
+    }
+
+    #[test]
+    fn untouched_cells_stay() {
+        let null = Value::Null;
+        // Opened and left: nothing changes, NULL is not '' and "12.50" not 12.5.
+        assert_eq!(typed_value("", "TEXT", &null, &null), None);
+        assert_eq!(typed_value("12.50", "decimal(12,2)", &json!("12.50"), &json!("12.50")), None);
+        assert_eq!(typed_value("x", "TEXT", &null, &null), Some(json!("x")));
+        assert_eq!(typed_value("", "TEXT", &json!("x"), &json!("x")), Some(json!("")));
+        // A number cleared is NULL.
+        assert_eq!(typed_value("", "INTEGER", &json!(5), &json!(5)), Some(Value::Null));
+        // Ctrl+S while typing keeps the text.
+        let rs = json!({ "columns": [{ "name": "id", "type_name": "INTEGER" }, { "name": "n", "type_name": "TEXT" }], "rows": [[1, null]] });
+        let mut e = Edit { editing: Some((0, 1, "Huế".into(), true)), ..Default::default() };
+        commit_typing(&mut e, &rs);
+        assert!(e.editing.is_none());
+        assert_eq!(e.cells.get(&(0, 1)), Some(&json!("Huế")));
+        let mut e = Edit { editing: Some((0, 1, String::new(), true)), ..Default::default() };
+        commit_typing(&mut e, &rs);
+        assert_eq!(e.count(), 0);
+    }
+
+    #[test]
+    fn pasted_cells() {
+        let rows = vec![json!([1, "a"]), json!([2, null])];
+        let types = vec!["INTEGER".to_string(), "TEXT".to_string()];
+        // Down and right from the first cell; past the last row a new one, past the last column nothing.
+        let mut e = Edit::default();
+        assert_eq!(paste_cells(&mut e, &rows, &types, (1, 1, 0, 0), true, "2\tx\tzzz\n7\ty\n"), (4, 1, 0));
+        assert_eq!(e.cells, HashMap::from([((1, 1), json!("x"))]));
+        assert_eq!(e.inserts, vec![vec![Some(json!(7)), Some(json!("y"))]]);
+        // One value fills the selection; without a key, loaded rows are left alone.
+        let mut e = Edit::default();
+        assert_eq!(paste_cells(&mut e, &rows, &types, (0, 1, 1, 1), true, "b"), (2, 0, 0));
+        assert_eq!(e.cells.len(), 2);
+        let mut e = Edit::default();
+        assert_eq!(paste_cells(&mut e, &rows, &types, (0, 1, 1, 1), false, "b"), (0, 0, 2));
+        assert_eq!(e.count(), 0);
+        assert_eq!(paste_cells(&mut e, &rows, &types, (0, 0, 0, 0), true, ""), (0, 0, 0));
+    }
+
+    #[test]
+    fn foreign_key_links() {
+        let s = json!({ "foreign_keys": [
+            { "columns": ["city_id"], "ref_schema": null, "ref_table": "cities", "ref_columns": ["id"] },
+            { "columns": ["x"], "ref_table": "implicit", "ref_columns": [""] },
+        ] });
+        assert_eq!(fk_links(&s), vec![FkLink { cols: vec!["city_id".into()], schema: None, table: "cities".into(), refs: vec!["id".into()] }]);
+        assert!(fk_links(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn grid_small_helpers() {
+        assert_eq!(tab_cell((0, 0), (1, 1), false), Some((0, 1)));
+        assert_eq!(tab_cell((0, 1), (1, 1), false), Some((1, 0)));
+        assert_eq!(tab_cell((1, 1), (1, 1), false), None);
+        assert_eq!(tab_cell((1, 0), (1, 1), true), Some((0, 1)));
+        assert_eq!(tab_cell((0, 0), (1, 1), true), None);
+        assert_eq!(cell_preview("a\r\nb\tc"), "a ⏎ b c");
+        assert_eq!(cell_preview(&"ế".repeat(CELL_SHOWN + 5)).chars().count(), CELL_SHOWN + 1);
+        // The structure's columns fill the room, down to where they scroll.
+        assert!((structure_widths(506.0).iter().sum::<f32>() - 506.0).abs() < 0.01);
+        assert!((structure_widths(100.0).iter().sum::<f32>() - 420.0).abs() < 0.01);
     }
 }
