@@ -1356,7 +1356,8 @@ pub fn history_result(list: &mut [Value], sql: &str, ms: u64, rows: u64, err: Op
     match err {
         Some(e) => {
             o.remove("rows");
-            o.insert("err".into(), Value::String(e.lines().next().unwrap_or("").chars().take(200).collect()));
+            // Servers quote the statement in their errors; masked before the cut, which may drop the closing quote.
+            o.insert("err".into(), Value::String(crate::database::mask_sql_secrets(e.lines().next().unwrap_or("")).chars().take(200).collect()));
         }
         None => {
             o.remove("err");
@@ -4452,6 +4453,9 @@ mod tests {
         assert!(l[0].get("rows").is_none());
         assert!(history_result(&mut l, "select 1", 5, 3, None));
         assert!(l[0].get("err").is_none());
+        assert!(history_result(&mut l, "select 1", 7, 0, Some("denied: IDENTIFIED BY 'hunter2'")));
+        assert!(!l[0]["err"].as_str().unwrap().contains("hunter2"), "{}", l[0]["err"]);
+        assert!(history_result(&mut l, "select 1", 5, 3, None));
         assert!(!history_result(&mut l, "select 9", 1, 1, None));
         // Running it again keeps the stats until the new result comes.
         history_add(&mut l, "a", None, "select 1", "", 10);
