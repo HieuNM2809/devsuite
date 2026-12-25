@@ -9091,6 +9091,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Số dòng: {}", "Lines: {}"),
             ("Dán hoặc gõ hai văn bản ở thẻ Soạn, mở hai tệp, hoặc thả hai tệp hay hai thư mục vào cửa sổ.", "Paste or type two texts in the Edit tab, open two files, or drop two files or two folders on the window."),
             ("(chưa có tệp này)", "(no such file yet)"),
+            ("Đếm lại từ đầu với thời lượng này (Enter)", "Count again from the start with this length (Enter)"),
+            ("Đổi thời lượng", "Change length"),
         ])
     })
 }
