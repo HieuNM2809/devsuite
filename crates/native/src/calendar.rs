@@ -1,7 +1,8 @@
 //! Calendar: Google Calendar, Tasks and Keep. Google renders these pages only in a browser engine
 //! (a native port would need Google API keys), so this tab, and only this tab, hosts one WebView2
 //! child window. It is created when the tab is first opened, hidden when you leave, and freed
-//! after a few minutes hidden. Sign-ins are kept in its own profile folder.
+//! after a few minutes hidden, or only suspended when something may have been typed in the page
+//! (an unsaved event or note would be lost). Sign-ins are kept in its own profile folder.
 //!
 //! The webview is a native window on top of egui: egui cannot draw over it, and the screenshot
 //! switch (DEVSUITE_NATIVE_SHOT) reads only egui's own frame. So egui draws every state itself
@@ -44,7 +45,7 @@ const PAGES: [(&str, &str); 3] = [
     ("Tasks", "https://tasks.google.com/tasks/"),
     ("Keep", "https://keep.google.com/"),
 ];
-/// A hidden webview is freed after this long.
+/// A hidden webview is freed after this long (suspended, if its page was used: see `idle`).
 const FREE_AFTER: Duration = Duration::from_secs(180);
 /// Past this, the loading state offers Retry and the browser.
 const SLOW: Duration = Duration::from_secs(8);
@@ -73,6 +74,41 @@ struct Nav {
     zoom: Cell<f64>,
     /// The page has the keyboard: hiding it must hand the keyboard back to the app.
     focused: Cell<bool>,
+    /// The page has had the keyboard since it was loaded: it may hold text not saved yet.
+    used: Cell<bool>,
+}
+
+impl Nav {
+    fn got_focus(&self) {
+        self.focused.set(true);
+        self.used.set(true);
+    }
+
+    /// A new document replaces the page, and what was typed in the old one is gone. The keyboard
+    /// may already be in the page (a link clicked in it): no focus event would tell of typing in
+    /// the new one.
+    fn new_document(&self) {
+        self.busy.set(true);
+        self.used.set(self.focused.get());
+    }
+}
+
+/// What to do with a webview that has been hidden for a while.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Idle {
+    /// Look again after this long.
+    Wait(Duration),
+    Free,
+    /// Keep the page with what was typed in it, but stop its scripts.
+    Suspend,
+}
+
+fn idle(hidden: Duration, used: bool) -> Idle {
+    match FREE_AFTER.checked_sub(hidden) {
+        Some(d) if !d.is_zero() => Idle::Wait(d),
+        _ if used => Idle::Suspend,
+        _ => Idle::Free,
+    }
 }
 
 /// The webview and what the end-of-pass hook needs to show or hide it.
@@ -87,8 +123,10 @@ struct Live {
     /// The page may be seen: loaded, and not an error page.
     ready: Cell<bool>,
     shown: Cell<bool>,
-    /// Hidden since the tab was left; freed after `FREE_AFTER`.
+    /// Hidden since the tab was left; freed or suspended after `FREE_AFTER`.
     left: Cell<Option<Instant>>,
+    /// Suspended by `tick`; `ui` wakes it.
+    asleep: Cell<bool>,
     /// (covered, toasts) at the last end of pass, and the repaints still owed after a change.
     was: Cell<(bool, bool)>,
     follow: Cell<u8>,
@@ -1106,15 +1144,23 @@ impl Calendar {
         }
     }
 
-    /// Called every frame: frees the webview once it has been hidden long enough.
+    /// Called every frame: frees the webview once it has been hidden long enough, or suspends it
+    /// when its page may hold unsaved text.
     pub fn tick(&mut self, ctx: &egui::Context) {
-        let Some(t) = self.live.as_ref().and_then(|l| l.left.get()) else { return };
-        if t.elapsed() >= FREE_AFTER {
-            self.live = None;
-            self.ready = false;
-            self.armed = false;
-        } else {
-            ctx.request_repaint_after(FREE_AFTER - t.elapsed() + Duration::from_millis(50));
+        let Some(l) = self.live.as_ref().filter(|l| !l.asleep.get()) else { return };
+        let Some(t) = l.left.get() else { return };
+        match idle(t.elapsed(), l.nav.used.get()) {
+            Idle::Wait(d) => ctx.request_repaint_after(d + Duration::from_millis(50)),
+            Idle::Suspend => {
+                l.asleep.set(true);
+                #[cfg(windows)]
+                win::suspend(&l.view);
+            }
+            Idle::Free => {
+                self.live = None;
+                self.ready = false;
+                self.armed = false;
+            }
         }
     }
 
@@ -2035,7 +2081,7 @@ impl Calendar {
             .with_focused(false)
             .with_on_page_load_handler(move |ev, url| {
                 match ev {
-                    PageLoadEvent::Started => n1.busy.set(true),
+                    PageLoadEvent::Started => n1.new_document(),
                     PageLoadEvent::Finished => {
                         n1.busy.set(false);
                         n1.done.set(n1.done.get() + 1);
@@ -2064,7 +2110,7 @@ impl Calendar {
         self.probe_at = None;
         self.probe.store(PENDING, Ordering::Relaxed);
         self.ready = false;
-        let live = Rc::new(Live { view, nav, rect: Cell::new(rect), phys: Cell::new(phys), drawn: Cell::new(0), ready: Cell::new(false), shown: Cell::new(false), left: Cell::new(None), was: Cell::new((false, false)), follow: Cell::new(0) });
+        let live = Rc::new(Live { view, nav, rect: Cell::new(rect), phys: Cell::new(phys), drawn: Cell::new(0), ready: Cell::new(false), shown: Cell::new(false), left: Cell::new(None), asleep: Cell::new(false), was: Cell::new((false, false)), follow: Cell::new(0) });
         LIVE.with(|l| *l.borrow_mut() = Rc::downgrade(&live));
         Ok(live)
     }
@@ -2072,6 +2118,12 @@ impl Calendar {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, frame: &eframe::Frame) {
         let ctx = ui.ctx().clone();
         hook(&ctx);
+        if let Some(l) = self.live.as_ref().filter(|l| l.asleep.replace(false)) {
+            #[cfg(windows)]
+            win::resume(&l.view);
+            // Awake from here on: `tick` must not count from the old time again.
+            l.left.set(None);
+        }
         let mut go: Option<usize> = None;
         // R, F5 or Ctrl+R reload while egui has the keyboard (a click in the page takes it).
         let mut reload = !ctx.text_edit_focused() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R) || i.consume_key(egui::Modifiers::NONE, egui::Key::F5) || i.consume_key(egui::Modifiers::NONE, egui::Key::R));
@@ -2772,14 +2824,38 @@ mod win {
     use super::{shortcut_for, zoom_step, Nav, Shortcut, FORWARD};
     use eframe::egui;
     use std::rc::Rc;
-    use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS};
-    use webview2_com::{AcceleratorKeyPressedEventHandler, FocusChangedEventHandler, ZoomFactorChangedEventHandler};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_3, COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS};
+    use webview2_com::{AcceleratorKeyPressedEventHandler, FocusChangedEventHandler, TrySuspendCompletedHandler, ZoomFactorChangedEventHandler};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+    use windows_core::Interface;
     use wry::WebViewExtWindows;
 
     fn down(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
         // SAFETY: reads this thread's keyboard state, which WebView2 keeps in step for this event.
         unsafe { GetKeyState(vk.0 as i32) < 0 }
+    }
+
+    fn core3(view: &wry::WebView) -> Option<ICoreWebView2_3> {
+        // SAFETY: a COM call on the controller wry created, on its own thread.
+        unsafe { view.controller().CoreWebView2() }.ok()?.cast().ok()
+    }
+
+    /// Stops the hidden page's scripts and timers; the page stays as it is. WebView2 may refuse
+    /// (a download is running, say): then it just stays hidden.
+    pub(super) fn suspend(view: &wry::WebView) {
+        if let Some(core) = core3(view) {
+            let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+            // SAFETY: as in `core3`; WebView2 holds the handler until it is called.
+            let _ = unsafe { core.TrySuspend(&done) };
+        }
+    }
+
+    /// Wakes a suspended page; nothing happens to one that is awake.
+    pub(super) fn resume(view: &wry::WebView) {
+        if let Some(core) = core3(view) {
+            // SAFETY: as in `core3`.
+            let _ = unsafe { core.Resume() };
+        }
     }
 
     pub(super) fn attach(view: &wry::WebView, nav: &Rc<Nav>, ctx: &egui::Context) {
@@ -2836,7 +2912,7 @@ mod win {
         }));
         let n = nav.clone();
         let got = FocusChangedEventHandler::create(Box::new(move |_, _| {
-            n.focused.set(true);
+            n.got_focus();
             Ok(())
         }));
         let n = nav.clone();
@@ -2864,6 +2940,30 @@ mod tests {
 
     fn sc(vk: u32, (c, s, a): (bool, bool, bool)) -> Option<Shortcut> {
         shortcut_for(vk, c, s, a)
+    }
+
+    #[test]
+    fn a_page_that_was_typed_in_is_never_freed() {
+        let long = FREE_AFTER * 100;
+        assert_eq!(idle(Duration::ZERO, false), Idle::Wait(FREE_AFTER));
+        assert_eq!(idle(FREE_AFTER - Duration::from_secs(1), true), Idle::Wait(Duration::from_secs(1)));
+        assert_eq!((idle(FREE_AFTER, false), idle(long, false)), (Idle::Free, Idle::Free));
+        assert_eq!((idle(FREE_AFTER, true), idle(long, true)), (Idle::Suspend, Idle::Suspend));
+
+        let nav = Nav::default();
+        nav.new_document();
+        assert!(!nav.used.get(), "only looked at");
+        // Typed in, then the tab is left: the keyboard goes, the text stays.
+        nav.got_focus();
+        nav.focused.set(false);
+        assert!(nav.used.get());
+        // Loaded again: nothing typed is left.
+        nav.new_document();
+        assert!(!nav.used.get());
+        // A link clicked in the page: the new page has the keyboard from the start.
+        nav.got_focus();
+        nav.new_document();
+        assert!(nav.used.get());
     }
 
     #[test]

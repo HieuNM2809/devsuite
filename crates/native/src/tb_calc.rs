@@ -451,13 +451,17 @@ pub mod engine {
                 return self.operand();
             }
             let mut lhs = self.binary(level + 1)?;
+            // So far only percentages added up: "5% + 3%" is one itself for the next "+ 10%".
+            let mut pct_sum = false;
             while let Some(op) = self.peek_op(LEVELS[level]) {
-                let lhs_pct = self.pct.take();
+                let lhs_pct = self.pct.take().is_some() || pct_sum;
                 let pos = self.bump().pos;
                 let rhs = self.binary(level + 1)?;
-                lhs = match (op, self.pct.take()) {
+                let rhs_pct = self.pct.take();
+                pct_sum = lhs_pct && rhs_pct.is_some() && matches!(op, "+" | "-");
+                lhs = match (op, rhs_pct) {
                     // 200 + 10% is 220; 5% + 3% is still 8%.
-                    ("+" | "-", Some(p)) if lhs_pct.is_none() => {
+                    ("+" | "-", Some(p)) if !lhs_pct => {
                         let part = percent_of(p, lhs, pos)?;
                         apply(op, lhs, part, pos)?
                     }
@@ -1766,6 +1770,10 @@ pub mod engine {
             }
             j.min(body_end)
         };
+        // Where each open bracket starts in `out` (at the function's name for a call), and the
+        // last word written there: a unit after `)` belongs to the whole bracket.
+        let mut open: Vec<usize> = Vec::new();
+        let mut word = 0..0;
         let mut i = 0;
         while i < body_end {
             let ch = c[i];
@@ -1819,16 +1827,28 @@ pub mod engine {
             }
             if ch.is_alphabetic() || ch == '_' {
                 let e = ident_end(&c, i + 1).min(body_end);
+                word = out.len()..out.len() + (e - i);
                 out.extend((i..e).map(|p| (c[p], p)));
                 i = e;
                 continue;
             }
+            if ch == '(' {
+                let name: String = out[word.clone()].iter().map(|x| x.0).collect::<String>().to_lowercase();
+                let call = FUNCS.contains(&name.as_str()) && out[word.end..].iter().all(|x| x.0.is_whitespace());
+                open.push(if call { word.start } else { out.len() });
+            }
             out.push((ch, i));
             i += 1;
             if ch == ')' {
+                let start = open.pop();
                 if let Some((us, ue, d, ui)) = unit_after(i) {
                     note(d, ui, us)?;
-                    push_str(&mut out, &format!(" * {}", factor(d, ui)), us);
+                    // Bracketed like "2 MB", so "x / (1 + 1) MB" divides by the whole size. A `)`
+                    // with no `(` is an error either way.
+                    if let Some(s) = start {
+                        out.insert(s, ('(', out[s].1));
+                    }
+                    push_str(&mut out, &format!(" * {}{}", factor(d, ui), if start.is_some() { ")" } else { "" }), us);
                     i = ue;
                 }
             }
@@ -1869,12 +1889,12 @@ pub mod engine {
                 })?;
                 // With every unit worth twice as much, a size or a duration doubles; a ratio of
                 // two (5 GB / 1 MB) stays the same and is a plain number, not "5 KB".
-                let scaled = match unit_rewrite_scaled(&rhs, 2.0) {
+                let at = |scale: f64| match unit_rewrite_scaled(&rhs, scale) {
                     // The same text: the units are only in the `to` / `in` target.
                     Ok(Some(u2)) if u2.expr != u.expr => eval_vars(&u2.expr, ans, vars).ok().map(|v2| v2.as_f64()),
                     _ => None,
                 };
-                match scaled.map_or(UnitPow::One, |v2| unit_power(v.as_f64(), v2)) {
+                match at(2.0).map_or(UnitPow::One, |v2| unit_power(v.as_f64(), v2, curved(v.as_f64(), at))) {
                     UnitPow::One => Ok((name, v, Some(u.info))),
                     UnitPow::Zero => Ok((name, v, None)),
                     UnitPow::Other => Err(shift(CalcError { pos: 0, kind: ErrKind::UnitPower })),
@@ -1905,20 +1925,39 @@ pub mod engine {
         Other,
     }
 
-    /// Compares the result `v1` with `v2`, the same line with every unit factor doubled.
-    fn unit_power(v1: f64, v2: f64) -> UnitPow {
-        if v1 == 0.0 || !v1.is_finite() || !v2.is_finite() {
+    /// Whether a unit line's value bends as its units grow (`at`: its value with every unit factor
+    /// multiplied by that much; `v1` is `at(1)`). A size is a straight line, also with plain
+    /// numbers in the sum; a logarithm, a root or a square is not. The bend over a step twice as
+    /// long is four times as large; that of a rounding, a remainder, a `max` that changes sides
+    /// or float noise is not, so those stay sizes.
+    fn curved(v1: f64, at: impl Fn(f64) -> Option<f64>) -> bool {
+        const H: f64 = 1.0 / 8192.0;
+        let (Some(a), Some(b), Some(c), Some(d)) = (at(1.0 + H), at(1.0 + 2.0 * H), at(1.0 + 4.0 * H), at(1.0 + 8.0 * H)) else { return false };
+        let bend = |mid: f64, far: f64| (far - mid) - (mid - v1);
+        let (d1, d2, d4) = (bend(a, b), bend(b, c), bend(c, d));
+        let four = |x: f64, y: f64| (y / x - 4.0).abs() < 0.1;
+        // Not finite: every comparison is false.
+        d1.abs() > 1e-12 * v1.abs().max(d.abs()) && four(d1, d2) && four(d2, d4)
+    }
+
+    /// Compares the result `v1` with `v2`, the same line with every unit factor doubled; `curved`
+    /// as the function of that name tells.
+    fn unit_power(v1: f64, v2: f64, curved: bool) -> UnitPow {
+        if !v1.is_finite() || !v2.is_finite() || (v1 == 0.0 && !curved) {
             return UnitPow::One;
         }
         let r = v2 / v1;
         let near = |x: f64| (r - x).abs() <= 1e-9 * x;
-        if near(2.0) {
+        if near(2.0) && !curved {
             UnitPow::One
         } else if near(1.0) || near(0.5) {
             // 0.5: `x / 1 MB` with `x = 5 MB` stored as plain bytes reads as the ratio it is.
             UnitPow::Zero
         } else if [4.0, 8.0, 16.0, 0.25, 0.125].into_iter().any(near) {
             UnitPow::Other
+        } else if curved {
+            // The root of a size is no size, as its square is none; a logarithm is a number.
+            if near(2f64.sqrt()) || near(2f64.cbrt()) { UnitPow::Other } else { UnitPow::Zero }
         } else {
             UnitPow::One
         }
@@ -1951,9 +1990,10 @@ pub mod engine {
         match (u.target, u.dim) {
             (None, Dim::Data) => {
                 let (x, unit) = bytes_scaled(base, u.iec);
-                format!("{} {unit}", fmt_float(if base < 0.0 { -x } else { x }))
+                format!("{} {unit}", fmt_full(if base < 0.0 { -x } else { x }))
             }
-            _ => unit_text(base, u),
+            (Some(_), _) => unit_input(base, u),
+            (None, Dim::Time) => unit_text(base, u),
         }
     }
 
@@ -1977,7 +2017,7 @@ pub mod engine {
     pub fn unit_input(base: f64, u: &UnitInfo) -> String {
         match u.target {
             Some(i) => format!("{} {}", fmt_full(arith("/", base, u.table()[i].1)), u.table()[i].0),
-            None => format!("{} {}", fmt_float(base), if u.dim == Dim::Data { "B" } else { "s" }),
+            None => format!("{} {}", fmt_full(base), if u.dim == Dim::Data { "B" } else { "s" }),
         }
     }
 
@@ -2297,6 +2337,12 @@ pub mod engine {
             assert_eq!(int("max(200 + 10%, 5)"), 220);
             assert_eq!(int("(100 + 20%) * 2"), 240);
             assert!(close(flt("5% + 3%"), 0.08));
+            assert!(close(flt("5% + 3% + 10%"), 0.18));
+            assert!(close(flt("50% - 10% - 5% + 1%"), 0.36));
+            // Once a plain number is in the sum, a percentage is a share of it again.
+            assert!(close(flt("5% + 3% + 100 + 10%"), 110.088));
+            assert_eq!(int("200 + 10% + 10%"), 242);
+            assert!(close(flt("50% * 50% + 100%"), 0.5));
             assert!(close(flt("10% + 5"), 5.1));
             assert!(close(flt("200 + (10%)"), 200.1));
             // Still a remainder with a right operand.
@@ -2537,6 +2583,64 @@ pub mod engine {
             assert_eq!(text("1 EiB to PiB"), Ok("1024 PiB".into()));
             assert_eq!(text("2 tbit to GB"), Ok("250 GB".into()));
             assert_eq!(text("1 EB"), Ok("1 EB".into()));
+        }
+
+        #[test]
+        fn a_unit_after_a_bracket_is_bound_to_it() {
+            let vars = Vars::from([("x".to_string(), Val::Float(1e10))]);
+            let run = |s: &str| run_units(s, None, &vars).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+            let (_, v, u) = run("7 min % (1 + 1) min");
+            assert_eq!(unit_text(v.as_f64(), &u.unwrap()), "1m");
+            for s in ["x / (1 + 1) MB", "10 GB / (1 + 1) MB", "10 GB / ((1 + 1)) MB", "10 GB / sqrt(4) MB", "10 GB / SQRT (4) MB", "10 GB / max(1, (1 + 1)) MB"] {
+                let (_, v, u) = run(s);
+                assert_eq!((v.as_f64(), u), (5000.0, None), "{s}");
+            }
+            // Nested units, and `of`, which is no function.
+            assert_eq!(run("10 GB - (1 + 2 * (3 - 1)) GB").1.as_f64(), 5e9);
+            assert_eq!(run("10% of (1 + 1) GB").1.as_f64(), 2e8);
+            assert_eq!(run("2 * (1 + 1) h").1.as_f64(), 14400.0);
+            // Errors still point into the typed text.
+            assert_eq!(run_units("5 + (1 / 0) MB", None, &vars).unwrap_err(), CalcError { pos: 7, kind: ErrKind::DivZero });
+            assert!(run_units("1 + 1) MB", None, &vars).is_err());
+        }
+
+        #[test]
+        fn a_unit_result_put_back_keeps_every_digit() {
+            let vars = Vars::new();
+            let run = |s: &str| run_units(s, None, &vars).unwrap();
+            for s in ["1 GB / 3", "1 GiB / 3", "1 h / 7", "1 GB / 3 to MB", "1 h / 7 in min"] {
+                let (_, v, u) = run(s);
+                let (v, u) = (v.as_f64(), u.unwrap());
+                let back = run(&unit_input(v, &u)).1.as_f64();
+                assert!((back - v).abs() <= v * 4e-16, "{s}: {back} is not {v}");
+                if u.dim == Dim::Data || u.target.is_some() {
+                    let back = run(&unit_text_full(v, &u)).1.as_f64();
+                    assert!((back - v).abs() <= v * 1e-15, "{s}: {back} is not {v}");
+                }
+            }
+            let (_, v, u) = run("1 GB / 3");
+            let next = format!("{} * 3", unit_input(v.as_f64(), &u.unwrap()));
+            assert_eq!(run(&next).1.as_f64(), 1e9);
+            // No binary noise in short numbers.
+            let (_, v, u) = run("5 MB + 300 KB");
+            assert_eq!((unit_input(v.as_f64(), &u.unwrap()), unit_text_full(v.as_f64(), &u.unwrap())), ("5300000 B".into(), "5.3 MB".into()));
+        }
+
+        #[test]
+        fn logs_and_roots_of_a_size_are_not_sizes() {
+            let vars = Vars::from([("x".to_string(), Val::Float(8e6))]);
+            let run = |s: &str| run_units(s, None, &vars);
+            for (s, want) in [("log2(1 GiB)", 30.0), ("log2(1 GiB) + 3", 33.0), ("log2(2 B)", 1.0), ("log2(1 B)", 0.0), ("x / 1 MB + 5", 13.0)] {
+                let (_, v, u) = run(s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
+                assert!((v.as_f64() - want).abs() < 1e-9 && u.is_none(), "{s}: {v:?} {u:?}");
+            }
+            for s in ["sqrt(4 MB)", "cbrt(8 MB)"] {
+                assert_eq!(run(s).unwrap_err().kind, ErrKind::UnitPower, "{s}");
+            }
+            // Still sizes: roundings, remainders, the larger of two, sums with plain numbers.
+            for s in ["round(10 MB / 3)", "floor(1 GB / 7)", "ceil(1 GiB / 3)", "10 MB // 3", "5 MB % 7", "max(5 MB, x)", "max(8 MB, x)", "min(5 MB, x)", "abs(5 MB - x)", "1 GB / 3 - 333333333", "1 GB / 3 - 333333333 B", "sqrt(16 MB * 1 MB)"] {
+                assert!(run(s).unwrap_or_else(|e| panic!("{s}: {e:?}")).2.is_some(), "{s}");
+            }
         }
 
         #[test]
