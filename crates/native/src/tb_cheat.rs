@@ -388,21 +388,28 @@ pub fn highlight_ranges(text: &str, ws: &[String]) -> Vec<Range<usize>> {
     out
 }
 
-/// A text laid out with the search matches on a highlight background.
-fn hl_job(text: &str, ws: &[String], font: egui::FontId, color: Color32, hl: Color32, wrap: f32) -> egui::text::LayoutJob {
+/// `0..len` cut wherever a search match or a blank starts or ends: (part, matches, is a blank).
+/// Both lists are in order and do not overlap themselves.
+fn parts(len: usize, hits: &[Range<usize>], blanks: &[Range<usize>]) -> Vec<(Range<usize>, bool, bool)> {
+    let mut cuts: Vec<usize> = hits.iter().chain(blanks).flat_map(|r| [r.start, r.end]).chain([0, len]).filter(|c| *c <= len).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let within = |list: &[Range<usize>], at: usize| list.iter().any(|r| r.contains(&at));
+    cuts.windows(2).map(|w| (w[0]..w[1], within(hits, w[0]), within(blanks, w[0]))).collect()
+}
+
+/// A text laid out with the search matches on a highlight background and its blanks in their own
+/// colour.
+#[allow(clippy::too_many_arguments)]
+fn hl_job(text: &str, ws: &[String], blanks: &[Range<usize>], font: egui::FontId, color: Color32, blank: Color32, hl: Color32, wrap: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
-    let fmt = |bg: Color32| egui::TextFormat { font_id: font.clone(), color, background: bg, ..Default::default() };
-    let mut at = 0;
-    for r in highlight_ranges(text, ws) {
-        if r.start > at {
-            job.append(&text[at..r.start], 0.0, fmt(Color32::TRANSPARENT));
-        }
-        job.append(&text[r.clone()], 0.0, fmt(hl));
-        at = r.end;
+    let fmt = |on: bool, is_blank: bool| egui::TextFormat { font_id: font.clone(), color: if is_blank { blank } else { color }, background: if on { hl } else { Color32::TRANSPARENT }, ..Default::default() };
+    if text.is_empty() {
+        job.append("", 0.0, fmt(false, false));
     }
-    if at < text.len() || text.is_empty() {
-        job.append(&text[at..], 0.0, fmt(Color32::TRANSPARENT));
+    for (r, on, is_blank) in parts(text.len(), &highlight_ranges(text, ws), blanks) {
+        job.append(&text[r], 0.0, fmt(on, is_blank));
     }
     job
 }
@@ -1001,7 +1008,10 @@ impl State {
             ui.add_space(4.0);
             egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(fill_blanks(&f.code, &f.values)).monospace().size(12.5).color(p.fg)).wrap());
+                // What is still blank stands out as in the list.
+                let text = fill_blanks(&f.code, &f.values);
+                let hole_c = crate::theme::readable(p.accent, p.bg2, p.fg, 4.5);
+                ui.add(egui::Label::new(hl_job(&text, &[], &blanks(&text), egui::FontId::monospace(12.5), p.fg, hole_c, Color32::TRANSPARENT, ui.available_width())).wrap());
             });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -1329,7 +1339,10 @@ impl State {
                 crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 15.0, rect.center().y), Vec2::splat(14.0)), "search", 14.0, p.fg3);
                 let clear_w = if self.query.is_empty() { 0.0 } else { 26.0 };
                 let edit_rect = egui::Rect::from_min_max(egui::pos2(rect.left() + 28.0, rect.top()), egui::pos2(rect.right() - 6.0 - clear_w, rect.bottom()));
-                let r = ui.put(
+                // In a child ui: `put` moves the row's cursor back to the edit's end, and the sheet
+                // list was drawn touching the box.
+                let mut field = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let r = field.put(
                     edit_rect,
                     egui::TextEdit::singleline(&mut self.query)
                         .id(egui::Id::NULL.with("tb-cheat-search"))
@@ -1347,7 +1360,7 @@ impl State {
                 }
                 if clear_w > 0.0 {
                     let cr = egui::Rect::from_center_size(egui::pos2(rect.right() - 17.0, rect.center().y), Vec2::splat(24.0));
-                    if ui.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xoá tìm kiếm"))).clicked() {
+                    if field.put(cr, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "close", t("Xoá tìm kiếm"))).clicked() {
                         self.query.clear();
                     }
                 }
@@ -1359,7 +1372,7 @@ impl State {
                         Pick::Sheet(si) => t(SHEETS[si].name).to_string(),
                     };
                     let mut pick = None;
-                    egui::ComboBox::from_id_salt("tb-cheat-picker").selected_text(label).width(picker_w - 8.0).height(420.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("tb-cheat-picker").selected_text(label).width(picker_w).truncate().height(420.0).show_ui(ui, |ui| {
                         if ui.selectable_label(self.pick == Pick::Favorites, format!("★ {} ({})", t("Yêu thích"), self.favs.len())).clicked() {
                             pick = Some(Pick::Favorites);
                         }
@@ -1403,8 +1416,10 @@ impl State {
             if r.on_hover_text(t("Các mục bạn sao chép gần đây, mới nhất trước")).clicked() {
                 pick = Some(Pick::Recent);
             }
+            // While searching a sheet without a match shows no number: a column of zeros hid the rest.
+            let count = |n: usize| if searching && n == 0 { String::new() } else { n.to_string() };
             let own_n = if searching { counts[custom_si()] } else { self.custom.len() };
-            let r = kit::tree_row(ui, p, CUSTOM_ICON, t(CUSTOM_NAME), &own_n.to_string(), false, if searching { self.only == Some(custom_si()) } else { self.pick == Pick::Custom });
+            let r = kit::tree_row(ui, p, CUSTOM_ICON, t(CUSTOM_NAME), &count(own_n), false, if searching { self.only == Some(custom_si()) } else { self.pick == Pick::Custom });
             let filters = searching && own_n > 0;
             if r.on_hover_text(if filters { filter_tip } else { t("Các mục bạn tự thêm (Ctrl+N)") }).clicked() {
                 if filters {
@@ -1420,7 +1435,7 @@ impl State {
             for (si, s) in SHEETS.iter().enumerate() {
                 let n = if searching { counts[si] } else { s.entries.len() };
                 let sel = if searching { self.only == Some(si) } else { self.pick == Pick::Sheet(si) };
-                let mut r = kit::tree_row(ui, p, s.icon, t(s.name), &n.to_string(), false, sel);
+                let mut r = kit::tree_row(ui, p, s.icon, t(s.name), &count(n), false, sel);
                 let filters = searching && n > 0;
                 if filters {
                     r = r.on_hover_text(filter_tip);
@@ -1499,6 +1514,8 @@ impl State {
         let searching = !words(&self.query).is_empty();
         // Header: what is listed and how many.
         ui.horizontal(|ui| {
+            // The row is as high as its buttons from the start: the title stood 2 px above them.
+            ui.set_min_height(30.0);
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.spacing_mut().interact_size.y = 30.0;
             let (icon, title) = if searching {
@@ -1705,9 +1722,13 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws
     };
     let painter = ui.painter().clone();
     let hl = hl_color(p);
-    let code_g = painter.layout_job(hl_job(it.code, ws, egui::FontId::monospace(12.5), p.fg, hl, code_w - 2.0 * chip_pad));
+    let chip_fill = if p.dark { p.bg3 } else { kit::mix(p.bg2, p.bg3, 0.5) };
+    // The blanks stand out, so one sees what is left to fill in.
+    let holes = blanks(it.code);
+    let hole_c = crate::theme::readable(p.accent, chip_fill, p.fg, 4.5);
+    let code_g = painter.layout_job(hl_job(it.code, ws, &holes, egui::FontId::monospace(12.5), p.fg, hole_c, hl, code_w - 2.0 * chip_pad));
     let desc_text = if it.desc.is_empty() { "—" } else { it.desc.as_str() };
-    let desc_g = painter.layout_job(hl_job(desc_text, ws, egui::FontId::proportional(13.0), p.fg2, hl, desc_w));
+    let desc_g = painter.layout_job(hl_job(desc_text, ws, &[], egui::FontId::proportional(13.0), p.fg2, p.fg2, hl, desc_w));
     let label_g = sheet.map(|s| painter.layout_no_wrap(s.to_string(), egui::FontId::proportional(11.0), p.fg3));
     // The first lines of both texts are centred on one line, whatever their fonts.
     let first_h = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.height());
@@ -1730,7 +1751,6 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws
 
     // The code chip.
     let chip = egui::Rect::from_min_size(egui::pos2(rect.left() + pad_x, rect.top() + pad_y), Vec2::new((code_g.size().x + 2.0 * chip_pad).min(code_w), chip_h));
-    let chip_fill = if p.dark { p.bg3 } else { kit::mix(p.bg2, p.bg3, 0.5) };
     painter.rect(chip, 5.0, chip_fill, Stroke::new(1.0, if hovered { kit::mix(p.border, p.accent, 0.5) } else { p.border }), egui::StrokeKind::Inside);
     painter.galley(egui::pos2(chip.left() + chip_pad, chip.top() + 4.0), code_g, p.fg);
 
@@ -1764,7 +1784,7 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws
     star.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if fav { t("Bỏ khỏi Yêu thích (Ctrl+D)") } else { t("Thêm vào Yêu thích (Ctrl+D)") });
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let resp = if it.custom { resp.on_hover_text(t("Bấm để sao chép · chuột phải để sửa hoặc xoá")) } else { resp };
-    let resp = if hovered && !blanks(it.code).is_empty() { resp.on_hover_text(t("Shift+bấm: điền các chỗ <…> rồi sao chép")) } else { resp };
+    let resp = if hovered && !holes.is_empty() { resp.on_hover_text(t("Shift+bấm: điền các chỗ <…> rồi sao chép")) } else { resp };
     (resp, star_clicked)
 }
 
@@ -2435,6 +2455,14 @@ pub static SHEETS: &[Sheet] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_snippet_is_cut_at_matches_and_blanks() {
+        assert_eq!(parts(0, &[], &[]), vec![]);
+        assert_eq!(parts(4, &[], &[]), vec![(0..4, false, false)]);
+        assert_eq!(parts(10, &[2..6], &[4..8]), vec![(0..2, false, false), (2..4, true, false), (4..6, true, true), (6..8, false, true), (8..10, false, false)]);
+        assert_eq!(parts(5, &[0..5], &[0..5]), vec![(0..5, true, true)]);
+    }
     use std::collections::HashSet;
 
     #[test]
