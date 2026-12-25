@@ -320,7 +320,12 @@ fn options(code: &str, look: &Look) -> mermaid_rs_renderer::RenderOptions {
         }
     }
     let mut layout = mermaid_rs_renderer::LayoutConfig::default();
-    if kind_of(&prepare(code)).is_some_and(|k| k.0 == "Gantt") {
+    let kind = kind_of(&prepare(code)).map(|k| k.0);
+    if kind == Some("ER") {
+        // One row for each column of a table: the type of a long one stood alone, like a column.
+        layout.max_label_width_chars = 200;
+    }
+    if kind == Some("Gantt") {
         // Task names stay on their row: a second line ran into the rows around it.
         layout.max_label_width_chars = 60;
     }
@@ -402,7 +407,7 @@ fn render_src(src: &str, kind: Option<&str>, opts: mermaid_rs_renderer::RenderOp
     if graph.kind == mr::ir::DiagramKind::Er {
         // `: "ordered in"` is the label ordered in.
         for l in graph.edges.iter_mut().filter_map(|e| e.label.as_mut()) {
-            *l = l.trim().trim_matches('"').to_string();
+            *l = wrap_words(l.trim().trim_matches('"'), 22);
         }
     }
     match graph.kind {
@@ -2162,9 +2167,65 @@ fn class_extras(graph: &mut mermaid_rs_renderer::Graph, src: &str, theme: &merma
     }
 }
 
+/// `s` with a `<br/>` before each word that would pass `max` characters on its line.
+fn wrap_words(s: &str, max: usize) -> String {
+    let (mut out, mut n) = (String::new(), 0);
+    for w in s.split_whitespace() {
+        let len = w.chars().count();
+        if n > 0 {
+            let fits = n + 1 + len <= max;
+            out += if fits { " " } else { "<br/>" };
+            n = if fits { n + 1 } else { 0 };
+        }
+        out += w;
+        n += len;
+    }
+    out
+}
+
 /// A quoted flowchart label over several lines, as Mermaid allows, on its first line with `<br/>`;
-/// the lines it took are left blank so line numbers stay.
+/// the lines it took are left blank so line numbers stay. Labels without quotes go the same way.
 fn join_labels(lines: &mut [String]) {
+    join_quoted(lines);
+    let mut i = 0;
+    while i < lines.len() {
+        let end = flow_unclosed(&lines[i]).filter(|u| !matches!(u.open.as_str(), "|" | "\"")).and_then(|u| label_end(lines, i, u.close));
+        let Some(j) = end else {
+            i += 1;
+            continue;
+        };
+        for k in i + 1..=j {
+            // (Empty: taken by the label before this one.)
+            let part = std::mem::take(&mut lines[k]);
+            if !part.trim().is_empty() {
+                lines[i] = format!("{}<br/>{}", lines[i].trim_end(), part.trim());
+            }
+        }
+        // The same line again: its last label may run on as well.
+    }
+}
+
+/// The line where a label opened on line `i` ends with `close`: only plain words may come before
+/// it, so a bracket forgotten on one line never swallows the statements under it.
+fn label_end(lines: &[String], i: usize, close: &str) -> Option<usize> {
+    for (j, l) in lines.iter().enumerate().skip(i + 1).take(40) {
+        let t = l.trim();
+        let word = t.split_whitespace().next().unwrap_or("");
+        if t.starts_with("%%") || word == "subgraph" || t.trim_end_matches(';') == "end" {
+            return None;
+        }
+        let words = l.find(close).map_or(l.as_str(), |c| &l[..c]);
+        if words.contains(['[', ']', '(', ')', '{', '}', '|', '"']) || ["--", "==", "-.", "~~~"].iter().any(|a| words.contains(a)) {
+            return None;
+        }
+        if words.len() < l.len() {
+            return Some(j);
+        }
+    }
+    None
+}
+
+fn join_quoted(lines: &mut [String]) {
     let mut i = 0;
     while i < lines.len() {
         let odd = |l: &str| l.matches('"').count() % 2 == 1;
@@ -6841,6 +6902,38 @@ mod tests {
         assert_eq!((error_pos(&e), error_line(&e)), (Some((2, Some(12))), Some(2)));
         assert_eq!(error_text("Dòng 2, cột 12: x"), "x");
         assert_eq!(error_text("Line 2: x"), "x");
+    }
+
+    #[test]
+    fn labels_without_quotes_may_span_lines() {
+        let first = |s: &str| prepare(s).split('\n').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(first("flowchart TD\nA[foo\nbar] --> B{x\n y\n z}\nB --> C"), ["flowchart TD", "A[foo<br/>bar] --> B{x<br/>y<br/>z}", "", "", "", "B --> C"]);
+        let (svg, _) = to_svg("flowchart TD\n    A[foo\n    bar] --> B\n", &look("auto", "")).unwrap();
+        let words = texts(&svg);
+        assert!(words.contains("foo") && words.contains("bar") && !words.contains('['), "{words}");
+        assert_eq!(laid_out("flowchart TD\n    A[foo\n    bar] --> B\n").nodes["A"].label.lines, ["foo", "bar"]);
+        // Still never closed: what follows is a statement, not the label.
+        for bad in [
+            "flowchart TD\n    A --> B{Ok?\n",
+            "flowchart TD\n    A --> B{Ok?\n    B --> C{Xong}\n",
+            "flowchart TD\n    A --> B{Ok?\n    C{Xong}\n",
+            "flowchart TD\n    subgraph S\n    A --> B{Ok?\n    end\n    x}\n",
+        ] {
+            let e = to_svg(bad, &look("auto", "")).map(|_| ()).unwrap_err();
+            assert_eq!(error_pos(&e).map(|p| p.0), Some(bad.lines().position(|l| l.contains("Ok?")).unwrap() + 1), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn er_columns_take_one_row_each() {
+        let code = "erDiagram\n    DON_HANG {\n        datetime ngay_giao_hang_cuo\n        int id PK\n    }\n    DON_HANG ||--o{ KHACH : \"được đặt bởi khách hàng thân thiết\"\n";
+        let l = laid_out(code);
+        let rows: Vec<&String> = l.nodes["DON_HANG"].label.lines.iter().filter(|r| r.contains("datetime") || r.contains("ngay_giao")).collect();
+        assert_eq!(rows.len(), 1, "{:?}", l.nodes["DON_HANG"].label.lines);
+        assert!(rows[0].contains("datetime") && rows[0].contains("ngay_giao_hang_cuo"));
+        // The words on a line between tables still wrap.
+        assert_eq!(wrap_words("được đặt bởi khách hàng thân thiết", 22), "được đặt bởi khách<br/>hàng thân thiết");
+        assert!(to_svg(code, &look("auto", "")).is_ok());
     }
 
     #[test]
