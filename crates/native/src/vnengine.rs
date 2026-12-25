@@ -774,6 +774,15 @@ impl Typer {
         kept.then(|| diff(&self.shown, &raw))
     }
 
+    /// `finish_kept` for a digit that is no mark key (Telex, the numpad), which ends the word here
+    /// though not on screen: "test1" is kept when the list has "test", or a word that starts
+    /// "test1". The other words stay as shown ("as1" → "á1").
+    pub fn finish_kept_at_digit(&self, keep: &[String], digit: char) -> Option<Edit> {
+        let raw = self.typed()?;
+        let fits = |w: &String| w.get(..raw.len()).is_some_and(|s| s.eq_ignore_ascii_case(&raw)) && w[raw.len()..].chars().next().is_none_or(|c| c == digit);
+        (raw != self.shown && keep.iter().any(fits)).then(|| diff(&self.shown, &raw))
+    }
+
     /// The keys of the word as typed ("pwd" while "pưd" is shown), for an abbreviation whose
     /// letters are also mark keys. None when they are not known (a long word, or keys made up
     /// after a Backspace).
@@ -1165,9 +1174,10 @@ pub fn simulate_kept(input: &str, o: &Opts, keep: &[String], expand: impl Fn(&st
             }
         }
         // A word that is not Vietnamese goes back to its keys. A digit does not end the word for
-        // the hook, so it does not restore one either.
-        if !expanded && !c.is_ascii_digit() {
-            if let Some(e) = ty.finish_kept(keep).or_else(|| ty.finish(o)) {
+        // the hook, so it restores only the words to keep.
+        if !expanded {
+            let edit = if c.is_ascii_digit() { ty.finish_kept_at_digit(keep, c) } else { ty.finish_kept(keep).or_else(|| ty.finish(o)) };
+            if let Some(e) = edit {
                 for _ in 0..e.back {
                     out.pop();
                 }
@@ -3177,6 +3187,21 @@ mod tests {
         assert_eq!(simulate_kept("test ", &o, &keep, |w| (w == "test").then(|| "x".to_string())), "x ");
         assert_eq!(simulate_kept("test ", &o, &[], |_| None), "tét ");
         assert_eq!(Typer::default().finish_kept(&keep), None);
+    }
+
+    #[test]
+    fn words_kept_as_typed_with_a_digit() {
+        let o = Opts::default();
+        let sim = |s: &str, keep: &[&str], o: &Opts| simulate_kept(s, o, &keep.iter().map(|w| w.to_string()).collect::<Vec<_>>(), |_| None);
+        assert_eq!(sim("test1 Test12 ", &["test1"], &o), "test1 Test12 ");
+        // The letters alone in the list keep it with any digit; another digit or word does not.
+        assert_eq!(sim("test1 test2 ", &["test"], &o), "test1 test2 ");
+        assert_eq!(sim("test2 test tets1 as1 ", &["test1"], &o), "tét2 tét tét1 á1 ");
+        assert_eq!(sim("as1 ", &["asus", "không"], &o), "á1 ");
+        // In VNI a digit is a key of the word, which is compared whole.
+        let vni = Opts { method: Method::Vni, ..o };
+        assert_eq!(sim("test1 ", &["test1"], &vni), "test1 ");
+        assert_eq!(Typer::default().finish_kept_at_digit(&["1".to_string()], '1'), None);
     }
 
     #[test]

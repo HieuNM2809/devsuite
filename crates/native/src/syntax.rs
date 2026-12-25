@@ -625,7 +625,13 @@ struct Out<'a> {
     sections: Vec<LayoutSection>,
     font: &'a FontId,
     run: (usize, Color32, Style),
+    /// How many regions (`lex`, `code`) the one being colored is inside of.
+    depth: usize,
 }
+
+/// Regions inside each other deeper than this stay plain. `<script type="text/x">` or "```md"
+/// repeated without an end nests once per line, and a stack overflow ends the whole app.
+const MAX_DEPTH: usize = 16;
 
 impl Out<'_> {
     fn push(&mut self, start: usize, end: usize, color: Color32) {
@@ -660,7 +666,7 @@ fn ident_byte(c: u8) -> bool {
 
 /// Builds the colored layout for `text` (no wrapping; the caller sets `wrap`).
 pub fn job(text: &str, lang: Lang, c: &Colors, font: &FontId) -> LayoutJob {
-    let mut out = Out { sections: Vec::with_capacity(text.len() / 6 + 1), font, run: (0, c.plain, Style::None) };
+    let mut out = Out { sections: Vec::with_capacity(text.len() / 6 + 1), font, run: (0, c.plain, Style::None), depth: 0 };
     if text.len() <= MAX_HIGHLIGHT {
         GROUPS.with(|g| *g.borrow_mut() = Some(Groups { base: text.as_ptr() as usize, len: text.len(), walks: Vec::new() }));
         let _clear = GroupsGuard;
@@ -691,6 +697,11 @@ pub fn job(text: &str, lang: Lang, c: &Colors, font: &FontId) -> LayoutJob {
 /// Colors `t[start..]` as `lang`. Offsets stay absolute, so a region of a bigger text (a fenced
 /// block, a `<script>`, a `${}`) is colored in place by passing the text cut at the region's end.
 fn lex(lang: Lang, t: &str, start: usize, c: &Colors, o: &mut Out) {
+    if o.depth >= MAX_DEPTH {
+        o.push(start, t.len(), c.plain);
+        return;
+    }
+    o.depth += 1;
     match lang {
         Lang::Plain => o.push(start, t.len(), c.plain),
         Lang::Json => data(t, start, c, o, Data::Json),
@@ -710,6 +721,7 @@ fn lex(lang: Lang, t: &str, start: usize, c: &Colors, o: &mut Out) {
         Lang::Php if t[start..].contains("<?") => markup(t, start, lang, c, o),
         _ => code(t, start, &spec(lang), c, o),
     }
+    o.depth -= 1;
 }
 
 fn starts_with_ci(h: &[u8], p: &[u8], ci: bool) -> bool {
@@ -1441,7 +1453,19 @@ impl Jsx {
     }
 }
 
+/// Colors `t[start..]` as code. An interpolation in a string comes back here, so the depth counts
+/// too: `"$("$("$(…` is hundreds of levels within `MAX_GROUP`.
 fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
+    if o.depth >= MAX_DEPTH {
+        o.push(start, t.len(), c.plain);
+        return;
+    }
+    o.depth += 1;
+    code_body(t, start, s, c, o);
+    o.depth -= 1;
+}
+
+fn code_body(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
     let b = t.as_bytes();
     let n = b.len();
     let mut i = start;
@@ -4558,6 +4582,26 @@ mod tests {
                 assert_covers(src, l);
             }
         }
+    }
+
+    /// Regions that open one inside the other, thousands of times: each used to be a call deeper,
+    /// up to a stack overflow (which no test could catch: the whole run would end).
+    #[test]
+    fn regions_nested_without_end_do_not_overflow() {
+        for (tok, l) in [("<script type=\"text/x\">", Lang::Html), ("<script type=\"text/x\">\n", Lang::Vue), ("```md\n", Lang::Markdown), ("~~~html\n<script type='text/x'>\n```md\n", Lang::Markdown)] {
+            let t = std::time::Instant::now();
+            assert_covers(&tok.repeat(220_000 / tok.len()), l);
+            assert!(t.elapsed() < std::time::Duration::from_secs(3), "{l:?} {tok:?}: {:?}", t.elapsed());
+        }
+        for (open, close, l) in [("\"$(", ")\"", Lang::Shell), ("`${", "}`", Lang::TypeScript), ("\"\\(", ")\"", Lang::Swift), ("\"${", "}\"", Lang::Kotlin)] {
+            let n = 4000 / (open.len() + close.len());
+            assert_covers(&format!("{}x{}", open.repeat(n), close.repeat(n)), l);
+        }
+        // What real files nest keeps its colors, and the depth goes back down after a region.
+        let c = cs();
+        let src = "```html\n<script type=\"text/x\"><script>if (a) {}</script></script>\n```\n".repeat(40);
+        assert_eq!(color_n(&src, Lang::Markdown, "if", 0), c.ctl);
+        assert_eq!(color_n(&src, Lang::Markdown, "if", 39), c.ctl);
     }
 
     #[test]
