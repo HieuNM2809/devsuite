@@ -8530,6 +8530,21 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("{n} document lỗi: {}", "{n} documents failed: {}"),
             ("{} / {} shard lỗi: {}", "{} / {} shards failed: {}"),
             ("Đã ngừng chờ câu trả lời. Cluster có thể vẫn đang chạy request này (xem GET /_tasks).", "Stopped waiting for the answer. The cluster may still be running this request (see GET /_tasks)."),
+            ("Bấm lần nữa để bỏ thay đổi", "Click again to discard changes"),
+            ("Bấm để xem các container đã dừng", "Click to see the stopped containers"),
+            ("Bấm để xem các dịch vụ lỗi", "Click to see the failed services"),
+            ("Bấm để xem tiến trình dùng nhiều CPU nhất", "Click to see the processes using the most CPU"),
+            ("Bấm để xem tiến trình dùng nhiều bộ nhớ nhất", "Click to see the processes using the most memory"),
+            ("Bấm để điền sẵn lệnh tìm thư mục lớn nhất (chưa chạy)", "Click to fill in a command that finds the biggest folders (not run yet)"),
+            ("Dừng chờ", "Stop waiting"),
+            ("Form server có thay đổi chưa lưu: lưu hoặc huỷ trước.", "The server form has unsaved changes: save or cancel first."),
+            ("Không chờ kết quả nữa; lệnh có thể vẫn chạy tiếp trên server", "Stop waiting for the result; the command may keep running on the server"),
+            ("Không tự thử lại: đăng nhập sai nhiều lần có thể khiến server chặn máy này.", "Not retried automatically: repeated failed logins can make the server block this PC."),
+            ("Kiểm tra người dùng, mật khẩu hoặc private key.", "Check the user, password or private key."),
+            ("Kết quả vượt 16 MB: phần sau đã bị cắt và lệnh bị ngắt.", "The output passed 16 MB: the rest was cut and the command was disconnected."),
+            ("Mở shell trong container (docker exec)", "Open a shell in the container (docker exec)"),
+            ("Thử lại với sudo", "Retry with sudo"),
+            ("Đã dừng chờ kết quả. Lệnh có thể vẫn đang chạy trên server.", "Stopped waiting for the result. The command may still be running on the server."),
         ])
     })
 }
