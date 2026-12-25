@@ -234,32 +234,69 @@ pub fn set_pinned(paths: &[PathBuf], keep: bool) -> Vec<String> {
         let has_children = path.is_dir() && std::fs::read_dir(path).is_ok_and(|mut rd| rd.next().is_some());
         let before = attributes(path);
         for (i, args) in attrib_calls(path, has_children, keep, before).into_iter().enumerate() {
-            let mut cmd = std::process::Command::new("attrib");
-            cmd.args(&args);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
+            // The contents (second call) are not looked at one by one here.
+            if let Err(e) = run_attrib(&args, || i > 0 || pin_applied(attributes(path), keep)) {
+                errors.push(format!("{p}: {e}"));
+                break;
             }
-            match cmd.output() {
-                // attrib ends with 0 even when it changed nothing ("Not resetting system file",
-                // "Access denied"), so look at the item itself after the first call.
-                Ok(o) if o.status.success() && (i > 0 || pin_applied(attributes(path), keep)) => {}
-                Ok(o) => {
-                    let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    let msg = if out.is_empty() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { out };
-                    let msg = if msg.is_empty() { format!("attrib changed nothing ({})", o.status) } else { msg };
-                    errors.push(format!("{p}: {msg}"));
-                    break;
-                }
-                Err(e) => {
-                    errors.push(format!("{p}: {e}"));
-                    break;
-                }
+            if i > 0 {
+                pin_hidden(path, keep, &mut errors);
             }
         }
     }
     errors
+}
+
+/// Runs `attrib`. It ends with 0 even when it changed nothing ("Not resetting system file",
+/// "Access denied"), so `applied` looks at the result.
+fn run_attrib(args: &[std::ffi::OsString], applied: impl FnOnce() -> bool) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("attrib");
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let o = cmd.output().map_err(|e| e.to_string())?;
+    if o.status.success() && applied() {
+        return Ok(());
+    }
+    let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    let msg = if out.is_empty() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { out };
+    Err(if msg.is_empty() { format!("attrib changed nothing ({})", o.status) } else { msg })
+}
+
+/// Pins or frees the hidden and system items anywhere inside `dir`: `attrib dir\* /S /D` changes
+/// everything else but skips these and still reports success. Each one takes its own call, which
+/// repeats its flags. Links and junctions are not followed.
+fn pin_hidden(dir: &Path, keep: bool, errors: &mut Vec<String>) {
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let rd = match std::fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                errors.push(format!("{}: {e}", d.display()));
+                continue;
+            }
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            let attrs = attributes(&path);
+            if attrs & (HIDDEN | SYSTEM) != 0 && !pin_applied(attrs, keep) {
+                for args in attrib_calls(&path, false, keep, attrs) {
+                    let res = run_attrib(&args, || pin_applied(attributes(&path), keep));
+                    // Gone meanwhile (a temporary file): nothing left to pin.
+                    if let (Err(m), true) = (res, path.symlink_metadata().is_ok()) {
+                        errors.push(format!("{}: {m}", path.display()));
+                    }
+                }
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+            }
+        }
+    }
 }
 
 const HIDDEN: u32 = 0x2;
@@ -416,6 +453,36 @@ mod tests {
         assert!(pin_applied(0x400020, false));
         assert!(!pin_applied(0x80020, false));
         assert!(!pin_applied(0x20, false));
+    }
+
+    /// Runs the real `attrib` on made-up files in the temp folder.
+    #[cfg(windows)]
+    #[test]
+    fn hidden_items_inside_a_folder_are_pinned_too() {
+        let base = std::env::temp_dir().join(format!("devsuite-od-hidden-{}", std::process::id()));
+        let git = base.join(".git");
+        std::fs::create_dir_all(&git).unwrap();
+        let (plain, hid, sys) = (base.join("a.txt"), base.join("hid.txt"), git.join("sys.txt"));
+        for f in [&plain, &hid, &sys] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let set = |flags: &[&str], p: &Path| assert!(std::process::Command::new("attrib").args(flags).arg(p).status().unwrap().success());
+        set(&["+H"], &hid);
+        set(&["+H", "+S"], &sys);
+        set(&["+H"], &git);
+        for keep in [true, false] {
+            let mut errors = Vec::new();
+            pin_hidden(&base, keep, &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+            for (p, flags) in [(&hid, HIDDEN), (&sys, HIDDEN | SYSTEM), (&git, HIDDEN)] {
+                let a = attributes(p);
+                assert!(pin_applied(a, keep), "{} {a:x}", p.display());
+                assert_eq!(a & (HIDDEN | SYSTEM), flags, "{}", p.display());
+            }
+            // Ordinary items are left to the call for the whole folder.
+            assert_eq!(attributes(&plain) & PINNED, 0);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]
