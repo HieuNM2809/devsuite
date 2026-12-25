@@ -211,9 +211,17 @@ struct Settings {
     /// Lock after this many idle minutes (0: never).
     #[serde(default)]
     lock_idle: u32,
-    /// Back the settings up to OneDrive when closing, at most once a day.
+    /// Back the settings up when closing, at most once a day.
     #[serde(default)]
     backup_auto: bool,
+    /// The folder for backups instead of OneDrive. Text: a path that is none would stop the whole
+    /// file from being saved.
+    #[serde(default)]
+    backup_dir: Option<String>,
+    /// The first start's card (language, look, Gõ Việt) was not answered yet. Set only when there
+    /// were no settings at all; a file from before this field never asks.
+    #[serde(default)]
+    welcome_due: bool,
 }
 
 /// Readers for the `Tool` fields of native.json that skip a tool this build does not know (a newer
@@ -246,8 +254,9 @@ fn default_preset() -> String {
     "white".into()
 }
 
+/// A page that works on every PC: OneDrive's is a dead end where OneDrive is missing.
 fn default_tool() -> Tool {
-    Tool::OneDrive
+    Tool::Database
 }
 
 fn default_lang() -> String {
@@ -493,6 +502,39 @@ fn nav_wheel(acc: f32, dy: f32, step: f32) -> (isize, f32) {
 fn split_width(total: f32, frac: f32) -> f32 {
     let min = SPLIT_MIN.min(total * 0.5);
     (total * frac.clamp(0.2, 0.8)).max(min).min(total - min).round()
+}
+
+/// The pane (true: the right one) that gets files dragged or dropped at `pos`; None: neither, they
+/// are outside both. With no position known, the pane with the keyboard (`right_active`).
+fn drop_pane(pos: Option<egui::Pos2>, area: egui::Rect, lw: f32, right_active: bool) -> Option<bool> {
+    match pos {
+        None => Some(right_active),
+        Some(q) => area.contains(q).then(|| q.x >= area.min.x + lw),
+    }
+}
+
+/// No DevSuite settings of any kind in the data folder: nobody has used it here yet. A folder that
+/// cannot be read is no first start.
+fn first_start(data: &std::path::Path) -> bool {
+    match std::fs::read_dir(data) {
+        Ok(mut l) => !l.any(|e| e.map_or(true, |e| e.file_name().to_string_lossy().starts_with("native"))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// native-vietkey.json with "start with DevSuite" as answered on the first start, from its text now
+/// (None: no file). Ok(None): it says so already (on is the default). Err: not readable settings.
+fn vietkey_choice(now: Option<&str>, on: bool) -> Result<Option<String>, String> {
+    let mut v: serde_json::Value = match now {
+        None => serde_json::json!({}),
+        Some(s) => serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?,
+    };
+    let Some(o) = v.as_object_mut() else { return Err("native-vietkey.json".into()) };
+    if o.get("autostart").and_then(|x| x.as_bool()).unwrap_or(true) == on {
+        return Ok(None);
+    }
+    o.insert("autostart".into(), on.into());
+    serde_json::to_string_pretty(&v).map(Some).map_err(|e| e.to_string())
 }
 
 /// What a click on a sidebar tool does with Ctrl or Shift held.
@@ -1101,6 +1143,9 @@ struct App {
     /// Popups and dialogs on screen in split view and the tool that had the keyboard when each
     /// opened: a click in one gives the keyboard to that tool, whichever pane lies under it.
     overlay_owner: Vec<(egui::LayerId, Tool)>,
+    /// The first start's card is open, and its Gõ Việt answer.
+    welcome: bool,
+    welcome_viet: bool,
     /// The custom theme editor window (not saved).
     theme_editor_open: bool,
     /// native.json could not be read or parsed: what went wrong and where the broken file was
@@ -1124,18 +1169,25 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install_fonts(&cc.egui_ctx);
+        // Looked at before anything can write there. Never in a screenshot run.
+        let fresh = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() && first_start(&devsuite_server::default_data_dir());
         // A restore picked last time is applied before any setting is read (Gõ Việt's too: its
         // config, read just below, is saved back and would overwrite a restored copy).
         let restored = secure::apply_pending();
-        // Gõ Việt runs from the start (keyboard hook and tray icon) unless turned off.
-        if vietkey::config().autostart && vietkey::other_ime().is_none() {
-            vietkey::start(&cc.egui_ctx);
-        }
         // A file that cannot be read is copied aside and never replaced by defaults behind the
         // user's back (no copy in screenshot mode, which writes nothing).
         let kept = theme::load_or_keep::<Settings>(&settings_path(), std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none());
         let settings_bad = kept.blocked.then(|| (kept.problem.clone().unwrap_or_default(), kept.copy.clone()));
         let mut settings = kept.value;
+        let fresh = fresh && restored.is_none() && settings_bad.is_none();
+        settings.welcome_due |= fresh;
+        // Gõ Việt runs from the start (keyboard hook and tray icon) unless turned off. The first
+        // start asks before it hooks the keyboard; until then its config is not even read, so that
+        // the answer can go into its file (see `end_welcome`).
+        if !settings.welcome_due && vietkey::config().autostart && vietkey::other_ime().is_none() {
+            vietkey::start(&cc.egui_ctx);
+        }
+        secure::set_backup_dir(settings.backup_dir.as_deref());
         settings.fix_order();
         crate::i18n::set_english(settings.lang == "en");
         theme::set_product_colors(settings.product_colors);
@@ -1144,7 +1196,7 @@ impl App {
             settings.tool = t;
         }
         // Test switches: DEVSUITE_NATIVE_SPLIT=<tool>, DEVSUITE_NATIVE_SIDEBAR=compact|normal|wide,
-        // DEVSUITE_NATIVE_PANEL=shortcuts|notes|settings|settings-<tab id>|settings-color.
+        // DEVSUITE_NATIVE_PANEL=shortcuts|notes|settings|settings-<tab id>|settings-color|welcome.
         if let Ok(s) = std::env::var("DEVSUITE_NATIVE_SPLIT") {
             settings.split = Tool::ALL.into_iter().find(|x| x.label().eq_ignore_ascii_case(&s));
         }
@@ -1159,6 +1211,7 @@ impl App {
         let sys_accent = if settings.system_accent { shell::windows_accent() } else { None };
         let mut palette_ui = palette::PaletteUi::new(std::env::var_os("DEVSUITE_NATIVE_PALETTE").is_some());
         palette_ui.recent = settings.palette_recent.clone();
+        let welcome = settings.welcome_due || panel == "welcome";
         let locked = settings.lock_on_start && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none();
         let mut app = Self {
             fade: false,
@@ -1203,6 +1256,8 @@ impl App {
             settings_hex: String::new(),
             settings_unsaved: false,
             overlay_owner: vec![],
+            welcome,
+            welcome_viet: true,
             theme_editor_open: false,
             settings_bad,
             win_w: f32::INFINITY,
@@ -1230,6 +1285,10 @@ impl App {
             kit::toast(&cc.egui_ctx, kit::Kind::Error, crate::i18n::t("Không kết nối được tới localhost:9200"));
         }
         app.reapply(&cc.egui_ctx);
+        // Written at once: a first run that ends badly still asks next time.
+        if fresh {
+            app.save_settings();
+        }
         // The window comes back where it was (it is still hidden here). Not in a screenshot run,
         // which has a set size and stays off the desktop.
         if app.shot.is_none() {
@@ -1327,6 +1386,7 @@ impl App {
                 self.right_active = false;
                 self.settings = kept.value;
                 self.settings.fix_order();
+                secure::set_backup_dir(self.settings.backup_dir.as_deref());
                 crate::i18n::set_english(self.settings.lang == "en");
                 theme::set_product_colors(self.settings.product_colors);
                 self.sys_accent = if self.settings.system_accent { shell::windows_accent() } else { None };
@@ -2186,28 +2246,127 @@ impl App {
         changed
     }
 
-    /// Backups in OneDrive.
+    /// Backups in OneDrive or a chosen folder.
     fn settings_backup(&mut self, ui: &mut egui::Ui) -> bool {
         let p = self.palette;
         let mut changed = false;
-        settings_head(ui, &p, crate::i18n::t("Sao lưu (OneDrive)"));
         // A screenshot never shows the user's own OneDrive folder and backups, only a test folder.
-        match secure::backup_root().filter(|_| self.shot.is_none() || std::env::var_os("DEVSUITE_NATIVE_BACKUP_DIR").is_some()) {
+        let root = secure::backup_root().filter(|_| self.shot.is_none() || std::env::var_os("DEVSUITE_NATIVE_BACKUP_DIR").is_some());
+        let synced = root.as_deref().is_some_and(secure::in_onedrive);
+        settings_head(ui, &p, if synced { crate::i18n::t("Sao lưu (OneDrive)") } else { crate::i18n::t("Thư mục sao lưu") });
+        let pick = if root.is_some() { crate::i18n::t("Đổi thư mục…") } else { crate::i18n::t("Chọn thư mục…") };
+        match root {
             None => {
-                ui.label(RichText::new(crate::i18n::t("Không thấy thư mục OneDrive trên máy này.")).size(12.0).color(p.fg3));
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Không thấy thư mục OneDrive trên máy này. Chọn một thư mục khác để sao lưu và khôi phục, ví dụ trên USB hoặc ổ mạng.")).size(12.0).color(p.fg3)).wrap());
+                ui.add_space(4.0);
             }
             Some(root) => {
                 let path = root.display().to_string();
                 let shown = kit::elide_middle(ui, &path, ui.available_width(), 11.5);
-                ui.label(RichText::new(shown).size(11.5).color(p.fg3)).on_hover_text(format!("{path}\n{}", crate::i18n::t("OneDrive đồng bộ thư mục này sang máy khác")));
+                ui.label(RichText::new(shown).size(11.5).color(p.fg3)).on_hover_text(if synced { format!("{path}\n{}", crate::i18n::t("OneDrive đồng bộ thư mục này sang máy khác")) } else { path.clone() });
                 if self.backups.ui(ui, &p, &root) {
                     self.backup_now(ui.ctx());
                 }
                 changed |= ui.checkbox(&mut self.settings.backup_auto, crate::i18n::t("Tự sao lưu khi thoát (mỗi ngày một lần)")).changed();
-                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gồm cài đặt các tool, ngày đã lưu trong Lịch, máy Linux và kết nối DB (không kèm mật khẩu).")).size(11.5).color(p.fg3)).wrap());
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gồm cài đặt các tool, ngày đã lưu trong Lịch, máy Linux và kết nối DB; không kèm mật khẩu và nội dung chưa lưu trong Code, Git.")).size(11.5).color(p.fg3)).wrap());
+                ui.add_space(4.0);
             }
         }
+        ui.horizontal(|ui| {
+            if kit::btn(ui, &p, "folder", pick).clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    match dir.to_str() {
+                        Some(d) => self.choose_backup_dir(Some(d.to_string())),
+                        None => kit::toast(ui.ctx(), kit::Kind::Error, crate::i18n::t("Không dùng được thư mục này: tên có ký tự không hợp lệ.")),
+                    }
+                }
+            }
+            if self.settings.backup_dir.is_some() && secure::has_onedrive() && kit::btn(ui, &p, "cloud", crate::i18n::t("Dùng OneDrive")).clicked() {
+                self.choose_backup_dir(None);
+            }
+        });
         changed
+    }
+
+    /// Backups go to and are listed from this folder from now on (None: OneDrive). Those already
+    /// made stay where they are.
+    fn choose_backup_dir(&mut self, dir: Option<String>) {
+        secure::set_backup_dir(dir.as_deref());
+        self.settings.backup_dir = dir;
+        self.save_settings();
+    }
+
+    /// The first start's card: language, look, and whether Gõ Việt hooks the keyboard.
+    fn welcome_ui(&mut self, ctx: &egui::Context) {
+        if !self.welcome {
+            return;
+        }
+        let p = self.palette;
+        let (mut changed, mut done) = (false, false);
+        // No way out but its button: closing it otherwise would leave Gõ Việt unanswered.
+        egui::Modal::new(egui::Id::NULL.with("welcome")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(420.0f32.min(ctx.content_rect().width() - 80.0).max(200.0));
+            ui.label(RichText::new(crate::i18n::t("Chào mừng đến với DevSuite")).family(theme::semibold()).size(18.0).color(p.fg));
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Chọn vài điều trước khi bắt đầu. Lúc nào cũng đổi lại được trong Cài đặt và trang Gõ Việt.")).size(12.5).color(p.fg2)).wrap());
+            ui.add_space(12.0);
+            settings_head(ui, &p, crate::i18n::t("Ngôn ngữ"));
+            let mut en = self.settings.lang == "en";
+            if kit::seg(ui, &p, &mut en, &[(false, "Tiếng Việt"), (true, "English")]) {
+                self.settings.lang = if en { "en".into() } else { "vi".into() };
+                crate::i18n::set_english(en);
+                changed = true;
+            }
+            ui.add_space(10.0);
+            settings_head(ui, &p, crate::i18n::t("Giao diện"));
+            let mut look = if self.settings.follow_system { 2u8 } else { u8::from(p.dark) };
+            if kit::seg(ui, &p, &mut look, &[(0, crate::i18n::t("Sáng")), (1, crate::i18n::t("Tối")), (2, crate::i18n::t("Theo Windows"))]) {
+                self.settings.follow_system = look == 2;
+                self.settings.preset = if look == 1 { "dark".into() } else { "white".into() };
+                changed = true;
+            }
+            ui.add_space(10.0);
+            settings_head(ui, &p, crate::i18n::t("Gõ Việt"));
+            kit::seg(ui, &p, &mut self.welcome_viet, &[(true, crate::i18n::t("Bật")), (false, crate::i18n::t("Tắt"))]);
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Bộ gõ tiếng Việt cho mọi ứng dụng. Khi bật, DevSuite đọc phím gõ trên cả máy trong lúc nó đang mở; Ctrl+Shift chuyển Việt/Anh.")).size(12.0).color(p.fg3)).wrap());
+            ui.add_space(16.0);
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                done = kit::primary_btn(ui, &p, "", crate::i18n::t("Bắt đầu")).clicked();
+            });
+        });
+        if changed {
+            self.reapply(ctx);
+            self.save_settings();
+        }
+        if done {
+            self.end_welcome(ctx);
+        }
+    }
+
+    /// Keeps the Gõ Việt answer in its own settings file, which nothing has read yet (see `new`).
+    /// When that cannot be done, Gõ Việt stays off and the next start asks again.
+    fn end_welcome(&mut self, ctx: &egui::Context) {
+        self.welcome = false;
+        if self.shot.is_some() {
+            return;
+        }
+        let path = devsuite_server::default_data_dir().join("native-vietkey.json");
+        let now = match std::fs::read_to_string(&path) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+        let kept = now.and_then(|n| vietkey_choice(n.as_deref(), self.welcome_viet)).and_then(|new| new.map_or(Ok(()), |s| theme::write_atomic(&path, &s)));
+        if let Err(e) = kept {
+            kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Chưa lưu được lựa chọn Gõ Việt, lần mở sau sẽ hỏi lại: {e}")));
+            return;
+        }
+        self.settings.welcome_due = false;
+        self.save_settings();
+        if self.welcome_viet && vietkey::other_ime().is_none() {
+            vietkey::start(ctx);
+        }
     }
 
     fn backup_now(&mut self, ctx: &egui::Context) {
@@ -2239,6 +2398,7 @@ impl App {
     fn tick_timers(&mut self, ctx: &egui::Context, away: bool) {
         let Some(tb) = self.toolbox.as_mut() else { return };
         let before = if away { kit::notes(ctx).1 } else { 0 };
+        kit::set_note_source(ctx, Tool::Toolbox.label());
         tb.tick(ctx);
         if away {
             let (list, unread) = kit::notes(ctx);
@@ -2247,6 +2407,16 @@ impl App {
             self.rang |= list.iter().rev().take(unread.saturating_sub(before)).any(|n| n.kind != kit::Kind::Error);
         } else if std::mem::take(&mut self.rang) {
             kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Có hẹn giờ đã hết trong lúc DevSuite bị khoá hoặc thu nhỏ: xem trong Thông báo"));
+        }
+        kit::set_note_source(ctx, self.settings.tool.label());
+    }
+
+    /// Takes in what git commands finished.
+    fn poll_git(&mut self, ctx: &egui::Context) {
+        if let Some(g) = self.git.as_mut() {
+            kit::set_note_source(ctx, Tool::Git.label());
+            g.poll(ctx);
+            kit::set_note_source(ctx, self.settings.tool.label());
         }
     }
 
@@ -2265,26 +2435,35 @@ impl App {
         });
     }
 
-    /// Lets the tools take in finished work while they are not drawn (see `ToolHooks`).
+    /// Lets the tools take in finished work while they are not drawn (see `ToolHooks`). What they
+    /// report is noted as theirs, not as that of the tool on screen.
     fn background(&mut self, ctx: &egui::Context) {
+        let from = |t: Tool| kit::set_note_source(ctx, t.label());
         if let Some(x) = self.api.as_mut() {
+            from(Tool::Api);
             x.background(ctx);
         }
         if let Some(x) = self.database.as_mut() {
+            from(Tool::Database);
             x.background(ctx);
         }
         if let Some(x) = self.code.as_mut() {
+            from(Tool::Code);
             x.background(ctx);
         }
         if let Some(x) = self.linux.as_mut() {
+            from(Tool::Linux);
             x.background(ctx);
         }
         if let Some(x) = self.onedrive.as_mut() {
+            from(Tool::OneDrive);
             x.background(ctx);
         }
         if let Some(x) = self.terminal.as_mut() {
+            from(Tool::Terminal);
             x.background(ctx);
         }
+        from(self.settings.tool);
     }
 
     /// What closing DevSuite now would cut off or lose, one line each.
@@ -2313,9 +2492,7 @@ impl App {
             return;
         }
         // Work that finished behind another tool is not work any more.
-        if let Some(g) = self.git.as_mut() {
-            g.poll(ctx);
-        }
+        self.poll_git(ctx);
         self.background(ctx);
         if !close_needs_ask(self.losses().len(), self.close_ok, self.restart, self.shot.is_some(), windows_closing()) {
             return;
@@ -2670,6 +2847,16 @@ impl App {
                 self.overlay_owner.push((l, owner));
             }
         }
+        // Files dragged in from another app are for the pane under the pointer only: the other one
+        // does not get to see them. (A tool in its own window has that window's input.)
+        let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+        let drop_to = if dragging {
+            // The pointer sends no events meanwhile: the hint has to follow it from pane to pane.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            drop_pane(kit::drag_pos(&ctx), area, lw, self.right_active)
+        } else {
+            None
+        };
         let head_h = 30.0;
         let mut act: Option<&str> = None;
         // The other pane first, without key events, so shortcuts reach only the active pane.
@@ -2710,12 +2897,16 @@ impl App {
                 });
             });
             let saved = if k == 0 { Some(ctx.input_mut(|i| std::mem::take(&mut i.events))) } else { None };
+            let files = (dragging && drop_to != Some(is_right)).then(|| ctx.input_mut(|i| (std::mem::take(&mut i.raw.hovered_files), std::mem::take(&mut i.raw.dropped_files))));
             ui.painter().rect_filled(body, 0.0, fill(t));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("pane", t.label())).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(body);
             self.tool_ui(t, &mut child, frame, actions);
             if let Some(ev) = saved {
                 ctx.input_mut(|i| i.events = ev);
+            }
+            if let Some(f) = files {
+                ctx.input_mut(|i| (i.raw.hovered_files, i.raw.dropped_files) = f);
             }
         }
         // Splitter.
@@ -2796,7 +2987,7 @@ impl App {
         items.push(cmd("keyboard", t("Xem phím tắt"), "F1", "app:shortcuts"));
         items.push(cmd("bell", t("Mở thông báo"), "Ctrl+Shift+N", "app:notes"));
         items.push(cmd("lock", t("Khoá DevSuite (Windows Hello)"), "Ctrl+Alt+L", "app:lock"));
-        items.push(cmd("cloud", t("Sao lưu cài đặt lên OneDrive"), "", "app:backup"));
+        items.push(cmd("cloud", if self.settings.backup_dir.is_some() { t("Sao lưu cài đặt ngay") } else { t("Sao lưu cài đặt lên OneDrive") }, "", "app:backup"));
         for tl in self.settings.visible().into_iter().filter(|x| splittable(*x) && !self.popped(*x)) {
             items.push(Item::new("split", crate::i18n::tf(format!("Chia đôi: mở {} bên phải", tl.display())), "", "", format!("split:{}", tl.label())).group("Lệnh"));
         }
@@ -2865,6 +3056,7 @@ impl App {
         items.extend(palette::theme_items(&self.settings.preset));
         // Settings with no entry above (the rest of the settings menu).
         let set = |icon: &'static str, title: &str, id: &str| Item::new(icon, title.to_string(), "", "", id.to_string()).group("Cài đặt").kw("settings");
+        items.push(set("palette", t("Tuỳ chỉnh giao diện…"), "set:themeeditor").kw("settings theme editor colors màu"));
         items.push(set("palette", t("Dùng màu nhấn của Windows"), "set:sysaccent").switch(self.settings.system_accent));
         items.push(set("palette", t("Dùng nền chung cho mọi tool"), "set:shared").switch(!self.settings.product_colors));
         if self.settings.bg.is_some() || self.settings.accent.is_some() {
@@ -2947,6 +3139,7 @@ impl App {
                 "app:shortcuts" => self.shortcuts = true,
                 "app:settings" => self.open_settings = Some(false),
                 "app:notes" => self.notes = true,
+                "set:themeeditor" => self.theme_editor_open = true,
                 "app:lock" => self.lock.lock(),
                 "app:popout" => {
                     if let Some(t) = popout_target(self.active_tool()) {
@@ -3022,17 +3215,16 @@ impl eframe::App for App {
             return;
         }
         self.tick_timers(ctx, true);
-        if let Some(g) = self.git.as_mut() {
-            g.poll(ctx);
-        }
-        // Locked, or nothing drawn yet: only those two.
+        self.poll_git(ctx);
+        // Locked too: a script or a collection run goes on, it was started before the lock.
+        self.background(ctx);
+        // Locked, or nothing drawn yet: no more than that.
         if !self.pieces_shown {
             return;
         }
         if let Some(c) = self.calendar.as_mut() {
             c.tick(ctx);
         }
-        self.background(ctx);
         // With no window but the main one, no piece is popped out and `popups` only polls (the
         // Toolbox's does nothing then). With one that is not minimised, `ui` runs and does it.
         if ctx.input(|i| i.raw.viewports.len()) <= 1 {
@@ -3072,9 +3264,7 @@ impl eframe::App for App {
         // A git run of several commands goes on while another tool is shown, and under the lock.
         // The Git page polls again when it is drawn: a result is taken once, and nothing asks for
         // a frame unless a command or a draft waits.
-        if let Some(g) = self.git.as_mut() {
-            g.poll(&ctx);
-        }
+        self.poll_git(&ctx);
         if self.lock.ui(ui, &p, self.settings.lock_idle) {
             // Native child windows would draw over the lock screen.
             if let Some(c) = self.calendar.as_mut() {
@@ -3084,6 +3274,8 @@ impl eframe::App for App {
             self.popouts_hidden(&ctx);
             // Their windows close now (see `piece_popups`): `logic` leaves the pieces alone.
             self.pieces_shown = false;
+            // Scripts and collection runs send their next step from here; it draws nothing.
+            self.background(&ctx);
             self.tick_timers(&ctx, true);
             self.rang_note(&ctx, &p);
             self.close_ui(&ctx, &p, true);
@@ -3107,11 +3299,11 @@ impl eframe::App for App {
         let md_editor = ctx.memory(|m| m.focused()) == Some(egui::Id::NULL.with("tb-md-editor"));
         let keeps = |m: egui::Modifiers, k: egui::Key| here && tool_keeps(kb_tool, page, md_editor, m, k);
         // Ctrl+K command palette.
-        if !keeps(egui::Modifiers::CTRL, egui::Key::K) || self.palette_ui.open {
+        if !self.welcome && (!keeps(egui::Modifiers::CTRL, egui::Key::K) || self.palette_ui.open) {
             self.palette_ui.toggle_key(&ctx);
         }
         // F1 / Ctrl+? shortcut sheet, Ctrl+Shift+N notifications.
-        if !self.palette_ui.open {
+        if !self.palette_ui.open && !self.welcome {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Questionmark) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Slash)) {
                 self.shortcuts = !self.shortcuts;
             }
@@ -3123,9 +3315,9 @@ impl eframe::App for App {
                 self.open_settings = Some(true);
             }
         }
-        // The palette and the shortcut sheet sit over the tools, which draw first: the keys are
+        // The palette, the shortcut sheet and the first start's card sit over the tools, which draw first: the keys are
         // held back from the tools (and the shell's own shortcuts) until the overlay draws.
-        let held: Option<Vec<egui::Event>> = (self.palette_ui.open || self.shortcuts).then(|| {
+        let held: Option<Vec<egui::Event>> = (self.palette_ui.open || self.shortcuts || self.welcome).then(|| {
             ctx.input_mut(|i| {
                 let (keys, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut i.events).into_iter().partition(palette::is_keyboard_event);
                 i.events = rest;
@@ -3194,7 +3386,9 @@ impl eframe::App for App {
         }
         shell::shortcuts_ui(&ctx, &p, &mut self.shortcuts, &mut self.shortcuts_q);
         let side_w = self.side_w();
-        shell::notes_ui(&ctx, &p, &mut self.notes, side_w);
+        if let Some(t) = shell::notes_ui(&ctx, &p, &mut self.notes, side_w) {
+            self.select(t);
+        }
         // Minimised while a tool's own window keeps the frames coming: nobody sees this one.
         self.tick_timers(&ctx, hidden(&ctx));
         kit::toasts_ui(&ctx, &p);
@@ -3205,7 +3399,10 @@ impl eframe::App for App {
             self.reapply(&ctx);
             self.save_settings();
         }
-        if self.backups.dialog(&ctx, &p) {
+        self.welcome_ui(&ctx);
+        // Nothing is asked when it closes for a restore: the restore's own question says it.
+        let losses = if self.backups.restoring() { self.losses() } else { vec![] };
+        if self.backups.dialog(&ctx, &p, &losses) {
             self.restart = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -3213,8 +3410,8 @@ impl eframe::App for App {
         if self.settings.tool == Tool::Arke {
             self.arke.cover(&ctx);
         }
-        // The Gõ Việt tray menu asked for its settings.
-        if vietkey::take_open_request() {
+        // The Gõ Việt tray menu asked for its settings. (Asking reads Gõ Việt's config.)
+        if !self.welcome && vietkey::take_open_request() {
             self.select(Tool::Vietkey);
         }
         // A file link clicked in the terminal: (path, line, column).
@@ -3619,6 +3816,44 @@ mod shell_tests {
         for id in ["units", "markdown"] {
             assert!(toolbox::Page::ALL.iter().any(|p| p.id() == id), "{id}");
         }
+    }
+
+    #[test]
+    fn dropped_files_go_to_the_pane_under_the_pointer() {
+        let area = egui::Rect::from_min_size(egui::pos2(64.0, 0.0), egui::vec2(800.0, 600.0));
+        let at = |x: f32| drop_pane(Some(egui::pos2(x, 300.0)), area, 400.0, true);
+        assert_eq!((at(100.0), at(463.0), at(465.0), at(800.0)), (Some(false), Some(false), Some(true), Some(true)));
+        // On the sidebar: nobody's.
+        assert_eq!(at(10.0), None);
+        assert_eq!((drop_pane(None, area, 400.0, true), drop_pane(None, area, 400.0, false)), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn the_first_start_is_one_without_any_settings() {
+        let dir = std::env::temp_dir().join(format!("devsuite-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first_start(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("other.txt"), "x").unwrap();
+        assert!(first_start(&dir));
+        // Broken or not, or another tool's: somebody was here.
+        std::fs::write(dir.join("native-git.json"), "{").unwrap();
+        assert!(!first_start(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A file of an older build never asks.
+        assert!(!serde_json::from_str::<Settings>(r#"{"preset":"dark"}"#).unwrap().welcome_due);
+    }
+
+    #[test]
+    fn the_first_answer_goes_into_the_vietkey_file() {
+        assert_eq!(vietkey_choice(None, true), Ok(None));
+        let off = vietkey_choice(None, false).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&off).unwrap(), serde_json::json!({ "autostart": false }));
+        // Its other settings stay.
+        let on = vietkey_choice(Some("\u{feff}{\"autostart\":false,\"beep\":true}"), true).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&on).unwrap(), serde_json::json!({ "autostart": true, "beep": true }));
+        assert_eq!(vietkey_choice(Some(&off), false), Ok(None));
+        assert!(vietkey_choice(Some("{ broken"), false).is_err() && vietkey_choice(Some("[]"), true).is_err());
     }
 
     #[test]
