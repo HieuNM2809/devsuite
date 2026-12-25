@@ -877,8 +877,20 @@ impl Session {
         if self.profile.id == "agent" {
             return self.profile.name.clone();
         }
-        let t = self.parser.lock().unwrap().callbacks().title.clone();
-        shown_title(&t, &self.profile.name)
+        let (t, cmd) = {
+            let g = self.parser.lock().unwrap();
+            let cb = g.callbacks();
+            // A command running for a moment already: quick ones do not make the tab flicker.
+            let cmd = cb.blocks.last().filter(|b| b.running() && b.start.is_some_and(|(_, at)| at.elapsed().as_secs() >= 2)).map(|b| b.cmd.clone());
+            (cb.title.clone(), cmd)
+        };
+        let shown = shown_title(&t, &self.profile.name);
+        if !is_exe_title(&shown, &self.profile.exe) {
+            return shown;
+        }
+        let dir = self.shown_dir();
+        let folder = if dirs::home_dir().is_some_and(|h| h == dir) { None } else { dir.file_name().map(|n| n.to_string_lossy().into_owned()) };
+        plain_title(cmd.as_deref(), folder.as_deref(), &self.profile.name)
     }
 
     /// The folder the shell is in now (reported by our hook, with the nonce), else the one it
@@ -935,6 +947,19 @@ fn shown_title(title: &str, profile: &str) -> String {
     }
     let last = t.rsplit(['\\', '/']).next().unwrap_or(t).trim();
     if last.is_empty() { t.to_string() } else { last.to_string() }
+}
+
+/// Whether the window title is only the shell's own program ("powershell.exe", which every such tab
+/// would read), so the tab can say something better.
+fn is_exe_title(shown: &str, exe: &str) -> bool {
+    exe.rsplit(['\\', '/']).next().is_some_and(|f| !f.is_empty() && f.eq_ignore_ascii_case(shown))
+}
+
+/// The tab title of a shell that set none: the command it runs, else its folder (None: the home
+/// folder), else the profile's name.
+fn plain_title(cmd: Option<&str>, folder: Option<&str>, profile: &str) -> String {
+    let cmd = cmd.and_then(|c| c.lines().next()).map(str::trim).filter(|c| !c.is_empty());
+    cmd.or(folder).unwrap_or(profile).to_string()
 }
 
 /// Whether a terminal last drawn in frame `drawn` is still on screen at frame `now` (drawn in
@@ -1355,6 +1380,20 @@ pub struct Terminal {
     close_on_exit: bool,
     /// "Close tab" pressed on an ended shell's notice: its tab (by id), closed next frame.
     close_req: Option<u64>,
+    /// Where the split's divider is: the first pane's share of the room (0…1).
+    split_ratio: f32,
+    /// Wheel movement (px) not yet a whole line (see wheel_lines).
+    scroll_acc: f32,
+    /// The scrollbar thumb being dragged: its tab and where on the thumb the pointer holds it.
+    bar_grab: Option<(u64, f32)>,
+    /// A dialog or a tab's name field was open as this frame began: the key that closes it
+    /// (Enter, Esc) must not reach the shell too.
+    keys_taken: bool,
+    /// The SSH form just opened: the keyboard goes to its first field.
+    ssh_focus: bool,
+    /// Test switch DEVSUITE_NATIVE_TERM_DIALOG=paste|close|profile|snippet (screenshots only):
+    /// that dialog, open with made-up content.
+    demo_dialog: Option<String>,
 }
 
 /// A tab in its own window. The session is the same one (its shell keeps running).
@@ -1734,6 +1773,12 @@ impl Terminal {
             zoom_acc: 0.0,
             close_on_exit: s.as_ref().is_some_and(|s| s.close_on_exit),
             close_req: None,
+            split_ratio: 0.5,
+            scroll_acc: 0.0,
+            bar_grab: None,
+            keys_taken: false,
+            ssh_focus: true,
+            demo_dialog: std::env::var("DEVSUITE_NATIVE_TERM_DIALOG").ok().filter(|_| std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()),
         }
     }
 
@@ -1892,7 +1937,11 @@ impl Terminal {
     /// The close confirmation: which tabs are busy and with what.
     fn close_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(ids) = self.close_ask.clone() else { return };
-        let busy: Vec<(String, String)> = self.tabs.iter().filter(|t| ids.contains(&t.id) && t.busy()).map(|t| (t.title(), t.busy_what())).collect();
+        let busy: Vec<(String, String)> = self.tabs.iter().filter(|t| ids.contains(&t.id) && t.busy()).map(|t| {
+            let (title, what) = (t.title(), t.busy_what());
+            // A tab titled with its command: the shell's name beside it, not the command twice.
+            (if title == what { t.profile.name.clone() } else { title }, what)
+        }).collect();
         let n = self.tabs.iter().filter(|t| ids.contains(&t.id)).count();
         if n == 0 {
             // The tabs went away meanwhile (their shell restarted, Code closed them): nothing to ask.
@@ -2059,6 +2108,7 @@ impl Terminal {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         self.drawn.store(ctx.cumulative_frame_nr() + 1, Ordering::Relaxed);
+        self.keys_taken = self.modal_open() || self.rename.is_some();
         if !self.restored {
             self.restored = true;
             self.restore_tabs(&ctx);
@@ -2070,15 +2120,19 @@ impl Terminal {
         }
         // Long commands that finished: a toast when the tab or the window was not in view.
         let window_focused = ctx.input(|i| i.focused);
-        for (i, t) in self.tabs.iter().enumerate() {
+        let act = self.tabs.get(self.active).map(|t| t.id);
+        // Both halves of a split are in view.
+        let shown_split = self.split.filter(|s| Some(s.0) == act || Some(s.1) == act);
+        for t in &self.tabs {
+            let seen = Some(t.id) == act || shown_split.is_some_and(|s| s.0 == t.id || s.1 == t.id);
             let mut g = t.parser.lock().unwrap();
             let cb = g.callbacks_mut();
             if let Some((cmd, ok, d)) = cb.note.take() {
-                if i != self.active || !window_focused {
+                if !seen || !window_focused {
                     toast_note(&ctx, cmd, ok, d);
                 }
             }
-            if i == self.active {
+            if seen {
                 cb.unseen = None;
                 cb.bell = false;
             }
@@ -2109,6 +2163,16 @@ impl Terminal {
             let t = &mut self.tabs[self.active];
             t.send(format!("{cmd}\r").as_bytes());
         }
+        if let Some(which) = self.demo_dialog.take() {
+            let tab = self.tabs[self.active].id;
+            match which.as_str() {
+                "paste" => self.paste_ask = Some(PasteAsk { tab, mirror: None, text: "cd D:/work/shop\ngit pull --rebase origin main\necho \"Đang chạy bản dựng thử nghiệm rất dài để xem hộp thoại cuộn ngang khi một dòng lệnh vượt quá bề rộng\"\nnpm ci\n".into(), dont_ask: false }),
+                "close" => self.close_ask = Some(vec![tab]),
+                "profile" => self.prof_ed = Some(ProfileEditor { form: Some((None, CustomProfile { name: "Nushell".into(), exe: "nu.exe".into(), env: "NODE_ENV=development\nsai dòng".into(), ..Default::default() }, false)), focus: true, ..Default::default() }),
+                "snippet" => self.snips = Some(SnipPalette { form: Some((None, Snippet::default())), focus: true, ..Default::default() }),
+                _ => {}
+            }
+        }
         if !self.modal_open() && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F)) {
             let f = self.find.get_or_insert_with(Find::default);
             f.focus = true;
@@ -2134,6 +2198,21 @@ impl Terminal {
             self.broadcast = false;
         }
         let pair = self.split.filter(|s| s.0 == act_id || s.1 == act_id).and_then(|s| Some((pos(&self.tabs, s.0)?, pos(&self.tabs, s.1)?, s.2)));
+        // Alt+arrow: the keyboard goes to the other half (as in Windows Terminal). Only towards it:
+        // an Alt+arrow with no pane that way is the shell's.
+        if let Some((ia, ib, side)) = pair.filter(|_| !self.modal_open() && ctx.memory(|m| m.has_focus(egui::Id::NULL.with(("term", act_id))))) {
+            let first = self.active == ia;
+            let key = match (side, first) {
+                (true, true) => egui::Key::ArrowRight,
+                (true, false) => egui::Key::ArrowLeft,
+                (false, true) => egui::Key::ArrowDown,
+                (false, false) => egui::Key::ArrowUp,
+            };
+            if ui.input_mut(|i| !i.modifiers.shift && !i.modifiers.ctrl && i.consume_key(egui::Modifiers::ALT, key)) {
+                self.active = if first { ib } else { ia };
+                self.want_focus = true;
+            }
+        }
         // Broadcast input on: a warning band over the panes the whole time.
         if self.broadcast && pair.is_some() {
             let mut off = false;
@@ -2168,10 +2247,10 @@ impl Terminal {
             Some((ia, ib, side)) => {
                 let gap = 3.0;
                 let (r1, r2) = if side {
-                    let m = rect.center().x;
+                    let m = split_at(rect.left(), rect.right(), self.split_ratio).round();
                     (egui::Rect::from_min_max(rect.min, egui::pos2(m - gap, rect.bottom())), egui::Rect::from_min_max(egui::pos2(m + gap, rect.top()), rect.max))
                 } else {
-                    let m = rect.center().y;
+                    let m = split_at(rect.top(), rect.bottom(), self.split_ratio).round();
                     (egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), m - gap)), egui::Rect::from_min_max(egui::pos2(rect.left(), m + gap), rect.max))
                 };
                 ui.painter().rect_filled(rect, 0.0, p.border);
@@ -2197,6 +2276,31 @@ impl Terminal {
             if mirror.is_some() {
                 // Broadcast: both panes framed in amber, so it is never on unnoticed.
                 ui.painter().rect_stroke(r.shrink(1.0), 0.0, egui::Stroke::new(2.0, WARN_AMBER.gamma_multiply(0.85)), egui::StrokeKind::Inside);
+            }
+        }
+        if let Some((_, _, side)) = pair {
+            // The divider: dragged to share the room out, double-clicked for halves again.
+            let m = if side { split_at(rect.left(), rect.right(), self.split_ratio) } else { split_at(rect.top(), rect.bottom(), self.split_ratio) }.round();
+            let bar = if side { egui::Rect::from_x_y_ranges(m - 3.0..=m + 3.0, rect.y_range()) } else { egui::Rect::from_x_y_ranges(rect.x_range(), m - 3.0..=m + 3.0) };
+            let d = ui.interact(bar.expand(1.0), egui::Id::NULL.with(("term-divider", self.embedded.is_some())), egui::Sense::click_and_drag());
+            let d = d.on_hover_and_drag_cursor(if side { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+            if d.hovered() || d.dragged() {
+                ui.painter().rect_filled(if side { bar.shrink2(egui::vec2(2.0, 0.0)) } else { bar.shrink2(egui::vec2(0.0, 2.0)) }, 0.0, p.accent);
+            }
+            let want = if d.double_clicked() {
+                Some(0.5)
+            } else if d.dragged() {
+                let (lo, len) = if side { (rect.left(), rect.width()) } else { (rect.top(), rect.height()) };
+                d.interact_pointer_pos().filter(|_| len > 1.0).map(|at| (((if side { at.x } else { at.y }) - lo) / len).clamp(0.05, 0.95))
+            } else {
+                None
+            };
+            if let Some(r) = want.filter(|r| *r != self.split_ratio) {
+                self.split_ratio = r;
+                ctx.request_repaint();
+            }
+            if d.drag_stopped() || d.clicked() {
+                self.want_focus = true;
             }
         }
         if let Some(id) = self.export.take() {
@@ -2288,6 +2392,7 @@ impl Terminal {
         }
         if self.spawn_profile(ctx, prof, cwd) {
             self.split = Some((old, self.tabs[self.active].id, side));
+            self.split_ratio = 0.5;
         }
     }
 
@@ -2304,7 +2409,7 @@ impl Terminal {
         let modal = if in_popup {
             self.paste_ask.as_ref().is_some_and(|a| a.tab == self.tabs[idx].id)
         } else {
-            self.modal_open()
+            self.modal_open() || self.keys_taken
         };
         let split_on = self.split.is_some_and(|(a, b, _)| a == self.tabs[idx].id || b == self.tabs[idx].id);
         let broadcast = self.broadcast;
@@ -2418,7 +2523,8 @@ impl Terminal {
             } else if resp.drag_started() {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let c = abs(cell_at(pos));
-                    t.sel = Some((c, c));
+                    // With Shift the selection there is grows (or shrinks) to the pointer.
+                    t.sel = Some(t.sel.filter(|_| shift).map_or((c, c), |s| extend_sel(s, c)));
                 }
             } else if resp.dragged() {
                 if let Some(pos) = resp.interact_pointer_pos() {
@@ -2444,7 +2550,14 @@ impl Terminal {
                     }
                 }
             } else if resp.clicked() {
-                t.sel = None;
+                // Shift+click: the selection up to there.
+                match (t.sel.filter(|_| shift), resp.interact_pointer_pos()) {
+                    (Some(s), Some(pos)) => {
+                        t.sel = Some(extend_sel(s, abs(cell_at(pos))));
+                        sel_done = true;
+                    }
+                    _ => t.sel = None,
+                }
             }
             if resp.drag_stopped() {
                 sel_done = true;
@@ -2579,8 +2692,9 @@ impl Terminal {
             // Wheel: scrollback, or arrow keys in full-screen apps (less, vim, htop).
             if resp.hovered() {
                 let dy = ui.input(|i| i.smooth_scroll_delta.y);
-                if dy.abs() > 0.5 {
-                    let lines = (dy / rh).round() as i32;
+                if dy != 0.0 {
+                    let (acc, lines) = wheel_lines(self.scroll_acc, dy, rh);
+                    self.scroll_acc = acc;
                     if lines != 0 && mouse_app {
                         // The program scrolls itself: wheel notches at the pointer's cell.
                         let (r, c) = ui.input(|i| i.pointer.hover_pos()).map(cell_at).unwrap_or((0, 0));
@@ -2627,6 +2741,7 @@ impl Terminal {
             // Draw.
             let mut block_act = None;
             let mut to_bottom = false;
+            let mut bar_to = None;
             let done = t.done.load(Ordering::SeqCst);
             {
                 let guard = t.parser.lock().unwrap();
@@ -2679,6 +2794,10 @@ impl Terminal {
                         ui.painter().rect_stroke(r, 1.0, egui::Stroke::new(1.0, fg.gamma_multiply(0.6)), egui::StrokeKind::Inside);
                     }
                 }
+                if !s.alternate_screen() && s.scrollback_len() > 0 {
+                    let find = self.find.as_ref().filter(|_| idx == self.active);
+                    bar_to = scroll_bar(ui, p, rect, s, guard.callbacks(), find, t.id, &mut self.bar_grab);
+                }
                 if s.scrollback() > 0 {
                     // Scrolled back: a pill that says how far, and a click on it goes to the end.
                     let label = crate::i18n::tf(format!("↑ lùi {} dòng · bấm để về cuối", s.scrollback()));
@@ -2693,6 +2812,13 @@ impl Terminal {
                     ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(if pr.hovered() { 210 } else { 170 }));
                     ui.painter().galley(r.min + egui::vec2(8.0, 4.0), galley, Color32::WHITE);
                     to_bottom = pr.clicked();
+                }
+            }
+            if let Some(n) = bar_to {
+                let mut g = t.parser.lock().unwrap();
+                if g.screen().scrollback() != n {
+                    g.screen_mut().set_scrollback(n);
+                    ctx.request_repaint();
                 }
             }
             if to_bottom {
@@ -2824,7 +2950,19 @@ impl Terminal {
                 crate::icons::show(ui, "search", 14.0, p.fg3);
                 // Narrow window or split: the field gives way so the buttons and the count stay in view.
                 let fw = find_field_width(ui.available_width());
-                let mut edit = egui::TextEdit::singleline(&mut f.query).hint_text(if f.regex { crate::i18n::t("Biểu thức chính quy, vd. error|warn") } else { crate::i18n::t("Tìm trong output") }).desired_width(fw).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER);
+                let field = egui::Id::NULL.with(("term-find-field", self.in_popup));
+                if ui.memory(|m| m.has_focus(field)) {
+                    // Taken before the field sees them, with the letter Alt+C / Alt+R would type.
+                    ui.input_mut(|i| {
+                        let (c, r) = (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::R));
+                        if c || r {
+                            i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                            f.case ^= c;
+                            f.regex ^= r;
+                        }
+                    });
+                }
+                let mut edit = egui::TextEdit::singleline(&mut f.query).id(field).hint_text(if f.regex { crate::i18n::t("Biểu thức chính quy, vd. error|warn") } else { crate::i18n::t("Tìm trong output") }).desired_width(fw).min_size(egui::vec2(0.0, 24.0)).align(egui::Align2::LEFT_CENTER);
                 if f.regex {
                     edit = edit.font(egui::TextStyle::Monospace);
                 }
@@ -2836,24 +2974,19 @@ impl Terminal {
                     r.request_focus();
                 }
                 if r.has_focus() {
-                    let (enter, shift, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift, i.key_pressed(egui::Key::Escape)));
+                    let (enter, shift) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
                     if enter {
                         step = if shift { -1 } else { 1 };
                         r.request_focus();
                     }
-                    if esc {
-                        close = true;
-                    }
-                    let (alt_c, alt_r) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::R)));
-                    if alt_c {
-                        f.case = !f.case;
-                    }
-                    if alt_r {
-                        f.regex = !f.regex;
-                    }
                 } else if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
                     r.request_focus();
+                }
+                // egui takes the focus away on Esc before the field is drawn. The key is used up here:
+                // the shell, focused again this frame, must not get it.
+                if (r.has_focus() || r.lost_focus()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    close = true;
                 }
                 // The same two toggles as Code's find bar (a funnel said "filter", not "match case").
                 for (on, label, tip) in [(&mut f.case, "Aa", crate::i18n::t("Phân biệt hoa/thường (Alt+C)")), (&mut f.regex, ".*", crate::i18n::t("Biểu thức chính quy (Alt+R)"))] {
@@ -2888,10 +3021,9 @@ impl Terminal {
             });
         });
         if close {
+            // The view stays at the match, to read or copy around it; typing goes back to the end.
             self.find = None;
             self.want_focus = true;
-            let mut g = t.parser.lock().unwrap();
-            g.screen_mut().set_scrollback(0);
             return;
         }
         // Search again when the query or its options change or new output arrived.
@@ -3681,6 +3813,7 @@ impl Terminal {
         }
         if ssh_edit.is_some() {
             self.ssh_form = ssh_edit;
+            self.ssh_focus = true;
         }
         if prof_open {
             self.prof_ed = Some(ProfileEditor::default());
@@ -3707,17 +3840,20 @@ impl Terminal {
     /// Add / edit an SSH connection. No password field: ssh asks for it in the terminal.
     fn ssh_form_ui(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some((idx, h)) = self.ssh_form.as_mut() else { return };
+        let mut focus = std::mem::take(&mut self.ssh_focus);
         let mut act = 0; // 1 save, 2 save + connect, 3 cancel
         let r = egui::Modal::new(egui::Id::NULL.with("term-ssh-form")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             let w = dialog_width(420.0, ctx.content_rect().width());
             ui.set_width(w);
-            // The fields take what the label column (~80 px) leaves.
-            let fw = (w - 84.0).clamp(140.0, 340.0);
+            let fw = fields_width(ui, w, &["Tên", "Máy", "Cổng", "File khoá"]);
             ui.label(RichText::new(if idx.is_some() { crate::i18n::t("Sửa kết nối SSH") } else { crate::i18n::t("Kết nối SSH mới") }).family(crate::theme::semibold()).size(16.0));
             ui.add_space(8.0);
             egui::Grid::new("ssh-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                 ui.label(crate::i18n::t("Tên"));
-                ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("staging-web").desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                let nr = ui.add(egui::TextEdit::singleline(&mut h.name).hint_text("staging-web").desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if std::mem::take(&mut focus) {
+                    nr.request_focus();
+                }
                 ui.end_row();
                 ui.label(crate::i18n::t("Máy"));
                 ui.add(egui::TextEdit::singleline(&mut h.target).hint_text("user@10.0.0.5").desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
@@ -3769,6 +3905,7 @@ impl Terminal {
             return;
         }
         let (idx, mut h) = self.ssh_form.take().unwrap();
+        self.want_focus = true;
         if act == 3 {
             return;
         }
@@ -3931,7 +4068,7 @@ impl Terminal {
         let r = egui::Modal::new(egui::Id::NULL.with("term-profiles")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             let w = dialog_width(580.0, ctx.content_rect().width());
             ui.set_width(w);
-            let fw = (w - 140.0).clamp(160.0, 440.0);
+            let fw = fields_width(ui, w, &["Tên", "Chương trình", "Tham số", "Thư mục bắt đầu", "Biến môi trường"]);
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "terminal", 16.0, p.accent);
                 ui.label(RichText::new(crate::i18n::t("Hồ sơ shell")).family(crate::theme::semibold()).size(16.0).color(p.fg));
@@ -4167,15 +4304,16 @@ impl Terminal {
             ui.add_space(8.0);
             if let Some((idx, s)) = sp.form.as_mut() {
                 // Add / edit.
+                let fw = fields_width(ui, dialog_width(540.0, ctx.content_rect().width()), &["Tên", "Lệnh"]);
                 egui::Grid::new("term-snip-form").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
                     ui.label(crate::i18n::t("Tên"));
-                    let nr = ui.add(egui::TextEdit::singleline(&mut s.name).hint_text(crate::i18n::t("vd. Dọn build")).desired_width((dialog_width(540.0, ctx.content_rect().width()) - 120.0).clamp(160.0, 420.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                    let nr = ui.add(egui::TextEdit::singleline(&mut s.name).hint_text(crate::i18n::t("vd. Dọn build")).desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                     if std::mem::take(&mut sp.focus) {
                         nr.request_focus();
                     }
                     ui.end_row();
                     ui.label(crate::i18n::t("Lệnh"));
-                    ui.add(egui::TextEdit::singleline(&mut s.text).font(egui::TextStyle::Monospace).hint_text("cargo clean && cargo build").desired_width((dialog_width(540.0, ctx.content_rect().width()) - 120.0).clamp(160.0, 420.0)).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                    ui.add(egui::TextEdit::singleline(&mut s.text).font(egui::TextStyle::Monospace).hint_text("cargo clean && cargo build").desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                     ui.end_row();
                 });
                 ui.add_space(10.0);
@@ -4482,6 +4620,31 @@ fn cut_bytes(shift: bool, ctrl: bool) -> &'static [u8] {
     if shift && !ctrl { b"\x1b[3;2~" } else { b"\x18" }
 }
 
+/// What text `s` sends while Alt is in play. egui gives Alt+B as a key and then as the text "b":
+/// `after_alt` (that key came just before) makes it ESC b, once, whatever the key (Alt+. too).
+/// Text with Alt held and no such key belongs to a shortcut the app used (Alt+Shift+D): None.
+fn alt_text(s: String, after_alt: bool, alt_held: bool) -> Option<String> {
+    match (after_alt, alt_held) {
+        (true, _) => Some(format!("\x1b{s}")),
+        (false, true) => None,
+        (false, false) => Some(s),
+    }
+}
+
+/// What Enter sends. Alt+Enter is ESC CR. Shift+Enter starts a new line without running: in
+/// PSReadLine as the console's own key record (ConPTY reads ESC [ Vk;Sc;Uc;Kd;Cs;Rc _), Ctrl+Enter
+/// likewise; the AI agents take ESC CR for it. Elsewhere it is a plain Enter.
+fn enter_seq(shift: bool, alt: bool, ctrl: bool, profile_id: &str) -> &'static str {
+    let ps = matches!(profile_id, "pwsh" | "powershell");
+    match (alt, shift, ctrl) {
+        (true, _, _) => "\x1b\r",
+        (_, true, false) if profile_id == "agent" => "\x1b\r",
+        (_, true, false) if ps => "\x1b[13;28;13;1;16;1_",
+        (_, false, true) if ps => "\x1b[13;28;10;1;8;1_",
+        _ => "\r",
+    }
+}
+
 /// Sends keyboard input to the shell; returns what was sent (for broadcast input) and a paste
 /// held back for a yes (`warn`: multi-line pastes are asked about).
 fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> (Vec<Sent>, Option<String>) {
@@ -4492,9 +4655,14 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
         let g = t.parser.lock().unwrap();
         (g.screen().application_cursor(), g.screen().alternate_screen())
     };
+    let alt_held = ui.input(|i| i.modifiers.alt);
+    // The event before was Alt and a key: the text that follows is that key's.
+    let mut alt_key = false;
     for e in events {
+        let after_alt = std::mem::take(&mut alt_key);
         match e {
             egui::Event::Text(s) => {
+                let Some(s) = alt_text(s, after_alt, alt_held) else { continue };
                 t.sel = None;
                 scroll_to_bottom(t);
                 t.send(s.as_bytes());
@@ -4518,7 +4686,8 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
             },
             egui::Event::Cut => {
                 let m = ui.input(|i| i.modifiers);
-                let b = cut_bytes(m.shift, m.ctrl);
+                // Ctrl+X never comes with Shift: Ctrl+Shift+Delete is a Delete too.
+                let b = cut_bytes(m.shift, m.ctrl && !m.shift);
                 t.sel = None;
                 scroll_to_bottom(t);
                 t.send(b);
@@ -4526,6 +4695,7 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
             }
             egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
                 use egui::Key as K;
+                alt_key = m.alt && !m.ctrl;
                 // Ctrl+Shift+C / V: always copy / paste.
                 if m.ctrl && m.shift && key == K::C {
                     if let Some(s) = t.selected_text() {
@@ -4560,8 +4730,13 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
                     let n = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.ctrl);
                     if n > 1 { Some(format!("\x1b[1;{n}{c}")) } else { None }
                 };
+                // Delete, Page Up, F5…: with Ctrl, Alt or Shift too (Ctrl+Delete deletes a word).
+                let tilde = |k: u8| {
+                    let n = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.ctrl);
+                    if n > 1 { format!("\x1b[{k};{n}~") } else { format!("\x1b[{k}~") }
+                };
                 let seq: Option<String> = match key {
-                    K::Enter => Some("\r".into()),
+                    K::Enter => Some(enter_seq(m.shift, m.alt, m.ctrl, t.profile.id).into()),
                     K::Tab => Some(if m.shift { "\x1b[Z".into() } else { "\t".into() }),
                     K::Backspace => Some(if m.ctrl { "\x08".into() } else if m.alt { "\x1b\x7f".into() } else { "\x7f".into() }),
                     K::Escape => Some("\x1b".into()),
@@ -4571,22 +4746,22 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
                     K::ArrowLeft => Some(modded('D').unwrap_or_else(|| arrow('D'))),
                     K::Home => Some(modded('H').unwrap_or_else(|| arrow('H'))),
                     K::End => Some(modded('F').unwrap_or_else(|| arrow('F'))),
-                    K::PageUp => Some("\x1b[5~".into()),
-                    K::PageDown => Some("\x1b[6~".into()),
-                    K::Insert => Some("\x1b[2~".into()),
-                    K::Delete => Some("\x1b[3~".into()),
-                    K::F1 => Some("\x1bOP".into()),
-                    K::F2 => Some("\x1bOQ".into()),
-                    K::F3 => Some("\x1bOR".into()),
-                    K::F4 => Some("\x1bOS".into()),
-                    K::F5 => Some("\x1b[15~".into()),
-                    K::F6 => Some("\x1b[17~".into()),
-                    K::F7 => Some("\x1b[18~".into()),
-                    K::F8 => Some("\x1b[19~".into()),
-                    K::F9 => Some("\x1b[20~".into()),
-                    K::F10 => Some("\x1b[21~".into()),
-                    K::F11 => Some("\x1b[23~".into()),
-                    K::F12 => Some("\x1b[24~".into()),
+                    K::PageUp => Some(tilde(5)),
+                    K::PageDown => Some(tilde(6)),
+                    K::Insert => Some(tilde(2)),
+                    K::Delete => Some(tilde(3)),
+                    K::F1 => Some(modded('P').unwrap_or_else(|| "\x1bOP".into())),
+                    K::F2 => Some(modded('Q').unwrap_or_else(|| "\x1bOQ".into())),
+                    K::F3 => Some(modded('R').unwrap_or_else(|| "\x1bOR".into())),
+                    K::F4 => Some(modded('S').unwrap_or_else(|| "\x1bOS".into())),
+                    K::F5 => Some(tilde(15)),
+                    K::F6 => Some(tilde(17)),
+                    K::F7 => Some(tilde(18)),
+                    K::F8 => Some(tilde(19)),
+                    K::F9 => Some(tilde(20)),
+                    K::F10 => Some(tilde(21)),
+                    K::F11 => Some(tilde(23)),
+                    K::F12 => Some(tilde(24)),
                     // Ctrl+letter; C, V and X arrive as Copy / Paste / Cut events instead.
                     k if m.ctrl && !m.shift && !matches!(k, K::C | K::V | K::X) => {
                         let name = k.name();
@@ -4597,20 +4772,18 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
                             _ if k == K::OpenBracket => Some("\x1b".into()),
                             _ if k == K::Backslash => Some("\x1c".into()),
                             _ if k == K::CloseBracket => Some("\x1d".into()),
+                            // Undo in readline and PSReadLine.
+                            _ if k == K::Slash => Some("\x1f".into()),
                             _ => None,
                         }
                     }
-                    // Alt+letter: ESC prefix (readline word moves etc.).
-                    k if m.alt && !m.ctrl => {
-                        let name = k.name();
-                        name.chars().next().filter(|c| name.len() == 1 && c.is_ascii_alphanumeric()).map(|c| format!("\x1b{}", if m.shift { c } else { c.to_ascii_lowercase() }))
-                    }
+                    // Alt+letter comes as the Text event after this one (see alt_text).
                     _ => None,
                 };
                 if let Some(s) = seq {
                     t.sel = None;
                     scroll_to_bottom(t);
-                    if key == K::Enter && !m.any() {
+                    if s == "\r" {
                         enter_mark(t);
                     }
                     t.send(s.as_bytes());
@@ -4843,7 +5016,8 @@ fn tab_title_room(width: f32, n: usize) -> f32 {
 /// The keyboard and mouse help of the tab strip's info chip.
 fn keys_help() -> String {
     let first = crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+Tab / Ctrl+Shift+Tab chuyển tab · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+Shift+A chọn tất cả · nhấp đúp chọn từ, nhấp ba lần chọn dòng, kéo ra ngoài mép để cuộn · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu");
-    format!("{first}\n{}", crate::i18n::t("Ctrl+Alt+1…8 tới tab đó, Ctrl+Alt+9 tab cuối · Ctrl+lăn chuột đổi cỡ chữ"))
+    let tabs = crate::i18n::t("Ctrl+Alt+1…8 tới tab đó, Ctrl+Alt+9 tab cuối · Ctrl+lăn chuột đổi cỡ chữ");
+    format!("{first}\n{tabs}\n{}", crate::i18n::t("Alt+mũi tên sang khung kia khi chia màn hình · Shift+bấm nối dài vùng chọn · Shift+Enter xuống dòng, không chạy (PowerShell, AI)"))
 }
 
 /// The chips at the right of the tab strip when none is folded away (info, colours, split,
@@ -4965,6 +5139,105 @@ fn wheel_zoom(acc: f32, factor: f32) -> (f32, i32) {
     } else {
         (acc, 0)
     }
+}
+
+/// The wheel over a pane: from the px gathered so far (`acc`) and this frame's `dy`, what is left
+/// over and the whole lines of `rh` px to scroll. egui spreads a notch over frames of a few px and
+/// a touchpad sends 1 px at a time: rounded frame by frame, slow scrolling went nowhere.
+fn wheel_lines(acc: f32, dy: f32, rh: f32) -> (f32, i32) {
+    if !dy.is_finite() || rh.is_nan() || rh <= 0.0 {
+        return (0.0, 0);
+    }
+    // Turned round: what was left over the other way is dropped.
+    let sum = if acc * dy < 0.0 { dy } else { acc + dy };
+    let lines = (sum / rh).trunc();
+    (sum - lines * rh, lines as i32)
+}
+
+/// Where a split between `lo` and `hi` is divided for the first pane's share `ratio`: each pane
+/// keeps 120 px, or half when there is not room for two of those.
+fn split_at(lo: f32, hi: f32, ratio: f32) -> f32 {
+    let len = (hi - lo).max(0.0);
+    let min = (len / 2.0).min(120.0);
+    lo + (ratio * len).max(min).min(len - min)
+}
+
+/// Selection `sel` with its nearer end moved to `to` (Shift+click): it always starts at the end
+/// that stays, so a drag goes on from there.
+fn extend_sel(sel: ((usize, u16), (usize, u16)), to: (usize, u16)) -> ((usize, u16), (usize, u16)) {
+    let (a, b) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) };
+    if to < a { (b, to) } else { (a, to) }
+}
+
+/// The scrollbar's thumb on a track `track` px long, for `rows` rows in view, `back` lines of
+/// scrollback and the view `off` lines up: (top, height), never under 24 px high.
+fn bar_thumb(track: f32, rows: usize, back: usize, off: usize) -> (f32, f32) {
+    let h = (track * rows as f32 / (rows + back).max(1) as f32).max(24.0).min(track);
+    let up = if back == 0 { 0.0 } else { off.min(back) as f32 / back as f32 };
+    ((track - h) * (1.0 - up), h)
+}
+
+/// How many lines up the view is with a thumb `h` px high at `y` (the reverse of bar_thumb).
+fn bar_offset(track: f32, h: f32, back: usize, y: f32) -> usize {
+    let room = track - h;
+    if room <= 0.0 {
+        return 0;
+    }
+    (back as f32 * (1.0 - (y / room).clamp(0.0, 1.0))).round() as usize
+}
+
+/// The scrollbar in the pane's right margin, with a tick for each failed command (red) and each
+/// line found (amber). Returns where a press or drag wants the view (lines up).
+#[allow(clippy::too_many_arguments)]
+fn scroll_bar(ui: &egui::Ui, p: &Palette, rect: egui::Rect, s: &vt100::Screen, cb: &Cb, find: Option<&Find>, id: u64, grab: &mut Option<(u64, f32)>) -> Option<usize> {
+    let (rows, back) = (s.size().0.get() as usize, s.scrollback_len());
+    let lane = egui::Rect::from_min_max(egui::pos2(rect.right() - 10.0, rect.top() + 3.0), rect.max - egui::vec2(0.0, 3.0));
+    if lane.height() < 40.0 {
+        return None;
+    }
+    let resp = ui.interact(lane, egui::Id::NULL.with(("term-bar", id)), egui::Sense::click_and_drag());
+    let (y, h) = bar_thumb(lane.height(), rows, back, s.scrollback());
+    let down = resp.is_pointer_button_down_on();
+    let mut to = None;
+    if down {
+        if let Some(at) = ui.input(|i| i.pointer.interact_pos()).map(|q| q.y - lane.top()) {
+            // Held where it was pressed; a press beside the thumb brings its middle there.
+            let hold = match *grab {
+                Some((g, o)) if g == id => o,
+                _ => if at >= y && at <= y + h { at - y } else { h / 2.0 },
+            };
+            *grab = Some((id, hold));
+            to = Some(bar_offset(lane.height(), h, back, at - hold));
+        }
+    } else if grab.is_some_and(|g| g.0 == id) {
+        *grab = None;
+    }
+    let (w, alpha) = if down { (7.0, 0.55) } else if resp.hovered() { (7.0, 0.42) } else { (4.0, 0.22) };
+    let x1 = rect.right() - 2.0;
+    let thumb = egui::Rect::from_min_max(egui::pos2(x1 - w, lane.top() + y), egui::pos2(x1, lane.top() + y + h));
+    ui.painter().rect_filled(thumb, w / 2.0, p.fg.gamma_multiply(alpha));
+    let mut last = f32::NAN;
+    let mut tick = |line: usize, c: Color32| {
+        // One tick for the lines that share a pixel row.
+        let ty = (lane.top() + (line as f32 + 0.5) / (rows + back) as f32 * lane.height()).round();
+        if ty != last {
+            last = ty;
+            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x1 - 7.0, ty - 1.0), egui::pos2(x1, ty + 1.0)), 0.0, c);
+        }
+    };
+    if let Some(f) = find {
+        f.hits.iter().filter_map(|l| (l + f.base).checked_sub(cb.dropped)).for_each(|l| tick(l, WARN_AMBER));
+    }
+    cb.blocks.iter().filter(|b| b.exit.is_some_and(|c| c != 0)).filter_map(|b| b.prompt.checked_sub(cb.dropped)).for_each(|l| tick(l, FAIL_RED));
+    to
+}
+
+/// The width of a form's fields in a dialog `w` px wide: what its widest label (these texts,
+/// translated here) and the 10 px between the columns leave.
+fn fields_width(ui: &egui::Ui, w: f32, labels: &[&'static str]) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let label = labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap(crate::i18n::t(*l).to_string(), font.clone(), Color32::WHITE).size().x)).fold(ui.spacing().interact_size.x, f32::max);
+    (w - label.ceil() - 10.0).max(120.0)
 }
 
 /// The tab index after Ctrl+Tab (`step` 1) or Ctrl+Shift+Tab (-1), wrapping around.
@@ -5765,7 +6038,10 @@ impl<'a> Grid<'a> {
         let mut font = self.font(bold).clone();
         let ui_font = egui::FontId::proportional(self.font.size);
         let (own, mono, prop) = self.painter.fonts_mut(|f| (f.has_glyph(&font, ch), f.has_glyph(self.font, ch), f.has_glyph(&ui_font, ch)));
+        let mut emoji = false;
         if !own {
+            // A wide symbol only the interface has: an emoji.
+            emoji = n == 2 && !mono && prop;
             font = if mono || !prop { self.font.clone() } else { ui_font };
             if let Some(which) = script_font(ch).filter(|_| !mono && !prop) {
                 want_font(self.painter.ctx(), which);
@@ -5779,7 +6055,8 @@ impl<'a> Grid<'a> {
             g = self.layout(text.to_string(), font, fg, italic);
         }
         // A text row a little lower than the cell starts at its top, like the runs beside it.
-        let y = if g.size().y <= rect.height() && g.size().y > rect.height() - 1.5 / self.ppp { rect.top() } else { rect.center().y - g.size().y / 2.0 };
+        // An emoji is centred by its ink: the interface font's own line would lift it out of the cell.
+        let y = if emoji && g.mesh_bounds.is_finite() { rect.center().y - g.mesh_bounds.center().y } else if g.size().y <= rect.height() && g.size().y > rect.height() - 1.5 / self.ppp { rect.top() } else { rect.center().y - g.size().y / 2.0 };
         self.painter.galley(egui::pos2(rect.center().x - g.size().x / 2.0, y), g, fg);
     }
 }
@@ -7044,6 +7321,87 @@ mod tests {
         // A title ending in a slash (the root folder) keeps its text instead of going blank.
         assert_eq!(shown_title("user@host: /", "x"), "user@host: /");
         assert_eq!(shown_title("MINGW64:/c/Users/", "x"), "MINGW64:/c/Users/");
+    }
+
+    #[test]
+    fn tab_titles_better_than_the_exe() {
+        assert!(is_exe_title("powershell.exe", r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\PowerShell.exe"));
+        assert!(is_exe_title("nu.exe", "nu.exe"));
+        assert!(!is_exe_title("vim", r"C:\x\pwsh.exe"));
+        assert!(!is_exe_title("", ""));
+        assert_eq!(plain_title(Some("npm run dev\nx"), Some("shop"), "PowerShell"), "npm run dev");
+        assert_eq!(plain_title(Some(" "), Some("shop"), "PowerShell"), "shop");
+        assert_eq!(plain_title(None, None, "PowerShell"), "PowerShell");
+    }
+
+    #[test]
+    fn alt_keys_are_sent_once() {
+        assert_eq!(alt_text("b".into(), true, true).as_deref(), Some("\x1bb"));
+        assert_eq!(alt_text(".".into(), true, false).as_deref(), Some("\x1b."));
+        // The app used the shortcut: its letter is not typed.
+        assert_eq!(alt_text("D".into(), false, true), None);
+        assert_eq!(alt_text("ễ".into(), false, false).as_deref(), Some("ễ"));
+    }
+
+    #[test]
+    fn enter_with_modifiers() {
+        assert_eq!(enter_seq(false, false, false, "pwsh"), "\r");
+        assert_eq!(enter_seq(true, false, false, "cmd"), "\r");
+        assert_eq!(enter_seq(true, false, false, "agent"), "\x1b\r");
+        assert_eq!(enter_seq(false, true, false, "wsl"), "\x1b\r");
+        assert_eq!(enter_seq(true, false, false, "powershell"), "\x1b[13;28;13;1;16;1_");
+        assert_eq!(enter_seq(false, false, true, "pwsh"), "\x1b[13;28;10;1;8;1_");
+        assert_eq!(enter_seq(false, false, true, "gitbash"), "\r");
+    }
+
+    #[test]
+    fn slow_wheel_adds_up() {
+        // Four frames of 4 px are one line of 16.
+        let (mut acc, mut n) = (0.0, 0);
+        for _ in 0..4 {
+            let (a, l) = wheel_lines(acc, 4.0, 16.0);
+            (acc, n) = (a, n + l);
+        }
+        assert_eq!((acc, n), (0.0, 1));
+        assert_eq!(wheel_lines(0.0, -40.0, 16.0), (-8.0, -2));
+        // Turned round: the rest is dropped.
+        assert_eq!(wheel_lines(12.0, -4.0, 16.0), (-4.0, 0));
+        assert_eq!(wheel_lines(3.0, f32::NAN, 16.0), (0.0, 0));
+        assert_eq!(wheel_lines(3.0, 5.0, 0.0), (0.0, 0));
+    }
+
+    #[test]
+    fn split_divider_keeps_both_panes() {
+        assert_eq!(split_at(100.0, 1100.0, 0.5), 600.0);
+        assert_eq!(split_at(0.0, 1000.0, 0.05), 120.0);
+        assert_eq!(split_at(0.0, 1000.0, 0.95), 880.0);
+        // No room for two panes of 120 px: halves.
+        assert_eq!(split_at(0.0, 200.0, 0.9), 100.0);
+        assert_eq!(split_at(50.0, 40.0, 0.5), 50.0);
+    }
+
+    #[test]
+    fn shift_click_extends_the_selection() {
+        let sel = ((5, 4), (3, 2));
+        assert_eq!(extend_sel(sel, (9, 0)), ((3, 2), (9, 0)));
+        assert_eq!(extend_sel(sel, (1, 7)), ((5, 4), (1, 7)));
+        assert_eq!(extend_sel(sel, (4, 0)), ((3, 2), (4, 0)));
+    }
+
+    #[test]
+    fn scrollbar_thumb_and_back() {
+        // 25 of 100 lines in view: a quarter of the track, at its end when at the bottom.
+        assert_eq!(bar_thumb(400.0, 25, 75, 0), (300.0, 100.0));
+        assert_eq!(bar_thumb(400.0, 25, 75, 75), (0.0, 100.0));
+        // A huge scrollback keeps a thumb that can be grabbed.
+        assert_eq!(bar_thumb(400.0, 40, 100_000, 0), (376.0, 24.0));
+        for off in [0, 1, 30, 74, 75] {
+            let (y, h) = bar_thumb(400.0, 25, 75, off);
+            assert_eq!(bar_offset(400.0, h, 75, y), off);
+        }
+        assert_eq!(bar_offset(400.0, 100.0, 75, -50.0), 75);
+        assert_eq!(bar_offset(400.0, 100.0, 75, 900.0), 0);
+        assert_eq!(bar_offset(20.0, 20.0, 75, 5.0), 0);
     }
 
     #[test]
