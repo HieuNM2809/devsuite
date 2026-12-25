@@ -4105,6 +4105,32 @@ impl Git {
         }
     }
 
+    /// Opens the repository a file is in, at the file's history or blame. False, with a message,
+    /// when there is none.
+    pub fn open_file(&mut self, ctx: &egui::Context, path: &std::path::Path, blame: bool) -> bool {
+        let (dir, name) = (path.parent().unwrap_or(path).to_string_lossy(), path.file_name().unwrap_or_default().to_string_lossy());
+        // Asked of git, not cut from the path: that may go through a junction or a mapped drive.
+        let run = |args: &[&str]| devsuite_server::git::run_git(&dir, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), None).ok().filter(|o| o.code == 0).map(|o| o.stdout);
+        let Some(prefix) = run(&["rev-parse", "--show-prefix"]) else {
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("{name} không nằm trong git repository nào")));
+            return false;
+        };
+        let rel = format!("{}{name}", prefix.trim_end_matches(['\r', '\n']));
+        if run(&["ls-files", "--error-unmatch", "--", &format!(":(literal){name}")]).is_none() {
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("{name} chưa được git theo dõi nên chưa có lịch sử")));
+            return false;
+        }
+        if let Err(e) = self.open(ctx, &dir) {
+            kit::toast(ctx, kit::Kind::Error, e);
+            return false;
+        }
+        let active = self.active;
+        if let Some(r) = self.repos.get_mut(active) {
+            r.open_view(ctx, if blame { ViewKind::Blame } else { ViewKind::History }, rel);
+        }
+        true
+    }
+
     /// Takes the results of what runs in the background and starts the next command of a run of
     /// several. Called every frame, also while another tool is on screen: Commit & Push still
     /// pushes and a history rewrite is not left half built.

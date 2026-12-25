@@ -129,6 +129,8 @@ pub enum Action {
     OpenInArke(PathBuf),
     OpenTerminal(PathBuf),
     OpenInGit(PathBuf),
+    /// The history of a file (false), or who wrote each of its lines (true), in Git.
+    GitFile(PathBuf, bool),
     OpenInCode(PathBuf),
     OpenInMermaid(PathBuf),
     /// An ssh session in a Terminal tab: (tab title, ssh arguments).
@@ -222,6 +224,12 @@ struct Settings {
     /// were no settings at all; a file from before this field never asks.
     #[serde(default)]
     welcome_due: bool,
+    /// Once a day: a message with the tasks due and the saved dates coming up.
+    #[serde(default = "yes")]
+    due_note: bool,
+    /// The day it was last given.
+    #[serde(default)]
+    due_day: String,
 }
 
 /// Readers for the `Tool` fields of native.json that skip a tool this build does not know (a newer
@@ -1143,6 +1151,8 @@ struct App {
     /// Popups and dialogs on screen in split view and the tool that had the keyboard when each
     /// opened: a click in one gives the keyboard to that tool, whichever pane lies under it.
     overlay_owner: Vec<(egui::LayerId, Tool)>,
+    /// Tasks and saved dates due, being read (see `due_note`).
+    due: Option<std::sync::mpsc::Receiver<Option<String>>>,
     /// The first start's card is open, and its Gõ Việt answer.
     welcome: bool,
     welcome_viet: bool,
@@ -1256,6 +1266,7 @@ impl App {
             settings_hex: String::new(),
             settings_unsaved: false,
             overlay_owner: vec![],
+            due: None,
             welcome,
             welcome_viet: true,
             theme_editor_open: false,
@@ -2153,6 +2164,7 @@ impl App {
         }
         ui.add_space(6.0);
         changed |= ui.checkbox(&mut self.settings.contrast, crate::i18n::t("Tương phản cao")).changed();
+        changed |= ui.checkbox(&mut self.settings.due_note, crate::i18n::t("Nhắc việc đến hạn mỗi ngày")).on_hover_text(crate::i18n::t("Lần đầu dùng DevSuite trong ngày: báo số việc đến hạn trong Ghi chú và ngày đã lưu sắp tới trong Lịch")).changed();
         changed
     }
 
@@ -2294,6 +2306,39 @@ impl App {
         secure::set_backup_dir(dir.as_deref());
         self.settings.backup_dir = dir;
         self.save_settings();
+    }
+
+    /// The day's first look at DevSuite tells what is due. Called only unlocked: it shows names.
+    fn due_note(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.due {
+            match rx.try_recv() {
+                Ok(text) => {
+                    self.due = None;
+                    if let Some(text) = text {
+                        kit::toast(ctx, kit::Kind::Info, text);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.due = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
+        if !self.settings.due_note || self.welcome || self.shot.is_some() {
+            return;
+        }
+        let today = chrono::Local::now().date_naive().to_string();
+        if self.settings.due_day == today {
+            return;
+        }
+        self.settings.due_day = today;
+        self.save_settings();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.due = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(due_text(tb_notes::due_today().unwrap_or_default(), &calendar::dates_due()));
+            ctx.request_repaint();
+        });
     }
 
     /// The first start's card: language, look, and whether Gõ Việt hooks the keyboard.
@@ -3400,6 +3445,7 @@ impl eframe::App for App {
             self.save_settings();
         }
         self.welcome_ui(&ctx);
+        self.due_note(&ctx);
         // Nothing is asked when it closes for a restore: the restore's own question says it.
         let losses = if self.backups.restoring() { self.losses() } else { vec![] };
         if self.backups.dialog(&ctx, &p, &losses) {
@@ -3428,6 +3474,11 @@ impl eframe::App for App {
                 Action::OpenInGit(path) => {
                     self.git.get_or_insert_with(|| git::Git::new(&ctx)).open_folder(&ctx, &path.to_string_lossy());
                     self.select(Tool::Git);
+                }
+                Action::GitFile(path, blame) => {
+                    if self.git.get_or_insert_with(|| git::Git::new(&ctx)).open_file(&ctx, &path, blame) {
+                        self.select(Tool::Git);
+                    }
                 }
                 Action::OpenInCode(path) => {
                     self.code.get_or_insert_with(|| code::Code::new(&ctx)).open_path(&ctx, &path);
@@ -3570,6 +3621,25 @@ fn rail_btn(ui: &mut egui::Ui, p: &theme::Palette, icon: &str, tip: &str, width:
 const RAIL_ICON: f32 = 20.0;
 
 /// A small heading in the settings popup.
+/// What the daily message says; None when nothing is due.
+fn due_text((today, overdue): (usize, usize), dates: &[(i64, String)]) -> Option<String> {
+    let mut v = vec![];
+    if today > 0 {
+        v.push(crate::i18n::tf(format!("{today} việc hạn hôm nay")));
+    }
+    if overdue > 0 {
+        v.push(crate::i18n::tf(format!("{overdue} việc quá hạn")));
+    }
+    for (days, name) in dates.iter().take(3) {
+        v.push(match days {
+            0 => crate::i18n::tf(format!("{name}: hôm nay")),
+            1 => crate::i18n::tf(format!("{name}: ngày mai")),
+            n => crate::i18n::tf(format!("{name}: còn {n} ngày")),
+        });
+    }
+    (!v.is_empty()).then(|| v.join(" · "))
+}
+
 fn settings_head(ui: &mut egui::Ui, p: &theme::Palette, text: &str) {
     ui.add_space(2.0);
     ui.label(RichText::new(text).size(11.5).family(theme::semibold()).color(p.fg3));
@@ -3826,6 +3896,16 @@ mod shell_tests {
         // On the sidebar: nobody's.
         assert_eq!(at(10.0), None);
         assert_eq!((drop_pane(None, area, 400.0, true), drop_pane(None, area, 400.0, false)), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn the_daily_message_names_only_what_is_due() {
+        assert_eq!(due_text((0, 0), &[]), None);
+        assert_eq!(due_text((3, 0), &[]).as_deref(), Some("3 việc hạn hôm nay"));
+        let dates = [(0, "A".to_string()), (1, "B".to_string()), (3, "C".to_string()), (3, "D".to_string())];
+        assert_eq!(due_text((0, 1), &dates).as_deref(), Some("1 việc quá hạn · A: hôm nay · B: ngày mai · C: còn 3 ngày"));
+        // On for settings from before it.
+        assert!(serde_json::from_str::<Settings>("{}").unwrap().due_note);
     }
 
     #[test]

@@ -897,6 +897,8 @@ enum Cmd {
     AddNextOccurrence,
     ReplaceInFolder,
     OpenInGit,
+    FileHistory,
+    FileBlame,
     Reveal,
     AutoSave,
     Preview,
@@ -1022,6 +1024,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Search: Thay thế trong thư mục", "Ctrl+Shift+H", Cmd::ReplaceInFolder),
     ("Git: Mở thay đổi của file (so với HEAD)", "", Cmd::OpenChanges),
     ("Git: Mở repository trong Git", "", Cmd::OpenInGit),
+    ("Git: Lịch sử của file hiện tại", "", Cmd::FileHistory),
+    ("Git: Ai sửa từng dòng của file hiện tại (blame)", "", Cmd::FileBlame),
     ("Explorer: Hiện file hiện tại", "", Cmd::Reveal),
     ("File: Sao chép đường dẫn của file hiện tại", "Shift+Alt+C", Cmd::CopyPath),
     ("File: Sao chép đường dẫn tương đối của file hiện tại", "", Cmd::CopyRelPath),
@@ -4157,6 +4161,11 @@ impl Code {
                     actions.push(Action::OpenInGit(r.clone()));
                 }
             }
+            Cmd::FileHistory | Cmd::FileBlame => {
+                if let Some(p) = self.active_doc().and_then(|d| d.path.clone()) {
+                    actions.push(Action::GitFile(p, matches!(c, Cmd::FileBlame)));
+                }
+            }
             Cmd::Reveal => {
                 if let Some(p) = self.active_doc().and_then(|d| d.path.clone()) {
                     self.reveal_in_tree(&p);
@@ -5272,6 +5281,9 @@ impl Code {
                     item(ui, crate::i18n::t("Mở Terminal tại đây"), "terminal");
                     if e2.dir {
                         item(ui, crate::i18n::t("Mở trong Git"), "git");
+                    } else {
+                        item(ui, crate::i18n::t("Lịch sử file"), "history");
+                        item(ui, crate::i18n::t("Blame (ai sửa từng dòng)"), "blame");
                     }
                     item(ui, crate::i18n::t("Hiện trong Arke"), "arke");
                     ui.separator();
@@ -5311,6 +5323,8 @@ impl Code {
                     self.term.get_or_insert_with(|| Terminal::embedded(dir.clone())).open_in(ctx, &dir);
                 }
                 "git" => actions.push(Action::OpenInGit(e.path.clone())),
+                "history" => actions.push(Action::GitFile(e.path.clone(), false)),
+                "blame" => actions.push(Action::GitFile(e.path.clone(), true)),
                 "arke" => actions.push(Action::OpenInArke(e.path.clone())),
                 "mermaid" => actions.push(Action::OpenInMermaid(e.path.clone())),
                 "copy" => ctx.copy_text(e.path.display().to_string()),

@@ -241,7 +241,6 @@ fn due_soon(list: &[(NaiveDate, String)], today: NaiveDate) -> Vec<(i64, String)
 
 /// The saved lunar dates of today and the next `SOON_DAYS` days, with the days left (0 = today),
 /// read from the file: for a reminder without the Calendar page. Writes nothing.
-#[allow(dead_code)]
 pub fn dates_due() -> Vec<(i64, String)> {
     std::fs::read_to_string(saved_path()).map(|s| dates_due_in(&s, chrono::Local::now().date_naive())).unwrap_or_default()
 }

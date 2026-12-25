@@ -708,6 +708,7 @@ impl Toolbox {
         [
             (Page::Diff, self.pages.tb_diff.as_ref().and_then(|x| x.unsaved())),
             (Page::Table, self.pages.tb_table.as_ref().and_then(|x| x.unsaved())),
+            (Page::Image, self.pages.tb_image.as_ref().and_then(|x| x.unsaved())),
             (Page::Json, self.pages.tb_json.as_ref().and_then(|x| x.unsaved())),
             (Page::Markdown, self.pages.tb_markdown.as_ref().and_then(|x| x.unsaved())),
         ]

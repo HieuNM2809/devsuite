@@ -1105,7 +1105,6 @@ pub fn take_repeat(line: &str) -> (String, Option<Repeat>) {
 
 /// The open tasks due today and those overdue, read from the file: for a reminder without the
 /// page. `None` when there is no file or it cannot be read. Writes nothing.
-#[allow(dead_code)]
 pub fn due_today() -> Option<(usize, usize)> {
     due_counts(&std::fs::read_to_string(data_path()).ok()?, today())
 }

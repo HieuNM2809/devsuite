@@ -2154,7 +2154,6 @@ impl State {
     }
 
     /// The picture with edits not saved: closing DevSuite would lose them.
-    #[allow(dead_code)] // For Toolbox::unsaved, which is wired in separately.
     pub fn unsaved(&self) -> Option<String> {
         let d = self.doc.as_ref().filter(|d| d.unsaved())?;
         Some(if d.info.name.is_empty() { t("(không tên)").to_string() } else { d.info.name.clone() })
