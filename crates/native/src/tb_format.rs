@@ -194,7 +194,85 @@ fn is_kw(l: &str) -> bool {
 
 const SQL_OPS: &[&str] = &[
     "->>", "#>>", "<=>", "::", "<>", "<=", ">=", "!=", "||", "->", "#>", "@>", "<@", ":=", "=>", "**", "&&", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "!<", "!>",
+    // How Python drivers write a plain %.
+    "%%",
 ];
+
+/// Those of SQL_OPS that only PostgreSQL has: elsewhere "a<@b" is a < @b.
+const PG_ONLY_OPS: &[&str] = &["#>>", "#>", "@>", "<@"];
+
+/// PostgreSQL's operators that a driver's parameter may directly follow: "=@id" and "=%s" are no
+/// operators of its own.
+const PG_BEFORE_PARAM: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "+", "-", "*", "/", "||", "~", "!~", "~*", "!~*", "->", "->>", "#>", "#>>", "@>", "&&", "<<", ">>"];
+
+/// The end of a Python driver's parameter at `i`: %s or %(name)s.
+fn py_param(src: &[char], i: usize) -> Option<usize> {
+    if src.get(i) != Some(&'%') {
+        return None;
+    }
+    let mut j = i + 1;
+    if src.get(j) == Some(&'(') {
+        let len = src[j + 1..].iter().position(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))?;
+        if len == 0 || src[j + 1 + len] != ')' {
+            return None;
+        }
+        j += len + 2;
+    }
+    (src.get(j) == Some(&'s') && !src.get(j + 1).is_some_and(|c| c.is_alphanumeric() || *c == '_')).then_some(j + 1)
+}
+
+/// The end of the "$(name)" at `i`, which sqlcmd and SSDT replace before SQL Server reads the text.
+fn sqlcmd_var(src: &[char], i: usize) -> Option<usize> {
+    if !starts_at(src, i, "$(") {
+        return None;
+    }
+    let len = src[i + 2..].iter().position(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-')))?;
+    (len > 0 && src[i + 2 + len] == ')').then_some(i + len + 3)
+}
+
+/// The end of a "%%physloc%%" at `i`, one of SQL Server's hidden columns.
+fn tsql_pseudo(src: &[char], i: usize) -> Option<usize> {
+    if !starts_at(src, i, "%%") {
+        return None;
+    }
+    let len = src[i + 2..].iter().take_while(|c| c.is_ascii_alphabetic()).count();
+    (len > 0 && starts_at(src, i + 2 + len, "%%")).then_some(i + len + 4)
+}
+
+/// Whether a word or a parameter may be a value that ends here, so that a "%" after it is modulo.
+fn sql_operand(k: Option<&Tk>) -> bool {
+    match k {
+        None | Some(Tk::Open | Tk::Comma | Tk::Semi | Tk::Client(_) | Tk::Delim(_)) => false,
+        Some(Tk::Op(x)) => x == "]",
+        Some(Tk::Word(w)) => {
+            let l = w.to_lowercase();
+            !is_kw(&l) || SQL_NAMES.contains(&l.as_str()) || matches!(l.as_str(), "go" | "end" | "commit" | "rollback" | "null" | "asc" | "desc")
+        }
+        _ => true,
+    }
+}
+
+/// Whether a line of a SQL Server script is a command for sqlcmd (":setvar A 1", "!!dir"). A line may
+/// also begin with a driver's parameter (:id), so only real commands count, and ":r" or ":out" not
+/// where a value is missing.
+fn sqlcmd_line(line: &str, prev: Option<&Tk>) -> bool {
+    if line.starts_with("!!") {
+        return true;
+    }
+    let Some(l) = line.strip_prefix(':') else { return false };
+    let end = l.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(l.len());
+    let (name, rest) = (l[..end].to_ascii_lowercase(), &l[end..]);
+    let arg = rest.starts_with([' ', '\t']) && !rest.trim().is_empty();
+    let clean = matches!(prev, None | Some(Tk::Semi | Tk::Client(_))) || matches!(prev, Some(Tk::Word(w)) if w.eq_ignore_ascii_case("go"));
+    match name.as_str() {
+        "setvar" | "connect" => arg,
+        "on" => arg && rest.trim_start().to_ascii_lowercase().starts_with("error"),
+        "r" | "out" | "error" | "perftrace" | "xml" => arg && (clean || sql_operand(prev)),
+        "exit" => clean && (rest.trim().is_empty() || rest.starts_with('(')),
+        "reset" | "quit" | "ed" | "list" | "listvar" | "serverlist" | "help" => clean && rest.trim().is_empty(),
+        _ => rest.starts_with("!!") && end == 0,
+    }
+}
 
 /// The length of the PostgreSQL operator at `i`, by its own rule: a run of operator characters that
 /// stops at a comment and ends in + or - only when it holds one of ~!@#%^&|`? (so "=-1" is = and -1,
@@ -203,6 +281,10 @@ fn pg_op_len(src: &[char], i: usize) -> usize {
     let mut j = i;
     while j < src.len() && "+-*/<>=~!@#%^&|`?".contains(src[j]) {
         if starts_at(src, j, "--") || starts_at(src, j, "/*") || (src[j] == '?' && j > i && src[i..j] != ['@']) {
+            break;
+        }
+        // "=@id" and "=%s" of a driver. "<@b" may be PostgreSQL's own: see `sql_at_host`.
+        if j > i && (py_param(src, j).is_some() || (src[j] == '@' && src.get(j + 1).is_some_and(|c| c.is_alphabetic() || *c == '_'))) && PG_BEFORE_PARAM.contains(&s_of(src, i, j).as_str()) {
             break;
         }
         j += 1;
@@ -255,8 +337,20 @@ fn sql_string_goes_on(prev: Option<&Tk>, tk: &STok, d: Dialect) -> bool {
 }
 
 /// The host part of 'user'@'host', and other "@…" written right after a name: no space may come between.
-fn sql_at_host(prev: Option<&Tk>, tk: &STok) -> bool {
-    tk.glued && matches!(&tk.k, Tk::Param(s) if s.starts_with('@')) && matches!(prev, Some(Tk::Lit(_))) || tk.glued && matches!(&tk.k, Tk::Param(s) if s.starts_with('@')) && matches!(prev, Some(Tk::Word(x)) if !is_kw(&x.to_lowercase()))
+/// Nor before the "%s" of "log_%s", nor in "a<@b" and "a<%s", which PostgreSQL reads as operators of its
+/// own and its drivers as < and a parameter.
+fn sql_at_host(prev: Option<&Tk>, tk: &STok, d: Dialect) -> bool {
+    let Tk::Param(s) = &tk.k else { return false };
+    let (at, py) = (s.starts_with('@'), s.starts_with('%'));
+    tk.glued
+        && (at || py)
+        && match prev {
+            Some(Tk::Lit(_)) => true,
+            Some(Tk::Word(x)) => py || !is_kw(&x.to_lowercase()),
+            Some(Tk::Num(_) | Tk::Param(_) | Tk::Close) => py,
+            Some(Tk::Op(x)) => d == Dialect::Postgres && (x == "<" || x == "<<"),
+            _ => false,
+        }
 }
 
 /// Index after the closing `close` of a quoted run that starts at `i`; a doubled `close` is an
@@ -309,8 +403,33 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
             nl = false;
             continue;
         }
+        // The end of the word that goes on at `k`; for sqlcmd, "$(name)" is a part of it.
+        let run = |mut k: usize| {
+            while k < n && !at_delim(k) {
+                match sqlcmd_var(src, k).filter(|_| d == Dialect::SqlServer) {
+                    Some(e) => k = e,
+                    None if word_char(src[k]) => k += 1,
+                    None => break,
+                }
+            }
+            k
+        };
+        let last = || out.iter().rev().map(|t: &STok| &t.k).find(|k| !matches!(k, Tk::LineCom(_) | Tk::BlockCom(_)));
+        // psql's "\;" and mysql's "\G" and "\g" end a statement.
+        if c == '\\' && ((d == Dialect::Postgres && next == Some(';')) || (d == Dialect::MySql && matches!(next, Some('G' | 'g')))) {
+            i += 2;
+            out.push(STok { k: Tk::Delim(s_of(src, st, i)), pos: st, own_line: nl, glued });
+            nl = false;
+            continue;
+        }
+        // Other commands of the client go on to the end of the line. MySQL's \N is NULL.
+        let command = match d {
+            Dialect::Postgres => c == '\\' && (nl || next.is_some_and(|x| x.is_ascii_alphabetic() || matches!(x, '?' | '!'))),
+            Dialect::MySql => c == '\\' && nl && next.is_some_and(|x| (x.is_ascii_alphabetic() && x != 'N') || matches!(x, '.' | '!' | '?')),
+            Dialect::SqlServer => nl && matches!(c, ':' | '!') && sqlcmd_line(&src[i..].iter().take_while(|x| **x != '\n').collect::<String>(), last()),
+        };
         let delimiter = d == Dialect::MySql && nl && s_of(src, i, i + 9).eq_ignore_ascii_case("delimiter") && src.get(i + 9).is_some_and(|x| matches!(x, ' ' | '\t'));
-        if delimiter || (d == Dialect::Postgres && nl && c == '\\') {
+        if delimiter || command {
             while i < n && src[i] != '\n' {
                 i += 1;
             }
@@ -385,6 +504,49 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
             let close = find_from(src, j + 1, &delim).ok_or_else(|| FmtError::at(src, st, tf(format!("Chuỗi {delim} chưa đóng"))))?;
             i = close + delim.chars().count();
             Tk::Lit(s_of(src, st, i))
+        } else if d == Dialect::Postgres && c == ':' && matches!(next, Some('\'' | '"')) && !(i > 0 && src[i - 1] == ':') && {
+            let len = src[i + 2..].iter().take_while(|x| x.is_alphanumeric() || **x == '_').count();
+            len > 0 && src.get(i + 2 + len) == src.get(i + 1)
+        } {
+            // psql's :'name' and :"name".
+            i += 3 + src[i + 2..].iter().take_while(|x| x.is_alphanumeric() || **x == '_').count();
+            Tk::Param(s_of(src, st, i))
+        } else if d == Dialect::MySql && c == '\\' && next == Some('N') {
+            i += 2;
+            Tk::Param(s_of(src, st, i))
+        } else if d == Dialect::SqlServer && (c == '$' || matches!(c, '\u{a2}'..='\u{a5}' | '\u{20a0}'..='\u{20b1}')) {
+            // $action, $(Var), and money: $5, $-5.20, and $ alone, which is 0.
+            let digit = |k: usize| src.get(k).is_some_and(char::is_ascii_digit);
+            let num = i + 1 + usize::from(matches!(next, Some('+' | '-')) && digit(i + 2));
+            if digit(num) || (src.get(num) == Some(&'.') && digit(num + 1)) {
+                i = num;
+                while digit(i) || (src.get(i) == Some(&'.') && src.get(i + 1) != Some(&'.')) {
+                    i += 1;
+                }
+                i = run(i);
+                Tk::Num(s_of(src, st, i))
+            } else {
+                i = if sqlcmd_var(src, i).is_some() { run(i) } else { run(i + 1) };
+                let text = s_of(src, st, i);
+                if text.chars().count() == 1 { Tk::Num(text) } else { Tk::Param(text) }
+            }
+        } else if c == '$' && d == Dialect::MySql {
+            // A name may begin with it.
+            i = run(i + 1);
+            Tk::Word(s_of(src, st, i))
+        } else if c == '$' && next.is_some_and(|x| x.is_alphabetic() || x == '_') {
+            i = run(i + 1);
+            Tk::Param(s_of(src, st, i))
+        } else if let Some(e) = tsql_pseudo(src, i).filter(|_| d == Dialect::SqlServer) {
+            i = e;
+            Tk::Param(s_of(src, st, i))
+        } else if let Some(e) = py_param(src, i) {
+            i = e;
+            Tk::Param(s_of(src, st, i))
+        } else if c == '%' && next.is_some_and(char::is_alphabetic) && !sql_operand(last()) {
+            // "from %s_log": no modulo without a value before it.
+            i = run(i + 1);
+            Tk::Param(s_of(src, st, i))
         } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|x| x.is_ascii_digit()) && !(i > 0 && (word_char(src[i - 1]) || matches!(src[i - 1], '`' | '"' | ']' | '.')))) {
             if c == '0' && matches!(next, Some('x' | 'X')) {
                 i += 2;
@@ -404,34 +566,31 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
                 }
             }
             // MySQL names may begin with a digit (2fa_codes), and 1_000 is a number.
-            while i < n && word_char(src[i]) && !at_delim(i) {
-                i += 1;
-            }
+            i = run(i);
             Tk::Num(s_of(src, st, i))
         } else if c == '@' && d == Dialect::MySql && matches!(next, Some('\'' | '"' | '`')) {
             // @'host' of an account, @`user variable`.
             let q = src[i + 1];
             i = quoted_end(src, i + 1, q, q != '`').ok_or_else(|| FmtError::at(src, st + 1, tf(format!("Chuỗi chưa đóng dấu {q}"))))?;
             Tk::Param(s_of(src, st, i))
+        } else if c == '@' && d == Dialect::Postgres && next.is_some_and(|x| x.is_alphabetic() || x == '_') {
+            // A .NET driver's @name; as PostgreSQL's own "absolute value" it reads the same.
+            i = run(i + 1);
+            Tk::Param(s_of(src, st, i))
         } else if c == '@' && d != Dialect::Postgres && next.is_some_and(|x| x == '@' || x.is_alphanumeric() || x == '_') {
-            i += 1;
-            while i < n && (src[i] == '@' || word_char(src[i])) && !at_delim(i) {
-                i += 1;
+            i = run(i + 1);
+            while src.get(i) == Some(&'@') && !at_delim(i) {
+                i = run(i + 1);
             }
             Tk::Param(s_of(src, st, i))
         } else if c == ':' && next.is_some_and(|x| x.is_alphabetic() || x == '_') && !(i > 0 && (src[i - 1] == ':' || (d == Dialect::MySql && word_char(src[i - 1])))) {
-            i += 1;
-            while i < n && word_char(src[i]) && !at_delim(i) {
-                i += 1;
-            }
+            i = run(i + 1);
             Tk::Param(s_of(src, st, i))
         } else if c == '?' && d != Dialect::Postgres {
             i += 1;
             Tk::Param("?".into())
         } else if c.is_alphabetic() || c == '_' || (c == '#' && d == Dialect::SqlServer) {
-            while i < n && word_char(src[i]) && !at_delim(i) {
-                i += 1;
-            }
+            i = run(i);
             let w = s_of(src, st, i);
             // N'…', E'…', X'…', B'…': a string with a prefix.
             if src.get(i) == Some(&'\'') && w.chars().count() == 1 && "nNeExXbB".contains(w.as_str()) {
@@ -459,7 +618,7 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
                 }
                 _ => {
                     i -= 1;
-                    let op = SQL_OPS.iter().find(|op| starts_at(src, i, op)).map(|s| s.to_string()).unwrap_or_else(|| c.to_string());
+                    let op = SQL_OPS.iter().find(|op| starts_at(src, i, op) && (d == Dialect::Postgres || !PG_ONLY_OPS.contains(op))).map(|s| s.to_string()).unwrap_or_else(|| c.to_string());
                     i += op.chars().count();
                     Tk::Op(op)
                 }
@@ -688,7 +847,7 @@ fn sql_layout(src: &str, o: &SqlOpts, body: Option<bool>) -> Result<String, FmtE
     // The open BEGIN / IF / LOOP / CASE blocks of a procedure; their number is the indentation.
     let mut blocks: Vec<&'static str> = Vec::new();
     let mut prev: Option<Tk> = None;
-    // The output's last line ends in a -- comment: a ";" must not be written into it.
+    // The output's last line ends in a -- comment (or is the client's): a ";" must not be written into it.
     let mut line_com = false;
     let mut i = 0;
     while i < toks.len() {
@@ -713,11 +872,12 @@ fn sql_layout(src: &str, o: &SqlOpts, body: Option<bool>) -> Result<String, FmtE
                     }
                 }
                 w.out.push_str(c);
-                w.out.push_str(if c.starts_with('\\') && !c.ends_with("\\.") { "\n" } else { "\n\n" });
+                w.out.push_str(if c.starts_with(['\\', ':', '!']) && !c.ends_with("\\.") { "\n" } else { "\n\n" });
                 w.space = false;
                 stmt.clear();
                 st[0] = Level::new(PKind::Block, 0, 0, "", 0);
-                line_com = false;
+                // Nor may a ";" be written into the client's line.
+                line_com = true;
                 prev = Some(Tk::Semi);
                 i += 1;
                 continue;
@@ -1166,9 +1326,13 @@ fn sql_layout(src: &str, o: &SqlOpts, body: Option<bool>) -> Result<String, FmtE
                     let c = w.cur;
                     w.nl(c);
                 }
+                if !tk.glued && matches!(&prev, Some(Tk::Op(x)) if x == "-" || x == "+") && (s.starts_with('%') || (o.dialect == Dialect::Postgres && s.starts_with('@'))) {
+                    // "- %s" with -5 in it would be "--5"; "-@x" is another operator.
+                    w.space = true;
+                }
                 match pg_body(&toks, i, &stmt, o).filter(|_| body.is_none() && st.len() == 1) {
                     Some(b) => w.put(&b, true),
-                    None => w.put(s, !sql_at_host(prev.as_ref(), tk)),
+                    None => w.put(s, !sql_at_host(prev.as_ref(), tk, o.dialect)),
                 }
                 i += 1;
             }
@@ -1981,8 +2145,9 @@ fn xml_min(nodes: &[XN], out: &mut String) {
                 }
                 out.push_str(&open_tag(e));
                 out.push('>');
-                // Text between elements ("a <b>b</b> c") keeps its spaces; text alone is trimmed.
-                let mixed = e.kids.iter().any(|k| matches!(k, XN::El(_))) || matches!(e.kids.as_slice(), [XN::Text(x)] if is_blank(x)) || e.attrs.iter().any(|a| a.starts_with("xml:space="));
+                // Text beside anything else ("a <b>b</b> c", "a <!-- b --> c") keeps its spaces; text alone
+                // is trimmed.
+                let mixed = e.kids.iter().any(|k| !matches!(k, XN::Text(_))) || matches!(e.kids.as_slice(), [XN::Text(x)] if is_blank(x)) || e.attrs.iter().any(|a| a.starts_with("xml:space="));
                 if mixed && xml_text(e) {
                     verbatim(&e.kids, out);
                 } else {
@@ -2028,9 +2193,9 @@ fn html_min(nodes: &[XN], edges: bool, out: &mut String) {
                 }
                 out.push_str(c);
             }
-            // Comments go, except IE conditional comments.
+            // Comments go, except IE conditional comments and the end of a "not IE" block, <!--<![endif]-->.
             XN::Comment(x) => {
-                if x.starts_with("<!--[if") {
+                if x.starts_with("<!--[if") || x.to_ascii_lowercase().contains("<![endif]") {
                     out.push_str(x);
                 }
             }
@@ -2774,38 +2939,81 @@ fn insignificant(text: &str) -> bool {
     tt.is_empty() || tt.starts_with('#')
 }
 
+/// Reads YAML char by char and knows where a quote opens a string: only where a key or a value
+/// begins. Inside a plain value ("Rock 'n roll") it is a character like any other.
+#[derive(Clone)]
+struct YScan {
+    q: Option<char>,
+    /// The next char belongs to this one: \" and ''.
+    skip: bool,
+    /// How many [ ] and { } are open.
+    flow: usize,
+    /// A key or a value may begin here.
+    start: bool,
+    /// In a tag or an anchor.
+    prop: bool,
+}
+
+impl YScan {
+    fn new(start: bool) -> Self {
+        YScan { q: None, skip: false, flow: 0, start, prop: false }
+    }
+
+    fn step(&mut self, c: char, next: Option<char>) {
+        if std::mem::take(&mut self.skip) {
+            return;
+        }
+        if let Some(q) = self.q {
+            if (q == '"' && c == '\\') || (q == '\'' && c == q && next == Some(q)) {
+                self.skip = true;
+            } else if c == q {
+                self.q = None;
+            }
+            return;
+        }
+        if self.prop && !(c.is_whitespace() || (self.flow > 0 && ",[]{}".contains(c))) {
+            return;
+        }
+        self.prop = false;
+        let end = next.is_none_or(char::is_whitespace);
+        match c {
+            _ if c.is_whitespace() => {}
+            '"' | '\'' if self.start => {
+                self.q = Some(c);
+                self.start = false;
+            }
+            '!' | '&' if self.start => self.prop = true,
+            '[' | '{' if self.start || self.flow > 0 => {
+                self.flow += 1;
+                self.start = true;
+            }
+            ']' | '}' if self.flow > 0 => {
+                self.flow -= 1;
+                self.start = false;
+            }
+            ',' if self.flow > 0 => self.start = true,
+            ':' if self.flow > 0 || end => self.start = true,
+            '-' | '?' if self.start && self.flow == 0 && end => {}
+            _ => self.start = false,
+        }
+    }
+}
+
 /// The text without a trailing "# comment" (a # at the start or after whitespace, outside quotes).
 fn strip_comment(s: &str) -> &str {
-    let mut q: Option<char> = None;
+    strip_from(YScan::new(true), s)
+}
+
+/// `strip_comment` of a line that goes on where `y` stands.
+fn strip_from(mut y: YScan, s: &str) -> &str {
+    y.skip = false;
     let mut prev = ' ';
     let mut it = s.char_indices().peekable();
     while let Some((k, c)) = it.next() {
-        match q {
-            Some('"') => {
-                if c == '\\' {
-                    it.next();
-                } else if c == '"' {
-                    q = None;
-                }
-            }
-            Some(_) => {
-                if c == '\'' {
-                    if it.peek().map(|x| x.1) == Some('\'') {
-                        it.next();
-                    } else {
-                        q = None;
-                    }
-                }
-            }
-            None => {
-                if c == '#' && (k == 0 || prev.is_whitespace()) {
-                    return &s[..k];
-                }
-                if (c == '"' || c == '\'') && (k == 0 || prev.is_whitespace() || "[{,:-".contains(prev)) {
-                    q = Some(c);
-                }
-            }
+        if c == '#' && y.q.is_none() && prev.is_whitespace() {
+            return &s[..k];
         }
+        y.step(c, it.peek().map(|x| x.1));
         prev = c;
     }
     s
@@ -3123,7 +3331,7 @@ impl Yp {
                     k += 1;
                     continue;
                 }
-                let part = strip_comment(tt).trim_end();
+                let part = strip_from(YScan::new(false), tt).trim_end();
                 if l.ind < lo || l.text.starts_with('\t') || part.is_empty() || map_colon(part).is_some() {
                     break;
                 }
@@ -3144,39 +3352,21 @@ impl Yp {
     /// ends on this one, or nowhere.
     fn join_lines(&mut self, rest: &str, lo: usize, parts: &mut Vec<(usize, usize, usize)>) -> Option<String> {
         let quoted = rest.starts_with(['"', '\'']);
-        let (mut depth, mut q, mut esc) = (0usize, None::<char>, false);
+        let mut y = YScan::new(true);
         // Reads on; true once the value is complete.
-        let mut scan = |s: &str| -> (bool, Option<char>) {
-            let mut prev = ' ';
-            for c in s.chars() {
-                match q {
-                    Some('"') if esc => esc = false,
-                    Some('"') if c == '\\' => esc = true,
-                    // '' inside '…' closes and opens again: the same in the end.
-                    Some(x) if c == x => {
-                        q = None;
-                        if quoted && x == '"' {
-                            return (true, q);
-                        }
-                    }
-                    Some(_) => {}
-                    None if quoted && prev == '\'' && c != '\'' => return (true, q),
-                    None if (c == '"' || c == '\'') && (quoted || prev.is_whitespace() || "[{,:'".contains(prev)) => q = Some(c),
-                    None if c == '[' || c == '{' => depth += 1,
-                    None if c == ']' || c == '}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            return (true, q);
-                        }
-                    }
-                    None => {}
+        let scan = |y: &mut YScan, s: &str| -> bool {
+            y.skip = false;
+            let mut it = s.chars().peekable();
+            while let Some(c) = it.next() {
+                let (q, flow) = (y.q, y.flow);
+                y.step(c, it.peek().copied());
+                if y.q.is_none() && if quoted { q.is_some() } else { flow > 0 && y.flow == 0 } {
+                    return true;
                 }
-                prev = c;
             }
-            esc = false;
-            (quoted && q.is_none(), q)
+            false
         };
-        if scan(rest).0 {
+        if scan(&mut y, rest) {
             return None;
         }
         let mut text = rest.to_string();
@@ -3193,7 +3383,7 @@ impl Yp {
             }
             if !quoted {
                 // A closing bracket often stands under its key; a new entry there means it is missing.
-                let part = strip_comment(tt).trim_end();
+                let part = strip_from(y.clone(), tt).trim_end();
                 if l.ind < lo && (is_dash(part) || map_colon(part).is_some()) {
                     return None;
                 }
@@ -3206,14 +3396,13 @@ impl Yp {
                 parts.push((n, l.no, l.ind + 1));
                 text.push_str(part);
                 n += part.chars().count();
-                match scan(part) {
-                    (true, _) => {
-                        self.i = k;
-                        return Some(text);
-                    }
-                    // A string over several lines inside brackets is left to the error message.
-                    (_, Some(_)) => return None,
-                    _ => {}
+                if scan(&mut y, part) {
+                    self.i = k;
+                    return Some(text);
+                }
+                // A string over several lines inside brackets is left to the error message.
+                if y.q.is_some() {
+                    return None;
                 }
             } else {
                 let odd = rest.starts_with('"') && text.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
@@ -3228,7 +3417,7 @@ impl Yp {
                 parts.push((n, l.no, l.ind + 1 + l.text.chars().take_while(|c| c.is_whitespace()).count()));
                 text.push_str(tt);
                 n += tt.chars().count();
-                if scan(tt).0 {
+                if scan(&mut y, tt) {
                     self.i = k;
                     return Some(strip_comment(&text).trim_end().to_string());
                 }
@@ -3624,6 +3813,7 @@ impl Yp {
             Some('{') => {
                 *k += 1;
                 let mut m: Vec<(String, J)> = Vec::new();
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                 let mut merge: Option<(usize, J, usize)> = None;
                 let done = |mut m: Vec<(String, J)>, merge: Option<(usize, J, usize)>| {
                     if let Some((at, v, k)) = merge {
@@ -3659,7 +3849,7 @@ impl Yp {
                     } else {
                         J::Null
                     };
-                    if m.iter().any(|(x, _)| *x == key) {
+                    if !seen.insert(key.clone()) {
                         return Err(self.err(no, col + kcol, tf(format!("Khóa trùng: {key}"))));
                     }
                     if self.full && key == "<<" && s[kcol] == '<' {
@@ -3684,9 +3874,19 @@ impl Yp {
     }
 
     fn flow_scalar(&self, s: &[char], k: &mut usize, no: usize, col: usize, key: bool) -> Result<J, FmtError> {
-        let rest: String = s[*k..].iter().collect();
-        if rest.starts_with('"') || rest.starts_with('\'') {
-            let (v, end) = if rest.starts_with('"') { yaml_dq(&rest) } else { yaml_sq(&rest) }.map_err(|m| self.err(no, col + *k, m))?;
+        if let Some(q) = s.get(*k).copied().filter(|c| matches!(c, '"' | '\'')) {
+            // Only up to its end: copying all that follows for each value took quadratic time.
+            let mut y = YScan::new(true);
+            let mut e = *k;
+            while e < s.len() {
+                y.step(s[e], s.get(e + 1).copied());
+                e += 1;
+                if y.q.is_none() {
+                    break;
+                }
+            }
+            let rest = s_of(s, *k, e);
+            let (v, end) = if q == '"' { yaml_dq(&rest) } else { yaml_sq(&rest) }.map_err(|m| self.err(no, col + *k, m))?;
             *k += rest[..end].chars().count();
             return Ok(J::Str(v));
         }
@@ -3800,7 +4000,8 @@ fn yaml_lines(src: &str) -> (Vec<YLine>, Vec<usize>) {
     let mut starts = Vec::new();
     let mut ls = Vec::new();
     let mut off = bom;
-    for (k, raw) in src.split('\n').enumerate() {
+    // What follows the last line break is no line of its own.
+    for (k, raw) in src.strip_suffix('\n').unwrap_or(src).split('\n').enumerate() {
         starts.push(off);
         off += raw.chars().count() + 1;
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
@@ -4055,9 +4256,31 @@ fn key_path(k: &str) -> Vec<String> {
     vec![k.to_string()]
 }
 
+/// A repeated key becomes a list.
+fn qs_repeat(slot: &mut J, val: J) {
+    match slot {
+        J::Arr(a) => a.push(val),
+        _ => {
+            let old = std::mem::replace(slot, J::Null);
+            *slot = J::Arr(vec![old, val]);
+        }
+    }
+}
+
 fn qs_insert(node: &mut J, path: &[String], val: J) {
     let (seg, rest) = (&path[0], &path[1..]);
-    let index = seg.is_empty() || (seg.len() < 7 && seg.chars().all(|c| c.is_ascii_digit()) && matches!(node, J::Arr(_) | J::Null));
+    if matches!(node, J::Str(_)) {
+        // "a=1&a[]=2": the first value stays, as the first of a list.
+        *node = J::Arr(vec![std::mem::replace(node, J::Null)]);
+    }
+    // A number counts as a place in a list only when it is there or the next one; else ("a[5]=x",
+    // "a[1]=x&a[0]=y") the numbers are the keys of an object, so that nothing moves.
+    let len = match node {
+        J::Arr(items) => Some(items.len()),
+        J::Null => Some(0),
+        _ => None,
+    };
+    let index = seg.is_empty() || len.is_some_and(|len| seg.parse::<usize>().is_ok_and(|n| n <= len && n.to_string() == *seg));
     if index {
         if matches!(node, J::Null) {
             *node = J::Arr(Vec::new());
@@ -4066,7 +4289,8 @@ fn qs_insert(node: &mut J, path: &[String], val: J) {
             let idx = if seg.is_empty() { None } else { seg.parse::<usize>().ok() };
             if rest.is_empty() {
                 match idx {
-                    Some(n) if n < items.len() => items[n] = val,
+                    // Given twice: both, as for a name.
+                    Some(n) if n < items.len() => qs_repeat(&mut items[n], val),
                     _ => items.push(val),
                 }
             } else {
@@ -4103,17 +4327,7 @@ fn qs_insert(node: &mut J, path: &[String], val: J) {
     if rest.is_empty() {
         match pos {
             None => m.push((seg.clone(), val)),
-            Some(p) => {
-                // A repeated key becomes a list.
-                let slot = &mut m[p].1;
-                match slot {
-                    J::Arr(a) => a.push(val),
-                    _ => {
-                        let old = std::mem::replace(slot, J::Null);
-                        *slot = J::Arr(vec![old, val]);
-                    }
-                }
-            }
+            Some(p) => qs_repeat(&mut m[p].1, val),
         }
     } else {
         let p = match pos {
@@ -4202,16 +4416,24 @@ pub fn qs_parse(src: &str) -> Result<J, FmtError> {
     let lead = src.chars().take_while(|c| c.is_whitespace()).count();
     let mut start = lead;
     let mut end = chars.len();
+    // "url=https://x.vn/a&id=5" holds a URL but is none: that begins with its scheme.
+    let scheme = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c));
+    let mut form = false;
     if trimmed.starts_with('?') {
         start = lead + 1;
-    } else if trimmed.contains("://") || trimmed.starts_with('/') {
+    } else if trimmed.starts_with('/') || trimmed.split_once("://").is_some_and(|(s, _)| scheme(s)) {
         start = match (lead..chars.len()).find(|&k| chars[k] == '?') {
             Some(q) => q + 1,
             None => chars.len(),
         };
+    } else {
+        form = true;
     }
+    // A "#" ends a URL. In other text it does so only in the last value, and not as "color=#fff".
     if let Some(h) = (start..chars.len()).find(|&k| chars[k] == '#') {
-        end = h;
+        if !form || (h > start && chars[h - 1] != '=' && !src.trim_end().chars().skip(h).any(|c| matches!(c, '&' | '\n' | '\r'))) {
+            end = h;
+        }
     }
     let mut root = J::Obj(Vec::new());
     let mut a = start;
@@ -4421,7 +4643,7 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 || (matches!(tk.k, Tk::Open) && matches!(p, Tk::Word(_) | Tk::Lit(_)))
                 || cast(p)
                 || cast(&tk.k)
-                || sql_at_host(prev, tk)
+                || sql_at_host(prev, tk, o.dialect)
                 // Array brackets: a[1], ARRAY['x'].
                 || matches!(p, Tk::Op(s) if s == "[")
                 || matches!(&tk.k, Tk::Op(s) if s == "]")
@@ -7797,5 +8019,122 @@ a: 1"), Some("YAML → JSON"));
         assert_eq!(sql(&out), out);
         // Alone on its line it stays alone.
         assert_eq!(sql("select\n/* c */\na"), "SELECT\n  /* c */\n  a\n");
+    }
+
+    #[test]
+    fn sql_variables_and_parameters_stay_whole() {
+        use Dialect::{MySql, Postgres, SqlServer};
+        let o = |d| SqlOpts { dialect: d, case: KwCase::Upper, indent: Indent::Two, one_col: false };
+        let f = |s: &str, d| {
+            let out = format_sql(s, &o(d)).unwrap();
+            assert_eq!(format_sql(&out, &o(d)).unwrap(), out, "{s}");
+            out
+        };
+        let m = |s: &str, d| sql_minify(s, &o(d)).unwrap();
+        // "<@" is an operator of PostgreSQL only.
+        assert_eq!(f("while @i<@n set @i += 1", SqlServer), "WHILE @i < @n SET @i += 1\n");
+        assert_eq!(m("select * from t where a<@b", MySql), "SELECT * FROM t WHERE a < @b\n");
+        assert_eq!(f("select a<@b, c <@ d, e @> f, g<%s", Postgres), "SELECT a <@b, c <@ d, e @> f, g <%s\n");
+        assert_eq!(m("select a<@b, c <@ d", Postgres), "SELECT a <@b,c <@ d\n");
+        // SQL Server's $ names, money and sqlcmd variables.
+        assert_eq!(f("select $action, $identity, $partition.f(x), $5, $-1.50, -$5, 2*$, \u{a3}3 from $(Db).dbo.t_$(Env)", SqlServer), "SELECT $action, $identity, $partition.f(x), $5, $-1.50, -$5, 2 * $, \u{a3}3\nFROM $(Db).dbo.t_$(Env)\n");
+        assert_eq!(m("select $ - 5, $rowguid from [a]", SqlServer), "SELECT $ - 5,$rowguid FROM [a]\n");
+        assert_eq!(f("select %%physloc%%, $x", SqlServer), "SELECT %%physloc%%, $x\n");
+        assert_eq!(f("select $x, $1, \\N from $t", MySql), "SELECT $x, $1, \\N\nFROM $t\n");
+        // Drivers.
+        for d in [MySql, Postgres, SqlServer] {
+            assert_eq!(f("select a from log_%s where id=%s and b=%(b-1)s or c in (%s,%s) limit %s", d), "SELECT a\nFROM log_%s\nWHERE id = %s\n  AND b = %(b-1)s\n  OR c IN (%s, %s)\nLIMIT %s\n");
+            assert_eq!(f("select a%s, a % s, a%%2, - %s, -%s, a%b from %s_log", d), "SELECT a%s, a % s, a %% 2, - %s, -%s, a % b\nFROM %s_log\n");
+        }
+        assert_eq!(f("select a from t where id=@id and x->>@k = @v and - @y > 1", Postgres), "SELECT a\nFROM t\nWHERE id = @id\n  AND x ->> @k = @v\n  AND - @y > 1\n");
+        assert_eq!(f("select t.x where a = :'v' and :\"c\"=1 and b::\"T\" = c[1:2]", Postgres), "SELECT t.x\nWHERE a = :'v'\n  AND :\"c\" = 1\n  AND b::\"T\" = c[1:2]\n");
+    }
+
+    #[test]
+    fn sql_client_commands_keep_their_lines() {
+        use Dialect::{MySql, Postgres, SqlServer};
+        let o = |d| SqlOpts { dialect: d, case: KwCase::Upper, indent: Indent::Two, one_col: false };
+        let f = |s: &str, d| {
+            let out = format_sql(s, &o(d)).unwrap();
+            assert_eq!(format_sql(&out, &o(d)).unwrap(), out, "{s}");
+            out
+        };
+        assert_eq!(f("select 1 as a \\gset p_\nselect 2\\; select 3;", Postgres), "SELECT 1 AS a\n\\gset p_\nSELECT 2 \\;\n\nSELECT 3;\n");
+        assert_eq!(f("select * from t\\G\nselect 2\\g", MySql), "SELECT *\nFROM t \\G\n\nSELECT 2 \\g\n");
+        assert_eq!(sql_minify("select * from t\\G\nselect 2", &o(MySql)).unwrap(), "SELECT * FROM t \\G\nSELECT 2\n");
+        assert_eq!(f(":setvar A \"1\"\n:setvar B \"2\"\ngo\n:on error exit\nselect 1\n:r .\\b.sql\n", SqlServer), ":setvar A \"1\"\n:setvar B \"2\"\nGO\n\n:on error exit\nSELECT 1\n:r .\\b.sql\n");
+        // A parameter at the start of a line is none.
+        assert_eq!(f("select\n:id,\n:list\nfrom t where a =\n:r and b = 1", SqlServer), "SELECT :id, :list\nFROM t\nWHERE a = :r\n  AND b = 1\n");
+    }
+
+    #[test]
+    fn sql_driver_soups_keep_every_token() {
+        let atoms = [
+            "select ", "from ", "where ", "a", " b ", "1", "'s'", "@v", "@v", "%s", "%(n)s", "%", "%%", "$", "$a", "$(b)", "$5", ":p", ":'v'", "\\G", "\\g x\n", "\\;", "\n:r x\n", "(", ")", ",", ";", "=", "-", "+", "*", "<", ">", "<<", "@",
+            "/* d */", "-- c\n", "\n", " ", " ",
+        ];
+        let kinds = |src: &str, d: Dialect| -> Vec<Tk> {
+            let chars: Vec<char> = src.chars().collect();
+            sql_tokens(&chars, d).unwrap().into_iter().map(|t| if let Tk::Word(w) = t.k { Tk::Word(w.to_lowercase()) } else { t.k }).collect()
+        };
+        soups(&atoms, 6000, 16, |src| {
+            for d in [Dialect::MySql, Dialect::Postgres, Dialect::SqlServer] {
+                let Ok(out) = sql_d(src, d) else { continue };
+                assert_eq!(kinds(&out, d), kinds(src, d), "{d:?} {src:?}\n{out}");
+            }
+        });
+    }
+
+    #[test]
+    fn query_values_are_never_lost() {
+        let j = |s: &str| to_json_min(&qs_parse(s).unwrap()).trim_end().to_string();
+        assert_eq!(j("a[1]=x&a[0]=y"), r#"{"a":{"1":"x","0":"y"}}"#);
+        assert_eq!(j("items[5][id]=1&items[5][qty]=2"), r#"{"items":{"5":{"id":"1","qty":"2"}}}"#);
+        assert_eq!(j("a[0]=x&a[1]=y&a[7]=z"), r#"{"a":{"0":"x","1":"y","7":"z"}}"#);
+        assert_eq!(j("a[0]=x&a[0]=y&b=1&b[]=2&c=1&c[k]=2"), r#"{"a":[["x","y"]],"b":["1","2"],"c":{"0":"1","k":"2"}}"#);
+        // A value that holds a URL.
+        assert_eq!(j("url=https://x.vn/a&id=5"), r#"{"url":"https://x.vn/a","id":"5"}"#);
+        assert_eq!(j("next=https://x.vn/p?a=1&id=5"), r#"{"next":"https://x.vn/p?a=1","id":"5"}"#);
+        assert_eq!(j("url=https://x.vn/#top&id=5"), r##"{"url":"https://x.vn/#top","id":"5"}"##);
+        assert_eq!(j("color=#fff"), r##"{"color":"#fff"}"##);
+        assert_eq!(j("a=1&b=2#frag"), r#"{"a":"1","b":"2"}"#);
+        assert_eq!(j("https://x.vn/p?u=http://y&id=5#f"), r#"{"u":"http://y","id":"5"}"#);
+        assert_eq!(j("https://x.vn/p"), "{}");
+    }
+
+    #[test]
+    fn yaml_quotes_open_only_where_a_value_begins() {
+        let j = |s: &str| parse_yaml_stream(s).map(|v| to_json_min(&v).trim_end().to_string()).unwrap();
+        assert_eq!(j("title: Rock 'n roll  # old name\nera: the '90s # todo\n"), r#"{"title":"Rock 'n roll","era":"the '90s"}"#);
+        assert_eq!(j("- 'a # b' # c\n- - \"x # \\\" # y\" # z\n- k: 'it''s # q' # r\n- !!str 'a # b' # c\n- &n 'd # e' # f\n"), r##"["a # b",["x # \" # y"],{"k":"it's # q"},"a # b","d # e"]"##);
+        assert_eq!(j("a: [it 'n, 'x # y', {\"k\":'v # w'}] # c\nb: [Rock 'n roll, # c\n  'x # y', # it's\n  \"z\"\n] # d\n"), r##"{"a":["it 'n","x # y",{"k":"v # w"}],"b":["Rock 'n roll","x # y","z"]}"##);
+        assert_eq!(j("a: one\n  'two # c\nb: 'p''\n  q' # c\n"), r#"{"a":"one 'two","b":"p' q"}"#);
+        // The line break that ends the file is not a line.
+        assert_eq!(j("a: |+\n  x\n"), r#"{"a":"x\n"}"#);
+        assert_eq!(j("a: >+\n  x\n\n"), r#"{"a":"x\n\n"}"#);
+        assert_eq!(j("a: |+\n  x\n\nb: 1"), r#"{"a":"x\n\n","b":1}"#);
+    }
+
+    #[test]
+    fn yaml_long_flow_values_are_read_in_one_pass() {
+        let n = 60_000;
+        let src = format!("{{{}}}\n", (0..n).map(|k| format!("\"k{k}\": 'v, {k}'")).collect::<Vec<_>>().join(", "));
+        let start = std::time::Instant::now();
+        let J::Obj(m) = parse_yaml_stream(&src).unwrap() else { panic!() };
+        assert_eq!((m.len(), &m[n - 1].1), (n, &J::Str(format!("v, {}", n - 1))));
+        assert!(start.elapsed().as_secs() < 10);
+        assert_eq!(parse_yaml_stream("{a: 1, b: 2, a: 3}").unwrap_err().col, 14);
+        assert!(parse_yaml_stream("{a: 'x}").is_err());
+    }
+
+    #[test]
+    fn markup_minify_keeps_words_apart_and_conditional_ends() {
+        let x = |s: &str| markup_minify(s, false).unwrap();
+        assert_eq!(x("<p>Fish <!-- c -->and chips</p>"), "<p>Fish <!-- c -->and chips</p>");
+        assert_eq!(x("<m>Hello <![CDATA[<b>]]> you</m>"), "<m>Hello <![CDATA[<b>]]> you</m>");
+        assert_eq!(x("<a>\n  <!-- c -->\n</a>"), "<a></a>");
+        let s = "<!--[if !mso]><!--><p>a</p><!--<![endif]--><p>b</p>";
+        assert_eq!(markup_minify(s, true).unwrap(), s);
+        assert_eq!(markup_minify("<p>a</p><!-- c --><p>b</p>", true).unwrap(), "<p>a</p><p>b</p>");
     }
 }
