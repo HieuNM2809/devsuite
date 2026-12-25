@@ -8631,6 +8631,19 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bật cờ {}", "Turn on flag {}"),
             ("Chưa có kết quả", "No result yet"),
             ("Lưu cả cờ, chuỗi thay thế, ca kiểm thử và văn bản thử (20 KB đầu); trùng tên thì ghi đè.", "Saves flags, replacement, tests and the test text (first 20 KB); a same name overwrites."),
+            ("Từ CREATE TABLE, JSON, CSV…", "From CREATE TABLE, JSON, CSV…"),
+            ("Tạo cột từ bảng có sẵn", "Create columns from an existing table"),
+            ("Dán câu lệnh CREATE TABLE, một đối tượng JSON hoặc dòng tiêu đề CSV. Kiểu dữ liệu được đoán theo tên và kiểu của cột.", "Paste a CREATE TABLE statement, a JSON object or a CSV header line. Data types are guessed from each column's name and type."),
+            ("Thay các cột", "Replace columns"),
+            ("Thêm vào cuối", "Add to the end"),
+            ("Đã tạo {} cột", "Created {} columns"),
+            ("Không tìm thấy cột nào trong đoạn này", "No columns found in this text"),
+            ("Đã có bộ cột tên này; các cột hiện tại sẽ thay nó", "A column set with this name exists; the current columns will replace it"),
+            ("{} cột cần sửa", "{} columns to fix"),
+            ("Bấm vào một cột để tới chỗ cần sửa.", "Click a column to go to what needs fixing."),
+            ("và {} cột khác", "and {} more columns"),
+            ("Tới cột lỗi", "Go to column"),
+            ("Đang hiện {} / {} dòng văn bản. Sao chép hoặc Lưu tệp để lấy đủ.", "Showing {} / {} lines of text. Copy or Save to file to get all."),
         ])
     })
 }
