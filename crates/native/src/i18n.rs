@@ -9060,6 +9060,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đang đổi trạng thái đồng bộ…", "Changing the sync state…"),
             ("Đang đổi trạng thái đồng bộ: chờ xong lần trước đã.", "Still changing the sync state: wait for the last change to finish."),
             ("Không đổi được trạng thái đồng bộ.", "Could not change the sync state."),
+            ("HẰNG NGÀY", "EVERYDAY"),
         ])
     })
 }
