@@ -8609,6 +8609,15 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dòng {line}, cột {col}: thiếu nút đứng trước mũi tên {found}", "Line {line}, column {col}: missing node before the arrow {found}"),
             ("Dòng {line}, cột {col}: chỉ thị init không đọc được ({reason})", "Line {line}, column {col}: cannot read the init directive ({reason})"),
             ("Dòng {}: mũi tên thiếu nút ở một đầu: {frag}", "Line {}: the arrow lacks a node at one end: {frag}"),
+            ("Từ luôn giữ nguyên", "Words kept as typed"),
+            ("Từ tiếng Anh trùng cách gõ một âm tiếng Việt (test → tét) được trả lại đúng phím đã gõ khi hết từ. Chữ hoa hay thường đều được.", "English words whose keys spell a Vietnamese syllable (test → tét) go back to the keys typed when the word ends. Upper or lower case."),
+            ("Chưa có từ nào.", "No words yet."),
+            ("Thêm từ", "Add words"),
+            ("Gõ một hay nhiều từ chưa có trong danh sách, không dấu, cách nhau bằng dấu cách hoặc dấu phẩy.", "Type one or more words not in the list yet, without marks, separated by spaces or commas."),
+            ("Thêm từ lập trình hay gặp", "Add common code words"),
+            ("Bỏ các từ lập trình", "Remove the code words"),
+            ("Thêm ứng dụng", "Add app"),
+            ("Thêm từ tắt", "Add abbreviation"),
         ])
     })
 }
