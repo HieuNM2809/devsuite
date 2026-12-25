@@ -8644,6 +8644,19 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("và {} cột khác", "and {} more columns"),
             ("Tới cột lỗi", "Go to column"),
             ("Đang hiện {} / {} dòng văn bản. Sao chép hoặc Lưu tệp để lấy đủ.", "Showing {} / {} lines of text. Copy or Save to file to get all."),
+            ("Thêm / ghi chú", "Extra / comment"),
+            ("Khoá ngoại của dòng này là NULL: không trỏ tới dòng nào", "This row's foreign key is NULL: it points to no row"),
+            ("Không có dòng nào", "No rows"),
+            ("Mở bảng được khoá ngoại trỏ tới, lọc đúng dòng đó", "Open the table the foreign key points to, filtered to that row"),
+            ("Mở dòng trong bảng {}", "Open the row in table {}"),
+            ("Không dán được: các dòng này không sửa được (bảng không có khoá chính, hoặc dòng đang chờ xoá)", "Cannot paste: these rows cannot be edited (the table has no primary key, or the row is marked for deletion)"),
+            ("Đã dán vào {n} ô, thêm {added} dòng; bấm Lưu để ghi vào bảng", "Pasted into {n} cells, added {added} rows; press Save to write them to the table"),
+            ("Đã dán vào {n} ô; bấm Lưu để ghi vào bảng", "Pasted into {n} cells; press Save to write them to the table"),
+            ("Đặt NULL cho {n} ô đã chọn", "Set NULL on {n} selected cells"),
+            ("Đặt chuỗi rỗng", "Set empty string"),
+            ("Đặt chuỗi rỗng cho {n} ô đã chọn", "Set empty string on {n} selected cells"),
+            ("Trong bảng: mở dòng mà khoá ngoại trỏ tới", "In a table: open the row the foreign key points to"),
+            ("Trong bảng: dán ô từ Excel vào vùng đang chọn", "In a table: paste cells from Excel at the selection"),
         ])
     })
 }
