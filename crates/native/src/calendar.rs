@@ -15,12 +15,14 @@
 //! Ctrl+0 zoom the page, from either side, and the zoom is remembered.
 //!
 //! The header also shows today with its Vietnamese lunar date; clicking it opens a month with the
-//! lunar days (computed here, no data needed), whose days open in Google Calendar. It marks days
+//! lunar days (computed here, no data needed): a click shows a day, a second one opens it in Google
+//! Calendar. It marks days
 //! off, lunar festivals, mùng 1 and rằm (with a legend), shows each day's Can Chi in its tooltip,
 //! moves by keyboard (L opens it; arrows, PgUp/PgDn, Home, Enter) and has a solar ↔ lunar
 //! converter. Under the grid the selected day (else today) is shown as an almanac prints it, with
-//! its week, how far it is from today, its solar term (tiết khí) and auspicious hours (giờ hoàng đạo), and the next holidays count
-//! down. A day there, or a yearly lunar date (giỗ) in each of the next years, can be started as an
+//! its week, how far it is from today, its solar term (tiết khí), whether it is a good day (hoàng
+//! đạo) and its auspicious hours, and the next holidays count down (beside the month where the
+//! window has room). A day there, or a yearly lunar date (giỗ) in each of the next years, can be started as an
 //! all-day event. Yearly lunar dates can be saved by name (kept in native-calendar.json): they are
 //! marked in the month, counted down with the holidays, and exported for ten years as an .ics file
 //! to import into Google Calendar; one due within three days puts a dot on the header button. The
@@ -555,6 +557,42 @@ fn gio_hoang_dao(jdn: i64) -> Vec<(&'static str, u32, u32)> {
     HD[chi % 6].bytes().enumerate().filter(|(_, b)| *b == b'1').map(|(i, _)| (CHI[i], (2 * i as u32 + 23) % 24, 2 * i as u32 + 1)).collect()
 }
 
+/// The twelve stars that take the days of a lunar month in turn, and whether each makes the day
+/// auspicious (hoàng đạo).
+const DAY_STARS: [(&str, bool); 12] = [
+    ("Thanh Long", true), ("Minh Đường", true), ("Thiên Hình", false), ("Chu Tước", false), ("Kim Quỹ", true), ("Kim Đường", true), ("Bạch Hổ", false), ("Ngọc Đường", true), ("Thiên Lao", false), ("Nguyên Vũ", false), ("Tư Mệnh", true), ("Câu Trận", false),
+];
+
+/// The star of day `jdn` in lunar `month`: Thanh Long falls on the Tý days of months 1 and 7, the
+/// Dần days of months 2 and 8, and so on by two branches a month.
+fn day_star(jdn: i64, month: u32) -> (&'static str, bool) {
+    DAY_STARS[((jdn + 1) - 2 * (month as i64 - 1)).rem_euclid(12) as usize]
+}
+
+/// "Ngày hoàng đạo (Thanh Long)".
+fn day_star_text(jdn: i64, month: u32) -> String {
+    let (star, good) = day_star(jdn, month);
+    if good { crate::i18n::tf(format!("Ngày hoàng đạo ({star})")) } else { crate::i18n::tf(format!("Ngày hắc đạo ({star})")) }
+}
+
+/// A lunar month as the grids print it: "6", or "6N" for the leap (nhuận) repeat.
+fn month_mark(l: Lunar) -> String {
+    if l.leap { format!("{}N", l.month) } else { l.month.to_string() }
+}
+
+/// The lunar months a solar month spans: "5–6", "6–6N", or "6".
+fn months_span(y: i32, m: u32) -> String {
+    let (a, b) = (month_mark(solar_to_lunar(1, m, y)), month_mark(solar_to_lunar(days_in_month(y, m), m, y)));
+    if a == b { a } else { format!("{a}–{b}") }
+}
+
+/// Replaces `old` (when it is still there) by `new`, kept in order.
+fn replace_yearly(v: &mut Vec<Yearly>, old: &Yearly, new: Yearly) {
+    v.retain(|y| y != old);
+    v.push(new);
+    sort_yearly(v);
+}
+
 /// "Tý (23–1), Sửu (1–3), …".
 fn gio_text(jdn: i64) -> String {
     gio_hoang_dao(jdn).iter().map(|(c, a, b)| format!("{c} ({a}–{b})")).collect::<Vec<_>>().join(", ")
@@ -562,6 +600,18 @@ fn gio_text(jdn: i64) -> String {
 
 /// The lunar month popup's range: the lunar maths is trusted (and the converter allows) 1900–2100.
 const YEARS: std::ops::RangeInclusive<i32> = 1900..=2100;
+
+/// The converter's years: `YEARS`, and the edge its answers reach (January 1900 is in lunar 1899,
+/// the end of lunar 2100 in 2101). Kept to `YEARS`, the box moved such an answer by a year.
+const CONV_SOLAR: std::ops::RangeInclusive<i32> = 1900..=2101;
+const CONV_LUNAR: std::ops::RangeInclusive<i32> = 1899..=2100;
+
+/// The lunar popup's day cells, and its column: seven of them, 2 px apart.
+const CELL: egui::Vec2 = egui::vec2(40.0, 38.0);
+const GAP: f32 = 2.0;
+const POPUP_W: f32 = CELL.x * 7.0 + GAP * 6.0;
+/// Between the popup's two columns.
+const POPUP_GAP: f32 = 24.0;
 
 /// A month kept within `YEARS`.
 fn clamp_month((y, m): (i32, u32)) -> (i32, u32) {
@@ -939,6 +989,10 @@ pub struct Calendar {
     new_name: String,
     focus_name: bool,
     del_armed: Option<usize>,
+    /// The saved date the name box is changing, instead of adding one.
+    editing: Option<Yearly>,
+    /// Scroll to the day's details: a day was just clicked.
+    show_day: bool,
     /// The year whose twelve months the lunar popup shows instead of a month's days.
     pick_year: Option<i32>,
     /// Scroll the popup to the converter: it was just opened, and it opens under the fold.
@@ -986,6 +1040,8 @@ impl Calendar {
             new_name: String::new(),
             focus_name: false,
             del_armed: None,
+            editing: None,
+            show_day: false,
             pick_year: None,
             show_conv: false,
             demo: if shot { std::env::var("DEVSUITE_NATIVE_CALENDAR").unwrap_or_default().split(',').map(|s| s.trim().to_string()).collect() } else { Vec::new() },
@@ -994,8 +1050,8 @@ impl Calendar {
     }
 
     /// Test switch, in screenshot runs only: DEVSUITE_NATIVE_CALENDAR=<states>, a comma list of
-    /// page (the header as with a loaded page), signin, busy, lunar, months, conv, keys, error,
-    /// loading and slow, which a run without the webview cannot reach.
+    /// page (the header as with a loaded page), signin, busy, lunar, months, conv, edit (the first
+    /// saved date being changed), day:YYYY-MM-DD (that day selected), keys, error, loading and slow, which a run without the webview cannot reach.
     fn demo(&self, state: &str) -> bool {
         self.demo.iter().any(|s| s == state)
     }
@@ -1046,13 +1102,15 @@ impl Calendar {
     }
 
     /// After a change to the saved dates: they are counted again and written, with a toast when
-    /// the file could not be written (they stay until the app closes).
-    fn dates_changed(&mut self, ctx: &egui::Context) {
+    /// the file could not be written (they stay until the app closes). True when written.
+    fn dates_changed(&mut self, ctx: &egui::Context) -> bool {
         self.mine = None;
         self.del_armed = None;
-        if !self.save() {
+        let ok = self.save();
+        if !ok {
             crate::kit::toast(ctx, crate::kit::Kind::Error, crate::i18n::t("Không ghi được tệp cài đặt lịch: ngày đã lưu chỉ giữ đến khi đóng ứng dụng."));
         }
+        ok
     }
 
     /// The page to open in the browser: the one shown, unless it is Google's sign-in.
@@ -1083,8 +1141,8 @@ impl Calendar {
         if self.probe.load(Ordering::Relaxed) >= FAILED || !self.ready {
             self.restart(url);
         } else if let Some(l) = &self.live {
-            self.nav.busy.set(true);
-            let _ = l.view.load_url(url);
+            // A load that did not start never reports its end: the spinner would turn for good.
+            self.nav.busy.set(l.view.load_url(url).is_ok());
         }
     }
 
@@ -1140,19 +1198,30 @@ impl Calendar {
             self.month = (today.year(), today.month());
             self.sel = None;
             self.del_armed = None;
+            self.stop_edit();
             self.pick_year = None;
         }
         let mut picked = None;
+        // Two columns where they fit right of the button: in one, the lists were cut at the
+        // window's bottom while the space beside them stayed empty.
+        let two = resp.rect.left() + POPUP_W * 2.0 + POPUP_GAP + 32.0 <= ui.ctx().content_rect().right();
         egui::Popup::from_toggle_button_response(&resp)
             .id(id)
             .align(egui::RectAlign::BOTTOM_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .frame(popup_frame(ui))
-            .show(|ui| picked = self.month_ui(ui, p, today));
+            .show(|ui| picked = self.month_ui(ui, p, today, two));
         if picked.is_some() || self.go_url.is_some() {
             egui::Popup::close_id(ui.ctx(), id);
         }
         picked
+    }
+
+    /// Leaves the change of a saved date, with its name out of the box.
+    fn stop_edit(&mut self) {
+        if self.editing.take().is_some() {
+            self.new_name.clear();
+        }
     }
 
     /// The popup's arrows and wheel: `n` months on, or years while its months are shown.
@@ -1163,13 +1232,51 @@ impl Calendar {
         }
     }
 
-    /// The lunar calendar popup: a month of solar days with their lunar days. Returns a day picked.
-    fn month_ui(&mut self, ui: &mut egui::Ui, p: &Palette, today: NaiveDate) -> Option<(i32, u32, u32)> {
-        const CELL: egui::Vec2 = egui::vec2(40.0, 38.0);
-        const GAP: f32 = 2.0;
-        let width = CELL.x * 7.0 + GAP * 6.0;
-        ui.set_width(width);
+    /// The lunar calendar popup: a month of solar days with their lunar days, the selected day in
+    /// full, then the next holidays, the converter and the saved dates: under it, or in a second
+    /// column (`two`). Returns a day to open in Google Calendar.
+    fn month_ui(&mut self, ui: &mut egui::Ui, p: &Palette, today: NaiveDate, two: bool) -> Option<(i32, u32, u32)> {
         let mut picked = self.month_keys(ui, today);
+        if !two {
+            ui.set_width(POPUP_W);
+            picked = self.grid_ui(ui, p, today).or(picked);
+            popup_scroll(ui, "calendar-lunar-more", |ui| {
+                picked = self.day_ui(ui, p, today).or(picked);
+                self.lists_ui(ui, p, today);
+                hint_ui(ui, p);
+            });
+            return picked;
+        }
+        ui.set_width(POPUP_W * 2.0 + POPUP_GAP);
+        let row = ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = POPUP_GAP;
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_width(POPUP_W);
+                picked = self.grid_ui(ui, p, today).or(picked);
+                popup_scroll(ui, "calendar-lunar-day", |ui| {
+                    picked = self.day_ui(ui, p, today).or(picked);
+                    hint_ui(ui, p);
+                });
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_width(POPUP_W);
+                popup_scroll(ui, "calendar-lunar-lists", |ui| self.lists_ui(ui, p, today));
+            });
+        });
+        let r = row.response.rect;
+        ui.painter().vline(r.left() + POPUP_W + POPUP_GAP / 2.0, r.y_range(), egui::Stroke::new(1.0, p.border));
+        picked
+    }
+
+    /// The month's title, its days (or the year's months) and the legend. Returns a day to open in
+    /// Google Calendar: the selected one, clicked again.
+    fn grid_ui(&mut self, ui: &mut egui::Ui, p: &Palette, today: NaiveDate) -> Option<(i32, u32, u32)> {
+        let width = POPUP_W;
+        let mut picked = None;
+        // A leap month is in the grid: the legend says what its "N" means.
+        let mut leap = false;
         self.month = clamp_month(self.month);
         let (y, m) = self.month;
         let pick = self.pick_year;
@@ -1206,7 +1313,7 @@ impl Calendar {
         let spacing_y = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = GAP;
         if let Some(py) = pick {
-            if let Some(pm) = months_ui(ui, p, py, width, (y, m), (today.year(), today.month())) {
+            if let Some(pm) = months_ui(ui, p, py, width, (y, m), (today.year(), today.month()), &mut leap) {
                 self.month = (py, pm);
                 self.pick_year = None;
             }
@@ -1231,6 +1338,7 @@ impl Calendar {
                     };
                     let (r, resp) = ui.allocate_exact_size(CELL, egui::Sense::click());
                     let l = solar_to_lunar(d, m, y);
+                    leap |= l.leap;
                     let date = NaiveDate::from_ymd_opt(y, m, d).unwrap_or(today);
                     let ms = marks(date, l);
                     let mine = yearly_on(&self.dates, date, l);
@@ -1251,15 +1359,17 @@ impl Calendar {
                     if day_off || fest {
                         ui.painter().circle_filled(egui::pos2(r.right() - 6.0, r.top() + 6.0), 2.5, if day_off { sunday } else { festival });
                     }
-                    // A saved date (giỗ, lunar birthday): a dot in the other corner.
+                    // A saved date (giỗ, lunar birthday): a dot there too, under the other one. In the
+                    // left corner it read as the day before's.
                     if !mine.is_empty() {
-                        ui.painter().circle_filled(egui::pos2(r.left() + 6.0, r.top() + 6.0), 2.5, mine_color(p));
+                        let dy = if day_off || fest { 14.0 } else { 6.0 };
+                        ui.painter().circle_filled(egui::pos2(r.right() - 6.0, r.top() + dy), 2.5, mine_color(p));
                     }
                     // The first of a lunar month (or of the grid) shows its month too; mùng 1 and
                     // rằm are in the accent.
                     crate::kit::focus_ring(ui, p, &resp, r, 6.0);
                     let moon = if l.day == 1 || l.day == 15 { p.accent } else { p.fg3 };
-                    let lt = if l.day == 1 || d == 1 { format!("{}/{}", l.day, l.month) } else { l.day.to_string() };
+                    let lt = if l.day == 1 || d == 1 { format!("{}/{}", l.day, month_mark(l)) } else { l.day.to_string() };
                     ui.painter().text(egui::pos2(r.center().x, r.bottom() - 9.0), egui::Align2::CENTER_CENTER, lt, egui::FontId::proportional(10.5), moon);
                     let resp = resp.on_hover_ui(|ui| {
                         ui.label(RichText::new(solar_text(date)).strong());
@@ -1278,8 +1388,15 @@ impl Calendar {
                             ui.label(RichText::new(&y.name).color(mine_color(p)));
                         }
                     });
+                    // The first click shows the day below (its almanac, save, new event), the second
+                    // opens it: only the keyboard could select a day before.
                     if resp.clicked() {
-                        picked = Some((y, m, d));
+                        if sel == Some(date) {
+                            picked = Some((y, m, d));
+                        } else {
+                            self.sel = Some(date);
+                            self.show_day = true;
+                        }
                     }
                 }
             });
@@ -1314,65 +1431,63 @@ impl Calendar {
         ui.scope(|ui| {
             // A wrapping row is as high as `interact_size` at least: too far apart for small text.
             ui.spacing_mut().interact_size.y = 18.0;
-            legend_ui(ui, p, sunday, festival, (!self.dates.is_empty()).then(|| mine_color(p)));
+            legend_ui(ui, p, sunday, festival, (!self.dates.is_empty()).then(|| mine_color(p)), leap);
         });
         ui.add_space(4.0);
         ui.separator();
-        // Everything under the grid scrolls within the window: with the converter, the next years
-        // and the saved dates open, the popup was taller than the screen and its end was cut off.
-        // `min_scrolled_height` too: egui caps a popup at 400 px (`default_area_size`), which left
-        // this part a slit three lines high on any screen.
-        let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 20.0).max(160.0);
-        egui::ScrollArea::vertical().id_salt("calendar-lunar-more").max_height(room).min_scrolled_height(room).auto_shrink([false, true]).show(ui, |ui| {
-            // Clear of the scroll bar, which floats over the content: it covered the row buttons.
-            ui.set_max_width(width - 10.0);
-            // The selected day (else today) in full, as an almanac prints it.
-            let day = self.sel.filter(|d| YEARS.contains(&d.year())).unwrap_or(today);
-            if let Some(d) = self.day_ui(ui, p, day, today) {
-                self.month = (d.year(), d.month());
-                self.sel = Some(d);
-                self.pick_year = None;
-            }
-            ui.add_space(4.0);
-            let t = crate::kit::flat_btn(ui, p, if self.conv.open { "chevron-up" } else { "swap" }, crate::i18n::t("Đổi ngày âm ↔ dương"));
-            if t.clicked() {
-                self.conv.open = !self.conv.open;
-                if self.conv.open {
-                    self.show_conv = true;
-                    let d = self.sel.unwrap_or(today);
-                    let l = solar_to_lunar(d.day(), d.month(), d.year());
-                    self.conv.solar = (d.year(), d.month(), d.day());
-                    self.conv.lunar = (l.day, l.month, l.year, l.leap);
-                }
-            }
-            if std::mem::take(&mut self.show_conv) {
-                t.scroll_to_me(Some(egui::Align::Min));
-            }
-            if self.conv.open {
-                self.conv_ui(ui, p);
-            }
-            // Always here: they could be seen and deleted only with the converter open, and only
-            // in its lunar direction.
-            self.saved_ui(ui, p);
-            ui.add_space(2.0);
-            ui.label(RichText::new(crate::i18n::t("Bấm một ngày (hoặc Enter) để mở ngày đó trong Google Calendar. ←↑→↓ chọn ngày, PgUp/PgDn đổi tháng (Shift: năm), Home về hôm nay.")).size(11.5).color(p.fg3));
-        });
         picked
     }
 
-    /// One day in full, as an almanac prints it (dates, Can Chi, solar term, auspicious hours,
-    /// holidays, a copy button), then the next holidays with a countdown. Returns a holiday
-    /// clicked, to show in the grid.
-    fn day_ui(&mut self, ui: &mut egui::Ui, p: &Palette, day: NaiveDate, today: NaiveDate) -> Option<NaiveDate> {
+    /// The next holidays, the converter and the saved dates.
+    fn lists_ui(&mut self, ui: &mut egui::Ui, p: &Palette, today: NaiveDate) {
+        if let Some(d) = self.upcoming_ui(ui, p, today) {
+            self.month = (d.year(), d.month());
+            self.sel = Some(d);
+            self.show_day = true;
+            self.pick_year = None;
+        }
+        ui.add_space(4.0);
+        let t = crate::kit::flat_btn(ui, p, if self.conv.open { "chevron-up" } else { "swap" }, crate::i18n::t("Đổi ngày âm ↔ dương"));
+        if t.clicked() {
+            self.conv.open = !self.conv.open;
+            if self.conv.open {
+                self.show_conv = true;
+                let d = self.sel.unwrap_or(today);
+                let l = solar_to_lunar(d.day(), d.month(), d.year());
+                self.conv.solar = (d.year(), d.month(), d.day());
+                self.conv.lunar = (l.day, l.month, l.year, l.leap);
+            }
+            // The converter is on another date now (or closed): a later save must not land there.
+            self.stop_edit();
+        }
+        if std::mem::take(&mut self.show_conv) {
+            t.scroll_to_me(Some(egui::Align::Min));
+        }
+        if self.conv.open {
+            self.conv_ui(ui, p);
+        }
+        // Always here: they could be seen and deleted only with the converter open, and only
+        // in its lunar direction.
+        self.saved_ui(ui, p);
+        ui.add_space(2.0);
+    }
+
+    /// The selected day (else today) in full, as an almanac prints it (dates, Can Chi, solar term,
+    /// good or bad day, auspicious hours, holidays), with its buttons. Returns it when it is to be
+    /// opened in Google Calendar.
+    fn day_ui(&mut self, ui: &mut egui::Ui, p: &Palette, today: NaiveDate) -> Option<(i32, u32, u32)> {
+        let day = self.sel.filter(|d| YEARS.contains(&d.year())).unwrap_or(today);
+        let mut open = false;
         let l = solar_to_lunar(day.day(), day.month(), day.year());
         let jdn = jd_from_date(day.day() as i32, day.month() as i32, day.year());
         let (sunday, festival) = mark_colors(p);
         let (tk, gio) = (tiet_khi(jdn), gio_text(jdn));
         let (cc, tk_line, gio_line) = (can_chi_text(day, l), crate::i18n::tf(format!("Tiết khí: {tk}")), crate::i18n::tf(format!("Giờ hoàng đạo: {gio}")));
-        ui.horizontal(|ui| {
-            // Elided (whole on hover) so the three buttons always fit beside it.
+        let star_line = day_star_text(jdn, l.month);
+        let head = ui.horizontal(|ui| {
+            // Elided (whole on hover) so the four buttons always fit beside it.
             let st = solar_text(day);
-            let room = ui.available_width() - 3.0 * 30.0 - 12.0;
+            let room = ui.available_width() - 4.0 * 30.0 - 4.0;
             let shown = crate::kit::elide(ui, &st, room, 14.0);
             let r = ui.label(RichText::new(&shown).strong().color(p.fg));
             if shown != st {
@@ -1380,11 +1495,14 @@ impl Calendar {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if crate::kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép ngày này")).clicked() {
-                    ui.ctx().copy_text([solar_text(day), lunar_text(l), cc.clone(), tk_line.clone(), gio_line.clone()].join("\n"));
+                    ui.ctx().copy_text([solar_text(day), lunar_text(l), cc.clone(), tk_line.clone(), star_line.clone(), gio_line.clone()].join("\n"));
                     crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã sao chép ngày"));
                 }
                 if crate::kit::icon_btn(ui, p, "plus", crate::i18n::t("Tạo sự kiện cả ngày vào ngày này")).clicked() {
                     self.go_url = Some(all_day_event_url(day, "", &lunar_text(l)));
+                }
+                if crate::kit::icon_btn(ui, p, "external", crate::i18n::t("Mở ngày này trong Google Calendar (Enter)")).clicked() {
+                    open = true;
                 }
                 // Keep this lunar day every year: the converter opens on it, with the name box.
                 if !l.leap && crate::kit::icon_btn(ui, p, "bell", crate::i18n::t("Lưu ngày âm này để nhắc hằng năm (giỗ, sinh nhật âm lịch)")).clicked() {
@@ -1392,9 +1510,17 @@ impl Calendar {
                     self.conv.to_lunar = false;
                     self.conv.lunar = (l.day, l.month, l.year, false);
                     self.focus_name = true;
+                    // A new date: not the saved one that was being changed, nor the name of one looked at.
+                    self.stop_edit();
+                    if self.dates.iter().any(|y| y.name == self.new_name) {
+                        self.new_name.clear();
+                    }
                 }
             });
         });
+        if std::mem::take(&mut self.show_day) {
+            head.response.scroll_to_me(Some(egui::Align::Min));
+        }
         // Its week, and how far it is from today ("Hôm nay" in the accent).
         let week = day.iso_week().week();
         let when = format!("{} · {}", crate::i18n::tf(format!("Tuần {week}")), relative_days((day - today).num_days()));
@@ -1402,6 +1528,7 @@ impl Calendar {
         ui.label(RichText::new(lunar_text(l)).color(p.fg2));
         ui.label(RichText::new(&cc).size(12.0).color(p.fg3));
         ui.label(RichText::new(&tk_line).size(12.0).color(p.fg3));
+        ui.label(RichText::new(&star_line).size(12.0).color(p.fg3));
         ui.label(RichText::new(&gio_line).size(12.0).color(p.fg3));
         for (k, name) in marks(day, l) {
             ui.label(RichText::new(crate::i18n::t(name)).size(12.0).color(match k {
@@ -1414,6 +1541,14 @@ impl Calendar {
         for y in yearly_on(&self.dates, day, l) {
             ui.label(RichText::new(&y.name).size(12.0).color(mine_c));
         }
+        ui.add_space(6.0);
+        open.then(|| (day.year(), day.month(), day.day()))
+    }
+
+    /// The next holidays and saved dates, with a countdown. Returns one clicked, to show in the grid.
+    fn upcoming_ui(&mut self, ui: &mut egui::Ui, p: &Palette, today: NaiveDate) -> Option<NaiveDate> {
+        let (sunday, festival) = mark_colors(p);
+        let mine_c = mine_color(p);
         // The next holidays and saved dates, from today: worked out once a day (a year of lunar
         // dates), the saved ones again when they change.
         if self.upcoming.as_ref().is_none_or(|(d, _)| *d != today) {
@@ -1430,7 +1565,6 @@ impl Calendar {
         if list.is_empty() {
             return None;
         }
-        ui.add_space(6.0);
         ui.label(RichText::new(crate::i18n::t("Sắp tới")).strong().size(12.0).color(p.fg2));
         let mut jump = None;
         let font = egui::FontId::proportional(12.0);
@@ -1511,13 +1645,13 @@ impl Calendar {
             // The other side starts from this side's answer, when there is one.
             if dir {
                 let (d, m, y, leap) = self.conv.lunar;
-                if let Some(s) = lunar_to_solar(Lunar { day: d, month: m, year: y, leap }) {
+                if let Some(s) = lunar_to_solar(Lunar { day: d, month: m, year: y, leap }).filter(|s| CONV_SOLAR.contains(&s.year())) {
                     self.conv.solar = (s.year(), s.month(), s.day());
                 }
             } else {
                 let (y, m, d) = self.conv.solar;
-                if NaiveDate::from_ymd_opt(y, m, d).is_some() {
-                    let l = solar_to_lunar(d, m, y);
+                let l = NaiveDate::from_ymd_opt(y, m, d).map(|_| solar_to_lunar(d, m, y));
+                if let Some(l) = l.filter(|l| CONV_LUNAR.contains(&l.year)) {
                     self.conv.lunar = (l.day, l.month, l.year, l.leap);
                 }
             }
@@ -1536,14 +1670,14 @@ impl Calendar {
                 slash(ui);
                 num(ui, 44.0, m, 12, crate::i18n::t("Tháng"));
                 slash(ui);
-                ui.add_sized([64.0, 30.0], egui::DragValue::new(y).range(1900..=2100).speed(0.2)).on_hover_text(crate::i18n::t("Năm"));
+                ui.add_sized([64.0, 30.0], egui::DragValue::new(y).range(CONV_SOLAR).speed(0.2)).on_hover_text(crate::i18n::t("Năm"));
             } else {
                 let (d, m, y, leap) = &mut self.conv.lunar;
                 num(ui, 44.0, d, 30, crate::i18n::t("Ngày âm"));
                 slash(ui);
                 num(ui, 44.0, m, 12, crate::i18n::t("Tháng âm"));
                 slash(ui);
-                ui.add_sized([64.0, 30.0], egui::DragValue::new(y).range(1900..=2100).speed(0.2)).on_hover_text(crate::i18n::t("Năm âm lịch"));
+                ui.add_sized([64.0, 30.0], egui::DragValue::new(y).range(CONV_LUNAR).speed(0.2)).on_hover_text(crate::i18n::t("Năm âm lịch"));
                 ui.checkbox(leap, crate::i18n::t("Nhuận"));
             }
         });
@@ -1640,7 +1774,9 @@ impl Calendar {
                 }
             });
         });
-        let title = crate::i18n::tf(format!("Ngày {ld}/{lm} âm lịch"));
+        // Events take the name in the box (a saved date's, or one being typed), else the date.
+        let name = clip_name(&self.new_name);
+        let title = if name.is_empty() { crate::i18n::tf(format!("Ngày {ld}/{lm} âm lịch")) } else { name };
         for (y, d) in list {
             ui.horizontal(|ui| {
                 let text = format!("{} · {}", can_chi(y), solar_text(d));
@@ -1657,11 +1793,21 @@ impl Calendar {
         }
         // Keep this lunar date, by a name: it is then marked in the month and counted down.
         ui.add_space(4.0);
+        let editing = self.editing.clone();
+        if let Some(e) = &editing {
+            let full = { let name = &e.name; crate::i18n::tf(format!("Đang sửa: {name}")) };
+            let shown = crate::kit::elide(ui, &full, ui.available_width(), 12.0);
+            let r = ui.label(RichText::new(&shown).size(12.0).color(mine_color(p)));
+            if shown != full {
+                r.on_hover_text(&full);
+            }
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let label = crate::i18n::t("Lưu");
+            let label = if editing.is_some() { crate::i18n::t("Cập nhật") } else { crate::i18n::t("Lưu") };
             let bw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
-            let w = (ui.available_width() - bw - 6.0).max(80.0);
+            let cancel_w = if editing.is_some() { 30.0 } else { 0.0 };
+            let w = (ui.available_width() - bw - 6.0 - cancel_w).max(80.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.new_name).id(egui::Id::unique("calendar-date-name")).hint_text(crate::i18n::t("Tên, vd: Giỗ ông nội")).char_limit(NAME_MAX).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).margin(egui::Margin::symmetric(8, 5)));
             if std::mem::take(&mut self.focus_name) {
                 r.request_focus();
@@ -1672,28 +1818,41 @@ impl Calendar {
                 Some(crate::i18n::t("Nhập tên trước"))
             } else if self.dates.contains(&item) {
                 Some(crate::i18n::t("Đã lưu ngày này với tên này"))
-            } else if self.dates.len() >= YEARLY_MAX {
+            } else if editing.is_none() && self.dates.len() >= YEARLY_MAX {
                 Some(crate::i18n::t("Đã đủ 100 ngày: xoá bớt để lưu thêm"))
             } else {
                 None
             };
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let b = ui.add_enabled(why.is_none(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, "bell", label));
+            let b = ui.add_enabled(why.is_none(), |ui: &mut egui::Ui| crate::kit::btn(ui, p, if editing.is_some() { "check" } else { "bell" }, label));
             let b = match why {
                 Some(w) => b.on_disabled_hover_text(w),
                 None => b.on_hover_text(crate::i18n::t("Nhắc ngày này hằng năm trong lịch âm")),
             };
             if why.is_none() && (b.clicked() || enter) {
-                self.dates.push(item);
-                sort_yearly(&mut self.dates);
+                match &editing {
+                    Some(old) => replace_yearly(&mut self.dates, old, item),
+                    None => {
+                        self.dates.push(item);
+                        sort_yearly(&mut self.dates);
+                    }
+                }
+                self.editing = None;
                 self.new_name.clear();
-                self.dates_changed(ui.ctx());
-                crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã lưu ngày âm lịch"));
+                // Not after a failed write: "saved" would cover the error.
+                if self.dates_changed(ui.ctx()) {
+                    crate::kit::toast(ui.ctx(), crate::kit::Kind::Ok, crate::i18n::t("Đã lưu ngày âm lịch"));
+                }
+            }
+            if editing.is_some() && crate::kit::icon_btn(ui, p, "x", crate::i18n::t("Thôi sửa")).clicked() {
+                self.stop_edit();
             }
         });
     }
 
-    /// The saved yearly lunar dates: a click loads one into the converter; delete takes two clicks.
+    /// The saved yearly lunar dates: a click loads one into the converter, the pencil changes it,
+    /// delete takes two clicks. They scroll with the rest: a scroll area of their own cut the last
+    /// one shown, inside another that scrolled too.
     fn saved_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         if self.dates.is_empty() {
             return;
@@ -1711,16 +1870,16 @@ impl Calendar {
         if export {
             self.export_ics(ui.ctx());
         }
-        let (mut load, mut arm, mut remove) = (None, None, None);
+        let (mut load, mut edit, mut arm, mut remove) = (None, false, None, None);
         let font = egui::FontId::proportional(12.0);
         let color = mine_color(p);
-        egui::ScrollArea::vertical().id_salt("calendar-saved-dates").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
+        ui.vertical(|ui| {
             for (i, y) in self.dates.iter().enumerate() {
                 let armed = self.del_armed == Some(i);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let del_label = crate::i18n::t("Xoá?");
-                    let del_w = if armed { ui.fonts_mut(|f| f.layout_no_wrap(del_label.to_string(), egui::FontId::new(13.0, crate::theme::semibold()), p.fg).size().x) + 48.0 } else { 24.0 };
+                    let del_w = if armed { ui.fonts_mut(|f| f.layout_no_wrap(del_label.to_string(), egui::FontId::new(13.0, crate::theme::semibold()), p.fg).size().x) + 48.0 } else { 24.0 + 4.0 + 24.0 };
                     let (r, resp) = ui.allocate_exact_size(egui::vec2((ui.available_width() - del_w - 4.0).max(40.0), 28.0), egui::Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(r, 4.0, p.bg3);
@@ -1743,8 +1902,14 @@ impl Calendar {
                         if crate::kit::danger_btn(ui, p, "trash", del_label).on_hover_text(crate::i18n::t("Bấm lần nữa để xoá")).clicked() {
                             remove = Some(i);
                         }
-                    } else if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá ngày này")).clicked() {
-                        arm = Some(i);
+                    } else {
+                        if crate::kit::icon_btn(ui, p, "edit", crate::i18n::t("Sửa tên hoặc ngày")).clicked() {
+                            load = Some(i);
+                            edit = true;
+                        }
+                        if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá ngày này")).clicked() {
+                            arm = Some(i);
+                        }
                     }
                 });
             }
@@ -1753,21 +1918,35 @@ impl Calendar {
             self.del_armed = Some(i);
         }
         if let Some(i) = load {
-            let y = self.dates[i].clone();
+            self.load_saved(i, edit);
+        }
+        if let Some(i) = remove.filter(|i| *i < self.dates.len()) {
+            let y = self.dates.remove(i);
+            // Its change goes with it: saving would bring it back.
+            if self.editing.as_ref() == Some(&y) {
+                self.stop_edit();
+            }
+            if self.dates_changed(ui.ctx()) {
+                crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã xoá: {}", y.name)));
+            }
+        }
+    }
+
+    /// Puts saved date `i` in the converter, to look at or (`edit`) to change.
+    fn load_saved(&mut self, i: usize, edit: bool) {
+        if let Some(y) = self.dates.get(i).cloned() {
             // In the lunar year of its next day, so the answer is that day.
             let today = self.today().0;
             let year = next_anniversaries(y.day, y.month, today, 1).first().map_or(today.year(), |n| n.0);
             self.conv.open = true;
             self.conv.to_lunar = false;
             self.conv.lunar = (y.day, y.month, year, false);
-            self.show_conv = true;
-            self.new_name = y.name;
+            // The name box scrolls itself into view when it takes the keyboard.
+            self.show_conv = !edit;
+            self.focus_name = edit;
+            self.new_name = y.name.clone();
+            self.editing = edit.then_some(y);
             self.del_armed = None;
-        }
-        if let Some(i) = remove.filter(|i| *i < self.dates.len()) {
-            let y = self.dates.remove(i);
-            self.dates_changed(ui.ctx());
-            crate::kit::toast(ui.ctx(), crate::kit::Kind::Info, crate::i18n::tf(format!("Đã xoá: {}", y.name)));
         }
     }
 
@@ -1873,6 +2052,7 @@ impl Calendar {
                 self.sel = Some(now);
                 // A delete armed before the popup closed must not stay one click away.
                 self.del_armed = None;
+                self.stop_edit();
                 self.pick_year = None;
                 egui::Popup::open_id(&ctx, lunar_popup_id());
             }
@@ -1907,15 +2087,20 @@ impl Calendar {
         }
         let today = self.today();
         let demo_open = !self.demo.is_empty() && !std::mem::replace(&mut self.demo_open, true);
-        if demo_open && ["lunar", "months", "conv"].iter().any(|s| self.demo(s)) {
-            self.month = (today.0.year(), today.0.month());
-            self.pick_year = self.demo("months").then_some(today.0.year());
+        if demo_open && self.demo.iter().any(|s| matches!(s.as_str(), "lunar" | "months" | "conv" | "edit") || s.starts_with("day:")) {
+            self.sel = self.demo.iter().find_map(|s| s.strip_prefix("day:")?.parse().ok());
+            let at = self.sel.unwrap_or(today.0);
+            self.month = (at.year(), at.month());
+            self.pick_year = self.demo("months").then_some(at.year());
             if self.demo("conv") {
                 let l = today.1;
                 self.conv.open = true;
                 self.conv.to_lunar = false;
                 self.conv.lunar = (l.day, l.month, l.year, l.leap);
                 self.show_conv = true;
+            }
+            if self.demo("edit") {
+                self.load_saved(0, true);
             }
             egui::Popup::open_id(&ctx, lunar_popup_id());
         }
@@ -2085,8 +2270,7 @@ impl Calendar {
                 } else if !up {
                     self.restart(PAGES[self.page].1);
                 } else if let Some(l) = &self.live {
-                    self.nav.busy.set(true);
-                    let _ = l.view.reload();
+                    self.nav.busy.set(l.view.reload().is_ok());
                 }
             }
         } else if let Some(u) = to {
@@ -2360,9 +2544,28 @@ fn mine_color(p: &Palette) -> egui::Color32 {
     crate::theme::readable(egui::Color32::from_rgb(0x8b, 0x5c, 0xf6), p.bg2, p.fg, 3.0)
 }
 
+/// A part of the lunar popup that scrolls within the window: with the converter, the next years
+/// and the saved dates open, the popup was taller than the screen and its end was cut off.
+/// `min_scrolled_height` too: egui caps a popup at 400 px (`default_area_size`), which left this
+/// part a slit three lines high on any screen.
+fn popup_scroll(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 20.0).max(160.0);
+    egui::ScrollArea::vertical().id_salt(id).max_height(room).min_scrolled_height(room).auto_shrink([false, true]).show(ui, |ui| {
+        // Clear of the scroll bar, which floats over the content: it covered the row buttons.
+        ui.set_max_width(POPUP_W - 10.0);
+        add(ui);
+    });
+}
+
+/// How the lunar month is used, under it.
+fn hint_ui(ui: &mut egui::Ui, p: &Palette) {
+    ui.add_space(2.0);
+    ui.label(RichText::new(crate::i18n::t("Bấm một ngày để xem, bấm lần nữa (hoặc Enter) để mở trong Google Calendar. ←↑→↓ chọn ngày, PgUp/PgDn đổi tháng (Shift: năm), Home về hôm nay.")).size(11.5).color(p.fg3));
+}
+
 /// What the dots and colours of the lunar month mean (`mine`: the saved dates' colour, when
-/// there are some).
-fn legend_ui(ui: &mut egui::Ui, p: &Palette, red: egui::Color32, amber: egui::Color32, mine: Option<egui::Color32>) {
+/// there are some; `leap`: a leap month is shown).
+fn legend_ui(ui: &mut egui::Ui, p: &Palette, red: egui::Color32, amber: egui::Color32, mine: Option<egui::Color32>, leap: bool) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 2.0);
         let font = egui::FontId::proportional(11.5);
@@ -2390,6 +2593,9 @@ fn legend_ui(ui: &mut egui::Ui, p: &Palette, red: egui::Color32, amber: egui::Co
             entry(c, None, crate::i18n::t("Ngày đã lưu"));
         }
         entry(p.accent, Some("1 · 15"), crate::i18n::t("Mùng 1, Rằm"));
+        if leap {
+            entry(p.fg2, Some("N"), crate::i18n::t("Tháng nhuận"));
+        }
     });
 }
 
@@ -2437,8 +2643,9 @@ fn title_btn(ui: &mut egui::Ui, p: &Palette, text: &str, open: bool) -> egui::Re
 }
 
 /// The twelve months of `y` in the lunar popup, each with the lunar months it spans. `cur` is the
-/// month the popup shows, `now` today's. Returns the month clicked.
-fn months_ui(ui: &mut egui::Ui, p: &Palette, y: i32, width: f32, cur: (i32, u32), now: (i32, u32)) -> Option<u32> {
+/// month the popup shows, `now` today's; `leap` is set when one spans a leap month. Returns the
+/// month clicked.
+fn months_ui(ui: &mut egui::Ui, p: &Palette, y: i32, width: f32, cur: (i32, u32), now: (i32, u32), leap: &mut bool) -> Option<u32> {
     let gap = 4.0;
     let cell = egui::vec2((width - gap * 2.0) / 3.0, 51.0);
     ui.spacing_mut().item_spacing.y = gap;
@@ -2456,8 +2663,8 @@ fn months_ui(ui: &mut egui::Ui, p: &Palette, y: i32, width: f32, cur: (i32, u32)
                 crate::kit::focus_ring(ui, p, &resp, r, 6.0);
                 let fg = if (y, m) == now { p.accent } else { p.fg };
                 ui.painter().text(egui::pos2(r.center().x, r.top() + 18.0), egui::Align2::CENTER_CENTER, crate::i18n::tf(format!("Tháng {m}")), egui::FontId::proportional(13.5), fg);
-                let (a, b) = (solar_to_lunar(1, m, y).month, solar_to_lunar(days_in_month(y, m), m, y).month);
-                let lm = if a == b { a.to_string() } else { format!("{a}–{b}") };
+                let lm = months_span(y, m);
+                *leap |= lm.contains('N');
                 ui.painter().text(egui::pos2(r.center().x, r.bottom() - 14.0), egui::Align2::CENTER_CENTER, crate::i18n::tf(format!("ÂL {lm}")), egui::FontId::proportional(11.0), p.fg3);
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     picked = Some(m);
@@ -2722,6 +2929,64 @@ mod tests {
         assert_eq!(lunar(16, 2, 2026), (29, 12, 2025, false));
         // Early January is still in month 11 of the year before.
         assert_eq!(lunar(1, 1, 2026), (13, 11, 2025, false));
+    }
+
+    #[test]
+    fn lunar_new_years_2020_2030() {
+        // Tết in Vietnam. In 2030 it is a day before China's (3 February): the new moon falls at
+        // 23:07 in Hanoi, past midnight in Beijing.
+        for (y, m, d) in [(2020, 1, 25), (2021, 2, 12), (2022, 2, 1), (2023, 1, 22), (2024, 2, 10), (2025, 1, 29), (2026, 2, 17), (2027, 2, 6), (2028, 1, 26), (2029, 2, 13), (2030, 2, 2)] {
+            assert_eq!(lunar(d, m, y), (1, 1, y, false), "{y}");
+            assert_eq!(lunar_to_solar(lun(1, 1, y, false)), Some(ymd(y, m, d)));
+        }
+        // The only leap months of those years.
+        let leaps: Vec<(i32, u32)> = (2020..=2030).filter_map(|y| leap_month_of(y).map(|m| (y, m))).collect();
+        assert_eq!(leaps, [(2020, 4), (2023, 2), (2025, 6), (2028, 5)]);
+    }
+
+    #[test]
+    fn leap_months_are_marked() {
+        // Lunar 6 of 2025 repeats from 25 July to 22 August.
+        assert_eq!(month_mark(solar_to_lunar(24, 7, 2025)), "6");
+        assert_eq!(month_mark(solar_to_lunar(25, 7, 2025)), "6N");
+        assert_eq!(months_span(2025, 7), "6–6N");
+        assert_eq!(months_span(2025, 8), "6N–7");
+        assert_eq!(months_span(2026, 12), "10–11");
+    }
+
+    #[test]
+    fn day_stars() {
+        let star = |y, m, d| {
+            let l = solar_to_lunar(d, m, y);
+            day_star(jd_from_date(d as i32, m as i32, y), l.month)
+        };
+        // 10/2/2024 is a Thìn day of month 1 (Kim Quỹ), 18/2/2024 a Tý day (Thanh Long).
+        assert_eq!(star(2024, 2, 10), ("Kim Quỹ", true));
+        assert_eq!(star(2024, 2, 18), ("Thanh Long", true));
+        // Any twelve days in a row have six good ones.
+        for m in 1..=12 {
+            assert_eq!((0..12).filter(|j| day_star(2_460_000 + j, m).1).count(), 6);
+        }
+    }
+
+    #[test]
+    fn converter_years_hold_its_answers() {
+        // Every day of the popup's years has its lunar year in the converter's range, and back.
+        assert!(CONV_LUNAR.contains(&solar_to_lunar(1, 1, 1900).year));
+        assert!(CONV_LUNAR.contains(&solar_to_lunar(31, 12, 2100).year));
+        let last = lunar_to_solar(lun(29, 12, 2100, false)).unwrap();
+        assert!(last.year() == 2101 && CONV_SOLAR.contains(&last.year()));
+    }
+
+    #[test]
+    fn saved_date_is_replaced() {
+        let mut v = vec![yd("Giỗ bà", 10, 3), yd("Giỗ ông", 5, 5)];
+        replace_yearly(&mut v, &yd("Giỗ bà", 10, 3), yd("Giỗ bà ngoại", 12, 8));
+        assert_eq!(v, [yd("Giỗ ông", 5, 5), yd("Giỗ bà ngoại", 12, 8)]);
+        // Already gone: kept as a new one.
+        replace_yearly(&mut v, &yd("x", 1, 1), yd("y", 1, 1));
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], yd("y", 1, 1));
     }
 
     #[test]
