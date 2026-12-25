@@ -9048,6 +9048,14 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Nhận data URI, base64 thuần, url(\"…\") của CSS hoặc thẻ <img>.", "Takes a data URI, plain base64, a CSS url(\"…\") or an <img> tag."),
             ("Ảnh {} × {} px quá lớn để tạo: cần hơn {} bộ nhớ", "An image of {} × {} px is too large to make: it needs more than {} of memory"),
             ("Nếu GIF gốc là ảnh động, chỉ khung hình đầu được giữ.", "If the original GIF is animated, only its first frame is kept."),
+            ("Thông tin server vừa được sửa trong lúc đăng nhập: hãy thử lại", "The server's settings were changed while signing in: try again"),
+            ("Chưa lưu mật khẩu dùng được trên máy này (không giải mã được bản đã lưu): hãy nhập lại", "No usable password on this PC (the saved one can't be decrypted): enter it again"),
+            ("Server từ chối chạy lệnh", "The server refused to run the command"),
+            ("Mất kết nối SSH khi lệnh đang chạy: không rõ lệnh đã chạy xong hay chưa", "The SSH connection dropped while the command was running: it is not known whether it finished"),
+            ("Hết thời gian đăng nhập SSH vào {target}", "Timed out signing in over SSH to {target}"),
+            ("File {} bị hỏng ({e}): sửa hoặc xoá file rồi thử lại", "File {} is damaged ({e}): fix or delete it, then try again"),
+            ("Không lưu được host key vào {}: {e}", "Could not save the host key to {}: {e}"),
+            ("Không mã hoá được mật khẩu (DPAPI)", "Could not encrypt the password (DPAPI)"),
         ])
     })
 }
