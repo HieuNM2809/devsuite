@@ -8831,6 +8831,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Xem cả năm tới", "Show the whole coming year"),
             ("Bấm lần nữa để xoá ngày này", "Click again to delete this date"),
             ("Bấm một ngày để xem, bấm lần nữa hoặc Enter để mở trong Google Calendar.", "Click a day to see it, click it again or press Enter to open it in Google Calendar."),
+            ("Thư mục trống", "Empty folder"),
+            ("Lọc file: *.rs, src/, !test", "Filter files: *.rs, src/, !test"),
+            ("Chỉ hiện và thay trong các file khớp. Cách nhau bằng dấu phẩy; ! ở đầu để loại ra.", "Only show and replace in matching files. Separate with commas; start with ! to exclude."),
+            ("Không có thay đổi để commit", "No changes to commit"),
         ])
     })
 }
