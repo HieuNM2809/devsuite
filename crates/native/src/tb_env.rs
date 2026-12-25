@@ -1053,11 +1053,19 @@ fn read_chunks(mut r: impl std::io::Read + Send + 'static) -> std::sync::mpsc::R
     rx
 }
 
-/// Everything received until the sender is done or the time is `until`, whichever is first.
+/// The most output kept: a version line is far shorter.
+const MAX_OUTPUT: usize = 1 << 20;
+
+/// Everything received until the sender is done, the time is `until` or [`MAX_OUTPUT`] is reached,
+/// whichever is first. Without the size a child that never stops printing would keep this going:
+/// what is already queued is still taken after `until`.
 fn collect_until(rx: &std::sync::mpsc::Receiver<Vec<u8>>, until: std::time::Instant) -> Vec<u8> {
     let mut out = Vec::new();
     while let Ok(b) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
         out.extend(b);
+        if out.len() >= MAX_OUTPUT {
+            break;
+        }
     }
     out
 }
@@ -3612,6 +3620,10 @@ mod tests {
         assert!(collect_until(&rx, std::time::Instant::now() + Duration::from_secs(60)).is_empty());
         let all = read_chunks(std::io::Cursor::new(vec![7u8; 10_000]));
         assert_eq!(collect_until(&all, std::time::Instant::now() + Duration::from_secs(60)).len(), 10_000);
+        // A child that never stops printing: the size ends it.
+        let endless = read_chunks(std::io::repeat(b'x'));
+        let got = collect_until(&endless, std::time::Instant::now() + Duration::from_secs(60)).len();
+        assert!((MAX_OUTPUT..MAX_OUTPUT + 4096).contains(&got), "{got}");
     }
 
     #[test]
