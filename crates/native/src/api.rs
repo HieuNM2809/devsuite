@@ -333,6 +333,14 @@ impl NodeEdit {
     }
 }
 
+/// Forgets the closed settings `id`, unless they are on their way to Relay: they would be lost if
+/// that failed.
+fn close_node_edit<'a>(edits: &mut Vec<NodeEdit>, id: &str, mut writes: impl Iterator<Item = &'a TreeWrite>) {
+    if !writes.any(|w| w.id == id) {
+        edits.retain(|e| e.id != id);
+    }
+}
+
 enum TreeOp {
     Open(Value),
     Run(String),
@@ -544,7 +552,20 @@ impl Api {
         if let Some(r) = self.runner.as_ref().filter(|r| r.unfinished()) {
             return Some(r.title.clone());
         }
-        (self.save.is_some() || self.tabs.iter().any(|t| t.sending.is_some())).then(|| tr("Đang chạy").to_string())
+        if self.save.is_some() || self.tabs.iter().any(|t| t.sending.is_some()) {
+            return Some(tr("Đang chạy").to_string());
+        }
+        // Unlike the tabs, these are in no file until they are saved.
+        self.unsaved_settings()
+    }
+
+    /// Settings of a collection or folder, or an environment, changed and not saved.
+    fn unsaved_settings(&self) -> Option<String> {
+        if self.state_dirty {
+            return Some(tr("Môi trường có thay đổi chưa lưu").to_string());
+        }
+        let n = self.node_edits.iter().find(|e| e.dirty(self.cols())).and_then(|e| find_node(self.cols(), &e.id))?;
+        Some(tf(format!("Chưa lưu thiết lập của \"{}\"", short(n["name"].as_str().unwrap_or(""), 24))))
     }
 
     /// Writes what is only in memory yet, now.
@@ -1764,7 +1785,7 @@ impl Api {
         egui::Panel::bottom("api-status").frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let left = vec![if self.load.is_some() { tr("Đang tải…").to_string() } else if self.state.is_none() { tr("○ Chưa tải được workspace").to_string() } else { tr("● Sẵn sàng").to_string() }];
-                let right = vec![tf(format!("{} đã gửi", self.history.len())), if self.save.is_some() { tr("Đang lưu…").into() } else if self.state_dirty { tr("Môi trường có thay đổi chưa lưu").into() } else if let Some(n) = self.node_edits.iter().find(|e| e.dirty(self.cols())).and_then(|e| find_node(self.cols(), &e.id)) { tf(format!("Chưa lưu thiết lập của \"{}\"", short(n["name"].as_str().unwrap_or(""), 24))) } else { tr("Workspace Relay").into() }];
+                let right = vec![tf(format!("{} đã gửi", self.history.len())), if self.save.is_some() { tr("Đang lưu…").into() } else if let Some(m) = self.unsaved_settings() { m } else { tr("Workspace Relay").into() }];
                 let label = format!("▤ {}{}", tr("Console"), if self.log.is_empty() { String::new() } else { format!(" ({})", self.log.len()) });
                 let font = egui::FontId::proportional(11.5);
                 let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), p.fg2).size().x);
@@ -2669,7 +2690,7 @@ impl Api {
             if self.node_edits.iter().any(|e| e.id == id && e.dirty(self.cols())) {
                 self.modal = Some(Modal::CloseNode { id, name });
             } else {
-                self.node_edits.retain(|e| e.id != id);
+                close_node_edit(&mut self.node_edits, &id, self.tree_flight.iter().chain(&self.tree_queued));
                 self.node_open = None;
             }
         }
@@ -10641,6 +10662,24 @@ mod pass13_tests {
         assert_eq!(c, before);
         let mut twice = json!([{ "type": "collection", "id": "A", "items": [{ "id": "x" }, { "id": "x", "n": 2 }] }, { "type": "collection", "id": "B", "items": [] }]);
         assert!(!move_node(&mut twice, "x", "B"));
+    }
+
+    #[test]
+    fn settings_closed_while_they_are_saved_outlive_a_failure() {
+        let mut cols = json!([{ "type": "collection", "id": "A", "name": "Shop", "auth": { "type": "none" }, "variables": [], "items": [] }]);
+        let auth = json!({ "type": "bearer", "token": "t" });
+        let mut e = NodeEdit::new(&cols[0]);
+        e.auth = auth.clone();
+        let w = TreeWrite { id: "A".into(), before: NodeState::Settings { auth: cols[0]["auth"].clone(), vars: json!([]) }, after: NodeState::Settings { auth, vars: json!([]) } };
+        assert!(w.after.apply(&mut cols, "A"));
+        let mut edits = vec![e];
+        assert!(!edits[0].dirty(cols.as_array().unwrap()));
+        close_node_edit(&mut edits, "A", std::iter::once(&w));
+        // The save failed: the workspace goes back, and the edit counts as unsaved again.
+        assert!(w.before.apply(&mut cols, "A"));
+        assert!(edits.len() == 1 && edits[0].dirty(cols.as_array().unwrap()));
+        close_node_edit(&mut edits, "A", std::iter::empty());
+        assert!(edits.is_empty());
     }
 
     #[test]

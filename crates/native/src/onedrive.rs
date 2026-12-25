@@ -6382,10 +6382,20 @@ mod tests {
         assert_eq!((g.items, g.items_done, g.skipped, g.total, g.done), (1, 1, 1, 3, 3));
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(dst.join("sub").join("b.txt")).unwrap(), "bbb");
-        // Overwrite: a.txt replaced, sub merged; no part file left.
+        // Overwrite with that plan: sub was not there when it was asked about, so it is left alone.
+        std::fs::write(dst.join("sub").join("b.txt"), "own").unwrap();
+        let prog = Mutex::new(PasteProg::default());
+        run_paste(&items, false, true, &prog, &AtomicBool::new(false));
+        let g = prog.lock().unwrap().clone();
+        assert_eq!((g.items_done, g.skipped, g.errors.len()), (1, 1, 0));
+        assert_eq!(std::fs::read_to_string(dst.join("sub").join("b.txt")).unwrap(), "own");
+        // Pasted again, now asked about both: a.txt replaced, sub merged; no part file left.
+        let items = plan_paste(&[src.join("a.txt"), src.join("sub")], &dst, false, &probe).unwrap();
+        assert!(items[0].conflict && items[1].conflict);
         let prog = Mutex::new(PasteProg::default());
         run_paste(&items, false, true, &prog, &AtomicBool::new(false));
         assert_eq!(prog.lock().unwrap().items_done, 2);
+        assert_eq!(std::fs::read_to_string(dst.join("sub").join("b.txt")).unwrap(), "bbb");
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new a");
         assert!(!part_path(&dst.join("a.txt")).exists());
         assert!(src.join("a.txt").exists());
