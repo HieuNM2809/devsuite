@@ -1,7 +1,7 @@
 //! Toolbox page "So sánh văn bản": two texts side by side or as one unified list, with word,
 //! character or automatic (characters for a lone changed line) highlights inside changed lines, clipboard paste into the empty side, options to ignore whitespace / case / blank lines,
-//! next / previous change, copying the current change to the left or right (Alt+← / Alt+→) and
-//! saving an edited file back, UTF-8 and UTF-16 files, a minimap and a patch (unified diff) to
+//! next / previous change, copying changes to the left or right (Alt+← / Alt+→, with undo and
+//! redo) and saving an edited file back, finding text (Ctrl+F), UTF-8 and UTF-16 files, a minimap and a patch (unified diff) to
 //! copy or save.
 //!
 //! The diff runs on a worker thread (Myers, linear space, after dropping lines found on one side
@@ -99,6 +99,54 @@ pub mod engine {
         pub added: usize,
         pub removed: usize,
         pub opts: Opts,
+        /// How each text ends its lines (the comparison itself does not look at that).
+        pub left_eol: Eol,
+        pub right_eol: Eol,
+        /// The two texts are the same to the last character, line ends included.
+        pub exact: bool,
+        /// Columns of the widest line on either side (as drawn: a tab is four).
+        pub widest: usize,
+    }
+
+    /// The line ends a text uses.
+    #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+    pub enum Eol {
+        /// No line end at all.
+        #[default]
+        None,
+        Lf,
+        Crlf,
+        Mixed,
+    }
+
+    pub fn eol_of(s: &str) -> Eol {
+        let all = s.bytes().filter(|&c| c == b'\n').count();
+        let crlf = s.matches("\r\n").count();
+        match (all, crlf) {
+            (0, _) => Eol::None,
+            (_, 0) => Eol::Lf,
+            (a, c) if a == c => Eol::Crlf,
+            _ => Eol::Mixed,
+        }
+    }
+
+    /// Bytes of a line that are drawn; the rest of a longer one is cut.
+    pub const SHOWN: usize = 4000;
+
+    /// A line's drawn part, cut at a character boundary.
+    pub fn shown(l: &str) -> &str {
+        if l.len() <= SHOWN {
+            return l;
+        }
+        let mut e = SHOWN;
+        while !l.is_char_boundary(e) {
+            e -= 1;
+        }
+        &l[..e]
+    }
+
+    fn columns(l: &str) -> usize {
+        shown(l).chars().map(|c| if c == '\t' { 4 } else { 1 }).sum()
     }
 
     /// Splits a text into lines without their endings (`\n` or `\r\n`); also says whether the
@@ -151,7 +199,12 @@ pub mod engine {
     pub fn diff_texts(a: &str, b: &str, o: Opts) -> Diff {
         let (left, left_nl) = split_lines(a);
         let (right, right_nl) = split_lines(b);
-        diff_lines(left, left_nl, right, right_nl, o)
+        let mut d = diff_lines(left, left_nl, right, right_nl, o);
+        d.left_eol = eol_of(a);
+        d.right_eol = eol_of(b);
+        d.exact = a.strip_prefix('\u{feff}').unwrap_or(a) == b.strip_prefix('\u{feff}').unwrap_or(b);
+        d.widest = d.left.iter().chain(&d.right).map(|l| columns(l)).max().unwrap_or(0);
+        d
     }
 
     /// Compares two lists of lines.
@@ -183,7 +236,7 @@ pub mod engine {
         }
         let ulines = unify(&rows);
         let ublocks = runs(ulines.len(), |k| ulines[k].change);
-        Diff { left, right, left_nl, right_nl, rows, ulines, blocks, ublocks, added, removed, opts: o }
+        Diff { left, right, left_nl, right_nl, rows, ulines, blocks, ublocks, added, removed, opts: o, ..Default::default() }
     }
 
     /// Changes up to this many removed × added lines look for similar lines to pair.
@@ -798,6 +851,52 @@ pub mod engine {
         s
     }
 
+    /// [`take_block`] as a text: `target` and `source` are the raw texts `d` compared. Lines the
+    /// target keeps keep their own line ends; the ones taken over get the target's usual one (the
+    /// source's when the target has none). `nl`: whether the result ends with a line end.
+    pub fn take_block_text(d: &Diff, block: Range<u32>, into_left: bool, target: &str, source: &str, nl: bool) -> String {
+        let usual = |s: &str| {
+            let all = s.bytes().filter(|&c| c == b'\n').count();
+            (all > 0).then(|| if s.matches("\r\n").count() * 2 > all { "\r\n" } else { "\n" })
+        };
+        let eol = usual(target).or_else(|| usual(source)).unwrap_or("\n");
+        let raw: Vec<&str> = target.strip_prefix('\u{feff}').unwrap_or(target).split_inclusive('\n').collect();
+        let mut out: Vec<(&str, &str)> = Vec::with_capacity(raw.len() + 8);
+        for (k, row) in d.rows.iter().enumerate() {
+            let taken = block.contains(&(k as u32));
+            let (line, lines) = if into_left != taken { (row.l, &d.left) } else { (row.r, &d.right) };
+            let Some(i) = line else { continue };
+            let text = lines[i as usize].as_str();
+            let end = if taken { eol } else { raw.get(i as usize).and_then(|r| r.get(text.len()..)).filter(|e| e.ends_with('\n')).unwrap_or(eol) };
+            out.push((text, end));
+        }
+        let last = out.len().saturating_sub(1);
+        let mut s = String::with_capacity(target.len() + 64);
+        for (k, (text, end)) in out.into_iter().enumerate() {
+            s.push_str(text);
+            if k < last || nl {
+                s.push_str(end);
+            }
+        }
+        s
+    }
+
+    /// The items (side-by-side rows, or unified lines) with `needle` in them, upper / lower case
+    /// alike.
+    pub fn find(d: &Diff, needle: &str, uni: bool) -> Vec<u32> {
+        let q = needle.to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let has = |l: Option<u32>, lines: &[String]| l.is_some_and(|i| lines[i as usize].to_lowercase().contains(&q));
+        if uni {
+            // An unchanged line has both numbers but shows the left text only.
+            (0..d.ulines.len()).filter(|&k| if d.ulines[k].sign == b'+' { has(d.ulines[k].r, &d.right) } else { has(d.ulines[k].l, &d.left) }).map(|k| k as u32).collect()
+        } else {
+            (0..d.rows.len()).filter(|&k| has(d.rows[k].l, &d.left) || has(d.rows[k].r, &d.right)).map(|k| k as u32).collect()
+        }
+    }
+
     /// The change (index in `blocks`, which are sorted and apart) that contains item `i`.
     pub fn block_at(blocks: &[Range<u32>], i: u32) -> Option<usize> {
         let k = blocks.partition_point(|b| b.end <= i);
@@ -853,8 +952,16 @@ enum View {
     Unified,
 }
 
+/// A file's modification time and size, to notice a change made by another program.
+type Stamp = (std::time::SystemTime, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 /// One text: what is in its editor and where it came from.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Side {
     text: String,
     /// File name (or empty when typed / pasted).
@@ -868,6 +975,10 @@ struct Side {
     edited: bool,
     /// How the opened file was stored.
     enc: Enc,
+    /// Every line end is CRLF: a line typed in the editor (which adds LF) is saved the same way.
+    crlf: bool,
+    /// The file on disk when it was read or saved.
+    stamp: Option<Stamp>,
 }
 
 impl Side {
@@ -885,7 +996,25 @@ impl Side {
         self.force_edit = false;
         self.edited = false;
         self.enc = Enc::Utf8;
+        self.stamp = None;
+        self.crlf = engine::eol_of(&self.text) == engine::Eol::Crlf;
         self.reindex();
+    }
+    /// A file read from disk.
+    fn open(path: PathBuf) -> Result<Side, String> {
+        // Before reading: a write in between is then noticed when saving.
+        let stamp = stamp(&path);
+        let (text, enc) = read_text(&path)?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut s = Side::default();
+        s.set(text, name, Some(path));
+        s.enc = enc;
+        s.stamp = stamp;
+        Ok(s)
+    }
+    /// An opened file changed here (typed into, or a change copied over) and not saved.
+    fn dirty(&self) -> bool {
+        self.path.is_some() && self.edited
     }
     fn lines(&self) -> usize {
         self.starts.len()
@@ -897,6 +1026,54 @@ impl Side {
         let s = self.starts[i];
         let e = self.starts.get(i + 1).copied().unwrap_or(self.text.len());
         self.text[s..e].trim_end_matches(['\n', '\r'])
+    }
+}
+
+/// A question waiting for an answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ask {
+    /// Read the files again over edits.
+    Reload,
+    /// Save one side (right?) over a file that changed on disk since it was read.
+    Overwrite(bool),
+}
+
+/// The find bar of the comparison.
+#[derive(Default)]
+struct Find {
+    open: bool,
+    text: String,
+    /// Put the cursor in the box on the next frame.
+    focus: bool,
+    /// The items that match, for `key` (text, comparison, unified view).
+    hits: Vec<u32>,
+    key: Option<(String, u64, bool)>,
+    /// The hit shown (index in `hits`).
+    at: Option<usize>,
+}
+
+/// Steps back through at most this many copied changes, and this much text.
+const HIST_MAX: usize = 50;
+const HIST_BYTES: usize = 64 * 1024 * 1024;
+
+/// Keeps a side's earlier text, dropping the oldest ones past the limits.
+fn push_hist(hist: &mut Vec<(bool, Side)>, right: bool, s: Side) {
+    hist.push((right, s));
+    let mut bytes: usize = hist.iter().map(|h| h.1.text.len()).sum();
+    while hist.len() > 1 && (hist.len() > HIST_MAX || bytes > HIST_BYTES) {
+        bytes -= hist.remove(0).1.text.len();
+    }
+}
+
+/// Where item `i` is among the shown rows: its index, or the start of the fold hiding it.
+fn shown_at(disp: &[Disp], i: u32) -> Option<Result<usize, u32>> {
+    let k = disp.partition_point(|d| match *d {
+        Disp::Item(x) => x < i,
+        Disp::Fold(_, e) => e <= i,
+    });
+    match *disp.get(k)? {
+        Disp::Item(x) => (x == i).then_some(Ok(k)),
+        Disp::Fold(s, _) => (s <= i).then_some(Err(s)),
     }
 }
 
@@ -951,6 +1128,7 @@ const MAX_FILE: u64 = 64 * 1024 * 1024;
 const DEBOUNCE: f64 = 0.35;
 const RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
+const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
 
 struct Job {
     gen: u64,
@@ -988,8 +1166,7 @@ pub struct State {
     paste_into: Option<(bool, f64, bool)>,
     /// The editors' rects (file drop target).
     ed_rects: [Rect; 2],
-    /// Asking before a reload throws away edits.
-    confirm_reload: bool,
+    ask: Option<Ask>,
     /// The comparison of these inputs (`gen`) failed: not tried again until they change.
     failed_gen: Option<u64>,
     /// What each side (left, right) held before it was cleared, pasted over or replaced by an
@@ -997,23 +1174,30 @@ pub struct State {
     undo: [Option<Side>; 2],
     /// Spaces and tabs drawn as · and → in the comparison.
     show_ws: bool,
-    /// The side (right?) the last copied change went into: Ctrl+Z in the comparison puts back
-    /// what it held before.
-    last_apply: Option<bool>,
+    /// What a side (right?) held before each copied change, newest last: Ctrl+Z in the
+    /// comparison steps back through them, Ctrl+Y forward again through `redo`.
+    hist: Vec<(bool, Side)>,
+    redo: Vec<(bool, Side)>,
+    /// Scroll to the current change once the comparison after a copied change is there.
+    follow: bool,
+    find: Find,
+    /// Test switch (see `default`): what a screenshot run opens.
+    demo: Option<String>,
 }
 
 impl Default for State {
     fn default() -> Self {
         let mut s = load_saved();
         let (mut left, mut right) = (Side::default(), Side::default());
-        // Test switch: DEVSUITE_NATIVE_DIFF=<left file>|<right file>[|side|unified] opens two files.
+        let mut demo = None;
+        // Test switch: DEVSUITE_NATIVE_DIFF=<left file>|<right file>[|input|side|unified[|options|more|pick|find=<text>]]
+        // opens two files; the last part (screenshot runs only) opens a menu, picks the second
+        // change or finds a text.
         if let Ok(v) = std::env::var("DEVSUITE_NATIVE_DIFF") {
             let mut it = v.split('|');
             for side in [&mut left, &mut right] {
-                let path = PathBuf::from(it.next().unwrap_or_default());
-                if let Ok((text, enc)) = read_text(&path) {
-                    side.set(text, path.file_name().unwrap_or_default().to_string_lossy().into_owned(), Some(path));
-                    side.enc = enc;
+                if let Ok(s) = Side::open(PathBuf::from(it.next().unwrap_or_default())) {
+                    *side = s;
                 }
             }
             s.view = match it.next() {
@@ -1021,6 +1205,7 @@ impl Default for State {
                 Some("unified") => View::Unified,
                 _ => View::Input,
             };
+            demo = it.next().filter(|_| std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()).map(str::to_string);
         }
         State {
             left,
@@ -1045,11 +1230,15 @@ impl Default for State {
             intra: Default::default(),
             paste_into: None,
             ed_rects: [Rect::NOTHING; 2],
-            confirm_reload: false,
+            ask: None,
             failed_gen: None,
             undo: [None, None],
             show_ws: s.show_ws,
-            last_apply: None,
+            hist: Vec::new(),
+            redo: Vec::new(),
+            follow: false,
+            find: Find::default(),
+            demo,
         }
     }
 }
@@ -1163,34 +1352,6 @@ fn build_layout(n: usize, change: impl Fn(usize) -> Option<u8>, fold: bool, expa
 /// A toolbar separator with the gap after it.
 const SEP_W: f32 = 19.0;
 
-/// A toggle chip 30 px tall: a small check box and a label.
-fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, tip: &str, on: &mut bool) -> bool {
-    let font = FontId::proportional(12.5);
-    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.fg).size().x);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 38.0, 30.0), Sense::click());
-    let (h, _) = kit::anim(ui, &resp);
-    let fill = if *on { kit::accent_bg(p) } else { kit::mix(p.bg2, p.bg3, h) };
-    let stroke = if *on { p.accent.gamma_multiply(0.6) } else { kit::mix(crate::theme::border2(p), p.accent, h * 0.7) };
-    ui.painter().rect(rect, 7.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-    let bx = Rect::from_center_size(egui::pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(13.0));
-    if *on {
-        ui.painter().rect_filled(bx, 3.0, p.accent);
-        crate::icons::paint(ui, bx, "check", 11.0, Color32::WHITE);
-    } else {
-        ui.painter().rect_stroke(bx, 3.0, Stroke::new(1.2, p.fg3), egui::StrokeKind::Inside);
-    }
-    ui.painter().text(egui::pos2(rect.left() + 30.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font, if *on { p.fg } else { p.fg2 });
-    if resp.has_focus() && resp.focused_via().is_some() {
-        ui.painter().rect_stroke(rect, 7.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-    }
-    let resp = resp.on_hover_text(tip);
-    if resp.clicked() {
-        *on = !*on;
-        return true;
-    }
-    false
-}
-
 /// A `kit::btn` that may be disabled. Not `add_enabled_ui`: its child ui cannot move to the next
 /// row of a wrapping toolbar, so the button ran past the right edge and stretched the page.
 fn btn_if(ui: &mut egui::Ui, p: &Palette, on: bool, icon: &str, label: &str) -> egui::Response {
@@ -1205,6 +1366,45 @@ fn group(ui: &mut egui::Ui, p: &Palette, w: f32) {
     } else {
         kit::tb_sep(ui, p);
     }
+}
+
+fn find_id() -> egui::Id {
+    egui::Id::NULL.with("tbdiff-find")
+}
+
+/// The page's shortcuts: (keys, what they do).
+fn key_help() -> [(&'static str, &'static str); 11] {
+    [
+        ("Ctrl+Enter", t("Mở so sánh từ thẻ Soạn")),
+        ("F7 / Alt+↓", t("Thay đổi kế tiếp")),
+        ("Shift+F7 / Alt+↑", t("Thay đổi trước")),
+        ("Alt+← / Alt+→", t("Sao chép thay đổi đang chọn sang trái / phải")),
+        ("Ctrl+Z / Ctrl+Y", t("Hoàn tác / làm lại lần sao chép thay đổi")),
+        ("Ctrl+F", t("Tìm trong hai văn bản")),
+        ("Ctrl+S", t("Lưu tệp đã sửa, nếu không có thì lưu patch")),
+        ("Ctrl+Shift+C", t("Sao chép patch")),
+        ("Ctrl+Shift+V", t("Dán bộ nhớ tạm vào bên còn trống")),
+        ("F5", t("Tải lại tệp từ đĩa")),
+        (t("Shift + lăn chuột"), t("Cuộn ngang")),
+    ]
+}
+
+/// What the comparison does not show between two texts: their line ends. None when they agree.
+fn eol_note(d: &Diff) -> Option<String> {
+    use engine::Eol;
+    let name = |e: Eol| match e {
+        Eol::Lf => "LF",
+        Eol::Crlf => "CRLF",
+        _ => t("lẫn lộn"),
+    };
+    let (a, b) = (d.left_eol, d.right_eol);
+    if a != b && a != Eol::None && b != Eol::None {
+        return Some(tf(format!("Kiểu xuống dòng: trái {}, phải {}", name(a), name(b))));
+    }
+    if d.blocks.is_empty() && !d.left.is_empty() && !d.right.is_empty() && d.left_nl != d.right_nl {
+        return Some(if d.left_nl { t("Chỉ bên trái có xuống dòng ở cuối") } else { t("Chỉ bên phải có xuống dòng ở cuối") }.to_string());
+    }
+    None
 }
 
 /// How many of the labels (`extras`: the width each adds to its button) to drop, first to last,
@@ -1243,15 +1443,7 @@ fn ws_runs(s: &str) -> Vec<(bool, String)> {
 /// A line as a layout job: tabs as four spaces, `spans` on a coloured background. With
 /// `ws_col`, spaces and tabs are drawn visibly (see [`ws_runs`]) in that colour.
 fn line_job(text: &str, spans: &[Range<usize>], font: &FontId, fg: Color32, hl: Color32, ws_col: Option<Color32>) -> egui::text::LayoutJob {
-    // Very long lines are cut for drawing.
-    let mut text = text;
-    if text.len() > 4000 {
-        let mut e = 4000;
-        while !text.is_char_boundary(e) {
-            e -= 1;
-        }
-        text = &text[..e];
-    }
+    let text = engine::shown(text);
     let mut job = egui::text::LayoutJob::default();
     let normal = egui::TextFormat { font_id: font.clone(), color: fg, ..Default::default() };
     let marked = egui::TextFormat { font_id: font.clone(), color: fg, background: hl, ..Default::default() };
@@ -1301,12 +1493,15 @@ impl State {
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
 
-        if self.view != View::Input && ctx.input(|i| i.key_pressed(egui::Key::F7)) {
+        if self.view != View::Input && self.ask.is_none() && ctx.input(|i| i.key_pressed(egui::Key::F7)) {
             let back = ctx.input(|i| i.modifiers.shift);
             self.go(if back { -1 } else { 1 });
         }
+        if self.demo.is_some() {
+            ctx.request_repaint();
+        }
         self.keys(&ctx);
-        self.reload_confirm_ui(&ctx, p);
+        self.ask_ui(&ctx, p);
 
         // The status bar first (bottom), then the body in the rest.
         let full = ui.available_rect_before_wrap();
@@ -1331,8 +1526,22 @@ impl State {
         self.edited_at = None;
     }
 
+    /// Forgets the copied changes to step back to: the texts changed in another way since.
+    fn forget(&mut self) {
+        self.hist.clear();
+        self.redo.clear();
+    }
+
+    /// Opens the comparison from the editors, from its top.
+    fn open_compare(&mut self) {
+        self.view = View::Side;
+        self.scroll_to = Some(0.0);
+        self.cur = None;
+        self.save();
+    }
+
     fn touch_typed(&mut self, now: f64) {
-        self.last_apply = None;
+        self.forget();
         self.gen += 1;
         self.edited_at = Some(now);
     }
@@ -1354,8 +1563,7 @@ impl State {
     /// Keeps what a side holds (when it is not empty) as its undo step and leaves it empty:
     /// called before clearing it, pasting over it or opening a file into it.
     fn stash(&mut self, right: bool) {
-        // The undo slot now holds something else than the copied change replaced.
-        self.last_apply = None;
+        self.forget();
         let old = std::mem::take(self.side_mut(right));
         if !old.text.is_empty() {
             self.undo[right as usize] = Some(old);
@@ -1365,8 +1573,7 @@ impl State {
     /// Puts back what a side held before; what it holds now becomes the step to redo.
     fn undo_side(&mut self, right: bool) {
         let Some(old) = self.undo[right as usize].take() else { return };
-        // The slot now holds the redo step: Ctrl+Z after a copied change must not "undo" again.
-        self.last_apply = None;
+        self.forget();
         let now = std::mem::replace(self.side_mut(right), old);
         if !now.text.is_empty() {
             self.undo[right as usize] = Some(now);
@@ -1375,12 +1582,10 @@ impl State {
     }
 
     fn open_into(&mut self, ctx: &egui::Context, right: bool, path: PathBuf) {
-        match read_text(&path) {
-            Ok((text, enc)) => {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match Side::open(path) {
+            Ok(s) => {
                 self.stash(right);
-                self.side_mut(right).set(text, name, Some(path));
-                self.side_mut(right).enc = enc;
+                *self.side_mut(right) = s;
                 self.touch();
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
@@ -1409,7 +1614,7 @@ impl State {
     fn swap(&mut self) {
         std::mem::swap(&mut self.left, &mut self.right);
         self.undo.swap(0, 1);
-        self.last_apply = self.last_apply.map(|r| !r);
+        self.hist.iter_mut().chain(&mut self.redo).for_each(|h| h.0 = !h.0);
         self.touch();
     }
 
@@ -1439,10 +1644,7 @@ impl State {
             if open {
                 let both = !self.left.text.is_empty() && !self.right.text.is_empty();
                 if both && self.view == View::Input {
-                    self.view = View::Side;
-                    self.scroll_to = Some(0.0);
-                    self.cur = None;
-                    self.save();
+                    self.open_compare();
                 }
                 let msg = match (right, both) {
                     (false, _) => t("Đã dán vào bên trái — dán lần nữa để điền bên phải"),
@@ -1543,8 +1745,18 @@ impl State {
             self.side_lay.expanded.clear();
             self.uni_lay.expanded.clear();
         }
-        self.cur = self.cur.filter(|&c| c < self.diff.as_ref().map_or(0, |d| d.blocks.len()));
+        // After the last change was copied over, the one before it is next.
+        let last = self.diff.as_ref().and_then(|d| d.blocks.len().checked_sub(1));
+        self.cur = self.cur.and_then(|c| last.map(|l| c.min(l)));
         self.relayout();
+        if std::mem::take(&mut self.follow) {
+            if let Some(&s) = self.cur.and_then(|c| self.lay().starts.get(c)) {
+                let y = s as f32 * ROW_H;
+                if y < self.off || y + 2.0 * ROW_H > self.off + self.view_h {
+                    self.scroll_to = Some((y - self.view_h * 0.3).max(0.0));
+                }
+            }
+        }
     }
 
     fn relayout(&mut self) {
@@ -1593,7 +1805,7 @@ impl State {
 
     fn keys(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
-        if self.confirm_reload {
+        if self.ask.is_some() {
             return;
         }
         let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
@@ -1613,16 +1825,38 @@ impl State {
             ctx.copy_text(self.patch());
             kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép patch"));
         }
-        if self.ready() && sc(Modifiers::COMMAND, Key::S) {
-            self.save_patch(ctx);
-        }
-        if self.view != View::Input && sc(Modifiers::COMMAND, Key::Z) {
-            match self.last_apply.take() {
-                Some(right) if self.undo[right as usize].is_some() => {
-                    self.undo_side(right);
-                    kit::toast(ctx, kit::Kind::Ok, t("Đã hoàn tác lần sao chép thay đổi"));
+        // A changed file first: that is what Ctrl+S means while merging two files.
+        let dirty = self.left.dirty() || self.right.dirty();
+        if (dirty || self.ready()) && sc(Modifiers::COMMAND, Key::S) {
+            if dirty {
+                for right in [false, true] {
+                    if self.ask.is_none() && self.side_mut(right).dirty() {
+                        self.save_side(ctx, right, false);
+                    }
                 }
-                _ => kit::toast(ctx, kit::Kind::Info, t("Không có gì để hoàn tác")),
+            } else {
+                self.save_patch(ctx);
+            }
+        }
+        if self.view == View::Input && !(self.left.text.is_empty() && self.right.text.is_empty()) && sc(Modifiers::COMMAND, Key::Enter) {
+            self.open_compare();
+        }
+        if self.view != View::Input {
+            if sc(Modifiers::COMMAND, Key::F) {
+                self.find.open = true;
+                self.find.focus = true;
+            }
+            if self.find.open && sc(Modifiers::NONE, Key::Escape) {
+                self.find.open = false;
+            }
+            // The find box, while typing in it, keeps its own undo.
+            let typing = self.find.open && ctx.memory(|m| m.has_focus(find_id()));
+            // Ctrl+Shift+Z first: Ctrl+Z alone would also match it.
+            if !typing && (sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || sc(Modifiers::COMMAND, Key::Y)) {
+                self.step_applied(ctx, true);
+            }
+            if !typing && sc(Modifiers::COMMAND, Key::Z) {
+                self.step_applied(ctx, false);
             }
         }
         if sc(Modifiers::NONE, Key::F5) {
@@ -1645,48 +1879,88 @@ impl State {
             kit::toast(ctx, kit::Kind::Info, t("Chọn một thay đổi (F7) trước"));
             return;
         };
-        let lines = engine::take_block(&d, block.clone(), into_left);
         // The newline after the last line belongs to that line: it comes along when the
         // change reaches the end.
         let at_end = block.end as usize == d.rows.len();
         let (own_nl, other_nl) = if into_left { (d.left_nl, d.right_nl) } else { (d.right_nl, d.left_nl) };
-        let nl = if at_end { other_nl } else { own_nl };
-        let source_crlf = if into_left { self.right.text.contains("\r\n") } else { self.left.text.contains("\r\n") };
         let into_right = !into_left;
-        // What the target held is kept as its undo step: copying a change over replaces that
-        // part of it, and it could not be got back otherwise.
-        let old = std::mem::take(self.side_mut(into_right));
-        let crlf = if old.text.is_empty() { source_crlf } else { old.text.contains("\r\n") };
-        let text = engine::join_lines(&lines, nl, crlf);
-        let (name, path, enc) = (old.name.clone(), old.path.clone(), old.enc);
-        self.undo[into_right as usize] = Some(old);
-        let target = self.side_mut(into_right);
-        target.set(text, name, path);
-        target.enc = enc;
-        target.edited = true;
-        self.last_apply = Some(into_right);
+        let (target, source) = if into_left { (&self.left, &self.right) } else { (&self.right, &self.left) };
+        let text = engine::take_block_text(&d, block, into_left, &target.text, &source.text, if at_end { other_nl } else { own_nl });
+        let old = target.clone();
+        // The editor's own undo button goes back to before the first copied change.
+        if !self.hist.iter().any(|h| h.0 == into_right) && !old.text.is_empty() {
+            self.undo[into_right as usize] = Some(old.clone());
+        }
+        let side = self.side_mut(into_right);
+        if old.text.is_empty() {
+            side.crlf = engine::eol_of(&text) == engine::Eol::Crlf;
+        }
+        side.text = text;
+        side.edited = true;
+        side.reindex();
+        push_hist(&mut self.hist, into_right, old);
+        self.redo.clear();
+        self.follow = true;
         self.touch();
         let msg = if into_left { t("Đã sao chép thay đổi sang bên trái (Ctrl+Z để hoàn tác)") } else { t("Đã sao chép thay đổi sang bên phải (Ctrl+Z để hoàn tác)") };
         kit::toast(ctx, kit::Kind::Ok, msg);
     }
 
+    /// Steps back (or, with `forward`, on again) through the copied changes.
+    fn step_applied(&mut self, ctx: &egui::Context, forward: bool) {
+        let from = if forward { &mut self.redo } else { &mut self.hist };
+        let Some((right, side)) = from.pop() else {
+            kit::toast(ctx, kit::Kind::Info, if forward { t("Không có gì để làm lại") } else { t("Không có gì để hoàn tác") });
+            return;
+        };
+        let now = std::mem::replace(self.side_mut(right), side);
+        push_hist(if forward { &mut self.hist } else { &mut self.redo }, right, now);
+        self.follow = true;
+        self.touch();
+        kit::toast(ctx, kit::Kind::Ok, if forward { t("Đã làm lại lần sao chép thay đổi") } else { t("Đã hoàn tác lần sao chép thay đổi") });
+    }
+
     /// Writes an opened file's edited text back over it (same encoding; UTF-16 becomes UTF-8
-    /// with a BOM). A file that was not valid UTF-8 is not written, so it cannot be damaged.
-    fn save_side(&mut self, ctx: &egui::Context, right: bool) {
+    /// with a BOM). A file that was not valid UTF-8 is not written, so it cannot be damaged; one
+    /// changed on disk since it was read is asked about first unless `force`.
+    fn save_side(&mut self, ctx: &egui::Context, right: bool, force: bool) {
         let side = if right { &self.right } else { &self.left };
         let Some(path) = side.path.clone() else { return };
         if side.enc == Enc::Lossy {
             kit::toast(ctx, kit::Kind::Error, t("Tệp có byte không phải UTF-8 nên không lưu đè, để khỏi làm hỏng tệp"));
             return;
         }
-        let text = if matches!(side.enc, Enc::Utf8Bom | Enc::Utf16) { format!("\u{feff}{}", side.text) } else { side.text.clone() };
+        if !force && stamp(&path) != side.stamp {
+            self.ask = Some(Ask::Overwrite(right));
+            return;
+        }
+        // The editor ends the lines typed in it with LF.
+        let fixed = (side.crlf && engine::eol_of(&side.text) != engine::Eol::Crlf).then(|| side.text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        let body = fixed.as_ref().unwrap_or(&side.text);
+        let text = if matches!(side.enc, Enc::Utf8Bom | Enc::Utf16) { format!("\u{feff}{body}") } else { body.clone() };
         match crate::theme::write_atomic(&path, &text) {
             Ok(()) => {
+                let now = stamp(&path);
+                let was = side.enc;
+                let enc = if was == Enc::Utf16 { Enc::Utf8Bom } else { was };
+                // The texts kept to step back to no longer match the file: they count as edited.
+                let undo = self.undo.iter_mut().flatten();
+                for old in self.hist.iter_mut().chain(&mut self.redo).map(|h| &mut h.1).chain(undo).filter(|s| s.path.as_ref() == Some(&path)) {
+                    old.edited = true;
+                    old.enc = enc;
+                    old.stamp = now;
+                }
                 let s = self.side_mut(right);
                 s.edited = false;
+                s.enc = enc;
+                s.stamp = now;
                 let name = s.name.clone();
-                if s.enc == Enc::Utf16 {
-                    s.enc = Enc::Utf8Bom;
+                if let Some(body) = fixed {
+                    s.text = body;
+                    s.reindex();
+                    self.touch();
+                }
+                if was == Enc::Utf16 {
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {} (dạng UTF-8)", name)));
                 } else {
                     kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", name)));
@@ -1709,22 +1983,20 @@ impl State {
         if self.left.path.is_none() && self.right.path.is_none() {
             kit::toast(ctx, kit::Kind::Info, t("Chưa mở tệp nào để tải lại"));
         } else if (self.left.path.is_some() && self.left.edited) || (self.right.path.is_some() && self.right.edited) {
-            self.confirm_reload = true;
+            self.ask = Some(Ask::Reload);
         } else {
             self.reload(ctx);
         }
     }
 
     fn reload(&mut self, ctx: &egui::Context) {
-        self.last_apply = None;
+        self.forget();
         let mut n = 0;
         for right in [false, true] {
             let Some(path) = self.side_mut(right).path.clone() else { continue };
-            match read_text(&path) {
-                Ok((text, enc)) => {
-                    let name = self.side_mut(right).name.clone();
-                    self.side_mut(right).set(text, name, Some(path));
-                    self.side_mut(right).enc = enc;
+            match Side::open(path) {
+                Ok(s) => {
+                    *self.side_mut(right) = s;
                     n += 1;
                 }
                 Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
@@ -1736,37 +2008,44 @@ impl State {
         }
     }
 
-    fn reload_confirm_ui(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.confirm_reload {
-            return;
-        }
+    fn ask_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(ask) = self.ask else { return };
+        let (title, text, ok) = match ask {
+            Ask::Reload => (t("Tải lại tệp từ đĩa?"), t("Những gì bạn đã sửa trong ô nhập sẽ bị thay bằng nội dung tệp trên đĩa.").to_string(), t("Tải lại")),
+            Ask::Overwrite(right) => {
+                let name = if right { &self.right.name } else { &self.left.name };
+                (t("Tệp đã đổi trên đĩa"), tf(format!("{name} đã bị chương trình khác sửa (hoặc xoá) từ lúc mở ở đây. Lưu sẽ ghi đè các thay đổi đó.")), t("Vẫn lưu"))
+            }
+        };
         let (mut yes, mut no) = (false, false);
-        let r = egui::Modal::new(egui::Id::NULL.with("tbdiff-reload"))
+        let r = egui::Modal::new(egui::Id::NULL.with("tbdiff-ask"))
             .frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
             .show(ctx, |ui| {
-                ui.set_width(360.0_f32.min(ctx.content_rect().width() - 60.0));
-                ui.label(RichText::new(t("Tải lại tệp từ đĩa?")).family(crate::theme::semibold()).size(15.0));
+                ui.set_width(380.0_f32.min(ctx.content_rect().width() - 60.0));
+                ui.label(RichText::new(title).family(crate::theme::semibold()).size(15.0));
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(t("Những gì bạn đã sửa trong ô nhập sẽ bị thay bằng nội dung tệp trên đĩa.")).color(p.fg2)).wrap());
+                ui.add(egui::Label::new(RichText::new(text).color(p.fg2)).wrap());
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    yes = ui.add_sized([90.0, 30.0], kit::primary(t("Tải lại"), p)).clicked();
+                    yes = kit::danger_btn(ui, p, "", ok).clicked();
                     no = kit::btn(ui, p, "", t("Huỷ")).clicked();
                 });
             });
-        if r.should_close() {
-            no = true;
-        }
         if yes {
-            self.confirm_reload = false;
-            self.reload(ctx);
-        } else if no {
-            self.confirm_reload = false;
+            self.ask = None;
+            match ask {
+                Ask::Reload => self.reload(ctx),
+                Ask::Overwrite(right) => self.save_side(ctx, right, true),
+            }
+        } else if no || r.should_close() {
+            self.ask = None;
         }
     }
 
     // ---------- toolbar / status ----------
 
+    /// One calm row (two in a small window): the view, stepping through the changes while there
+    /// are any, then a few actions; what is set once or used rarely is in the two menus.
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -1780,53 +2059,23 @@ impl State {
                     self.cur = None;
                     self.save();
                 }
-                kit::tb_sep(ui, p);
-                let mut o = self.opts;
-                let mut ch = chip(ui, p, t("Khoảng trắng"), t("Bỏ qua khác biệt về khoảng trắng"), &mut o.ws);
-                ch |= chip(ui, p, t("Hoa/thường"), t("Bỏ qua khác biệt chữ hoa, chữ thường"), &mut o.case);
-                ch |= chip(ui, p, t("Dòng trống"), t("Bỏ qua dòng trống"), &mut o.blank);
-                if ch {
-                    self.opts = o;
-                    self.touch();
-                    self.save();
-                }
-                let text_w = |ui: &egui::Ui, s: &str, font: FontId| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font, p.fg).size().x);
-                if self.view != View::Input {
-                    let grans = [(Gran::Word, t("Theo từ")), (Gran::Auto, t("Thông minh")), (Gran::Char, t("Theo ký tự"))];
-                    let w = grans.iter().map(|g| text_w(ui, g.1, FontId::new(12.5, crate::theme::semibold())) + 22.0).sum::<f32>() + 6.0;
-                    group(ui, p, w);
-                    let mut gran = self.gran;
-                    if kit::seg(ui, p, &mut gran, &grans) {
-                        self.gran = gran;
-                        self.intra.clear();
-                        self.save();
-                    }
-                    if chip(ui, p, t("Thu gọn"), t("Ẩn các đoạn giống nhau dài, chỉ giữ 3 dòng quanh mỗi thay đổi"), &mut self.fold) {
-                        self.cur = None;
-                        self.relayout();
-                        self.save();
-                    }
-                    if chip(ui, p, "·→", t("Hiện dấu cách (·) và tab (→): thấy được khác biệt vô hình như tab thay cho dấu cách, khoảng trắng cuối dòng"), &mut self.show_ws) {
-                        self.save();
-                    }
-                }
-                // Previous, the counter and next; with the two copy buttons in a comparison.
-                group(ui, p, if self.view == View::Input { 130.0 } else { 202.0 });
+                let comparing = self.view != View::Input;
                 let nb = self.diff.as_ref().map_or(0, |d| d.blocks.len());
-                let none = t("Không có thay đổi");
-                if btn_if(ui, p, nb > 0, "chevron-left", "").on_hover_text(t("Thay đổi trước (Shift+F7)")).on_disabled_hover_text(none).clicked() {
-                    self.go(-1);
-                }
-                let counter = match self.cur {
-                    Some(c) if nb > 0 => format!("{} / {}", c + 1, nb),
-                    _ => format!("– / {nb}"),
-                };
-                let (r, _) = ui.allocate_exact_size(Vec2::new(58.0, 30.0), Sense::hover());
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, counter, FontId::proportional(12.5), if nb > 0 { p.fg } else { p.fg3 });
-                if btn_if(ui, p, nb > 0, "chevron-right", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).on_disabled_hover_text(none).clicked() {
-                    self.go(1);
-                }
-                if self.view != View::Input {
+                if comparing && nb > 0 {
+                    // Previous, the counter, next and the two copy buttons.
+                    group(ui, p, 202.0);
+                    if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Thay đổi trước (Shift+F7)")).clicked() {
+                        self.go(-1);
+                    }
+                    let counter = match self.cur {
+                        Some(c) => format!("{} / {}", c + 1, nb),
+                        None => format!("– / {nb}"),
+                    };
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(58.0, 30.0), Sense::hover());
+                    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, counter, FontId::proportional(12.5), p.fg);
+                    if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).clicked() {
+                        self.go(1);
+                    }
                     let can = self.ready() && self.cur.is_some();
                     let r = btn_if(ui, p, can, "arrow-left", "");
                     if r.on_hover_text(t("Sao chép thay đổi đang chọn sang bên trái (Alt+←)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
@@ -1839,56 +2088,165 @@ impl State {
                 }
                 // The actions: labels are dropped while the group does not fit on what is left of the
                 // row, and when it does not fit even so, on a row of its own.
-                let files = self.left.path.is_some() || self.right.path.is_some();
-                let comparing = self.view != View::Input;
-                let labels = [t("Sao chép patch"), t("Đổi bên"), t("Từ bộ nhớ tạm")];
+                let text_w = |ui: &egui::Ui, s: &str, font: FontId| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font, p.fg).size().x);
+                let any = !(self.left.text.is_empty() && self.right.text.is_empty());
+                let go = (!comparing && any).then(|| (t("So sánh"), text_w(ui, t("So sánh"), FontId::new(13.0, crate::theme::semibold())) + 26.0));
+                let labels = if comparing { vec![t("Tìm"), t("Tuỳ chọn")] } else { vec![t("Đổi bên"), t("Tuỳ chọn"), t("Từ bộ nhớ tạm")] };
                 // A label adds its text and 16 px to the 30 px icon button.
-                let extras = labels.map(|l| text_w(ui, l, FontId::proportional(13.0)) + 16.0);
-                let icons = 4.0 + files as u8 as f32 + comparing as u8 as f32;
-                let base = icons * 36.0 + 24.0;
+                let extras: Vec<f32> = labels.iter().map(|l| text_w(ui, l, FontId::proportional(13.0)) + 16.0).collect();
+                // The menu button has no label.
+                let base = (labels.len() + 1) as f32 * 36.0 - 6.0 + go.map_or(0.0, |g| g.1 + 6.0);
                 group(ui, p, base);
-                let shown = labels_to_drop(ui.available_size_before_wrap().x, base, &extras);
-                let label = |i: usize| if i < shown { "" } else { labels[i] };
-                if kit::btn(ui, p, "swap", label(1)).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
+                let dropped = labels_to_drop(ui.available_size_before_wrap().x, base, &extras);
+                let label = |i: usize| if i < dropped { "" } else { labels[i] };
+                if let Some((text, _)) = go {
+                    if kit::primary_btn(ui, p, "", text).on_hover_text("Ctrl+Enter").clicked() {
+                        self.open_compare();
+                    }
+                }
+                if comparing {
+                    if kit::btn(ui, p, "search", label(0)).on_hover_text(t("Tìm trong hai văn bản (Ctrl+F)")).clicked() {
+                        self.find.open = true;
+                        self.find.focus = true;
+                    }
+                } else {
+                    if kit::btn(ui, p, "import", label(2)).on_hover_text(t("Dán bộ nhớ tạm vào bên trái nếu đang trống, nếu không thì bên phải; đủ hai bên thì mở so sánh (Ctrl+Shift+V)")).clicked() {
+                        let now = ctx.input(|i| i.time);
+                        self.paste_clipboard(&ctx, now);
+                    }
+                    if kit::btn(ui, p, "swap", label(0)).on_hover_text(t("Đổi chỗ văn bản trái và phải")).clicked() {
+                        self.swap();
+                    }
+                }
+                self.options_menu(ui, p, label(1));
+                self.more_menu(ui, p);
+            });
+        });
+    }
+
+    /// What the comparison ignores, as the options menu names it ("" for nothing).
+    fn ignored(&self) -> String {
+        let o = self.opts;
+        [(o.ws, t("Khoảng trắng")), (o.case, t("Hoa/thường")), (o.blank, t("Dòng trống"))].iter().filter(|x| x.0).map(|x| x.1).collect::<Vec<_>>().join(", ")
+    }
+
+    fn options_menu(&mut self, ui: &mut egui::Ui, p: &Palette, label: &str) {
+        let ignored = self.ignored();
+        let b = kit::btn(ui, p, "sliders", label);
+        if !ignored.is_empty() {
+            // A dot on the corner: something is left out of the comparison.
+            ui.painter().circle(b.rect.right_top() + Vec2::new(-3.0, 3.0), 4.0, p.accent, Stroke::new(1.5, p.panel));
+        }
+        let b = b.on_hover_ui(|ui| {
+            ui.label(t("Tuỳ chọn so sánh và hiển thị"));
+            if !ignored.is_empty() {
+                ui.label(tf(format!("Đang bỏ qua: {ignored}")));
+            }
+        });
+        self.demo_menu(ui.ctx(), "options", &b);
+        egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(260.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let head = |ui: &mut egui::Ui, s: &str| ui.label(RichText::new(s).size(11.5).color(p.fg3));
+            head(ui, t("Bỏ qua khi so sánh"));
+            let mut o = self.opts;
+            ui.checkbox(&mut o.ws, t("Khoảng trắng")).on_hover_text(t("Bỏ qua khác biệt về khoảng trắng"));
+            ui.checkbox(&mut o.case, t("Hoa/thường")).on_hover_text(t("Bỏ qua khác biệt chữ hoa, chữ thường"));
+            ui.checkbox(&mut o.blank, t("Dòng trống")).on_hover_text(t("Bỏ qua dòng trống"));
+            if o != self.opts {
+                self.opts = o;
+                self.touch();
+                self.save();
+            }
+            ui.separator();
+            head(ui, t("Tô phần khác trong dòng"));
+            let before = self.gran;
+            ui.radio_value(&mut self.gran, Gran::Auto, t("Thông minh")).on_hover_text(t("Dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"));
+            ui.radio_value(&mut self.gran, Gran::Word, t("Theo từ"));
+            ui.radio_value(&mut self.gran, Gran::Char, t("Theo ký tự"));
+            if self.gran != before {
+                self.intra.clear();
+                self.save();
+            }
+            ui.separator();
+            head(ui, t("Hiển thị"));
+            if ui.checkbox(&mut self.fold, t("Thu gọn đoạn giống nhau")).on_hover_text(t("Ẩn các đoạn giống nhau dài, chỉ giữ 3 dòng quanh mỗi thay đổi")).changed() {
+                self.relayout();
+                // The rows moved: back to the current change, or to the top.
+                let y = self.cur.and_then(|c| self.lay().starts.get(c).copied()).map_or(0.0, |s| s as f32 * ROW_H - self.view_h * 0.3);
+                self.scroll_to = Some(y.max(0.0));
+                self.save();
+            }
+            if ui.checkbox(&mut self.show_ws, t("Hiện dấu cách và tab")).on_hover_text(t("Hiện dấu cách (·) và tab (→): thấy được khác biệt vô hình như tab thay cho dấu cách, khoảng trắng cuối dòng")).changed() {
+                self.save();
+            }
+        });
+    }
+
+    fn more_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let b = kit::btn(ui, p, "more", "").on_hover_text(t("Thêm thao tác"));
+        self.demo_menu(&ctx, "more", &b);
+        egui::Popup::menu(&b).show(|ui| {
+            ui.set_min_width(300.0);
+            let item = |ui: &mut egui::Ui, on: bool, label: &str, keys: &str, why: &str| {
+                let r = ui.add_enabled(on, egui::Button::new(label).shortcut_text(RichText::new(keys).size(11.5).color(p.fg3)));
+                (if why.is_empty() { r } else { r.on_disabled_hover_text(why) }).clicked()
+            };
+            if self.view != View::Input {
+                if item(ui, true, t("Đổi bên"), "", "") {
                     self.swap();
                 }
-                if kit::btn(ui, p, "import", label(2)).on_hover_text(t("Dán bộ nhớ tạm vào bên trái nếu đang trống, nếu không thì bên phải; đủ hai bên thì mở so sánh (Ctrl+Shift+V)")).clicked() {
+                if item(ui, true, t("Từ bộ nhớ tạm"), "Ctrl+Shift+V", "") {
                     let now = ctx.input(|i| i.time);
                     self.paste_clipboard(&ctx, now);
                 }
-                if files {
-                    if kit::btn(ui, p, "refresh", "").on_hover_text(t("Tải lại tệp từ đĩa (F5)")).clicked() {
-                        self.ask_reload(&ctx);
+            }
+            let files = self.left.path.is_some() || self.right.path.is_some();
+            if item(ui, true, t("Mở hai tệp…"), "", "") {
+                self.pick_two(&ctx);
+            }
+            if item(ui, files, t("Tải lại tệp từ đĩa"), "F5", t("Chưa mở tệp nào để tải lại")) {
+                self.ask_reload(&ctx);
+            }
+            ui.separator();
+            let ready = self.ready();
+            let none = t("Không có thay đổi");
+            if item(ui, ready, t("Sao chép patch"), "Ctrl+Shift+C", none) {
+                ctx.copy_text(self.patch());
+                kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch"));
+            }
+            let one = ready && self.view != View::Input && self.cur.is_some();
+            if item(ui, one, t("Sao chép patch chỉ của thay đổi đang chọn"), "", t("Chọn một thay đổi (F7) để sao chép riêng patch của nó")) {
+                if let Some(s) = self.patch_one() {
+                    ctx.copy_text(s);
+                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
+                }
+            }
+            // With a changed file, Ctrl+S saves that file instead.
+            let dirty = self.left.dirty() || self.right.dirty();
+            if item(ui, ready, t("Lưu patch ra tệp…"), if dirty { "" } else { "Ctrl+S" }, none) {
+                self.save_patch(&ctx);
+            }
+            ui.separator();
+            ui.menu_button(t("Phím tắt"), |ui| {
+                egui::Grid::new("tbdiff-keys").num_columns(2).spacing([16.0, 5.0]).show(ui, |ui| {
+                    for (keys, what) in key_help() {
+                        ui.label(RichText::new(keys).monospace().size(12.0).color(p.accent));
+                        ui.label(RichText::new(what).size(12.5).color(p.fg2));
+                        ui.end_row();
                     }
-                }
-                let ready = self.ready();
-                let r = btn_if(ui, p, ready, "copy", label(0));
-                let tip = t("Sao chép unified diff (định dạng patch) — Ctrl+Shift+C");
-                if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                    let patch = self.patch();
-                    ctx.copy_text(patch);
-                    kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch"));
-                }
-                let r = btn_if(ui, p, ready, "save", "");
-                let tip = t("Lưu patch ra tệp… (Ctrl+S)");
-                if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                    self.save_patch(&ctx);
-                }
-                // Only where a change can be picked: while typing it could never be used.
-                if comparing {
-                    let one = ready && self.cur.is_some();
-                    let r = btn_if(ui, p, one, "diff", "");
-                    let tip = if one { t("Sao chép patch chỉ của thay đổi đang chọn") } else { t("Chọn một thay đổi (F7) để sao chép riêng patch của nó") };
-                    if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
-                        if let Some(s) = self.patch_one() {
-                            ctx.copy_text(s);
-                            kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
-                        }
-                    }
-                }
-                kit::icon_btn(ui, p, "keyboard", &format!("{}\n{}", t("Phím tắt:\nF7 / Shift+F7 — thay đổi kế tiếp / trước\nAlt+↓ / Alt+↑ — thay đổi kế tiếp / trước\nAlt+← / Alt+→ — sao chép thay đổi đang chọn sang trái / phải\nCtrl+Shift+C — sao chép patch\nCtrl+S — lưu patch ra tệp\nF5 — tải lại tệp từ đĩa\nCtrl+Shift+V — dán bộ nhớ tạm vào bên còn trống\nShift + lăn chuột — cuộn ngang\n\nThông minh: dòng sửa đơn lẻ tô theo ký tự, đoạn dài tô theo từ"), t("Ctrl+Z (khi đang so sánh) — hoàn tác lần sao chép thay đổi gần nhất")));
+                });
             });
         });
+    }
+
+    /// Opens the menu a screenshot run asked for, once.
+    fn demo_menu(&mut self, ctx: &egui::Context, name: &str, b: &egui::Response) {
+        if self.demo.as_deref() == Some(name) && ctx.input(|i| i.time) > 1.0 {
+            self.demo = None;
+            egui::Popup::open_id(ctx, egui::Popup::default_response_id(b));
+        }
     }
 
     fn patch_names(&self) -> (String, String) {
@@ -1916,7 +2274,8 @@ impl State {
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut left = Vec::new();
         let mut right = Vec::new();
-        if let Some(d) = &self.diff {
+        let empty = self.left.text.is_empty() && self.right.text.is_empty();
+        if let Some(d) = self.diff.as_ref().filter(|_| !empty) {
             left.push(format!("+{}  −{}", d.added, d.removed));
             left.push(tf(format!("{} thay đổi", d.blocks.len())));
             if d.blocks.is_empty() && !(d.left.is_empty() && d.right.is_empty()) {
@@ -1925,12 +2284,21 @@ impl State {
                 left.push(tf(format!("Giống {:.0}%", (engine::similarity(d) * 100.0).floor())));
             }
         }
-        left.push(tf(format!("Trái {} dòng · Phải {} dòng", self.left.lines(), self.right.lines())));
+        if empty {
+            left.push(t("Chưa có gì để so sánh").to_string());
+        } else {
+            left.push(tf(format!("Trái {} dòng · Phải {} dòng", self.left.lines(), self.right.lines())));
+            let ignored = self.ignored();
+            if !ignored.is_empty() {
+                left.push(tf(format!("Đang bỏ qua: {ignored}")));
+            }
+            left.extend(self.diff.as_ref().and_then(|d| eol_note(d)));
+        }
         if self.failed_gen == Some(self.gen) {
             right.push(t("So sánh thất bại").to_string());
         } else if self.job.is_some() || self.diff_gen != self.gen {
             right.push(t("Đang so sánh…").to_string());
-        } else if self.view != View::Input {
+        } else if self.view != View::Input && self.diff.as_ref().is_some_and(|d| !d.blocks.is_empty()) {
             right.push(t("F7 / Shift+F7: thay đổi kế tiếp / trước").to_string());
         }
         // The row is as tall as a control by default, more than this bar: its text hung low.
@@ -1938,7 +2306,7 @@ impl State {
         kit::status_bar(ui, p, &left, &right);
         ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top(), Stroke::new(1.0, p.border));
         // The added / removed counts in colour over the first item.
-        if let Some(d) = &self.diff {
+        if let Some(d) = self.diff.as_ref().filter(|_| !empty) {
             let r = ui.min_rect();
             let font = FontId::proportional(11.5);
             let plus = format!("+{}", d.added);
@@ -1997,9 +2365,9 @@ impl State {
                 if can_undo {
                     undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm lần nữa để làm lại)")).clicked();
                 }
-                if side.path.is_some() && side.edited {
+                if side.dirty() {
                     let r = if compact { kit::btn(ui, p, "save", "") } else { kit::btn(ui, p, "save", t("Lưu")) };
-                    save = r.on_hover_text(t("Ghi đè nội dung đã sửa lên tệp trên đĩa")).clicked();
+                    save = r.on_hover_text(format!("{} (Ctrl+S)", t("Ghi đè nội dung đã sửa lên tệp trên đĩa"))).clicked();
                 }
                 let r = if compact { kit::btn(ui, p, "import", "") } else { kit::btn(ui, p, "", t("Dán")) };
                 paste = r.on_hover_text(t("Dán từ bộ nhớ tạm, thay nội dung hiện có")).clicked();
@@ -2035,10 +2403,17 @@ impl State {
                         });
                     });
                     let font = FontId::monospace(12.5);
+                    // Every row exactly ROW_H, as the scroll area counts them: shorter rows left the
+                    // bottom of the box empty.
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     egui::ScrollArea::both().id_salt(("tbdiff-preview", right)).auto_shrink([false; 2]).show_rows(ui, ROW_H, side.lines(), |ui, range| {
+                        ui.spacing_mut().interact_size.y = ROW_H;
                         for i in range {
-                            let line = side.line(i).replace('\t', "    ");
-                            ui.add(egui::Label::new(RichText::new(line).font(font.clone()).color(p.fg)).extend());
+                            let line = engine::shown(side.line(i)).replace('\t', "    ");
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                ui.add(egui::Label::new(RichText::new(line).font(font.clone()).color(p.fg)).extend());
+                            });
                         }
                     });
                 } else {
@@ -2063,7 +2438,7 @@ impl State {
             self.side_mut(right).force_edit = true;
         }
         if save {
-            self.save_side(&ctx, right);
+            self.save_side(&ctx, right, false);
         }
         if open {
             self.pick(&ctx, right);
@@ -2117,17 +2492,43 @@ impl State {
             kit::loading(ui, p, t("Đang so sánh…"));
             return;
         };
+        // The strips above the rows touch each other.
+        ui.spacing_mut().item_spacing.y = 0.0;
         if d.blocks.is_empty() {
-            egui::Frame::new().fill(GREEN.gamma_multiply(if p.dark { 0.14 } else { 0.09 })).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+            let any = d.opts.ws || d.opts.case || d.opts.blank;
+            // Same lines, but not the same file: other line ends, or one without the last one.
+            let (icon, c) = if d.exact || any { ("ok", GREEN) } else { ("info", AMBER) };
+            egui::Frame::new().fill(c.gamma_multiply(if p.dark { 0.14 } else { 0.09 })).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    crate::icons::paint(ui, r, "ok", 15.0, GREEN);
-                    let any = d.opts.ws || d.opts.case || d.opts.blank;
-                    let msg = if any { t("Hai văn bản giống nhau (theo các tuỳ chọn bỏ qua đang bật).") } else { t("Hai văn bản giống hệt nhau.") };
+                    crate::icons::paint(ui, r, icon, 15.0, crate::theme::readable(c, p.bg, p.fg, 3.0));
+                    let msg = if d.exact {
+                        t("Hai văn bản giống hệt nhau.")
+                    } else if any {
+                        t("Hai văn bản giống nhau (theo các tuỳ chọn bỏ qua đang bật).")
+                    } else {
+                        t("Các dòng giống nhau, chỉ khác cách xuống dòng.")
+                    };
                     ui.label(RichText::new(msg).color(p.fg));
+                    if let Some(note) = eol_note(&d) {
+                        ui.label(RichText::new(note).color(p.fg2));
+                    }
                 });
             });
+        }
+        if self.find.open {
+            self.find_bar(ui, p, &d);
+        }
+        if let Some(what) = self.demo.clone().filter(|_| self.ready()) {
+            if what == "pick" {
+                self.demo = None;
+                self.cur = Some(0);
+                self.go(1);
+            } else if let Some(text) = what.strip_prefix("find=") {
+                self.demo = None;
+                self.find = Find { open: true, text: text.to_string(), ..Default::default() };
+            }
         }
         let uni = self.view == View::Unified;
         let full = ui.available_rect_before_wrap();
@@ -2145,6 +2546,95 @@ impl State {
         ui.advance_cursor_after_rect(full);
     }
 
+    /// Ctrl+F: the box, how many rows match, previous / next and close.
+    fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette, d: &Arc<Diff>) {
+        let mut step = 0;
+        let mut close = false;
+        egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let w = (ui.available_width() - 190.0).clamp(80.0, 320.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.find.text).id(find_id()).hint_text(t("Tìm trong hai văn bản")).desired_width(w).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if std::mem::take(&mut self.find.focus) {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    step = if ui.input(|i| i.modifiers.shift) { -1 } else { 1 };
+                    r.request_focus();
+                }
+                let uni = self.view == View::Unified;
+                let key = (self.find.text.clone(), self.diff_gen, uni);
+                if self.find.key.as_ref() != Some(&key) {
+                    // A new text shows its first hit from the top of the view on.
+                    let typed = self.find.key.as_ref().is_none_or(|k| k.0 != key.0);
+                    self.find.hits = engine::find(d, &key.0, uni);
+                    self.find.key = Some(key);
+                    self.find.at = None;
+                    if typed && step == 0 && !self.find.hits.is_empty() {
+                        step = 1;
+                    }
+                }
+                let n = self.find.hits.len();
+                if btn_if(ui, p, n > 0, "chevron-up", "").on_hover_text(t("Kết quả trước (Shift+Enter)")).clicked() {
+                    step = -1;
+                }
+                if btn_if(ui, p, n > 0, "chevron-down", "").on_hover_text(t("Kết quả sau (Enter)")).clicked() {
+                    step = 1;
+                }
+                close = kit::icon_btn(ui, p, "x", t("Đóng (Esc)")).clicked();
+                if step != 0 && n > 0 {
+                    self.find_go(step);
+                }
+                let label = match (self.find.at, n) {
+                    _ if self.find.text.is_empty() => String::new(),
+                    (_, 0) => t("Không thấy").to_string(),
+                    (Some(k), _) => format!("{} / {n}", k + 1),
+                    _ => format!("– / {n}"),
+                };
+                ui.label(RichText::new(label).size(12.5).color(p.fg2));
+            });
+        });
+        let y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), y - 0.5, Stroke::new(1.0, p.border));
+        if close {
+            self.find.open = false;
+        }
+    }
+
+    /// Shows the next (1) or previous (-1) hit, opening the fold it is in.
+    fn find_go(&mut self, dir: i32) {
+        let n = self.find.hits.len();
+        if n == 0 {
+            return;
+        }
+        let k = match self.find.at {
+            Some(k) if dir > 0 => (k + 1) % n,
+            Some(k) => (k + n - 1) % n,
+            // From the first row in view.
+            None => {
+                let top = match self.lay().disp.get((self.off / ROW_H) as usize) {
+                    Some(&Disp::Item(i)) | Some(&Disp::Fold(i, _)) => i,
+                    None => 0,
+                };
+                let next = self.find.hits.partition_point(|&h| h < top);
+                if dir > 0 { next % n } else { (next + n - 1) % n }
+            }
+        };
+        self.find.at = Some(k);
+        let item = self.find.hits[k];
+        if let Some(Err(fold)) = shown_at(&self.lay().disp, item) {
+            if self.view == View::Unified { self.uni_lay.expanded.insert(fold) } else { self.side_lay.expanded.insert(fold) };
+            self.relayout();
+        }
+        if let Some(Ok(row)) = shown_at(&self.lay().disp, item) {
+            let y = row as f32 * ROW_H;
+            if y < self.off || y + ROW_H > self.off + self.view_h {
+                self.scroll_to = Some((y - self.view_h * 0.3).max(0.0));
+            }
+        }
+    }
+
     fn side_header(&mut self, ui: &mut egui::Ui, p: &Palette, w: f32) {
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
         ui.painter().rect_filled(r, 0.0, p.bg2);
@@ -2157,11 +2647,15 @@ impl State {
             let fallback = if k == 0 { t("Văn bản gốc (trái)") } else { t("Văn bản mới (phải)") };
             let mut name = if s.name.is_empty() { fallback.to_string() } else { s.name.clone() };
             // An opened file changed here (typed or a copied change) can be saved from here.
-            let dirty = s.path.is_some() && s.edited;
+            let dirty = s.dirty();
+            let hr = Rect::from_min_size(egui::pos2(r.left() + half * k as f32, r.top()), Vec2::new(half - if dirty { 32.0 } else { 0.0 }, r.height()));
+            if let Some(path) = &s.path {
+                ui.interact(hr, ui.scope_id().with(("tbdiff-name", k)), Sense::hover()).on_hover_text(path.display().to_string());
+            }
             if dirty {
                 name.push_str(" •");
                 let br = Rect::from_center_size(egui::pos2(r.left() + half * (k as f32 + 1.0) - 16.0, r.center().y), Vec2::splat(24.0));
-                if ui.put(br, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "save", t("Lưu vào tệp (ghi đè tệp trên đĩa)"))).clicked() {
+                if ui.put(br, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "save", &format!("{} (Ctrl+S)", t("Lưu vào tệp (ghi đè tệp trên đĩa)")))).clicked() {
                     save = Some(k == 1);
                 }
             }
@@ -2171,7 +2665,7 @@ impl State {
         ui.painter().vline(r.left() + half, r.y_range(), Stroke::new(1.0, p.border));
         if let Some(right) = save {
             let ctx = ui.ctx().clone();
-            self.save_side(&ctx, right);
+            self.save_side(&ctx, right, false);
         }
     }
 
@@ -2188,8 +2682,17 @@ impl State {
         let mut fold_click: Option<u32> = None;
         let mut max_w = 0.0f32;
         let cur_block = self.cur.and_then(|c| if uni { d.ublocks.get(c).cloned() } else { d.blocks.get(c).cloned() });
-        let hscroll = self.hscroll;
         let ready = self.ready();
+        // The bar under the rows, only when some line is wider than its column. All lines count, not
+        // just the ones in view, so scrolling up or down never moves the text sideways.
+        let col_w = |w: f32| (if uni { w - 2.0 * gw - 20.0 } else { w / 2.0 - gw - 12.0 }).max(20.0);
+        let widest = d.widest as f32 * ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let bar_h = if widest + 8.0 > col_w(ui.available_width()) { 12.0 } else { 0.0 };
+        sa = sa.max_height((ui.available_height() - bar_h).max(ROW_H));
+        let hscroll = self.hscroll;
+        // The rows the find bar matches.
+        let hits = if self.find.open { std::mem::take(&mut self.find.hits) } else { Vec::new() };
+        let hit = self.find.at.and_then(|k| hits.get(k).copied());
         // A click on a changed row makes its change the current one; the right-click menu copies
         // a line, or copies that change over / as a patch.
         let mut pick: Option<usize> = None;
@@ -2249,6 +2752,12 @@ impl State {
                         });
                         let w_line = if uni { self.paint_uline(ui, p, d, i, r, gw, &font, &num_font, hscroll) } else { self.paint_row(ui, p, d, i, r, gw, &font, &num_font, hscroll) };
                         max_w = max_w.max(w_line);
+                        if hits.binary_search(&i).is_ok() {
+                            ui.painter().rect_filled(r, 0.0, AMBER.gamma_multiply(0.16));
+                            if hit == Some(i) {
+                                ui.painter().rect_stroke(r, 0.0, Stroke::new(1.5, AMBER), egui::StrokeKind::Inside);
+                            }
+                        }
                         if cur_block.as_ref().is_some_and(|b| b.contains(&i)) {
                             ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), 0.0, p.accent);
                         }
@@ -2256,18 +2765,39 @@ impl State {
                 }
             }
         });
+        if self.find.open {
+            self.find.hits = hits;
+        }
         self.off = out.state.clamped_offset().y;
         self.view_h = out.inner_rect.height();
         // Horizontal scroll (Shift + wheel, touchpad) shared by both sides.
-        let text_w = if uni { out.inner_rect.width() - 2.0 * gw - 20.0 } else { out.inner_rect.width() / 2.0 - gw - 12.0 };
-        self.max_w = max_w;
+        let text_w = col_w(out.inner_rect.width());
+        self.max_w = max_w.max(widest);
         if ui.rect_contains_pointer(out.inner_rect) {
             let dx = ui.input(|i| i.smooth_scroll_delta.x);
             if dx != 0.0 {
                 self.hscroll -= dx;
             }
         }
-        self.hscroll = self.hscroll.clamp(0.0, (self.max_w - text_w + 24.0).max(0.0));
+        let far = (self.max_w - text_w + 24.0).max(0.0);
+        if bar_h > 0.0 {
+            let r = Rect::from_min_size(egui::pos2(out.inner_rect.left(), out.inner_rect.bottom()), Vec2::new(out.inner_rect.width(), bar_h));
+            ui.painter().rect_filled(r, 0.0, p.bg2);
+            let track = r.shrink2(Vec2::new(4.0, 3.0));
+            let knob = (track.width() * text_w / (text_w + far)).clamp(30.0_f32.min(track.width()), track.width());
+            let free = (track.width() - knob).max(1.0);
+            let resp = ui.interact(r, ui.scope_id().with("tbdiff-hbar"), Sense::click_and_drag());
+            if resp.dragged() {
+                self.hscroll += resp.drag_delta().x / free * far;
+            } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+                self.hscroll = (pos.x - track.left() - knob / 2.0) / free * far;
+            }
+            self.hscroll = self.hscroll.clamp(0.0, far);
+            let x = track.left() + if far > 0.0 { self.hscroll / far * free } else { 0.0 };
+            let c = p.fg3.gamma_multiply(if resp.hovered() || resp.dragged() { 0.9 } else { 0.55 });
+            ui.painter().rect_filled(Rect::from_min_size(egui::pos2(x, track.top()), Vec2::new(knob, track.height())), 3.0, c);
+        }
+        self.hscroll = self.hscroll.clamp(0.0, far);
         if self.max_w <= text_w {
             self.hscroll = 0.0;
         }
@@ -2811,6 +3341,66 @@ mod tests {
         // Line endings and the final newline.
         assert_eq!(join_lines(&["x".into(), "y".into()], false, true), "x\r\ny");
         assert_eq!(join_lines(&[], true, false), "");
+    }
+
+    #[test]
+    fn a_copied_change_keeps_the_other_line_ends() {
+        // One LF line in a CRLF text: only the taken line gets the usual ending.
+        let (a, b) = ("a\r\nb\nc\r\nd\r\n", "a\nb\nX\nd\n");
+        let x = d(a, b);
+        assert_eq!(x.blocks, vec![2..3]);
+        assert_eq!(take_block_text(&x, 2..3, true, a, b, true), "a\r\nb\nX\r\nd\r\n");
+        assert_eq!(take_block_text(&x, 2..3, false, b, a, true), "a\nb\nc\nd\n");
+        // A line added after a last line without an ending; and the ending dropped again.
+        let (a, b) = ("k", "k\nnew\n");
+        let x = d(a, b);
+        assert_eq!(take_block_text(&x, x.blocks[0].clone(), true, a, b, true), "k\nnew\n");
+        assert_eq!(take_block_text(&x, x.blocks[0].clone(), false, b, a, false), "k");
+        // Everything removed.
+        let x = d("x\n", "");
+        assert_eq!(take_block_text(&x, 0..1, true, "x\n", "", true), "");
+        assert_eq!(take_block_text(&x, 0..1, false, "", "x\r\n", true), "x\r\n");
+    }
+
+    #[test]
+    fn line_ends_and_widths_are_noted() {
+        assert_eq!([eol_of(""), eol_of("a\nb"), eol_of("a\r\nb\r\n"), eol_of("a\r\nb\n")], [Eol::None, Eol::Lf, Eol::Crlf, Eol::Mixed]);
+        let x = d("a\r\nb\r\n", "a\nb\n");
+        assert!(x.blocks.is_empty() && !x.exact);
+        assert!(super::eol_note(&x).is_some());
+        let x = d("a\nb\n", "a\nb");
+        assert!(x.blocks.is_empty() && !x.exact);
+        assert!(super::eol_note(&x).is_some());
+        let x = d("\u{feff}a\n\tbc\n", "a\n\tbc\n");
+        assert!(x.exact && super::eol_note(&x).is_none());
+        assert_eq!(x.widest, 6);
+        // Cut on a character boundary: "é" is two bytes.
+        assert_eq!(shown(&format!("x{}", "é".repeat(3000))).len(), 3999);
+    }
+
+    #[test]
+    fn finds_rows_and_where_they_are_shown() {
+        let x = d("Alpha\nbeta\nsame\n", "gamma\nBETA alpha\nsame\n");
+        assert_eq!(find(&x, "", false), Vec::<u32>::new());
+        assert_eq!(find(&x, "SAME", false).len(), 1);
+        assert_eq!(find(&x, "beta", true).len(), 2, "the removed and the added line");
+        assert!(find(&x, "nothing", true).is_empty());
+        let disp = [Disp::Fold(0, 7), Disp::Item(7), Disp::Item(8), Disp::Fold(9, 20)];
+        assert_eq!(super::shown_at(&disp, 3), Some(Err(0)));
+        assert_eq!(super::shown_at(&disp, 7), Some(Ok(1)));
+        assert_eq!(super::shown_at(&disp, 19), Some(Err(9)));
+        assert_eq!(super::shown_at(&disp, 20), None);
+        assert_eq!(super::shown_at(&[], 0), None);
+    }
+
+    #[test]
+    fn copied_changes_kept_to_step_back_are_bounded() {
+        let mut h = Vec::new();
+        for k in 0..super::HIST_MAX + 5 {
+            super::push_hist(&mut h, k % 2 == 0, super::Side { text: k.to_string(), ..Default::default() });
+        }
+        assert_eq!(h.len(), super::HIST_MAX);
+        assert_eq!(h[0].1.text, "5");
     }
 
     #[test]
