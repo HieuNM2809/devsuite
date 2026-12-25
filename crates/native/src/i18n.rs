@@ -8741,6 +8741,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hỗ trợ: map, list, neo & và *, gộp <<, khối | >, [ ] { }, chú thích; nhiều tài liệu --- thành mảng", "Supports: maps, lists, & and * anchors, << merges, | > blocks, [ ] { }, comments; several --- documents become a list"),
             ("Không có neo &{name} phía trước tham chiếu này", "No anchor &{name} before this alias"),
             ("Thiếu '{c}' đóng khối", "Missing '{c}' to close the block"),
+            ("Hoàn tác nạp mẫu", "Undo load"),
+            ("Trả lại mẫu, cờ, chuỗi thay thế và các ca kiểm thử trước khi nạp; bấm lần nữa để quay lại mẫu vừa nạp", "Brings back the pattern, flags, replacement and tests from before the load; click again to return to the loaded pattern"),
         ])
     })
 }
