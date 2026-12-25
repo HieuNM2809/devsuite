@@ -719,7 +719,12 @@ impl State {
                 return;
             }
             if !list.is_empty() {
+                // The units are detected per line; one picked for an earlier number must not stay hidden.
+                self.unit = None;
                 status(ui, "ok", kit::ok_text(p), &tf(format!("Đã nhận dạng: {} thời điểm", list.len())));
+                if list.len() == LIST_MAX {
+                    ui.label(RichText::new(tf(format!("Chỉ đọc {LIST_MAX} thời điểm đầu tiên"))).size(12.0).color(p.fg3));
+                }
                 return;
             }
             match parse_instant_as(&self.input, now, zone, self.unit) {
@@ -2398,19 +2403,22 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
     Err("format")
 }
 
+/// The most timestamps read from one pasted list.
+const LIST_MAX: usize = 1000;
+
 /// Several timestamps in one input, separated by spaces, commas or semicolons: Unix numbers, ISO
 /// 8601 with a "T" and ids, which hold no space themselves. Empty unless there are two or more
-/// (at most 1000 are read) and every one is readable.
+/// (at most [`LIST_MAX`] are read) and every one is readable.
 pub fn instant_list(s: &str, now: DateTime<Utc>, zone: Zone) -> Vec<(&str, DateTime<Utc>)> {
     // Cheap and sure first: one timestamp with spaces in it is not a list.
     if !s.trim().contains([' ', '\t', '\n', ',', ';']) || parse_instant(s, now, zone).is_ok() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']')).map(unquote).filter(|x| !x.is_empty()).take(1000) {
-        // A short number is a piece of a date ("1 May 2024"), not a moment.
+    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']')).map(unquote).filter(|x| !x.is_empty()).take(LIST_MAX) {
+        // An id (24 characters or more) may hold few digits; else a short number is a piece of a date ("1 May 2024"), not a moment.
         let digits = tok.bytes().filter(u8::is_ascii_digit).count();
-        let whole = digits >= 8 && (is_bare_number(tok) || tok.contains('T') || tok.len() >= 24);
+        let whole = tok.len() >= 24 || digits >= 8 && (is_bare_number(tok) || tok.contains('T'));
         match parse_instant(tok, now, zone) {
             Ok((d, _)) if whole => out.push((tok, d)),
             _ => return Vec::new(),
@@ -5278,6 +5286,9 @@ mod tests {
         assert_eq!(list("1700000000 1700000060"), [1_700_000_000, 1_700_000_060]);
         assert_eq!(list("[1700000000, 1700000060]"), [1_700_000_000, 1_700_000_060]);
         assert_eq!(list("\"2024-05-01T10:00:00Z\", 1700000000123,"), [1_714_557_600, 1_700_000_000]);
+        // ULIDs with only two digits in them.
+        assert_eq!(list("01HXABCDEFGHJKMNPQRSTVWXYZ 01HXABCDEFGHJKMNPQRSTVWXYZ").len(), 2);
+        assert_eq!(list(&"1700000000 ".repeat(LIST_MAX + 5)).len(), LIST_MAX);
         // One moment, or anything unreadable among them, is not a list.
         assert!(list("1700000000").is_empty() && list("1700000000,").is_empty());
         assert!(list("1 May 2024").is_empty() && list("2024-05-01 10:00").is_empty());
