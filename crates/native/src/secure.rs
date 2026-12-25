@@ -758,7 +758,7 @@ fn secret_key(k: &str) -> bool {
     if k.ends_with("path") || k.ends_with("file") {
         return false;
     }
-    k == "pwd" || ["password", "passwd", "passphrase", "secret", "token", "apikey", "privatekey", "credential"].iter().any(|w| k.contains(w))
+    k == "pwd" || k == "pass" || ["password", "passwd", "passphrase", "secret", "token", "apikey", "privatekey", "credential"].iter().any(|w| k.contains(w))
 }
 
 /// "scheme://user:pass@host/…?password=…" without its password parts, for each URL in the text;
@@ -766,9 +766,14 @@ fn secret_key(k: &str) -> bool {
 fn redact_url(s: &str) -> Option<String> {
     let i = s.find("://")?;
     let all = &s[i + 3..];
-    let next = next_url(all);
+    let mut next = next_url(all);
+    // "h:1433;user=u;password=p" (JDBC): the pairs run to the end, whatever their values hold.
+    let params = params_start(&s[..i], all).filter(|k| next.is_none_or(|n| *k < n));
+    if params.is_some() {
+        next = None;
+    }
     // This URL, without the separator before the next one.
-    let rest = all[..next.unwrap_or(all.len())].trim_end_matches(|c: char| next.is_some() && url_sep(c));
+    let rest = all[..params.or(next).unwrap_or(all.len())].trim_end_matches(|c: char| next.is_some() && url_sep(c));
     let mut end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let scheme = &s[scheme_start(&s[..i])..i];
     let web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
@@ -791,29 +796,50 @@ fn redact_url(s: &str) -> Option<String> {
         }
         None => out.push_str(auth),
     }
-    let tail = &rest[end..];
-    match tail.find('?') {
-        Some(q) => {
-            out.push_str(&tail[..=q]);
-            let after = &tail[q + 1..];
-            let (query, frag) = match after.find('#') {
-                Some(h) => (&after[..h], &after[h..]),
-                None => (after, ""),
-            };
-            let kept: Vec<&str> = query.split('&').filter(|kv| !secret_key(kv.split('=').next().unwrap_or(""))).collect();
-            out.push_str(&kept.join("&"));
-            if out.ends_with('?') {
-                out.pop();
-            }
-            out.push_str(frag);
+    out.push_str(&clean_query(&rest[end..]));
+    if let Some(k) = params {
+        for seg in keep_pairs(&all[k + 1..]).0 {
+            out.push(';');
+            // A value may be a URL of its own, or be followed by a query.
+            out.push_str(&redact_url(seg).unwrap_or_else(|| clean_query(seg)));
         }
-        None => out.push_str(tail),
     }
     if let Some(n) = next {
         out.push_str(&all[rest.len()..n]);
         out.push_str(&redact_url(&all[n..]).unwrap_or_else(|| all[n..].to_string()));
     }
     (out != s).then_some(out)
+}
+
+/// "/path?a=1&password=2#x" without the secret fields of its query. Fields after a ';' count too.
+fn clean_query(tail: &str) -> String {
+    let Some(q) = tail.find('?') else { return tail.to_string() };
+    let after = &tail[q + 1..];
+    let (query, frag) = after.split_at(after.find('#').unwrap_or(after.len()));
+    let secret = |kv: &str| secret_key(kv.split('=').next().unwrap_or(""));
+    let kept: Vec<String> = query.split('&').filter(|kv| !secret(kv)).map(|kv| keep_pairs(kv).0.join(";")).collect();
+    let kept = kept.join("&");
+    let mark = if kept.is_empty() && !query.is_empty() { "" } else { "?" };
+    format!("{}{mark}{kept}{frag}", &tail[..q])
+}
+
+/// Where the ";name=value" pairs after a URL's host or path start (at the ';'), `rest` being what
+/// follows its "://" and `before` what precedes it. None when it has none, when they are part of
+/// its query (`clean_query`), or when the ';' may be in a password with its '@' still to come.
+fn params_start(before: &str, rest: &str) -> Option<usize> {
+    let k = rest.match_indices(';').map(|(k, _)| k).find(|k| rest[k + 1..].split_once('=').is_some_and(|(n, _)| pair_name(n)))?;
+    let head = &rest[..k];
+    if head.contains('?') {
+        return None;
+    }
+    let auth = &head[..head.find(['/', '#']).unwrap_or(head.len())];
+    if !rest[k..].contains('@') || !auth.contains(':') || auth.starts_with('[') {
+        return Some(k);
+    }
+    let jdbc = before.to_ascii_lowercase().contains("jdbc:");
+    let secret = keep_pairs(&rest[k + 1..]).1;
+    let open = !auth.contains('@') && userinfo_like(auth);
+    (if open { jdbc && secret } else { jdbc || secret }).then_some(k)
 }
 
 /// Where the scheme name that ends `s` starts ("a, https" → 3).
@@ -878,20 +904,28 @@ fn redact_pairs(s: &str) -> Option<String> {
     if s.find("://").is_some_and(|i| !s[..i].contains(['=', ';'])) || !s.contains('=') {
         return None;
     }
-    let named = |k: &str| {
-        let k = k.trim();
-        !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
-    };
+    let (kept, changed) = keep_pairs(s);
+    changed.then(|| kept.join(";"))
+}
+
+/// The name of a "name=value" pair.
+fn pair_name(k: &str) -> bool {
+    let k = k.trim();
+    !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+}
+
+/// The pieces of "a=1;password=2;…" to keep, and whether any was left out.
+fn keep_pairs(s: &str) -> (Vec<&str>, bool) {
     let mut kept: Vec<&str> = vec![];
     let mut dropping = false;
     let mut changed = false;
     for seg in split_pairs(s) {
         match seg.split_once('=') {
-            Some((k, _)) if named(k) && secret_key(k) => {
+            Some((k, _)) if pair_name(k) && secret_key(k) => {
                 dropping = true;
                 changed = true;
             }
-            Some((k, _)) if named(k) => {
+            Some((k, _)) if pair_name(k) => {
                 dropping = false;
                 kept.push(seg);
             }
@@ -899,7 +933,7 @@ fn redact_pairs(s: &str) -> Option<String> {
             _ => kept.push(seg),
         }
     }
-    changed.then(|| kept.join(";"))
+    (kept, changed)
 }
 
 /// A connection string cut at its ';' separators, never inside a quoted value: one that starts
@@ -2763,6 +2797,37 @@ mod tests {
         // "://" in a password starts no other URL.
         assert_eq!(redact_url("mysql://u:p://x@h/db").as_deref(), Some("mysql://u@h/db"));
         assert_eq!(redact_url("mysql://u:p,x://y@h/db").as_deref(), Some("mysql://u@h/db"));
+    }
+
+    #[test]
+    fn pairs_after_a_url_lose_their_passwords() {
+        let is = |s: &str, want: &str| assert_eq!(redact_url(s).as_deref().unwrap_or(s), want, "{s}");
+        is("jdbc:sqlserver://h;user=u;password=p", "jdbc:sqlserver://h;user=u");
+        is("jdbc:sqlserver://h\\sql:1433;databaseName=d;Pwd=p;encrypt=true;", "jdbc:sqlserver://h\\sql:1433;databaseName=d;encrypt=true;");
+        is("jdbc:sqlserver://h;pass=p;secret=s;trustStorePassword=t;user=u", "jdbc:sqlserver://h;user=u");
+        is("sqlserver://h:1433;password=p", "sqlserver://h:1433");
+        // Values in braces, and anything at all in a password.
+        is("jdbc:sqlserver://h;password={a;b=c}}d;e};user=u", "jdbc:sqlserver://h;user=u");
+        is("jdbc:sqlserver://h:1433;user=u;password=p@x/y?z=1&w#q", "jdbc:sqlserver://h:1433;user=u");
+        is("jdbc:sqlserver://h1:1,h2:2;password=p@x;user=u", "jdbc:sqlserver://h1:1,h2:2;user=u");
+        is("jdbc:sqlserver://h;password=a://b;user=u", "jdbc:sqlserver://h;user=u");
+        is("jdbc:sqlserver://h;password=a;https://b;user=u", "jdbc:sqlserver://h;user=u");
+        // The other rules still hold next to them.
+        is("jdbc:x://u:p@h/db;password=q;ssl=1", "jdbc:x://u@h/db;ssl=1");
+        is("jdbc:x://h;proxy=http://u:p@proxy:80;ssl=1", "jdbc:x://h;proxy=http://u@proxy:80;ssl=1");
+        is("http://h/p;v=1?x=1&password=z", "http://h/p;v=1?x=1");
+        is("http://h/?a=1;password=2&b=3", "http://h/?a=1&b=3");
+        is("http://h/?a[password]=1&b=2", "http://h/?b=2");
+        is("mysql://u:p;a=b@h/db", "mysql://u@h/db");
+        is("mysql://root:2024;a=b@h/db", "mysql://root@h/db");
+        is("mysql://u:p@x;a=b@h/db", "mysql://u@h/db");
+        // Nothing secret: unchanged.
+        for s in ["jdbc:sqlserver://h:1433;user=me@corp;applicationName={a;b};", "jdbc:sqlserver://h;authentication=SqlPassword", "https://h/a;b?x=1;y=2", "https://h/a;v=1/b?", "https://h1;https://h2/?a=b", "https://h/ ; see notes"] {
+            assert_eq!(redact_url(s), None, "{s}");
+        }
+        let mut v = json!({ "url": "jdbc:sqlserver://h;user=u;password=p" });
+        scrub(&mut v);
+        assert_eq!(v["url"], "jdbc:sqlserver://h;user=u");
     }
 
     #[test]
