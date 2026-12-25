@@ -9177,6 +9177,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chưa ghi gì vào file này để không mất giao diện đã lưu. File chưa có bản sao: hãy đọc lại, hoặc ghi đè (chỉ được khi tạo được bản sao trước).", "Nothing has been written to this file, so your saved themes are not lost. There is no copy of it yet: reload it, or overwrite it (only possible once a copy can be made)."),
             ("Tạo bản sao .bad của file này, rồi lần lưu tới sẽ thay file", "Makes a .bad copy of this file; the next save then replaces it"),
             ("Đã giữ bản sao file giao diện ở {}", "A copy of the theme file was kept at {}"),
+            ("Các kết quả", "Matches"),
         ])
     })
 }
