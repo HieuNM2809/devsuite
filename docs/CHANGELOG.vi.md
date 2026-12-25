@@ -14,6 +14,7 @@ Các thay đổi trong đợt 14 của bản native: mọi trang được làm n
 - **Sửa (sao lưu):** khôi phục giữ cài đặt khoá của máy này. Lịch sử lệnh chạy trên server và mật khẩu trong địa chỉ JDBC không được sao lưu nữa.
 
 ### Bản native: Code, Git và Terminal
+- **Code, sửa:** **Thay tất cả** trong thư mục để nguyên tệp vừa bị chương trình khác sửa sau lúc tìm, và báo cho bạn biết (cả bản WebView). Thư mục không đọc được không còn hiện là "Thư mục trống". Lỗi tệp thường gặp của Windows hiện bằng tiếng Việt.
 - **Code, mới:** **Commit** lấy đúng các file đã stage nếu có. **Sửa:** mỗi dòng giữ kiểu xuống dòng của nó; thay trong nhiều file luôn tìm lại trước; bỏ thay đổi, đổi tên và xoá phải đợi file lưu xong.
 - **Git, sửa:** tiếp tục sau xung đột giữ các dòng bắt đầu bằng `#`; Huỷ thắng khi đang giữ Enter; "của ta", "của họ" và Bỏ qua đều hỏi trước; một nhánh hỏng không còn làm trống lịch sử. Trình gộp hỏi lại khi còn sót dòng `=======`.
 - **Terminal, mới:** `Foo.cs(12,5)` và `"x.py", line 12` mở đúng dòng, link bị ngắt hàng mở đủ. **Sửa (bảo mật):** ký tự xuống dòng lạ trong văn bản dán hoặc tên file kéo vào không còn tự chạy lệnh.

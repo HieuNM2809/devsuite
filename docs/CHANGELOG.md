@@ -14,6 +14,7 @@ Changes from pass 14 of the native app: every page was finished, then read again
 - **Fixed (backup):** a restore keeps this PC's lock settings. The history of commands run on servers and passwords in JDBC addresses are left out.
 
 ### Native app: Code, Git and Terminal
+- **Code, fixed:** **Replace all** in a folder leaves alone a file another program wrote after the search, and tells you (WebView app too). A folder that can't be read is no longer shown as empty. In the Vietnamese UI the usual Windows file errors are in Vietnamese.
 - **Code, new:** **Commit** takes the staged files when there are any. **Fixed:** each line keeps its own line end; replace in files always searches again first; discard, rename and delete wait for a save in progress.
 - **Git, fixed:** continuing after a conflict keeps message lines that begin with `#`; Cancel wins over a held Enter; ours, theirs and Skip ask first; a broken branch no longer empties the history. The merge editor asks about a `=======` left by hand.
 - **Terminal, new:** `Foo.cs(12,5)` and `"x.py", line 12` open at the line, and wrapped links open whole. **Fixed (security):** unusual line breaks in pasted text or in a dropped file's name can no longer run a command.
