@@ -9209,6 +9209,14 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Có chú thích hay đoạn trích không rõ chỗ kết thúc: không tách được câu lệnh an toàn", "It is not clear where a comment or a quote ends: the statements cannot be split safely"),
             ("{shown_n} / {total} bản ghi", "{shown_n} / {total} records"),
             ("bản ghi số {}", "record {}"),
+            ("Không kiểm tra được đây có còn là tiến trình đã chọn hay không, nên không dừng.", "Could not check that this is still the process you chose, so it was not ended."),
+            ("Không đọc được đủ bảng cổng của Windows ({e}): danh sách có thể thiếu.", "Could not read all of Windows' port tables ({e}): the list may be incomplete."),
+            ("Chưa biết cổng {port} có trống hay không.", "Whether port {port} is free is not known."),
+            ("Thừa dấu / sau \"{}:\". Trình duyệt bỏ qua các dấu thừa và tới {host}", "Too many slashes after \"{}:\". Browsers skip the extra ones and go to {host}"),
+            ("Sau \"{}:\" không phải đúng \"//\": trình duyệt vẫn mở {host}. Đây là cách giấu tên máy khỏi bộ lọc link.", "\"{}:\" is not followed by exactly \"//\": browsers still open {host}. This is a way to hide the host from link filters."),
+            ("Có dấu nháy mở mà không đóng: {} biến đọc được sau đó chưa được chọn, vì có thể là một phần của giá trị trong nháy.", "A quote is opened but never closed: {} variables read after it are not selected, as they may be part of the quoted value."),
+            ("Có %TÊN% không biến nào đặt giá trị: chưa biết là thư mục nào", "Holds a %NAME% that no variable sets: which folder it means is not known"),
+            ("Đang kiểm tra thư mục có tồn tại không…", "Checking whether the folder exists…"),
         ])
     })
 }
