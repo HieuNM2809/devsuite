@@ -133,17 +133,24 @@ pub mod ops {
         out
     }
 
+    /// Whether a sentence ends at `c` with `next` after it: "." inside "example.com", "3.5" or
+    /// "a?b=1" does not end one.
+    fn ends_sentence(c: char, next: Option<char>) -> bool {
+        matches!(c, '.' | '!' | '?' | '…') && next.is_none_or(|n| n.is_whitespace() || matches!(n, '.' | '!' | '?' | '…' | '"' | '\'' | '”' | '’' | '»' | ')' | ']'))
+    }
+
     /// Lower case, with a capital at the start of the text, of each line and after . ! ? …
     pub fn sentence_case(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let mut cap = true;
-        for c in s.chars() {
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
             if cap && c.is_alphabetic() {
                 out.extend(c.to_uppercase());
                 cap = false;
             } else {
                 out.extend(c.to_lowercase());
-                if matches!(c, '.' | '!' | '?' | '…' | '\n') {
+                if c == '\n' || ends_sentence(c, it.peek().copied()) {
                     cap = true;
                 } else if c.is_alphanumeric() {
                     cap = false;
@@ -860,8 +867,9 @@ pub mod ops {
         }
         let mut sentences = 0;
         let mut open = false;
-        for c in s.chars() {
-            if matches!(c, '.' | '!' | '?' | '…') {
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            if ends_sentence(c, it.peek().copied()) {
                 if open {
                     sentences += 1;
                 }
@@ -930,15 +938,37 @@ pub mod ops {
     }
 
     /// The text with every match replaced, and how many there were. In regex mode the
-    /// replacement may use $1 / ${name}; in plain mode it is taken literally.
+    /// replacement may use $1 / ${name} and \n, \t, \r, \\; in plain mode it is taken literally.
     pub fn find_replace(s: &str, f: &Find) -> Result<(String, usize), String> {
         if f.find.is_empty() {
             return Ok((s.to_string(), 0));
         }
         let re = find_regex(f)?;
         let n = re.find_iter(s).count();
-        let out = if f.regex { re.replace_all(s, f.replace) } else { re.replace_all(s, regex::NoExpand(f.replace)) };
+        let out = if f.regex { re.replace_all(s, unescape_replacement(f.replace).as_str()) } else { re.replace_all(s, regex::NoExpand(f.replace)) };
         Ok((out.into_owned(), n))
+    }
+
+    /// The escapes of a regex replacement: the one-line box has no other way to give a line break
+    /// or a tab. Any other backslash stays.
+    fn unescape_replacement(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            let e = match (c, it.peek()) {
+                ('\\', Some('n')) => '\n',
+                ('\\', Some('t')) => '\t',
+                ('\\', Some('r')) => '\r',
+                ('\\', Some('\\')) => '\\',
+                _ => {
+                    out.push(c);
+                    continue;
+                }
+            };
+            out.push(e);
+            it.next();
+        }
+        out
     }
 
     fn find_regex(f: &Find) -> Result<regex::Regex, String> {
@@ -946,7 +976,8 @@ pub mod ops {
         if f.whole_word {
             pat = format!(r"\b(?:{pat})\b");
         }
-        regex::RegexBuilder::new(&pat).case_insensitive(f.ignore_case).multi_line(true).size_limit(1 << 23).build().map_err(|e| e.to_string())
+        // crlf: "$" also matches before the "\r\n" of a Windows file (it matched on its last line only).
+        regex::RegexBuilder::new(&pat).case_insensitive(f.ignore_case).multi_line(true).crlf(true).size_limit(1 << 23).build().map_err(|e| e.to_string())
     }
 
     /// What the find tool does with the matches.
@@ -981,6 +1012,13 @@ pub mod ops {
         let v: Vec<&str> = re.find_iter(s).map(|m| m.as_str()).filter(|m| !m.is_empty()).collect();
         let n = v.len();
         Ok((v.join(eol_of(s)), n))
+    }
+
+    /// The lines of `s`, each once in first-seen order, and how many are left.
+    pub fn unique_lines(s: &str) -> (String, usize) {
+        let mut seen = std::collections::HashSet::new();
+        let v: Vec<&str> = s.lines().filter(|l| seen.insert(*l)).collect();
+        (v.join(eol_of(s)), v.len())
     }
 
     /// How many matches there are and on how many lines (the line each match starts on). Matched
@@ -1917,6 +1955,25 @@ pub mod ops {
             assert_eq!(duration_vi(80), "1 phút 20 giây");
         }
 
+        #[test]
+        fn dots_inside_words_end_no_sentence() {
+            assert_eq!(convert_case("Xem EXAMPLE.com?a=1 bản 3.5b. RỒI thử", Case::Sentence), "Xem example.com?a=1 bản 3.5b. Rồi thử");
+            assert_eq!(convert_case("\"đi!\" anh nói... rồi", Case::Sentence), "\"Đi!\" Anh nói... Rồi");
+            assert_eq!(stats("Xem example.com bản 3.5. Xong...").sentences, 2);
+        }
+
+        #[test]
+        fn regex_replacement_escapes_and_crlf() {
+            let re = |a: &'static str, b: &'static str| Find { regex: true, ..fr(a, b) };
+            assert_eq!(find_replace("a, b", &re(", ", r"\n")).unwrap().0, "a\nb");
+            assert_eq!(find_replace("a b", &re("(a) (b)", r"$2\t$1\\n\d")).unwrap().0, "b\ta\\n\\d");
+            // Plain mode stays literal.
+            assert_eq!(find_replace("a, b", &fr(", ", r"\n")).unwrap().0, "a\\nb");
+            assert_eq!(find_replace("x;\r\ny;\r\n", &re(";$", "")).unwrap(), ("x\r\ny\r\n".into(), 2));
+            assert_eq!(unique_lines("b\r\na\r\nb"), ("b\r\na".to_string(), 2));
+            assert_eq!(unique_lines(""), (String::new(), 0));
+        }
+
         fn fr<'a>(find: &'a str, replace: &'a str) -> Find<'a> {
             Find { find, replace, regex: false, ignore_case: false, whole_word: false }
         }
@@ -2283,6 +2340,8 @@ struct Opts {
     line_loose: bool,
     wrap_width: u32,
     find_mode: ops::FindMode,
+    /// Extracted matches are listed once each.
+    find_unique: bool,
     /// Numbering format ({n}, {a}, {A}, {i}, {I}, {line}), zero padding, empty lines skipped.
     num_fmt: String,
     num_zero: bool,
@@ -2327,6 +2386,7 @@ impl Default for Opts {
             line_loose: false,
             wrap_width: 80,
             find_mode: ops::FindMode::Replace,
+            find_unique: false,
             num_fmt: "{n}. ".into(),
             num_zero: false,
             num_skip_empty: false,
@@ -2400,7 +2460,13 @@ fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
                 ops::FindMode::KeepLines => ops::filter_lines(input, &f, true).map(|(text, k)| (text, Some(k))),
                 ops::FindMode::DropLines => ops::filter_lines(input, &f, false).map(|(text, k)| (text, Some(k))),
                 // One line per match: the count of lines left is the number of matches shown.
-                ops::FindMode::Extract => ops::extract_matches(input, &f).map(|(text, _)| (text, None)),
+                ops::FindMode::Extract => ops::extract_matches(input, &f).map(|(text, _)| {
+                    if !o.find_unique {
+                        return (text, None);
+                    }
+                    let (text, k) = ops::unique_lines(&text);
+                    (text, Some(k))
+                }),
             };
             return match r {
                 Ok((text, k)) => Outcome { text, note: note(k), error: None },
@@ -2509,6 +2575,29 @@ fn save_opts(o: &Opts) {
 
 const SAMPLE: &str = "Xin chào thế giới! Đây là công cụ xử lý văn bản.\nTiếng Việt có dấu: Đà Nẵng, Huế, Hà Nội.\nchương 10\nchương 2\nchương 1\nuserProfileId\nMAX_RETRY_COUNT\n";
 
+/// The sample for the chosen tool, and list B for the comparison: the general one has no table to
+/// convert, no e-mail to extract and nothing to unescape.
+fn sample(o: &Opts) -> (&'static str, &'static str) {
+    let a = match o.cat {
+        Cat::Compare => return ("Hà Nội\nHuế\nĐà Nẵng\nCần Thơ\n", "huế\nCần Thơ\nĐà Lạt\n"),
+        Cat::Viet if o.viet == Viet::Tcvn3 => "Céng hßa x· héi chñ nghÜa ViÖt Nam\n",
+        Cat::Viet if o.viet == Viet::Vni => "Coäng hoøa xaõ hoäi chuû nghóa Vieät Nam\n",
+        Cat::Viet if o.viet == Viet::ToneOld => "Hoà bình, sức khoẻ, thuỷ triều, quý khách\n",
+        Cat::Viet if o.viet == Viet::ToneNew => "Hòa bình, sức khỏe, thủy triều, quý khách\n",
+        Cat::Columns if o.col_mode == ops::ColMode::Join => "Hà Nội\nHuế\nĐà Nẵng\nCần Thơ\n",
+        Cat::Columns => "Mã,Họ tên,Thành phố,Số tiền\n1,Nguyễn Văn An,Hà Nội,1200000\n2,\"Trần, Thị Bình\",Đà Nẵng,85000\n3,Lê Cường,Cần Thơ,430500\n",
+        Cat::Find => "Liên hệ: an.nguyen@example.vn, 0901 234 567\nHỗ trợ: hotro@example.com hoặc https://example.com/lien-he\nGửi lại cho an.nguyen@example.vn trước 24/12/2026\nMáy chủ 192.168.1.10, phiên bản 3.5\n",
+        Cat::Escape => match (o.esc_lang, o.esc_back) {
+            (_, false) => "Cô ấy nói: \"Xin chào!\"\nĐường dẫn: C:\\Temp\\new\nO'Brien (100%)\n",
+            (ops::EscLang::Json, true) => r#""Xin ch\u00e0o\n\"th\u1ebf gi\u1edbi\" \ud83d\ude00""#,
+            (ops::EscLang::Sql, true) => "'O''Brien nói ''xin chào'''",
+            (ops::EscLang::Regex, true) => r"3\.5 \+ 1\.5 = 5 \(\d+\)",
+        },
+        _ => SAMPLE,
+    };
+    (a, "")
+}
+
 pub struct State {
     input: String,
     /// Bumped on every change of `input`.
@@ -2578,14 +2667,10 @@ fn run_big(o: &Opts, input: &str, list_b: &str, want_stats: bool, want_extra: bo
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
-        // DEVSUITE_NATIVE_TEXT_DEMO (screenshot runs only): start with the sample text, or with
-        // two short lists for the comparison.
+        // DEVSUITE_NATIVE_TEXT_DEMO (screenshot runs only): start with the chosen tool's sample.
         let demo = !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() && std::env::var_os("DEVSUITE_NATIVE_TEXT_DEMO").is_some();
-        let (input, list_b) = match (demo, opts.cat) {
-            (false, _) => (String::new(), String::new()),
-            (true, Cat::Compare) => ("Hà Nội\nHuế\nĐà Nẵng\nCần Thơ\n".to_string(), "huế\nCần Thơ\nĐà Lạt\n".to_string()),
-            (true, _) => (SAMPLE.to_string(), String::new()),
-        };
+        let (input, list_b) = if demo { sample(&opts) } else { ("", "") };
+        let (input, list_b) = (input.to_string(), list_b.to_string());
         State {
             input,
             gen: 1,
@@ -2642,6 +2727,16 @@ impl State {
         self.input = s;
         self.gen += 1;
         self.file_name = None;
+    }
+
+    /// Puts in the chosen tool's sample; list B is only touched when it is on screen.
+    fn insert_sample(&mut self) {
+        let (a, b) = sample(&self.opts);
+        self.remember();
+        self.set_input(a.to_string());
+        if self.opts.cat == Cat::Compare {
+            self.list_b = b.to_string();
+        }
     }
 
     /// Keeps the texts for undo before a button replaces them (nothing to keep when both are
@@ -3077,9 +3172,12 @@ impl State {
                 (ops::FindMode::Extract, t("Trích chỗ khớp")),
             ],
         );
-        check(ui, &mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; dùng $1, ${tên} trong chuỗi thay"));
+        check(ui, &mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; trong chuỗi thay dùng $1, ${tên}, \\n (xuống dòng), \\t (tab)"));
         check(ui, &mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
         check(ui, &mut self.opts.whole_word, t("Nguyên từ"));
+        if self.opts.find_mode == ops::FindMode::Extract {
+            check(ui, &mut self.opts.find_unique, t("Bỏ trùng")).on_hover_text(t("Mỗi kết quả giống nhau chỉ hiện một lần"));
+        }
         next_row(ui);
         // Ready-made patterns: a click puts the regex in the find box (and turns regex on).
         lbl(ui, p, t("Mẫu có sẵn")).on_hover_text(t("Chọn \"Trích chỗ khớp\" để lấy riêng từng email, liên kết, số điện thoại… mỗi cái một dòng"));
@@ -3243,7 +3341,7 @@ impl State {
                 self.file_name = None;
                 self.gen += 1;
             }
-            if editor(ui, p, &mut self.list_b, true, t("Mỗi dòng một mục…")).changed() {
+            if editor(ui, p, &mut self.list_b, true, true, t("Mỗi dòng một mục…")).changed() {
                 self.gen += 1;
                 ui.ctx().request_repaint();
             }
@@ -3276,8 +3374,7 @@ impl State {
                 self.set_input(String::new());
             }
             if sample {
-                self.remember();
-                self.set_input(SAMPLE.to_string());
+                self.insert_sample();
             }
             if undo {
                 self.undo();
@@ -3287,7 +3384,7 @@ impl State {
                     self.open_file(&ui.ctx().clone(), &path);
                 }
             }
-            let resp = editor(ui, p, &mut self.input, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
+            let resp = editor(ui, p, &mut self.input, true, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
             if resp.changed() {
                 self.gen += 1;
                 ui.ctx().request_repaint();
@@ -3339,14 +3436,19 @@ impl State {
                 };
                 empty(ui, p, "alert", title, e, "");
             } else if self.opts.cat == Cat::Compare && self.input.trim().is_empty() && self.list_b.trim().is_empty() {
-                empty(ui, p, "diff", t("Chưa có danh sách"), t("Dán danh sách A ở ô trên và danh sách B ở ô dưới, mỗi dòng một mục."), "");
+                if empty(ui, p, "diff", t("Chưa có danh sách"), t("Dán danh sách A ở ô trên và danh sách B ở ô dưới, mỗi dòng một mục."), t("Thử văn bản mẫu")) {
+                    self.insert_sample();
+                }
             } else if self.input.is_empty() && !matches!(self.opts.cat, Cat::Lorem | Cat::Compare) {
                 if empty(ui, p, "text", t("Chưa có văn bản"), t("Nhập hoặc dán văn bản vào ô Đầu vào: kết quả hiện ở đây ngay khi gõ."), t("Thử văn bản mẫu")) {
-                    self.set_input(SAMPLE.to_string());
+                    self.insert_sample();
                 }
             } else {
                 let mut s = self.out.text.as_str();
-                editor(ui, p, &mut s, false, "");
+                // A table's lines are not wrapped: the columns lined up by the tool fell apart. Not
+                // for a huge one, which would be laid out twice.
+                let wrap = self.opts.cat != Cat::Columns || self.opts.col_mode != ops::ColMode::Convert || s.len() > BIG;
+                editor(ui, p, &mut s, false, wrap, "");
             }
         });
     }
@@ -3461,21 +3563,26 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
         if !x.top.is_empty() {
             ui.label(RichText::new(t("Từ dùng nhiều nhất")).size(13.0).family(crate::theme::semibold()).color(p.fg));
             ui.add_space(4.0);
-            let max = x.top.first().map_or(1, |t| t.1).max(1) as f32;
+            let most = x.top.first().map_or(1, |t| t.1).max(1);
+            let max = most as f32;
+            // The counts end at the cards' right edge, in a column as wide as the biggest one.
+            let nw = ui.fonts_mut(|f| f.layout_no_wrap(most.to_string(), egui::FontId::proportional(12.0), p.fg2).size().x).ceil().max(16.0);
             for (word, n) in &x.top {
                 ui.horizontal(|ui| {
                     ui.set_min_height(24.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let lw = (w * 0.3).clamp(80.0, 200.0);
                     ui.allocate_ui_with_layout(egui::vec2(lw, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(lw);
                         ui.add(egui::Label::new(RichText::new(word).monospace().color(p.fg)).truncate());
                     });
-                    let bw = (ui.available_width() - 44.0).max(20.0);
+                    let bw = (ui.available_width() - nw - 8.0).max(20.0);
                     let (r, _) = ui.allocate_exact_size(egui::vec2(bw, 10.0), Sense::hover());
                     ui.painter().rect_filled(r, 4.0, p.bg3);
                     let fill = egui::Rect::from_min_size(r.min, egui::vec2((r.width() * *n as f32 / max).max(4.0), r.height()));
                     ui.painter().rect_filled(fill, 4.0, p.accent);
-                    ui.label(RichText::new(n.to_string()).size(12.0).color(p.fg2));
+                    let (nr, _) = ui.allocate_exact_size(egui::vec2(nw, 22.0), Sense::hover());
+                    ui.painter().text(nr.right_center(), egui::Align2::RIGHT_CENTER, n.to_string(), egui::FontId::proportional(12.0), p.fg2);
                 });
             }
             ui.add_space(8.0);
@@ -3519,13 +3626,17 @@ fn pane_head(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, n_btn: usi
     ui.add_space(4.0);
 }
 
-/// A multi-line editor filling the rest of the pane, scrolling inside it.
-fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, hint: &str) -> egui::Response {
+/// A multi-line editor filling the rest of the pane, scrolling inside it (sideways too without
+/// `wrap`).
+fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, wrap: bool, hint: &str) -> egui::Response {
     let h = ui.available_height();
     let mut resp = None;
-    egui::ScrollArea::vertical().id_salt(("tb-text-scroll", interactive)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+    // As wide as its longest line, the box has nothing to wrap.
+    let wide = if wrap { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(text.as_str().to_string(), egui::FontId::monospace(13.0), p.fg).size().x) + 2.0 };
+    let area = if wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+    area.id_salt(("tb-text-scroll", interactive)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
         let rows = ((h - 8.0) / 18.0).floor().max(3.0) as usize;
-        let mut te = egui::TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(rows).frame(egui::Frame::NONE).text_color(p.fg).font(egui::FontId::monospace(13.0));
+        let mut te = egui::TextEdit::multiline(text).desired_width(f32::INFINITY).min_size(egui::vec2(wide, 0.0)).desired_rows(rows).frame(egui::Frame::NONE).text_color(p.fg).font(egui::FontId::monospace(13.0));
         if !hint.is_empty() {
             te = te.hint_text(RichText::new(hint).color(p.fg3));
         }
@@ -3838,6 +3949,41 @@ mod tests {
         let r = run3(&o, "a@b.vn, x\nc@d.com");
         assert_eq!(r.text, "a@b.vn\nc@d.com");
         assert!(r.note.as_deref().is_some_and(|n| n.contains('2')));
+    }
+
+    #[test]
+    fn extracted_matches_can_be_listed_once() {
+        let mut o = Opts { cat: Cat::Find, find_mode: ops::FindMode::Extract, regex: true, find: ops::PRESETS[0].1.to_string(), ..Opts::default() };
+        let (text, _) = sample(&o);
+        assert_eq!(run3(&o, text).text, "an.nguyen@example.vn\nhotro@example.com\nan.nguyen@example.vn");
+        o.find_unique = true;
+        assert_eq!(run3(&o, text).text, "an.nguyen@example.vn\nhotro@example.com");
+    }
+
+    #[test]
+    fn samples_suit_their_tools() {
+        let mut o = Opts { cat: Cat::Viet, viet: Viet::Tcvn3, ..Opts::default() };
+        assert_eq!(run3(&o, sample(&o).0).text, "Cộng hòa xã hội chủ nghĩa Việt Nam\n");
+        o.viet = Viet::Vni;
+        assert_eq!(run3(&o, sample(&o).0).text, "Cộng hòa xã hội chủ nghĩa Việt Nam\n");
+        o.cat = Cat::Escape;
+        o.esc_back = true;
+        assert_eq!(run3(&o, sample(&o).0).text, "Xin chào\n\"thế giới\" 😀");
+        o.esc_lang = ops::EscLang::Sql;
+        assert_eq!(run3(&o, sample(&o).0).text, "O'Brien nói 'xin chào'");
+        o.esc_lang = ops::EscLang::Regex;
+        assert_eq!(run3(&o, sample(&o).0).text, "3.5 + 1.5 = 5 (\\d+)");
+        // The sample button keeps the old texts for undo, and leaves a hidden list B alone.
+        let mut s = State::default();
+        s.set_input("x".into());
+        s.list_b = "y".into();
+        s.insert_sample();
+        assert_eq!((s.input.as_str(), s.list_b.as_str()), (SAMPLE, "y"));
+        s.opts.cat = Cat::Compare;
+        s.insert_sample();
+        assert!(s.list_b.contains("Đà Lạt"));
+        s.undo();
+        assert_eq!((s.input.as_str(), s.list_b.as_str()), (SAMPLE, "y"));
     }
 
     #[test]
