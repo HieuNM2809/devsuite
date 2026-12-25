@@ -130,7 +130,7 @@ pub mod engine {
         ("sign", "sign(x)", "Dấu của x: -1, 0 hoặc 1"),
         ("min", "min(a, b, …)", "Số nhỏ nhất"),
         ("max", "max(a, b, …)", "Số lớn nhất"),
-        ("round", "round(x)", "Làm tròn tới số nguyên gần nhất"),
+        ("round", "round(x) · round(x, n)", "Làm tròn tới số nguyên, hoặc tới n chữ số lẻ"),
         ("floor", "floor(x)", "Làm tròn xuống"),
         ("ceil", "ceil(x)", "Làm tròn lên"),
         ("trunc", "trunc(x)", "Bỏ phần thập phân (làm tròn về 0)"),
@@ -185,6 +185,10 @@ pub mod engine {
         let Some(at) = src.find('=') else { return Ok(None) };
         let lhs = &src[..at];
         let name = lhs.trim();
+        // "5 + 3 =", as on a pocket calculator: the last "=" asks for the result.
+        if !name.is_empty() && !valid_name(name) && src[at + 1..].trim().is_empty() {
+            return Ok(None);
+        }
         let start = lhs.chars().take_while(|c| c.is_whitespace()).count();
         if !valid_name(name) {
             return err(start, ErrKind::BadAssign);
@@ -353,6 +357,10 @@ pub mod engine {
                 continue;
             }
             let start = i;
+            // A "=" that ends the line (see `split_assign`).
+            if ch == '=' && !out.is_empty() && c[i + 1..].iter().all(|x| x.is_whitespace()) {
+                break;
+            }
             if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
                 let (v, n) = lex_number(&c, i)?;
                 out.push(Token { tok: Tok::Num(v), pos: start, text: c[start..n].iter().collect() });
@@ -405,6 +413,9 @@ pub mod engine {
         vars: &'a Vars,
         /// How deep the recursive descent is (every nesting goes through `unary`).
         depth: usize,
+        /// The number before the sign when the operand just read is a bare percentage (`10%`):
+        /// added to or taken from a value it is a share of that value.
+        pct: Option<Val>,
     }
 
     /// The most nested brackets / prefix operators a line may have: a pasted "((((…" or
@@ -437,15 +448,63 @@ pub mod engine {
 
         fn binary(&mut self, level: usize) -> Result<Val, CalcError> {
             if level == LEVELS.len() {
-                return self.unary();
+                return self.operand();
             }
             let mut lhs = self.binary(level + 1)?;
             while let Some(op) = self.peek_op(LEVELS[level]) {
+                let lhs_pct = self.pct.take();
                 let pos = self.bump().pos;
                 let rhs = self.binary(level + 1)?;
-                lhs = apply(op, lhs, rhs, pos)?;
+                lhs = match (op, self.pct.take()) {
+                    // 200 + 10% is 220; 5% + 3% is still 8%.
+                    ("+" | "-", Some(p)) if lhs_pct.is_none() => {
+                        let part = percent_of(p, lhs, pos)?;
+                        apply(op, lhs, part, pos)?
+                    }
+                    _ => apply(op, lhs, rhs, pos)?,
+                };
             }
             Ok(lhs)
+        }
+
+        /// A unary expression, with `%` after it when that means "per cent" and not a remainder:
+        /// `10%`, `10% of 200`.
+        fn operand(&mut self) -> Result<Val, CalcError> {
+            let mut v = self.unary()?;
+            self.pct = None;
+            while self.at_percent() {
+                let pos = self.bump().pos;
+                if self.at_of() {
+                    self.bump();
+                    let whole = self.unary()?;
+                    v = percent_of(v, whole, pos)?;
+                    self.pct = None;
+                } else {
+                    self.pct = Some(v);
+                    v = apply("/", v, Val::Int(100), pos)?;
+                }
+            }
+            Ok(v)
+        }
+
+        fn at_of(&self) -> bool {
+            matches!(&self.peek().tok, Tok::Ident(n) if n.eq_ignore_ascii_case("of"))
+        }
+
+        /// Whether the next token is a `%` with no right operand. Before `+` / `-`, which may also
+        /// be a sign, the spacing decides: `10% + 5` is a percentage, `10 % -3` a remainder.
+        fn at_percent(&self) -> bool {
+            let (Tok::Op("%"), Some(next)) = (&self.peek().tok, self.toks.get(self.i + 1)) else { return false };
+            match &next.tok {
+                Tok::End | Tok::RParen | Tok::Comma => true,
+                Tok::Ident(n) => n.eq_ignore_ascii_case("of"),
+                Tok::Op("+" | "-") => {
+                    let touches = self.i > 0 && self.toks[self.i - 1].pos + self.toks[self.i - 1].text.chars().count() == self.peek().pos;
+                    touches && self.toks.get(self.i + 2).is_some_and(|t| t.pos > next.pos + 1)
+                }
+                Tok::Op(o) => matches!(*o, "*" | "/" | "//" | "%" | "&" | "|" | "^" | "<<" | ">>"),
+                _ => false,
+            }
         }
 
         fn unary(&mut self) -> Result<Val, CalcError> {
@@ -557,7 +616,7 @@ pub mod engine {
             return err(0, ErrKind::Empty);
         }
         let toks = lex(src)?;
-        let mut p = Parser { toks: &toks, i: 0, ans, vars, depth: 0 };
+        let mut p = Parser { toks: &toks, i: 0, ans, vars, depth: 0, pct: None };
         let v = p.expr()?;
         let t = p.peek();
         match t.tok {
@@ -575,6 +634,11 @@ pub mod engine {
         } else {
             Ok(Val::Float(r))
         }
+    }
+
+    /// `p` per cent of `x`; exact for integers that divide evenly.
+    fn percent_of(p: Val, x: Val, pos: usize) -> Result<Val, CalcError> {
+        apply("/", apply("*", x, p, pos)?, Val::Int(100), pos)
     }
 
     /// A float this close to the i128 limits is not converted (the cast would saturate).
@@ -698,8 +762,9 @@ pub mod engine {
         if x < 0 {
             return None;
         }
-        let r = (x as f64).sqrt().round() as i128;
-        (r.saturating_sub(1)..=r + 1).find(|&k| k >= 0 && k.checked_mul(k) == Some(x))
+        // In integers: past 2^106 the root of the f64 is off by more than one.
+        let r = x.isqrt();
+        (r * r == x).then_some(r)
     }
 
     fn call(name: &str, args: &[Val], pos: usize) -> Result<Val, CalcError> {
@@ -848,8 +913,18 @@ pub mod engine {
                 let it = args.iter().map(|a| a.as_f64());
                 Ok(Val::Float(if name == "min" { it.fold(f64::INFINITY, f64::min) } else { it.fold(f64::NEG_INFINITY, f64::max) }))
             }
+            "round" if n == 2 => {
+                let dp = to_int(args[1], "round", pos)?;
+                if !(0..=15).contains(&dp) {
+                    return err(pos, ErrKind::Domain("round"));
+                }
+                Ok(match args[0] {
+                    Val::Float(f) if f.abs() < 1e15 => Val::Float(fixed_dp(f, dp as usize).parse().unwrap_or(f)),
+                    v => v,
+                })
+            }
             "round" | "floor" | "ceil" => {
-                want(1, 1)?;
+                want(1, if name == "round" { 2 } else { 1 })?;
                 match args[0] {
                     Val::Int(i) => Ok(Val::Int(i)),
                     Val::Float(f) => {
@@ -872,7 +947,11 @@ pub mod engine {
                     if b <= 0.0 || b == 1.0 {
                         return err(pos, ErrKind::Domain("log"));
                     }
-                    return fin(x().ln() / b.ln(), pos);
+                    let r = x().ln() / b.ln();
+                    // log(1000, 10) came out as 2.9999999999999996, so its floor was 2.
+                    let whole = r.round();
+                    let exact = (r - whole).abs() < 1e-9 && whole.abs() < 2000.0 && b.powi(whole as i32) == x();
+                    return fin(if exact { whole } else { r }, pos);
                 }
                 fin(x().log10(), pos)
             }
@@ -909,14 +988,14 @@ pub mod engine {
             }
             "sin" | "cos" | "tan" => {
                 want(1, 1)?;
-                fin(
-                    match name {
-                        "sin" => x().sin(),
-                        "cos" => x().cos(),
-                        _ => x().tan(),
-                    },
-                    pos,
-                )
+                let r = match name {
+                    "sin" => x().sin(),
+                    "cos" => x().cos(),
+                    _ => x().tan(),
+                };
+                // sin(pi) is 1.2e-16 only because pi is rounded: smaller than the rounding error of
+                // the angle itself, the result is 0.
+                fin(if x().abs() > 1.0 && r.abs() <= x().abs() * f64::EPSILON { 0.0 } else { r }, pos)
             }
             "pct" | "pctof" | "pctchg" => {
                 want(2, 2)?;
@@ -1072,6 +1151,14 @@ pub mod engine {
         let r: f64 = format!("{f:.14e}").parse().unwrap_or(f);
         let a = r.abs();
         if !(1e-7..1e16).contains(&a) { format!("{r:e}") } else { format!("{r}") }
+    }
+
+    /// `fmt_float` when that loses nothing but binary noise (0.3 for 0.1 + 0.2), else every digit:
+    /// 1 / 3 put back in the input as 0.333333333333333 gave 0.999999999999999 when tripled.
+    pub fn fmt_full(f: f64) -> String {
+        let s = fmt_float(f);
+        let digits = s.split('e').next().unwrap_or("").bytes().filter(u8::is_ascii_digit).skip_while(|b| *b == b'0').count();
+        if digits < 14 || s.parse::<f64>() == Ok(f) { s } else { format!("{f:?}") }
     }
 
     /// `x` with exactly `dp` decimals, rounded half away from zero on its 15-significant-digit
@@ -1448,7 +1535,7 @@ pub mod engine {
         if let [.., (ks, ke), (us, ue)] = words[..] {
             let kw: String = c[ks..ke].iter().collect::<String>().to_lowercase();
             let between_ws = c[ke..us].iter().all(|x| x.is_whitespace()) && us > ke;
-            let tail_ws = c[ue..].iter().all(|x| x.is_whitespace());
+            let tail_ws = c[ue..].iter().all(|x| x.is_whitespace() || *x == '=');
             let before_ok = ks > 0 && c[ks - 1].is_whitespace();
             if (kw == "to" || kw == "in") && between_ws && tail_ws && before_ok {
                 let name: String = c[us..ue].iter().collect();
@@ -1630,6 +1717,17 @@ pub mod engine {
                     UnitPow::Other => Err(shift(CalcError { pos: 0, kind: ErrKind::UnitPower })),
                 }
             }
+        }
+    }
+
+    /// The value of a converter field, in units of `factor` base units: a plain expression, or one
+    /// with its own units ("1h 30m", "1.5 GB + 300 MB") of the same kind.
+    pub fn field_value(src: &str, dim: Dim, factor: f64) -> Result<f64, CalcError> {
+        match run_units(src, None, &Vars::new())? {
+            (Some(_), ..) => err(0, ErrKind::UnexpectedChar('=')),
+            (None, v, Some(u)) if u.dim == dim => Ok(v.as_f64() / factor),
+            (None, _, Some(_)) => err(0, ErrKind::UnitMix),
+            (None, v, None) => Ok(v.as_f64()),
         }
     }
 
@@ -2004,6 +2102,68 @@ pub mod engine {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn percent_operands() {
+            assert_eq!(int("200 + 10%"), 220);
+            assert_eq!(int("200 - 10%"), 180);
+            assert_eq!(ev("10%"), Val::Float(0.1));
+            assert!(close(flt("200 * 10%"), 20.0));
+            assert!(close(flt("50 / 10%"), 500.0));
+            assert_eq!(int("10% of 200"), 20);
+            assert_eq!(int("100 + 10% of 200"), 120);
+            assert_eq!(int("10% of 10% of 200"), 2);
+            assert_eq!(int("max(200 + 10%, 5)"), 220);
+            assert_eq!(int("(100 + 20%) * 2"), 240);
+            assert!(close(flt("5% + 3%"), 0.08));
+            assert!(close(flt("10% + 5"), 5.1));
+            assert!(close(flt("200 + (10%)"), 200.1));
+            // Still a remainder with a right operand.
+            assert_eq!(int("10 % 3"), 1);
+            assert_eq!(int("10%3"), 1);
+            assert_eq!(int("10 % -3"), 1);
+            assert_eq!(int("10%-3"), 1);
+            assert_eq!(int("10 % (3)"), 1);
+            let (_, v, u) = run_units("5 GB + 10%", None, &Vars::new()).unwrap();
+            assert_eq!(unit_text(v.as_f64(), &u.unwrap()), "5.5 GB");
+        }
+
+        #[test]
+        fn trailing_equals_and_field_units() {
+            let vars = Vars::new();
+            assert_eq!(run("5 + 3 =", None, &vars), Ok((None, Val::Int(8))));
+            assert_eq!(run_units("2h + 45min in min = ", None, &vars).unwrap().1.as_f64(), 9900.0);
+            assert_eq!(run("x =", None, &vars).unwrap_err().kind, ErrKind::Empty);
+            assert_eq!(run("=", None, &vars).unwrap_err().kind, ErrKind::BadAssign);
+            assert_eq!(field_value("1h 30m", Dim::Time, 60.0), Ok(90.0));
+            assert_eq!(field_value("3 * 24 + 5", Dim::Time, 60.0), Ok(77.0));
+            assert_eq!(field_value("1.5 GB + 500 MB", Dim::Data, 1e6), Ok(2000.0));
+            assert_eq!(field_value("5 MB", Dim::Time, 1.0).unwrap_err().kind, ErrKind::UnitMix);
+            assert_eq!(field_value("", Dim::Time, 1.0).unwrap_err().kind, ErrKind::Empty);
+            assert!(field_value("x = 5", Dim::Time, 1.0).is_err());
+        }
+
+        #[test]
+        fn exact_where_people_expect_it() {
+            assert_eq!(int("floor(log(1000, 10))"), 3);
+            assert_eq!(int("floor(log(243, 3))"), 5);
+            assert!(close(flt("log(10, 2)"), std::f64::consts::LOG2_10));
+            assert_eq!(flt("sin(pi)"), 0.0);
+            assert_eq!(flt("cos(pi / 2)"), 0.0);
+            assert_eq!(flt("tan(pi)"), 0.0);
+            assert!(flt("sin(1e-20)") > 0.0);
+            assert_eq!(int("sqrt((2 ** 62 + 1) ** 2)"), (1i128 << 62) + 1);
+            assert_eq!(flt("round(3.14159, 2)"), 3.14);
+            assert_eq!(flt("round(1.005, 2)"), 1.01);
+            assert_eq!(int("round(5, 2)"), 5);
+            assert_eq!(e("round(1.5, 16)").1, ErrKind::Domain("round"));
+            assert_eq!(e("round(1, 2, 3)").1, ErrKind::ArgCount { name: "round".into(), min: 1, max: 2 });
+            // A result put back in the input keeps its value, without binary noise.
+            assert_eq!(fmt_full(0.1 + 0.2), "0.3");
+            assert_eq!(fmt_full(2.5), "2.5");
+            assert_eq!(fmt_full(1.0 / 3.0), "0.3333333333333333");
+            assert_eq!(flt(&format!("{} * 3", fmt_full(1.0 / 3.0))), 1.0);
+        }
 
         #[test]
         fn variables_and_assignment() {
@@ -2738,6 +2898,25 @@ fn insert_name(input: &str, name: &str) -> String {
     format!("{}{}{name}", input, if input.ends_with(|c: char| c.is_alphanumeric() || c == ')' || c == '_' || c == '.') { " * " } else { "" })
 }
 
+/// A result as copied or put back in the input: without the display rounding of floats.
+fn full_text(v: Val) -> String {
+    match v {
+        Val::Int(i) => i.to_string(),
+        Val::Float(f) => engine::fmt_full(f),
+    }
+}
+
+/// Where ↑ (`older`) or ↓ goes from `cur` in a history of `len` entries; None is the typed line.
+fn browse_step(cur: Option<usize>, older: bool, len: usize) -> Option<usize> {
+    match (cur, older) {
+        (_, _) if len == 0 => None,
+        (None, true) => Some(0),
+        (Some(i), true) => Some((i + 1).min(len - 1)),
+        (None, false) | (Some(0), false) => None,
+        (Some(i), false) => Some(i - 1),
+    }
+}
+
 const HISTORY_MAX: usize = 200;
 const CONTROL_H: f32 = 30.0;
 /// From this pane height the function list starts open: closed, the page ended half way down.
@@ -2840,6 +3019,10 @@ pub struct State {
     ans: Option<Val>,
     /// Position in the history while browsing it with ↑ / ↓ (None: editing the live input).
     hist_cursor: Option<usize>,
+    /// The line being typed when browsing the history began: ↓ past the newest entry brings it back.
+    draft: String,
+    /// Scroll the history to the entry just reached with ↑ / ↓.
+    hist_scroll: bool,
     /// Focus the input (and put the cursor at its end) next frame.
     focus_input: bool,
     dirty: bool,
@@ -2869,6 +3052,8 @@ impl Default for State {
             fl_err: None,
             ans: None,
             hist_cursor: None,
+            draft: String::new(),
+            hist_scroll: false,
             focus_input: true,
             dirty: false,
             view_h: 0.0,
@@ -2912,6 +3097,20 @@ fn error_job(src: &str, pos: usize, p: &Palette) -> egui::text::LayoutJob {
     } else {
         job.append(" ", 0.0, mark);
     }
+    job
+}
+
+/// `lead` then `text` in one font, so both sit on one line whatever wraps. A value without spaces
+/// is cut where the line ends: egui prefers to break after a "-", which left the minus of a long
+/// number alone on the first line.
+fn value_job(lead: &str, lead_color: Color32, text: &str, color: Color32, font: egui::FontId) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let format = |color| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+    if !lead.is_empty() {
+        job.append(lead, 0.0, format(lead_color));
+    }
+    job.append(text, 0.0, format(color));
+    job.wrap.break_anywhere = !text.contains(' ');
     job
 }
 
@@ -3012,6 +3211,8 @@ impl State {
         if self.s.tab != before_tab {
             self.dirty = true;
             self.focus_input = self.s.tab == Tab::Calc;
+            // An armed "clear all" does not wait on a page left behind.
+            self.confirm = None;
         }
 
         // The converter fields are saved too: a change to any of them marks the settings dirty.
@@ -3113,27 +3314,30 @@ impl State {
         let unit = self.unit;
         let (shown, full) = match &unit {
             Some(u) => (engine::unit_text(v.as_f64(), u), engine::unit_text_full(v.as_f64(), u)),
-            None => (engine::fmt_val(v), String::new()),
+            None => (engine::fmt_val(v), full_text(v)),
         };
-        let exact = if full == shown { String::new() } else { full };
-        let item = HistItem { expr: expr.clone(), result: shown, exact };
-        self.s.history.retain(|h| *h != item);
-        self.s.history.insert(0, item);
-        self.s.history.truncate(HISTORY_MAX);
+        // The unit is kept so the next step goes on in it.
+        let next = match (&unit, v) {
+            (Some(u), _) => engine::unit_input(v.as_f64(), u),
+            (None, Val::Int(i)) => engine::literal(i, self.s.primary.n()),
+            (None, Val::Float(_)) => full.clone(),
+        };
+        // Enter again on a result just put in the input is not another calculation ("42 = 42").
+        if self.assign.is_some() || (expr != next && expr != full) {
+            let exact = if full == shown { String::new() } else { full };
+            let item = HistItem { expr, result: shown, exact };
+            self.s.history.retain(|h| *h != item);
+            self.s.history.insert(0, item);
+            self.s.history.truncate(HISTORY_MAX);
+        }
         self.ans = Some(v);
         if let Some(name) = self.assign.take() {
             // `x = …`: keep the variable and start a fresh line.
             self.vars.insert(name, v);
             self.vars_changed();
             self.input.clear();
-        } else if let Some(u) = unit {
-            // Keep the unit so the next step goes on in it.
-            self.input = engine::unit_input(v.as_f64(), &u);
         } else {
-            self.input = match v {
-                Val::Int(i) => engine::literal(i, self.s.primary.n()),
-                Val::Float(f) => engine::fmt_float(f),
-            };
+            self.input = next;
         }
         self.hist_cursor = None;
         self.focus_input = true;
@@ -3245,7 +3449,7 @@ impl State {
                         // Full precision: "1.536 KB", not the "1.54 KB" shown.
                         match &self.unit {
                             Some(u) => copy(ui, &engine::unit_text_full(v.as_f64(), u)),
-                            None => copy(ui, &engine::fmt_val(*v)),
+                            None => copy(ui, &full_text(*v)),
                         }
                     }
                 }
@@ -3265,18 +3469,20 @@ impl State {
     }
 
     fn browse_history(&mut self, older: bool) {
-        if self.s.history.is_empty() {
+        let next = browse_step(self.hist_cursor, older, self.s.history.len());
+        if next == self.hist_cursor {
+            // Nowhere to go: ↓ on a line being typed must not wipe it.
             return;
         }
-        let next = match (self.hist_cursor, older) {
-            (None, true) => Some(0),
-            (None, false) => None,
-            (Some(i), true) => Some((i + 1).min(self.s.history.len() - 1)),
-            (Some(0), false) => None,
-            (Some(i), false) => Some(i - 1),
-        };
+        if self.hist_cursor.is_none() {
+            self.draft = self.input.clone();
+        }
         self.hist_cursor = next;
-        self.input = next.map(|i| self.s.history[i].expr.clone()).unwrap_or_default();
+        self.hist_scroll = true;
+        self.input = match next {
+            Some(i) => self.s.history[i].expr.clone(),
+            None => std::mem::take(&mut self.draft),
+        };
         self.focus_input = true;
     }
 
@@ -3288,7 +3494,7 @@ impl State {
                     caption(ui, p, t("Thử một ví dụ:"));
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "max(3, 7, 5) ** 2", "~0", "-1 // 3", "5 MB + 300 KB", "2h + 45min in min", "1d 2h 30m in h", "pct(45, 60)", "ncr(52, 5)", "rol(0x81, 1, 8)"] {
+                        for ex in ["0xFF & 0b1010", "1 << 20", "(0xDEAD_BEEF >> 16) ^ 0xFF", "sqrt(2) * pi", "200 + 10%", "max(3, 7, 5) ** 2", "~0", "-1 // 3", "5 MB + 300 KB", "2h + 45min in min", "1d 2h 30m in h", "pct(45, 60)", "ncr(52, 5)", "rol(0x81, 1, 8)"] {
                             if kit::btn(ui, p, "", ex).clicked() {
                                 self.input = ex.to_string();
                                 self.focus_input = true;
@@ -3322,16 +3528,16 @@ impl State {
         let mut inspect = false;
         ui.horizontal(|ui| {
             let lead = match &self.assign {
-                Some(n) => format!("{n} ="),
-                None => "=".into(),
+                Some(n) => format!("{n} = "),
+                None => "= ".into(),
             };
-            ui.label(RichText::new(lead).font(mono(22.0)).color(p.fg3));
             // A long result wraps in the room left of the badge and the IEEE-754 button, which a
             // full-width wrap would push past the right edge.
             let reserve = 150.0;
             let w = (ui.available_width() - reserve).max(80.0);
-            ui.allocate_ui_with_layout(Vec2::new(w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(&main).font(mono(22.0)).color(p.fg)).wrap());
+            // As tall as the row: from a height of 0 the text hung 6 px below the row's centre.
+            ui.allocate_ui_with_layout(Vec2::new(w, CONTROL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(value_job(&lead, p.fg3, &main, p.fg, mono(22.0))).wrap());
             });
             if matches!(v, Val::Float(_)) {
                 pill(ui, p, "f64");
@@ -3430,7 +3636,9 @@ impl State {
             let u = (i as u128) & engine::mask(bits);
             let mut text = format!("ASCII \"{}\"", engine::ascii_view(u, bits));
             if let Some(c) = engine::char_view(engine::word_value(i, bits, signed)) {
-                text.push_str(&format!("  ·  {c}"));
+                // A character the fonts lack would show as an empty box: its code alone then.
+                let known = c.chars().last().is_some_and(|ch| ui.fonts_mut(|f| f.has_glyph(&mono(12.5), ch)));
+                text.push_str(&format!("  ·  {}", if known { c.as_str() } else { c.split(' ').next().unwrap_or("") }));
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -3448,6 +3656,10 @@ impl State {
         let cur = self.current_int().map(|x| x.0);
         let (bits, signed) = (self.s.word, self.s.signed);
         let word = engine::word_value(cur.unwrap_or(0), bits, signed);
+        // With an error (or a value too big for the bits) a click here would replace the line being
+        // written with a number made from 0.
+        let usable = self.result.is_none() || cur.is_some();
+        let why = if matches!(self.result, Some(Err(_))) { t("Sửa lỗi trong biểu thức trước") } else { t("Quá lớn để hiển thị theo bit") };
         let mut new_value: Option<i128> = None;
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3468,7 +3680,7 @@ impl State {
                 caption(ui, p, &tf(format!("{ones} bit 1")));
             });
             ui.add_space(8.0);
-            if let Some(i) = self.bit_grid(ui, p, word, bits, signed) {
+            if let Some(i) = self.bit_grid(ui, p, word, bits, signed, usable) {
                 let u = ((word as u128) & engine::mask(bits)) ^ (1u128 << i);
                 new_value = Some(engine::word_value(u as i128, bits, signed));
             }
@@ -3477,7 +3689,7 @@ impl State {
                 let m = engine::mask(bits);
                 let u = (word as u128) & m;
                 let mut op = |ui: &mut egui::Ui, label: &str, tip: &str, f: &dyn Fn(u128) -> u128| {
-                    if kit::btn(ui, p, "", label).on_hover_text(tip).clicked() {
+                    if ui.add_enabled(usable, |ui: &mut egui::Ui| kit::btn(ui, p, "", label)).on_hover_text(tip).on_disabled_hover_text(why).clicked() {
                         new_value = Some(engine::word_value((f(u) & m) as i128, bits, signed));
                     }
                 };
@@ -3505,8 +3717,9 @@ impl State {
     }
 
     /// The 64 bits, most significant first, in rows of 32 (or 16 when narrow); bits above the
-    /// word size are greyed out. Returns the bit clicked.
-    fn bit_grid(&self, ui: &mut egui::Ui, p: &Palette, word: i128, bits: u32, signed: bool) -> Option<u32> {
+    /// word size (all of them when not `usable`) are greyed out. Returns the bit clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn bit_grid(&self, ui: &mut egui::Ui, p: &Palette, word: i128, bits: u32, signed: bool, usable: bool) -> Option<u32> {
         let u = (word as u128) & engine::mask(bits);
         let w = ui.available_width();
         let per_row: u32 = if w >= 32.0 * 20.0 + 7.0 * 8.0 { 32 } else { 16 };
@@ -3529,7 +3742,7 @@ impl State {
                 }
                 let r = egui::Rect::from_min_size(egui::pos2(x, y), Vec2::splat(cell));
                 x += cell;
-                let active = bit < bits;
+                let active = usable && bit < bits;
                 let on = active && (u >> bit) & 1 == 1;
                 let resp = ui.interact(r, ui.scope_id().with(("tb-calc-bit", bit)), if active { Sense::click() } else { Sense::hover() });
                 let (h, _) = if active { kit::anim(ui, &resp) } else { (0.0, 0.0) };
@@ -3567,7 +3780,7 @@ impl State {
                 ui.label(RichText::new(t("Lịch sử")).family(crate::theme::semibold()));
                 pill(ui, p, &self.s.history.len().to_string());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.confirm == Some(Confirm::History) {
+                    if self.confirm == Some(Confirm::History) && !self.s.history.is_empty() {
                         match confirm_clear(ui, p) {
                             Some(true) => clear = true,
                             Some(false) => self.confirm = None,
@@ -3601,10 +3814,12 @@ impl State {
             let filtering = self.s.history.len() > HIST_FILTER_MIN;
             if filtering {
                 ui.horizontal(|ui| {
+                    // Room for the clear button only while it is there.
+                    let clear_w = if self.hist_filter.is_empty() { 0.0 } else { 24.0 + ui.spacing().item_spacing.x };
                     let te = egui::TextEdit::singleline(&mut self.hist_filter)
                         .id(egui::Id::NULL.with("tb-calc-hist-filter"))
                         .hint_text(t("Lọc lịch sử…"))
-                        .desired_width((ui.available_width() - 30.0).max(60.0))
+                        .desired_width((ui.available_width() - clear_w).max(60.0))
                         .min_size(egui::vec2(0.0, 26.0))
                         .align(egui::Align2::LEFT_CENTER);
                     let r = ui.add(te).on_hover_text(t("Mỗi từ phải có trong biểu thức hoặc kết quả"));
@@ -3631,8 +3846,15 @@ impl State {
                     }
                     let w = ui.available_width();
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
-                    let (hv, _) = kit::anim(ui, &resp);
                     let sel = self.hist_cursor == Some(i);
+                    if sel && std::mem::take(&mut self.hist_scroll) {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                    // Up to 200 entries: the ones scrolled out are not measured or painted.
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let (hv, _) = kit::anim(ui, &resp);
                     if sel {
                         ui.painter().rect_filled(rect, 6.0, p.sel);
                     } else if hv > 0.0 {
@@ -3704,7 +3926,7 @@ impl State {
                 ui.label(RichText::new(t("Biến")).family(crate::theme::semibold()));
                 pill(ui, p, &self.vars.len().to_string());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.confirm == Some(Confirm::Vars) {
+                    if self.confirm == Some(Confirm::Vars) && !self.vars.is_empty() {
                         match confirm_clear(ui, p) {
                             Some(true) => clear = true,
                             Some(false) => self.confirm = None,
@@ -3720,7 +3942,10 @@ impl State {
                 caption(ui, p, t("Chưa có biến. Gõ x = 5 rồi Enter, sau đó dùng x trong biểu thức."));
                 return;
             }
-            egui::ScrollArea::vertical().id_salt("tb-calc-vars").max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+            // The minimum too: beside the calculator the column has no height of its own, and the
+            // list was cut to egui's 64 px (two variables).
+            let list_h = (self.view_h * 0.3).clamp(100.0, 260.0);
+            egui::ScrollArea::vertical().id_salt("tb-calc-vars").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                 for (name, v) in &self.vars {
                     let w = ui.available_width();
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
@@ -3813,6 +4038,7 @@ impl State {
             });
             ui.add_space(6.0);
             caption(ui, p, t("Phép toán: + − × ÷ · // chia lấy phần nguyên · % dư · ** luỹ thừa · & | ^ ~ << >> theo bit · số 0x / 0b / 0o, dấu _ để nhóm"));
+            caption(ui, p, t("Phần trăm: 200 + 10% = 220 · 200 * 10% = 20 · 10% of 200 = 20"));
             caption(ui, p, t("Hậu tố ! là giai thừa: 5! = 120. Hàm lượng giác dùng radian; đổi bằng rad(độ) và deg(radian)."));
         });
         if let Some(s) = pick {
@@ -4052,15 +4278,17 @@ impl State {
     // ---------- converters ----------
 
     /// The value row of a converter: an expression field and its error, if any. Returns the value.
-    fn value_input(ui: &mut egui::Ui, p: &Palette, text: &mut String, id: &str, after: impl FnOnce(&mut egui::Ui)) -> Option<f64> {
+    /// (in units of `units[sel]`; `after` draws the unit picker, which changes `sel`).
+    #[allow(clippy::too_many_arguments)]
+    fn value_input(ui: &mut egui::Ui, p: &Palette, text: &mut String, id: &str, dim: engine::Dim, units: &[(&str, f64)], sel: &mut usize, after: impl FnOnce(&mut egui::Ui, &mut usize)) -> Option<f64> {
         let mut out = None;
         ui.horizontal_wrapped(|ui| {
             caption(ui, p, t("Giá trị"));
             ui.add(egui::TextEdit::singleline(text).id(egui::Id::NULL.with(id)).font(mono(14.0)).desired_width(220.0).min_size(egui::vec2(0.0, CONTROL_H)).align(egui::Align2::LEFT_CENTER).hint_text(t("số hoặc biểu thức")));
-            after(ui);
+            after(ui, sel);
         });
-        match engine::eval(text, None) {
-            Ok(v) => out = Some(v.as_f64()),
+        match engine::field_value(text, dim, units[*sel].1) {
+            Ok(v) => out = Some(v),
             Err(e) if e.kind == engine::ErrKind::Empty => {}
             Err(e) => {
                 ui.add_space(4.0);
@@ -4087,7 +4315,7 @@ impl State {
         for (label, value, strong) in rows {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                ui.set_min_height(28.0);
+                ui.set_min_height(CONTROL_H);
                 let f = font(*strong);
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(label_w, 24.0), Sense::hover());
                 let shown = kit::elide_with(label, label_w, |s| measure(ui, s, &f));
@@ -4096,10 +4324,11 @@ impl State {
                     resp.on_hover_text(label);
                 }
                 let vw = value_w.max(320.0).min(ui.available_width() - 24.0 - gap).max(60.0);
-                ui.allocate_ui_with_layout(Vec2::new(vw, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                // As tall as the row: from a height of 0 the values sat 6 px below their labels.
+                ui.allocate_ui_with_layout(Vec2::new(vw, CONTROL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     // The same width in every row, so the copy buttons line up.
                     ui.set_min_width(vw);
-                    ui.add(egui::Label::new(RichText::new(value).font(mono(13.5)).color(p.fg)).wrap());
+                    ui.add(egui::Label::new(value_job("", p.fg, value, p.fg, mono(13.5))).wrap());
                 });
                 if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                     copy(ui, value);
@@ -4128,11 +4357,11 @@ impl State {
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(t("Đổi dung lượng dữ liệu")).family(crate::theme::semibold()));
-            caption(ui, p, t("KB, MB… theo hệ 10 (1000); KiB, MiB… theo hệ 2 (1024); 1 byte = 8 bit."));
+            caption(ui, p, t("KB, MB… theo hệ 10 (1000); KiB, MiB… theo hệ 2 (1024). Nhập số, biểu thức hoặc kèm đơn vị, vd. 1.5 GB + 300 MB."));
             ui.add_space(8.0);
             let mut unit = self.s.data_unit;
-            let v = Self::value_input(ui, p, &mut self.s.data_in, "tb-calc-data", |ui| {
-                Self::unit_combo(ui, "tb-calc-data-unit", &mut unit, engine::DATA, &order, label);
+            let v = Self::value_input(ui, p, &mut self.s.data_in, "tb-calc-data", engine::Dim::Data, engine::DATA, &mut unit, |ui, unit| {
+                Self::unit_combo(ui, "tb-calc-data-unit", unit, engine::DATA, &order, label);
             });
             if unit != self.s.data_unit {
                 self.s.data_unit = unit;
@@ -4171,11 +4400,11 @@ impl State {
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(t("Đổi khoảng thời gian")).family(crate::theme::semibold()));
-            caption(ui, p, t("Một năm tính là 365 ngày. Có thể nhập biểu thức, vd. 3 * 24 + 5."));
+            caption(ui, p, t("Một năm tính là 365 ngày. Nhập số, biểu thức hoặc kèm đơn vị, vd. 1h 30m."));
             ui.add_space(8.0);
             let mut unit = self.s.time_unit;
-            let v = Self::value_input(ui, p, &mut self.s.time_in, "tb-calc-time", |ui| {
-                Self::unit_combo(ui, "tb-calc-time-unit", &mut unit, engine::TIME, &(0..engine::TIME.len()).collect::<Vec<_>>(), Self::time_label);
+            let v = Self::value_input(ui, p, &mut self.s.time_in, "tb-calc-time", engine::Dim::Time, engine::TIME, &mut unit, |ui, unit| {
+                Self::unit_combo(ui, "tb-calc-time-unit", unit, engine::TIME, &(0..engine::TIME.len()).collect::<Vec<_>>(), Self::time_label);
             });
             if unit != self.s.time_unit {
                 self.s.time_unit = unit;
@@ -4254,8 +4483,8 @@ impl State {
                         // Wrapped in the room left of the copy button (a 128-digit binary would
                         // push it past the edge).
                         let w = (text_w(ui, &s, mono(13.5)).ceil() + 2.0).min(ui.available_width() - 24.0 - ui.spacing().item_spacing.x).max(60.0);
-                        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(&s).font(mono(13.5)).color(p.fg)).wrap());
+                        ui.allocate_ui_with_layout(Vec2::new(w, CONTROL_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(value_job("", p.fg, &s, p.fg, mono(13.5))).wrap());
                         });
                         if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
                             copy(ui, &s);
@@ -4335,6 +4564,34 @@ mod page_tests {
         assert_eq!(insert_name("", "1h 30m"), "1h 30m");
         assert_eq!(hex_bits(0x3FF0_0000_0000_0000, false), "3FF0 0000 0000 0000");
         assert_eq!(hex_bits(0x3F80_0000, true), "3F80 0000");
+    }
+
+    #[test]
+    fn enter_and_history_browsing() {
+        let mut s = State { loaded: true, input: "1 / 3".into(), ..State::default() };
+        s.commit();
+        assert_eq!(s.input, "0.3333333333333333");
+        assert_eq!(s.s.history.len(), 1);
+        assert_eq!((s.s.history[0].result.as_str(), s.s.history[0].full()), ("0.333333333333333", "0.3333333333333333"));
+        // Enter again on the result adds nothing.
+        s.commit();
+        assert_eq!(s.s.history.len(), 1);
+        s.input = "x = 5".into();
+        s.commit();
+        assert_eq!((s.input.as_str(), s.s.history.len()), ("", 2));
+        // The typed line survives a trip through the history, and ↓ does not wipe it.
+        s.input = "7 *".into();
+        s.browse_history(false);
+        assert_eq!(s.input, "7 *");
+        s.browse_history(true);
+        assert_eq!(s.input, "x = 5");
+        s.browse_history(true);
+        s.browse_history(true);
+        assert_eq!(s.input, "1 / 3");
+        s.browse_history(false);
+        s.browse_history(false);
+        assert_eq!((s.input.as_str(), s.hist_cursor), ("7 *", None));
+        assert_eq!(browse_step(None, true, 0), None);
     }
 
     #[test]
