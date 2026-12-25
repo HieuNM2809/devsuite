@@ -9333,7 +9333,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
     let old = &choices[t.diff_with].1;
     let key = format!("{}|{}|{}|{}|{}", t.diff_with, old["ms"], old["body"].as_str().map_or(0, str::len), r["ms"], r["body"].as_str().map_or(0, str::len));
     if t.diff_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-        let (a, b) = (crate::apix::diff_text(old), crate::apix::diff_text(r));
+        let (a, b) = crate::apix::diff_pair(old, r);
         let lines = crate::apix::diff_lines(&a, &b).into_iter().map(|(o, l)| (o, l.to_string())).collect();
         t.diff_cache = Some((key, lines));
     }
@@ -9347,6 +9347,10 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
             crate::icons::show(ui, "check", 14.0, kit::ok_text(p));
             ui.label(RichText::new(tr("Hai phản hồi giống nhau.")).color(p.fg2));
         });
+        // Then it holds only for that part. (With changes, the compared text itself says so.)
+        if crate::apix::diff_cut(old, r) {
+            ui.label(RichText::new(tr("Chỉ so sánh 64 KB đầu của nội dung")).size(11.5).color(p.fg3));
+        }
         return;
     }
     ui.horizontal(|ui| {
