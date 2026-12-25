@@ -71,6 +71,56 @@ fn query_rows(url: &str) -> Vec<Value> {
     }).collect()
 }
 
+/// `s` with `f` applied to what is outside its `{{variables}}`.
+fn outside_vars(s: &str, f: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    for (a, b, _) in var_spans(s) {
+        out.push_str(&f(&s[at..a]));
+        out.push_str(&s[a..b]);
+        at = b;
+    }
+    out.push_str(&f(&s[at..]));
+    out
+}
+
+/// A key or value from the params table as the URL holds it: `#` would start the fragment, `&`
+/// the next param and, in a key, `=` its value. The rest stays as typed.
+fn query_text(s: &str, key: bool) -> String {
+    outside_vars(s, |t| {
+        let t = t.replace('#', "%23").replace('&', "%26");
+        if key { t.replace('=', "%3D") } else { t }
+    })
+}
+
+/// A parameter's name or value another app keeps as plain text (and encodes when it sends it),
+/// as Relay's URL needs it: `+` and a `%` that starts no `%XX` are encoded too. An escape already
+/// there stays, as Insomnia and Hoppscotch leave it.
+fn plain_query(s: &str, key: bool) -> String {
+    outside_vars(&query_text(s, key), |t| {
+        let b = t.as_bytes();
+        let hex = |i: usize| b.get(i).is_some_and(u8::is_ascii_hexdigit);
+        let mut out = String::with_capacity(t.len());
+        for (i, c) in t.char_indices() {
+            match c {
+                '+' => out.push_str("%2B"),
+                '%' if !(hex(i + 1) && hex(i + 2)) => out.push_str("%25"),
+                c => out.push(c),
+            }
+        }
+        out
+    })
+}
+
+/// Imported parameter rows with their text as the URL holds it (see [`plain_query`]).
+fn plain_params(mut rows: Vec<Value>) -> Vec<Value> {
+    for r in &mut rows {
+        r["key"] = json!(plain_query(r["key"].as_str().unwrap_or(""), true));
+        r["value"] = json!(plain_query(r["value"].as_str().unwrap_or(""), false));
+    }
+    rows
+}
+
 /// What an import produced.
 pub enum Imported {
     Collection(Value),
@@ -193,9 +243,13 @@ pub fn dotenv_rows(text: &str) -> Option<Vec<Value>> {
         let value = if let Some(body) = v.strip_prefix('"') {
             // A double-quoted value may run over several lines.
             let mut body = body.to_string();
-            while !closes_dq(&body) {
+            // Only the new line is looked at: a `\` before the line break escapes just the break.
+            let mut open = !closes_dq(&body);
+            while open {
+                let next = lines.next()?;
                 body.push('\n');
-                body.push_str(lines.next()?);
+                body.push_str(next);
+                open = !closes_dq(next);
             }
             let mut out = String::new();
             let mut it = body.chars();
@@ -651,7 +705,7 @@ fn insomnia_request(q: &Value) -> Value {
     let rows = |list: &Value| -> Vec<Value> {
         list.as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|p| !text_of(&p["name"]).is_empty()).map(|p| kv(&insomnia_vars(&text_of(&p["name"])), &insomnia_vars(&text_of(&p["value"])), &text_of(&p["description"]), p["disabled"].as_bool() != Some(true))).collect()
     };
-    let params = rows(&q["parameters"]);
+    let params = plain_params(rows(&q["parameters"]));
     // Insomnia keeps parameters apart from the URL; Relay's URL carries the enabled ones.
     let url = if params.iter().any(|p| p["enabled"] == true) { url_with_params(&url, &[query_rows(&url), params.clone()].concat()) } else { url };
     let mut r = request(&name, &method, &url);
@@ -834,7 +888,7 @@ fn hopp_auth(a: &Value) -> Value {
 fn hopp_request(q: &Value) -> Value {
     let base = hopp_vars(&text_of(&q["endpoint"]));
     let method = q["method"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or("GET").trim().to_uppercase();
-    let params = hopp_rows(&q["params"]);
+    let params = plain_params(hopp_rows(&q["params"]));
     // Hoppscotch keeps params apart from the endpoint (as Insomnia does); Relay's URL carries them.
     let url = if params.iter().any(|p| p["enabled"] == true) { url_with_params(&base, &[query_rows(&base), params.clone()].concat()) } else { base.clone() };
     let name = q["name"].as_str().filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| har_name(&method, &url));
@@ -1459,7 +1513,8 @@ fn openapi(spec: &Value) -> Value {
         let shared: Vec<Value> = ops["parameters"].as_array().cloned().unwrap_or_default();
         for m in METHODS {
             let Some(op) = ops.get(m).filter(|o| o.is_object()) else { continue };
-            let mut url = format!("{{{{baseUrl}}}}{}", path_colon(path));
+            let (tail, inline) = path_colon(path);
+            let mut url = format!("{{{{baseUrl}}}}{tail}");
             let name = op["summary"].as_str().or(op["operationId"].as_str()).map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{} {path}", m.to_uppercase()));
             let mut r = request(&name, &m.to_uppercase(), &url);
             r["description"] = json!(op["description"].as_str().unwrap_or(""));
@@ -1494,8 +1549,18 @@ fn openapi(spec: &Value) -> Value {
                 let ex = if ex == "string" || (ex == "0" || ex == "0.0") && !p["required"].as_bool().unwrap_or(false) { String::new() } else { ex };
                 let d = p["description"].as_str().unwrap_or("");
                 match p["in"].as_str().unwrap_or("") {
-                    "query" => qs.push(kv(pname, &ex, d, p["required"].as_bool() == Some(true))),
-                    "header" => hs.push(kv(pname, &ex, d, true)),
+                    "query" => qs.push(kv(&plain_query(pname, true), &plain_query(&ex, false), d, p["required"].as_bool() == Some(true))),
+                    "header" => {
+                        // OpenAPI 3 ignores these three as parameters (the body and the auth set
+                        // them); an empty Authorization also switched the collection's auth off.
+                        let own = ["accept", "content-type", "authorization"].iter().any(|n| pname.eq_ignore_ascii_case(n));
+                        if own && (ex.is_empty() || spec["swagger"].is_null()) {
+                            continue;
+                        }
+                        // The API key's own header comes from the auth.
+                        let by_auth = schemes.iter().any(|(_, a, _)| a["apikey"]["in"] == "header" && a["apikey"]["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(pname)));
+                        hs.push(kv(pname, &ex, d, !by_auth && (!ex.is_empty() || p["required"].as_bool() == Some(true))));
+                    }
                     "path" => pv.push(kv(pname, &ex, d, true)),
                     "formData" => {
                         let mut row = kv(pname, if p["type"] == "file" { "" } else { ex.as_str() }, d, true);
@@ -1504,6 +1569,15 @@ fn openapi(spec: &Value) -> Value {
                     }
                     "body" => body = Some(example(spec, &p["schema"], 0)),
                     _ => {}
+                }
+            }
+            // Path parameters written as `{{variables}}` get their example there.
+            for (name, var) in inline {
+                let ex = pv.iter().find(|p| p["key"] == *name).map(|p| p["value"].clone()).unwrap_or_else(|| json!(""));
+                match vars.iter_mut().find(|v| v["key"] == *var) {
+                    Some(v) if v["value"] == "" => v["value"] = ex,
+                    Some(_) => {}
+                    None => vars.push(kv(&var, ex.as_str().unwrap_or(""), "", true)),
                 }
             }
             if !qs.is_empty() {
@@ -1644,11 +1718,30 @@ fn security_choice(sec: &Value, schemes: &[(String, Value, &[&str])]) -> Option<
     list.iter().flat_map(|e| e.as_object().into_iter().flat_map(|o| o.keys())).find_map(|k| schemes.iter().position(|s| s.0 == *k)).map(Some)
 }
 
-/// `/users/{id}` → `/users/:id`.
-fn path_colon(path: &str) -> String {
+/// `/users/{id}` → `/users/:id`. Relay's `:name` is always a whole path segment of letters,
+/// digits, `_` and `-`; any other parameter (`/{Sid}.json`, `/{name}:cancel`) is written
+/// `{{name}}` and listed as (parameter, variable).
+fn path_colon(path: &str) -> (String, Vec<(String, String)>) {
     // Built once: a spec with thousands of operations calls this for every one.
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"\{([A-Za-z0-9_.-]+)\}").unwrap()).replace_all(path, ":$1").into_owned()
+    let re = RE.get_or_init(|| regex::Regex::new(r"\{([^{}/]+)\}").unwrap());
+    let mut inline: Vec<(String, String)> = vec![];
+    let out = re.replace_all(path, |c: &regex::Captures| {
+        let (all, name) = (c.get(0).unwrap(), &c[1]);
+        let whole = path[..all.start()].ends_with('/') && (all.end() == path.len() || path[all.end()..].starts_with('/'));
+        if whole && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return format!(":{name}");
+        }
+        // The names the import itself uses for the server and the auth stay theirs.
+        let var = if ["baseUrl", "token", "username", "password", "apiKey"].contains(&name) { format!("{name}_path") } else { name.trim().to_string() };
+        let text = format!("{{{{{var}}}}}");
+        if !inline.iter().any(|(n, _)| n == name) {
+            inline.push((name.to_string(), var));
+        }
+        text
+    });
+    let out = out.into_owned();
+    (out, inline)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1672,10 +1765,22 @@ fn opens_quote(b: &[u8], i: usize) -> bool {
 /// Walks YAML text by quoting state: `f(i, byte)` sees every byte outside quoted scalars and
 /// returns true to stop there (its index is returned). `''` inside single quotes and `\x`
 /// inside double quotes stay inside.
-fn yaml_scan(s: &str, mut f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
+fn yaml_scan(s: &str, f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
+    yaml_scan_from(s, &mut Quoted::default(), f)
+}
+
+/// How far [`yaml_scan_from`] has read a text, and whether it is inside quotes there.
+#[derive(Default)]
+struct Quoted {
+    at: usize,
+    sq: bool,
+    dq: bool,
+}
+
+/// [`yaml_scan`] going on from where `st` stopped, for text that grows line by line.
+fn yaml_scan_from(s: &str, st: &mut Quoted, mut f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
     let b = s.as_bytes();
-    let (mut sq, mut dq) = (false, false);
-    let mut i = 0;
+    let Quoted { at: mut i, mut sq, mut dq } = *st;
     while i < b.len() {
         match b[i] {
             b'\\' if dq => i += 1,
@@ -1698,6 +1803,7 @@ fn yaml_scan(s: &str, mut f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
         }
         i += 1;
     }
+    *st = Quoted { at: i, sq, dq };
     None
 }
 
@@ -1872,7 +1978,8 @@ impl<'a> Yaml<'a> {
             self.map(indent)
         } else {
             // A lone scalar (or a flow collection) on its own line(s).
-            let v = self.inline(self.lines[self.i].text.to_string(), indent)?;
+            // Its next lines may stand at the same indent (the key above is further left).
+            let v = self.inline(self.lines[self.i].text.to_string(), indent.saturating_sub(1))?;
             Ok(v)
         }
     }
@@ -2018,9 +2125,23 @@ impl<'a> Yaml<'a> {
             return Ok(Value::String(s));
         }
         if rest.starts_with('[') || rest.starts_with('{') {
-            let mut text = rest.clone();
+            let mut text = rest;
             self.i += 1;
-            while !balanced(&text) && self.i < self.lines.len() {
+            // Each line is scanned once: reading all the text again for every line added froze
+            // the window on a big JSON file with one mistake in it.
+            let (mut seen, mut depth) = (Quoted::default(), 0i32);
+            loop {
+                yaml_scan_from(&text, &mut seen, |_, c| {
+                    match c {
+                        b'[' | b'{' => depth += 1,
+                        b']' | b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    false
+                });
+                if depth <= 0 || self.i >= self.lines.len() {
+                    break;
+                }
                 text.push(' ');
                 text.push_str(self.lines[self.i].text);
                 self.i += 1;
@@ -2080,19 +2201,6 @@ impl<'a> Yaml<'a> {
         }
         Ok(scalar(&s))
     }
-}
-
-fn balanced(s: &str) -> bool {
-    let mut depth = 0i32;
-    yaml_scan(s, |_, c| {
-        match c {
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => depth -= 1,
-            _ => {}
-        }
-        false
-    });
-    depth <= 0
 }
 
 /// Double-quoted text with escapes JSON does not have (`\x41`, `\e`, `\ `, `\'`) or a raw tab.
@@ -2306,6 +2414,8 @@ pub struct Hist {
 
 const HIST_MAX: usize = 300;
 const BODY_KEEP: usize = 64 * 1024;
+/// Ends a body cut at `BODY_KEEP`.
+const CUT_NOTE: &str = "\n… (cut at 64 KB in history)";
 
 fn hist_path() -> std::path::PathBuf {
     devsuite_server::default_data_dir().join("native-api-history.json")
@@ -2361,7 +2471,7 @@ pub fn keep_response(r: &Value) -> Value {
     for (k, v) in o {
         match (k.as_str(), v.as_str()) {
             ("body", Some(b)) if long(v) => {
-                out.insert(k.clone(), json!(format!("{}\n… (cut at 64 KB in history)", &b[..b.floor_char_boundary(BODY_KEEP)])));
+                out.insert(k.clone(), json!(format!("{}{CUT_NOTE}", &b[..b.floor_char_boundary(BODY_KEEP)])));
             }
             // An image's bytes stay only when small.
             ("bodyB64", _) if long(v) => {}
@@ -2530,15 +2640,17 @@ fn mask_json(v: &mut Value) -> bool {
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if is_secret_json_key(k) && !matches!(x, Value::Null | Value::Bool(_) | Value::Object(_) | Value::Array(_)) {
-                    let masked = json!(mask_secret(&text_of(x)));
-                    if *x != masked {
-                        *x = masked;
-                        changed = true;
+                changed |= match x {
+                    x if is_secret_json_key(k) => mask_json_value(x),
+                    // A GraphQL request typed as raw JSON.
+                    Value::String(s) if k == "query" => {
+                        let masked = mask_graphql(s);
+                        let differs = masked != *s;
+                        *s = masked;
+                        differs
                     }
-                } else {
-                    changed |= mask_json(x);
-                }
+                    x => mask_json(x),
+                };
             }
         }
         Value::Array(a) => {
@@ -2549,6 +2661,85 @@ fn mask_json(v: &mut Value) -> bool {
         _ => {}
     }
     changed
+}
+
+/// The value of a secret-named key masked: a text or number, or those in a list
+/// (`"tokens": ["a", "b"]`); objects are walked by their own keys.
+fn mask_json_value(v: &mut Value) -> bool {
+    match v {
+        Value::Array(a) => a.iter_mut().fold(false, |c, x| mask_json_value(x) || c),
+        Value::String(_) | Value::Number(_) => {
+            let masked = json!(mask_secret(&text_of(v)));
+            let differs = *v != masked;
+            *v = masked;
+            differs
+        }
+        _ => mask_json(v),
+    }
+}
+
+/// A GraphQL query with the literal values of secret-named arguments, input fields and variable
+/// defaults masked: `login(password: "x")`, `$token: String = "x"`, `tokens: ["a", "b"]`.
+fn mask_graphql(q: &str) -> String {
+    let b = q.as_bytes();
+    let mut out = String::with_capacity(q.len());
+    // Whether the last `name:` was a secret one; holds until the next name or bracket.
+    let (mut secret, mut comment) = (false, false);
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b'"' => {
+                let quote = if !comment && q[i..].starts_with("\"\"\"") { "\"\"\"" } else { "\"" };
+                let body = &q[i + quote.len()..];
+                // A plain string ends on its line; `\"""` does not close a block string.
+                let max = if quote.len() == 3 { body.len() } else { body.find('\n').unwrap_or(body.len()) };
+                let close = if quote.len() == 3 { body.match_indices(quote).map(|m| m.0).find(|&e| !body[..e].ends_with('\\')) } else { quote_close(&body[..max], b'"') };
+                out.push_str(quote);
+                i += quote.len();
+                if close.is_none() && !secret {
+                    continue;
+                }
+                let end = close.unwrap_or(max);
+                out.push_str(&if secret { mask_secret(&body[..end]) } else { body[..end].to_string() });
+                i += end;
+                if close.is_some() {
+                    out.push_str(quote);
+                    i += quote.len();
+                }
+                continue;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if q[i..].trim_start().starts_with(':') {
+                    secret = is_secret_json_key(&q[start..i]);
+                }
+            }
+            c if secret && (c.is_ascii_digit() || c == b'-') => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'+' | b'-')) {
+                    i += 1;
+                }
+                out.push_str(&format!("\"{MASK}\""));
+                continue;
+            }
+            c => {
+                match c {
+                    b'(' | b')' | b'{' | b'}' => secret = false,
+                    b'#' => comment = true,
+                    b'\n' => comment = false,
+                    _ => {}
+                }
+                i += 1;
+                while !q.is_char_boundary(i) {
+                    i += 1;
+                }
+            }
+        }
+        out.push_str(&q[start..i]);
+    }
+    out
 }
 
 /// `a=1&b=2` text with secret-named values masked; None when the text is not such a form.
@@ -2562,13 +2753,17 @@ fn mask_form_text(s: &str) -> Option<String> {
         return None;
     }
     Some(t.split('&').map(|kv| match kv.split_once('=') {
-        Some((k, v)) if !v.is_empty() && is_secret_param(k, "") => format!("{k}={}", mask_secret(v)),
+        Some((k, v)) if !v.is_empty() && is_secret_param(&form_text(k), "") => format!("{k}={}", mask_secret(v)),
         _ => kv.to_string(),
     }).collect::<Vec<_>>().join("&"))
 }
 
 /// A body text (JSON or a form) with its secret values masked; other text as it is.
 fn mask_body_text(s: &str) -> String {
+    // The note of a cut body stays, even when the cut fell inside a secret value.
+    if let Some(cut) = s.strip_suffix(CUT_NOTE) {
+        return format!("{}{CUT_NOTE}", mask_body_text(cut));
+    }
     let t = s.trim_start();
     if t.starts_with(['{', '[']) {
         if let Ok(mut v) = serde_json::from_str::<Value>(s) {
@@ -2598,11 +2793,9 @@ fn mask_json_like(s: &str) -> String {
         let colon = tail.trim_start();
         if is_secret_json_key(key) && colon.starts_with(':') {
             let val = colon[1..].trim_start();
-            if let Some(v) = val.strip_prefix('"') {
-                // Skip the string value (escapes included); an unclosed one runs to the end.
-                let end = quote_close(v, b'"').unwrap_or(v.len());
-                out.push_str(&format!("\"{key}\": \"{MASK}\""));
-                rest = if end < v.len() { &v[end + 1..] } else { "" };
+            if val.starts_with(|c: char| c == '"' || c == '[' || c == '-' || c.is_ascii_digit()) {
+                out.push_str(&format!("\"{key}\": "));
+                rest = mask_like_value(val, &mut out);
                 continue;
             }
         }
@@ -2615,11 +2808,74 @@ fn mask_json_like(s: &str) -> String {
     out
 }
 
+/// Writes a secret key's value in broken JSON masked (a text, a number, or those in a list) and
+/// returns what follows it.
+fn mask_like_value<'a>(val: &'a str, out: &mut String) -> &'a str {
+    let mut rest = val;
+    let mut depth = 0usize;
+    loop {
+        let Some(c) = rest.chars().next() else { return rest };
+        match c {
+            '"' => {
+                // The whole text, escapes included; an unclosed one runs to the end.
+                let v = &rest[1..];
+                let end = quote_close(v, b'"').unwrap_or(v.len());
+                out.push_str(&format!("\"{}\"", mask_secret(&v[..end])));
+                rest = v.get(end + 1..).unwrap_or("");
+            }
+            '-' | '0'..='9' => {
+                out.push_str(&format!("\"{MASK}\""));
+                rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'));
+            }
+            '[' | ']' | ',' => {
+                depth = if c == '[' { depth + 1 } else if c == ']' { depth.saturating_sub(1) } else { depth };
+                out.push(c);
+                rest = &rest[1..];
+            }
+            c if c.is_whitespace() => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+            // An object, true, null: read on as before.
+            _ => return rest,
+        }
+        if depth == 0 {
+            return rest;
+        }
+    }
+}
+
+/// Headers whose value is an address: its secrets are masked, the rest stays readable.
+fn is_url_header(name: &str) -> bool {
+    ["location", "content-location", "referer"].iter().any(|n| name.trim().eq_ignore_ascii_case(n))
+}
+
+/// The address a request went to, with the path segments masked that the request writes as a
+/// secret-named variable (`/bot{{token}}/send`, `/reset/:token`). Matched from the end: a
+/// `{{baseUrl}}` in front may hold several segments.
+fn mask_url_path(sent: &str, written: &str) -> String {
+    let cut = |u: &str| u.find(['?', '#']).unwrap_or(u.len());
+    let host = |u: &str| u.find("://").map_or(0, |i| i + 3);
+    let (path, tail) = sent.split_at(cut(sent));
+    let (scheme, path) = path.split_at(host(path));
+    let written = &written[..cut(written)];
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let n = parts.len();
+    for (j, w) in written[host(written)..].split('/').skip(1).collect::<Vec<_>>().into_iter().rev().enumerate() {
+        let secret = w.strip_prefix(':').is_some_and(|k| is_secret_param(k, "")) || var_spans(w).iter().any(|v| is_secret_param(&v.2, ""));
+        if secret && j + 1 < n && !parts[n - 1 - j].is_empty() {
+            parts[n - 1 - j] = MASK;
+        }
+    }
+    format!("{scheme}{}{tail}", parts.join("/"))
+}
+
 /// A history entry as written to disk: auth secrets, credential headers (request and response,
 /// Set-Cookie included), passwords in URLs, secret-named query parameters, path variables, form
 /// fields and JSON keys in both bodies masked (a token reply keeps its shape, not its token).
 /// Kept in memory as sent.
 pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
+    let written = req["url"].as_str().unwrap_or("").to_string();
     let mut req = req.clone();
     // The API key's own parameter name, when it goes in the query.
     let key_name = req["auth"]["apikey"]["key"].as_str().unwrap_or("").to_string();
@@ -2641,6 +2897,11 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
             }
         }
     }
+    if let Some(q) = req.pointer_mut("/body/graphql/query") {
+        if let Some(t) = q.as_str().map(mask_graphql) {
+            *q = json!(t);
+        }
+    }
     // The message typed for a WebSocket (often a sign-in with a token).
     if let Some(m) = req["message"].as_str().map(mask_body_text) {
         req["message"] = json!(m);
@@ -2652,6 +2913,10 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
                 if let Some(v) = h["value"].as_str().map(|v| mask_header(&name, v)) {
                     h["value"] = json!(v);
                 }
+            } else if is_url_header(&name) {
+                if let Some(v) = h["value"].as_str().map(|v| mask_query(&mask_userinfo(v), &key_name)) {
+                    h["value"] = json!(v);
+                }
             }
         }
     }
@@ -2659,9 +2924,14 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
     if !resp.is_object() {
         return (req, resp);
     }
-    // The final URL may carry an API key in its query (auth "in query", maybe inherited).
-    if let Some(u) = resp["url"].as_str().map(|u| mask_query(&mask_userinfo(u), &key_name)) {
-        resp["url"] = json!(u);
+    // The final URL holds what the request only refers to: an API key added by the collection's
+    // auth, a variable's value. Whatever the request's own URL does not show is masked.
+    let shown: HashSet<(String, String)> = query_pairs(&written).iter().map(|(k, v)| (form_text(k), form_text(v))).collect();
+    let mut hidden: HashSet<String> = HashSet::new();
+    if let Some(u) = resp["url"].as_str().map(str::to_string) {
+        hidden = query_pairs(&u).iter().map(|(k, v)| (form_text(k), form_text(v))).filter(|p| !shown.contains(p)).map(|p| p.0).collect();
+        let u = mask_url_path(&mask_userinfo(&u), &written);
+        resp["url"] = json!(mask_url(&u, &|k, v| is_secret_param(k, &key_name) || !shown.contains(&(k.to_string(), form_text(v)))));
     }
     // A token reply ({"access_token": …} or access_token=…&…) keeps its shape, not its secrets.
     if let Some(b) = resp["body"].as_str().map(mask_body_text) {
@@ -2675,6 +2945,11 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
                     if let Some(v) = h[1].as_str().map(|v| mask_header(&name, v)) {
                         h[1] = json!(v);
                     }
+                } else if is_url_header(&name) {
+                    // A redirect often repeats the query, the added key included.
+                    if let Some(v) = h[1].as_str().map(|v| mask_url(&mask_userinfo(v), &|k, _| is_secret_param(k, &key_name) || hidden.contains(k))) {
+                        h[1] = json!(v);
+                    }
                 }
             }
         }
@@ -2682,21 +2957,31 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
     (req, resp)
 }
 
-/// A URL with the values of secret-looking query parameters (or the one named `also`) masked.
+/// A URL with the values of secret-looking query parameters (or the one named `also`) masked, in
+/// the `#fragment` too (`#access_token=…`, `#/callback?code=…`).
 pub fn mask_query(url: &str, also: &str) -> String {
-    let Some((base, rest)) = url.split_once('?') else { return url.to_string() };
-    let (query, frag) = rest.split_once('#').map_or((rest, None), |(q, f)| (q, Some(f)));
-    let parts: Vec<String> = query
-        .split('&')
-        .map(|kv| match kv.split_once('=') {
-            Some((k, v)) if !v.is_empty() && is_secret_param(k, also) => format!("{k}={}", mask_secret(v)),
-            _ => kv.to_string(),
-        })
-        .collect();
-    let mut out = format!("{base}?{}", parts.join("&"));
+    mask_url(url, &|k, _| is_secret_param(k, also))
+}
+
+/// A URL with the values masked for which `secret(decoded name, value)` holds.
+fn mask_url(url: &str, secret: &dyn Fn(&str, &str) -> bool) -> String {
+    let pairs = |t: &str| {
+        t.split('&')
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) if !v.is_empty() && secret(&form_text(k), v) => format!("{k}={}", mask_secret(v)),
+                _ => kv.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let (main, frag) = url.split_once('#').map_or((url, None), |(a, f)| (a, Some(f)));
+    let mut out = match main.split_once('?') {
+        Some((base, q)) => format!("{base}?{}", pairs(q)),
+        None => main.to_string(),
+    };
     if let Some(f) = frag {
         out.push('#');
-        out.push_str(f);
+        out.push_str(&f.split('?').map(pairs).collect::<Vec<_>>().join("?"));
     }
     out
 }
@@ -2827,7 +3112,89 @@ pub fn diff_text(r: &Value) -> String {
         Ok(v) => serde_json::to_string_pretty(&sorted(&v)).unwrap_or_else(|_| raw.to_string()),
         Err(_) => raw.to_string(),
     };
-    format!("HTTP {} {}\n\n{body}", text_of(&r["status"]), r["reason"].as_str().unwrap_or(""))
+    format!("{}\n\n{body}", diff_head(r))
+}
+
+fn diff_head(r: &Value) -> String {
+    format!("HTTP {} {}", text_of(&r["status"]), r["reason"].as_str().unwrap_or(""))
+}
+
+/// Whether one of two responses comes from the history with its body cut at 64 KB: then only that
+/// much of both is compared ([`diff_pair`]).
+pub fn diff_cut(a: &Value, b: &Value) -> bool {
+    [a, b].iter().any(|r| r["body"].as_str().is_some_and(|t| t.ends_with(CUT_NOTE)))
+}
+
+/// Two responses as text to compare. When one body was cut, a cut JSON body does not parse while
+/// the whole one does, and every line would differ: both are cut and laid out the same way.
+// Called by the API tool's response diff (api.rs).
+#[allow(dead_code)]
+pub fn diff_pair(a: &Value, b: &Value) -> (String, String) {
+    if !diff_cut(a, b) {
+        return (diff_text(a), diff_text(b));
+    }
+    // The laid out body, and whether more followed it.
+    let side = |r: &Value| {
+        let whole = r["body"].as_str().unwrap_or("");
+        let t = whole.strip_suffix(CUT_NOTE).unwrap_or(whole);
+        let t = &t[..t.floor_char_boundary(BODY_KEEP)];
+        (loose_lines(t), t.len() < whole.len())
+    };
+    let ((ta, more_a), (tb, more_b)) = (side(a), side(b));
+    let (mut la, mut lb): (Vec<&str>, Vec<&str>) = (ta.lines().collect(), tb.lines().collect());
+    if more_a && more_b {
+        same_end(&mut la, &mut lb);
+    }
+    let text = |r: &Value, l: &[&str]| format!("{}\n{}\n\n{}", diff_head(r), tr("Chỉ so sánh 64 KB đầu của nội dung"), l.join("\n"));
+    (text(a, &la), text(b, &lb))
+}
+
+/// Ends two texts cut at the same length on the same lines: a change of length further up moves
+/// the cut, and that must not count as a change (nor keep [`diff_lines`] from skipping the
+/// common end).
+fn same_end(a: &mut Vec<&str>, b: &mut Vec<&str>) {
+    const RUN: usize = 8;
+    if a.len() <= RUN || b.len() <= RUN {
+        return;
+    }
+    // The last line may be cut in the middle.
+    a.pop();
+    b.pop();
+    let tail = |l: &[&str], k: usize, other: &[&str]| l.len() >= RUN + k && l[l.len() - RUN - k..l.len() - k] == other[other.len() - RUN..];
+    for k in 0..=2000 {
+        if tail(a, k, b) {
+            a.truncate(a.len() - k);
+            return;
+        }
+        if tail(b, k, a) {
+            b.truncate(b.len() - k);
+            return;
+        }
+    }
+}
+
+/// JSON text that may be cut anywhere, a line per item (spaces outside texts dropped); other text
+/// as it is.
+fn loose_lines(s: &str) -> String {
+    if !s.trim_start().starts_with(['{', '[']) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / 8);
+    let (mut quoted, mut esc) = (false, false);
+    for c in s.chars() {
+        if quoted {
+            out.push(c);
+            quoted = esc || c != '"';
+            esc = !esc && c == '\\';
+        } else if !c.is_whitespace() {
+            out.push(c);
+            quoted = c == '"';
+            if matches!(c, ',' | '{' | '[') {
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 fn sorted(v: &Value) -> Value {
@@ -2929,6 +3296,8 @@ pub struct Live {
     dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     rx: std::sync::mpsc::Receiver<Ev>,
     tx: Option<tokio::sync::mpsc::UnboundedSender<Cmd>>,
+    /// Set by `close`: the WebSocket's reader then gives the server 5 s to end the session.
+    closing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -2950,6 +3319,8 @@ impl Live {
         let waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (w2, d2) = (waiting.clone(), dropped.clone());
+        let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closing2 = closing.clone();
         let emit = move |e: Ev| {
             use std::sync::atomic::Ordering;
             let shown = shown_lately(PAGE_DRAWN.load(Ordering::Relaxed), ctx2.cumulative_frame_nr_for(egui::ViewportId::ROOT));
@@ -2972,7 +3343,7 @@ impl Live {
         };
         let task = crate::backend::spawn_task(async move {
             let emit2 = emit.clone();
-            let inner = if sse { tokio::spawn(run_sse(url2, headers, emit)) } else { tokio::spawn(run_ws(url2, headers, protos, cmd_rx, emit)) };
+            let inner = if sse { tokio::spawn(run_sse(url2, headers, emit)) } else { tokio::spawn(run_ws(url2, headers, protos, cmd_rx, closing2, emit)) };
             // Dropping a JoinHandle does not stop its task: when this task is aborted
             // (Disconnect, the tab closed), the stream it runs must stop too, not go on
             // downloading in the background.
@@ -2990,7 +3361,7 @@ impl Live {
                 }
             }
         });
-        let mut l = Live { state: LiveState::Connecting, sse, log: vec![], waiting, dropped, rx, tx: Some(ctx_tx), task: Some(task) };
+        let mut l = Live { state: LiveState::Connecting, sse, log: vec![], waiting, dropped, rx, tx: Some(ctx_tx), closing, task: Some(task) };
         l.note(0, tf(format!("Đang kết nối tới {url}")), "");
         l
     }
@@ -3065,6 +3436,9 @@ impl Live {
             self.note(0, tr("Đã ngắt kết nối").into(), "");
             return;
         }
+        // Set here, not by the writer: a message the server does not read keeps the writer
+        // waiting, and it would never come to the close command.
+        self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Cmd::Close);
         }
@@ -3072,7 +3446,7 @@ impl Live {
 
 }
 
-async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, mut cmds: tokio::sync::mpsc::UnboundedReceiver<Cmd>, emit: impl Fn(Ev) + Send + Clone + 'static) {
+async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, mut cmds: tokio::sync::mpsc::UnboundedReceiver<Cmd>, closing: std::sync::Arc<std::sync::atomic::AtomicBool>, emit: impl Fn(Ev) + Send + Clone + 'static) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
     let mut rq = match url.as_str().into_client_request() {
@@ -3111,10 +3485,6 @@ async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, 
     emit(Ev::Open(tf(format!("Đã kết nối sau {} ms{proto}", t0.elapsed().as_millis()))));
     let (mut sink, mut read) = stream.split();
     let emit_w = emit.clone();
-    // Set once we sent our close frame: a server that never answers it must not keep the
-    // session open forever.
-    let closing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let closing_w = closing.clone();
     let writer = tokio::spawn(async move {
         while let Some(c) = cmds.recv().await {
             match c {
@@ -3125,7 +3495,6 @@ async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, 
                     }
                 }
                 Cmd::Close => {
-                    closing_w.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sink.send(Message::Close(None))).await;
                     break;
                 }
@@ -3135,8 +3504,8 @@ async fn run_ws(url: String, headers: Vec<(String, String)>, protocols: String, 
     let mut why = String::new();
     let mut close_sent: Option<std::time::Instant> = None;
     loop {
-        // Checked on every turn: a server that keeps sending but never answers our close frame
-        // must not keep the session open either.
+        // Set when the user closes. Checked on every turn: a server that never answers our close
+        // frame (or never reads it, or keeps sending) must not keep the session open.
         if closing.load(std::sync::atomic::Ordering::SeqCst) {
             let since = *close_sent.get_or_insert_with(std::time::Instant::now);
             if since.elapsed() >= std::time::Duration::from_secs(5) {
@@ -3359,7 +3728,8 @@ pub fn query_pairs(url: &str) -> Vec<(String, String)> {
 pub fn merge_query_params(old: &[Value], url: &str) -> Vec<Value> {
     let pairs = query_pairs(url);
     let live: Vec<usize> = (0..old.len()).filter(|&i| old[i]["enabled"].as_bool() != Some(false) && old[i]["key"].as_str().is_some_and(|k| !k.is_empty())).collect();
-    let keys: Vec<&str> = live.iter().map(|&i| old[i]["key"].as_str().unwrap_or("")).collect();
+    // As the URL holds them (`a&b` is `a%26b` there).
+    let keys: Vec<String> = live.iter().map(|&i| query_text(old[i]["key"].as_str().unwrap_or(""), true)).collect();
     let (n, m) = (keys.len(), pairs.len());
     // Longest common subsequence of the keys; between two matches, unmatched rows and pairs
     // pair up in order (a renamed key). A URL with thousands of params on both sides would
@@ -3410,8 +3780,12 @@ pub fn merge_query_params(old: &[Value], url: &str) -> Vec<Value> {
                     next += 1;
                 }
                 let mut r = row.clone();
-                r["key"] = json!(pairs[j].0);
-                r["value"] = json!(pairs[j].1);
+                // Text the URL holds encoded stays in the table as it was typed.
+                for (field, text) in [("key", &pairs[j].0), ("value", &pairs[j].1)] {
+                    if r[field].as_str().is_none_or(|t| query_text(t, field == "key") != *text) {
+                        r[field] = json!(text);
+                    }
+                }
                 out.push(r);
                 next = j + 1;
             }
@@ -3434,7 +3808,7 @@ pub fn url_with_params(url: &str, params: &[Value]) -> String {
         None => (url, None),
     };
     let base = no_frag.split_once('?').map_or(no_frag, |(b, _)| b);
-    let q: Vec<String> = params.iter().filter(|x| x["enabled"].as_bool() != Some(false) && x["key"].as_str().is_some_and(|k| !k.is_empty())).map(|x| format!("{}={}", x["key"].as_str().unwrap_or(""), x["value"].as_str().unwrap_or(""))).collect();
+    let q: Vec<String> = params.iter().filter(|x| x["enabled"].as_bool() != Some(false) && x["key"].as_str().is_some_and(|k| !k.is_empty())).map(|x| format!("{}={}", query_text(x["key"].as_str().unwrap_or(""), true), query_text(x["value"].as_str().unwrap_or(""), false))).collect();
     let mut out = if q.is_empty() { base.to_string() } else { format!("{base}?{}", q.join("&")) };
     if let Some(f) = frag {
         out.push('#');
@@ -3724,19 +4098,30 @@ pub fn pretty_json_max(s: &str, decode: bool, max: usize) -> Option<String> {
     stack.is_empty().then_some(out)
 }
 
-#[derive(Clone, Copy)]
-enum XTok<'a> {
-    Open(&'a str),
-    Close(&'a str),
-    Single(&'a str),
-    Text(&'a str),
+#[derive(Clone, Copy, PartialEq)]
+enum XTok {
+    Open,
+    Close,
+    Single,
+    /// Text; true when it is only white space.
+    Text(bool),
 }
 
-/// Indents XML (2 spaces); an element holding only text stays on one line. None when a tag is
-/// not closed or the nesting does not add up.
+/// What an XML element holds directly.
+#[derive(Clone, Copy, Default)]
+struct XHolds {
+    /// Its closing tag's token.
+    end: usize,
+    text: bool,
+    other: bool,
+}
+
+/// Indents XML (2 spaces). An element that holds text (alone or between other elements), nothing
+/// at all, or asks for `xml:space="preserve"` is copied as written: the result may be sent, and
+/// spaces there are data. None when a tag is not closed or the nesting does not add up.
 pub fn pretty_xml(s: &str) -> Option<String> {
     let b = s.as_bytes();
-    let mut toks = vec![];
+    let mut toks: Vec<(XTok, usize, usize)> = vec![];
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'<' {
@@ -3767,25 +4152,43 @@ pub fn pretty_xml(s: &str) -> Option<String> {
                 k + 1
             };
             let tag = &rest[..end];
-            toks.push(if tag.starts_with("<![CDATA[") {
-                // Text: on a line of its own it would gain the line breaks around it.
-                XTok::Text(tag)
+            let kind = if tag.starts_with("<![CDATA[") {
+                XTok::Text(false)
             } else if tag.starts_with("</") {
-                XTok::Close(tag)
+                XTok::Close
             } else if tag.starts_with("<!") || tag.starts_with("<?") || tag.ends_with("/>") {
-                XTok::Single(tag)
+                XTok::Single
             } else {
-                XTok::Open(tag)
-            });
+                XTok::Open
+            };
+            toks.push((kind, i, i + end));
             i += end;
         } else {
             let end = s[i..].find('<').map_or(s.len(), |k| i + k);
-            let t = s[i..end].trim();
-            if !t.is_empty() {
-                toks.push(XTok::Text(t));
-            }
+            toks.push((XTok::Text(s[i..end].trim().is_empty()), i, end));
             i = end;
         }
+    }
+    // What each element holds, by its opening tag's token.
+    let mut holds = vec![XHolds::default(); toks.len()];
+    let mut open: Vec<usize> = vec![];
+    for (k, t) in toks.iter().enumerate() {
+        if t.0 == XTok::Close {
+            holds[open.pop()?].end = k;
+            continue;
+        }
+        if let Some(&p) = open.last() {
+            match t.0 {
+                XTok::Text(blank) => holds[p].text |= !blank,
+                _ => holds[p].other = true,
+            }
+        }
+        if t.0 == XTok::Open {
+            open.push(k);
+        }
+    }
+    if !open.is_empty() {
+        return None;
     }
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     let line = |out: &mut String, depth: usize, t: &str| {
@@ -3800,32 +4203,29 @@ pub fn pretty_xml(s: &str) -> Option<String> {
     let mut depth = 0usize;
     let mut k = 0;
     while k < toks.len() {
-        match toks[k] {
-            XTok::Open(o) => match (toks.get(k + 1), toks.get(k + 2)) {
-                (Some(XTok::Text(t)), Some(XTok::Close(c))) => {
-                    line(&mut out, depth, &format!("{o}{t}{c}"));
-                    k += 3;
-                    continue;
-                }
-                (Some(XTok::Close(c)), _) => {
-                    line(&mut out, depth, &format!("{o}{c}"));
-                    k += 2;
-                    continue;
-                }
-                _ => {
-                    line(&mut out, depth, o);
+        let (kind, from, to) = toks[k];
+        let t = &s[from..to];
+        match kind {
+            XTok::Open => {
+                let h = holds[k];
+                if h.text || !h.other || t.contains("xml:space=\"preserve\"") || t.contains("xml:space='preserve'") {
+                    line(&mut out, depth, &s[from..toks[h.end].2]);
+                    k = h.end;
+                } else {
+                    line(&mut out, depth, t);
                     depth += 1;
                 }
-            },
-            XTok::Close(c) => {
-                depth = depth.checked_sub(1)?;
-                line(&mut out, depth, c);
             }
-            XTok::Single(t) | XTok::Text(t) => line(&mut out, depth, t),
+            XTok::Close => {
+                depth = depth.checked_sub(1)?;
+                line(&mut out, depth, t);
+            }
+            XTok::Text(true) => {}
+            XTok::Single | XTok::Text(false) => line(&mut out, depth, t.trim()),
         }
         k += 1;
     }
-    (depth == 0 && !out.is_empty()).then_some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// Indents an HTML page for reading (display only: runs of spaces shrink to one). Blocks go on
@@ -4735,10 +5135,11 @@ pub fn html_to_text(html: &str) -> String {
 /// A variable name that looks like it holds a secret (token, password, key…), masked on screen.
 pub fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    if k.contains("author") && !k.contains("authorization") {
-        return false;
+    // "author" and "authority" are not "auth"; the other words count next to them too.
+    if k.contains("authorization") || k.replace("author", "").contains("auth") {
+        return true;
     }
-    ["token", "secret", "password", "passwd", "pwd", "apikey", "api_key", "api-key", "private", "credential", "auth", "session", "signature", "cookie", "bearer", "jwt"].iter().any(|w| k.contains(w))
+    ["token", "secret", "password", "passwd", "pwd", "apikey", "api_key", "api-key", "accesskey", "access_key", "access-key", "private", "credential", "session", "signature", "cookie", "bearer", "jwt"].iter().any(|w| k.contains(w))
 }
 
 /// Names used by more than one enabled row (each once, in first-seen order).
@@ -4851,7 +5252,8 @@ fn cookie_date(s: &str) -> Option<i64> {
     }
     let core = s.trim_end_matches("GMT").trim_end_matches("UTC").trim();
     let core = core.split_once(',').map_or(core, |x| x.1).trim();
-    for f in ["%d-%b-%Y %H:%M:%S", "%d-%b-%y %H:%M:%S", "%d %b %Y %H:%M:%S"] {
+    // The two-digit year first (it refuses four digits): `%Y` reads "27" as the year 27.
+    for f in ["%d-%b-%y %H:%M:%S", "%d-%b-%Y %H:%M:%S", "%d %b %y %H:%M:%S", "%d %b %Y %H:%M:%S"] {
         if let Ok(d) = chrono::NaiveDateTime::parse_from_str(core, f) {
             return Some(d.and_utc().timestamp_millis());
         }
@@ -5221,7 +5623,7 @@ mod tests {
     #[test]
     fn pretty_xml_indents() {
         let got = pretty_xml(r#"<?xml version="1.0"?><a x="1>2"><b>hi</b><c/><!-- note --><d><e> 1 </e></d><f></f></a>"#).unwrap();
-        assert_eq!(got, "<?xml version=\"1.0\"?>\n<a x=\"1>2\">\n  <b>hi</b>\n  <c/>\n  <!-- note -->\n  <d>\n    <e>1</e>\n  </d>\n  <f></f>\n</a>");
+        assert_eq!(got, "<?xml version=\"1.0\"?>\n<a x=\"1>2\">\n  <b>hi</b>\n  <c/>\n  <!-- note -->\n  <d>\n    <e> 1 </e>\n  </d>\n  <f></f>\n</a>");
         assert_eq!(pretty_xml("<a><b></a>"), None);
         assert_eq!(pretty_xml("<a"), None);
         assert_eq!(pretty_xml("plain text"), Some("plain text".to_string()));
@@ -6388,5 +6790,214 @@ mod pass14_tests {
         let t0 = std::time::Instant::now();
         assert_eq!(html_to_text(&"<a".repeat(200_000)).len(), 400_000);
         assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+#[cfg(test)]
+mod pass14_fix_tests {
+    use super::*;
+
+    fn openapi_of(paths: Value, more: Value) -> Value {
+        let mut spec = json!({ "openapi": "3.0.0", "info": {}, "paths": paths });
+        for (k, v) in more.as_object().unwrap() {
+            spec[k] = v.clone();
+        }
+        openapi(&spec)
+    }
+
+    #[test]
+    fn params_typed_with_url_characters_stay_whole() {
+        let mut url = "http://h/p?color=#top".to_string();
+        let mut rows = vec![kv("color", "", "d", true)];
+        for typed in ["#", "#f", "#ff", "#ff0"] {
+            rows[0]["value"] = json!(typed);
+            url = url_with_params(&url, &rows);
+        }
+        assert_eq!(url, "http://h/p?color=%23ff0#top");
+        let rows = vec![kv("q", "a&b", "", true), kv("x=y", "{{v#1}}&=", "", true)];
+        let url = url_with_params("http://h", &rows);
+        assert_eq!(url, "http://h?q=a%26b&x%3Dy={{v#1}}%26=");
+        // An edit elsewhere in the URL keeps what was typed in the table.
+        let rows = vec![kv("q", "a&b", "D", true), kv("k&", "1", "", true)];
+        let got = merge_query_params(&rows, "http://h/new?q=a%26b&k%26=2");
+        assert_eq!((got[0]["value"].as_str(), got[0]["description"].as_str()), (Some("a&b"), Some("D")));
+        assert_eq!((got[1]["key"].as_str(), got[1]["value"].as_str()), (Some("k&"), Some("2")));
+    }
+
+    #[test]
+    fn graphql_queries_lose_their_secrets() {
+        assert_eq!(mask_graphql(r#"mutation { login(email:"a@b.c", password:"hunter2") { token } }"#), r#"mutation { login(email:"a@b.c", password:"••••") { token } }"#);
+        assert_eq!(mask_graphql("{ a(token: \"\"\"x \\\"\"\" y\"\"\", n: 1) }"), "{ a(token: \"\"\"••••\"\"\", n: 1) }");
+        assert_eq!(mask_graphql("query($password: String! = \"x\", $n: Int = 5) { a(tokens: [\"b\", \"c\"], pw: 123, id: \"é\") }"), "query($password: String! = \"••••\", $n: Int = 5) { a(tokens: [\"••••\", \"••••\"], pw: \"••••\", id: \"é\") }");
+        assert_eq!(mask_graphql("{ a(password: \"{{pw}}\", secret: $s) { token } }"), "{ a(password: \"{{pw}}\", secret: $s) { token } }");
+        assert_eq!(mask_graphql("# say \"\"\" and \"\n{ a(password: \"cut"), "# say \"\"\" and \"\n{ a(password: \"••••");
+        let req = json!({ "url": "http://h", "body": { "mode": "graphql", "graphql": { "query": "{ a(password: \"LEAK\") }", "variables": "" }, "raw": "{\"query\":\"{ a(token: \\\"LEAK\\\") }\"}" } });
+        let (r, _) = redact_entry(&req, None);
+        assert!(!r.to_string().contains("LEAK"), "{r}");
+        assert_eq!(r["body"]["graphql"]["query"], "{ a(password: \"••••\") }");
+    }
+
+    #[test]
+    fn sent_urls_and_redirects_lose_their_secrets() {
+        let req = json!({ "url": "{{base}}/bot{{token}}/list?q=a b&appid={{key}}&page=2", "auth": { "type": "inherit" } });
+        let resp = json!({ "url": "https://h/v1/botLEAK/list?q=a%20b&appid=LEAK&page=2&k2=LEAK",
+            "headers": [["Location", "https://u:LEAK@app/cb?k2=LEAK&page=3#access_token=LEAK&state=1"], ["Content-Type", "text/plain"]] });
+        let (_, s) = redact_entry(&req, Some(&resp));
+        assert_eq!(s["url"], "https://h/v1/••••/list?q=a%20b&appid=••••&page=2&k2=••••");
+        assert_eq!(s["headers"][0][1], "https://••••@app/cb?k2=••••&page=3#access_token=••••&state=1");
+        assert_eq!(s["headers"][1][1], "text/plain");
+        assert_eq!(mask_query("https://a/#/cb?code=X&a=1", ""), "https://a/#/cb?code=••••&a=1");
+        assert_eq!(mask_query("https://a/p#top", ""), "https://a/p#top");
+        assert_eq!(mask_url_path("https://h/reset/T0K?x=1", "https://h/reset/:token"), "https://h/reset/••••?x=1");
+        assert_eq!(mask_url_path("https://h", "{{token}}"), "https://h");
+    }
+
+    #[test]
+    fn more_secret_names_and_lists() {
+        for k in ["access_key", "accessKey", "X-Access-Key", "X-Author-Token", "author_password", "authority_token", "Authorization", "oauth"] {
+            assert!(is_secret_key(k), "{k}");
+        }
+        for k in ["author", "authority", "co_authors", "accessibility"] {
+            assert!(!is_secret_key(k), "{k}");
+        }
+        let mut v = json!({ "tokens": ["abc", 5, ["def"], { "id": 1, "password": "x" }, null], "names": ["n"] });
+        assert!(mask_json(&mut v));
+        assert_eq!(v, json!({ "tokens": [MASK, MASK, [MASK], { "id": 1, "password": MASK }, null], "names": ["n"] }));
+        // The same in a body cut in the middle.
+        assert_eq!(mask_body_text(r#"{"tokens":["abc",["d"]],"n":[1],"pw":12,"token":null,"passwords":["x","cu"#), r#"{"tokens": ["••••",["••••"]],"n":[1],"pw": "••••","token":null,"passwords": ["••••","••••""#);
+        assert_eq!(mask_body_text(r#"{"password": "{{pw}}", "n": {{n}}}"#), r#"{"password": "{{pw}}", "n": {{n}}}"#);
+        assert_eq!(mask_body_text(&format!("{{\"token\":\"ab{CUT_NOTE}")), format!("{{\"token\": \"••••\"{CUT_NOTE}"));
+    }
+
+    #[test]
+    fn closing_ends_a_session_whose_server_stopped_reading() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let ws = tokio_tungstenite::tungstenite::accept(l.accept().unwrap().0);
+            // Connected, but nothing is ever read.
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+            drop(ws);
+        });
+        let ctx = egui::Context::default();
+        let mut live = Live::connect(&ctx, &format!("ws://127.0.0.1:{port}"), vec![], "");
+        let until = |live: &mut Live, state: LiveState| {
+            (0..200).any(|_| {
+                live.poll();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                live.state == state
+            })
+        };
+        assert!(until(&mut live, LiveState::Open));
+        assert!(live.send(&"x".repeat(32 * 1024 * 1024)));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        live.close();
+        assert!(until(&mut live, LiveState::Closed), "still open 10 s after closing");
+        let _ = done.send(());
+        let _ = server.join();
+    }
+
+    #[test]
+    fn pretty_xml_keeps_text_as_written() {
+        let kept = "<a>\n  <sep> </sep>\n  <v> a </v>\n  <p>Hi <b>x</b> y</p>\n  <c><![CDATA[ z ]]></c>\n  <s xml:space=\"preserve\"> <i/> </s>\n</a>";
+        assert_eq!(pretty_xml(kept).as_deref(), Some(kept));
+        assert_eq!(pretty_xml(&kept.replace("\n  ", "").replace("\n", "")).as_deref(), Some(kept));
+        assert_eq!(pretty_xml("<a></a></b>"), None);
+    }
+
+    #[test]
+    fn cookie_dates_with_two_digit_years() {
+        let day = cookie_date("Thu, 21 Oct 2027 07:28:00 GMT");
+        assert!(day.is_some());
+        for s in ["Thu, 21-Oct-27 07:28:00 GMT", "Thursday, 21-Oct-27 07:28:00 GMT", "Thu, 21-Oct-2027 07:28:00 GMT", "21 Oct 27 07:28:00"] {
+            assert_eq!(cookie_date(s), day, "{s}");
+        }
+    }
+
+    #[test]
+    fn cut_bodies_compare_in_the_same_form() {
+        let rows: Vec<Value> = (0..5000).map(|i| json!({ "z": i, "a": "x, {y" })).collect();
+        let full = json!({ "status": 200, "reason": "OK", "body": Value::Array(rows.clone()).to_string() });
+        let old = keep_response(&full);
+        assert!(diff_cut(&old, &full) && !diff_cut(&full, &full));
+        let (a, b) = diff_pair(&old, &full);
+        assert_eq!(a, b);
+        let mut changed = rows;
+        changed[3]["z"] = json!(-1);
+        let (a, b) = diff_pair(&old, &json!({ "status": 200, "reason": "OK", "body": Value::Array(changed).to_string() }));
+        let n = diff_lines(&a, &b).iter().filter(|x| x.0 != Op::Same).count();
+        assert_eq!(n, 2);
+        // A body that ends before the cut keeps its own end.
+        assert!(diff_pair(&old, &json!({ "status": 200, "body": "[1, 2]" })).1.ends_with("[\n1,\n2]"));
+        assert_eq!(diff_pair(&full, &full).0, diff_text(&full));
+    }
+
+    #[test]
+    fn yaml_text_starting_on_the_next_line() {
+        let v = yaml("info:\n  description:\n    First line of the text\n    second line\n  title: x\nlist:\n  -\n    one\n    two\n  - three\n").unwrap();
+        assert_eq!(v, json!({ "info": { "description": "First line of the text second line", "title": "x" }, "list": ["one two", "three"] }));
+    }
+
+    #[test]
+    fn big_broken_json_fails_fast() {
+        let mut text = "{\n".to_string();
+        for i in 0..60_000 {
+            text.push_str(&format!("  \"key {i}\": [\"it's\", \"a\\\"]\"],\n"));
+        }
+        let t0 = std::time::Instant::now();
+        assert!(import_text(&text, "big.json").is_err());
+        assert!(dotenv_rows(&format!("A=\"{}", "line\n".repeat(60_000))).is_none());
+        assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+        // The line-by-line scan reads quotes and escapes over line ends as before.
+        assert_eq!(yaml("a: {k: 'x ]\n  y', j: \"b\\\"}\",\n  l: [1,\n  2]}\nb: 1\n").unwrap(), json!({ "a": { "k": "x ] y", "j": "b\"}", "l": [1, 2] }, "b": 1 }));
+    }
+
+    #[test]
+    fn imported_params_are_encoded_once() {
+        let q = insomnia_request(&json!({ "url": "http://h/s?v=1", "parameters": [
+            { "name": "q", "value": "C# & Go" }, { "name": "a=b", "value": "+84 100% {{ _.x }}" }, { "name": "done", "value": "a%20b" }, { "name": "off", "value": "1+1", "disabled": true }] }));
+        assert_eq!(q["url"], "http://h/s?v=1&q=C%23 %26 Go&a%3Db=%2B84 100%25 {{x}}&done=a%20b");
+        assert_eq!((q["params"][1]["value"].as_str(), q["params"][4]["value"].as_str()), (Some("C%23 %26 Go"), Some("1%2B1")));
+        let h = hopp_request(&json!({ "endpoint": "http://h/s", "params": [{ "key": "p", "value": "a=1&admin=1", "active": true }] }));
+        assert_eq!((h["url"].as_str(), h["params"][0]["value"].as_str()), (Some("http://h/s?p=a=1%26admin=1"), Some("a=1%26admin=1")));
+        let c = openapi_of(json!({ "/a": { "get": { "parameters": [{ "name": "tel", "in": "query", "required": true, "example": "+84&1" }] } } }), json!({}));
+        assert_eq!(c["items"][0]["url"], "{{baseUrl}}/a?tel=%2B84%261");
+        assert_eq!(c["items"][0]["params"][0]["value"], "%2B84%261");
+    }
+
+    #[test]
+    fn openapi_headers_leave_the_auth_alone() {
+        let head = |n: &str, req: bool, ex: Value| json!({ "name": n, "in": "header", "required": req, "schema": { "type": "string" }, "example": ex });
+        let params = json!([head("Authorization", true, json!("Bearer x")), head("Content-Type", false, Value::Null), head("X-Request-Id", false, Value::Null),
+            head("X-Lang", false, json!("vi")), head("X-Must", true, Value::Null), head("x-key", true, Value::Null)]);
+        let c = openapi_of(json!({ "/a": { "get": { "parameters": params } } }), json!({ "components": { "securitySchemes": { "k": { "type": "apiKey", "in": "header", "name": "X-Key" } } } }));
+        let got: Vec<(String, bool)> = c["items"][0]["headers"].as_array().unwrap().iter().map(|h| (text_of(&h["key"]), h["enabled"] == true)).collect();
+        assert_eq!(got, [("X-Request-Id".into(), false), ("X-Lang".into(), true), ("X-Must".into(), true), ("x-key".into(), false)]);
+        let s2 = json!({ "swagger": "2.0", "info": {}, "paths": { "/a": { "get": { "parameters": [
+            { "name": "Accept", "in": "header", "type": "string", "default": "text/csv" }, { "name": "Authorization", "in": "header", "type": "string", "required": true }] } } } });
+        let c = openapi(&s2);
+        assert_eq!(c["items"][0]["headers"], json!([kv("Accept", "text/csv", "", true)]));
+    }
+
+    #[test]
+    fn openapi_path_parameters_inside_a_segment() {
+        let p = |n: &str, ex: &str| json!({ "name": n, "in": "path", "required": true, "schema": { "type": "string" }, "example": ex });
+        let c = openapi_of(
+            json!({
+                "/Accounts/{Sid}.json": { "get": { "parameters": [p("Sid", "AC1")] } },
+                "/v1/{name}:cancel/{id}": { "post": { "parameters": [p("name", "op"), p("id", "7")] } },
+                "/{a},{token}/{user.id}": { "get": { "parameters": [p("token", "T")] } },
+            }),
+            json!({ "components": { "securitySchemes": { "jwt": { "type": "http", "scheme": "bearer" } } } }),
+        );
+        let by = |u: &str| c["items"].as_array().unwrap().iter().find(|r| r["url"] == u).unwrap_or_else(|| panic!("{u}: {c}")).clone();
+        assert_eq!(by("{{baseUrl}}/Accounts/{{Sid}}.json")["pathVars"], json!([]));
+        assert_eq!(by("{{baseUrl}}/v1/{{name}}:cancel/:id")["pathVars"][0]["value"], "7");
+        by("{{baseUrl}}/{{a}},{{token_path}}/{{user.id}}");
+        let mut vars: Vec<(String, String)> = c["variables"].as_array().unwrap().iter().map(|v| (text_of(&v["key"]), text_of(&v["value"]))).collect();
+        vars.sort();
+        let want = [("Sid", "AC1"), ("a", ""), ("baseUrl", ""), ("name", "op"), ("token", ""), ("token_path", "T"), ("user.id", "")];
+        assert_eq!(vars, want.map(|(k, v)| (k.to_string(), v.to_string())));
     }
 }
