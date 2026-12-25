@@ -8568,6 +8568,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mỗi nhóm một hàng, dùng nhiều nhất trước", "One row per group, most used first"),
             ("Hiện mọi đoạn mã", "Show every snippet"),
             ("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)", "Shortcuts:\nCtrl+N — new note\nCtrl+F — search notes (type #tag to filter by tag)\nCtrl+E — switch Edit / View\nCtrl+Shift+P — pin / unpin\nCtrl+Shift+S — export the note to a .md file\nCtrl+D — duplicate the note\nCtrl+B / Ctrl+I while editing — bold / italic\nEnter in a list — new item (Enter on an empty item ends the list)\n↑ / ↓ — previous / next note\nEsc in the search box — clear the search\n\n[[title]] in the text — link to another note (click it in View to open it; created if it does not exist)"),
+            ("Ẩn/hiện thanh bên (Ctrl+B)", "Toggle Sidebar (Ctrl+B)"),
+            ("Nội dung trong tab giống hệt bản ở HEAD.", "The tab's text is identical to HEAD."),
         ])
     })
 }
