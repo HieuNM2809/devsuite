@@ -8570,6 +8570,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)", "Shortcuts:\nCtrl+N — new note\nCtrl+F — search notes (type #tag to filter by tag)\nCtrl+E — switch Edit / View\nCtrl+Shift+P — pin / unpin\nCtrl+Shift+S — export the note to a .md file\nCtrl+D — duplicate the note\nCtrl+B / Ctrl+I while editing — bold / italic\nEnter in a list — new item (Enter on an empty item ends the list)\n↑ / ↓ — previous / next note\nEsc in the search box — clear the search\n\n[[title]] in the text — link to another note (click it in View to open it; created if it does not exist)"),
             ("Ẩn/hiện thanh bên (Ctrl+B)", "Toggle Sidebar (Ctrl+B)"),
             ("Nội dung trong tab giống hệt bản ở HEAD.", "The tab's text is identical to HEAD."),
+            ("Làm tròn tới số nguyên, hoặc tới n chữ số lẻ", "Round to an integer, or to n decimals"),
+            ("Phần trăm: 200 + 10% = 220 · 200 * 10% = 20 · 10% of 200 = 20", "Percent: 200 + 10% = 220 · 200 * 10% = 20 · 10% of 200 = 20"),
+            ("KB, MB… theo hệ 10 (1000); KiB, MiB… theo hệ 2 (1024). Nhập số, biểu thức hoặc kèm đơn vị, vd. 1.5 GB + 300 MB.", "KB, MB… are decimal (1000); KiB, MiB… are binary (1024). Enter a number, an expression or units, e.g. 1.5 GB + 300 MB."),
+            ("Một năm tính là 365 ngày. Nhập số, biểu thức hoặc kèm đơn vị, vd. 1h 30m.", "A year counts as 365 days. Enter a number, an expression or units, e.g. 1h 30m."),
+            ("Exabyte", "Exabyte"),
+            ("Exbibyte", "Exbibyte"),
+            ("Micrôgam", "Microgram"),
+            ("Cara (0,2 g)", "Carat (0.2 g)"),
+            ("Chỉ vàng (3,75 g)", "Chỉ of gold (3.75 g)"),
+            ("Lượng vàng (37,5 g)", "Lượng of gold (37.5 g)"),
         ])
     })
 }
