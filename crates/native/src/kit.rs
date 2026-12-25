@@ -89,7 +89,9 @@ pub fn elide_with(text: &str, width: f32, mut measure: impl FnMut(&str) -> f32) 
 #[allow(dead_code)] // New: for tools showing paths in narrow places.
 pub fn elide_middle(ui: &egui::Ui, text: &str, width: f32, size: f32) -> String {
     let font = egui::FontId::proportional(size);
-    elide_middle_with(text, width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
+    // On one line, like `elide`; not shortened first, as the end of the text is kept.
+    let line = if text.contains(['\n', '\r', '\t']) { text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ") } else { text.to_string() };
+    elide_middle_with(&line, width, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x))
 }
 
 /// The font-free part of `elide_middle`: keeps as many chars as fit, split between the start and
@@ -333,7 +335,6 @@ fn danger_fill() -> Color32 {
 }
 
 /// A destructive action (delete, drop, force push) as a solid red 30 px button.
-#[allow(dead_code)] // New: for confirmations in the tools.
 pub fn danger_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
     solid_btn(ui, p, danger_fill(), icon, label, Vec2::new(0.0, 30.0), None)
 }
@@ -800,13 +801,17 @@ pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
 
 pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     let now = ctx.input(|i| i.time);
-    let mut list = ctx.data_mut(|d| d.get_temp::<Vec<Toast>>(toasts_id())).unwrap_or_default();
-    list.retain(|t| now - t.born < t.life());
-    if list.is_empty() {
-        ctx.data_mut(|d| {
+    // One lock for reading and clearing: a toast raised by a worker in between was removed unseen.
+    let mut list = ctx.data_mut(|d| {
+        let mut list = d.get_temp::<Vec<Toast>>(toasts_id()).unwrap_or_default();
+        list.retain(|t| now - t.born < t.life());
+        if list.is_empty() {
             d.remove::<Vec<Toast>>(toasts_id());
             d.remove::<(usize, egui::Rect)>(toasts_rect_id());
-        });
+        }
+        list
+    });
+    if list.is_empty() {
         return;
     }
     let drawn: Vec<(String, f64)> = list.iter().map(|t| (t.text.clone(), t.born)).collect();

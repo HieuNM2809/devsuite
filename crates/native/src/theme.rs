@@ -1678,6 +1678,10 @@ impl ThemeEditor {
                                     self.confirm_delete = None;
                                     match delete_custom(&th.name) {
                                         Ok(()) => {
+                                            // Its colours stay in the editor, now as a new theme.
+                                            if self.editing.as_deref() == Some(th.name.as_str()) {
+                                                self.editing = None;
+                                            }
                                             kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xoá giao diện {}", th.name)));
                                             if p.id == th.id() {
                                                 *out = Some(preset(&th.base));
@@ -1915,7 +1919,11 @@ pub fn editor_window(ctx: &egui::Context, open: &mut bool, current: &Palette) ->
     if !*open {
         // Colours closed by mistake (the window's ×) are not lost: they are there on reopening.
         let id = egui::Id::NULL.with("theme-editor-state");
-        if ctx.data(|d| d.get_temp::<ThemeEditor>(id)).is_some_and(|e| e.unsaved()) {
+        if let Some(mut e) = ctx.data(|d| d.get_temp::<ThemeEditor>(id)).filter(|e| e.unsaved()) {
+            // Only the colours: a half-done delete or rename does not wait for the next opening.
+            e.confirm_delete = None;
+            e.renaming = None;
+            ctx.data_mut(|d| d.insert_temp(id, e));
             crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Màu chưa lưu vẫn được giữ: mở lại trình chỉnh giao diện để làm tiếp"));
         } else {
             reset_editor(ctx);
