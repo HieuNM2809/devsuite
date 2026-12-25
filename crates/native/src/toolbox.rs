@@ -156,17 +156,17 @@ impl Page {
     /// English texts to search).
     fn kw(self) -> &'static str {
         match self {
-            Page::Json => "format beautify pretty minify validate jsonpath jq convert parse viewer types typescript đọc xem làm đẹp chuyển đổi",
+            Page::Json => "format beautify pretty minify validate jsonpath jq convert parse viewer diff comparer types typescript đọc xem làm đẹp chuyển đổi so sánh",
             Page::Calc => "programmer calculator hex binary decimal octal bitwise base converter 16 tính toán cộng trừ nhân chia nhị phân thập phân thập lục phân",
             Page::Format => "code formatter beautify pretty prettier minify yml querystring làm đẹp thụt lề",
             Page::Fake => "fake data mock sample test generate faker seed random lorem dữ liệu test thử ngẫu nhiên",
             Page::Encode => "encode decode encrypt decrypt giải mã băm sha256 sha1 md5 token urlencode checksum html entity mã hóa",
             Page::Units => "unit converter convert length weight temperature speed area px rem byte mb gb km kg inch celsius fahrenheit cân nặng khối lượng diện tích chuyển đổi quy đổi",
-            Page::Time => "unix epoch date uuid guid ulid password generator random ngẫu nhiên crontab timezone calculator ngày giờ đổi giờ ngày tháng múi giờ khoảng cách",
+            Page::Time => "unix epoch date uuid guid ulid password generate generator random ngẫu nhiên crontab timezone calculator ngày giờ đổi giờ ngày tháng múi giờ khoảng cách",
             Page::Text => "text tools case converter uppercase lowercase slug camelcase sort lines remove duplicate dedupe accents trim count words characters viết hoa đếm từ đếm ký tự xoá dòng trùng",
             Page::Unicode => "characters special emoji symbols codepoint utf utf8 utf-8 zero width invisible normalize ký tự đặc biệt biểu tượng",
             Page::Regex => "regular expression regexp tester pattern match mẫu",
-            Page::Diff => "compare difference text files khác nhau khác biệt đối chiếu so sánh file",
+            Page::Diff => "compare difference text files json khác nhau khác biệt đối chiếu so sánh file",
             Page::Markdown => "md readme preview editor soạn thảo",
             Page::Table => "excel xlsx spreadsheet tsv table editor viewer bảng tính",
             Page::Sysmon => "system monitor performance process kill task manager memory ram disk port quản lý tác vụ diệt tắt tiến trình hiệu năng ổ đĩa",
@@ -174,7 +174,7 @@ impl Page {
             Page::Env => "environment variables which version java_home đường dẫn",
             Page::Net => "network internet subnet ping lookup port check scan my ip address adapter địa chỉ ip",
             Page::Color => "colour picker palette contrast rgb hsl hex gradient bảng màu mã màu",
-            Page::Image => "picture photo resize crop compress convert png jpg jpeg webp ico icon favicon hình ảnh nén ảnh thu nhỏ",
+            Page::Image => "picture photo resize crop compress convert png jpg jpeg webp ico icon favicon base64 hình ảnh nén ảnh thu nhỏ",
             Page::Qr => "qr code qrcode scan barcode wifi vcard quét mã vạch",
             Page::Timer => "timer stopwatch countdown alarm clock báo thức đồng hồ nhắc nhở",
             Page::Cheat => "cheat sheet cheatsheet reference docs commands linux status lệnh hướng dẫn tài liệu mã lỗi http",
@@ -193,7 +193,7 @@ impl Page {
     }
 
     /// How well the page matches the search `q`, higher is better; `None` unless every word of
-    /// `q` is found in the name, id or description (either language, case and marks ignored).
+    /// `q` but filler (`is_filler`) is found in the texts (either language, case and marks ignored).
     /// A whole name word beats a name word's start, which beats a name substring, which beats
     /// the description, then the hidden search words (`kw`); typing the marks the name has ("hoá") adds a little.
     fn score(self, q: &str) -> Option<u32> {
@@ -227,7 +227,9 @@ impl Page {
                 best = best.max(s);
             }
             for d in &descs {
-                let s = if words(d).any(|x| x.starts_with(&wf)) {
+                let s = if words(d).any(|x| x == wf) {
+                    34
+                } else if words(d).any(|x| x.starts_with(&wf)) {
                     30
                 } else if d.contains(&wf) {
                     15
@@ -236,9 +238,10 @@ impl Page {
                 };
                 best = best.max(s);
             }
-            if best < 28 {
-                // The whole word beats a word's start: "memo" is the notes, not "memory".
-                let s = words(&kws).chain(kws.split(' ')).filter(|x| x.starts_with(&wf)).map(|x| if x == wf { 28 } else { 25 }).max();
+            if best < 32 {
+                // The whole word beats a word's start, also one in a description: "memo" is
+                // the notes, not "memory".
+                let s = words(&kws).chain(kws.split(' ')).filter(|x| x.starts_with(&wf)).map(|x| if x == wf { 32 } else { 25 }).max();
                 best = best.max(s.unwrap_or(0));
             }
             if best == 0 {
@@ -1570,6 +1573,14 @@ mod tests {
             ("đồng hồ", Page::Timer),
             ("dong ho", Page::Timer),
             ("memo", Page::Notes),
+            // Two subjects in one search: the page that does both (JSON has a compare tab).
+            ("so sánh json", Page::Json),
+            ("json diff", Page::Json),
+            ("so sánh", Page::Diff),
+            ("diff", Page::Diff),
+            ("ảnh base64", Page::Image),
+            ("base64", Page::Encode),
+            ("generate password", Page::Time),
         ] {
             assert_eq!(search(q, &[]).first(), Some(&pg), "{q}");
         }
