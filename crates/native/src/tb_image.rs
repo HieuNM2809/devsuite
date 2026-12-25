@@ -2761,7 +2761,7 @@ impl State {
         let alpha = doc.img.color().has_alpha();
         let edited = doc.edited;
         // One label column for both lists; a value gets the rest.
-        let fixed = [t("Tên"), t("Định dạng"), t("Kích thước"), t("Hiện tại"), t("Dung lượng"), t("Kiểu màu"), t("Trong suốt"), t("Hồ sơ màu"), t("Hướng EXIF")];
+        let fixed = [t("Tên"), t("Định dạng"), t("Kích thước"), t("Hiện tại"), t("Dung lượng tệp"), t("Kiểu màu"), t("Trong suốt"), t("Hồ sơ màu"), t("Hướng EXIF")];
         let body = egui::TextStyle::Body.resolve(ui.style());
         let label_w = fixed.into_iter().chain(info.meta.iter().map(|m| m.0)).map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), body.clone(), p.fg).size().x)).fold(0.0, f32::max).ceil();
         let val_w = (ui.available_width() - label_w - 14.0).max(80.0);
@@ -2782,7 +2782,7 @@ impl State {
             if edited || (w, h) != info.orig {
                 row(ui, t("Hiện tại"), format!("{w} × {h} px"));
             }
-            row(ui, t("Dung lượng"), info.file_size.map_or_else(|| "—".into(), |n| if n < 1024 { human_size(n) } else { format!("{} ({n} B)", human_size(n)) }));
+            row(ui, t("Dung lượng tệp"), info.file_size.map_or_else(|| "—".into(), |n| if n < 1024 { human_size(n) } else { format!("{} ({n} B)", human_size(n)) }));
             row(ui, t("Kiểu màu"), info.color.clone());
             row(ui, t("Trong suốt"), if alpha { t("Có kênh alpha").into() } else { t("Không").into() });
             if info.gif {

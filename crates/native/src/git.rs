@@ -7433,6 +7433,9 @@ fn checkerboard(painter: &egui::Painter, r: egui::Rect) {
         return;
     }
     const SQ: f32 = 10.0;
+    // On whole pixels: a filled rectangle is moved to them, a mesh is not, and its squares stood
+    // out of the edge as a row of dashes.
+    let r = egui::emath::GuiRounding::round_to_pixels(r, painter.pixels_per_point());
     painter.rect_filled(r, 0.0, Color32::from_gray(0xf4));
     let mut mesh = egui::Mesh::default();
     for y in 0..(r.height() / SQ).ceil().max(0.0) as i32 {

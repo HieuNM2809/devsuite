@@ -9274,6 +9274,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("BMP, GIF và ICO không giữ hồ sơ màu (ICC): ảnh Display P3 hoặc Adobe RGB sẽ lệch màu.", "BMP, GIF and ICO do not keep the colour profile (ICC): Display P3 and Adobe RGB images will look different."),
             ("Đang xử lý, chưa sao chép được: thử lại khi xong", "Still processing, nothing copied: try again when it is done"),
             ("Không đọc được thư mục", "Can't read the folder"),
+            ("Dung lượng tệp", "File size"),
         ])
     })
 }
