@@ -893,7 +893,8 @@ fn iso(d: NaiveDate) -> String {
 }
 
 /// A due date as typed: "hôm nay"/"today", "mai"/"tomorrow", "+3" (days from today),
-/// "dd/mm", "dd/mm/yyyy" or "yyyy-mm-dd". `Some(None)` for an empty text (no due date),
+/// "dd/mm", "dd/mm/yyyy" (also with "." or "-") or "yyyy-mm-dd". Without a year, a date more than half
+/// a year back is next year's: "05/01" typed in December. `Some(None)` for an empty text (no due date),
 /// `None` when it cannot be read.
 pub fn parse_due(s: &str, today: NaiveDate) -> Option<Option<NaiveDate>> {
     let f = fold(s.trim());
@@ -912,17 +913,27 @@ pub fn parse_due(s: &str, today: NaiveDate) -> Option<Option<NaiveDate>> {
     if let Some(n) = f.strip_prefix('+') {
         return n.trim().parse::<i64>().ok().filter(|n| (0..=3650).contains(n)).and_then(day).map(Some);
     }
-    if f.contains('-') {
-        return parse_iso(f).map(Some);
+    // A year first has four digits: "25-12-26" is not the year 25.
+    if f.split_once('-').is_some_and(|(y, _)| y.len() == 4) {
+        return parse_iso(f).filter(|d| d.year() >= 1000).map(Some);
     }
-    let parts: Vec<&str> = f.split(['/', '.']).collect();
+    let parts: Vec<&str> = f.split(['/', '.', '-']).collect();
     let num = |i: usize| parts.get(i).and_then(|p| p.trim().parse::<u32>().ok());
     match parts.len() {
-        2 => NaiveDate::from_ymd_opt(today.year(), num(1)?, num(0)?).map(Some),
+        2 => {
+            let (m, d) = (num(1)?, num(0)?);
+            let this = NaiveDate::from_ymd_opt(today.year(), m, d);
+            match this {
+                Some(x) if (today - x).num_days() <= 180 => Some(this),
+                _ => NaiveDate::from_ymd_opt(today.year() + 1, m, d).map(Some),
+            }
+        }
         3 => {
             let mut y = num(2)? as i32;
             if y < 100 {
                 y += 2000;
+            } else if y < 1000 {
+                return None;
             }
             NaiveDate::from_ymd_opt(y, num(1)?, num(0)?).map(Some)
         }
@@ -1766,6 +1777,20 @@ enum View {
     Trash,
 }
 
+/// What the editor shows about the open note. Kept until the data changes: worked out on every frame,
+/// a note of a few MB could freeze the page.
+struct NoteFacts {
+    /// The note and `State::rev` it was made for.
+    key: (u64, u64),
+    words: usize,
+    /// See `checklist`.
+    checks: (usize, usize),
+    /// See `backlinks`.
+    back: Vec<u64>,
+    /// The parsed body, once the reading view asks for it.
+    blocks: std::sync::OnceLock<Vec<Blk>>,
+}
+
 pub struct State {
     data: Data,
     loaded: bool,
@@ -1811,6 +1836,11 @@ pub struct State {
     /// The note whose title is being edited and its shown title before: when the field loses
     /// focus, [[links]] to the old title are pointed at the new one.
     rename_from: Option<(u64, String)>,
+    /// Notes whose links the last rename changed, until the toast says so.
+    relinked: usize,
+    /// Moves whenever the data changed (at the end of that frame).
+    rev: u64,
+    facts: Option<Arc<NoteFacts>>,
     /// The last write failed: it is tried again, and the data is written when the page closes.
     save_failed: bool,
     /// The last delete, for the "Hoàn tác" bar: its message, the trashed ids with each task's
@@ -1851,6 +1881,9 @@ impl Default for State {
             confirm_empty: false,
             purge_one: None,
             rename_from: None,
+            relinked: 0,
+            rev: 0,
+            facts: None,
             save_failed: false,
             undo: None,
             dirty: false,
@@ -1864,6 +1897,7 @@ impl Drop for State {
         // A task or a due date still in its field, and a note just emptied, count too.
         self.commit_edits();
         self.commit_tag();
+        self.apply_rename();
         if let Some(id) = self.sel {
             self.dirty |= self.data.drop_blank(id, self.longest.take(), now_ms());
         }
@@ -1898,6 +1932,7 @@ impl State {
             return;
         }
         self.loaded = true;
+        self.rev += 1;
         self.bad_file = false;
         self.load_error = None;
         match load_from(&self.path) {
@@ -1937,6 +1972,7 @@ impl State {
 
     /// Hands a changed library to the writer thread and tells when it cannot be written.
     fn save_tick(&mut self, ctx: &egui::Context) {
+        self.rev += u64::from(self.dirty);
         if std::mem::take(&mut self.dirty) && !no_write() {
             let (path, bad, wake) = (self.path.clone(), self.bad_file, ctx.clone());
             let data = self.data.clone();
@@ -2001,11 +2037,26 @@ impl State {
         id.and_then(|id| self.data.notes.iter().position(|n| n.id == id))
     }
 
+    /// The facts of note number `idx`.
+    fn facts(&mut self, idx: usize) -> Arc<NoteFacts> {
+        let n = &self.data.notes[idx];
+        let key = (n.id, self.rev);
+        // `rev` moves at the end of a frame: after a change in this one the facts are made again.
+        if let Some(f) = self.facts.as_ref().filter(|f| f.key == key && !self.dirty) {
+            return f.clone();
+        }
+        let f = Arc::new(NoteFacts { key, words: word_count(&n.body), checks: checklist(&n.body), back: backlinks(&self.data.notes, n.id), blocks: Default::default() });
+        self.facts = Some(f.clone());
+        f
+    }
+
     /// Selects a note, dropping the one left behind if it was never written in.
     fn select(&mut self, id: Option<u64>) {
         self.commit_edits();
         if self.sel != id {
             self.commit_tag();
+            // Ctrl+N with the caret still in a changed title: the new note's title takes its place.
+            self.apply_rename();
             if let Some(old) = self.sel {
                 self.dirty |= self.data.drop_blank(old, self.longest.take(), now_ms());
             }
@@ -2060,7 +2111,11 @@ impl State {
     }
 
     fn delete_note(&mut self, ctx: &egui::Context, id: u64) {
-        let order = self.sorted_notes();
+        // The neighbour in the list as shown: one outside the search or tag filter must not open.
+        let mut order = self.listed();
+        if !order.contains(&id) {
+            order = self.sorted_notes();
+        }
         let pos = order.iter().position(|x| *x == id);
         let empty = self.note_idx(Some(id)).is_some_and(|i| is_blank(&self.data.notes[i]));
         if empty {
@@ -2184,11 +2239,19 @@ impl State {
     /// Once the title field of a renamed note loses focus: `[[old title]]` links in other notes
     /// now point at the new title (like Obsidian), unless another note still has the old title.
     fn finish_rename(&mut self, ctx: &egui::Context) {
-        let Some((id, _)) = &self.rename_from else { return };
-        let title_focused = ctx.memory(|m| m.has_focus(title_id(*id)));
-        if title_focused && self.sel == Some(*id) && self.view == View::Notes {
-            return;
+        let typing = self.rename_from.as_ref().is_some_and(|(id, _)| self.sel == Some(*id) && self.view == View::Notes && ctx.memory(|m| m.has_focus(title_id(*id))));
+        if !typing {
+            self.apply_rename();
         }
+        let n = std::mem::take(&mut self.relinked);
+        if n > 0 {
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã cập nhật liên kết trong {} ghi chú", n)));
+            ctx.request_repaint();
+        }
+    }
+
+    /// Points the links at the new title now (`finish_rename` waits for the title to lose focus).
+    fn apply_rename(&mut self) {
         let Some((id, old)) = self.rename_from.take() else { return };
         let Some(i) = self.note_idx(Some(id)) else { return };
         let new = display_title(&self.data.notes[i]);
@@ -2202,10 +2265,8 @@ impl State {
                 n += 1;
             }
         }
-        if n > 0 {
-            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã cập nhật liên kết trong {} ghi chú", n)));
-            self.touch(ctx);
-        }
+        self.dirty |= n > 0;
+        self.relinked += n;
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2826,7 +2887,8 @@ impl State {
         if self.longest.as_ref().map(|l| l.id) != self.sel {
             keep_longest(&mut self.longest, &self.data.notes[idx]);
         }
-        let back = backlinks(&self.data.notes, self.data.notes[idx].id);
+        let facts = self.facts(idx);
+        let back = &facts.back;
         // Header: back (narrow), title, view switch, pin, copy, delete.
         egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 4 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2835,13 +2897,13 @@ impl State {
             let now = now_ms();
             // In a small pane the buttons left the title a few letters: they go to the line below.
             let compact = ui.available_width() < 520.0;
-            let mut info = tf(format!("Sửa lúc {} · tạo lúc {} · {} từ", when_inline(n.updated, now), when_inline(n.created, now), word_count(&n.body)));
-            let (done, total) = checklist(&n.body);
+            let mut info = tf(format!("Sửa lúc {} · tạo lúc {} · {} từ", when_inline(n.updated, now), when_inline(n.created, now), facts.words));
+            let (done, total) = facts.checks;
             if total > 0 {
                 info = format!("{info} · {}", tf(format!("{}/{} mục đã xong", done, total)));
             }
             // Beside the buttons there is room for the time and the length; the rest shows on hover.
-            let short = format!("{} · {}", when(n.updated, now), tf(format!("{} từ", word_count(&n.body))));
+            let short = format!("{} · {}", when(n.updated, now), tf(format!("{} từ", facts.words)));
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if narrow && kit::icon_btn(ui, p, "chevron-left", t("Danh sách ghi chú")).clicked() {
@@ -2925,7 +2987,7 @@ impl State {
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
 
         if self.rendered {
-            let blocks = parse_md(&self.data.notes[idx].body);
+            let blocks = facts.blocks.get_or_init(|| parse_md(&self.data.notes[idx].body));
             let titles: Vec<String> = self.data.notes.iter().map(|n| fold(&display_title(n))).collect();
             let exists = |t: &str| titles.contains(&fold(t.trim()));
             let mut lk = Links { exists: &exists, open: None };
@@ -2938,7 +3000,7 @@ impl State {
                     if blocks.is_empty() {
                         ui.label(RichText::new(t("Ghi chú trống. Chuyển sang Soạn để viết.")).color(p.fg3).italics());
                     }
-                    toggle = md_ui(ui, p, &blocks, &mut lk);
+                    toggle = md_ui(ui, p, blocks, &mut lk);
                 });
             });
             if let Some(off) = toggle {
@@ -3542,6 +3604,86 @@ mod tests {
         assert_eq!(parse_due("2027-03-04", today), Some(Some(d(2027, 3, 4))));
         assert_eq!(parse_due("31/02", today), None);
         assert_eq!(parse_due("soon", today), None);
+    }
+
+    #[test]
+    fn due_dates_without_a_year_or_with_dashes() {
+        let today = d(2026, 12, 25);
+        assert_eq!(parse_due("05/01", today), Some(Some(d(2027, 1, 5))));
+        assert_eq!(parse_due("20/12", today), Some(Some(d(2026, 12, 20))), "a few days ago stays this year");
+        assert_eq!(parse_due("29/02", d(2027, 12, 25)), Some(Some(d(2028, 2, 29))));
+        assert_eq!(quick_task("Gọi khách @05/01", today), ("Gọi khách".into(), Some(d(2027, 1, 5)), Prio::Normal));
+        for s in ["25-12-26", "25-12-2026", "2026-12-25", "25-12", "25.12.26"] {
+            assert_eq!(parse_due(s, today), Some(Some(today)), "{s}");
+        }
+        assert_eq!(parse_due("0025-12-26", today), None);
+        assert_eq!(parse_due("25/12/202", today), None);
+    }
+
+    #[test]
+    fn deleting_opens_the_next_note_of_the_filtered_list() {
+        let ctx = egui::Context::default();
+        let mk = |id: u64, tag: &str| Note { id, tags: vec![tag.into()], updated: 10 - id as i64, ..note(&format!("n{id}"), "x") };
+        // Not loaded, so nothing is written.
+        let mut s = State::default();
+        s.data.notes = vec![mk(1, "old"), mk(2, "keep"), mk(3, "old")];
+        s.tag_filter = Some("old".into());
+        s.sel = Some(1);
+        assert_eq!(s.listed(), [1, 3]);
+        s.delete_note(&ctx, 1);
+        assert_eq!(s.sel, Some(3));
+        s.delete_note(&ctx, 3);
+        assert_eq!(s.sel, None);
+        assert_eq!(s.data.notes.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn leaving_a_renamed_note_updates_the_links() {
+        let mut s = State::default();
+        s.data.notes = vec![Note { id: 1, ..note("Plan 2027", "") }, Note { id: 2, ..note("X", "see [[Plan]]") }];
+        s.sel = Some(1);
+        s.rename_from = Some((1, "Plan".into()));
+        s.select(Some(1));
+        assert_eq!(s.data.notes[1].body, "see [[Plan]]", "still in the same note");
+        // As Ctrl+N and Ctrl+D do, the caret still in the title.
+        s.select(Some(2));
+        assert_eq!(s.data.notes[1].body, "see [[Plan 2027]]");
+        assert!(s.dirty && s.relinked == 1 && s.rename_from.is_none());
+    }
+
+    #[test]
+    fn closing_with_the_caret_in_the_title_updates_the_links() {
+        let dir = std::env::temp_dir().join(format!("tb-notes-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.json");
+        let mut s = State::default();
+        s.path = path.clone();
+        s.loaded = true;
+        s.data.notes = vec![Note { id: 1, ..note("Plan 2027", "") }, Note { id: 2, ..note("X", "see [[Plan]]") }];
+        s.sel = Some(1);
+        s.rename_from = Some((1, "Plan".into()));
+        drop(s);
+        assert_eq!(load_from(&path).unwrap().unwrap().notes[1].body, "see [[Plan 2027]]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_facts_are_kept_until_the_data_changes() {
+        let mut s = State::default();
+        s.data.notes = vec![Note { id: 1, ..note("a", "- [ ] một hai") }, Note { id: 2, ..note("b", "[[a]]") }];
+        let f = s.facts(0);
+        assert_eq!((f.words, f.checks, f.back.as_slice()), (2, (0, 1), [2].as_slice()));
+        assert!(Arc::ptr_eq(&f, &s.facts(0)));
+        // Seen at once in the frame of the change, and after it (`save_tick` moves `rev`).
+        s.data.notes[0].body = "- [x] một".into();
+        s.dirty = true;
+        assert_eq!((s.facts(0).words, s.facts(0).checks), (2, (1, 1)), "the x counts as a word");
+        s.data.notes[0].body = "một".into();
+        s.rev += 1;
+        s.dirty = false;
+        assert_eq!((s.facts(0).words, s.facts(0).checks), (1, (0, 0)));
+        assert_eq!(s.facts(1).key.0, 2);
     }
 
     #[test]

@@ -253,10 +253,17 @@ fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
 }
 
+/// Whether `${VAR:-x}` in a snippet of this language is the shell's. Elsewhere it is a placeholder with
+/// the default "-x" (`OFFSET ${n:-1}`).
+fn shell_vars(lang: &str) -> bool {
+    matches!(lang_of(lang), Lang::Shell | Lang::Dockerfile)
+}
+
 /// Splits code into text and `${name}` / `${name:default}` pieces. `$${` is a literal `${`.
 /// Anything that does not form a valid placeholder (no `}`, a newline inside, an odd name) stays
-/// text.
-fn pieces(code: &str) -> Vec<Piece<'_>> {
+/// text. With `shell` (see `shell_vars`) so do the shell's own `${VAR:-x}`, `:=`, `:+` and `:?`: read as
+/// a default they pasted "-x".
+fn pieces(code: &str, shell: bool) -> Vec<Piece<'_>> {
     let mut out = Vec::new();
     let b = code.as_bytes();
     let (mut i, mut start) = (0usize, 0usize);
@@ -277,7 +284,8 @@ fn pieces(code: &str) -> Vec<Piece<'_>> {
                 let inner = &code[i + 2..i + 2 + end];
                 let (name, default) = inner.split_once(':').unwrap_or((inner, ""));
                 let name = name.trim();
-                if !inner.contains('\n') && valid_name(name) {
+                let operator = shell && default.starts_with(['-', '=', '+', '?']);
+                if !inner.contains('\n') && valid_name(name) && !operator {
                     out.push(Piece::Text(&code[start..i]));
                     out.push(Piece::Var(name, default));
                     i += 2 + end + 1;
@@ -296,8 +304,8 @@ fn pieces(code: &str) -> Vec<Piece<'_>> {
 /// The placeholders of a snippet, each name once: numbered tab stops (`${1:text}`) first in number
 /// order with `${0}` last among them, then named ones in order of first use. A default given on
 /// any use counts.
-pub fn placeholders(code: &str) -> Vec<Placeholder> {
-    let mut v = placeholders_in_order(code);
+pub fn placeholders(code: &str, shell: bool) -> Vec<Placeholder> {
+    let mut v = placeholders_in_order(code, shell);
     // Stable: named ones keep their order.
     v.sort_by_key(|p| match p.number() {
         Some(0) => (0u8, u32::MAX),
@@ -307,9 +315,9 @@ pub fn placeholders(code: &str) -> Vec<Placeholder> {
     v
 }
 
-fn placeholders_in_order(code: &str) -> Vec<Placeholder> {
+fn placeholders_in_order(code: &str, shell: bool) -> Vec<Placeholder> {
     let mut out: Vec<Placeholder> = Vec::new();
-    for p in pieces(code) {
+    for p in pieces(code, shell) {
         if let Piece::Var(name, default) = p {
             match out.iter_mut().find(|o| o.name == name) {
                 Some(o) if o.default.is_empty() => o.default = default.to_string(),
@@ -323,10 +331,10 @@ fn placeholders_in_order(code: &str) -> Vec<Placeholder> {
 
 /// The code with each placeholder replaced by its value (or its default when no value is given)
 /// and `$${` turned into `${`.
-pub fn fill(code: &str, values: &HashMap<String, String>) -> String {
+pub fn fill(code: &str, values: &HashMap<String, String>, shell: bool) -> String {
     let mut s = String::with_capacity(code.len());
-    let defaults = placeholders(code);
-    for p in pieces(code) {
+    let defaults = placeholders(code, shell);
+    for p in pieces(code, shell) {
         match p {
             Piece::Text(t) => s.push_str(t),
             Piece::Var(name, _) => match values.get(name) {
@@ -727,6 +735,8 @@ struct FillForm {
     id: u64,
     title: String,
     code: String,
+    /// See `shell_vars`.
+    shell: bool,
     fields: Vec<(Placeholder, String)>,
     focus: bool,
 }
@@ -788,6 +798,8 @@ pub struct State {
     remembered: HashMap<String, String>,
     io: Option<mpsc::Receiver<Io>>,
     confirm_delete: Option<u64>,
+    /// The snippet whose delete question has had its "Xoá" button focused.
+    confirm_focused: Option<u64>,
     tag_input: String,
     /// The snippet `tag_input` was typed for.
     tag_for: Option<u64>,
@@ -827,6 +839,7 @@ impl Default for State {
             remembered: HashMap::new(),
             io: None,
             confirm_delete: None,
+            confirm_focused: None,
             tag_input: String::new(),
             tag_for: None,
             narrow_editor: false,
@@ -1031,8 +1044,9 @@ impl State {
     fn copy(&mut self, ctx: &egui::Context, id: u64) {
         let Some(i) = self.index_of(id) else { return };
         let s = &self.snippets[i];
-        if placeholders(&s.code).is_empty() {
-            ctx.copy_text(fill(&s.code, &HashMap::new()));
+        let shell = shell_vars(&s.lang);
+        if placeholders(&s.code, shell).is_empty() {
+            ctx.copy_text(fill(&s.code, &HashMap::new(), shell));
             kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép \"{}\"", display_title(&s.title))));
             self.record_use(id);
             return;
@@ -1044,14 +1058,15 @@ impl State {
     fn open_fill(&mut self, i: usize) {
         let s = &self.snippets[i];
         let id = s.id;
-        let fields = placeholders(&s.code)
+        let shell = shell_vars(&s.lang);
+        let fields = placeholders(&s.code, shell)
             .into_iter()
             .map(|p| {
                 let v = self.remembered.get(&remember_key(id, &p)).cloned().unwrap_or_else(|| p.default.clone());
                 (p, v)
             })
             .collect();
-        self.fill = Some(FillForm { id, title: s.title.clone(), code: s.code.clone(), fields, focus: true });
+        self.fill = Some(FillForm { id, title: s.title.clone(), code: s.code.clone(), shell, fields, focus: true });
     }
 
     /// Copies a snippet as a fenced Markdown code block (the code as written, placeholders kept).
@@ -1795,7 +1810,7 @@ impl State {
                 });
                 let date = chrono::DateTime::from_timestamp(s.updated, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string()).unwrap_or_default();
                 let stats = tf(format!("{} dòng · {} ký tự · {}", s.code.lines().count().max(1), s.code.chars().count(), date));
-                (placeholders(&s.code), used, stats)
+                (placeholders(&s.code, shell_vars(&s.lang)), used, stats)
             };
             let wide = |x: &str, size: f32| ui.fonts_mut(|f| f.layout_no_wrap(x.to_string(), egui::FontId::proportional(size), p.fg3).size().x);
             let hint = format!("{} ${{name}} · ${{name:default}} · ${{1:text}}", t("Tạo biến bằng"));
@@ -1976,7 +1991,7 @@ impl State {
                 ui.add_space(10.0);
                 ui.label(RichText::new(t("Xem trước")).size(11.5).color(p.fg3));
                 let values: HashMap<String, String> = form.fields.iter().map(|(ph, v)| (ph.name.clone(), if v.is_empty() { ph.default.clone() } else { v.clone() })).collect();
-                let out = fill(&form.code, &values);
+                let out = fill(&form.code, &values, form.shell);
                 egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::both().id_salt("tb-snip-fill-preview").max_height(160.0).show(ui, |ui| {
@@ -2002,7 +2017,7 @@ impl State {
                     self.remembered.insert(remember_key(form.id, ph), v.clone());
                 }
             }
-            ctx.copy_text(fill(&form.code, &values));
+            ctx.copy_text(fill(&form.code, &values, form.shell));
             kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép \"{}\"", display_title(&form.title))));
             let id = form.id;
             self.fill = None;
@@ -2019,7 +2034,10 @@ impl State {
     }
 
     fn delete_ui(&mut self, ctx: &egui::Context, p: &Palette, now: f64) {
-        let Some(id) = self.confirm_delete else { return };
+        let Some(id) = self.confirm_delete else {
+            self.confirm_focused = None;
+            return;
+        };
         let Some(i) = self.index_of(id) else {
             self.confirm_delete = None;
             return;
@@ -2035,7 +2053,18 @@ impl State {
                 ui.label(RichText::new(tf(format!("\"{}\" sẽ bị xoá khỏi thư viện (hoàn tác được ngay sau đó bằng Ctrl+Z).", title))).color(p.fg2));
                 ui.add_space(14.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    yes = kit::danger_btn(ui, p, "trash", t("Xoá")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // Enter answers through the focus alone: reading the key here deleted with "Huỷ"
+                    // focused, and in the very pass whose Enter opened the question.
+                    let del = kit::danger_btn(ui, p, "trash", t("Xoá"));
+                    yes = del.clicked();
+                    if self.confirm_focused != Some(id) {
+                        if del.has_focus() {
+                            self.confirm_focused = Some(id);
+                        } else {
+                            del.request_focus();
+                            ctx.request_repaint();
+                        }
+                    }
                     no = kit::btn(ui, p, "", t("Huỷ")).clicked();
                 });
             });
@@ -2043,11 +2072,12 @@ impl State {
             no = true;
         }
         if yes {
-            self.confirm_delete = None;
             self.delete(id, now);
             self.narrow_editor = false;
-        } else if no {
+        }
+        if yes || no {
             self.confirm_delete = None;
+            self.confirm_focused = None;
         }
     }
 }
@@ -2245,6 +2275,15 @@ fn row(ui: &mut egui::Ui, p: &Palette, s: &Snippet, sel: bool, query: &str) -> (
 mod tests {
     use super::*;
 
+    /// The placeholders of a snippet that is no shell script.
+    fn placeholders(code: &str) -> Vec<Placeholder> {
+        super::placeholders(code, false)
+    }
+
+    fn fill(code: &str, values: &HashMap<String, String>) -> String {
+        super::fill(code, values, false)
+    }
+
     fn snip(id: u64, title: &str, lang: &str, tags: &[&str], code: &str) -> Snippet {
         Snippet { id, title: title.into(), lang: lang.into(), tags: tags.iter().map(|t| t.to_string()).collect(), code: code.into(), updated: id as i64, ..Default::default() }
     }
@@ -2297,6 +2336,54 @@ mod tests {
         assert_eq!(frame(vec![egui::Event::Text("b".into())], false), (false, Some(ids[1])));
         assert!(frame(enter(), false).0, "Enter in the last field copies");
         assert_eq!(vals, ["a", "b"]);
+    }
+
+    #[test]
+    fn enter_answers_the_delete_question_only_through_the_focused_button() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let p = crate::theme::by_id("dark");
+        // The load error keeps this state from ever being written.
+        let mut st = State::default();
+        st.load_error = Some(String::new());
+        st.snippets = vec![snip(1, "a", "SQL", &[], ""), snip(2, "b", "SQL", &[], "")];
+        let frame = |st: &mut State, keys: &[egui::Key]| {
+            let events = keys.iter().map(|&key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }).collect();
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| st.delete_ui(ui.ctx(), &p, 0.0));
+            out.textures_delta.clear();
+        };
+        // The Enter that opened the question is still in this pass.
+        st.confirm_delete = Some(1);
+        frame(&mut st, &[egui::Key::Enter]);
+        assert_eq!((st.confirm_delete, st.snippets.len()), (Some(1), 2));
+        for _ in 0..3 {
+            frame(&mut st, &[]);
+        }
+        // Tab goes to "Huỷ".
+        frame(&mut st, &[egui::Key::Tab]);
+        frame(&mut st, &[]);
+        frame(&mut st, &[egui::Key::Enter]);
+        assert_eq!((st.confirm_delete, st.snippets.len()), (None, 2));
+        frame(&mut st, &[]);
+        // Asked again, Enter deletes: "Xoá" has the focus.
+        st.confirm_delete = Some(1);
+        for _ in 0..3 {
+            frame(&mut st, &[]);
+        }
+        frame(&mut st, &[egui::Key::Enter]);
+        assert_eq!(st.confirm_delete, None);
+        assert_eq!(st.snippets.iter().map(|s| s.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn shell_operators_are_not_defaults() {
+        let code = "docker run -p ${PORT:-8080}:80 ${A:=1} ${B:+x} ${C:?no} ${image:nginx}";
+        assert!(shell_vars("Shell") && shell_vars("bash") && shell_vars("Dockerfile") && !shell_vars("SQL"));
+        let ph = super::placeholders(code, true);
+        assert_eq!(ph, vec![Placeholder { name: "image".into(), default: "nginx".into() }]);
+        assert_eq!(super::fill(code, &HashMap::new(), true), "docker run -p ${PORT:-8080}:80 ${A:=1} ${B:+x} ${C:?no} nginx");
+        // A negative default in any other language.
+        assert_eq!(fill("OFFSET ${n:-1}", &HashMap::new()), "OFFSET -1");
     }
 
     #[test]
