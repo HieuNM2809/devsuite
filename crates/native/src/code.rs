@@ -12646,9 +12646,10 @@ mod review14_tests {
 
     #[test]
     fn enter_stands_where_it_was_typed() {
-        let ctx = egui::Context::default();
         let id = egui::Id::NULL.with("order");
         let run = |text: &str, at: usize, events: Vec<egui::Event>| {
+            // A context of its own: egui marks a key pressed again without a release as held.
+            let ctx = egui::Context::default();
             let mut d = text_doc(text);
             d.indent = "  ".into();
             set_sel(&ctx, id, at, at);

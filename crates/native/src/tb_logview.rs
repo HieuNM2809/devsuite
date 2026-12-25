@@ -5436,9 +5436,10 @@ mod tests {
         let sh = Arc::new(sh);
         let s2 = sh.clone();
         let (tx, rx) = std::sync::mpsc::channel();
+        // Taken here, not in the thread: that may start a moment after the wait below does.
+        let t0 = Instant::now();
         let th = std::thread::spawn(move || {
             let _reg = s2.register();
-            let t0 = Instant::now();
             s2.idle(POLL);
             let _ = tx.send(());
             t0.elapsed()
