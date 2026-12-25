@@ -3793,10 +3793,11 @@ fn plain_sudo(cmd: &str) -> Option<&str> {
 }
 
 /// Whether sudo refused to start the command because it had no terminal to ask for the password
-/// on. Anything on stdout means something did run: that is never repeated.
+/// on ("no tty present" before sudo 1.9). Anything on stdout means something did run: that is never
+/// repeated.
 fn sudo_wants_password(v: &Value) -> bool {
     let err = v["stderr"].as_str().unwrap_or("");
-    v["code"].as_i64().is_some_and(|c| c != 0) && v["stdout"].as_str().unwrap_or("").trim().is_empty() && ["a terminal is required", "a password is required"].iter().any(|m| err.contains(m))
+    v["code"].as_i64().is_some_and(|c| c != 0) && v["stdout"].as_str().unwrap_or("").trim().is_empty() && ["a terminal is required", "a password is required", "no tty present and no askpass program"].iter().any(|m| err.contains(m))
 }
 
 /// The 25 biggest folders on a mount, itself first (`-x`: other disks mounted under it left out).
@@ -3950,7 +3951,7 @@ fn value_opts(prog: &str) -> &'static [&'static str] {
             "-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "-H", "--host", "-c", "--context", "--config", "-l", "--log-level", "--ansi", "--parallel", "--progress", "--tlscacert", "--tlscert", "--tlskey", "--url", "--connection", "--identity", "--root", "--runroot",
         ],
         "systemctl" => &["-H", "--host", "-M", "--machine", "-t", "--type", "-p", "--property", "-P", "-n", "--lines", "-o", "--output", "-s", "--signal", "--state", "--root", "--job-mode", "--kill-who", "--kill-whom", "--what", "--when", "--message"],
-        "kubectl" => &["-n", "--namespace", "--context", "--cluster", "--kubeconfig", "--user", "-s", "--server", "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority", "--client-certificate", "--client-key", "--cache-dir", "-v"],
+        "kubectl" => &["-n", "--namespace", "--context", "--cluster", "--kubeconfig", "--user", "-s", "--server", "--token", "--as", "--as-group", "--request-timeout", "--certificate-authority", "--client-certificate", "--client-key", "--cache-dir", "--username", "--password", "--tls-server-name", "-v"],
         "git" => &["-C", "-c", "--git-dir", "--work-tree", "--namespace"],
         "apt" | "apt-get" => &["-o", "--option", "-c", "--config-file", "-t", "--target-release", "--default-release"],
         "yum" | "dnf" => &["-c", "--config", "-d", "--debuglevel", "-e", "--errorlevel", "-x", "--exclude", "--enablerepo", "--disablerepo", "--repo", "--repoid", "--installroot", "--setopt", "--releasever"],
@@ -3974,18 +3975,26 @@ fn positionals<'a>(args: &[&'a str], opts: &[&str]) -> Vec<&'a str> {
         } else if !is_opt {
             out.push(a.trim_matches(['\'', '"']));
         }
-        // An opened quote runs on over the next words, up to the one that closes it.
-        if let Some(q) = ['"', '\''].into_iter().find(|q| a.matches(*q).count() % 2 == 1) {
-            while i + 1 < args.len() {
-                i += 1;
-                if args[i].contains(q) {
-                    break;
-                }
-            }
+        // An opened quote, or an escaped space, runs on over the next words.
+        let mut quote = open_quote(a, None);
+        while (quote.is_some() || a.ends_with('\\')) && i + 1 < args.len() {
+            i += 1;
+            a = args[i];
+            quote = open_quote(a, quote);
         }
         i += 1;
     }
     out
+}
+
+/// The quote still open after `word`, which starts inside `quote`. The other kind of quote is
+/// plain text inside one (`"it's.yml"`).
+fn open_quote(word: &str, quote: Option<char>) -> Option<char> {
+    word.chars().fold(quote, |q, c| match q {
+        None if matches!(c, '"' | '\'') => Some(c),
+        Some(o) if o == c => None,
+        _ => q,
+    })
 }
 
 /// The options of a command prefix (`sudo`, `nice`, `xargs`…) that take the next word as their
@@ -4868,6 +4877,8 @@ mod tests {
         assert_eq!(r("docker compose -p shop rm -f").as_deref(), Some("docker rm"));
         assert_eq!(r("docker compose --file=x.yml --project-name=shop down").as_deref(), Some("docker down"));
         assert_eq!(r("docker compose -f 'my compose file.yml' down").as_deref(), Some("docker down"));
+        assert_eq!(r("docker compose -f \"it's.yml\" down").as_deref(), Some("docker down"));
+        assert_eq!(r("docker compose -f my\\ file.yml down").as_deref(), Some("docker down"));
         assert_eq!(r("docker --context prod compose down").as_deref(), Some("docker down"));
         assert_eq!(r("docker -H ssh://a@b -l debug system prune").as_deref(), Some("docker prune"));
         assert_eq!(r("podman --log-level error rm web").as_deref(), Some("podman rm"));
@@ -4889,6 +4900,7 @@ mod tests {
         let v = |code: Value, out: &str, err: &str| sudo_wants_password(&json!({ "code": code, "stdout": out, "stderr": err }));
         assert!(v(json!(1), "", "sudo: a terminal is required to read the password; either use the -S option to read from standard input\n"));
         assert!(v(json!(1), "\n", "sudo: a password is required\n"));
+        assert!(v(json!(1), "", "sudo: no tty present and no askpass program specified\n"));
         // It ran, it failed for another reason, or it is a rule that refuses it.
         assert!(!v(json!(0), "", "sudo: a password is required\n"));
         assert!(!v(json!(1), "step 1 done\n", "sudo: a password is required\n"));
