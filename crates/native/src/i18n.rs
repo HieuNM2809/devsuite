@@ -3853,7 +3853,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("5 giây", "5 seconds"),
             ("10 giây", "10 seconds"),
             ("30 giây", "30 seconds"),
-            ("1 phút", "1 minute"),
+            ("1 phút", "1 min"),
             ("Tự làm mới sức khoẻ, thống kê và node (chỉ đọc, chỉ khi đang xem Tổng quan hoặc Node)", "Auto-refresh health, stats and nodes (read-only, only while Overview or Nodes is shown)"),
             ("Cập nhật {}", "Updated {}"),
             ("Bộ dựng truy vấn: trường / toán tử / giá trị → truy vấn bool (Ctrl+B)", "Query builder: field / operator / value → bool query (Ctrl+B)"),
