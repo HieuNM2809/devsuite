@@ -9,6 +9,7 @@
 
 use crate::i18n::{t, tf};
 use crate::kit;
+use crate::tb_calc::engine::{arith, WHOLE_EXACT};
 use crate::tb_calc::{keep_together, seg_w, text_w};
 use crate::theme::Palette;
 use eframe::egui::{self, vec2, RichText, Sense, Stroke};
@@ -229,7 +230,7 @@ static ANGLE: [Unit; 6] = [
 ];
 
 // Base: pascal.
-static PRESSURE: [Unit; 10] = [
+static PRESSURE: [Unit; 11] = [
     u("Pa", "Pascal", 1.0, &["pascal"]),
     u("hPa", "Hectopascal", 100.0, &[]),
     u("kPa", "Kilopascal", 1e3, &[]),
@@ -237,8 +238,10 @@ static PRESSURE: [Unit; 10] = [
     u("bar", "Bar", 1e5, &[]),
     u("mbar", "Milibar", 100.0, &["millibar"]),
     u("atm", "Atmosphere", 101_325.0, &["atmosphere"]),
-    u("psi", "Psi", 6894.757_293_168, &["PSI"]),
-    u("mmHg", "Milimét thuỷ ngân", 133.322_387_415, &["torr", "Torr"]),
+    u("psi", "Psi", 6_894.757_293_168_361, &["PSI"]),
+    u("mmHg", "Milimét thuỷ ngân", 133.322_387_415, &[]),
+    // 1/760 atm: 0.14 millionths less than the mmHg it used to stand for.
+    u("Torr", "Torr", 101_325.0 / 760.0, &["torr"]),
     u("inHg", "Inch thuỷ ngân", 25.4 * 133.322_387_415, &[]),
 ];
 
@@ -253,7 +256,7 @@ static ENERGY: [Unit; 10] = [
     u("kWh", "Kilôoát giờ", 3.6e6, &["số điện"]),
     u("eV", "Electronvolt", 1.602_176_634e-19, &[]),
     u("BTU", "BTU", 1055.055_852_62, &["btu", "Btu"]),
-    u("ft·lbf", "Foot-pound", 1.355_817_948_3, &["ft-lbf", "ftlbf", "ft lbf"]),
+    u("ft·lbf", "Foot-pound", 1.355_817_948_331_400_4, &["ft-lbf", "ftlbf", "ft lbf"]),
 ];
 
 // Base: watt. hp is the mechanical horsepower, PS (CV in Vietnam) the metric one.
@@ -436,37 +439,47 @@ fn factor(cat: Cat, unit: usize, css: &CssCtx) -> f64 {
     un.factor
 }
 
-/// `v` of `unit` in the category's base unit (kelvin for temperature).
+/// `v` of `unit` in the category's base unit (kelvin for temperature). In decimal where the numbers
+/// are short: 273.16 K is 0.01 °C, not 0.010000000000048.
 pub fn to_base(cat: Cat, unit: usize, v: f64, css: &CssCtx) -> f64 {
     if cat == Cat::Temp {
         return match TEMP[unit].sym {
-            "°C" => v + 273.15,
-            "°F" => (v - 32.0) * 5.0 / 9.0 + 273.15,
-            "°R" => v * 5.0 / 9.0,
+            "°C" => arith("+", v, 273.15),
+            // Through °R, exact for a short decimal; the division by 9 comes last.
+            "°F" => arith("/", arith("*", arith("+", v, 459.67), 5.0), 9.0),
+            "°R" => arith("/", arith("*", v, 5.0), 9.0),
             _ => v,
         };
     }
-    v * factor(cat, unit, css)
+    arith("*", v, factor(cat, unit, css))
 }
 
 /// The base value `b` in `unit`.
 pub fn from_base(cat: Cat, unit: usize, b: f64, css: &CssCtx) -> f64 {
     if cat == Cat::Temp {
         return match TEMP[unit].sym {
-            "°C" => b - 273.15,
-            "°F" => (b - 273.15) * 9.0 / 5.0 + 32.0,
-            "°R" => b * 9.0 / 5.0,
+            "°C" => arith("-", b, 273.15),
+            "°F" => arith("-", arith("/", arith("*", b, 9.0), 5.0), 459.67),
+            "°R" => arith("/", arith("*", b, 9.0), 5.0),
             _ => b,
         };
     }
     let f = factor(cat, unit, css);
-    if f == 0.0 { f64::NAN } else { b / f }
+    if f == 0.0 { f64::NAN } else { arith("/", b, f) }
 }
 
 /// `v` of unit `from` in unit `to` (same category).
 pub fn convert(cat: Cat, from: usize, to: usize, v: f64, css: &CssCtx) -> f64 {
     if from == to {
         return v;
+    }
+    if cat == Cat::Temp {
+        // Between °C and °F directly: kelvin's 273.15 costs digits near zero.
+        match (TEMP[from].sym, TEMP[to].sym) {
+            ("°C", "°F") => return arith("+", arith("/", arith("*", v, 9.0), 5.0), 32.0),
+            ("°F", "°C") => return arith("/", arith("*", arith("-", v, 32.0), 5.0), 9.0),
+            _ => {}
+        }
     }
     from_base(cat, to, to_base(cat, from, v, css), css)
 }
@@ -482,21 +495,35 @@ pub fn parse_number(s: &str) -> Option<f64> {
         return None;
     }
     let s = s.replace('−', "-");
+    // Several separators can only group thousands: "1,2,3" is not 123.
+    let grouped = |s: &str, sep: char| {
+        let int = s.trim_start_matches(['-', '+']);
+        let parts: Vec<&str> = int.split(sep).collect();
+        let last = parts.len() - 1;
+        parts.iter().enumerate().all(|(i, g)| if i == 0 { (1..=3).contains(&g.len()) } else if i == last { g.len() == 3 } else { matches!(g.len(), 2 | 3) })
+    };
     let commas = s.matches(',').count();
     let dots = s.matches('.').count();
     let norm = if commas > 0 && dots > 0 {
         // The one that comes last is the decimal mark.
-        if s.rfind(',') > s.rfind('.') { s.replace('.', "").replace(',', ".") } else { s.replace(',', "") }
+        let (group, mark) = if s.rfind(',') > s.rfind('.') { ('.', ',') } else { (',', '.') };
+        let (int, frac) = s.rsplit_once(mark)?;
+        if !grouped(int, group) {
+            return None;
+        }
+        format!("{}.{frac}", int.replace(group, ""))
     } else if commas == 1 {
         let (head, after) = s.split_once(',').unwrap_or((&s, ""));
         let head = head.trim_start_matches(['-', '+']);
         // "0,125" and "12345,678" cannot be grouped thousands: the comma is the decimal mark.
         let thousands = after.len() == 3 && after.chars().all(|c| c.is_ascii_digit()) && (1..=3).contains(&head.len()) && !head.starts_with('0');
         if thousands { s.replace(',', "") } else { s.replace(',', ".") }
-    } else if commas > 1 {
-        s.replace(',', "")
-    } else if dots > 1 {
-        s.replace('.', "")
+    } else if commas > 1 || dots > 1 {
+        let sep = if commas > 1 { ',' } else { '.' };
+        if !grouped(&s, sep) {
+            return None;
+        }
+        s.replace(sep, "")
     } else {
         s
     };
@@ -559,6 +586,19 @@ fn trim_zeros(s: &str) -> &str {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }
 }
 
+/// Whole digits (and a minus) grouped by thousands.
+fn group_int(s: &str, group: Group) -> String {
+    let (sign, int) = s.strip_prefix('-').map_or(("", s), |r| ("-", r));
+    let mut out = String::from(sign);
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push_str(group.sep());
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Scientific notation with up to `sig` significant digits: "1.602177e-19".
 fn sci(x: f64, sig: usize) -> String {
     let s = format!("{:.*e}", sig.saturating_sub(1), x);
@@ -579,6 +619,12 @@ pub fn fmt_num(x: f64, dp: usize, group: Group) -> String {
         return "0".into();
     }
     let a = x.abs();
+    // Whole numbers held exactly keep all their digits: 1 PiB and 1 EiB in bytes. Past 2^53 only
+    // the ones with few significant bits, the rest are rounded results.
+    let whole = x.fract() == 0.0 && (a <= WHOLE_EXACT || (a < 1e21 && (a as u128) >> (a as u128).trailing_zeros() < 1 << 32));
+    if whole {
+        return group_int(&format!("{}", x as i128), group);
+    }
     if !(1e-6..1e15).contains(&a) {
         return sci(x, (dp + 1).clamp(4, 12));
     }
@@ -599,14 +645,7 @@ pub fn fmt_num(x: f64, dp: usize, group: Group) -> String {
         Some((i, f)) => (i, Some(f)),
         None => (s, None),
     };
-    let mut out = String::from(sign);
-    let sep = group.sep();
-    for (i, c) in int.chars().enumerate() {
-        if i > 0 && (int.len() - i) % 3 == 0 {
-            out.push_str(sep);
-        }
-        out.push(c);
-    }
+    let mut out = format!("{sign}{}", group_int(int, group));
     if let Some(f) = frac {
         out.push('.');
         out.push_str(f);
@@ -640,6 +679,10 @@ pub fn fmt_duration(secs: f64) -> String {
     }
     if secs < 59.995 {
         return format!("{} s", fmt_num(secs, 2, Group::Comma));
+    }
+    // Past 30 million years the parts are noise (and then overflow the count).
+    if secs >= 1e15 {
+        return format!("{} d", fmt_num(secs / 86400.0, 0, Group::Comma));
     }
     let total = secs.round() as u64;
     let parts = [(total / 86400, "d"), (total % 86400 / 3600, "h"), (total % 3600 / 60, "min"), (total % 60, "s")];
@@ -1526,7 +1569,7 @@ impl State {
                 match &result {
                     Some(Ok(q)) => {
                         let (text, copy_text, copy_unit) = self.quick_text(q);
-                        ui.label(RichText::new(&text).monospace().size(12.5).color(p.accent));
+                        ui.label(RichText::new(&text).monospace().size(13.0).color(p.accent));
                         if quick_below_zero(q, &self.css) {
                             crate::icons::show(ui, "alert", 15.0, kit::RED).on_hover_text(t("Lạnh hơn độ không tuyệt đối (0 K = −273,15 °C = −459,67 °F): nhiệt độ này không tồn tại."));
                         }
@@ -1727,8 +1770,13 @@ impl State {
                 changed |= num_drag(ui, &mut self.css.vw, 1.0..=20_000.0, 2.0, " px");
                 ui.label(RichText::new("×").color(p.fg3));
                 changed |= num_drag(ui, &mut self.css.vh, 1.0..=20_000.0, 2.0, " px");
-                ui.add_space(6.0);
-                for (label, w, h) in [("1920×1080", 1920.0, 1080.0), ("1440×900", 1440.0, 900.0), ("390×844", 390.0, 844.0)] {
+                let presets = [("1920×1080", 1920.0, 1080.0), ("1440×900", 1440.0, 900.0), ("390×844", 390.0, 844.0)];
+                // One group: they wrapped with one button left behind on the first line.
+                let need = 6.0 + presets.iter().map(|x| text_w(ui, x.0, egui::FontId::proportional(13.0)) + 26.0 + sp).sum::<f32>();
+                if !keep_together(ui, need) {
+                    ui.add_space(6.0);
+                }
+                for (label, w, h) in presets {
                     if kit::btn(ui, p, "", label).on_hover_text(t("Dùng khung nhìn này")).clicked() {
                         self.css.vw = w;
                         self.css.vh = h;
@@ -1748,18 +1796,17 @@ impl State {
         let src = self.src.get(&cat).cloned().unwrap_or(Source { unit: 0, text: String::new() });
         let src_value = read_value(&src.text);
         let bad = !src.text.trim().is_empty() && src_value.is_none();
-        let base = src_value.map(|v| to_base(cat, src.unit, v, &self.css));
         let focus_row = self.focus_row.take();
         let mut new_src: Option<Source> = None;
         let mut new_pin: Option<Pin> = None;
 
-        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for (i, un) in units.iter().enumerate() {
                 let is_src = i == src.unit;
                 let id = ("tbu-row", cat.key(), i);
                 let editing = ui.memory(|m| m.has_focus(egui::Id::NULL.with(id)));
-                let value = base.map(|b| if is_src { src_value.unwrap_or(0.0) } else { from_base(cat, i, b, &self.css) });
+                let value = src_value.map(|v| convert(cat, src.unit, i, v, &self.css));
                 let mut text = if is_src {
                     src.text.clone()
                 } else {
@@ -1786,7 +1833,7 @@ impl State {
                     if shown != name {
                         ui.interact(nr, ui.scope_id().with(("tbu-name", i)), Sense::hover()).on_hover_text(name);
                     }
-                    let hint = if base.is_none() && !bad { "0" } else { "" };
+                    let hint = if src_value.is_none() && !bad { "0" } else { "" };
                     let r = field(ui, p, id, &mut text, field_w, hint, is_src && bad, is_src);
                     if focus_row == Some(i) {
                         r.request_focus();
@@ -1795,7 +1842,7 @@ impl State {
                         new_src = Some(Source { unit: i, text: text.clone() });
                     }
                     let (sr, _) = ui.allocate_exact_size(vec2(sym_w, 30.0), Sense::hover());
-                    ui.painter().text(egui::pos2(sr.left() + 4.0, sr.center().y), egui::Align2::LEFT_CENTER, un.sym, egui::FontId::monospace(12.5), if is_src { p.accent } else { p.fg3 });
+                    ui.painter().text(egui::pos2(sr.left() + 4.0, sr.center().y), egui::Align2::LEFT_CENTER, un.sym, egui::FontId::monospace(13.0), if is_src { p.accent } else { p.fg3 });
                     if is_src {
                         ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
                     } else {
@@ -1863,6 +1910,9 @@ impl State {
         let title = tf(format!("Đã ghim ({})", self.pins.len()));
         card(ui, p, &title, |ui| {
             let n = self.pins.len();
+            // The "=" signs line up where there is room.
+            let sym_font = || egui::FontId::monospace(13.0);
+            let sym_w = if ui.available_width() >= 520.0 { self.pins.iter().map(|x| text_w(ui, x.cat.units()[x.from].sym, sym_font())).fold(0.0, f32::max).ceil() } else { 0.0 };
             for (k, pin) in self.pins.iter_mut().enumerate() {
                 let units = pin.cat.units();
                 let res = pin.result(&css);
@@ -1911,11 +1961,13 @@ impl State {
                         if bad {
                             r.on_hover_text(t("Không đọc được số hay biểu thức. Ví dụ: 1234.5, 1,234.5, 1 234,5, 2e-3, 1920 / 3"));
                         }
-                        ui.label(RichText::new(units[pin.from].sym).monospace().size(12.5).color(p.fg3));
+                        let from_sym = units[pin.from].sym;
+                        let (sr, _) = ui.allocate_exact_size(vec2(sym_w.max(text_w(ui, from_sym, sym_font()).ceil()), 30.0), Sense::hover());
+                        ui.painter().text(sr.left_center(), egui::Align2::LEFT_CENTER, from_sym, sym_font(), p.fg2);
                         ui.label(RichText::new("=").color(p.fg3));
                         let shown = res.map(|x| fmt_num(x, dp, group)).unwrap_or_else(|| "—".into());
                         ui.add(egui::Label::new(RichText::new(&shown).monospace().size(13.0).color(p.accent)).selectable(true));
-                        ui.label(RichText::new(to_sym).monospace().size(12.5).color(p.fg2));
+                        ui.label(RichText::new(to_sym).monospace().size(13.0).color(p.fg2));
                         // Too little room left for the buttons (narrow layout): they go on a line
                         // of their own instead of painting past the right edge.
                         let need = (if k > 0 { 5.0 } else { 4.0 }) * (24.0 + ui.spacing().item_spacing.x);
@@ -1969,14 +2021,25 @@ impl State {
     fn download_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t("Tải")).size(12.0).color(p.fg2));
+            // On two lines (the card beside the table) both labels take the wider one's width, so
+            // the boxes line up.
+            let font = || egui::FontId::proportional(12.0);
+            let sp = ui.spacing().item_spacing.x;
+            let (get_w, at_w) = (text_w(ui, t("Tải"), font()).ceil(), text_w(ui, t("ở tốc độ"), font()).ceil());
+            let stacked = ui.available_width() < get_w + at_w + (90.0 + 96.0) * 2.0 + sp * 5.0 + 8.0;
+            let label = |ui: &mut egui::Ui, s: &str, w: f32| {
+                let (r, _) = ui.allocate_exact_size(vec2(if stacked { get_w.max(at_w) } else { w }, 30.0), Sense::hover());
+                ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, s, font(), p.fg2);
+            };
+            label(ui, t("Tải"), get_w);
             let bad = read_value(&self.dl_size).map_or(!self.dl_size.trim().is_empty(), |v| v < 0.0);
             changed |= field(ui, p, "tbu-dl-size", &mut self.dl_size, 90.0, "4", bad, false).changed();
             changed |= unit_combo(ui, "tbu-dl-size-unit", Cat::Data, &mut self.dl_size_unit);
             // The speed goes to the next line whole (label, box and unit) when it does not fit.
-            let need = text_w(ui, t("ở tốc độ"), egui::FontId::proportional(12.0)) + 90.0 + 96.0 + ui.spacing().item_spacing.x * 2.0;
-            keep_together(ui, need);
-            ui.label(RichText::new(t("ở tốc độ")).size(12.0).color(p.fg2));
+            if stacked {
+                ui.end_row();
+            }
+            label(ui, t("ở tốc độ"), at_w);
             let bad = read_value(&self.dl_rate).map_or(!self.dl_rate.trim().is_empty(), |v| v <= 0.0);
             changed |= field(ui, p, "tbu-dl-rate", &mut self.dl_rate, 90.0, "100", bad, false).changed();
             changed |= unit_combo(ui, "tbu-dl-rate-unit", Cat::Rate, &mut self.dl_rate_unit);
@@ -2067,6 +2130,26 @@ mod tests {
         assert!(close(conv(Cat::Area, 1.0, "yd²", "ft²"), 9.0));
         assert!(close(conv(Cat::Energy, 1.0, "BTU", "J"), 1055.05585262));
         assert_eq!(qconv("2 tons in kg").4, 2000.0);
+    }
+
+    #[test]
+    fn exact_conversions() {
+        assert_eq!(conv(Cat::Temp, 273.16, "K", "°C"), 0.01);
+        assert_eq!(conv(Cat::Temp, 32.018, "°F", "°C"), 0.01);
+        assert_eq!(conv(Cat::Temp, 98.6, "°F", "°C"), 37.0);
+        assert_eq!(conv(Cat::Temp, -459.67, "°F", "K"), 0.0);
+        assert_eq!(conv(Cat::Temp, 0.0, "K", "°F"), -459.67);
+        assert_eq!(conv(Cat::Length, 1.0, "mi", "ft"), 5280.0);
+        assert_eq!(conv(Cat::Length, 0.3, "m", "cm"), 30.0);
+        assert_eq!(conv(Cat::Time, 1.0, "ms", "ns"), 1e6);
+        assert_eq!(conv(Cat::Mass, 2.0, "lb", "oz"), 32.0);
+        assert!(close(conv(Cat::Pressure, 1.0, "atm", "Torr"), 760.0));
+        assert_eq!(qconv("760 torr in atm").1, "Torr");
+        let bytes = |s: &str| fmt_num(conv(Cat::Data, 1.0, s, "B"), 6, Group::Comma);
+        assert_eq!(bytes("PiB"), "1,125,899,906,842,624");
+        assert_eq!(bytes("EiB"), "1,152,921,504,606,846,976");
+        assert_eq!(fmt_num(1e18 / 3.0, 6, Group::Comma), "3.333333e17");
+        assert_eq!(fmt_duration(8.64e19), "1,000,000,000,000,000 d");
     }
 
     #[test]
@@ -2229,6 +2312,12 @@ mod tests {
         assert_eq!(parse_number("1,5"), Some(1.5));
         assert_eq!(parse_number("1,234"), Some(1234.0));
         assert_eq!(parse_number("-12,345"), Some(-12345.0));
+        // Separators that cannot group thousands are not dropped.
+        assert_eq!(parse_number("1,2,3"), None);
+        assert_eq!(parse_number("1.2.3"), None);
+        assert_eq!(parse_number("1,5.3"), None);
+        assert_eq!(parse_number("1.234.567,89"), Some(1_234_567.89));
+        assert_eq!(parse_number("12,34,567"), Some(1_234_567.0));
         // Not thousands: a decimal comma with three decimals.
         assert_eq!(parse_number("0,125"), Some(0.125));
         assert_eq!(parse_number("-0,125"), Some(-0.125));
