@@ -414,7 +414,9 @@ struct KeepTabs {
 async fn relay_call(method: reqwest::Method, path: &'static str, body: Option<Value>) -> Result<Value, String> {
     let (url, sid) = backend::relay_session().await?;
     let client = reqwest::Client::new();
-    let mut rq = client.request(method, format!("{}{}", url.trim_end_matches('/'), path)).header("X-Relay", "1").header("Cookie", format!("relay_sid={sid}"));
+    // Relay runs on this computer: one that does not answer is stuck, and a save waiting for it for
+    // 15 minutes held back every other save.
+    let mut rq = client.request(method, format!("{}{}", url.trim_end_matches('/'), path)).timeout(std::time::Duration::from_secs(60)).header("X-Relay", "1").header("Cookie", format!("relay_sid={sid}"));
     if let Some(b) = body {
         rq = rq.header("Content-Type", "application/json").body(b.to_string());
     }
@@ -495,11 +497,13 @@ impl Api {
 
     /// Writes what is only in memory yet, now.
     pub fn flush(&mut self) {
-        if !self.keep.ready || self.no_save || self.save.is_some() {
+        if !self.keep.ready || self.no_save {
             return;
         }
         let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
+        // While a save is on its way its tabs look saved: the file keeps their edits until it is.
+        let writing: Vec<&NodeWrite> = self.flight.iter().chain(&self.queued).collect();
+        let mut keep = tabs_to_keep(&self.tabs, self.active, cols, &writing);
         if let Some(a) = keep["tabs"].as_array_mut() {
             a.extend(self.keep.waiting.iter().cloned());
         }
@@ -655,8 +659,7 @@ impl Api {
     /// the app closing). Secrets are masked, as in the history.
     fn keep_tabs(&mut self, ctx: &egui::Context) {
         const EVERY: std::time::Duration = std::time::Duration::from_millis(1200);
-        // While a save is on its way its tabs look saved: the file keeps their edits until it is.
-        if !self.keep.ready || self.no_save || self.save.is_some() {
+        if !self.keep.ready || self.no_save {
             return;
         }
         // Something is being typed or clicked in this very frame: look again a little later.
@@ -668,16 +671,7 @@ impl Api {
             return;
         }
         self.keep.checked = Some(now);
-        let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
-        if let Some(a) = keep["tabs"].as_array_mut() {
-            a.extend(self.keep.waiting.iter().cloned());
-        }
-        let text = keep.to_string();
-        if text != self.keep.written {
-            crate::apix::save_tabs(&text);
-            self.keep.written = text;
-        }
+        self.flush();
     }
 
     /// Something is on its way that only `poll` moves on.
@@ -5999,7 +5993,9 @@ fn same_text(a: &str, b: &str) -> bool {
 /// form fields and cookies by name, JSON values by path. None when nothing could be put back. A
 /// URL whose address was edited stays masked: the secret may not be meant for the new one.
 fn refill_text(cur: &str, masked: &str, plain: &str) -> Option<String> {
-    let out = if cur.trim_start().starts_with(['{', '[']) {
+    let out = if cur.trim_start().starts_with('<') {
+        refill_xml(cur, plain)
+    } else if cur.trim_start().starts_with(['{', '[']) {
         match (serde_json::from_str::<Value>(cur), serde_json::from_str::<Value>(masked), serde_json::from_str::<Value>(plain)) {
             (Ok(mut c), Ok(m), Ok(p)) => {
                 let before = c.clone();
@@ -6099,6 +6095,25 @@ fn refill_json_like(cur: &str, plain: &str) -> String {
     out
 }
 
+/// The same for XML: a masked element or attribute takes the saved value of that name.
+fn refill_xml(cur: &str, plain: &str) -> String {
+    let (saved, here) = (crate::apix::xml_secrets(plain), crate::apix::xml_secrets(cur));
+    let mut out = String::with_capacity(cur.len());
+    let mut at = 0;
+    for (i, (key, span)) in here.iter().enumerate() {
+        let olds: Vec<&str> = saved.iter().filter(|x| x.0 == *key).map(|x| &plain[x.1.clone()]).collect();
+        let turn = here[..i].iter().filter(|x| x.0 == *key).count();
+        let text = &cur[span.clone()];
+        if olds.len() == here.iter().filter(|x| x.0 == *key).count() && text.contains(crate::apix::MASK) && crate::apix::mask_secret(olds[turn]) == text {
+            out.push_str(&cur[at..span.start]);
+            out.push_str(olds[turn]);
+            at = span.end;
+        }
+    }
+    out.push_str(&cur[at..]);
+    out
+}
+
 /// Puts back the secrets the history file hides, from the saved request: only where the saved
 /// value masks to exactly what is there, so an edited value is never replaced.
 fn refill_masked(req: &mut Value, saved: &Value) {
@@ -6140,7 +6155,9 @@ fn refill_masked(req: &mut Value, saved: &Value) {
 /// only; edits and new requests whole, secrets masked. A very big one keeps its id alone.
 /// `cols`: the workspace's collections (None: not loaded), to tell a secret edited here from the
 /// saved one: both would be written as "••••", and the old one came back in its place.
-fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
+/// `writing`: requests put into the workspace by a save not confirmed yet; their tabs count as
+/// edited, against the request as it was before.
+fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>, writing: &[&NodeWrite]) -> Value {
     const MAX: usize = 512 * 1024;
     let mut out = vec![];
     let mut on = 0;
@@ -6149,14 +6166,16 @@ fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
             continue;
         }
         let mut e = json!({ "id": t.id });
-        if t.dirty || t.id.is_none() {
+        let write = writing.iter().find(|w| t.id.as_deref() == Some(w.id.as_str()));
+        let dirty = t.dirty || write.is_some();
+        if dirty || t.id.is_none() {
             let (mut req, _) = crate::apix::redact_entry(&t.req, None);
             if let Some(id) = t.id.as_deref() {
-                mark_edited(&mut req, &t.req, cols.and_then(|c| find_node(c, id)));
+                mark_edited(&mut req, &t.req, write.and_then(|w| w.before.as_ref()).or_else(|| cols.and_then(|c| find_node(c, id))));
             }
             if req.to_string().len() <= MAX {
                 e["req"] = req;
-                e["dirty"] = json!(t.dirty);
+                e["dirty"] = json!(dirty);
             } else if t.id.is_none() {
                 continue;
             }
@@ -7310,7 +7329,7 @@ fn gen_code(spec: &Value, lang: &str) -> String {
         }
         "HTTPie" => {
             // HTTPie reads "name:=…", "name=@file"… as other kinds of item: such characters in a
-            // name, or first in a value, are escaped.
+            // name, or first in a value, are escaped. --form without a file would send urlencoded.
             let key = |s: &str| s.chars().flat_map(|c| if ":=@;".contains(c) { vec!['\\', c] } else { vec![c] }).collect::<String>();
             let val = |s: &str| if s.starts_with([':', '=', '@', ';']) { format!("\\{s}") } else { s.to_string() };
             let method = if plain_method { method.to_string() } else { sq(method) };
@@ -7318,7 +7337,7 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             if !body.is_empty() && multipart.is_empty() && file.is_empty() {
                 o.push_str(&format!("printf %s {} | ", sq(body)));
             }
-            o.push_str(&format!("http {}{}{method} {}", basic.as_ref().map(|b| format!("--auth {} ", sq(b))).unwrap_or_default(), if multipart.is_empty() { "" } else { "--form " }, sq(url)));
+            o.push_str(&format!("http {}{}{method} {}", basic.as_ref().map(|b| format!("--auth {} ", sq(b))).unwrap_or_default(), if multipart.is_empty() { "" } else { "--multipart " }, sq(url)));
             for (k, v) in &headers_nomp {
                 o.push_str(&format!(" \\\n  {}", sq(&format!("{}:{}", key(k), val(v)))));
             }
@@ -9920,7 +9939,7 @@ mod pass13_tests {
         let empty = Tab::new(None, blank_request("x"));
         let mut gone = Tab::new(Some("zz".into()), json!({ "id": "zz", "url": "https://h/z" }));
         gone.dirty = true;
-        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols));
+        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols), &[]);
         assert_eq!(kept["tabs"].as_array().unwrap().len(), 3, "an untouched empty tab is not kept");
         assert!(!kept.to_string().contains("s3cret"));
         assert_eq!(kept["tabs"][0], json!({ "id": "b" }));
@@ -9931,6 +9950,45 @@ mod pass13_tests {
         assert_eq!((&back[1].1["url"], &back[1].1["auth"]["bearer"]["token"], back[1].2), (&json!("https://h/a2"), &json!("s3cret"), true));
         assert!(back[2].0.is_none() && back[2].2 && back[2].1.get("id").is_none());
         assert_eq!(tabs_from_kept(&Value::Null, cols).0.len(), 0);
+    }
+
+    #[test]
+    fn a_save_on_its_way_keeps_the_drafts() {
+        let old = json!({ "type": "request", "id": "a", "name": "A", "url": "https://h/a", "auth": { "type": "bearer", "bearer": { "token": "OLD" } } });
+        let mut new = old.clone();
+        new["url"] = json!("https://h/a2");
+        // Saved a moment ago: the workspace holds the edit already, the tab looks clean.
+        let mut cols = json!([{ "type": "collection", "id": "c", "items": [old] }]);
+        let mut writes = vec![];
+        assert!(put_node(&mut cols, 1, "a", &new, &mut writes));
+        let keep = |req: &Value, cols: &Value, writes: &[NodeWrite]| tabs_to_keep(&[Tab::new(Some("a".into()), req.clone())], 0, cols.as_array().map(Vec::as_slice), &writes.iter().collect::<Vec<_>>());
+        let kept = keep(&new, &cols, &writes);
+        assert_eq!((&kept["tabs"][0]["dirty"], &kept["tabs"][0]["req"]["url"]), (&json!(true), &json!("https://h/a2")));
+        assert_eq!(kept["tabs"][0]["req"]["auth"]["bearer"]["token"], crate::apix::MASK);
+        assert_eq!(keep(&new, &cols, &[])["tabs"][0], json!({ "id": "a" }));
+        // A secret changed by that save does not pass for the old one.
+        new["auth"]["bearer"]["token"] = json!("NEW");
+        assert!(put_node(&mut cols, 1, "a", &new, &mut writes));
+        let kept = keep(&new, &cols, &writes);
+        assert_eq!(kept["tabs"][0]["req"]["auth"]["bearer"]["token"], MASK_EDITED);
+        assert!(!kept.to_string().contains("NEW"));
+    }
+
+    #[test]
+    fn xml_secrets_come_back_by_name() {
+        let m = crate::apix::MASK;
+        let plain = "<a xmlns=\"http://x?y\"><Password>p1</Password><n>1</n><Password>p2</Password></a>";
+        let cur = format!("<a xmlns=\"http://x?y\"><Password>{m}</Password><n>2</n><Password>{m}</Password></a>");
+        let masked = cur.replace("<n>2", "<n>1");
+        assert_eq!(refill_text(&cur, &masked, plain).as_deref(), Some("<a xmlns=\"http://x?y\"><Password>p1</Password><n>2</n><Password>p2</Password></a>"));
+        // One taken out: which one is not known, so both stay hidden.
+        assert_eq!(refill_text(&format!("<a><Password>{m}</Password></a>"), &masked, plain), None);
+    }
+
+    #[test]
+    fn httpie_sends_text_fields_as_multipart() {
+        let h = gen_code(&json!({ "method": "POST", "url": "http://h", "headers": [], "multipart": [{ "key": "a", "value": "1" }] }), "HTTPie");
+        assert!(h.starts_with("http --multipart POST ") && h.contains("a=1"), "{h}");
     }
 
     #[test]
@@ -9955,7 +10013,7 @@ mod pass13_tests {
             let mut t = Tab::new(Some("a".into()), saved.clone());
             change(&mut t.req);
             t.dirty = true;
-            let kept = tabs_to_keep(&[t], 0, cols);
+            let kept = tabs_to_keep(&[t], 0, cols, &[]);
             tabs_from_kept(&kept, &[saved.clone()]).0.remove(0).1
         };
         // Only the page changed: everything comes back, ready to save.
