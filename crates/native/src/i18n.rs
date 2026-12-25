@@ -9190,6 +9190,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Lưu các tab đang sửa rồi chỉ commit phần đã stage, đúng như lúc stage: sửa sau đó không vào commit (Ctrl+Enter trong ô message)", "Save the edited tabs, then commit only what is staged, as it was when staged: later edits are not included (Ctrl+Enter in the message box)"),
             ("Còn file xung đột: giải quyết và stage chúng trong Git trước", "Files still in conflict: resolve and stage them in Git first"),
             ("File đang được lưu: thử lại sau giây lát", "The file is being saved: try again in a moment"),
+            ("Xuống dòng, không chạy (AI; PowerShell chỉ khi Windows hỗ trợ)", "New line without running (AI; PowerShell only where Windows supports it)"),
         ])
     })
 }
