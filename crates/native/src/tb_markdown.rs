@@ -255,6 +255,42 @@ pub fn toggle_lines(text: &str, sel: (usize, usize), kind: LineKind) -> Edited {
     edited(out, start, start + joined.len())
 }
 
+/// The longest run of backticks in `s`.
+fn longest_ticks(s: &str) -> usize {
+    s.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// A code fence that nothing in `body` closes: a backtick more than its longest run, three at least.
+fn fence_for(body: &str) -> String {
+    "`".repeat((longest_ticks(body) + 1).max(3))
+}
+
+/// Inline code around a selection that has backticks in it: marks one longer than its longest run,
+/// with a space where a backtick would touch them. Taken off again when they are there already.
+fn toggle_ticked(text: &str, a: usize, b: usize) -> Edited {
+    let inner = &text[a..b];
+    // The whole code span is selected, marks included.
+    let n = inner.len() - inner.trim_start_matches('`').len();
+    if n > 0 && inner.len() > 2 * n && inner.len() - inner.trim_end_matches('`').len() == n {
+        let body = &inner[n..inner.len() - n];
+        if !body.split(|c| c != '`').any(|run| run.len() == n) {
+            let body = body.strip_prefix(' ').and_then(|s| s.strip_suffix(' ')).filter(|s| s.contains('`')).unwrap_or(body);
+            return edited(format!("{}{body}{}", &text[..a], &text[b..]), a, a + body.len());
+        }
+    }
+    // Outer spaces stay outside, as with the other marks.
+    let core = inner.trim();
+    let a = a + (inner.len() - inner.trim_start().len());
+    let b = a + core.len();
+    let ticks = "`".repeat(longest_ticks(core) + 1);
+    let pad = if core.starts_with('`') || core.ends_with('`') { " " } else { "" };
+    let (open, close) = (format!("{ticks}{pad}"), format!("{pad}{ticks}"));
+    if text[..a].ends_with(&open) && text[b..].starts_with(&close) {
+        return edited(format!("{}{core}{}", &text[..a - open.len()], &text[b + close.len()..]), a - open.len(), b - open.len());
+    }
+    edited(format!("{}{open}{core}{close}{}", &text[..a], &text[b..]), a + open.len(), b + open.len())
+}
+
 /// Code: inline backticks for a selection within one line, a fenced block otherwise (an empty
 /// selection on a blank line, or several lines).
 pub fn toggle_code(text: &str, sel: (usize, usize)) -> Edited {
@@ -263,14 +299,15 @@ pub fn toggle_code(text: &str, sel: (usize, usize)) -> Edited {
     let (ls, le) = line_span(text, a, b);
     let blank_line = a == b && text[ls..le].trim().is_empty();
     if !inner.contains('\n') && !blank_line {
-        return wrap_inline(text, sel, "`", "code");
+        return if inner.contains('`') { toggle_ticked(text, a, b) } else { wrap_inline(text, sel, "`", "code") };
     }
     let body = if inner.is_empty() { "" } else { inner.trim_end_matches('\n') };
     let pre = if a == 0 || text[..a].ends_with('\n') { "" } else { "\n" };
-    let block = format!("{pre}```\n{body}\n```");
+    let fence = fence_for(body);
+    let block = format!("{pre}{fence}\n{body}\n{fence}");
     let post = if text[b..].starts_with('\n') || b == text.len() { "" } else { "\n" };
     let out = format!("{}{block}{post}{}", &text[..a], &text[b..]);
-    let c = a + pre.len() + 4;
+    let c = a + pre.len() + fence.len() + 1;
     edited(out, c, c + body.len())
 }
 
@@ -336,7 +373,8 @@ pub fn insert_code_block(text: &str, sel: (usize, usize)) -> Edited {
     let (a, b) = (char_to_byte(text, sel.0.min(sel.1)), char_to_byte(text, sel.0.max(sel.1)));
     let inner = text[a..b].trim_matches('\n');
     let body = if inner.trim().is_empty() { "code" } else { inner };
-    insert_block(text, sel, &format!("```\n{body}\n```"), body)
+    let fence = fence_for(body);
+    insert_block(text, sel, &format!("{fence}\n{body}\n{fence}"), body)
 }
 
 /// A footnote: `[^n]` after the selection (`n` the first number not used yet) and its text, selected,
@@ -518,6 +556,12 @@ fn html_escape(s: &str) -> String {
 
 /// The HTML of the document body; headings carry the same ids as the contents panel.
 pub fn html_body(text: &str) -> String {
+    html_body_with(text, false, |evs| evs)
+}
+
+/// `html_body` with the Markdown events passed through `change` first. `print`: what folds is written
+/// open, since paper cannot be clicked.
+fn html_body_with(text: &str, print: bool, change: impl for<'a> Fn(Vec<Event<'a>>) -> Vec<Event<'a>>) -> String {
     // Every Markdown heading in order, including empty ones, so the ids line up; the same
     // anchors as the preview and the contents panel.
     let slugs: Vec<String> = crate::preview::headings(text).into_iter().map(|h| h.slug).collect();
@@ -536,13 +580,102 @@ pub fn html_body(text: &str) -> String {
             e => e,
         })
         .collect();
-    pulldown_cmark::html::push_html(&mut out, preview_events(events).into_iter());
+    pulldown_cmark::html::push_html(&mut out, preview_events(change(events), print).into_iter());
+    out
+}
+
+/// Images above this size stay links in an export instead of going into the page.
+const EMBED_MAX: u64 = 20 * 1024 * 1024;
+
+fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// The local image `url` points at (found as the preview finds it) as a `data:` URL.
+fn embed_image(dir: Option<&Path>, url: &str) -> Option<String> {
+    let path = crate::preview::link_file(dir, url)?;
+    let mime = match path.extension()?.to_string_lossy().to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        _ => return None,
+    };
+    let m = std::fs::metadata(&path).ok()?;
+    if !m.is_file() || m.len() > EMBED_MAX {
+        return None;
+    }
+    Some(data_uri(mime, &std::fs::read(&path).ok()?))
+}
+
+/// A Mermaid diagram as a PNG on white, at twice its size, and the width to show it at. None when
+/// it cannot be drawn.
+fn mermaid_png(code: &str) -> Option<(String, u32)> {
+    let draw = || crate::mermaid::render_image(code, false, [255, 255, 255], 2.0);
+    let (img, size) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw)).ok()?.ok()?;
+    let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let pic = image::RgbaImage::from_raw(img.resolution()[0] as u32, img.resolution()[1] as u32, raw)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    pic.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some((data_uri("image/png", png.get_ref()), size.x.round() as u32))
+}
+
+/// Puts what an exported page would need from outside into it: local images, and Mermaid
+/// diagrams as pictures (the source stays as code when `diagram` cannot draw it).
+fn embed_events<'a>(evs: Vec<Event<'a>>, dir: Option<&Path>, diagram: impl Fn(&str) -> Option<(String, u32)>) -> Vec<Event<'a>> {
+    use pulldown_cmark::CodeBlockKind;
+    let mut out = Vec::with_capacity(evs.len());
+    let mut it = evs.into_iter();
+    while let Some(ev) = it.next() {
+        match ev {
+            Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
+                let dest_url = embed_image(dir, &dest_url).map_or(dest_url, Into::into);
+                out.push(Event::Start(Tag::Image { link_type, dest_url, title, id }));
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if lang.split_whitespace().next().is_some_and(|l| l.eq_ignore_ascii_case("mermaid")) => {
+                let mut code = String::new();
+                for e in it.by_ref() {
+                    match e {
+                        Event::Text(s) => code.push_str(&s),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                }
+                match diagram(&code) {
+                    Some((src, w)) => out.push(Event::Html(format!("<p class=\"diagram\"><img src=\"{src}\" width=\"{w}\" alt=\"Mermaid\"></p>\n").into())),
+                    None => out.extend([Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))), Event::Text(code.into()), Event::End(TagEnd::CodeBlock)]),
+                }
+            }
+            ev => out.push(ev),
+        }
+    }
+    out
+}
+
+/// Raw HTML with its `<details>` open (a second `open` does no harm).
+fn open_details(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let low = s.to_ascii_lowercase();
+    let mut last = 0;
+    for (i, tag) in low.match_indices("<details") {
+        let end = i + tag.len();
+        if low[end..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace()) {
+            out.push_str(&s[last..end]);
+            out.push_str(" open");
+            last = end;
+        }
+    }
+    out.push_str(&s[last..]);
     out
 }
 
 /// The events with what the preview adds to Markdown written as HTML: callouts with their title
 /// (`<details>` for the ones that fold) and `==highlighted==` text.
-fn preview_events(evs: Vec<Event<'_>>) -> Vec<Event<'_>> {
+fn preview_events(evs: Vec<Event<'_>>, print: bool) -> Vec<Event<'_>> {
     use pulldown_cmark::BlockQuoteKind as K;
     let mut out = Vec::with_capacity(evs.len());
     // The end tags of the open quotes; None for a plain one.
@@ -585,7 +718,7 @@ fn preview_events(evs: Vec<Event<'_>>) -> Vec<Event<'_>> {
                     continue;
                 };
                 it.next();
-                out.push(html(open(&kind, fold)));
+                out.push(html(open(&kind, fold.map(|o| o || print))));
                 let bare = title.trim().is_empty() && matches!(it.peek(), Some(Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph)) | None);
                 out.push(Event::Text(if bare { crate::preview::callout_title(&kind) } else { title }.into()));
                 // The rest of the first line is the title, the lines after it the first paragraph.
@@ -610,6 +743,8 @@ fn preview_events(evs: Vec<Event<'_>>) -> Vec<Event<'_>> {
                 Some(end) => out.push(html(end.to_string())),
                 None => out.push(Event::End(TagEnd::BlockQuote(k))),
             },
+            Event::Html(s) if print => out.push(Event::Html(open_details(&s).into())),
+            Event::InlineHtml(s) if print => out.push(Event::InlineHtml(open_details(&s).into())),
             Event::Text(s) if !in_code => match crate::preview::mark_split(&s) {
                 Some(parts) => {
                     for (mark, part) in parts {
@@ -646,11 +781,21 @@ pub fn html_document(text: &str, title: &str) -> String {
 /// theme, serif body, page margins, link targets written after external links, code wrapped
 /// instead of cut off, and no page break inside code blocks or tables or right after a heading.
 pub fn html_page(text: &str, title: &str, print: bool) -> String {
+    page_of(&html_body_with(text, print, |evs| evs), title, print)
+}
+
+/// `html_page` that needs no other file: the images next to the document (in `dir`) and the
+/// diagrams are in it. Reads files: for a worker thread.
+fn html_page_embedded(text: &str, title: &str, print: bool, dir: Option<&Path>) -> String {
+    page_of(&html_body_with(text, print, |evs| embed_events(evs, dir, mermaid_png)), title, print)
+}
+
+fn page_of(body: &str, title: &str, print: bool) -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"vi\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>\n{}\n</style>\n</head>\n<body>\n<article class=\"markdown-body\">\n{}</article>\n</body>\n</html>\n",
         html_escape(title),
         if print { PRINT_CSS } else { HTML_CSS },
-        html_body(text)
+        body
     )
 }
 
@@ -668,7 +813,7 @@ pre code{background:none;padding:0}
 blockquote{margin:0;padding:0 1em;border-left:3px solid #999;color:#333}
 table{border-collapse:collapse;margin:1em 0;break-inside:avoid;page-break-inside:avoid}
 thead{display:table-header-group}th,td{border:1px solid #999;padding:4pt 8pt}
-img{max-width:100%;break-inside:avoid}hr{border:0;border-top:1px solid #999}
+img{max-width:100%;height:auto;break-inside:avoid}.diagram{text-align:center}hr{border:0;border-top:1px solid #999}
 .markdown-alert{border-left:3px solid #0969da;padding:.5em 1em;margin:1em 0;color:inherit}
 .markdown-alert>:last-child{margin-bottom:0}.markdown-alert-title{font-weight:600;margin:0 0 .4em}details>summary{cursor:pointer}
 .markdown-alert-tip,.markdown-alert-hint,.markdown-alert-success,.markdown-alert-check,.markdown-alert-done{border-color:#1a7f37}
@@ -692,7 +837,7 @@ pre code{background:none;padding:0;font-size:100%}
 blockquote{margin:0;padding:0 1em;color:#59636e;border-left:.25em solid #d1d9e0}
 table{border-collapse:collapse;margin:1em 0;display:block;overflow:auto}
 th,td{border:1px solid #d1d9e0;padding:6px 13px}tr:nth-child(2n){background:#f6f8fa}
-img{max-width:100%}hr{border:0;border-top:1px solid #d1d9e0;margin:24px 0}
+img{max-width:100%;height:auto}.diagram{text-align:center}.diagram img{background:#fff;border-radius:6px}hr{border:0;border-top:1px solid #d1d9e0;margin:24px 0}
 .markdown-alert{border-left:.25em solid #0969da;padding:.5em 1em;margin:1em 0;color:inherit}
 .markdown-alert>:last-child{margin-bottom:0}.markdown-alert-title{font-weight:600;margin:0 0 .4em}details>summary{cursor:pointer}
 .markdown-alert-tip,.markdown-alert-hint,.markdown-alert-success,.markdown-alert-check,.markdown-alert-done{border-color:#1a7f37}
@@ -1266,7 +1411,8 @@ fn is_markdown_path(p: &Path) -> bool {
 pub fn image_markdown(img: &Path, doc_dir: Option<&Path>) -> String {
     let alt = img.file_stem().map(|s| s.to_string_lossy().replace(['[', ']'], "")).unwrap_or_default();
     let rel = doc_dir.and_then(|d| img.strip_prefix(d).ok()).unwrap_or(img);
-    let path = rel.to_string_lossy().replace('\\', "/");
+    // `#` would start an anchor and `%41` stand for another letter.
+    let path = rel.to_string_lossy().replace('\\', "/").replace('%', "%25").replace('#', "%23");
     let path = if path.contains([' ', '(', ')', '<', '>']) { format!("<{}>", path.replace(['<', '>'], "")) } else { path };
     format!("![{alt}]({path})")
 }
@@ -1848,7 +1994,10 @@ pub struct State {
     hl: crate::syntax::Cache,
     /// Highlight versions, by text gen.
     hl_ver: HlVersions<u64>,
-    galley: Option<(u64, Arc<egui::Galley>)>,
+    /// The highlighted text, by what it was made from. Not the galley: that one shows wrong letters
+    /// once a font is added and egui builds a new glyph atlas (egui keeps it across frames itself).
+    job: Option<(u64, egui::text::LayoutJob)>,
+    /// The editor's text as laid out last, for positions only (never painted again).
     last_galley: Option<Arc<egui::Galley>>,
     // Scroll sync: the last offsets seen and the offsets to apply next frame.
     ed_off: f32,
@@ -1869,6 +2018,10 @@ pub struct State {
     confirm: Option<Pending>,
     /// New or Open to continue with once the save asked for by the confirmation succeeds.
     after_save: Option<Pending>,
+    /// Pictures pasted and not saved yet: while a file job runs, or before the document has a file.
+    paste_queue: std::collections::VecDeque<Arc<egui::ColorImage>>,
+    /// The save dialog now open was opened for a pasted picture: cancelling it drops the picture.
+    paste_asked: bool,
     /// A file read from disk that waits for the discard confirmation: the draft changed while
     /// the file dialog was open.
     incoming: Option<Incoming>,
@@ -1977,7 +2130,7 @@ impl State {
             images: Default::default(),
             hl: Default::default(),
             hl_ver: HlVersions::default(),
-            galley: None,
+            job: None,
             last_galley: None,
             ed_off: 0.0,
             ed_max: 0.0,
@@ -1993,6 +2146,8 @@ impl State {
             in_dialog: false,
             confirm: None,
             after_save: None,
+            paste_queue: Default::default(),
+            paste_asked: false,
             incoming: None,
             crlf: s.crlf,
             stamp: None,
@@ -2182,13 +2337,25 @@ impl State {
         });
     }
 
-    /// A picture pasted into the editor: saved next to the document, then inserted.
+    /// A picture pasted into the editor: saved next to the document, then inserted. A document with
+    /// no file yet is saved first (asking where), then the picture goes in.
     fn paste_image(&mut self, ctx: &egui::Context, img: Arc<egui::ColorImage>) {
+        self.paste_queue.push_back(img);
+        self.next_paste(ctx);
+    }
+
+    /// Starts on the oldest picture pasted, unless a file job runs: `poll` calls again after it.
+    fn next_paste(&mut self, ctx: &egui::Context) {
+        if self.busy || self.confirm.is_some() || self.paste_queue.is_empty() {
+            return;
+        }
         let Some(path) = self.path.clone() else {
-            kit::toast(ctx, kit::Kind::Info, t("Lưu tài liệu thành tệp trước: ảnh dán được cất trong thư mục images cạnh tệp đó"));
+            self.paste_asked = true;
+            kit::toast(ctx, kit::Kind::Info, t("Chọn nơi lưu tài liệu: ảnh dán được cất trong thư mục images cạnh tệp đó"));
+            self.save(ctx, false);
             return;
         };
-        let Some(dir) = path.parent().map(Path::to_path_buf).filter(|_| !self.busy) else { return };
+        let (Some(dir), Some(img)) = (path.parent().map(Path::to_path_buf), self.paste_queue.pop_front()) else { return };
         self.busy = true;
         let stem = file_stem_for("", Some(&path));
         let tx = self.tx.clone();
@@ -2232,6 +2399,7 @@ impl State {
             }
             Pending::Overwrite => self.save_file(ctx, false, true),
             Pending::New => {
+                self.paste_queue.clear();
                 self.text.clear();
                 self.path = None;
                 self.clean = None;
@@ -2343,12 +2511,13 @@ impl State {
         }
         self.busy = true;
         self.in_dialog = true;
-        let html = html_page(&self.text, &doc_title(&self.text, self.path.as_deref()), print);
+        let (text, heading) = (self.text.clone(), doc_title(&self.text, self.path.as_deref()));
         let stem = file_stem_for(&self.text, self.path.as_deref());
         let name = if print { format!("{stem}-print.html") } else { format!("{stem}.html") };
         let dir = self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
+        let base = dir.clone();
         let title = if print { t("Xuất HTML để in") } else { t("Xuất HTML") }.to_string();
         std::thread::spawn(move || {
             let mut d = rfd::FileDialog::new().set_title(title).add_filter("HTML", &["html", "htm"]).set_file_name(name);
@@ -2357,6 +2526,7 @@ impl State {
             }
             let msg = match d.save_file() {
                 Some(path) => {
+                    let html = html_page_embedded(&text, &heading, print, base.as_deref());
                     let r = crate::theme::write_atomic(&path, &html);
                     Msg::Exported(path, r)
                 }
@@ -2385,6 +2555,8 @@ impl State {
         let sel = if reload { (self.sel.0.min(n), self.sel.1.min(n)) } else { (0, 0) };
         self.sel = sel;
         if !reload {
+            // Pasted into the document that was here before.
+            self.paste_queue.clear();
             self.force_ed = Some(0.0);
             self.force_pv = Some(0.0);
         }
@@ -2446,6 +2618,9 @@ impl State {
             if !matches!(m, Msg::Disk(..)) {
                 self.busy = false;
                 self.in_dialog = false;
+                if std::mem::take(&mut self.paste_asked) && !matches!(m, Msg::Saved(_, _, Ok(_))) {
+                    self.paste_queue.clear();
+                }
             }
             match m {
                 Msg::Cancelled => {
@@ -2496,6 +2671,7 @@ impl State {
                 Msg::Exported(path, Err(e)) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không xuất được {}: {e}", file_name(&path)))),
             }
         }
+        self.next_paste(ctx);
     }
 
     // ---------- ui ----------
@@ -2968,7 +3144,10 @@ impl State {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             // The controls after the query take 240 px: the field gets the rest, and on a very
             // narrow pane they wrap under it instead of being cut off at the right edge.
-            let w = (ui.available_width() - 244.0).clamp(100.0, 320.0);
+            let avail = ui.available_width();
+            // Tight: the count gives up some of its room first.
+            let count_w = (avail - 248.0).clamp(60.0, 96.0);
+            let w = (avail - 148.0 - count_w).clamp(100.0, 320.0);
             let enter = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let escape = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
             ui.horizontal_wrapped(|ui| {
@@ -3001,8 +3180,11 @@ impl State {
                 } else {
                     (tf(format!("{n} kết quả")).to_string(), p.fg2)
                 };
-                let (lr, _) = ui.allocate_exact_size(egui::vec2(96.0, 30.0), Sense::hover());
-                let shown = kit::elide(ui, &txt, lr.width() - 6.0, 11.5);
+                let (lr, _) = ui.allocate_exact_size(egui::vec2(count_w, 30.0), Sense::hover());
+                let shown = kit::elide(ui, &txt, lr.width() - 4.0, 11.5);
+                if shown != txt {
+                    ui.interact(lr, egui::Id::NULL.with("tb-md-find-n"), Sense::hover()).on_hover_text(&txt);
+                }
                 ui.painter().text(lr.left_center() + egui::vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), col);
                 if kit::icon_btn(ui, p, "chevron-up", t("Kết quả trước (Shift+Enter, Shift+F3)")).clicked() {
                     act = Some(Act::Prev);
@@ -3018,7 +3200,7 @@ impl State {
                 if kit::icon_btn_on(ui, p, "swap", t("Thay thế (Ctrl+H)"), self.find.replace).clicked() {
                     self.find.replace = !self.find.replace;
                 }
-                if text_toggle(ui, p, "✕", t("Đóng (Esc)"), false).clicked() {
+                if kit::icon_btn(ui, p, "x", t("Đóng (Esc)")).clicked() {
                     act = Some(Act::Close);
                 }
             });
@@ -3102,8 +3284,10 @@ impl State {
         ui.add_space(4.0);
         let mut g = self.goal;
         ui.horizontal(|ui| {
+            // Fields and buttons with their frames: a menu's own style takes them off.
+            ui.reset_style();
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.add_sized([100.0, 30.0], egui::DragValue::new(&mut g).range(0..=1_000_000).speed(10.0).suffix(t(" từ")));
+            ui.add_sized([88.0, 30.0], egui::DragValue::new(&mut g).range(0..=1_000_000).speed(10.0).suffix(t(" từ")));
             for n in [300u32, 500, 1000, 2000] {
                 if ui.add(egui::Button::new(n.to_string()).selected(g == n).min_size(egui::vec2(0.0, 30.0))).clicked() {
                     g = n;
@@ -3248,7 +3432,7 @@ impl State {
                 }
                 if wide_toc {
                     let tip = if self.heads.is_empty() { t("Chưa có tiêu đề nào để làm mục lục") } else { t("Mục lục") };
-                    if tool_btn(ui, p, "list", name(1), tip, false, self.show_toc).clicked() {
+                    if tool_btn(ui, p, "list", name(1), tip, false, self.show_toc && !self.heads.is_empty()).clicked() {
                         self.show_toc = !self.show_toc;
                         self.dirty_at = Some(now);
                     }
@@ -3286,12 +3470,19 @@ impl State {
 
                 // The rest sits at the right end (on the next row when even the icons do not fit).
                 let shown = |i: usize| if fits[i] { btn_width(ui, names[i]) } else { 30.0 };
-                let right = shown(7) + shown(2) + CARET_W + 30.0 + 12.0;
+                let rest = shown(2) + CARET_W + 30.0 + 6.0;
+                let left = ui.available_rect_before_wrap().width() - 1.0;
+                // Copy is in the Export menu too: its button goes first when the row is full.
+                let copy = left >= rest + 6.0 + shown(7) || left < rest;
+                let right = if copy { rest + 6.0 + shown(7) } else { rest };
+                if left < right {
+                    ui.end_row();
+                }
                 let spare = ui.available_rect_before_wrap().width() - right - 1.0;
                 if spare > 0.0 {
                     ui.add_space(spare);
                 }
-                if tool_btn(ui, p, "copy", name(7), t("Sao chép HTML (Ctrl+Shift+C)"), false, false).clicked() {
+                if copy && tool_btn(ui, p, "copy", name(7), t("Sao chép HTML (Ctrl+Shift+C)"), false, false).clicked() {
                     self.copy_html(ctx);
                 }
                 let ex = tool_btn(ui, p, "download", name(2), t("Xuất HTML, bản để in, hoặc lưu thành tệp khác"), true, false);
@@ -3299,11 +3490,14 @@ impl State {
                 egui::Popup::menu(&ex).show(|ui| {
                     ui.set_width(270.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    if menu_row(ui, p, "globe", None, t("Xuất HTML"), "").on_hover_text(t("Trang web một tệp, có nền sáng và tối")).clicked() {
+                    if menu_row(ui, p, "globe", None, t("Xuất HTML…"), "").on_hover_text(t("Trang web một tệp, có nền sáng và tối; ảnh trên máy và sơ đồ Mermaid nằm luôn trong tệp")).clicked() {
                         self.export_html(ctx, false);
                     }
                     if menu_row(ui, p, "file", None, t("Xuất HTML để in…"), "").on_hover_text(t("Nền trắng chữ đen, lề trang, hiện địa chỉ liên kết; mở bằng trình duyệt rồi in (Ctrl+P)")).clicked() {
                         self.export_html(ctx, true);
+                    }
+                    if menu_row(ui, p, "copy", None, t("Sao chép HTML"), "Ctrl+Shift+C").clicked() {
+                        self.copy_html(ctx);
                     }
                     ui.separator();
                     if menu_row(ui, p, "save", None, t("Lưu thành…"), "Ctrl+Shift+S").clicked() {
@@ -3326,9 +3520,13 @@ impl State {
                 // With names when the whole row has room for them, else signs with tooltips; the
                 // menus always say what they are.
                 let text_w = |ui: &egui::Ui, s: &str| btn_width(ui, s) - 22.0;
-                let (head, list, num, task, insert) = (t("Tiêu đề"), t("Danh sách"), t("1. Đánh số"), t("Việc"), t("Chèn"));
+                let (head, list, num, task, insert) = (t("Cấp tiêu đề"), t("Danh sách"), t("1. Đánh số"), t("Việc"), t("Chèn"));
                 let full = text_w(ui, head) + CARET_W + 5.0 * 30.0 + 13.0 + btn_width(ui, list) + text_w(ui, num) + btn_width(ui, task) + text_w(ui, insert) + CARET_W + 10.0 * 4.0;
                 let wide = ui.available_width() >= full + 1.0;
+                // Not even room for the signs: the three lists go into the Insert menu, rather than
+                // two buttons onto a row of their own.
+                let bare = text_w(ui, "H") + CARET_W + 8.0 * 30.0 + 13.0 + text_w(ui, insert) + CARET_W + 10.0 * 4.0;
+                let lists = ui.available_width() >= bare + 1.0;
                 let name = |s: &'static str, short: &'static str| if wide { s } else { short };
 
                 let hb = tool_btn(ui, p, "", name(head, "H"), t("Tiêu đề: chọn cấp 1–6 hoặc văn bản thường"), true, false);
@@ -3358,7 +3556,8 @@ impl State {
                     let strike = if matches!(f, Fmt::Strike) { Stroke::new(1.0, p.fg) } else { Stroke::NONE };
                     let fmt = egui::TextFormat { font_id: egui::FontId::new(14.0, family), color: p.fg, italics: matches!(f, Fmt::Italic), strikethrough: strike, ..Default::default() };
                     let g = ui.fonts_mut(|x| x.layout_job(egui::text::LayoutJob::single_section(letter.to_string(), fmt)));
-                    ui.painter().galley(r.rect.center() - g.size() / 2.0, g, p.fg);
+                    // Centred by the letter as drawn: the monospace row is taller than the others.
+                    ui.painter().galley(r.rect.center() - g.mesh_bounds.center().to_vec2(), g, p.fg);
                     if r.clicked() {
                         pick = Some(f);
                     }
@@ -3374,16 +3573,25 @@ impl State {
                 b(ui, "code", "", t("Mã (Ctrl+E): trong dòng hoặc khối"), Fmt::Code);
                 b(ui, "link", "", t("Liên kết (Ctrl+K)"), Fmt::Link);
                 kit::tb_sep(ui, p);
-                b(ui, "list", name(list, ""), t("Danh sách (Ctrl+Shift+8)"), Fmt::Line(LineKind::Bullet));
-                b(ui, "", name(num, "1."), t("Danh sách đánh số"), Fmt::Line(LineKind::Numbered));
-                b(ui, "check", name(task, ""), t("Danh sách việc (Ctrl+Shift+L)"), Fmt::Line(LineKind::Task));
+                if lists {
+                    b(ui, "list", name(list, ""), t("Danh sách (Ctrl+Shift+8)"), Fmt::Line(LineKind::Bullet));
+                    b(ui, "", name(num, "1."), t("Danh sách đánh số"), Fmt::Line(LineKind::Numbered));
+                    b(ui, "check", name(task, ""), t("Danh sách việc (Ctrl+Shift+L)"), Fmt::Line(LineKind::Task));
+                }
                 let ib = tool_btn(ui, p, "", insert, t("Chèn ảnh, bảng, trích dẫn, khối ghi chú, chú thích…"), true, false);
                 self.demo_open(ctx, "insert", &ib);
                 egui::Popup::menu(&ib).show(|ui| {
-                    ui.set_width(290.0);
+                    ui.set_width(330.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     if menu_row(ui, p, "image", None, t("Ảnh từ máy…"), "").on_hover_text(t("Cũng có thể dán ảnh chụp màn hình hoặc kéo thả tệp ảnh vào đây")).clicked() {
                         image = true;
+                    }
+                    if !lists {
+                        for (icon, label, key, k) in [("list", list, "Ctrl+Shift+8", LineKind::Bullet), ("hash", t("Danh sách đánh số"), "", LineKind::Numbered), ("check", t("Danh sách việc"), "Ctrl+Shift+L", LineKind::Task)] {
+                            if menu_row(ui, p, icon, None, label, key).clicked() {
+                                pick = Some(Fmt::Line(k));
+                            }
+                        }
                     }
                     let tidy = (t("Căn thẳng bảng dưới con trỏ"), "Ctrl+Shift+T");
                     for (icon, label, key, f) in [
@@ -3447,7 +3655,7 @@ impl State {
         let hv = &mut self.hl_ver;
         let gen = self.gen;
         let mut first = true;
-        let cache = &mut self.galley;
+        let cache = &mut self.job;
         let find = if self.find.open && !self.find.query.is_empty() { Some((self.find.query.clone(), self.find.case, self.sel)) } else { None };
         let (mark_bg, mark_cur) = if dark {
             (Color32::from_rgba_unmultiplied(0x4a, 0x90, 0xe2, 70), Color32::from_rgba_unmultiplied(0xf2, 0xb8, 0x2e, 120))
@@ -3463,9 +3671,9 @@ impl State {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (ver, s.len(), dark, fg.to_array(), wrap.to_bits(), &find).hash(&mut h);
             let key = h.finish();
-            if let Some((k, g)) = cache.as_ref() {
+            if let Some((k, j)) = cache.as_ref() {
                 if *k == key {
-                    return g.clone();
+                    return ui.fonts_mut(|f| f.layout_job(j.clone()));
                 }
             }
             let mut job = hl.get_versioned(ver, s, crate::syntax::Lang::Markdown, dark, fg, &font);
@@ -3476,9 +3684,8 @@ impl State {
                 let cur = m.iter().position(|r| r == sel);
                 mark_ranges(&mut job, &char_ranges_to_bytes(s, &m), cur, mark_bg, mark_cur);
             }
-            let g = ui.fonts_mut(|f| f.layout_job(job));
-            *cache = Some((key, g.clone()));
-            g
+            *cache = Some((key, job.clone()));
+            ui.fonts_mut(|f| f.layout_job(job))
         };
         let text = &mut self.text;
         let out = sa.show(ui, |ui| {
@@ -3604,7 +3811,8 @@ impl State {
                 };
                 let color = if on { p.accent } else { kit::mix(color, p.accent, hv * 0.5) };
                 let x = rect.left() + 8.0 + depth * 12.0;
-                let shown = kit::elide(ui, &h.title, rect.right() - x - 6.0, size);
+                // `elide` measures the regular weight; the top level is drawn a little wider.
+                let shown = kit::elide(ui, &h.title, (rect.right() - x - 6.0) * if depth == 0.0 { 0.94 } else { 1.0 }, size);
                 ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, shown, egui::FontId::new(size, family), color);
                 if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3661,7 +3869,7 @@ impl State {
         let mut left: Vec<(String, u8)> = vec![
             (words, 255),
             (tf(format!("{} ký tự", s.chars)).to_string(), 1),
-            (tf(format!("{} dòng", s.lines)).to_string(), 0),
+            (tf(format!("{} dòng chữ", s.lines)).to_string(), 0),
             (if s.minutes == 0 { t("Đọc: 0 phút").to_string() } else { tf(format!("Đọc ~{} phút", s.minutes)).to_string() }, 2),
         ];
         if self.view != View::Preview {
@@ -3739,8 +3947,7 @@ impl State {
                 };
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let del = ui.add(egui::Button::new(RichText::new(go_label).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0)));
-                        if del.clicked() {
+                        if kit::danger_btn(ui, p, "", go_label).clicked() {
                             go = true;
                         }
                         if can_save && kit::btn(ui, p, "save", t("Lưu trước")).clicked() {
@@ -3792,7 +3999,7 @@ fn btn_width(ui: &egui::Ui, label: &str) -> f32 {
 }
 
 /// Room the "opens a menu" arrow takes in a button.
-const CARET_W: f32 = 12.0;
+const CARET_W: f32 = 14.0;
 
 /// `kit::btn` with an optional arrow (`caret`: it opens a menu) and an accent look while `on`. `tip`
 /// is its tooltip, and its name for screen readers when it shows no label.
@@ -3825,7 +4032,7 @@ fn tool_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str, tip: &str, 
         x += tw;
     }
     if caret {
-        let c = egui::pos2(if iw + tw > 0.0 { x + 2.0 + 5.0 } else { r.right() - 11.0 }, r.center().y);
+        let c = egui::pos2(if iw + tw > 0.0 { x + 4.0 + 5.0 } else { r.right() - 11.0 }, r.center().y);
         crate::icons::paint(ui, egui::Rect::from_center_size(c, egui::Vec2::splat(11.0)), "chevron-down", 11.0, ic);
     }
     kit::focus_ring(ui, p, &resp, r, 7.0);
@@ -4352,6 +4559,10 @@ mod tests {
         assert_eq!(image_markdown(Path::new("/docs/notes/img/a.png"), Some(dir)), "![a](img/a.png)");
         assert_eq!(image_markdown(Path::new("/pics/my pic.jpg"), Some(dir)), "![my pic](</pics/my pic.jpg>)");
         assert_eq!(image_markdown(Path::new("/pics/[x].gif"), None), "![x](/pics/[x].gif)");
+        // A name with `#` or `%` still names the same file for the preview.
+        let odd = image_markdown(Path::new("/docs/notes/C# 50%20.png"), Some(dir));
+        assert_eq!(odd, "![C# 50%20](<C%23 50%2520.png>)");
+        assert!(crate::preview::link_file(Some(dir), "C%23 50%2520.png").is_some_and(|f| f.ends_with("C# 50%20.png")));
         assert!(is_image_path(Path::new("a.PNG")) && !is_image_path(Path::new("a.md")));
         assert!(is_markdown_path(Path::new("a.Markdown")) && !is_markdown_path(Path::new("a.png")));
         let e = insert_text("ab", (1, 1), "![x](y)");
@@ -4663,6 +4874,8 @@ mod tests {
         assert_eq!(e.text, "một\n\n> [!NOTE]\n> hai\n>\n> ba\n\nbốn");
         let e = insert_code_block("a", (1, 1));
         assert_eq!((e.text.as_str(), sel_text(&e).as_str()), ("a\n\n```\ncode\n```\n", "code"));
+        let e = insert_code_block("```\nx\n```", (0, 9));
+        assert_eq!(e.text, "````\n```\nx\n```\n````\n");
         let e = insert_footnote("Chữ đây.\n", (3, 3), "ghi");
         assert_eq!(e.text, "Chữ[^1] đây.\n\n[^1]: ghi\n");
         assert_eq!(sel_text(&e), "ghi");
@@ -4691,6 +4904,85 @@ mod tests {
         assert_eq!((h.matches("<blockquote").count(), h.matches("</blockquote>").count()), (2, 2));
         assert!(html_body("==sớm== `==x==`\n").contains("<mark>sớm</mark> <code>==x==</code>"));
         assert!(html_body("```\n==x==\n```\n").contains("==x=="));
+    }
+
+    #[test]
+    fn code_marks_are_longer_than_the_ticks_inside() {
+        // Inline: on, and off again with the text still selected.
+        let e = toggle_code("x a`b y", (2, 5));
+        assert_eq!((e.text.as_str(), sel_text(&e).as_str()), ("x ``a`b`` y", "a`b"));
+        assert_eq!(toggle_code(&e.text, e.sel).text, "x a`b y");
+        let e = toggle_code("`a` và `b`", (0, 10));
+        assert_eq!((e.text.as_str(), sel_text(&e).as_str()), ("`` `a` và `b` ``", "`a` và `b`"));
+        assert_eq!(toggle_code(&e.text, e.sel).text, "`a` và `b`");
+        let n = e.text.chars().count();
+        assert_eq!(toggle_code(&e.text, (0, n)).text, "`a` và `b`");
+        // One code span selected with its marks is still taken apart.
+        assert_eq!(toggle_code("`ab`", (0, 4)).text, "ab");
+        // A block around text with a fence in it.
+        let e = toggle_code("```\nx\n```", (0, 9));
+        assert_eq!((e.text.as_str(), sel_text(&e).as_str()), ("````\n```\nx\n```\n````", "```\nx\n```"));
+    }
+
+    #[test]
+    fn print_opens_what_folds() {
+        let s = "> [!faq]- Sao?\n> Vì thế.\n\n<details><summary>S</summary>\n\nẩn\n\n</details>\n\n`<details>`\n";
+        let p = html_page(s, "x", true);
+        assert_eq!((p.matches("<details").count(), p.matches(" open").count()), (2, 2), "{p}");
+        assert!(p.contains("<details class=\"markdown-alert markdown-alert-faq\" open>") && p.contains("<details open><summary>S"), "{p}");
+        assert!(p.contains("<code>&lt;details&gt;</code>"));
+        // A tag in the middle of a line too, and a callout in a list.
+        assert!(html_page("Xem <details><summary>S</summary>ẩn</details>\n", "x", true).contains("<details open><summary>"));
+        assert!(html_page("- > [!tip]- A\n  > x\n", "x", true).contains("markdown-alert-tip\" open>"));
+        // On screen they stay folded.
+        assert!(!html_page(s, "x", false).contains(" open"));
+        assert_eq!(open_details("<DETAILS class=a>ẩ<detailsx>"), "<DETAILS open class=a>ẩ<detailsx>");
+    }
+
+    #[test]
+    fn pictures_pasted_while_busy_wait_their_turn() {
+        let dir = temp_dir("queue");
+        let ctx = egui::Context::default();
+        let img = || Arc::new(egui::ColorImage::filled([2, 1], Color32::RED));
+        let mut st = State::from_saved(Saved { path: Some(dir.join("C# notes.md")), ..Default::default() }, dir.join("draft.json"));
+        st.store_ok = false;
+        st.busy = true;
+        st.paste_image(&ctx, img());
+        st.paste_image(&ctx, img());
+        assert_eq!((st.paste_queue.len(), st.text.as_str()), (2, ""));
+        // The running job ends; each picture then follows the one before.
+        st.tx.send(Msg::Cancelled).unwrap();
+        for _ in 0..500 {
+            st.poll(&ctx, 0.0);
+            if st.text.matches("![").count() == 2 && !st.busy {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(st.paste_queue.is_empty());
+        assert!(st.text.contains("](images/C%23-notes-1.png)") && st.text.contains("](images/C%23-notes-2.png)"), "{}", st.text);
+        // A save dialog opened for a picture and cancelled drops it.
+        st.paste_queue.push_back(img());
+        (st.busy, st.paste_asked) = (true, true);
+        st.tx.send(Msg::Cancelled).unwrap();
+        st.poll(&ctx, 0.0);
+        assert!(st.paste_queue.is_empty() && !st.busy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_carries_its_images_and_diagrams() {
+        let dir = temp_dir("embed");
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        std::fs::write(dir.join("images").join("a.png"), b"hi").unwrap();
+        let body = |s: &str| html_body_with(s, false, |evs| embed_events(evs, Some(&dir), |c| c.contains("graph").then(|| ("data:x".to_string(), 80))));
+        assert_eq!(body("![A](images/a.png)"), "<p><img src=\"data:image/png;base64,aGk=\" alt=\"A\" /></p>\n");
+        // Missing files and web images stay as written.
+        assert!(body("![A](images/b.png)").contains("src=\"images/b.png\""));
+        assert!(body("![A](https://x.io/a.png)").contains("src=\"https://x.io/a.png\""));
+        assert_eq!(body("```mermaid\ngraph LR\n```"), "<p class=\"diagram\"><img src=\"data:x\" width=\"80\" alt=\"Mermaid\"></p>\n");
+        assert_eq!(body("```mermaid\noops\n```"), html_body("```mermaid\noops\n```"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

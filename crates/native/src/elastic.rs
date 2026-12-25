@@ -272,6 +272,26 @@ pub struct EsView {
     /// Discover's live tail: the interval (0 off, for this session only) and the last search sent.
     s_auto: u64,
     s_auto_last: std::time::Instant,
+    /// The index, query and size boxes as they were at the last search asked for: paging, sorting,
+    /// F5 and the live tail repeat that one, not what is being typed since.
+    s_asked: Option<Asked>,
+    /// The time field of a saved search just opened, with its index: set once the mapping is in.
+    s_time_open: Option<(String, TimeSel)>,
+    /// The field paths and the top-level keys of `s_docs`, collected once per answer.
+    s_paths: Vec<String>,
+    s_keys: Vec<String>,
+    /// The last index action (its group) a part of which had a problem.
+    op_bad: u64,
+    /// The saved parts that could not be read yet, and the last try.
+    unread: Unread,
+    unread_at: std::time::Instant,
+}
+
+/// What a search was asked with: the text of the index, query and size boxes.
+struct Asked {
+    index: String,
+    query: String,
+    size: String,
 }
 
 /// A JSON modal for a value, shown as a tree (two levels open) when it has members.
@@ -946,21 +966,49 @@ struct HistItem {
 }
 
 /// Whether a JSON text has a key that names a secret (password, api_key, refresh_token…). Read
-/// back from each `:`, so that a body that is not valid JSON is looked at too.
+/// back from each `:`, so that a body that is not valid JSON is looked at too. Bodies are sent as
+/// JSON5: a key may be in single quotes or in none.
 fn has_secret_key(text: &str) -> bool {
     text.match_indices(':').any(|(i, _)| {
-        let Some(head) = text[..i].trim_end().strip_suffix('"') else { return false };
-        let key = head.rsplit('"').next().unwrap_or("");
+        let head = text[..i].trim_end();
+        let key = match head.chars().last() {
+            Some(q @ ('"' | '\'')) => head[..head.len() - 1].rsplit(q).next().unwrap_or(""),
+            _ => bare_key(head),
+        };
         let key: String = key.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
         // The end of the key for "token": `tokenizer` and `max_token_length` are not secrets.
         ["password", "passwd", "passphrase", "secret", "apikey", "accesskey", "privatekey", "credential"].iter().any(|k| key.contains(k)) || key.ends_with("token") || key == "pwd" || key == "authorization"
     })
 }
 
-/// Whether a console request may carry a secret in its body: that body is never written to disk.
+/// The unquoted key a text ends with, empty when that word is not where a key can start (the
+/// `password` of `"q": "password: x"` is text).
+fn bare_key(head: &str) -> &str {
+    let before = head.trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+    let at = before.trim_end();
+    let gap = &before[at.len()..];
+    let starts = match at.chars().last() {
+        None | Some('{' | ',' | '#') => true,
+        // After a comment, or (the comma forgotten) after a value.
+        Some('/') => !gap.is_empty() || at.lines().last().is_some_and(|l| l.trim() == "//"),
+        Some('"' | '\'' | '}' | ']') => !gap.is_empty(),
+        _ => gap.contains('\n'),
+    };
+    if starts { &head[before.len()..] } else { "" }
+}
+
+/// Where the path of a request line ends and something else typed on that line starts (a body put
+/// there by mistake): the first space or `{`, else the whole length.
+fn path_end(path: &str) -> usize {
+    path.find(|c: char| c.is_whitespace() || c == '{').unwrap_or(path.len())
+}
+
+/// Whether a console request may carry a secret in its body (or in what follows the path on the
+/// request line): that part is never written to disk.
 fn secret_request(path: &str, body: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    p.split('?').next().unwrap_or("").split('/').any(|s| s == "_security" || s == "_secret") || has_secret_key(body)
+    let (head, tail) = path.split_at(path_end(path));
+    let p = head.to_ascii_lowercase();
+    p.split('?').next().unwrap_or("").split('/').any(|s| s == "_security" || s == "_secret") || has_secret_key(&format!("{tail}\n{body}"))
 }
 
 /// The console text as it is saved: without the bodies that may carry a secret (a comment says
@@ -972,19 +1020,25 @@ fn console_redact(text: &str) -> String {
     let head = reqs.first().map_or(lines.len(), |r| r.first);
     let mut hide: Vec<bool> = lines.iter().enumerate().map(|(i, l)| (i < head || l.trim().starts_with('#') || l.trim().starts_with("//")) && has_secret_key(l)).collect();
     let mut noted: std::collections::HashSet<usize> = Default::default();
-    for r in reqs.iter().filter(|r| r.last > r.first) {
-        if secret_request(&r.path, &lines[r.first..=r.last].join("\n")) {
+    // Request lines with more than a path on them, cut after it.
+    let mut cut: std::collections::HashMap<usize, String> = Default::default();
+    for r in &reqs {
+        let end = path_end(&r.path);
+        if (r.last > r.first || end < r.path.len()) && secret_request(&r.path, &lines[r.first + 1..=r.last].join("\n")) {
             hide[r.first + 1..=r.last].fill(true);
             noted.insert(r.first);
+            if end < r.path.len() {
+                cut.insert(r.first, format!("{} {}", r.method, &r.path[..end]));
+            }
         }
     }
-    if !hide.contains(&true) {
+    if noted.is_empty() && !hide.contains(&true) {
         return text.to_string();
     }
     let mut out: Vec<&str> = vec![];
     for (i, l) in lines.iter().enumerate() {
         if !hide[i] {
-            out.push(l);
+            out.push(cut.get(&i).map_or(*l, String::as_str));
         }
         if noted.contains(&i) {
             out.push(crate::i18n::t("# Body không được lưu vì có thể chứa mật khẩu hoặc khoá."));
@@ -1002,7 +1056,14 @@ fn hist_parse(v: &Value) -> Vec<HistItem> {
 }
 
 fn hist_json(hist: &[HistItem]) -> Value {
-    Value::Array(hist.iter().map(|h| json!({ "method": h.method, "path": h.path, "body": if secret_request(&h.path, &h.body) { "" } else { h.body.as_str() }, "at": h.at })).collect())
+    Value::Array(
+        hist.iter()
+            .map(|h| {
+                let (path, body) = if secret_request(&h.path, &h.body) { (&h.path[..path_end(&h.path)], "") } else { (h.path.as_str(), h.body.as_str()) };
+                json!({ "method": h.method, "path": path, "body": body, "at": h.at })
+            })
+            .collect(),
+    )
 }
 
 /// Most requests kept per connection.
@@ -1033,20 +1094,79 @@ fn hist_age(at: i64, now: i64) -> String {
     }
 }
 
-/// The saved console text of a connection, and its history: from the history file, else (older
-/// versions kept it there) from the console file.
-fn console_load(conn: &str) -> (Option<String>, Vec<HistItem>, bool) {
-    let read = |p: std::path::PathBuf| -> Value { std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) };
-    let c = read(console_path());
-    let h = read(history_path());
-    let text = c[conn]["text"].as_str().map(str::to_string);
-    match h.get(conn) {
-        Some(list) => (text, hist_parse(list), false),
-        None => {
-            let old = hist_parse(&c[conn]["history"]);
+/// One connection's entry of a per-connection file's text; null when there is none (or the file
+/// is damaged: it is kept aside before the next write).
+fn conn_entry(text: Option<&str>, conn: &str) -> Value {
+    text.and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|v| v.get(conn).cloned()).unwrap_or(Value::Null)
+}
+
+/// Reads one connection's entry. A file that is there but cannot be read now (locked by a virus
+/// scan or a sync) is an error, not "nothing saved": saving over it would lose what it holds.
+fn conn_read(path: std::path::PathBuf, conn: &str) -> Result<Value, String> {
+    let text = conn_existing(std::fs::read_to_string(&path), &path)?;
+    Ok(conn_entry(text.as_deref(), conn))
+}
+
+/// The console's saved state: its text, its history, and whether that history still has to move
+/// from the console file (older versions kept it there) to its own.
+#[derive(Debug, PartialEq)]
+struct ConsoleSaved {
+    text: Result<Option<String>, String>,
+    hist: Result<Vec<HistItem>, String>,
+    migrated: bool,
+}
+
+fn console_load(conn: &str) -> ConsoleSaved {
+    console_saved(conn_read(console_path(), conn), conn_read(history_path(), conn))
+}
+
+/// `console_load` from the entries of the console file and of the history file.
+fn console_saved(console: Result<Value, String>, history: Result<Value, String>) -> ConsoleSaved {
+    let old = console.as_ref().map(|c| hist_parse(&c["history"])).unwrap_or_default();
+    let text = match (&console, &history) {
+        (Err(e), _) => Err(e.clone()),
+        // Saving the text would drop the old history beside it before it could move.
+        (Ok(_), Err(e)) if !old.is_empty() => Err(e.clone()),
+        (Ok(c), _) => Ok(c["text"].as_str().map(str::to_string)),
+    };
+    let (hist, migrated) = match (history, console) {
+        (Err(e), _) => (Err(e), false),
+        (Ok(Value::Null), Err(e)) => (Err(e), false),
+        (Ok(Value::Null), Ok(_)) => {
             let migrated = !old.is_empty();
-            (text, old, migrated)
+            (Ok(old), migrated)
         }
+        (Ok(h), _) => (Ok(hist_parse(&h)), false),
+    };
+    ConsoleSaved { text, hist, migrated }
+}
+
+/// The console text once the saved one could be read after all: the saved one while nothing was
+/// typed, else both. The saved one goes last, so the cursor stays where it is.
+fn console_merge(now: &str, saved: &str, default: &str) -> String {
+    let (n, s) = (now.trim(), saved.trim());
+    if n.is_empty() || n == default.trim() || s.contains(n) {
+        saved.to_string()
+    } else if n.contains(s) {
+        now.to_string()
+    } else {
+        format!("{}\n\n{saved}", now.trim_end())
+    }
+}
+
+/// Why each saved part of the view could not be read when it opened. Such a part is not written
+/// until a read worked and its content was merged in (see `retry_load`).
+#[derive(Default)]
+struct Unread {
+    text: Option<String>,
+    hist: Option<String>,
+    saved: Option<String>,
+    prefs: Option<String>,
+}
+
+impl Unread {
+    fn first(&self) -> Option<&String> {
+        self.text.as_ref().or(self.hist.as_ref()).or(self.saved.as_ref()).or(self.prefs.as_ref())
     }
 }
 
@@ -1084,6 +1204,16 @@ fn console_save(conn: &str, text: &str) {
 
 fn history_save(conn: &str, hist: &[HistItem]) {
     conn_save(history_path(), conn, hist_json(hist));
+}
+
+/// A history just read, without the passwords files of older versions may hold; written again when
+/// that changed it or when it still has to move to its own file.
+fn hist_adopt(conn: &str, hist: Vec<HistItem>, migrated: bool) -> Vec<HistItem> {
+    let clean = hist_parse(&hist_json(&hist));
+    if migrated || clean != hist {
+        history_save(conn, &clean);
+    }
+    clean
 }
 
 // ---------- console snippets ----------
@@ -2587,6 +2717,12 @@ fn doc_paths(docs: &[Value]) -> Vec<String> {
     out
 }
 
+/// The top-level keys of some documents, sorted.
+fn doc_keys(docs: &[Value]) -> Vec<String> {
+    let keys: BTreeSet<&String> = docs.iter().filter_map(Value::as_object).flat_map(|o| o.keys()).collect();
+    keys.into_iter().cloned().collect()
+}
+
 /// The columns of an export: `_id`, then the chosen ones (the time field first), or every field.
 fn export_columns(docs: &[Value], time: Option<&str>, cols: &[String]) -> Vec<String> {
     let mut out = vec!["_id".to_string()];
@@ -2724,6 +2860,8 @@ fn qb_value(s: &str, ty: &str) -> Result<Value, String> {
             .parse::<i64>()
             .ok()
             .map(Value::from)
+            // The upper half of unsigned_long: as a float it would be rounded to another number.
+            .or_else(|| s.parse::<u64>().ok().map(Value::from))
             .or_else(|| s.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map(Value::Number))
             .ok_or_else(|| crate::i18n::tf(format!("\"{s}\" không phải số"))),
         "b" => match s.to_ascii_lowercase().as_str() {
@@ -2821,6 +2959,35 @@ fn qb_query(rows: &[QbRow], any: bool, fields: &[MapField]) -> Result<Value, Str
 
 // ---------- saved searches ----------
 
+/// The time field a saved search was made with.
+#[derive(Clone, Debug, PartialEq)]
+enum TimeSel {
+    /// Not known (saved by an older version, or an index without dates): the usual choice.
+    Auto,
+    /// "(không theo thời gian)" was chosen.
+    Untimed,
+    Field(String),
+}
+
+/// The time field of a saved search in the index's fields; the usual choice when it is gone.
+fn time_field(fields: &[MapField], want: &TimeSel) -> Option<String> {
+    match want {
+        TimeSel::Untimed => None,
+        TimeSel::Field(f) if fields.iter().any(|x| x.path == *f && !x.multi && matches!(x.ty.as_str(), "date" | "date_nanos")) => Some(f.clone()),
+        _ => pick_time_field(fields),
+    }
+}
+
+/// The time field to save with a search: `now`, chosen among `fields` (nothing to tell when they
+/// have no date).
+fn time_sel(fields: &[MapField], now: Option<&str>) -> TimeSel {
+    match now {
+        Some(f) => TimeSel::Field(f.to_string()),
+        None if pick_time_field(fields).is_some() => TimeSel::Untimed,
+        None => TimeSel::Auto,
+    }
+}
+
 /// A Discover search kept by name, per connection.
 #[derive(Clone, Debug, PartialEq)]
 struct SavedSearch {
@@ -2832,6 +2999,8 @@ struct SavedSearch {
     cols: Vec<String>,
     /// A span picked on the histogram, instead of `since`.
     span: Option<(i64, i64)>,
+    /// The time field both apply to.
+    time: TimeSel,
     /// The query builder's rows (only those with a field) and its AND / OR choice.
     qb: Vec<QbRow>,
     qb_any: bool,
@@ -2872,6 +3041,11 @@ fn saved_parse(v: &Value) -> Vec<SavedSearch> {
             since: s(x, "since"),
             // [from, to] in epoch milliseconds; to is null for a span without an end.
             span: x["span"][0].as_i64().map(|a| (a, x["span"][1].as_i64().unwrap_or(OPEN))).filter(|s| s.1 > s.0),
+            time: match x.get("time") {
+                Some(Value::Null) => TimeSel::Untimed,
+                Some(Value::String(f)) if !f.is_empty() => TimeSel::Field(f.clone()),
+                _ => TimeSel::Auto,
+            },
             cols: x["cols"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
             qb: qb_rows_parse(&x["qb"]),
             qb_any: x["qb_any"].as_bool().unwrap_or(false),
@@ -2887,6 +3061,11 @@ fn saved_json(list: &[SavedSearch]) -> Value {
                 let mut v = json!({ "name": x.name, "index": x.index, "query": x.query, "since": x.since, "cols": x.cols });
                 if let Some((a, b)) = x.span {
                     v["span"] = json!([a, Some(b).filter(|b| *b != OPEN)]);
+                }
+                match &x.time {
+                    TimeSel::Auto => {}
+                    TimeSel::Untimed => v["time"] = Value::Null,
+                    TimeSel::Field(f) => v["time"] = json!(f),
                 }
                 if !x.qb.is_empty() {
                     v["qb"] = qb_rows_json(&x.qb);
@@ -2913,9 +3092,8 @@ fn range_index(since: &str) -> usize {
     RANGES.iter().position(|r| r.1 == since).unwrap_or(0)
 }
 
-fn saved_load(conn: &str) -> Vec<SavedSearch> {
-    let v: Value = std::fs::read_to_string(saved_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-    saved_parse(&v[conn])
+fn saved_load(conn: &str) -> Result<Vec<SavedSearch>, String> {
+    conn_read(saved_path(), conn).map(|v| saved_parse(&v))
 }
 
 /// Replaces one connection's entry of a per-connection file, atomically (never in screenshot runs).
@@ -2975,9 +3153,14 @@ fn prefs_json(p: &EsPrefs) -> Value {
     json!({ "auto_secs": p.auto_secs, "hist": p.hist })
 }
 
-fn prefs_load(conn: &str) -> EsPrefs {
-    let v: Value = std::fs::read_to_string(prefs_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
-    prefs_parse(&v[conn])
+fn prefs_load(conn: &str) -> Result<EsPrefs, String> {
+    conn_read(prefs_path(), conn).map(|v| prefs_parse(&v))
+}
+
+/// The preferences once the saved ones could be read after all: what was changed meanwhile stays.
+fn prefs_merge(now: &EsPrefs, saved: &EsPrefs) -> EsPrefs {
+    let d = EsPrefs::default();
+    EsPrefs { auto_secs: if now.auto_secs == d.auto_secs { saved.auto_secs } else { now.auto_secs }, hist: if now.hist == d.hist { saved.hist } else { now.hist } }
 }
 
 // ---------- hits over time ----------
@@ -3393,24 +3576,28 @@ fn values_menu(ui: &mut egui::Ui, p: &Palette, docs: &[Value], name: &str, filte
 }
 
 impl Drop for EsView {
-    /// A console edit not saved yet (the tab closed within the save delay) is kept.
+    /// A console edit not saved yet (the tab closed within the save delay, or the saved text could
+    /// not be read so far) is kept.
     fn drop(&mut self) {
-        if self.r_dirty.take().is_some() {
-            console_save(&self.conn, &self.r_text);
+        if self.r_dirty.take().is_some() || (self.unread.text.is_some() && self.r_text != console_default()) {
+            self.text_save();
         }
     }
 }
 
 impl EsView {
     pub fn new(ctx: &egui::Context, conn: &str) -> Self {
-        let (r_text, r_hist, migrated) = console_load(conn);
+        let mut unread = Unread::default();
+        let ConsoleSaved { text, hist, migrated } = console_load(conn);
+        let r_hist = hist.map(|h| hist_adopt(conn, h, migrated)).unwrap_or_else(|e| {
+            unread.hist = Some(e);
+            vec![]
+        });
+        let r_text = text.unwrap_or_else(|e| {
+            unread.text = Some(e);
+            None
+        });
         // Files of older versions may hold passwords: written again without them.
-        let clean = hist_parse(&hist_json(&r_hist));
-        if migrated || clean != r_hist {
-            // History kept in the console file by older versions moves to its own file.
-            history_save(conn, &clean);
-        }
-        let r_hist = clean;
         let r_text = r_text.map(|t| {
             let clean = console_redact(&t);
             if clean != t {
@@ -3418,7 +3605,17 @@ impl EsView {
             }
             clean
         });
-        let prefs = prefs_load(conn);
+        let prefs = prefs_load(conn).unwrap_or_else(|e| {
+            unread.prefs = Some(e);
+            EsPrefs::default()
+        });
+        let s_saved = saved_load(conn).unwrap_or_else(|e| {
+            unread.saved = Some(e);
+            vec![]
+        });
+        if let Some(e) = unread.first() {
+            kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không đọc được: {e}")));
+        }
         let mut v = Self {
             conn: conn.to_string(),
             view: View::Cluster,
@@ -3530,7 +3727,7 @@ impl EsView {
             s_qb_open: false,
             s_qb_rows: vec![QbRow::default()],
             s_qb_any: false,
-            s_saved: saved_load(conn),
+            s_saved,
             s_save_name: String::new(),
             s_saved_del: None,
             auto_secs: prefs.auto_secs,
@@ -3543,9 +3740,89 @@ impl EsView {
             cmp_req: None,
             s_auto: 0,
             s_auto_last: std::time::Instant::now(),
+            s_asked: None,
+            s_time_open: None,
+            s_paths: vec![],
+            s_keys: vec![],
+            op_bad: 0,
+            unread,
+            unread_at: std::time::Instant::now(),
         };
         v.reload(ctx);
         v
+    }
+
+    /// Reads again the saved parts that could not be read so far, and merges what was made in the
+    /// view meanwhile into them.
+    fn retry_load(&mut self) {
+        self.unread_at = std::time::Instant::now();
+        if self.unread.text.is_some() || self.unread.hist.is_some() {
+            let ConsoleSaved { text, hist, migrated } = console_load(&self.conn);
+            if let (true, Ok(old)) = (self.unread.hist.is_some(), hist) {
+                self.unread.hist = None;
+                let mine = std::mem::replace(&mut self.r_hist, hist_adopt(&self.conn, old, migrated));
+                if !mine.is_empty() {
+                    for h in &mine {
+                        hist_push(&mut self.r_hist, &h.method, &h.path, &h.body, h.at);
+                    }
+                    history_save(&self.conn, &self.r_hist);
+                }
+            }
+            if let (true, Ok(old)) = (self.unread.text.is_some(), text) {
+                self.unread.text = None;
+                if let Some(old) = old {
+                    self.r_text = console_merge(&self.r_text, &console_redact(&old), &console_default());
+                    if self.r_text != old {
+                        self.r_dirty = Some(std::time::Instant::now());
+                    }
+                } else if self.r_text != console_default() {
+                    self.r_dirty = Some(std::time::Instant::now());
+                }
+            }
+        }
+        if self.unread.saved.is_some() {
+            if let Ok(old) = saved_load(&self.conn) {
+                self.unread.saved = None;
+                let mine = std::mem::replace(&mut self.s_saved, old);
+                if !mine.is_empty() {
+                    for s in mine {
+                        saved_upsert(&mut self.s_saved, s);
+                    }
+                    let _ = saved_save(&self.conn, &self.s_saved);
+                }
+            }
+        }
+        if self.unread.prefs.is_some() {
+            if let Ok(old) = prefs_load(&self.conn) {
+                self.unread.prefs = None;
+                let p = prefs_merge(&EsPrefs { auto_secs: self.auto_secs, hist: self.s_hist_on }, &old);
+                (self.auto_secs, self.s_hist_on) = (p.auto_secs, p.hist);
+                if p != old {
+                    let _ = conn_write(prefs_path(), &self.conn, prefs_json(&p));
+                }
+            }
+        }
+    }
+
+    /// Saves the console text, unless the saved one cannot be read (it would be lost).
+    fn text_save(&mut self) {
+        if self.unread.text.is_some() {
+            self.retry_load();
+        }
+        if self.unread.text.is_none() {
+            console_save(&self.conn, &self.r_text);
+        }
+        self.r_dirty = None;
+    }
+
+    /// Saves the console's history, under the same rule.
+    fn hist_save(&mut self) {
+        if self.unread.hist.is_some() {
+            self.retry_load();
+        }
+        if self.unread.hist.is_none() {
+            history_save(&self.conn, &self.r_hist);
+        }
     }
 
     /// Test switch: start on a view (cluster, nodes, indices, search, rest, a section of manage) or
@@ -3713,6 +3990,8 @@ impl EsView {
                 Ok(v) => {
                     self.s_docs_index = self.s_sent.clone();
                     self.s_docs = hits_docs(&v["results"][0]);
+                    self.s_paths = doc_paths(&self.s_docs);
+                    self.s_keys = doc_keys(&self.s_docs);
                     // The same page again (F5, a document saved): the open document stays open.
                     if let Some(id) = open {
                         self.s_doc = self.s_docs.iter().position(|d| val_text(&d["_id"]) == id);
@@ -3730,6 +4009,8 @@ impl EsView {
                 }
                 Err(e) => {
                     self.s_docs.clear();
+                    self.s_paths.clear();
+                    self.s_keys.clear();
                     self.s_aggs = None;
                     self.s_res = None;
                     self.s_err = Some(e);
@@ -3852,11 +4133,13 @@ impl EsView {
                     let problem = if step.show { None } else { op_problem(&raw(&v)) };
                     if let Some(why) = &problem {
                         kit::toast(ctx, kit::Kind::Error, format!("{label}: {why}"));
+                        self.op_bad = step.group;
                     }
                     if step.show {
                         self.show_modal(json_modal(label, &raw(&v)));
                     } else if !more {
-                        if problem.is_none() {
+                        // Not when an earlier part of it had a problem.
+                        if self.op_bad != step.group {
                             kit::toast(ctx, kit::Kind::Ok, format!("{label}: OK"));
                         }
                         self.mg_loaded = None;
@@ -3956,9 +4239,8 @@ impl EsView {
         for c in &reqs {
             hist_push(&mut self.r_hist, &c.method, &c.path, &c.body, now);
         }
-        history_save(&self.conn, &self.r_hist);
-        console_save(&self.conn, &self.r_text);
-        self.r_dirty = None;
+        self.hist_save();
+        self.text_save();
         self.r_runs.clear();
         self.r_show = 0;
         self.r_queue = reqs.into();
@@ -3982,12 +4264,15 @@ impl EsView {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) -> Option<EsAct> {
         self.poll(ctx);
+        // Saved data that could not be read at first: tried again while the view is in use.
+        if self.unread.first().is_some() && self.unread_at.elapsed().as_secs() >= 2 {
+            self.retry_load();
+        }
         // The console text is saved a moment after the last change, whichever view is shown
         // (Discover's "open in console" edits it from another view).
         if let Some(t) = self.r_dirty {
             if t.elapsed().as_secs_f32() > 1.5 {
-                console_save(&self.conn, &self.r_text);
-                self.r_dirty = None;
+                self.text_save();
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(1600));
             }
@@ -4011,7 +4296,8 @@ impl EsView {
         // Discover's live tail: the first page searched again on its interval. Paused on a later
         // page, with a document open or a dialog shown (the rows would move under the reader),
         // and while minimised; nothing is scheduled while paused, so it costs no idle frames.
-        if self.view == View::Search && self.s_auto > 0 && !minimised && self.s_res.is_some() {
+        // A failed round (a network error) does not end it: the next one is sent all the same.
+        if self.view == View::Search && self.s_auto > 0 && !minimised && self.s_asked.is_some() {
             let paused = self.s_from > 0 || self.s_doc.is_some() || self.modal.is_some();
             if !paused {
                 let busy = self.s_req.is_some() || self.s_fields_req.is_some() || self.s_hist_req.is_some();
@@ -4959,7 +5245,7 @@ impl EsView {
     fn search_send(&mut self, ctx: &egui::Context) {
         // Any search restarts the live tail's interval.
         self.s_auto_last = std::time::Instant::now();
-        let idx = index_target(&self.s_index);
+        let idx = index_target(self.asked().0);
         // The index's fields first: they give the time field, the sort and the field list.
         if self.s_fields_stale || self.s_fields_for.as_deref() != Some(idx.as_str()) {
             if self.s_fields_req.as_ref().is_none_or(|(i, _)| *i != idx) {
@@ -4967,18 +5253,42 @@ impl EsView {
                 self.s_fields_req = Some((idx.clone(), es(ctx, &self.conn, "GET", &path, None)));
             }
             self.s_after_map = true;
+            // The answer of an older search would be shown as this one's until the fields are in.
+            self.s_req = None;
             return;
+        }
+        // A saved search opened: the time field it was saved with, else the usual one.
+        if let Some((_, want)) = self.s_time_open.take().filter(|(i, _)| *i == idx) {
+            let time = time_field(&self.s_fields, &want);
+            if let TimeSel::Field(f) = &want {
+                if time.as_ref() != Some(f) {
+                    kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("Trường thời gian đã lưu {f} không còn trong index này")));
+                }
+            }
+            if time != self.s_time {
+                self.s_sort = time.clone().map(|t| (t, true));
+                self.s_time = time;
+            }
         }
         match self.search_request() {
             Ok((idx, body)) => {
                 self.s_req = Some(es(ctx, &self.conn, "POST", &format!("/{idx}/_search"), Some(&body.to_string())));
-                self.s_sent = self.s_index.trim().to_string();
+                self.s_sent = self.asked().0.trim().to_string();
                 if std::mem::take(&mut self.s_hist_want) {
                     self.hist_fetch(ctx, &idx, &body);
                 }
             }
-            Err(e) => self.s_err = Some(e),
+            // A search still on its way was for another query: its answer is not this one's.
+            Err(e) => {
+                self.s_err = Some(e);
+                (self.s_req, self.s_hist_req, self.s_hist_want) = (None, None, false);
+            }
         }
+    }
+
+    /// The index, query and size of the last search asked for; before any, the boxes.
+    fn asked(&self) -> (&str, &str, &str) {
+        self.s_asked.as_ref().map_or((&self.s_index, &self.s_query, &self.s_size), |a| (&a.index, &a.query, &a.size))
     }
 
     /// The page shown, searched again (F5, after a change): the open document stays open.
@@ -4989,7 +5299,8 @@ impl EsView {
 
     /// The hits one page steps by: the size a JSON body asks for, else the size box.
     fn page_step(&self) -> u64 {
-        own_size(&self.s_query).unwrap_or_else(|| self.s_size.trim().parse().unwrap_or(50)).max(1)
+        let (_, query, size) = self.asked();
+        own_size(query).unwrap_or_else(|| size.trim().parse().unwrap_or(50)).max(1)
     }
 
     /// The date math of the chosen range; empty for all time and for an exact span.
@@ -5000,14 +5311,15 @@ impl EsView {
     /// The index and the `_search` body of the page shown (time range, sort, page), as
     /// `search` sends it; also what Discover copies as cURL or opens in the console.
     fn search_request(&self) -> Result<(String, Value), String> {
-        let idx = index_target(&self.s_index);
-        let size = page_size(self.s_from, self.s_size.trim().parse().unwrap_or(50));
+        let (index, query, size) = self.asked();
+        let idx = index_target(index);
+        let size = page_size(self.s_from, size.trim().parse().unwrap_or(50));
         let since = Some(self.since()).filter(|s| !s.is_empty());
         let sort = self.s_sort.as_ref().map(|(f, d)| {
             let (f, ty) = sort_field(&self.s_fields, f);
             (f, *d, ty)
         });
-        search_body(&self.s_query, self.s_time.as_deref(), since, sort.as_ref().map(|(f, d, t)| (f.as_str(), *d, t.as_str())), self.s_from, size).map(|mut b| {
+        search_body(query, self.s_time.as_deref(), since, sort.as_ref().map(|(f, d, t)| (f.as_str(), *d, t.as_str())), self.s_from, size).map(|mut b| {
             if let (Some(t), Some(span)) = (&self.s_time, self.s_span) {
                 add_span(&mut b, t, span);
             }
@@ -5016,8 +5328,10 @@ impl EsView {
     }
 
     /// A search the user asked for (button, Enter, an index, a filter, a time range): it also
-    /// redraws the histogram. Paging and sorting call `search` alone.
+    /// redraws the histogram and takes the boxes as they are now. Paging and sorting call `search`
+    /// alone.
     fn search_new(&mut self, ctx: &egui::Context) {
+        self.s_asked = Some(Asked { index: self.s_index.clone(), query: self.s_query.clone(), size: self.s_size.clone() });
         self.s_from = 0;
         self.s_hist_want = true;
         self.search(ctx);
@@ -5037,9 +5351,10 @@ impl EsView {
 
     /// The histogram of the current search, without searching again (the histogram turned on).
     fn hist_refresh(&mut self, ctx: &egui::Context) {
-        let idx = index_target(&self.s_index);
+        let (index, query, _) = self.asked();
+        let idx = index_target(index);
         let since = Some(self.since()).filter(|s| !s.is_empty());
-        if let Ok(mut body) = search_body(&self.s_query, self.s_time.as_deref(), since, None, 0, 0) {
+        if let Ok(mut body) = search_body(query, self.s_time.as_deref(), since, None, 0, 0) {
             if let (Some(t), Some(span)) = (&self.s_time, self.s_span) {
                 add_span(&mut body, t, span);
             }
@@ -5054,8 +5369,15 @@ impl EsView {
     }
 
     /// Saves the view preferences of this connection; a failure is a toast.
-    fn prefs_save(&self, ctx: &egui::Context) {
-        if let Err(e) = conn_write(prefs_path(), &self.conn, prefs_json(&EsPrefs { auto_secs: self.auto_secs, hist: self.s_hist_on })) {
+    fn prefs_save(&mut self, ctx: &egui::Context) {
+        if self.unread.prefs.is_some() {
+            self.retry_load();
+        }
+        let res = match &self.unread.prefs {
+            Some(e) => Err(e.clone()),
+            None => conn_write(prefs_path(), &self.conn, prefs_json(&EsPrefs { auto_secs: self.auto_secs, hist: self.s_hist_on })),
+        };
+        if let Err(e) = res {
             kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}")));
         }
     }
@@ -5291,7 +5613,7 @@ impl EsView {
         let total = total_hits(&msg);
         let size = self.page_step();
         // A body with "size": 0 (aggregations only) has no pages to turn.
-        let paged = own_size(&self.s_query) != Some(0);
+        let paged = own_size(self.asked().1) != Some(0);
         let dates: Vec<String> = self.s_fields.iter().filter(|f| !f.multi && matches!(f.ty.as_str(), "date" | "date_nanos")).map(|f| f.path.clone()).collect();
         let mut again = false;
         let mut export: Option<bool> = None;
@@ -5340,16 +5662,14 @@ impl EsView {
                     if ui.selectable_label(this.s_time.is_none(), none).clicked() {
                         this.s_time = None;
                         this.s_sort = None;
-                        this.s_from = 0;
-                        this.s_hist_want = true;
+                        this.s_time_open = None;
                         again = true;
                     }
                     for d in &dates {
                         if ui.selectable_label(this.s_time.as_ref() == Some(d), d).clicked() {
                             this.s_time = Some(d.clone());
                             this.s_sort = Some((d.clone(), true));
-                            this.s_from = 0;
-                            this.s_hist_want = true;
+                            this.s_time_open = None;
                             again = true;
                         }
                     }
@@ -5364,8 +5684,6 @@ impl EsView {
                             if ui.selectable_label(this.s_span.is_none() && this.s_range == i, crate::i18n::t(label)).clicked() {
                                 this.s_span = None;
                                 this.s_range = i;
-                                this.s_from = 0;
-                                this.s_hist_want = true;
                                 again = true;
                             }
                         }
@@ -5469,10 +5787,11 @@ impl EsView {
         }
         if let Some(pg) = page_to {
             self.s_from = pg * size;
-            again = true;
-        }
-        if again {
             self.search(ctx);
+        }
+        // Another time field or range is a new search.
+        if again {
+            self.search_new(ctx);
         }
         if let Some(json) = export {
             self.export_page(ctx, json);
@@ -5580,7 +5899,14 @@ impl EsView {
                 if !name.is_empty() && (b.clicked() || enter) {
                     let since = RANGES.get(self.s_range).map_or("", |r| r.1).to_string();
                     let qb = qb_kept(&self.s_qb_rows);
-                    saved_upsert(&mut self.s_saved, SavedSearch { name: name.clone(), index: self.s_index.trim().to_string(), query: self.s_query.clone(), since, span: self.s_span, cols: self.s_cols.clone(), qb, qb_any: self.s_qb_any });
+                    // The fields known may still be those of another index.
+                    let idx = index_target(&self.s_index);
+                    let time = match &self.s_time_open {
+                        Some((i, t)) if *i == idx => t.clone(),
+                        _ if self.s_fields_for.as_deref() == Some(idx.as_str()) => time_sel(&self.s_fields, self.s_time.as_deref()),
+                        _ => TimeSel::Auto,
+                    };
+                    saved_upsert(&mut self.s_saved, SavedSearch { name: name.clone(), index: self.s_index.trim().to_string(), query: self.s_query.clone(), since, span: self.s_span, time, cols: self.s_cols.clone(), qb, qb_any: self.s_qb_any });
                     self.s_save_name.clear();
                     changed = true;
                 }
@@ -5630,7 +5956,14 @@ impl EsView {
             }
         });
         if changed {
-            match saved_save(&self.conn, &self.s_saved) {
+            if self.unread.saved.is_some() {
+                self.retry_load();
+            }
+            let res = match &self.unread.saved {
+                Some(e) => Err(e.clone()),
+                None => saved_save(&self.conn, &self.s_saved),
+            };
+            match res {
                 Ok(()) => kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã lưu danh sách tìm kiếm")),
                 Err(e) => kit::toast(ui.ctx(), kit::Kind::Error, crate::i18n::tf(format!("Không ghi được tệp: {e}"))),
             }
@@ -5638,6 +5971,7 @@ impl EsView {
         if let Some(k) = open {
             let s = self.s_saved[k].clone();
             self.s_index = s.index;
+            self.s_time_open = Some((index_target(&self.s_index), s.time));
             self.s_query = s.query;
             self.s_range = range_index(&s.since);
             self.s_span = s.span;
@@ -5818,11 +6152,9 @@ impl EsView {
     /// The fields that can be columns: the mapped ones, then those only seen in the documents.
     fn column_choices(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self.s_fields.iter().filter(|f| !f.multi && !matches!(f.ty.as_str(), "object" | "nested")).map(|f| (f.path.clone(), f.ty.clone())).collect();
-        for k in doc_paths(&self.s_docs) {
-            if !out.iter().any(|(n, _)| *n == k) {
-                out.push((k, String::new()));
-            }
-        }
+        let known: std::collections::HashSet<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+        let more: Vec<(String, String)> = self.s_paths.iter().filter(|k| !known.contains(k.as_str())).map(|k| (k.clone(), String::new())).collect();
+        out.extend(more);
         out
     }
 
@@ -5830,8 +6162,8 @@ impl EsView {
     fn columns_menu(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let label = if self.s_cols.is_empty() { crate::i18n::t("Cột").to_string() } else { crate::i18n::tf(format!("Cột ({})", self.s_cols.len())) };
         let b = kit::btn(ui, p, "list", &label).on_hover_text(crate::i18n::t("Chọn các trường _source hiện thành cột"));
-        let choices = self.column_choices();
         egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            let choices = self.column_choices();
             ui.set_min_width(280.0);
             ui.add(field(egui::TextEdit::singleline(&mut self.s_field_filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(f32::INFINITY));
             ui.horizontal(|ui| {
@@ -5918,7 +6250,7 @@ impl EsView {
     fn fields_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         let fields: Vec<(String, String)> = if self.s_fields.is_empty() {
             // No mapping (no right, or a pattern without match): the keys of the documents.
-            self.s_docs.iter().flat_map(|d| d.as_object().into_iter().flatten().map(|(k, _)| k.clone())).collect::<BTreeSet<String>>().into_iter().map(|k| (k, String::new())).collect()
+            self.s_keys.iter().map(|k| (k.clone(), String::new())).collect()
         } else {
             self.s_fields.iter().filter(|f| !f.multi && !matches!(f.ty.as_str(), "object" | "nested")).map(|f| (f.path.clone(), f.ty.clone())).collect()
         };
@@ -6429,8 +6761,14 @@ impl EsView {
             }
         }
         if clear {
+            if self.unread.hist.is_some() {
+                self.retry_load();
+            }
             self.r_hist.clear();
-            history_save(&self.conn, &self.r_hist);
+            self.hist_save();
+            if let Some(e) = &self.unread.hist {
+                kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("Không đọc được: {e}")));
+            }
         }
         if let Some((k, what)) = hist_act.filter(|(k, _)| *k < self.r_hist.len()) {
             let req = hist_req(&self.r_hist[k]);
@@ -6443,7 +6781,7 @@ impl EsView {
                 }
                 _ => {
                     self.r_hist.remove(k);
-                    history_save(&self.conn, &self.r_hist);
+                    self.hist_save();
                 }
             }
         }
@@ -7769,7 +8107,7 @@ impl EsView {
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let b = ui.add_enabled(alias_err.is_none(), kit::primary(crate::i18n::t("Thêm"), p).min_size(egui::vec2(0.0, 30.0)));
+                        let b = ui.add_enabled(alias_err.is_none(), kit::primary(crate::i18n::t("Thêm alias"), p).min_size(egui::vec2(0.0, 30.0)));
                         if b.on_disabled_hover_text(alias_err.unwrap_or("")).clicked() || (enter && alias_err.is_none()) {
                             let body = json!({ "actions": [ { "add": { "index": index, "alias": alias.trim() } } ] });
                             run = Some((format!("Alias {}", alias.trim()), "POST".into(), "/_aliases".into(), Some(body.to_string())));
@@ -8383,6 +8721,7 @@ mod tests {
     fn query_builder_values_and_clauses() {
         assert_eq!(qb_value("42", "long"), Ok(json!(42)));
         assert_eq!(qb_value(" 1.5 ", "double"), Ok(json!(1.5)));
+        assert_eq!(qb_value("10000000000000000001", "unsigned_long").unwrap().to_string(), "10000000000000000001");
         assert!(qb_value("abc", "integer").is_err());
         assert_eq!(qb_value("TRUE", "boolean"), Ok(json!(true)));
         assert!(qb_value("yes", "boolean").is_err());
@@ -8434,7 +8773,7 @@ mod tests {
     #[test]
     fn saved_searches_round_trip() {
         let mut list = vec![];
-        let s = |name: &str, q: &str| SavedSearch { name: name.into(), index: "logs-*".into(), query: q.into(), since: "now-1h".into(), span: None, cols: vec!["message".into()], qb: vec![], qb_any: false };
+        let s = |name: &str, q: &str| SavedSearch { name: name.into(), index: "logs-*".into(), query: q.into(), since: "now-1h".into(), span: None, time: TimeSel::Auto, cols: vec!["message".into()], qb: vec![], qb_any: false };
         saved_upsert(&mut list, s(" Errors ", "level:error"));
         saved_upsert(&mut list, s("Slow", "took:>1000"));
         // The same name (case and spaces aside) replaces in place.
@@ -8444,7 +8783,7 @@ mod tests {
         assert_eq!(list[0].query, "level:(error OR fatal)");
         assert_eq!(saved_parse(&saved_json(&list)), list);
         // Entries without a name are dropped, missing keys are empty.
-        assert_eq!(saved_parse(&json!([{ "name": "" }, { "name": "a" }])), vec![SavedSearch { name: "a".into(), index: String::new(), query: String::new(), since: String::new(), span: None, cols: vec![], qb: vec![], qb_any: false }]);
+        assert_eq!(saved_parse(&json!([{ "name": "" }, { "name": "a" }])), vec![SavedSearch { name: "a".into(), index: String::new(), query: String::new(), since: String::new(), span: None, time: TimeSel::Auto, cols: vec![], qb: vec![], qb_any: false }]);
         assert!(saved_parse(&Value::Null).is_empty());
         assert_eq!(range_index("now-1h"), 2);
         assert_eq!(range_index(""), 0);
@@ -8479,11 +8818,11 @@ mod tests {
         let rows = vec![row("status", QbOp::OneOf, "a,b", ""), QbRow::default(), row("price", QbOp::Between, "1", "9")];
         let kept = qb_kept(&rows);
         assert_eq!(kept.len(), 2);
-        let s = SavedSearch { name: "with builder".into(), index: "shop".into(), query: String::new(), since: String::new(), span: None, cols: vec![], qb: kept.clone(), qb_any: true };
+        let s = SavedSearch { name: "with builder".into(), index: "shop".into(), query: String::new(), since: String::new(), span: None, time: TimeSel::Auto, cols: vec![], qb: kept.clone(), qb_any: true };
         let back = saved_parse(&saved_json(std::slice::from_ref(&s)));
         assert_eq!(back, vec![s]);
         // Searches saved without builder rows stay as they were in the file.
-        let plain = SavedSearch { name: "p".into(), index: String::new(), query: "x".into(), since: String::new(), span: None, cols: vec![], qb: vec![], qb_any: false };
+        let plain = SavedSearch { name: "p".into(), index: String::new(), query: "x".into(), since: String::new(), span: None, time: TimeSel::Auto, cols: vec![], qb: vec![], qb_any: false };
         assert!(saved_json(&[plain])[0].get("qb").is_none());
         // Rows with an unknown operator or no field are dropped.
         assert_eq!(qb_rows_parse(&json!([{ "field": "a", "op": "zzz" }, { "field": "", "op": "is" }, { "field": "b", "op": "exists" }])), vec![row("b", QbOp::Exists, "", "")]);
@@ -9033,8 +9372,84 @@ mod tests {
     }
 
     #[test]
+    fn secrets_in_json5_and_on_the_request_line() {
+        for b in ["{ source: { remote: { username: \"u\", password: \"x\" } } }", "{'api_key': 1}", "{\n  password : 'x'}", "# password: x", "//password: x", "{a: \"b\" /* c */ secret: 1}", "{ \"a\": 1, client_secret: 2 }"] {
+            assert!(has_secret_key(b), "{b}");
+        }
+        for b in ["{ q: 'password: x' }", "{ tokenizer: 1, size: 2 }", "{ \"url\": \"http://secret:9200\" }", "{ query: \"user AND password:x\" }"] {
+            assert!(!has_secret_key(b), "{b}");
+        }
+        let h = |path: &str, body: &str| HistItem { method: "PUT".into(), path: path.into(), body: body.into(), at: 1 };
+        let v = hist_json(&[h("/_security/user/bob {\"password\":\"x\"}", ""), h("/a {password:", "\"x\"}"), h("/_search?q=a b", "{}"), h("/<logs-{now/d}>/_doc", "{}")]);
+        let at = |i: usize| (v[i]["path"].as_str().unwrap(), v[i]["body"].as_str().unwrap());
+        assert_eq!((at(0), at(1)), (("/_security/user/bob", ""), ("/a", "")));
+        // Nothing secret: kept whole.
+        assert_eq!((at(2), at(3)), (("/_search?q=a b", "{}"), ("/<logs-{now/d}>/_doc", "{}")));
+        let clean = console_redact("PUT /_security/user/bob {\"password\":\"Secret1\"}\nPOST /_reindex\n{ source: { remote: { password: \"Secret1\" } } }\nGET /b");
+        assert!(!clean.contains("Secret1") && clean.starts_with("PUT /_security/user/bob\n#") && clean.contains("\nPOST /_reindex\n#") && clean.ends_with("\nGET /b"), "{clean}");
+        assert_eq!(console_redact(&clean), clean);
+    }
+
+    #[test]
+    fn unread_files_are_not_taken_for_empty() {
+        let h = |p: &str| json!([{ "method": "GET", "path": p, "body": "", "at": 1 }]);
+        assert_eq!(conn_entry(Some(r#"{"c": {"text": "x"}}"#), "c"), json!({ "text": "x" }));
+        assert_eq!((conn_entry(None, "c"), conn_entry(Some("{\"c"), "c"), conn_entry(Some("{}"), "c")), (Value::Null, Value::Null, Value::Null));
+        // Nothing saved yet.
+        assert_eq!(console_saved(Ok(Value::Null), Ok(Value::Null)), ConsoleSaved { text: Ok(None), hist: Ok(vec![]), migrated: false });
+        // Old versions: the history is in the console file.
+        let old = json!({ "text": "t", "history": h("/a") });
+        assert_eq!(console_saved(Ok(old.clone()), Ok(Value::Null)), ConsoleSaved { text: Ok(Some("t".into())), hist: Ok(hist_parse(&h("/a"))), migrated: true });
+        assert_eq!(console_saved(Ok(old.clone()), Ok(h("/b"))), ConsoleSaved { text: Ok(Some("t".into())), hist: Ok(hist_parse(&h("/b"))), migrated: false });
+        // The history file is locked: nothing moves, and the text beside the old history waits too.
+        let e = || "locked".to_string();
+        assert_eq!(console_saved(Ok(old), Err(e())), ConsoleSaved { text: Err(e()), hist: Err(e()), migrated: false });
+        assert_eq!(console_saved(Ok(json!({ "text": "t" })), Err(e())), ConsoleSaved { text: Ok(Some("t".into())), hist: Err(e()), migrated: false });
+        // The console file is locked: an old history may be in it.
+        assert_eq!(console_saved(Err(e()), Ok(Value::Null)), ConsoleSaved { text: Err(e()), hist: Err(e()), migrated: false });
+        assert_eq!(console_saved(Err(e()), Ok(h("/b"))), ConsoleSaved { text: Err(e()), hist: Ok(hist_parse(&h("/b"))), migrated: false });
+    }
+
+    #[test]
+    fn late_reads_are_merged() {
+        assert_eq!(console_merge("# hi\n", "GET /a\n", "# hi\n"), "GET /a\n");
+        assert_eq!(console_merge("", "GET /a\n", "# hi\n"), "GET /a\n");
+        assert_eq!(console_merge("GET /b\n", "GET /a\n", "# hi\n"), "GET /b\n\nGET /a\n");
+        assert_eq!(console_merge("GET /b\n\nGET /a", "GET /a\n", "# hi\n"), "GET /b\n\nGET /a");
+        let p = |auto_secs, hist| EsPrefs { auto_secs, hist };
+        assert_eq!(prefs_merge(&p(0, true), &p(30, false)), p(30, false));
+        assert_eq!(prefs_merge(&p(5, true), &p(30, false)), p(5, false));
+    }
+
+    #[test]
+    fn saved_search_keeps_its_time_field() {
+        let f = |path: &str, ty: &str| MapField { depth: 0, path: path.into(), ty: ty.into(), extra: String::new(), multi: false };
+        let fields = [f("@timestamp", "date"), f("updated_at", "date"), f("name", "keyword")];
+        let named = |n: &str| TimeSel::Field(n.into());
+        assert_eq!(time_field(&fields, &named("updated_at")).as_deref(), Some("updated_at"));
+        assert_eq!(time_field(&fields, &TimeSel::Untimed), None);
+        // Not known, gone, or not a date any more: the usual one.
+        for t in [TimeSel::Auto, named("gone"), named("name")] {
+            assert_eq!(time_field(&fields, &t).as_deref(), Some("@timestamp"));
+        }
+        assert_eq!(time_sel(&fields, Some("updated_at")), named("updated_at"));
+        assert_eq!(time_sel(&fields, None), TimeSel::Untimed);
+        assert_eq!(time_sel(&fields[2..], None), TimeSel::Auto);
+        let s = |time| SavedSearch { name: "n".into(), index: String::new(), query: String::new(), since: String::new(), span: None, time, cols: vec![], qb: vec![], qb_any: false };
+        let list = vec![s(TimeSel::Auto), s(TimeSel::Untimed), s(named("updated_at"))];
+        let v = saved_json(&list);
+        assert_eq!(saved_parse(&v), list);
+        assert!(v[0].get("time").is_none() && v[1].get("time") == Some(&Value::Null));
+    }
+
+    #[test]
+    fn document_keys_once_each() {
+        assert_eq!(doc_keys(&[json!({ "b": 1, "_id": "1" }), json!({ "a": { "x": 1 }, "b": 2 }), json!(3)]), ["_id", "a", "b"]);
+    }
+
+    #[test]
     fn saved_search_keeps_its_span() {
-        let s = |span| SavedSearch { name: "n".into(), index: String::new(), query: String::new(), since: String::new(), span, cols: vec![], qb: vec![], qb_any: false };
+        let s = |span| SavedSearch { name: "n".into(), index: String::new(), query: String::new(), since: String::new(), span, time: TimeSel::Auto, cols: vec![], qb: vec![], qb_any: false };
         let list = vec![s(None), s(Some((5, 9))), s(Some((5, OPEN)))];
         assert_eq!(saved_parse(&saved_json(&list)), list);
         assert!(saved_json(&list)[0].get("span").is_none());

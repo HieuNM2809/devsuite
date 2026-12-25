@@ -111,8 +111,12 @@ fn english_of(s: String) -> String {
                 };
                 if let Some(v) = idx.and_then(|x| c.get(x + 1)) {
                     r.push_str(v.as_str());
+                    rest = &rest[i + j + 1..];
+                } else {
+                    // A brace of the text itself ("{{variables}}", "\\u{"), not a placeholder.
+                    r.push('{');
+                    rest = &rest[i + 1..];
                 }
-                rest = &rest[i + j + 1..];
             }
             r.push_str(&singular(&r, rest));
             out = r;
@@ -713,7 +717,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hoàn tác lựa chọn vừa rồi (Ctrl+Z)", "Undo the last pick (Ctrl+Z)"),
             ("Hoàn tác lựa chọn vừa rồi", "Undo the last pick"),
             ("Xung đột chưa chọn tiếp theo", "Next unresolved conflict"),
-            ("Đã chọn hết các xung đột", "All conflicts are resolved"),
+            ("Đã chọn hết các xung đột", "Every conflict has a pick"),
             ("Bàn phím: ↑ ↓ chọn (Shift: nhiều mục) · Enter mở · Backspace lên thư mục cha · Alt+← / Alt+→ quay lại / tiến tới · Del: Thùng rác · F2 đổi tên · Ctrl+A chọn hết · Ctrl+C / Ctrl+X / Ctrl+V sao chép, cắt, dán · Ctrl+Shift+C sao chép đường dẫn · Ctrl+Shift+N thư mục mới · Ctrl+F lọc · Esc bỏ chọn, huỷ cắt · gõ tên để nhảy tới", "Keyboard: ↑ ↓ select (Shift: several) · Enter open · Backspace parent folder · Alt+← / Alt+→ back / forward · Del: Recycle Bin · F2 rename · Ctrl+A select all · Ctrl+C / Ctrl+X / Ctrl+V copy, cut, paste · Ctrl+Shift+C copy path · Ctrl+Shift+N new folder · Ctrl+F filter · Esc clear selection, cancel cut · type a name to jump to it"),
             ("Hôm qua %H:%M", "Yesterday %H:%M"),
             ("Thư mục mới… (Ctrl+Shift+N)", "New folder… (Ctrl+Shift+N)"),
@@ -1102,7 +1106,6 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("· hiển thị {:.0}%", "· shown at {:.0}%"),
             ("Tổng {total:.0} ms", "Total {total:.0} ms"),
             ("Tổng {total:.0} ms (gửi lại để xem chi tiết)", "Total {total:.0} ms (send again for the breakdown)"),
-            ("{h} không phân giải ra địa chỉ nào (DNS). Kiểm tra tên máy chủ và các {{{{biến}}}} trong URL, và bạn đang ở đúng mạng hoặc VPN.", "{h} did not resolve to an address (DNS). Check the host name and the {{{{variables}}}} in the URL, and that you are on the right network or VPN."),
             ("Không tải được workspace Relay: {e}", "Could not load the Relay workspace: {e}"),
             ("Workspace Relay của bạn chỉ đọc: chưa lưu", "Your Relay workspace is read-only: not saved"),
             ("Đã lưu vào Relay", "Saved to Relay"),
@@ -6006,8 +6009,6 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã sao chép {text}", "Copied {text}"),
             ("Không mở được tệp: {e}", "Could not open the file: {e}"),
             ("Base64 không hợp lệ: {other}", "Invalid Base64: {other}"),
-            ("Thiếu '}}' sau \\u{{ ở vị trí {pos}", "Missing '}}' after \\u{{ at position {pos}"),
-            ("\\u{{{h}}} ở vị trí {pos} không phải ký tự hợp lệ", "\\u{{{h}}} at position {pos} is not a valid character"),
             ("\\u ở vị trí {pos} cần đúng 4 chữ số hex", "\\u at position {pos} needs exactly 4 hex digits"),
             ("Nửa cặp surrogate \\u{v:04x} ở vị trí {pos} thiếu nửa sau", "High surrogate \\u{v:04x} at position {pos} has no low half"),
             ("Nửa sau surrogate \\u{v:04x} ở vị trí {pos} đứng một mình", "Low surrogate \\u{v:04x} at position {pos} stands alone"),
@@ -9102,6 +9103,59 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các tab khác", "Other tabs"),
             ("Chưa lưu: {place} còn giá trị đã ẩn (••••), lưu sẽ ghi đè giá trị thật trong Relay. Hãy nhập lại giá trị đó rồi lưu.", "Not saved: {place} still has a hidden value (••••), and saving would overwrite the real one in Relay. Enter that value again, then save."),
             ("Lịch sử không giữ giá trị bí mật: đã dùng giá trị trong request đã lưu, có thể khác lúc gửi.", "The history does not keep secret values: the ones in the saved request were used, which may differ from those sent."),
+            ("Thường", "Normal"),
+            ("Thứ Hai tuần sau", "Next Monday"),
+            ("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem trước\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\nTab / Shift+Tab trong danh sách — thụt vào / lùi ra\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem trước để mở; chưa có thì tạo mới)", "Shortcuts:\nCtrl+N — new note\nCtrl+F — search notes (type #tag to filter by tag)\nCtrl+E — switch Edit / Preview\nCtrl+Shift+P — pin / unpin\nCtrl+Shift+S — export the note to a .md file\nCtrl+D — duplicate the note\nCtrl+B / Ctrl+I while editing — bold / italic\nEnter in a list — new item (Enter on an empty item ends the list)\nTab / Shift+Tab in a list — indent / outdent\n↑ / ↓ — previous / next note\nEsc in the search box — clear the search\n\n[[title]] in the text — link to another note (click it in Preview to open it; created if it does not exist)"),
+            ("Thêm việc", "Add task"),
+            ("Đặt hạn", "Set due date"),
+            ("Ngày khác…", "Another date…"),
+            ("Bỏ hạn", "Clear due date"),
+            ("Để trống: xoá chỗ khớp", "Leave empty to delete the matches"),
+            ("Chỉ khớp nguyên từ", "Whole words only"),
+            ("Mẫu tìm sẵn", "Ready-made patterns"),
+            ("Dán danh sách vào ô A và ô B, mỗi dòng một mục.", "Paste the lists into boxes A and B, one item per line."),
+            ("Không có chỗ khớp nào", "No matches"),
+            ("Nhập chuỗi cần tìm hoặc chọn một mẫu có sẵn.", "Type what to find, or pick a ready-made pattern."),
+            ("Không có mục nào", "No items"),
+            ("Không có mục nào thuộc phần đang chọn.", "There are no items in the selected part."),
+            ("Kết quả trống", "Empty result"),
+            ("Công cụ này không giữ lại gì từ đầu vào.", "This tool kept nothing from the input."),
+            ("Văn bản lớn: chỉ hiện phần đầu, không sửa được. Công cụ, sao chép và lưu vẫn dùng toàn bộ.", "Large text: only the start is shown, read-only. The tool, copying and saving still use all of it."),
+            ("Trường thời gian đã lưu {f} không còn trong index này", "The saved time field {f} is no longer in this index"),
+            ("Dấu trang, quy tắc và lịch sử lọc của trang log sẽ không được lưu trong lần chạy này", "Bookmarks, rules and filter history of the log page will not be saved in this run"),
+            ("Thu gọn các bộ lọc", "Collapse the filters"),
+            ("Hiện mọi bộ lọc: loại trừ, regex, mức log, thời gian…", "Show every filter: exclude, regex, log level, time…"),
+            ("Khoảng cuối log: tính lùi từ dòng cuối cùng", "End of the log: counted back from the last line"),
+            ("5 phút cuối", "Last 5 minutes"),
+            ("15 phút cuối", "Last 15 minutes"),
+            ("1 giờ cuối", "Last hour"),
+            ("24 giờ cuối", "Last 24 hours"),
+            ("Không thấy dấu thời gian ở các dòng cuối", "No timestamp found in the last lines"),
+            ("{} dòng log", "{} lines"),
+            ("Chưa đọc được hết file", "The file has not been read to its end"),
+            ("Regex không hợp lệ", "Invalid regex"),
+            ("Chọn nơi lưu tài liệu: ảnh dán được cất trong thư mục images cạnh tệp đó", "Choose where to save the document: pasted images go into the images folder next to that file"),
+            ("Xuất HTML…", "Export HTML…"),
+            ("Trang web một tệp, có nền sáng và tối; ảnh trên máy và sơ đồ Mermaid nằm luôn trong tệp", "A one-file web page, light and dark; local images and Mermaid diagrams are inside the file"),
+            ("Cấp tiêu đề", "Heading"),
+            ("Bấm để đổi server", "Click to switch server"),
+            ("Đã dừng chờ", "Stopped waiting"),
+            ("{n} dòng kết quả", "{n} lines of output"),
+            ("Bỏ tạm dừng", "Unpause"),
+            ("Bỏ tạm dừng container {name}?", "Unpause container {name}?"),
+            ("{ncpu} lõi", "{ncpu} cores"),
+            ("{} (1 / 5 / 15 phút)", "{} (1 / 5 / 15 min)"),
+            ("Container Docker", "Docker containers"),
+            ("Ctrl+Shift+C (tab Bảng)   Sao chép vùng chọn kèm tiêu đề", "Ctrl+Shift+C (Table tab)   Copy the selection with headers"),
+            ("Nhân đôi dòng đang chọn", "Duplicate the selected row"),
+            ("Nhân đôi {} dòng đã chọn", "Duplicate {} selected rows"),
+            ("Đã sao chép {} ô kèm tiêu đề", "Copied {} cells with headers"),
+            ("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", "Table too large: about {} cells, the limit is {} cells."),
+            ("Bảng đã đủ 64 màu", "The palette already has 64 colours"),
+            ("Đưa lại màu {c} vừa bỏ khỏi bảng màu (Ctrl+Z)", "Bring back the colour {c} removed from the palette (Ctrl+Z)"),
+            ("Thêm alias", "Add alias"),
+            ("Vòng tròn", "Turn"),
+            ("Chỉ so sánh 64 KB đầu của nội dung", "Only the first 64 KB of the body were compared"),
         ])
     })
 }
@@ -9372,5 +9426,13 @@ mod tests {
         assert_eq!(english_of("12 kết quả trong 3 file (đã giới hạn)".into()), "12 results in 3 files (limit reached)");
         assert_eq!(english_of("Rebase main lên topic? Các commit của main sẽ được viết lại.".into()), "Rebase main onto topic? The commits of main will be rewritten.");
         assert_eq!(english_of("SSH connection lost".into()), "SSH connection lost");
+    }
+
+    #[test]
+    fn braces_of_the_text_itself_are_kept() {
+        let dns = english_of("x.test không phân giải ra địa chỉ nào (DNS). Kiểm tra tên máy chủ và các {{biến}} trong URL, và bạn đang ở đúng mạng hoặc VPN.".into());
+        assert!(dns.starts_with("x.test did not resolve") && dns.contains("the {{variables}} in the URL"), "{dns}");
+        assert_eq!(english_of("\\u{110000} ở vị trí 5 không phải ký tự hợp lệ".into()), "\\u{110000} at position 5 is not a valid character");
+        assert_eq!(english_of("Thiếu '}' sau \\u{ ở vị trí 7".into()), "Missing '}' after \\u{ at position 7");
     }
 }
