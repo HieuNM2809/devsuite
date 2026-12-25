@@ -9109,6 +9109,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đặt hạn", "Set due date"),
             ("Ngày khác…", "Another date…"),
             ("Bỏ hạn", "Clear due date"),
+            ("Để trống: xoá chỗ khớp", "Leave empty to delete the matches"),
+            ("Chỉ khớp nguyên từ", "Whole words only"),
+            ("Mẫu tìm sẵn", "Ready-made patterns"),
+            ("Dán danh sách vào ô A và ô B, mỗi dòng một mục.", "Paste the lists into boxes A and B, one item per line."),
+            ("Không có chỗ khớp nào", "No matches"),
+            ("Nhập chuỗi cần tìm hoặc chọn một mẫu có sẵn.", "Type what to find, or pick a ready-made pattern."),
+            ("Không có mục nào", "No items"),
+            ("Không có mục nào thuộc phần đang chọn.", "There are no items in the selected part."),
+            ("Kết quả trống", "Empty result"),
+            ("Công cụ này không giữ lại gì từ đầu vào.", "This tool kept nothing from the input."),
+            ("Văn bản lớn: chỉ hiện phần đầu, không sửa được. Công cụ, sao chép và lưu vẫn dùng toàn bộ.", "Large text: only the start is shown, read-only. The tool, copying and saving still use all of it."),
         ])
     })
 }
