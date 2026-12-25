@@ -191,6 +191,20 @@ fn load_kept<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path, k
     k.value
 }
 
+/// Takes the presses of `key` without modifiers out of the input; true when one of them is a new
+/// press. Holding a key repeats it: R would confirm its own question, S skip phase after phase.
+fn take_press(i: &mut egui::InputState, key: Key) -> bool {
+    let mut new = false;
+    i.events.retain(|e| match e {
+        egui::Event::Key { key: k, pressed: true, repeat, modifiers, .. } if *k == key && modifiers.matches_logically(Modifiers::NONE) => {
+            new |= !*repeat;
+            false
+        }
+        _ => true,
+    });
+    new
+}
+
 /// Shows (once) what went wrong loading the settings.
 fn show_load_problems(ctx: &egui::Context) {
     let list = std::mem::take(&mut *LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1310,7 +1324,7 @@ impl State {
         if !ctx.text_edit_focused() {
             // Space presses the button Tab went to, if any.
             let free = ctx.memory(|m| m.focused()).is_none();
-            let (sp, l, r) = ctx.input_mut(|i| (free && i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::L), i.consume_key(Modifiers::NONE, Key::R)));
+            let (sp, l, r) = ctx.input_mut(|i| (free && take_press(i, Key::Space), take_press(i, Key::L), take_press(i, Key::R)));
             if sp {
                 self.sw.toggle(now);
             }
@@ -1621,7 +1635,7 @@ impl State {
         let now = Instant::now();
         if !ctx.text_edit_focused() {
             let free = ctx.memory(|m| m.focused()).is_none();
-            let (sp, skip) = ctx.input_mut(|i| (free && i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::S)));
+            let (sp, skip) = ctx.input_mut(|i| (free && take_press(i, Key::Space), take_press(i, Key::S)));
             if sp {
                 self.pomo.run.toggle(now);
             }
@@ -2152,6 +2166,19 @@ fn status_chip(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, tip: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_key_is_one_press() {
+        use egui::Event;
+        let ev = |key, repeat, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat, modifiers };
+        let mut i = egui::InputState::default();
+        i.events = vec![ev(Key::R, false, Modifiers::NONE), ev(Key::R, true, Modifiers::NONE), ev(Key::S, true, Modifiers::NONE), ev(Key::L, false, Modifiers::CTRL)];
+        assert!(take_press(&mut i, Key::R));
+        // The repeats are taken too, and do nothing.
+        assert!(!take_press(&mut i, Key::R) && !take_press(&mut i, Key::S));
+        assert!(!take_press(&mut i, Key::L), "Ctrl+L is another key");
+        assert_eq!(i.events.len(), 1);
+    }
 
     #[test]
     fn a_phase_at_its_end_keeps_its_length_in_the_field() {

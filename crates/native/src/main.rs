@@ -2267,9 +2267,6 @@ impl App {
 
     /// Lets the tools take in finished work while they are not drawn (see `ToolHooks`).
     fn background(&mut self, ctx: &egui::Context) {
-        if let Some(x) = self.git.as_mut() {
-            x.background(ctx);
-        }
         if let Some(x) = self.api.as_mut() {
             x.background(ctx);
         }
@@ -2316,6 +2313,9 @@ impl App {
             return;
         }
         // Work that finished behind another tool is not work any more.
+        if let Some(g) = self.git.as_mut() {
+            g.poll(ctx);
+        }
         self.background(ctx);
         if !close_needs_ask(self.losses().len(), self.close_ok, self.restart, self.shot.is_some(), windows_closing()) {
             return;
@@ -3022,7 +3022,10 @@ impl eframe::App for App {
             return;
         }
         self.tick_timers(ctx, true);
-        // Locked, or nothing drawn yet: only the timers.
+        if let Some(g) = self.git.as_mut() {
+            g.poll(ctx);
+        }
+        // Locked, or nothing drawn yet: only those two.
         if !self.pieces_shown {
             return;
         }
@@ -3066,6 +3069,12 @@ impl eframe::App for App {
             self.lock.lock();
         }
         let p = self.palette;
+        // A git run of several commands goes on while another tool is shown, and under the lock.
+        // The Git page polls again when it is drawn: a result is taken once, and nothing asks for
+        // a frame unless a command or a draft waits.
+        if let Some(g) = self.git.as_mut() {
+            g.poll(&ctx);
+        }
         if self.lock.ui(ui, &p, self.settings.lock_idle) {
             // Native child windows would draw over the lock screen.
             if let Some(c) = self.calendar.as_mut() {
