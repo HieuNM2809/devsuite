@@ -8560,6 +8560,14 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Nhấp để lọc các dòng trống ở cột này", "Click to show the rows where this column is empty"),
             ("File đã thay đổi trên đĩa", "The file has changed on disk"),
             ("Chương trình khác đã sửa file này sau khi bạn mở. Ghi đè sẽ mất các thay đổi đó; để giữ cả hai, bấm Huỷ rồi chọn “Lưu thành…”.", "Another program changed this file after you opened it. Overwriting loses those changes; to keep both, click Cancel and choose “Save as…”."),
+            ("Không mở được sổ ghi chú", "Could not open the notebook"),
+            ("Bắt đầu sổ mới", "Start a new notebook"),
+            ("Tệp vẫn được giữ nguyên: {}", "The file is left as it is: {}"),
+            ("Mở một sổ trống. Tệp cũ được chép sang một bản sao trước lần lưu đầu tiên; không chép được thì không ghi đè.", "Opens an empty notebook. The old file is copied aside before the first save; if it cannot be copied, it is not written over."),
+            ("Hiện mọi bộ lọc", "Show every filter"),
+            ("Mỗi nhóm một hàng, dùng nhiều nhất trước", "One row per group, most used first"),
+            ("Hiện mọi đoạn mã", "Show every snippet"),
+            ("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem để mở; chưa có thì tạo mới)", "Shortcuts:\nCtrl+N — new note\nCtrl+F — search notes (type #tag to filter by tag)\nCtrl+E — switch Edit / View\nCtrl+Shift+P — pin / unpin\nCtrl+Shift+S — export the note to a .md file\nCtrl+D — duplicate the note\nCtrl+B / Ctrl+I while editing — bold / italic\nEnter in a list — new item (Enter on an empty item ends the list)\n↑ / ↓ — previous / next note\nEsc in the search box — clear the search\n\n[[title]] in the text — link to another note (click it in View to open it; created if it does not exist)"),
         ])
     })
 }
