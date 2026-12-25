@@ -17,6 +17,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -67,10 +68,6 @@ fn store_dir(st: &AppState) -> PathBuf {
     st.data_dir.join("linux")
 }
 
-fn load_hosts(st: &AppState) -> Vec<Host> {
-    load_hosts_strict(st).unwrap_or_default()
-}
-
 /// The saved hosts; an unreadable or damaged file is an error, so a save never replaces every
 /// host with just the one being saved.
 fn load_hosts_strict(st: &AppState) -> Result<Vec<Host>, String> {
@@ -89,7 +86,15 @@ fn write_atomic(path: &std::path::Path, data: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = path.with_extension("json.tmp");
-    let res = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path));
+    let write = || {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        // On disk before the rename: a power cut could otherwise leave an empty file, which
+        // reads as "no hosts" / "no pinned keys".
+        f.sync_all()
+    };
+    let res = write().and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         // A full disk must not leave a half-written temp file behind.
         let _ = std::fs::remove_file(&tmp);
@@ -118,8 +123,12 @@ fn public(h: &Host) -> Value {
             "keyPath": h.key_path, "group": h.group, "hasSecret": !h.secret.is_empty() })
 }
 
-async fn list_hosts(State(st): State<AppState>) -> Json<Value> {
-    Json(json!({ "hosts": load_hosts(&st).iter().map(public).collect::<Vec<_>>() }))
+async fn list_hosts(State(st): State<AppState>) -> Response {
+    // A damaged file is reported, not shown as an empty list.
+    match load_hosts_strict(&st) {
+        Ok(hosts) => Json(json!({ "hosts": hosts.iter().map(public).collect::<Vec<_>>() })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -301,12 +310,34 @@ impl russh::client::Handler for Client {
 
 type Handle = Arc<russh::client::Handle<Client>>;
 
-fn pool() -> &'static Mutex<HashMap<String, Handle>> {
-    static P: OnceLock<Mutex<HashMap<String, Handle>>> = OnceLock::new();
+/// Open connections by host id, each with the settings it was opened with.
+fn pool() -> &'static Mutex<HashMap<String, (Host, Handle)>> {
+    static P: OnceLock<Mutex<HashMap<String, (Host, Handle)>>> = OnceLock::new();
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Whether a connection opened for `a` may serve `b`: without this check a command could run on
+/// the server's OLD address after it was edited.
+fn same_login(a: &Host, b: &Host) -> bool {
+    (&a.host, a.port, &a.user, &a.auth, &a.secret, &a.key_path) == (&b.host, b.port, &b.user, &b.auth, &b.secret, &b.key_path)
+}
+
+const NO_PASSWORD: &str = "Chưa lưu mật khẩu cho host này";
+
+/// The password or passphrase to log in with; `None` only for a key without a passphrase.
+/// The page tells a login problem (never retried by itself) by the words "Chưa lưu mật khẩu".
+fn usable_secret(h: &Host) -> Result<Option<String>, String> {
+    match secret_of(h) {
+        // hosts.json copied from another PC or Windows user.
+        None if !h.secret.is_empty() => Err("Chưa lưu mật khẩu dùng được trên máy này (không giải mã được bản đã lưu): hãy nhập lại".into()),
+        None if h.auth != "key" => Err(NO_PASSWORD.into()),
+        s => Ok(s),
+    }
+}
+
 async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
+    // Checked before the server is contacted: connections that never log in get this PC banned.
+    let secret = usable_secret(h)?;
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(600)),
         keepalive_interval: Some(Duration::from_secs(30)),
@@ -337,7 +368,6 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
             ),
             e => format!("Không kết nối được {}:{}: {e}", h.host, h.port),
         })?;
-    let secret = secret_of(h);
     let ok = if h.auth == "key" {
         let path = if h.key_path.is_empty() {
             dirs::home_dir().map(|d| d.join(".ssh").join("id_ed25519")).filter(|p| p.is_file()).or_else(|| dirs::home_dir().map(|d| d.join(".ssh").join("id_rsa")))
@@ -353,7 +383,7 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
             .map_err(|e| e.to_string())?
             .success()
     } else {
-        let pw = secret.ok_or("Chưa lưu mật khẩu cho host này")?;
+        let pw = secret.ok_or(NO_PASSWORD)?;
         session.authenticate_password(&h.user, pw).await.map_err(|e| e.to_string())?.success()
     };
     if !ok {
@@ -374,29 +404,73 @@ fn expand_home(p: &str) -> PathBuf {
 }
 
 async fn handle_for(st: &AppState, id: &str) -> Result<(Host, Handle), String> {
-    let h = load_hosts(st).into_iter().find(|h| h.id == id).ok_or("Không tìm thấy host")?;
-    if let Some(c) = pool().lock().await.get(id) {
-        if !c.is_closed() {
-            return Ok((h, c.clone()));
+    let find = || -> Result<Host, String> { load_hosts_strict(st)?.into_iter().find(|h| h.id == id).ok_or_else(|| "Không tìm thấy host".to_string()) };
+    // The saved host is always read under the pool lock: a save writes the file first and then
+    // takes this lock, so the settings compared here are never older than the pool.
+    let h = {
+        let mut p = pool().lock().await;
+        let h = find()?;
+        if let Some((with, c)) = p.get(id) {
+            if !c.is_closed() && same_login(with, &h) {
+                return Ok((h, c.clone()));
+            }
+            p.remove(id);
         }
-    }
+        h
+    };
     // The pool lock is not held while connecting: one slow or dead host used to block every
     // request to every other host. The whole login (not only the TCP connect) has a deadline.
     let c = tokio::time::timeout(CONNECT_DEADLINE, connect(st, &h))
         .await
         .map_err(|_| format!("Hết thời gian đăng nhập SSH vào {}:{}", h.host, h.port))??;
     let mut p = pool().lock().await;
-    if let Some(other) = p.get(id) {
+    let now = find()?; // deleted meanwhile: an error, and our connection is dropped
+    if !same_login(&h, &now) {
+        // Not retried on the new address: the command was meant for the server shown before
+        // the edit, and a kill or restart must not hit another machine.
+        return Err(EDITED.into());
+    }
+    if let Some((with, other)) = p.get(id) {
         // Another request connected meanwhile: share its connection, drop ours.
-        if !other.is_closed() {
-            return Ok((h, other.clone()));
+        if !other.is_closed() && same_login(with, &now) {
+            return Ok((now, other.clone()));
         }
     }
-    p.insert(id.to_string(), c.clone());
-    Ok((h, c))
+    p.insert(id.to_string(), (now.clone(), c.clone()));
+    Ok((now, c))
+}
+
+/// Opens a session channel on host `id`; retries once on a fresh connection if the pooled one
+/// is dead. Nothing has been sent to run yet, so the retry never runs a command twice.
+async fn open_channel(st: &AppState, id: &str) -> Result<(Host, Handle, russh::Channel<russh::client::Msg>), String> {
+    let mut last = String::new();
+    let mut first: Option<Host> = None;
+    for _ in 0..2 {
+        let (h, handle) = handle_for(st, id).await?;
+        if first.as_ref().is_some_and(|f| !same_login(f, &h)) {
+            return Err(EDITED.into());
+        }
+        first = Some(h.clone());
+        // After sleep or a network change a dead connection only fails once its keepalives run
+        // out (about two minutes): do not wait for that.
+        last = match tokio::time::timeout(OPEN_DEADLINE, handle.channel_open_session()).await {
+            Ok(Ok(ch)) => return Ok((h, handle, ch)),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("Hết thời gian kết nối tới {}:{}", h.host, h.port),
+        };
+        tracing::debug!("ssh reconnect after: {last}");
+        // Drop only the connection that failed, not a new one another request just opened.
+        let mut p = pool().lock().await;
+        if p.get(id).is_some_and(|(_, c)| Arc::ptr_eq(c, &handle)) {
+            p.remove(id);
+        }
+    }
+    Err(last)
 }
 
 const CONNECT_DEADLINE: Duration = Duration::from_secs(40);
+const EDITED: &str = "Thông tin server vừa được sửa trong lúc đăng nhập: hãy thử lại";
+const OPEN_DEADLINE: Duration = Duration::from_secs(12);
 /// Output kept from one command; past it the command's channel is closed.
 const MAX_STDOUT: usize = 16 << 20;
 const MAX_STDERR: usize = 1 << 20;
@@ -425,6 +499,7 @@ async fn run(mut ch: russh::Channel<russh::client::Msg>, cmd: &str, stdin: Optio
     // until the timeout.
     ch.eof().await.map_err(|e| e.to_string())?;
     let (mut out, mut errb, mut code, mut truncated) = (Vec::new(), Vec::new(), None, false);
+    let (mut ended, mut rejected) = (false, false);
     let read = async {
         while let Some(msg) = ch.wait().await {
             match msg {
@@ -437,19 +512,36 @@ async fn run(mut ch: russh::Channel<russh::client::Msg>, cmd: &str, stdin: Optio
                 russh::ChannelMsg::ExtendedData { data, .. } => {
                     push_capped(&mut errb, &data, MAX_STDERR);
                 }
-                russh::ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                russh::ChannelMsg::ExitStatus { exit_status } => {
+                    code = Some(exit_status);
+                    ended = true;
+                }
+                russh::ChannelMsg::ExitSignal { .. } | russh::ChannelMsg::Eof | russh::ChannelMsg::Close => ended = true,
+                // The server refuses to run commands (SFTP-only account…) and may keep the
+                // channel open: waiting would only end at the timeout.
+                russh::ChannelMsg::Failure => {
+                    rejected = true;
+                    break;
+                }
                 _ => {}
             }
         }
     };
     let timed_out = tokio::time::timeout(timeout, read).await.is_err();
-    if timed_out || truncated {
+    if timed_out || truncated || rejected {
         // The command may still be running and writing: close its channel instead of leaving it
         // open (and stalled) on the shared connection.
         let _ = ch.close().await;
     }
     if timed_out {
         return Err(format!("Lệnh chạy quá {} giây", timeout.as_secs()));
+    }
+    if rejected {
+        return Err("Server từ chối chạy lệnh".into());
+    }
+    if !ended && !truncated {
+        // The connection dropped: partial output must not pass for the command's full result.
+        return Err("Mất kết nối SSH khi lệnh đang chạy: không rõ lệnh đã chạy xong hay chưa".into());
     }
     Ok(ExecOut { code, stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&errb).into_owned(), truncated })
 }
@@ -466,30 +558,21 @@ fn sudo_command(cmd: &str, password: bool) -> String {
     }
 }
 
-/// Runs `cmd` on host `id`; retries once on a fresh connection if the pooled one died before the
-/// command was sent. A command that may have started is never sent twice (a lost connection
+/// Runs `cmd` on host `id`. A dead pooled connection is replaced before the command is sent
+/// (see [`open_channel`]). A command that may have started is never sent twice (a lost connection
 /// after `systemctl restart` or `rm` must not run it again).
 async fn exec_on(st: &AppState, id: &str, cmd: &str, sudo: bool, timeout: Duration) -> Result<ExecOut, String> {
-    for attempt in 0..2 {
-        let (h, handle) = handle_for(st, id).await?;
-        let (cmd, input) = if sudo && h.user != "root" {
-            match (h.auth.as_str(), secret_of(&h)) {
-                ("password", Some(pw)) => (sudo_command(cmd, true), Some(format!("{pw}\n"))),
-                _ => (sudo_command(cmd, false), None),
-            }
-        } else {
-            (cmd.to_string(), None)
-        };
-        match handle.channel_open_session().await {
-            Ok(ch) => return run(ch, &cmd, input, timeout).await,
-            Err(e) if attempt == 0 => {
-                pool().lock().await.remove(id);
-                tracing::debug!("ssh reconnect after: {e}");
-            }
-            Err(e) => return Err(e.to_string()),
+    // `_handle` keeps the connection open until the command ends, even if the pool drops it.
+    let (h, _handle, ch) = open_channel(st, id).await?;
+    let (cmd, input) = if sudo && h.user != "root" {
+        match (h.auth.as_str(), secret_of(&h)) {
+            ("password", Some(pw)) => (sudo_command(cmd, true), Some(format!("{pw}\n"))),
+            _ => (sudo_command(cmd, false), None),
         }
-    }
-    Err("SSH connection lost".into())
+    } else {
+        (cmd.to_string(), None)
+    };
+    run(ch, &cmd, input, timeout).await
 }
 
 #[derive(Deserialize)]
@@ -561,13 +644,14 @@ fn sections(out: &str) -> HashMap<&str, &str> {
 }
 
 fn cpu_percent(a: &str, b: &str) -> Option<f64> {
-    let nums = |s: &str| -> Vec<u64> { s.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect() };
+    // The first 8 counters only: guest time (9th, 10th) is already part of user and nice.
+    let nums = |s: &str| -> Vec<u64> { s.split_whitespace().skip(1).take(8).filter_map(|x| x.parse().ok()).collect() };
     let (x, y) = (nums(a), nums(b));
     if x.len() < 4 || y.len() < 4 {
         return None;
     }
-    let idle = |v: &[u64]| v[3] + v.get(4).copied().unwrap_or(0);
-    let total = |v: &[u64]| v.iter().sum::<u64>();
+    let idle = |v: &[u64]| v[3].saturating_add(v.get(4).copied().unwrap_or(0));
+    let total = |v: &[u64]| v.iter().fold(0u64, |a, x| a.saturating_add(*x));
     let dt = total(&y).saturating_sub(total(&x)) as f64;
     let di = idle(&y).saturating_sub(idle(&x)) as f64;
     (dt > 0.0).then(|| ((dt - di) / dt * 100.0).clamp(0.0, 100.0))
@@ -580,18 +664,21 @@ pub fn parse_overview(out: &str) -> Value {
         .lines()
         .filter_map(|l| {
             let (k, v) = l.split_once(':')?;
-            Some((k.trim(), v.split_whitespace().next()?.parse::<u64>().ok()? * 1024))
+            Some((k.trim(), v.split_whitespace().next()?.parse::<u64>().ok()?.saturating_mul(1024)))
         })
         .collect();
     let m = |k: &str| mem.get(k).copied().unwrap_or(0);
+    // Kernels before 3.14 have no MemAvailable; taking it as 0 showed the memory 100% used.
+    let available = mem.get("MemAvailable").copied().unwrap_or_else(|| m("MemFree").saturating_add(m("Buffers")).saturating_add(m("Cached")));
+    let kib = |s: &str| s.parse::<u64>().unwrap_or(0).saturating_mul(1024);
     let disks: Vec<Value> = g("df")
         .lines()
         .skip(1)
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
             (f.len() >= 7).then(|| {
-                json!({ "fs": f[0], "type": f[1], "size": f[2].parse::<u64>().unwrap_or(0) * 1024, "used": f[3].parse::<u64>().unwrap_or(0) * 1024,
-                        "avail": f[4].parse::<u64>().unwrap_or(0) * 1024, "pct": f[5].trim_end_matches('%').parse::<u32>().unwrap_or(0), "mount": f[6..].join(" ") })
+                json!({ "fs": f[0], "type": f[1], "size": kib(f[2]), "used": kib(f[3]),
+                        "avail": kib(f[4]), "pct": f[5].trim_end_matches('%').parse::<u32>().unwrap_or(0), "mount": f[6..].join(" ") })
             })
         })
         .collect();
@@ -632,7 +719,7 @@ pub fn parse_overview(out: &str) -> Value {
         "uptime": g("uptime").split_whitespace().next().and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0),
         "load": load, "ncpu": g("ncpu").trim().parse::<u32>().unwrap_or(1),
         "cpu": cpu_percent(g("stat1"), g("stat2")),
-        "mem": { "total": m("MemTotal"), "available": m("MemAvailable"), "used": m("MemTotal").saturating_sub(m("MemAvailable")),
+        "mem": { "total": m("MemTotal"), "available": available, "used": m("MemTotal").saturating_sub(available),
                  "buffers": m("Buffers"), "cached": m("Cached"), "swapTotal": m("SwapTotal"), "swapUsed": m("SwapTotal").saturating_sub(m("SwapFree")) },
         "disks": disks, "processes": procs, "services": services, "net": net, "ports": ports, "docker": docker,
         "users": g("who").lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
@@ -664,7 +751,7 @@ pub fn parse_ps_table(text: &str) -> Vec<Value> {
             let get = |i: Option<usize>| i.and_then(|i| f.get(i).copied());
             let num = |i: Option<usize>| get(i).and_then(|x| x.parse::<f64>().ok());
             Some(json!({ "pid": pid, "user": get(user).unwrap_or(""), "cpu": num(cpu), "mem": num(mem),
-                         "rss": get(rss).and_then(|x| x.parse::<u64>().ok()).map(|k| k * 1024), "time": get(time).unwrap_or(""), "cmd": cmd }))
+                         "rss": get(rss).and_then(|x| x.parse::<u64>().ok()).map(|k| k.saturating_mul(1024)), "time": get(time).unwrap_or(""), "cmd": cmd }))
         })
         .collect()
 }
@@ -745,56 +832,82 @@ fn pty_dim(v: u64) -> u32 {
 async fn shell(State(st): State<AppState>, ws: WebSocketUpgrade, Query(q): Query<ShellQ>) -> Response {
     ws.on_upgrade(move |mut sock| async move {
         let fail = |e: String| Message::Binary(format!("\r\n\x1b[31m{e}\x1b[0m\r\n").into_bytes().into());
-        let handle = match handle_for(&st, &q.id).await {
-            Ok((_, h)) => h,
-            Err(e) => {
-                let _ = sock.send(fail(e)).await;
-                return;
-            }
-        };
         let ch = async {
-            let ch = handle.channel_open_session().await.map_err(|e| e.to_string())?;
+            let (_, handle, ch) = open_channel(&st, &q.id).await?;
             ch.request_pty(false, "xterm-256color", pty_dim(q.cols as u64), pty_dim(q.rows as u64), 0, 0, &[]).await.map_err(|e| e.to_string())?;
             ch.request_shell(false).await.map_err(|e| e.to_string())?;
-            Ok::<_, String>(ch)
+            Ok::<_, String>((handle, ch))
         }
         .await;
-        let mut ch = match ch {
+        // `_handle` keeps the connection open as long as this shell.
+        let (_handle, ch) = match ch {
             Ok(c) => c,
             Err(e) => {
                 let _ = sock.send(fail(e)).await;
                 return;
             }
         };
-        loop {
-            tokio::select! {
-                msg = ch.wait() => match msg {
+        // Input and output run side by side: sending waits while the remote program does not read,
+        // and if the output were not read meanwhile (a big paste being echoed) it would fill up
+        // and block the whole connection for good, with every other request to this host.
+        let (mut rx, tx) = ch.split();
+        let (mut sink, mut stream) = sock.split();
+        let output = async {
+            let mut deadline = None;
+            loop {
+                let msg = match deadline {
+                    None => rx.wait().await,
+                    Some(t) => tokio::time::timeout_at(t, rx.wait()).await.unwrap_or(None),
+                };
+                match msg {
                     Some(russh::ChannelMsg::Data { data }) | Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
-                        if sock.send(Message::Binary(data.to_vec().into())).await.is_err() { break; }
+                        if sink.send(Message::Binary(data.to_vec().into())).await.is_err() {
+                            break;
+                        }
                     }
-                    Some(russh::ChannelMsg::ExitStatus { .. }) | Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => break,
+                    // The last output may come after the exit status; a background job holding
+                    // the terminal must not keep the closed shell open though.
+                    Some(russh::ChannelMsg::ExitStatus { .. }) | Some(russh::ChannelMsg::ExitSignal { .. }) => {
+                        deadline.get_or_insert(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                    Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => break,
                     _ => {}
-                },
-                m = sock.recv() => match m {
-                    Some(Ok(Message::Binary(b))) => { if ch.data(&b[..]).await.is_err() { break; } }
-                    Some(Ok(Message::Text(t))) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                            if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
-                                let c = r.first().and_then(|x| x.as_u64()).unwrap_or(80);
-                                let rws = r.get(1).and_then(|x| x.as_u64()).unwrap_or(24);
-                                let _ = ch.window_change(pty_dim(c), pty_dim(rws), 0, 0).await;
-                            } else if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
-                                if ch.data(d.as_bytes()).await.is_err() { break; }
+                }
+            }
+        };
+        let input = async {
+            while let Some(Ok(m)) = stream.next().await {
+                match m {
+                    Message::Binary(b) => {
+                        if tx.data(&b[..]).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Text(t) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                        if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
+                            let c = r.first().and_then(|x| x.as_u64()).unwrap_or(80);
+                            let rws = r.get(1).and_then(|x| x.as_u64()).unwrap_or(24);
+                            let _ = tx.window_change(pty_dim(c), pty_dim(rws), 0, 0).await;
+                        } else if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
+                            if tx.data(d.as_bytes()).await.is_err() {
+                                break;
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Message::Close(_) => break,
                     _ => {}
-                },
+                }
             }
+        };
+        tokio::select! {
+            _ = output => {}
+            _ = input => {}
         }
-        let _ = ch.close().await;
-        let _ = sock.send(Message::Binary(b"\r\n[SSH session closed]\r\n".to_vec().into())).await;
+        // Unread output would keep the connection waiting for this shell.
+        drop(rx);
+        let _ = tx.close().await;
+        let _ = sink.send(Message::Binary(b"\r\n[SSH session closed]\r\n".to_vec().into())).await;
     })
 }
 
@@ -855,6 +968,46 @@ mod tests {
         assert_eq!(v["mem"]["used"], 600 * 1024);
         assert_eq!(v["disks"][0]["mount"], "/");
         assert_eq!(v["services"][0]["name"], "nginx");
+    }
+
+    #[test]
+    fn overview_old_kernel_and_absurd_numbers() {
+        // No MemAvailable (kernel before 3.14): free + buffers + cached.
+        let v = super::parse_overview("@@@mem\nMemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 50 kB\nCached: 250 kB\n@@@end\n");
+        assert_eq!(v["mem"]["available"], 400 * 1024);
+        assert_eq!(v["mem"]["used"], 600 * 1024);
+        // Numbers that do not fit once turned into bytes must not panic.
+        let max = u64::MAX;
+        let v = super::parse_overview(&format!("@@@mem\nMemTotal: {max} kB\n@@@df\nhead\n/dev/a ext4 {max} 1 1 1% /\n@@@end\n"));
+        assert_eq!(v["disks"][0]["size"], max);
+        // Guest time is already counted in user time: 100 busy of 200.
+        assert_eq!(super::cpu_percent("cpu 0 0 0 0 0 0 0 0 0 0", "cpu 100 0 0 100 0 0 0 0 100 0"), Some(50.0));
+    }
+
+    #[test]
+    fn pooled_connection_only_serves_the_same_login() {
+        let a = super::Host { id: "x".into(), name: "a".into(), host: "h1".into(), port: 22, user: "u".into(), ..Default::default() };
+        // A new name or group needs no new login.
+        assert!(super::same_login(&a, &super::Host { name: "b".into(), group: "g".into(), ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { host: "h2".into(), ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { port: 23, ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { user: "root".into(), ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { secret: "00".into(), ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { auth: "key".into(), ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { key_path: "~/.ssh/other".into(), ..a.clone() }));
+    }
+
+    #[test]
+    fn missing_or_unreadable_secret_is_a_login_problem() {
+        let pw = super::Host { auth: "password".into(), ..Default::default() };
+        assert_eq!(super::usable_secret(&pw), Err(super::NO_PASSWORD.to_string()));
+        // A key without a passphrase needs no secret.
+        assert_eq!(super::usable_secret(&super::Host { auth: "key".into(), ..Default::default() }), Ok(None));
+        // Not hex, so it can never be decrypted.
+        for auth in ["password", "key"] {
+            let e = super::usable_secret(&super::Host { auth: auth.into(), secret: "zz".into(), ..Default::default() }).unwrap_err();
+            assert!(e.contains("Chưa lưu mật khẩu"), "{e}");
+        }
     }
 
     #[test]
