@@ -1907,16 +1907,19 @@ fn timer_card(ui: &mut egui::Ui, p: &Palette, x: &mut Timer, now: Instant, confi
                 crate::icons::show(ui, if x.done { "bell" } else { "timer" }, 15.0, if x.done { p.accent } else { p.fg3 });
                 let w = (ui.available_width() - 104.0).max(60.0);
                 let base = short_len(x.base());
-                let r = ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(base).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(egui::FontId::new(14.0, crate::theme::semibold())));
-                if !r.has_focus() && kit::elide(ui, &x.label, w - 8.0, 14.0) != x.label {
-                    // The field cuts through a letter: "…" over its end. The fill of a finished one
-                    // is see-through and cannot cover it.
-                    if !x.done {
-                        let end = egui::Rect::from_min_max(egui::pos2(r.rect.right() - 16.0, r.rect.top()), r.rect.right_bottom());
-                        ui.painter().rect_filled(end, 0.0, p.bg2);
-                        ui.painter().text(end.left_center(), egui::Align2::LEFT_CENTER, "…", egui::FontId::new(14.0, crate::theme::semibold()), p.fg);
-                    }
-                    r.on_hover_text(x.label.as_str());
+                let font = egui::FontId::new(14.0, crate::theme::semibold());
+                let id = ui.make_persistent_id("label");
+                // Not being edited, a label too long for the field ends in "…": it is drawn over
+                // the field, whose own text would be cut through a letter.
+                let short = (!ui.memory(|m| m.has_focus(id))).then(|| kit::elide_with(&x.label, w - 8.0, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x))).filter(|s| *s != x.label);
+                let mut edit = egui::TextEdit::singleline(&mut x.label).id(id).hint_text(base).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(font.clone());
+                if short.is_some() {
+                    edit = edit.text_color(egui::Color32::TRANSPARENT);
+                }
+                let out = edit.show(ui);
+                if let Some(s) = short {
+                    ui.painter().text(egui::pos2(out.text_clip_rect.left(), out.response.rect.center().y), egui::Align2::LEFT_CENTER, s, font, p.fg);
+                    out.response.response.clone().on_hover_text(x.label.as_str());
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let started = !x.done && !x.run.elapsed(now).is_zero();
@@ -1967,7 +1970,7 @@ fn timer_card(ui: &mut egui::Ui, p: &Palette, x: &mut Timer, now: Instant, confi
                             x.rewind();
                             x.run.start(Instant::now());
                         }
-                        if kit::btn(ui, p, "check", t("Tắt")).on_hover_text(t("Đưa về lúc đầu, không chạy")).clicked() {
+                        if kit::btn(ui, p, "check", t("Tắt chuông")).on_hover_text(t("Đưa về lúc đầu, không chạy")).clicked() {
                             x.rewind();
                         }
                     } else {

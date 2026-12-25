@@ -9538,6 +9538,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Nháy thanh tác vụ khi lệnh dài chạy xong", "Flash the taskbar when a long command ends"),
             ("Lệnh chạy từ 10 giây trở lên, xong khi bạn đang ở ứng dụng khác", "Commands of 10 seconds or more that end while you are in another app"),
             ("Tên file có $ hoặc dấu `, shell này có thể hiểu là lệnh: đã sao chép đường dẫn thay vì dán vào dấu nhắc.", "The file name has a $ or a backtick, which this shell may run as a command: the path was copied instead of typed at the prompt."),
+            ("Không trong suốt", "Not transparent"),
+            ("Tắt chuông", "Dismiss"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())

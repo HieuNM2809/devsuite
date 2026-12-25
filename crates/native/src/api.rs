@@ -4952,7 +4952,7 @@ fn exchange_ui(ui: &mut egui::Ui, p: &Palette, spec: &Value, response: Result<&V
         }
         Err(err) => sections.push((tr("Lỗi"), err.to_string())),
     }
-    for (k, (t, s)) in sections.into_iter().enumerate() {
+    for (k, (t, s)) in sections.into_iter().filter(|x| !x.1.is_empty()).enumerate() {
         ui.horizontal(|ui| {
             ui.label(RichText::new(t).size(11.0).family(crate::theme::semibold()).color(p.fg3));
             // Copies what shows (credentials stay hidden while masked).

@@ -2838,7 +2838,7 @@ impl State {
             }
             row(ui, t("Dung lượng tệp"), info.file_size.map_or_else(|| "—".into(), |n| if n < 1024 { human_size(n) } else { format!("{} ({n} B)", human_size(n)) }));
             row(ui, t("Kiểu màu"), info.color.clone());
-            row(ui, t("Trong suốt"), if alpha { t("Có kênh alpha").into() } else { t("Không").into() });
+            row(ui, t("Trong suốt"), if alpha { t("Có kênh alpha").into() } else { t("Không trong suốt").into() });
             if info.gif {
                 row(ui, "GIF", t("Chỉ khung hình đầu").into());
             }
