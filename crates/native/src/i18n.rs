@@ -8997,6 +8997,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("File có dòng <<<<<<< hoặc >>>>>>> không đủ cặp nên không tách được hai bên. Sửa tay ở tab Kết quả (F8 tìm dấu xung đột), rồi lưu.", "The file has a <<<<<<< or >>>>>>> line without its pair, so the two sides cannot be split. Fix it by hand on the Result tab (F8 finds conflict markers), then save."),
             ("Khối này có nhiều dòng =======: chỗ tách hai bên có thể sai. Xem kỹ hai bên, hoặc sửa tay ở tab Kết quả.", "This block has more than one ======= line, so the sides may be split in the wrong place. Check both sides, or edit by hand on the Result tab."),
             ("Xoá file", "Delete file"),
+            ("Gồm cài đặt các tool, ngày đã lưu trong Lịch, máy Linux và kết nối DB (không kèm mật khẩu).", "Includes tool settings, dates saved in Calendar, Linux hosts and DB connections (without passwords)."),
+            ("Kéo trên thanh bên hoặc dùng mũi tên để đổi thứ tự:", "Drag on the sidebar or use the arrows to reorder:"),
         ])
     })
 }
