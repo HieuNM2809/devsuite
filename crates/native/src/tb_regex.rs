@@ -610,9 +610,14 @@ pub mod engine {
                         };
                         (i + 1, d.to_string())
                     };
-                    let lazy = ch(j) == Some('?');
+                    // With x on, the parser allows spaces before the "?" of a counted repetition.
+                    let mut q = j;
+                    while c == '{' && x && ch(q).is_some_and(char::is_whitespace) {
+                        q += 1;
+                    }
+                    let lazy = ch(q) == Some('?');
                     if lazy {
-                        j += 1;
+                        j = q + 1;
                     }
                     let prev = out.iter().rev().find(|t| !matches!(t.kind, Tk::Space | Tk::Comment)).map(|t| t.kind);
                     if matches!(prev, None | Some(Tk::Open) | Some(Tk::Alt) | Some(Tk::Flags)) {
@@ -620,16 +625,14 @@ pub mod engine {
                         i = j;
                         continue;
                     }
-                    // A quantifier after "abc" repeats only "c": split it off.
-                    if let Some(last) = out.last_mut() {
-                        if last.kind == Tk::Literal && last.end == start {
-                            let lit = &pat[last.start..last.end];
-                            if let Some((k, _)) = lit.char_indices().last().filter(|(k, _)| *k > 0) {
-                                let cut = last.start + k;
-                                let d = last.depth;
-                                last.end = cut;
-                                out.push(Tok { start: cut, end: start, kind: Tk::Literal, depth: d, desc: String::new() });
-                            }
+                    // A quantifier after "abc" repeats only "c": split it off (with x on, also
+                    // across the spaces and comments between them).
+                    if let Some(q) = out.iter().rposition(|t| !matches!(t.kind, Tk::Space | Tk::Comment)).filter(|q| out[*q].kind == Tk::Literal) {
+                        let last = &mut out[q];
+                        if let Some((k, _)) = pat[last.start..last.end].char_indices().last().filter(|(k, _)| *k > 0) {
+                            let one = Tok { start: last.start + k, ..last.clone() };
+                            last.end = one.start;
+                            out.insert(q + 1, one);
                         }
                     }
                     let mode = if lazy != swap { t("lười, càng ít càng tốt") } else { t("tham lam, càng nhiều càng tốt") };
@@ -660,6 +663,13 @@ pub mod engine {
                             stack.push((None, outer));
                             i += 4;
                         }
+                        // Atomic, branch-reset and quoted-name groups of other engines: marked at the
+                        // "(?>", so the groups inside and the closing ")" are still read as such.
+                        Some('>') | Some('|') | Some('\'') => {
+                            push(&mut out, i + 3, Tk::Bad, t("Cú pháp nhóm không hợp lệ").to_string());
+                            stack.push((None, outer));
+                            i += 3;
+                        }
                         Some('<') | Some('P') => {
                             let k0 = if ch(i + 2) == Some('P') { i + 3 } else { i + 2 };
                             if ch(k0) != Some('<') {
@@ -674,6 +684,8 @@ pub mod engine {
                             }
                             if ch(j) != Some('>') {
                                 push(&mut out, j, Tk::Bad, t("Tên nhóm chưa đóng: thiếu “>”").to_string());
+                                // The ")" that follows closes this group.
+                                stack.push((None, outer));
                                 i = j;
                                 continue;
                             }
@@ -708,6 +720,9 @@ pub mod engine {
                             let close = ch(j);
                             if bad || close.is_none() || (on.is_empty() && off.is_empty()) {
                                 push(&mut out, (j + 1).min(n), Tk::Bad, t("Cờ không hợp lệ").to_string());
+                                if close != Some(')') {
+                                    stack.push((None, outer));
+                                }
                                 i = (j + 1).min(n);
                                 continue;
                             }
@@ -889,7 +904,7 @@ pub mod engine {
                 }
             }
             '1'..='9' => fixed(Tk::Bad, "Tham chiếu ngược (\\1) không được hỗ trợ"),
-            c if c.is_ascii_punctuation() || c == ' ' || c == '#' => (i + 2, Tk::Escape, tf(format!("Ký tự “{}” (đã thoát)", show_char(c)))),
+            c if c.is_ascii() && !c.is_ascii_alphanumeric() => (i + 2, Tk::Escape, tf(format!("Ký tự “{}” (đã thoát)", show_char(c)))),
             _ => fixed(Tk::Bad, "Chuỗi thoát không hợp lệ"),
         }
     }
@@ -903,19 +918,45 @@ pub mod engine {
     /// a pasted run of thousands of "[" must not overflow the stack of the UI thread.
     const MAX_CLASS_DEPTH: usize = 64;
 
+    /// The names `regex` knows between "[:" and ":]".
+    const POSIX: &[&str] = &["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"];
+
     fn class_at(cs: &[(usize, char)], i: usize, x: bool, depth: usize) -> (usize, bool, Vec<String>, bool) {
         let n = cs.len();
         if depth > MAX_CLASS_DEPTH {
             return (n, false, Vec::new(), false);
         }
         let ch = |k: usize| cs.get(k).map(|c| c.1);
-        let mut j = i + 1;
+        // With x on, spaces and comments are skipped inside a class too.
+        let skip = |mut j: usize| {
+            while x && j < n {
+                if cs[j].1.is_whitespace() {
+                    j += 1;
+                } else if cs[j].1 == '#' {
+                    while j < n && cs[j].1 != '\n' {
+                        j += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            j
+        };
+        let mut j = skip(i + 1);
         let neg = ch(j) == Some('^');
         if neg {
-            j += 1;
+            j = skip(j + 1);
         }
         let mut items: Vec<String> = Vec::new();
-        let mut first = true;
+        // Leading "-" are literals, and so is a "]" that comes first.
+        while ch(j) == Some('-') {
+            items.push("-".into());
+            j = skip(j + 1);
+        }
+        if items.is_empty() && ch(j) == Some(']') {
+            items.push("]".into());
+            j += 1;
+        }
         // One class member at j (a char or an escape): its text and the index after it.
         let member = |j: usize| -> (String, usize) {
             if ch(j) == Some('\\') {
@@ -967,31 +1008,21 @@ pub mod engine {
                 (ch(j).map(show_char).unwrap_or_default(), j + 1)
             }
         };
-        while j < n {
-            let c = cs[j].1;
-            if c == ']' && !first {
+        loop {
+            j = skip(j);
+            let Some(c) = ch(j) else { break };
+            if c == ']' {
                 return (j + 1, true, items, neg);
             }
-            // With x on, what is skipped before a leading "]" leaves it a literal.
-            first = first && x && (c.is_whitespace() || c == '#');
-            if x && c.is_whitespace() {
-                j += 1;
-                continue;
-            }
-            // With x on a comment runs to the end of the line inside a class too.
-            if x && c == '#' {
-                while j < n && cs[j].1 != '\n' {
-                    j += 1;
-                }
-                continue;
-            }
             if c == '[' && ch(j + 1) == Some(':') {
-                // POSIX class [:alpha:] / [:^alpha:]
-                let mut k = j + 2;
-                while k + 1 < n && !(cs[k].1 == ':' && cs[k + 1].1 == ']') {
+                // POSIX class [:alpha:] / [:^alpha:]; with another name it is a nested class.
+                let a = if ch(j + 2) == Some('^') { j + 3 } else { j + 2 };
+                let mut k = a;
+                while ch(k).is_some_and(|c| c.is_ascii_alphabetic()) {
                     k += 1;
                 }
-                if k + 1 < n {
+                let name: String = cs[a..k].iter().map(|c| c.1).collect();
+                if POSIX.contains(&name.as_str()) && ch(k) == Some(':') && ch(k + 1) == Some(']') {
                     items.push(cs[j..k + 2].iter().map(|c| c.1).collect());
                     j = k + 2;
                     continue;
@@ -1012,8 +1043,11 @@ pub mod engine {
                 continue;
             }
             let (a, k) = member(j);
-            if ch(k) == Some('-') && ch(k + 1).is_some_and(|d| d != ']') {
-                let (b, k2) = member(k + 1);
+            // "a-]" ends with a literal "-" and "a--" starts a difference: no range.
+            let dash = skip(k);
+            let to = skip(dash + 1);
+            if ch(dash) == Some('-') && ch(to).is_some_and(|d| d != ']' && d != '-') {
+                let (b, k2) = member(to);
                 items.push(format!("{}–{}", a, b));
                 j = k2;
             } else {
@@ -1228,7 +1262,7 @@ pub mod engine {
     pub fn slashed(pat: &str) -> String {
         walk(pat, false, |out, s, _| match s {
             "/" => out.push_str("\\/"),
-            "\n" => out.push_str("\\n"),
+            "\n" | "\\\n" => out.push_str("\\n"),
             "\r" => out.push_str("\\r"),
             _ => out.push_str(s),
         })
@@ -1302,7 +1336,7 @@ pub mod engine {
             CodeLang::Go => {
                 let inline: String = f.letters().chars().filter(|c| "imsU".contains(*c)).collect();
                 let full = format!("{}{}", if inline.is_empty() { String::new() } else { format!("(?{})", inline) }, pat);
-                let lit = if full.contains('`') { c_quoted(&full) } else { format!("`{}`", full) };
+                let lit = if full.contains(['`', '\r']) { c_quoted(&full) } else { format!("`{}`", full) };
                 format!("re := regexp.MustCompile({})\nfor _, m := range re.FindAllStringSubmatch(text, -1) {{\n\tfmt.Println(m)\n}}", lit)
             }
             CodeLang::Java => {
@@ -1319,7 +1353,10 @@ pub mod engine {
             CodeLang::Php => {
                 let mut fl: String = f.letters().chars().filter(|c| "imsxU".contains(*c)).collect();
                 fl.push('u');
-                let lit = format!("/{}/{}", slashed(pat), fl).replace('\\', "\\\\").replace('\'', "\\'");
+                // Line breaks stay as they are: as \n they would, with x, be matched instead of
+                // ignored, and a comment would never end.
+                let body = walk(pat, false, |out, s, _| out.push_str(if s == "/" { "\\/" } else { s }));
+                let lit = format!("/{}/{}", body, fl).replace('\\', "\\\\").replace('\'', "\\'");
                 format!("preg_match_all('{}', $text, $matches, PREG_SET_ORDER);\nprint_r($matches);", lit)
             }
         };
@@ -1551,8 +1588,9 @@ pub mod engine {
         let mut n = 0usize;
         for tk in toks {
             let src = pat.get(tk.start..tk.end).unwrap_or("");
-            let look = tk.kind == Tk::Bad && src.starts_with("(?") && (src.ends_with('=') || src.ends_with('!') || src == "(?P");
-            if tk.kind == Tk::Open || look {
+            // As in `explain`: a rejected "(?…" still opens a group, unless it holds its own ")".
+            let bad_open = tk.kind == Tk::Bad && src.starts_with("(?") && !src.ends_with(')');
+            if tk.kind == Tk::Open || bad_open {
                 let (index, name) = if !src.starts_with("(?") {
                     n += 1;
                     (Some(n), None)
@@ -3553,6 +3591,10 @@ impl State {
             if out {
                 self.out_tab = tab.is_none();
             }
+            // Only the explanation keeps a part of the pattern lit.
+            if tab != Some(Side::Explain) || self.explain_tree {
+                self.hover_tok = None;
+            }
             let Some(side) = tab else {
                 self.output(ui, p);
                 return;
@@ -3777,7 +3819,7 @@ impl State {
                         painter.rect_filled(chip, 4.0, bg);
                         painter.text(chip.center(), egui::Align2::CENTER_CENTER, format!("{}", k + 1), small.clone(), p.fg);
                         value_x = rect.left() + 56.0;
-                        (get(h.start, h.end).to_string(), Some((h.cs, h.ce)), p.fg)
+                        (get(h.start, h.end), Some((h.cs, h.ce)), p.fg)
                     }
                     Some(g) => {
                         let gc = group_color(p, g);
@@ -3789,16 +3831,16 @@ impl State {
                             Some((a, b)) => {
                                 let cs = char_at(text, h.start, h.cs, a);
                                 let ce = cs + get(a, b).chars().count();
-                                (get(a, b).to_string(), Some((cs, ce)), p.fg)
+                                (get(a, b), Some((cs, ce)), p.fg)
                             }
-                            None => (t("(không tham gia)").to_string(), None, p.fg3),
+                            None => (t("(không tham gia)"), None, p.fg3),
                         }
                     }
                 };
                 let span_s = span.map_or(String::new(), |(a, b)| format!("{}–{}", a, b));
                 let sw = if span_s.is_empty() { 0.0 } else { painter.text(egui::pos2(rect.right() - 6.0, cy), egui::Align2::RIGHT_CENTER, &span_s, small.clone(), p.fg3).width() + 12.0 };
                 let room = rect.right() - 6.0 - sw - value_x;
-                let shown = if val.is_empty() && span.is_some() { t("(chuỗi rỗng)").to_string() } else { one_line(&val, 300) };
+                let shown = if val.is_empty() && span.is_some() { t("(chuỗi rỗng)").to_string() } else if !val.is_empty() && val.chars().take(300).all(|c| c == '\r') { "\\r".to_string() } else { one_line(val, 300) };
                 // "(empty)" and "(took no part)" are notes, not text that was matched: not in monospace.
                 let vfont = if span.is_none() || val.is_empty() { egui::FontId::proportional(12.5) } else { mono() };
                 let shown = kit::elide_with(&shown, room, |s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), vfont.clone(), p.fg).size().x));
@@ -3834,7 +3876,7 @@ impl State {
                 }
                 resp.context_menu(|ui| {
                     if ui.button(t("Sao chép giá trị")).clicked() {
-                        ui.ctx().copy_text(val.clone());
+                        ui.ctx().copy_text(val.to_string());
                         ui.close();
                     }
                     if g.is_none() && !h.groups.is_empty() && ui.button(t("Sao chép các nhóm (mỗi nhóm một dòng)")).clicked() {
@@ -4247,15 +4289,23 @@ impl State {
                         let measure = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), vfont.clone(), p.fg).size().x);
                         // The value gets the room it needs, up to 45% of the row; the source the rest.
                         let vw = if vtext.is_empty() { 0.0 } else { (measure(&vtext) + 1.0).min(room * 0.45) };
-                        let vtext = kit::elide_with(&vtext, vw, measure);
+                        let full = vtext;
+                        let vtext = kit::elide_with(&full, vw, measure);
                         let shown = elide_mono(ui, &src, (room - vw - 14.0).max(20.0), MONO);
-                        ui.label(RichText::new(shown).font(mono()).color(p.fg2)).on_hover_text(src.clone());
+                        let mut tip = if shown == src { String::new() } else { src.clone() };
+                        ui.label(RichText::new(shown).font(mono()).color(p.fg2));
                         if !vtext.is_empty() {
+                            if vtext != full {
+                                tip = if tip.is_empty() { full } else { format!("{}\n{}", tip, full) };
+                            }
                             ui.label(RichText::new(vtext).font(vfont.clone()).color(vcol));
                         }
-                    })
-                    .response;
+                        tip
+                    });
+                let (tip, resp) = (resp.inner, resp.response);
                 let resp = ui.interact(resp.rect, ui.scope_id().with(("tbre-gnode", i)), Sense::click());
+                // On the row: it lies over its labels, whose own tooltips never show.
+                let resp = if tip.is_empty() { resp } else { resp.on_hover_text(RichText::new(tip).font(mono())) };
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -4288,7 +4338,8 @@ impl State {
                 if tk.kind == Tk::Space {
                     continue;
                 }
-                let src = one_line(self.pattern.get(tk.start..tk.end).unwrap_or(""), 60);
+                let all = self.pattern.get(tk.start..tk.end).unwrap_or("");
+                let src = one_line(all, 60);
                 let col = tok_color(p, tk.kind);
                 let resp = ui
                     .horizontal(|ui| {
@@ -4298,14 +4349,17 @@ impl State {
                             ui.painter().vline(r.left() - 7.0, egui::Rangef::new(r.top() - 3.0, r.top() + 29.0), Stroke::new(1.0, p.border));
                         }
                         // A long literal leaves half of the row for its description.
-                        let src = elide_mono(ui, &src, (ui.available_width() * 0.5).max(40.0), MONO);
+                        let shown = elide_mono(ui, &src, (ui.available_width() * 0.5).max(40.0), MONO);
+                        let cut = shown != src || all.chars().nth(60).is_some();
                         egui::Frame::new().fill(col.gamma_multiply(if p.dark { 0.16 } else { 0.10 })).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 2)).show(ui, |ui| {
-                            ui.label(RichText::new(src).font(mono()).color(col));
+                            ui.label(RichText::new(shown).font(mono()).color(col));
                         });
                         ui.add(egui::Label::new(RichText::new(&tk.desc).size(12.5).color(if tk.kind == Tk::Bad { kit::RED } else { p.fg2 })).wrap());
-                    })
-                    .response;
+                        cut
+                    });
+                let (cut, resp) = (resp.inner, resp.response);
                 let resp = ui.interact(resp.rect, ui.scope_id().with(("tbre-tok", k)), Sense::click());
+                let resp = if cut { resp.on_hover_text(RichText::new(one_line(all, 1200)).font(mono())) } else { resp };
                 if resp.hovered() {
                     hover = Some(k);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -4937,6 +4991,63 @@ mod tests {
         let p = "[a#]\nb]";
         assert!(build(p, x).unwrap().is_match("b"));
         assert_eq!(explain(p, x).len(), 1);
+    }
+
+    #[test]
+    fn explains_classes_as_the_parser_reads_them() {
+        let f = Flags::default();
+        let x = Flags { x: true, ..f };
+        let class = |p: &str, f: Flags| {
+            assert!(build(p, f).is_ok(), "{p}");
+            let t = explain(p, f);
+            assert_eq!((t.len(), t[0].kind), (1, Tk::Class), "{p}");
+            t[0].desc.clone()
+        };
+        // A difference after a single member is no range.
+        let d = class(r"[\w--\d]", f);
+        assert!(d.contains("\\w, ") && d.ends_with(", \\d") && !d.contains('–'), "{d}");
+        // Leading dashes are literals, and a range follows as usual.
+        assert!(class("[--a-c]", f).ends_with("-, a–c"));
+        assert!(class("[a-]", f).ends_with("a, -"));
+        assert!(class("[]a]", f).ends_with("], a"));
+        // Spaces around the dash of a range, with x on.
+        assert!(class("[ a - z ]", x).ends_with("a–z"));
+        assert!(class("[ ^ ]a]", x).ends_with("], a"));
+        assert!(class("[[:alpha:]_]", f).ends_with("[:alpha:], _"));
+        // No POSIX name: a nested class.
+        assert!(class("[[:a]b:]", f).ends_with("[: a], b, :"));
+    }
+
+    #[test]
+    fn explains_quantifier_across_spaces() {
+        let x = Flags { x: true, ..Default::default() };
+        let src = |p: &str| explain(p, x).iter().map(|t| p[t.start..t.end].to_string()).collect::<Vec<_>>();
+        assert_eq!(src("ab +"), vec!["a", "b", " ", "+"]);
+        assert_eq!(src("đỗ # c\n*"), vec!["đ", "ỗ", " ", "# c", "\n", "*"]);
+        assert_eq!(src("a{2} ?"), vec!["a", "{2} ?"]);
+        assert!(build("a{2} ?", x).is_ok());
+    }
+
+    #[test]
+    fn rejected_groups_keep_their_parentheses() {
+        for p in ["(?>(a)b)", "(?<n)", "(?z:a)", "(?|a|b)", "(?z)a", "(?'n'a)"] {
+            let toks = explain(p, Flags::default());
+            assert!(build(p, Flags::default()).is_err(), "{p}");
+            assert_eq!(toks.iter().filter(|t| t.kind == Tk::Bad).count(), 1, "{p}");
+        }
+        let t = tree("(?>(a)b)c");
+        assert_eq!((t[1].0, t[1].2.as_str()), (None, "(?>(a)b)"));
+        assert_eq!((t[2].0, t[2].2.as_str(), t[2].3), (Some(1), "(a)", 2));
+        assert_eq!(tree("(?z:a)(b)")[2].3, 1);
+        assert_eq!(tree("(?z)(b)")[1].3, 1);
+    }
+
+    #[test]
+    fn php_keeps_line_breaks() {
+        let php = code_snippet(CodeLang::Php, "a # c/d\nb", Flags { x: true, ..Default::default() });
+        assert!(php.contains("'/a # c\\\\/d\nb/xu'"), "{}", php);
+        assert_eq!(slashed("a\\\nb"), r"a\nb");
+        assert!(code_snippet(CodeLang::Go, "a\rb", Flags::default()).contains(r#""a\rb""#));
     }
 
     #[test]
