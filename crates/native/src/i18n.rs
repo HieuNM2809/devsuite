@@ -9197,6 +9197,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("File đã bị thay thế trong lúc đang đọc: hãy thử lại", "The file was replaced while it was being read: try again"),
             ("Không đọc được dòng này", "This line could not be read"),
             ("Chỉ tìm trong 256 KB đầu của {} dòng quá dài", "Searched only in their first 256 KB: {} lines"),
+            ("Không lưu được bản nháp Markdown; sẽ tự thử lại", "Could not save the Markdown draft; it will be tried again"),
+            ("Đã xuất HTML: {name}. Không nhúng {n} ảnh vì quá lớn; cần giữ các tệp ảnh đi kèm", "Exported HTML: {name}. {n} images were too big to embed; keep the image files with it"),
         ])
     })
 }
