@@ -9245,6 +9245,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("{} ảnh mất hồ sơ màu (ICC) khi lưu {}: màu có thể khác ảnh gốc", "{} images lost their colour profile (ICC) when saved as {}: colours may differ from the original"),
             ("Hồ sơ màu (ICC) của ảnh không giữ được ở định dạng này: màu có thể khác ảnh gốc.", "This format cannot keep the image's colour profile (ICC): colours may differ from the original."),
             ("BMP, GIF và ICO không giữ hồ sơ màu (ICC): ảnh Display P3 hoặc Adobe RGB sẽ lệch màu.", "BMP, GIF and ICO do not keep the colour profile (ICC): Display P3 and Adobe RGB images will look different."),
+            ("Đang xử lý, chưa sao chép được: thử lại khi xong", "Still processing, nothing copied: try again when it is done"),
         ])
     })
 }
