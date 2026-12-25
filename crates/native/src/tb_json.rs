@@ -3934,10 +3934,12 @@ pub fn tokens(s: &str) -> Vec<(usize, Tok)> {
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::kit;
+use crate::tb_markdown::{file_name, hash_of, keep_eol, same_path, split_eol, stamp_of, Stamp};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -4028,6 +4030,113 @@ impl<K: PartialEq + Clone, T: Send + 'static> Bg<K, T> {
     fn busy(&self) -> bool {
         self.pending.is_some()
     }
+}
+
+/// How a file's bytes are text.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Enc {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl Enc {
+    fn of(bytes: &[u8]) -> Enc {
+        match bytes {
+            [0xef, 0xbb, 0xbf, ..] => Enc::Utf8Bom,
+            [0xff, 0xfe, ..] => Enc::Utf16Le,
+            [0xfe, 0xff, ..] => Enc::Utf16Be,
+            _ => Enc::Utf8,
+        }
+    }
+
+    /// Writes `s` to `path` in this encoding, atomically.
+    fn write(self, path: &Path, s: &str) -> Result<(), String> {
+        let wide = |f: fn(u16) -> [u8; 2]| std::iter::once(0xfeff).chain(s.encode_utf16()).flat_map(f).collect::<Vec<u8>>();
+        match self {
+            Enc::Utf8 => crate::theme::write_atomic(path, s),
+            Enc::Utf8Bom => crate::theme::write_atomic(path, &format!("\u{feff}{s}")),
+            Enc::Utf16Le => crate::tb_image::write_bytes_atomic(path, &wide(u16::to_le_bytes)),
+            Enc::Utf16Be => crate::tb_image::write_bytes_atomic(path, &wide(u16::to_be_bytes)),
+        }
+    }
+}
+
+/// The file the editor's text was read from or saved to. The editor has `\n` line ends; the
+/// file keeps its own, and its encoding.
+#[derive(Clone, Debug)]
+struct DocFile {
+    path: PathBuf,
+    enc: Enc,
+    crlf: bool,
+    /// The file's stamp and the hash of its text (with `\n`) when last read or written here.
+    stamp: Option<Stamp>,
+    hash: u64,
+}
+
+/// A text the toolbar's undo or redo puts back, with the file it belongs to: another file's text
+/// must never be saved under the name of the one open now.
+struct Step {
+    text: String,
+    file: Option<DocFile>,
+}
+
+/// How saving the document went.
+enum Wrote {
+    Done(DocFile),
+    /// Not written: the file holds something else than what was last read or written here.
+    Conflict,
+    Failed(String),
+}
+
+/// A file's bytes, unless there are too many of them.
+fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if len > MAX_FILE {
+        return Err(tf(format!("Tệp quá lớn ({}), tối đa 64 MB", human_bytes(len as usize))));
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+/// Reads a file for the editor (worker thread). The stamp is taken first, so a change made while
+/// it is read is noticed when saving.
+fn read_doc(path: PathBuf) -> Result<(String, DocFile), String> {
+    let stamp = stamp_of(&path);
+    let bytes = read_capped(&path)?;
+    let enc = Enc::of(&bytes);
+    let text = decode_text(bytes).ok_or_else(|| t("Tệp không phải văn bản UTF-8").to_string())?;
+    let (text, crlf) = split_eol(text);
+    let hash = hash_of(&text);
+    Ok((text, DocFile { path, enc, crlf, stamp, hash }))
+}
+
+/// Mixed line ends are worked out line by line only up to this size.
+const MIXED_MAX: usize = 4 * 1024 * 1024;
+
+/// Writes `text` to `f` (worker thread), unless the file was changed by something else since; `force`
+/// writes anyway.
+fn write_doc(text: &str, mut f: DocFile, force: bool) -> Wrote {
+    let hash = hash_of(text);
+    let mut old = None;
+    if !force {
+        let now = stamp_of(&f.path);
+        old = read_capped(&f.path).ok().and_then(decode_text);
+        if now.is_some() && now != f.stamp {
+            let disk = old.as_ref().map(|s| hash_of(&split_eol(s.clone()).0));
+            // Not readable as text: changed too.
+            if disk.is_none_or(|d| d != f.hash && d != hash) {
+                return Wrote::Conflict;
+            }
+        }
+    }
+    let old = old.filter(|o| o.len() <= MIXED_MAX);
+    if let Err(e) = f.enc.write(&f.path, &keep_eol(text, old.as_deref(), f.crlf)) {
+        return Wrote::Failed(e);
+    }
+    f.stamp = stamp_of(&f.path);
+    f.hash = hash;
+    Wrote::Done(f)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -4282,10 +4391,24 @@ pub struct State {
     line_count: (u64, usize),
     s: Saved,
     saved: Saved,
+    /// The file Ctrl+S writes to; None: it asks.
+    file: Option<DocFile>,
+    /// Bumped when `file` becomes another one: a save that ends later does not bring it back.
+    file_ver: u64,
+    /// The input's hash, by input version.
+    input_hash: std::cell::Cell<(u64, u64)>,
+    /// The document being written: (`file_ver`, how it went).
+    doc_job: Bg<u64, Wrote>,
+    /// The file changed on disk: asks before writing over it.
+    conflict: bool,
+    /// The editor's own Ctrl+Z starts anew: it must not bring back another file's text.
+    forget_undo: bool,
+    /// The running action makes another document, not a new form of the one open.
+    detach: bool,
     /// The texts the toolbar's actions replaced, oldest first.
-    undo: Vec<String>,
+    undo: Vec<Step>,
     /// The texts undos replaced, put back by "Làm lại" (cleared by any new change).
-    redo: Vec<String>,
+    redo: Vec<Step>,
     /// What "Xoá", an opened file or a generated schema took out of the CSV box, document B and
     /// the schema box, to put back.
     dropped: [String; 3],
@@ -4313,8 +4436,8 @@ pub struct State {
     code_out: Bg<(u64, Lang, String), Arc<String>>,
     /// The generated code's colours.
     code_hl: crate::syntax::Cache,
-    /// A file being read: (where it goes, text).
-    open_file: Bg<u64, (Dest, Result<String, String>)>,
+    /// A file being read: (where it goes, its text and, for the editor, the file).
+    open_file: Bg<u64, (Dest, Result<(String, Option<DocFile>), String>)>,
     /// The second document of the diff, its version and when it was last typed in.
     diff_b: String,
     diff_gen: u64,
@@ -4368,18 +4491,27 @@ impl Default for State {
         let s = load_saved();
         // Screenshot runs only: DEVSUITE_NATIVE_JSON = "sample" (the example document), "full" (also
         // a query, a document B, a CSV and a schema), "bad" (a document with an error), "menu" (the
-        // "Biến đổi" menu open), "find" (a search), "next" (a half-typed query) or "file:<path>".
+        // "Biến đổi" menu open), "find" (a search), "next" (a half-typed query), "file:<path>"
+        // or "conflict:<path>" (that file open, and the question about a change on disk).
         let demo = std::env::var_os("DEVSUITE_NATIVE_SHOT").and_then(|_| std::env::var("DEVSUITE_NATIVE_JSON").ok()).unwrap_or_default();
         let full = matches!(demo.as_str(), "full" | "menu" | "find" | "next") || demo.starts_with("file:");
+        let opened = demo.strip_prefix("file:").or(demo.strip_prefix("conflict:")).and_then(|f| read_doc(f.into()).ok());
         State {
             input: match demo.as_str() {
                 "bad" => SAMPLE.replacen("4.7,", "4.7", 1),
-                d => match d.strip_prefix("file:") {
-                    Some(f) => std::fs::read(f).ok().and_then(decode_text).unwrap_or_default(),
+                d => match &opened {
+                    Some((s, _)) => s.clone(),
                     None if full || d == "sample" => SAMPLE.into(),
                     None => String::new(),
                 },
             },
+            conflict: opened.is_some() && demo.starts_with("conflict:"),
+            file: opened.map(|o| o.1),
+            file_ver: 0,
+            input_hash: (u64::MAX, 0).into(),
+            doc_job: Bg::default(),
+            forget_undo: false,
+            detach: false,
             gen: 0,
             edited: None,
             parse: Bg::default(),
@@ -4663,23 +4795,61 @@ impl State {
     }
 
     /// Keeps a replaced text for "Hoàn tác"; the oldest ones go when there are too many.
-    fn keep(&mut self, old: String) {
+    fn keep(&mut self, old: Step) {
         self.undo.push(old);
-        while self.undo.len() > 1 && (self.undo.len() > UNDO_STEPS || self.undo.iter().map(String::len).sum::<usize>() > UNDO_BYTES) {
+        while self.undo.len() > 1 && (self.undo.len() > UNDO_STEPS || self.undo.iter().map(|s| s.text.len()).sum::<usize>() > UNDO_BYTES) {
             self.undo.remove(0);
         }
     }
 
-    fn set_input(&mut self, s: String, keep_undo: bool) {
-        let old = std::mem::replace(&mut self.input, s);
+    /// Puts `s` in the editor as the text of `file` (None: of no file yet).
+    fn set_input(&mut self, s: String, file: Option<DocFile>) {
+        let old = Step { text: std::mem::replace(&mut self.input, split_eol(s).0), file: self.file.clone() };
         // Formatting what is formatted already is not a step to undo.
-        if keep_undo && !old.trim().is_empty() && old != self.input {
+        if !old.text.trim().is_empty() && old.text != self.input {
             self.keep(old);
         }
         self.redo.clear();
-        self.force_edit = false;
-        self.cursor = None;
-        self.bump(true);
+        self.set_file(file);
+        self.replaced();
+    }
+
+    fn set_file(&mut self, file: Option<DocFile>) {
+        let same = match (&self.file, &file) {
+            (Some(a), Some(b)) => same_path(&a.path, &b.path),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            self.file_ver += 1;
+            self.forget_undo = true;
+            self.conflict = false;
+        }
+        self.file = file;
+    }
+
+    /// Puts a step back; gives the one it replaced.
+    fn put_step(&mut self, s: Step) -> Step {
+        let old = Step { text: std::mem::replace(&mut self.input, s.text), file: self.file.clone() };
+        // For the file that is open, what is known of it now is newer than the step.
+        if !matches!((&self.file, &s.file), (Some(a), Some(b)) if same_path(&a.path, &b.path)) {
+            self.set_file(s.file);
+        }
+        self.replaced();
+        old
+    }
+
+    /// Whether the editor holds text that is in no file.
+    fn dirty(&self) -> bool {
+        let Some(f) = &self.file else { return !self.input.trim().is_empty() && self.input != SAMPLE };
+        if self.input_hash.get().0 != self.gen {
+            self.input_hash.set((self.gen, hash_of(&self.input)));
+        }
+        self.input_hash.get().1 != f.hash
+    }
+
+    /// What closing DevSuite would lose: this page keeps no draft of the editor's text.
+    pub fn unsaved(&self) -> Option<String> {
+        self.dirty().then(|| self.file.as_ref().map_or_else(|| t("(không tên)").to_string(), |f| file_name(&f.path)))
     }
 
     /// Bookkeeping after the whole input was replaced by the toolbar.
@@ -4754,7 +4924,8 @@ impl State {
                         if self.s.view == View::Csv && self.s.csv_dir == CsvDir::FromCsv && label == t("Đã chuyển CSV sang JSON") {
                             self.s.view = View::Tree;
                         }
-                        self.set_input(s, true);
+                        let file = self.file.clone().filter(|_| !self.detach);
+                        self.set_input(s, file);
                         kit::toast(ctx, kit::Kind::Ok, label);
                         if lone {
                             kit::toast(ctx, kit::Kind::Error, format!("{} {}", lone_text(), t("Bấm Hoàn tác để lấy lại bản cũ.")));
@@ -4764,21 +4935,40 @@ impl State {
                 }
             }
         }
+        if self.doc_job.poll() {
+            if let Some((ver, how)) = self.doc_job.done.take() {
+                let changed = t("Tệp đã bị chương trình khác sửa sau khi mở hoặc lưu ở đây. Ghi đè sẽ làm mất các thay đổi đó.");
+                match how {
+                    Wrote::Done(f) => {
+                        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", f.path.display())));
+                        if ver == self.file_ver {
+                            // The same text under a new name: Ctrl+Z goes on.
+                            let forget = self.forget_undo;
+                            self.set_file(Some(f));
+                            self.forget_undo = forget;
+                        }
+                    }
+                    Wrote::Conflict if ver == self.file_ver => self.conflict = true,
+                    Wrote::Conflict => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {}", changed))),
+                    Wrote::Failed(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {}", e))),
+                }
+            }
+        }
         if self.open_file.poll() {
             if let Some((_, (dest, res))) = self.open_file.done.take() {
                 match res {
-                    Ok(s) if dest == Dest::Csv => replace_box(&mut self.csv_in, &mut self.dropped[0], s),
-                    Ok(s) if dest == Dest::Schema => {
+                    Ok((s, _)) if dest == Dest::Csv => replace_box(&mut self.csv_in, &mut self.dropped[0], s),
+                    Ok((s, _)) if dest == Dest::Schema => {
                         replace_box(&mut self.schema_text, &mut self.dropped[2], s);
                         self.schema_gen += 1;
                         self.schema_edited = None;
                     }
-                    Ok(s) if dest == Dest::Diff => {
+                    Ok((s, _)) if dest == Dest::Diff => {
                         replace_box(&mut self.diff_b, &mut self.dropped[1], s);
                         self.diff_gen += 1;
                         self.diff_edited = None;
                     }
-                    Ok(s) => self.set_input(s, true),
+                    Ok((s, file)) => self.set_input(s, file),
                     Err(e) => kit::toast(ctx, kit::Kind::Error, e),
                 }
             }
@@ -4839,6 +5029,7 @@ impl State {
         let (sort_key, sort_desc) = (self.sort_key.trim().to_string(), self.sort_desc);
         self.seq += 1;
         self.action_from = (self.gen, act);
+        self.detach = act == Act::FromCsv;
         let job = move |text: &str| -> (String, Result<String, String>) {
             let (label, res) = match act {
                 Act::Format => (t("Đã định dạng"), parse(&text).map(|v| to_text(&v, indent)).map_err(|e| e.describe())),
@@ -4919,16 +5110,70 @@ impl State {
     fn load(&mut self, ctx: &egui::Context, path: std::path::PathBuf, dest: Dest) {
         self.seq += 1;
         self.open_file.start(ctx, self.seq, move || {
-            let res = (|| {
-                let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-                if len > MAX_FILE {
-                    return Err(tf(format!("Tệp quá lớn ({}), tối đa 64 MB", human_bytes(len as usize))));
-                }
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                decode_text(bytes).ok_or_else(|| t("Tệp không phải văn bản UTF-8").to_string())
-            })();
+            let res = if dest == Dest::Editor {
+                read_doc(path).map(|(s, f)| (s, Some(f)))
+            } else {
+                read_capped(&path).and_then(|b| decode_text(b).ok_or_else(|| t("Tệp không phải văn bản UTF-8").to_string())).map(|s| (s, None))
+            };
             (dest, res)
         });
+    }
+
+    /// Saves the editor's text to its file, on a worker thread; asks where when it has none or for
+    /// `as_new`. Asks too when the file was changed by something else, unless `force`.
+    fn save_doc(&mut self, ctx: &egui::Context, as_new: bool, force: bool) {
+        if self.input.trim().is_empty() || self.doc_job.busy() {
+            return;
+        }
+        let (file, force) = match self.file.clone().filter(|_| !as_new) {
+            Some(f) => (f, force),
+            None => {
+                let name = self.file.as_ref().map_or_else(|| "data.json".to_string(), |f| file_name(&f.path));
+                // The file's own type first: Windows adds the first one to a name without any.
+                let ext = Path::new(&name).extension().map_or_else(|| "json".to_string(), |e| e.to_string_lossy().into_owned());
+                let mut d = rfd::FileDialog::new().set_title(t("Lưu tệp")).set_file_name(&name).add_filter(ext.to_uppercase(), &[ext.as_str()]).add_filter(t("Mọi tệp"), &["*"]);
+                if let Some(dir) = self.file.as_ref().and_then(|f| f.path.parent()) {
+                    d = d.set_directory(dir);
+                }
+                let Some(path) = d.save_file() else { return };
+                let (enc, crlf) = self.file.as_ref().map_or((Enc::Utf8, false), |f| (f.enc, f.crlf));
+                // The dialog has asked about a file that is there already.
+                (DocFile { path, enc, crlf, stamp: None, hash: 0 }, true)
+            }
+        };
+        let text = self.input.clone();
+        self.doc_job.start(ctx, self.file_ver, move || write_doc(&text, file, force));
+    }
+
+    /// The file changed on disk since it was opened or saved here: write over it?
+    fn conflict_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.conflict {
+            return;
+        }
+        let Some(name) = self.file.as_ref().map(|f| file_name(&f.path)) else { return };
+        let (mut write, mut save_new, mut close) = (false, false, false);
+        let r = egui::Modal::new(egui::Id::NULL.with("tbj-conflict")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(420.0_f32.min(ctx.content_rect().width() - 60.0).max(220.0));
+            ui.label(RichText::new(t("Ghi đè tệp đã bị sửa bên ngoài?")).family(crate::theme::semibold()).size(15.0));
+            ui.add_space(6.0);
+            let shown = kit::elide_middle(ui, &name, ui.available_width() - 4.0, 13.0);
+            ui.label(RichText::new(shown).color(p.fg));
+            ui.add(egui::Label::new(RichText::new(t("Tệp đã bị chương trình khác sửa sau khi mở hoặc lưu ở đây. Ghi đè sẽ làm mất các thay đổi đó.")).color(p.fg2)).wrap());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    write = kit::danger_btn(ui, p, "", t("Ghi đè")).clicked();
+                    save_new = kit::btn(ui, p, "save", t("Lưu thành…")).clicked();
+                    close = kit::btn(ui, p, "", t("Huỷ")).clicked();
+                });
+            });
+        });
+        if write || save_new || close || r.should_close() {
+            self.conflict = false;
+        }
+        if write || save_new {
+            self.save_doc(ctx, save_new, write);
+        }
     }
 
     /// Asks where to save, then writes on a worker thread, atomically (a failed write never
@@ -4962,6 +5207,7 @@ impl State {
         let (d, ind) = (doc.clone(), self.s.indent);
         self.seq += 1;
         self.action_from = (self.gen, Act::Format);
+        self.detach = true;
         let lone = self.has_lone();
         self.action.start(ctx, self.seq, move || {
             let s = nodes_text(&d, &nodes, list, ind);
@@ -5034,7 +5280,10 @@ impl State {
         show_load_problems(&ctx);
         self.pump(&ctx);
         let m = egui::Modifiers::SHIFT | egui::Modifiers::ALT;
-        let (key_act, k_open, k_save, k_find) = ui.input_mut(|i| {
+        let (key_act, k_open, k_save_new, k_save, k_find) = ui.input_mut(|i| {
+            if self.conflict {
+                return (None, false, false, false, false);
+            }
             let a = if i.consume_key(m, egui::Key::F) {
                 Some(Act::Format)
             } else if i.consume_key(m, egui::Key::M) {
@@ -5042,7 +5291,9 @@ impl State {
             } else {
                 None
             };
-            (a, i.consume_key(egui::Modifiers::COMMAND, egui::Key::O), i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+            // With Shift first: the plain one takes it too.
+            let save_new = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::S);
+            (a, i.consume_key(egui::Modifiers::COMMAND, egui::Key::O), save_new, i.consume_key(egui::Modifiers::COMMAND, egui::Key::S), i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         });
         if let Some(a) = key_act {
             self.run(&ctx, a);
@@ -5050,14 +5301,17 @@ impl State {
         if k_open {
             self.open(&ctx, Dest::Editor);
         }
-        if k_save && !self.input.trim().is_empty() {
-            self.save_as(&ctx, Arc::new(self.input.clone()), "data.json", "json");
+        if k_save || k_save_new {
+            self.save_doc(&ctx, k_save_new, false);
         }
         if k_find {
             self.s.view = View::Tree;
             self.find_focus = true;
         }
-        self.drops(&ctx);
+        if !self.conflict {
+            self.drops(&ctx);
+        }
+        self.conflict_ui(&ctx, p);
         // No gap under the toolbar: it showed as a strip of another colour above the panes' line.
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         self.toolbar(ui, p);
@@ -5140,7 +5394,7 @@ impl State {
         let ctx = ui.ctx().clone();
         let mut act = None;
         let mut open = false;
-        let mut save = false;
+        let (mut save, mut save_new) = (false, false);
         let has = !self.input.trim().is_empty();
         let busy = self.action.busy();
         let valid = self.cur().is_some_and(|c| c.doc.is_ok());
@@ -5193,7 +5447,17 @@ impl State {
                                 open |= button(ui, true, t("Mở tệp JSON (Ctrl+O)").to_string(), "");
                             }
                             Tool::Save => {
-                                save |= button(ui, has, t("Lưu nội dung ô soạn thảo ra tệp (Ctrl+S)").to_string(), empty);
+                                let what = if self.file.is_some() { t("Lưu (Ctrl+S); chuột phải: Lưu thành… (Ctrl+Shift+S)") } else { t("Lưu nội dung ô soạn thảo ra tệp (Ctrl+S)") };
+                                let r = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, icon, label)).on_hover_text(what).on_disabled_hover_text(empty);
+                                save |= r.clicked();
+                                if has && self.file.is_some() {
+                                    r.context_menu(|ui| {
+                                        if ui.button(t("Lưu thành…")).clicked() {
+                                            save_new = true;
+                                            ui.close();
+                                        }
+                                    });
+                                }
                             }
                             Tool::Copy => {
                                 if button(ui, has, t("Sao chép toàn bộ nội dung ô soạn thảo").to_string(), empty) {
@@ -5202,10 +5466,7 @@ impl State {
                             }
                             Tool::Delete => {
                                 if button(ui, has, t("Xoá nội dung ô soạn thảo (có thể hoàn tác)").to_string(), empty) {
-                                    let old = std::mem::take(&mut self.input);
-                                    self.keep(old);
-                                    self.redo.clear();
-                                    self.replaced();
+                                    self.set_input(String::new(), None);
                                 }
                             }
                             // Undo keeps what it replaced, so it can be
@@ -5214,11 +5475,10 @@ impl State {
                                 let why = if busy { why } else { t("Không có gì để hoàn tác") };
                                 if button(ui, !self.undo.is_empty() && !busy, tip(name, t("Trả lại nội dung trước thao tác vừa rồi")), why) {
                                     if let Some(u) = self.undo.pop() {
-                                        let cur = std::mem::replace(&mut self.input, u);
-                                        if !cur.trim().is_empty() {
+                                        let cur = self.put_step(u);
+                                        if !cur.text.trim().is_empty() {
                                             self.redo.push(cur);
                                         }
-                                        self.replaced();
                                     }
                                 }
                             }
@@ -5226,19 +5486,18 @@ impl State {
                                 let why = if busy { why } else { t("Không có gì để làm lại") };
                                 if button(ui, !self.redo.is_empty() && !busy, tip(name, t("Đưa lại nội dung vừa hoàn tác")), why) {
                                     if let Some(r) = self.redo.pop() {
-                                        let cur = std::mem::replace(&mut self.input, r);
+                                        let cur = self.put_step(r);
                                         self.keep(cur);
-                                        self.replaced();
                                     }
                                 }
                             }
                             // The spinner takes the place of the help icon, so nothing moves.
-                            Tool::Help if busy || self.open_file.busy() || self.save_job.busy() || self.copy_out.busy() => {
+                            Tool::Help if busy || self.open_file.busy() || self.save_job.busy() || self.doc_job.busy() || self.copy_out.busy() => {
                                 ui.add_space(4.0);
                                 kit::spinner(ui, 16.0, p.accent);
                             }
                             Tool::Help => {
-                                kit::icon_btn(ui, p, "info", t("Phím tắt: Shift+Alt+F định dạng · Shift+Alt+M rút gọn · Ctrl+O mở tệp · Ctrl+S lưu · Ctrl+F tìm trong cây · Enter / Shift+Enter kết quả tiếp / trước · trong cây: mũi tên di chuyển, ← → đóng mở, Ctrl+C sao chép giá trị"));
+                                kit::icon_btn(ui, p, "info", t("Phím tắt: Shift+Alt+F định dạng · Shift+Alt+M rút gọn · Ctrl+O mở tệp · Ctrl+S lưu · Ctrl+Shift+S lưu thành tệp khác · Ctrl+F tìm trong cây · Enter / Shift+Enter kết quả tiếp / trước · trong cây: mũi tên di chuyển, ← → đóng mở, Ctrl+C sao chép giá trị"));
                             }
                         }
                     }
@@ -5251,8 +5510,8 @@ impl State {
         if open {
             self.open(&ctx, Dest::Editor);
         }
-        if save {
-            self.save_as(&ctx, Arc::new(self.input.clone()), "data.json", "json");
+        if save || save_new {
+            self.save_doc(&ctx, save_new, false);
         }
     }
 
@@ -5282,6 +5541,18 @@ impl State {
         let n_lines = self.line_count();
         let gutter_w = 20.0 + cw * n_lines.to_string().len().max(2) as f32;
         let id = ui.make_persistent_id("tbj-editor");
+        if std::mem::take(&mut self.forget_undo) {
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                st.clear_undoer();
+                st.store(ui.ctx(), id);
+            }
+        }
+        // A paste that may replace the whole text of an open file: what was there, and the paste.
+        let mut paste = None;
+        if self.file.is_some() && ui.memory(|m| m.has_focus(id)) {
+            let s = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { Some(s.trim().to_string()) } else { None }));
+            paste = s.filter(|_| !self.input.trim().is_empty()).map(|s| (self.input.clone(), s));
+        }
         let mut jump_ci = None;
         if let Some(off) = self.jump.take() {
             let off = off.min(self.input.len());
@@ -5387,6 +5658,17 @@ impl State {
             // Typing makes a redo meaningless (it would throw the typing away).
             self.redo.clear();
             self.bump(false);
+            // Another document pasted over the file's text: saving must not put it in the file
+            // unasked. "Hoàn tác" gives both back; Ctrl+Z only the text.
+            if let Some((old, _)) = paste.filter(|(old, s)| self.input.trim() == s && old.trim() != s) {
+                let file = self.file.clone();
+                if let Some(f) = &file {
+                    kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã dán nội dung mới: Ctrl+S sẽ hỏi nơi lưu, không ghi vào {}", file_name(&f.path))));
+                }
+                self.keep(Step { text: old, file });
+                self.set_file(None);
+                self.forget_undo = false;
+            }
         }
     }
 
@@ -5435,7 +5717,7 @@ impl State {
         if resp.has_focus() || (resp.hovered() && !ui.ctx().egui_wants_keyboard_input()) {
             let pasted = ui.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(s) = e { Some(s.clone()) } else { None }));
             if let Some(s) = pasted {
-                self.set_input(s, true);
+                self.set_input(s, None);
             }
         }
         if edit {
@@ -5446,7 +5728,24 @@ impl State {
     fn status_ui(&mut self, ui: &mut egui::Ui, p: &Palette, bar: egui::Rect, err: Option<ParseError>) {
         ui.painter().rect_filled(bar, 0.0, p.panel);
         ui.painter().hline(bar.x_range(), bar.top(), Stroke::new(1.0, p.border));
-        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(Vec2::new(10.0, 0.0))).id_salt("tbj-status").layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let mut room = bar.shrink2(Vec2::new(10.0, 0.0));
+        // The open file on the right, whatever the text's state.
+        if let Some(f) = &self.file {
+            let (name, dirty) = (file_name(&f.path), self.dirty());
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(room).id_salt("tbj-file").layout(egui::Layout::right_to_left(egui::Align::Center)));
+            c.set_clip_rect(bar);
+            c.spacing_mut().item_spacing.x = 5.0;
+            let shown = kit::elide_middle(&c, &name, room.width() * 0.3, 12.0);
+            let tip = if dirty { format!("{}\n{}", f.path.display(), t("Có thay đổi chưa lưu (Ctrl+S)")) } else { f.path.display().to_string() };
+            c.add(egui::Label::new(RichText::new(shown).size(12.0).color(p.fg2)).sense(Sense::hover())).on_hover_text(tip);
+            if dirty {
+                c.label(RichText::new("●").size(12.0).color(p.accent));
+            }
+            room.max.x = c.min_rect().left() - 10.0;
+            ui.painter().vline(room.max.x, bar.center().y - 7.0..=bar.center().y + 7.0, Stroke::new(1.0, p.border));
+            room.max.x -= 10.0;
+        }
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(room).id_salt("tbj-status").layout(egui::Layout::left_to_right(egui::Align::Center)));
         c.set_clip_rect(bar);
         c.spacing_mut().item_spacing.x = 6.0;
         let small = |s: String, col: Color32| RichText::new(s).size(12.0).color(col);
@@ -5592,7 +5891,7 @@ impl State {
             self.big_goto = Some(e.line.saturating_sub(1));
         }
         if sample {
-            self.set_input(SAMPLE.to_string(), true);
+            self.set_input(SAMPLE.to_string(), None);
         }
         if open {
             self.open(&ctx, Dest::Editor);
@@ -6586,7 +6885,7 @@ impl State {
             self.diff_b = self.input.clone();
             self.diff_gen += 1;
             self.diff_edited = None;
-            self.set_input(b, true);
+            self.set_input(b, None);
             return;
         }
         ui.add_space(8.0);
@@ -8269,6 +8568,55 @@ mod tests {
         assert_eq!(decode_text(b"\xef\xbb\xbf[]".to_vec()).as_deref(), Some("[]"));
         assert_eq!(decode_text(vec![b'"', 0xe9, b'"']), None);
         assert_eq!(decode_text(vec![]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_saved_file_keeps_its_encoding_and_line_ends() {
+        let dir = std::env::temp_dir().join(format!("devsuite-json-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.json");
+        let wide = |s: &str, f: fn(u16) -> [u8; 2]| s.encode_utf16().flat_map(f).collect::<Vec<u8>>();
+        let (from, to) = ("{\r\n\"a\": \"Hà\"\r\n}\r\n", "{\r\n\"a\": \"Nội 😀\"\r\n}\r\n");
+        let files = [
+            (from.as_bytes().to_vec(), to.as_bytes().to_vec()),
+            (format!("\u{feff}{from}").into_bytes(), format!("\u{feff}{to}").into_bytes()),
+            (wide(&format!("\u{feff}{from}"), u16::to_le_bytes), wide(&format!("\u{feff}{to}"), u16::to_le_bytes)),
+            (wide(&format!("\u{feff}{from}"), u16::to_be_bytes), wide(&format!("\u{feff}{to}"), u16::to_be_bytes)),
+            (b"[1,\n2]".to_vec(), to.replace("\r\n", "\n").into_bytes()),
+        ];
+        for (was, want) in files {
+            std::fs::write(&path, &was).unwrap();
+            let (text, f) = read_doc(path.clone()).unwrap();
+            assert!(!text.contains('\r') && !text.contains('\u{feff}'));
+            assert_eq!(f.hash, hash_of(&text));
+            let Wrote::Done(f) = write_doc("{\n\"a\": \"Nội 😀\"\n}\n", f, false) else { panic!("not written") };
+            assert_eq!(std::fs::read(&path).unwrap(), want);
+            assert_eq!(f.stamp, stamp_of(&path));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_changed_by_others_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("devsuite-json-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.json");
+        std::fs::write(&path, "[1]").unwrap();
+        let (_, f) = read_doc(path.clone()).unwrap();
+        // Another length each time: the stamp differs even on a coarse clock.
+        for other in [&b"[1, 2]"[..], b"\xff\xfe\x00"] {
+            std::fs::write(&path, other).unwrap();
+            assert!(matches!(write_doc("[3]", f.clone(), false), Wrote::Conflict));
+            assert_eq!(std::fs::read(&path).unwrap(), other);
+        }
+        let Wrote::Done(f) = write_doc("[3]", f, true) else { panic!("not written") };
+        assert_eq!(std::fs::read(&path).unwrap(), b"[3]");
+        // As it was written here, or deleted: nothing to lose.
+        assert!(matches!(write_doc("[3]\n", f.clone(), false), Wrote::Done(_)));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(write_doc("[4]", f, false), Wrote::Done(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"[4]");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

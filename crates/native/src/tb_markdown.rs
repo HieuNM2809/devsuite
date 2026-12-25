@@ -586,6 +586,136 @@ fn html_body_with(text: &str, print: bool, change: impl for<'a> Fn(Vec<Event<'a>
     out
 }
 
+/// Tags that run something or change the page they are pasted into.
+const DROP_TAGS: [&str; 5] = ["script", "object", "embed", "base", "meta"];
+
+/// HTML to paste elsewhere, with nothing in it that runs: no scripts, no `on…` attributes, no
+/// `javascript:` addresses. An exported page has a policy against those, copied HTML has none.
+/// Every `<` left in the result starts a whole tag read here, so a browser reads the same tags,
+/// also where it takes the text as it is (in `<style>` or `<title>`).
+fn clean_html(s: &str) -> String {
+    let low = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(k) = s[i..].find('<') {
+        out.push_str(&s[i..i + k]);
+        i += k;
+        let rest = &s[i..];
+        let skip = if rest.starts_with("<!--") {
+            ["-->", "--!>"].iter().filter_map(|e| rest[2..].find(e).map(|n| 2 + n + e.len())).min()
+        } else if rest[1..].starts_with(['!', '?']) || rest.strip_prefix("</").is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphabetic())) {
+            // A browser takes these for comments, up to the first `>`.
+            rest.find('>').map(|n| n + 1)
+        } else {
+            read_tag(rest).map(|(len, text)| {
+                out.push_str(&text);
+                let script = low[i..].starts_with("<script") && text.is_empty();
+                len + if script { script_end(&low[i + len..]).unwrap_or(0) } else { 0 }
+            })
+        };
+        match skip {
+            Some(n) => i += n,
+            None => {
+                out.push_str("&lt;");
+                i += 1;
+            }
+        }
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
+/// Past the `</script>` that ends a script whose text starts `low` (in lower case).
+fn script_end(low: &str) -> Option<usize> {
+    low.match_indices("</script").map(|(n, e)| n + e.len()).find(|&n| low[n..].starts_with(|c: char| c == '>' || c == '/' || c.is_ascii_whitespace())).and_then(|n| low[n..].find('>').map(|k| n + k + 1))
+}
+
+/// The tag at the start of `s`: its length and what stays of it (nothing for `DROP_TAGS`). None
+/// when it is no tag, or never ends.
+fn read_tag(s: &str) -> Option<(usize, String)> {
+    let b = s.as_bytes();
+    let skip = |mut i: usize, f: &dyn Fn(u8) -> bool| {
+        while i < b.len() && f(b[i]) {
+            i += 1;
+        }
+        i
+    };
+    let plain = |n: &str| n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b':' | b'.'));
+    let close = b.get(1) == Some(&b'/');
+    let at = 1 + close as usize;
+    if !b.get(at)?.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut i = skip(at, &|c| !c.is_ascii_whitespace() && !matches!(c, b'/' | b'>'));
+    let name = &s[at..i];
+    let (mut kept, mut changed) = (String::new(), false);
+    loop {
+        i = skip(i, &|c| c.is_ascii_whitespace() || c == b'/');
+        if *b.get(i)? == b'>' {
+            break;
+        }
+        let st = i;
+        // At least one byte: a stray `=` is part of the name.
+        i = skip(i + 1, &|c| !c.is_ascii_whitespace() && !matches!(c, b'=' | b'>' | b'/'));
+        let attr = &s[st..i];
+        let eq = skip(i, &|c| c.is_ascii_whitespace());
+        let mut value = None;
+        if b.get(eq) == Some(&b'=') {
+            let v = skip(eq + 1, &|c| c.is_ascii_whitespace());
+            match *b.get(v)? {
+                q @ (b'"' | b'\'') => {
+                    let end = skip(v + 1, &|c| c != q);
+                    b.get(end)?;
+                    value = Some(&s[v + 1..end]);
+                    i = end + 1;
+                }
+                _ => {
+                    i = skip(v, &|c| !c.is_ascii_whitespace() && c != b'>');
+                    value = Some(&s[v..i]);
+                }
+            }
+        }
+        if !plain(attr) || !attr_ok(&attr.to_ascii_lowercase(), value.unwrap_or("")) {
+            changed = true;
+            continue;
+        }
+        kept.push(' ');
+        kept.push_str(attr);
+        if let Some(v) = value {
+            changed |= v.contains(['<', '>']);
+            kept.push_str(&format!("=\"{}\"", v.replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")));
+        }
+    }
+    let text = if !plain(name) || DROP_TAGS.iter().any(|d| name.eq_ignore_ascii_case(d)) {
+        String::new()
+    } else if close {
+        format!("</{name}>")
+    } else if changed {
+        format!("<{name}{kept}{}>", if b[i - 1] == b'/' { " /" } else { "" })
+    } else {
+        s[..=i].to_string()
+    };
+    Some((i + 1, text))
+}
+
+/// Whether `clean_html` keeps an attribute (its name in lower case, its value as written).
+fn attr_ok(name: &str, value: &str) -> bool {
+    if name.starts_with("on") || name == "srcdoc" {
+        return false;
+    }
+    // Text for people, not addresses: "JavaScript: the basics" is a fine title.
+    if matches!(name, "alt" | "title" | "class" | "id" | "style" | "label" | "placeholder" | "summary") || name.starts_with("aria-") || name.starts_with("data-") {
+        return true;
+    }
+    // Browsers skip control characters and line ends in an address.
+    let url: String = crate::preview::decode_entities(value).chars().filter(|c| *c > ' ').collect::<String>().to_ascii_lowercase();
+    // An entity still in front of the path is one written to hide the scheme (`&#106`, `&colon;`).
+    let head = url.split(['/', '?']).next().unwrap_or("");
+    let hidden = ["&#", "&colon;", "&tab;", "&newline;"].iter().any(|e| head.contains(e));
+    // `values` of an SVG animation is a list.
+    !hidden && !url.split(';').any(|u| u.starts_with("javascript:") || u.starts_with("vbscript:"))
+}
+
 /// Images above this size stay links in an export instead of going into the page.
 const EMBED_MAX: u64 = 20 * 1024 * 1024;
 
@@ -1009,7 +1139,7 @@ impl<K: PartialEq + Copy> HlVersions<K> {
     }
 }
 
-fn hash_of(s: &str) -> u64 {
+pub(crate) fn hash_of(s: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
@@ -1390,9 +1520,56 @@ pub fn enter_list(text: &str, sel: (usize, usize)) -> Option<Edited> {
         let at = ls + keep.len();
         return Some(edited(out, at, at));
     }
-    let out = format!("{}\n{next}{}", &text[..b], &text[b..]);
+    let out = format!("{}\n{next}{}{}", &text[..b], &text[b..le], count_up(&text[le..], line, &next));
     let at = b + 1 + next.len();
     Some(edited(out, at, at))
+}
+
+/// The lines after a new item (`after` is empty or starts with a line break) with the numbers of
+/// the items that follow counted up by one. `line`: the item above, `next`: the new item's prefix.
+/// Only the same list at the same level, up to the first gap: "1. 1. 1." stays as it is. Where a
+/// number gets a digit longer, what is nested under it moves along, or it would leave the item.
+fn count_up(after: &str, line: &str, next: &str) -> String {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let lead = &next[..next.len() - next.trim_start_matches([' ', '\t', '>']).len()];
+    let num = &next[lead.len()..];
+    let Ok(mut n) = num[..digits(num)].parse::<u64>() else { return after.to_string() };
+    let mark = &num[digits(num)..digits(num) + 2];
+    let mut wider = digits(num) > line.get(lead.len()..).map_or(0, digits);
+    let mut out = String::with_capacity(after.len() + 8);
+    let (mut rest, mut blank) = (after, false);
+    while let Some(l) = rest.strip_prefix('\n') {
+        let row = l.split('\n').next().unwrap_or("");
+        let new = if row.trim_matches([' ', '\t', '>']).is_empty() {
+            blank = true;
+            row.to_string()
+        } else {
+            let Some(body) = row.strip_prefix(lead) else { break };
+            let after_blank = std::mem::take(&mut blank);
+            let d = digits(body);
+            if d > 0 && body[d..].starts_with(mark) {
+                if body[..d].parse() != Ok(n) || n >= 999_999_999 {
+                    break;
+                }
+                n += 1;
+                let s = n.to_string();
+                wider = s.len() > d;
+                format!("{lead}{s}{}", &body[d..])
+            } else if body.starts_with([' ', '\t']) {
+                if wider { format!("{lead} {body}") } else { row.to_string() }
+            } else if !after_blank && body.starts_with(char::is_alphabetic) {
+                // The item's text going on without an indent.
+                row.to_string()
+            } else {
+                break;
+            }
+        };
+        out.push('\n');
+        out.push_str(&new);
+        rest = &l[row.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Tab / Shift+Tab: indents or outdents the selected lines, a list item by its marker's width
@@ -1772,7 +1949,7 @@ pub fn join_eol(s: &str, crlf: bool) -> String {
 
 /// `join_eol` for a file that holds `old` now: when that has both kinds of line ends, the lines not
 /// edited keep theirs, so a one-letter edit does not change the whole file.
-fn keep_eol(s: &str, old: Option<&str>, crlf: bool) -> String {
+pub(crate) fn keep_eol(s: &str, old: Option<&str>, crlf: bool) -> String {
     use crate::tb_diff::engine;
     let Some(old) = old.filter(|o| engine::eol_of(o) == engine::Eol::Mixed) else { return join_eol(s, crlf) };
     let from: Vec<bool> = old.split_inclusive('\n').map(|l| l.ends_with("\r\n")).collect();
@@ -1869,7 +2046,7 @@ pub fn check_links(text: &str, dir: Option<&Path>, exists: impl Fn(&Path) -> boo
 
 const RECENT_MAX: usize = 10;
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
         a.to_string_lossy().replace('/', "\\").eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
     } else {
@@ -1991,9 +2168,9 @@ fn bad_copy_path(path: &Path) -> PathBuf {
 
 /// A file's modification time and size as last read or written here: tells whether something
 /// else changed it since.
-type Stamp = (Option<std::time::SystemTime>, u64);
+pub(crate) type Stamp = (Option<std::time::SystemTime>, u64);
 
-fn stamp_of(path: &Path) -> Option<Stamp> {
+pub(crate) fn stamp_of(path: &Path) -> Option<Stamp> {
     std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
 }
 
@@ -2254,6 +2431,16 @@ impl Default for State {
 }
 
 impl State {
+    /// What closing DevSuite would lose. The text is kept as a draft that comes back at the next
+    /// start, so that is nothing, unless the draft cannot be written.
+    pub fn unsaved(&self) -> Option<String> {
+        if self.store_ok && !self.save_failed {
+            return None;
+        }
+        let changed = self.clean.map_or(!self.text.trim().is_empty(), |c| hash_of(&self.text) != c);
+        changed.then(|| self.path.as_deref().map_or_else(|| t("(không tên)").to_string(), file_name))
+    }
+
     fn from_saved(mut s: Saved, store: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         // A draft from before line ends were kept apart: the same text with `\n`, still clean
@@ -3433,7 +3620,7 @@ impl State {
             kit::toast(ctx, kit::Kind::Info, t("Chưa có nội dung để sao chép"));
             return;
         }
-        ctx.copy_text(html_body(&self.text));
+        ctx.copy_text(clean_html(&html_body(&self.text)));
         kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép HTML"));
     }
 
@@ -4154,7 +4341,7 @@ impl State {
     }
 }
 
-fn file_name(p: &Path) -> String {
+pub(crate) fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
@@ -4635,6 +4822,24 @@ mod tests {
         let e = enter_list("- việc", (6, 6)).unwrap();
         assert_eq!(e.text, "- việc\n- ");
         assert_eq!(e.sel, (9, 9));
+    }
+
+    #[test]
+    fn enter_counts_the_following_items_up() {
+        let at = |text: &str, at: &str| enter_list(text, caret(text, at)).unwrap().text;
+        assert_eq!(at("1. a|\n2. b\n3. c", "|"), "1. a\n2. |\n3. b\n4. c");
+        // Nested text and blank lines are passed over, another level is left alone.
+        assert_eq!(at("1. a|\n   - x\n   1. y\n\n2. b\nmore\n3. c", "|"), "1. a\n2. |\n   - x\n   1. y\n\n3. b\nmore\n4. c");
+        assert_eq!(at("1. a\n   1. x|\n   2. y\n2. b", "|"), "1. a\n   1. x\n   2. |\n   3. y\n2. b");
+        assert_eq!(at("> 1) a|\n> 2) b\n\n2) c", "|"), "> 1) a\n> 2) |\n> 3) b\n\n2) c");
+        // Up to a gap, another list or other text.
+        assert_eq!(at("1. a|\n2. b\n7. c", "|"), "1. a\n2. |\n3. b\n7. c");
+        assert_eq!(at("1. a|\n1. b\n1. c", "|"), "1. a\n2. |\n1. b\n1. c");
+        assert_eq!(at("1. a|\n2) b", "|"), "1. a\n2. |\n2) b");
+        assert_eq!(at("1. a|\n\ntext\n2. b", "|"), "1. a\n2. |\n\ntext\n2. b");
+        // A longer number takes what is nested under it along.
+        assert_eq!(at("8. a|\n9. b\n   - x\n10. c\n    - y", "|"), "8. a\n9. |\n10. b\n    - x\n11. c\n    - y");
+        assert_eq!(at("- a|\n- b", "|"), "- a\n- |\n- b");
     }
 
     #[test]
@@ -5178,6 +5383,57 @@ mod tests {
             let policy = d.find("<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\">").unwrap();
             assert!(policy < d.find("<title>").unwrap());
         }
+    }
+
+    #[test]
+    fn copied_html_runs_nothing() {
+        // What Markdown gives is copied as it is.
+        let doc = "# A\n\n- [x] b <br/> `<script>`\n\n| a |\n|---|\n| [l](https://x.y/?a=1&b=2 \"JavaScript: t\") |\n\n> [!TIP] c\n\n![i](a.png)\n\n1 < 2 [^1]\n\n[^1]: n\n\n---\n";
+        let html = html_body(doc);
+        assert_eq!(clean_html(&html), html);
+        let copy = |s: &str| clean_html(&html_body(s));
+        assert_eq!(copy("a <SCRIPT>x('<b>')</script > b\n"), "<p>a  b</p>\n");
+        assert_eq!(copy("[a](javascript:x)\n"), "<p><a>a</a></p>\n");
+        for (from, to) in [
+            ("<script src=x></script>y", "y"),
+            ("<img src=\"a.png\" onerror=\"x()\" alt='q\"'>", "<img src=\"a.png\" alt=\"q&quot;\">"),
+            ("<img/src=a.png/onerror=x>", "<img/src=a.png/onerror=x>"),
+            ("<svg/onload=x>", "<svg>"),
+            ("<br ONCLICK=x />", "<br />"),
+            ("<a href=\" java\nscript:x\">", "<a>"),
+            ("<a href=\"&#106;avascript:x\">", "<a>"),
+            ("<a href=\"&#106avascript:x\">", "<a>"),
+            ("<a href=\"javascript&colon;x\">", "<a>"),
+            ("<a href=\"VBScript:x\">", "<a>"),
+            ("<a href=\"R&amp;D.md?x=javascript:\">", "<a href=\"R&amp;D.md?x=javascript:\">"),
+            ("<iframe srcdoc=\"<script>x</script>\">", "<iframe>"),
+            // Pieces that only become a tag once something between them is gone.
+            ("<<!-- -->script>x", "&lt;script>x"),
+            ("<scr<script></script>ipt>x", "ipt>x"),
+            // A tag hidden in an attribute of a tag that is only text to a browser.
+            ("<style><a title=\"</style><img src=x onerror=y>\">", "<style><a title=\"&lt;/style&gt;&lt;img src=x onerror=y&gt;\">"),
+            ("<!-- <img onerror=x> -->a", "a"),
+            ("<!-- a", "&lt;!-- a"),
+            ("<a href=\"x", "&lt;a href=\"x"),
+            ("a < b </> <é", "a &lt; b  &lt;é"),
+            ("<b></B >", "<b></B>"),
+        ] {
+            assert_eq!(clean_html(from), to, "{from}");
+        }
+    }
+
+    #[test]
+    fn only_text_that_is_not_kept_is_named_at_exit() {
+        let dir = temp_dir("unsaved");
+        let mut s = State::from_saved(Saved { text: "a".into(), ..Default::default() }, dir.join("d.json"));
+        assert_eq!(s.unsaved(), None, "comes back as a draft");
+        s.store_ok = false;
+        assert!(s.unsaved().is_some());
+        s.path = Some(dir.join("x.md"));
+        assert_eq!(s.unsaved().as_deref(), Some("x.md"));
+        s.clean = Some(hash_of("a"));
+        assert_eq!(s.unsaved(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
