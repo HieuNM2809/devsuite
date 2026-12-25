@@ -9217,6 +9217,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Có dấu nháy mở mà không đóng: {} biến đọc được sau đó chưa được chọn, vì có thể là một phần của giá trị trong nháy.", "A quote is opened but never closed: {} variables read after it are not selected, as they may be part of the quoted value."),
             ("Có %TÊN% không biến nào đặt giá trị: chưa biết là thư mục nào", "Holds a %NAME% that no variable sets: which folder it means is not known"),
             ("Đang kiểm tra thư mục có tồn tại không…", "Checking whether the folder exists…"),
+            ("Không có gì để sao chép: các mục đã ở thư mục này.", "Nothing to copy: the items are already in this folder."),
+            ("Chưa sao chép: đóng hộp thoại đang mở rồi thả lại.", "Nothing copied: close the open dialog, then drop again."),
+            ("Thả để sao chép vào “{}”", "Drop to copy into “{}”"),
+            ("Bản gốc giữ nguyên chỗ cũ", "The originals stay where they are"),
+            ("Không sao chép được “{}”: chỉ nhận file và thư mục còn trên máy.", "Cannot copy “{}”: only files and folders that are still on this PC."),
+            ("Đã dừng trước khi tìm thấy gì.", "Stopped before anything was found."),
         ])
     })
 }
