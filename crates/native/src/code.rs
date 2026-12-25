@@ -3544,6 +3544,9 @@ impl Code {
                         if let (true, Some((head, anchor))) = (d.is_text(), d.last_cursor) {
                             let ed = ed_key(d.id, fg);
                             let done = line_cmd(ctx, ed, d, c, (anchor, head));
+                            if done {
+                                self.persist_at = Some(Instant::now());
+                            }
                             ctx.memory_mut(|m| m.request_focus(ed));
                             // From the palette nothing visible happens otherwise.
                             let why = match c {
@@ -3652,6 +3655,7 @@ impl Code {
                         Some((text, new_sel)) => {
                             commit_edit(ctx, ed, d, sel, text, new_sel);
                             d.indent = if tabs { "\t".into() } else { " ".repeat(size) };
+                            self.persist_at = Some(Instant::now());
                             ctx.memory_mut(|m| m.request_focus(ed));
                         }
                         None => self.toast(crate::i18n::t("Thụt lề đã đúng kiểu, không có gì để đổi"), true),
@@ -6799,6 +6803,7 @@ impl Code {
                         let caret = before.1.min(new_chars);
                         // One undo step; the caret stays (clamped) and the view does not jump.
                         commit_edit(ctx, ed_id, doc, before, out, (caret, caret));
+                        self.persist_at = Some(Instant::now());
                         doc.follow = false;
                         // The scope follows by itself (`Find::follow_edits`) on the next frame.
                     }
@@ -6811,6 +6816,7 @@ impl Code {
                         out.replace_range(ba..bb, &rep);
                         let e = a + rep.chars().count();
                         commit_edit(ctx, ed_id, doc, before, out, (e, e));
+                        self.persist_at = Some(Instant::now());
                         doc.reveal = Some((e, e, false));
                         f.advance = true;
                     }
@@ -11573,7 +11579,7 @@ mod pass14_editor_tests {
         let mut d = text_doc(1, "a b");
         d.extra = vec![(0, 0)];
         set_sel(&ctx, id, 2, 2);
-        let mut run = |d: &mut Doc, events: Vec<egui::Event>| {
+        let run = |d: &mut Doc, events: Vec<egui::Event>| {
             let mut edited = false;
             ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| edited |= multi_keys(ui.ctx(), id, d)).textures_delta.clear();
             edited
