@@ -18,7 +18,7 @@ Trong bản native, số theo thứ tự trên thanh bên, có thể đổi bằ
 
 Tab Notepad đã bỏ: Code làm thay việc của nó (xem mục 3). Bản nháp trong Notepad được chuyển sang Code thành tab chưa lưu ở lần đầu chạy phiên bản này.
 
-**Giao diện:** DevSuite mặc định nền trắng. Bấm nút mặt trăng ở cuối thanh bên để chọn nền: White, Paper (ấm), Mist (xanh nhạt), Mint, Rose, Dark, Midnight (xanh đêm), Graphite (đen), hoặc **Auto** theo chế độ sáng/tối của Windows.
+**Giao diện:** DevSuite mặc định nền trắng. Bấm nút mặt trăng ở cuối thanh bên (bản native: Cài đặt › Giao diện) để chọn nền: White, Paper (ấm), Mist (xanh nhạt), Mint, Rose, Dark, Midnight (xanh đêm), Graphite (đen), hoặc **Auto** theo chế độ sáng/tối của Windows.
 
 **Cài đặt (bản native):** nút bánh răng ở cuối thanh bên, hoặc **Ctrl+,**, mở và đóng cài đặt. Cài đặt có năm tab, command palette mở thẳng được từng tab:
 
@@ -75,6 +75,7 @@ Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreS
 
 **Trong bản native:**
 
+- Tự tải lại, nhân đôi bảng hoặc database, và thiết lập SSH tunnel chỉ có trong bản WebView; tunnel đã đặt ở đó vẫn được giữ.
 - **Ctrl+P** tìm trong cây. Kết quả được tô sáng và các nút chứa nó tự mở ra; Esc để xoá ô tìm.
 - Chuột phải vào bảng để tạo script **SELECT**, **INSERT** hoặc **CREATE**. Script mở trong tab truy vấn mới và chỉ chạy khi bạn bấm chạy.
 - Trong lưới kết quả, **Ctrl+C** sao chép các ô đang chọn dạng TSV, **Ctrl+Shift+C** sao chép kèm tên cột.
@@ -270,7 +271,7 @@ Mọi diff trong công cụ Git đều mở trong trình so sánh hai bên, gồ
 
 ### Trong bản native
 
-- Review có các tab File, Vấn đề, Commit và phần báo cáo. Nhận xét theo dòng và ô *Phân tích code* chỉ có trong bản WebView.
+- Review có các tab File, Vấn đề, Commit và phần báo cáo. Nhận xét theo dòng, trình so sánh hai bên, sửa ngay trong diff và ô *Phân tích code* chỉ có trong bản WebView; bản native hiện diff gộp một cột.
 - **Hỏi trước khi làm:** push (từ thanh công cụ, branch, tag hoặc tất cả tag), pull kiểu rebase, và checkout commit (detached), cherry-pick, revert từ đồ thị. Hộp thoại push cho biết đẩy lên đâu và bao nhiêu commit.
 - Ô tìm lịch sử hiểu `author:tên` và `path:đoạn-đường-dẫn` (chỉ các commit sửa đường dẫn đó, trên mọi branch, không phân biệt hoa thường).
 - Rê chuột lên branch để xem nó đi trước hoặc sau HEAD bao nhiêu commit.
@@ -416,6 +417,7 @@ Chuột phải vào server trong danh sách để mở terminal, sửa, nhân b�
 
 - Chuột phải vào server để **ghim** lên đầu danh sách, hoặc chép `user@host` hay lệnh `ssh`.
 - **Chạy lệnh** hỏi lại trước, hiện đúng câu lệnh, khi lệnh có thể xoá, dừng, kill hoặc khởi động lại thứ gì đó (ví dụ `rm`, `systemctl stop`, `docker rm`).
+- Dịch vụ có start, stop, restart, status và log. Muốn reload, enable hoặc disable, hãy dùng **Chạy lệnh**.
 - Menu lệnh đã lưu / lịch sử có ô lọc. Dòng dưới kết quả cho biết lệnh chạy mất bao lâu và trên server nào.
 - **F5** làm mới. **Ctrl+F** nhảy tới ô lọc của tab đang mở, hoặc ô tìm server.
 - Chuột phải vào tiến trình để chép dòng lệnh hoặc PID của nó.
@@ -484,6 +486,7 @@ Nếu không tìm thấy thư mục OneDrive, hãy cài và đăng nhập ứng 
 - **Tải về:** chọn thư mục (mặc định `%LOCALAPPDATA%\DevSuite\tools\Arke`) rồi bấm **Tải và cài Arke**. DevSuite tải bản portable `arke-<phiên bản>.exe` mới nhất (x64 hoặc ARM64) từ GitHub Releases và so với mã SHA-256 được công bố trước khi lưu thành `arke.exe`. Thiếu mã hoặc mã không khớp thì file bị bỏ. Cùng nút này dùng để cập nhật bản đã tải; bản cài đặt và bản Scoop tự cập nhật.
 - **Chọn exe khác…** dùng một `arke.exe` có sẵn.
 - **Mở nhanh** liệt kê các thư mục cá nhân, thư mục Code gần đây, repository Git gần đây và OneDrive. Bấm vào để mở trong Arke đang gắn trong tab.
+- **Bản native** không có trang thiết lập: hãy tải Arke hoặc chọn file exe trong bản WebView, rồi mở lại bản native để nó tìm thấy.
 - **Mở trong Arke** còn có trong menu chuột phải của Explorer trong Code, OneDrive, danh sách thay đổi của Git, và nút **Arke** trên thanh công cụ Git. Với một file, Arke mở thư mục chứa file đó.
 
 Arke chạy một cửa sổ cho mỗi người dùng: thư mục mở từ DevSuite thành tab mới trong cửa sổ đó.
@@ -551,7 +554,7 @@ Bộ gõ tiếng Việt cho mọi ứng dụng trên máy, có trang riêng trê
 - **Chuyển đổi văn bản:** phím Telex hoặc VNI sang chữ có dấu, **Unicode → VIQR** (`Việt Nam` → `Vie^.t Nam`) và **VIQR → Unicode**. Hai nút chuyển giữa chữ có dấu tách rời và chữ dựng sẵn (**Tổ hợp → dựng sẵn** / **Dựng sẵn → tổ hợp**); **Hoàn tác** trả lại lần chuyển gần nhất. **Dấu kiểu mới** / **Dấu kiểu cũ** đặt lại dấu thanh trong văn bản theo kiểu mới hoặc kiểu cũ (*hòa* → *hoà* và ngược lại); từ không phải tiếng Việt giữ nguyên.
 - Phím do chương trình khác gửi (trình quản lý mật khẩu, bàn phím từ xa hoặc bàn phím ảo) kết thúc từ đang gõ, nên bộ gõ không bao giờ xoá chữ mà nó không gõ. Chữ số dính vào từ và không bung từ tắt (`ko1` vẫn là `ko1`).
 - **Từ tắt, thêm:** từ tắt có chữ là phím dấu vẫn được thay: `sw` vẫn bung dù màn hình hiện *sư*, và từ tắt viết là `đc` được tìm thấy khi bạn gõ `ddc`. Xuống dòng và tab trong nội dung được gửi thành phím Enter và Tab. `{date}`, `{time}`, `{year}` và `{weekday}` trong nội dung được điền ngày, giờ, năm, thứ lúc gõ. Dòng không bao giờ bung được (có dấu câu, hoặc chữ số khi gõ Telex) được đánh dấu.
-- **Từ tắt, thêm nữa:** xoá một dòng hoặc xoá tất cả có nút **Hoàn tác** trong 20 giây, khi danh sách chưa bị đổi thêm. Bấm **Thêm** cho một từ tắt đã có với nội dung khác sẽ hiện nội dung cũ và phải bấm lần nữa mới thay; nút Thêm bị tắt khi chưa gõ từ tắt. Tìm từ tắt gõ không dấu vẫn ra từ có dấu (`viet` tìm thấy *Việt Nam*). Esc xoá ô tìm từ tắt và ô tìm ứng dụng.
+- **Từ tắt, thêm nữa:** xoá một dòng hoặc xoá tất cả có nút **Hoàn tác** trong 20 giây, khi danh sách chưa bị đổi thêm. Bấm **Thêm từ tắt** cho một từ tắt đã có với nội dung khác sẽ hiện nội dung cũ và phải bấm lần nữa mới thay; nút này bị tắt khi chưa gõ từ tắt. Tìm từ tắt gõ không dấu vẫn ra từ có dấu (`viet` tìm thấy *Việt Nam*). Esc xoá ô tìm từ tắt và ô tìm ứng dụng.
 - Thẻ trạng thái hiện ứng dụng vừa gõ gần nhất, kèm nút loại trừ (hoặc bỏ loại trừ) nó chỉ bằng một lần bấm; các tiến trình shell của Windows không được đưa ra.
 - Khi trang hẹp, các thẻ xếp thành một cột và bảng phím chỉ hiện kiểu gõ đang dùng.
 - Xoá lùi (Backspace) khi gõ chữ hoa, hoặc khi đặt dấu kiểu cũ, không còn làm từ đang gõ "đứng" lại (trước đây các phím gõ sau đó chỉ ra chữ trơn, không thành dấu). Chuyển Unicode ⇄ VIQR giữ đúng chữ `đ` giữa từ và từ có hai dấu thanh.
