@@ -175,7 +175,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             None => rename_retry(&tmp, &target),
         }
     })();
-    if res.is_err() {
+    // ReplaceFileW can fail after taking the old file away; if the rename after it failed too, the
+    // temporary file is the only copy left and stays.
+    if res.is_err() && (existing.is_none() || std::fs::symlink_metadata(&target).is_ok()) {
         let _ = std::fs::remove_file(&tmp);
     }
     res
@@ -1203,6 +1205,34 @@ mod tests {
         assert_eq!(replace_lines("x=1", &re(r"(\w)=(\d)"), "$2=$1", true), ("1=x".into(), 1));
         assert_eq!(replace_lines("x x", &re("x"), "$0$1", false), ("$0$1 $0$1".into(), 2), "literal");
         assert_eq!(replace_lines("", &re("x"), "y", true), (String::new(), 0));
+    }
+
+    /// What the user saw in the search is what "/fs/replace" changes, byte for byte.
+    #[tokio::test]
+    async fn regex_replace_changes_what_search_showed() {
+        let dir = temp_dir("replace-lines");
+        let f = dir.join("a.txt");
+        let path = f.to_string_lossy().into_owned();
+        let body = |res: Response| async move {
+            assert!(res.status().is_success());
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        // At most one match on a line, so the search total (lines) is also the number of matches.
+        for (q, to, before, after, lines) in [
+            ("^foo", "X", "foo 1\nfoo 2\r\n foo\nfoo", "X 1\nX 2\r\n foo\nX", vec![1, 2, 4]),
+            ("foo$", "X", "a foo\r\nfoo b\r\nfoo\r\n", "a X\r\nfoo b\r\nX\r\n", vec![1, 3]),
+            (r"foo\s*", "X", "foo  \r\n\r\n  bar\nfoo\n\nbaz", "X\r\n\r\n  bar\nX\n\nbaz", vec![1, 4]),
+            (r"foo\nbar", "X", "foo\nbar\n", "foo\nbar\n", vec![]),
+        ] {
+            std::fs::write(&f, before).unwrap();
+            let found = body(search(Query(SearchQ { root: dir.to_string_lossy().into_owned(), q: q.into(), regex: true, case: true, word: false })).await).await;
+            let shown: Vec<u64> = found["results"].as_array().unwrap().iter().flat_map(|r| r["matches"].as_array().unwrap()).map(|m| m["line"].as_u64().unwrap()).collect();
+            assert_eq!(shown, lines, "{q}");
+            let done = body(replace(Json(ReplaceReq { q: q.into(), replacement: to.into(), paths: vec![path.clone()], regex: true, case: true, word: false })).await).await;
+            assert_eq!(done["count"], found["total"], "{q}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), after, "{q}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
