@@ -563,8 +563,12 @@ fn json_level(v: &serde_json::Value) -> Option<Level> {
 /// The level of a plain text line: an upper-case level word (`ERROR`, `WARN`…) or a marked one
 /// in any case (`[info]`, `level=debug`, `<warn>`, `"error"`), or `[E]` / `E/Tag` (logcat), in
 /// the first 300 bytes.
+///
+/// A web server access line has no level word: its status gives the level (see `http_status`), and
+/// the words of the request itself (`?level=error`) are not looked at.
 fn text_level(line: &str) -> Option<Level> {
     let t = line.trim_start();
+    let http = http_status(t);
     let mut cut = t.len().min(300);
     while !t.is_char_boundary(cut) {
         cut -= 1;
@@ -580,6 +584,9 @@ fn text_level(line: &str) -> Option<Level> {
         let s = i;
         while i < b.len() && word(b[i]) {
             i += 1;
+        }
+        if let Some((_, lv)) = http.filter(|(request, _)| s > *request) {
+            return Some(lv);
         }
         let w = &t[s..i];
         let before = if s > 0 { Some(b[s - 1]) } else { None };
@@ -609,7 +616,25 @@ fn text_level(line: &str) -> Option<Level> {
             }
         }
     }
-    None
+    http.map(|h| h.1)
+}
+
+/// The level of an access log line (nginx, Apache: `"GET / HTTP/1.1" 502 …`) from its status, 5xx an
+/// error and 4xx a warning, with the offset of the quote that opens the request.
+fn http_status(t: &str) -> Option<(usize, Level)> {
+    let v = t.find(" HTTP/")?;
+    let b = t.as_bytes();
+    let close = v + b[v..].iter().take(12).position(|c| *c == b'"')?;
+    if b.get(close + 1) != Some(&b' ') || b.get(close + 5).is_some_and(|c| !c.is_ascii_whitespace()) {
+        return None;
+    }
+    let open = t[..v].rfind('"')?;
+    match digits(b, close + 2, 3)? {
+        100..=399 => Some((open, Level::Info)),
+        400..=499 => Some((open, Level::Warn)),
+        500..=599 => Some((open, Level::Error)),
+        _ => None,
+    }
 }
 
 /// The level of a line (JSON object or text) and, for a JSON line, its pretty form.
@@ -780,7 +805,42 @@ fn month_at(b: &[u8], i: usize) -> Option<u32> {
 /// ISO 8601 / RFC 3339 (`2024-05-01T10:00:00.123Z`, `2024-05-01 10:00:00,123`, `2024/05/01 …`),
 /// Apache / nginx (`[01/May/2024:10:00:00 +0700]`), syslog (`May  1 10:00:00`, this year), or a
 /// time of day (`10:00:00.123`, or `10:00` at the start of the line).
+/// A JSON line gives the stamp of its time field, wherever that is in the line.
 pub fn parse_ts(line: &str) -> Option<Ts> {
+    json_ts(line).or_else(|| text_ts(line))
+}
+
+/// The time field of a JSON log line: text in one of the formats above, or Unix time in seconds,
+/// ms, µs or ns (pino, zap), shown in local time. It is often the last field, after a long message.
+fn json_ts(line: &str) -> Option<Ts> {
+    static FIELD: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r#"(?i)"(?:@?timestamp|time|ts|@t|datetime|date)"\s*:\s*(?:"([^"]{8,40})"|(\d{10,19})(?:\.(\d+))?\s*[,}])"#).unwrap());
+    if !line.trim_start().starts_with('{') {
+        return None;
+    }
+    FIELD.captures_iter(line).find_map(|c| {
+        if let Some(text) = c.get(1) {
+            return text_ts(text.as_str());
+        }
+        let whole = c.get(2)?.as_str();
+        let n = whole.parse::<i64>().ok()?;
+        epoch_ts(match whole.len() {
+            10 => n * 1000 + c.get(3).map_or(0, |f| format!("{:0<3.3}", f.as_str()).parse().unwrap_or(0)),
+            13 => n,
+            16 => n / 1000,
+            19 => n / 1_000_000,
+            _ => return None,
+        })
+    })
+}
+
+/// Unix time in ms as a local stamp.
+fn epoch_ts(ms: i64) -> Option<Ts> {
+    use chrono::{Datelike, Timelike};
+    let d = chrono::DateTime::from_timestamp_millis(ms)?.with_timezone(&chrono::Local);
+    Some(Ts { day: Some(d.num_days_from_ce()), ms: d.num_seconds_from_midnight() * 1000 + ms.rem_euclid(1000) as u32 })
+}
+
+fn text_ts(line: &str) -> Option<Ts> {
     let lead = line.len() - line.trim_start().len();
     let b = &line.as_bytes()[..line.len().min(160)];
     let word = |c: u8| c.is_ascii_alphanumeric();
@@ -970,12 +1030,15 @@ impl Hist {
         Some((*self.buckets.keys().next()? * self.res, (*self.buckets.keys().next_back()? + 1) * self.res))
     }
 
-    /// The counts in `n` equal columns from the first to the last stamp: (start key, column
-    /// width in ms, columns).
+    /// The counts in at most `n` equal columns from the first to the last stamp: (start key, column
+    /// width in ms, columns). A column holds whole buckets: narrower ones left empty stripes.
     pub fn columns(&self, n: usize) -> Option<(i64, i64, Vec<[u32; 6]>)> {
         let (a, b) = self.span()?;
         let n = n.max(1);
-        let w = ((b - a) as f64 / n as f64).ceil().max(1.0) as i64;
+        let span = (b - a) / self.res;
+        let per = (span + n as i64 - 1) / n as i64;
+        let n = ((span + per - 1) / per) as usize;
+        let w = per * self.res;
         let mut cols = vec![[0u32; 6]; n];
         for (k, c) in &self.buckets {
             let i = (((k * self.res) - a) / w).clamp(0, n as i64 - 1) as usize;
@@ -1742,6 +1805,115 @@ fn scroll_to_span(cur: f32, w: f32, x0: f32, x1: f32) -> f32 {
     }
 }
 
+/// The match to go to from line `cur` (else from the line `top` at the top of the view, itself
+/// included), and whether it was found by starting over at the other end of the file.
+fn step_hit(all: &[u64], cur: Option<u64>, top: u64, fwd: bool) -> Option<(u64, bool)> {
+    if fwd {
+        let i = cur.map_or_else(|| all.partition_point(|&l| l < top), |c| all.partition_point(|&l| l <= c));
+        all.get(i).map(|l| (*l, false)).or(all.first().map(|l| (*l, true)))
+    } else {
+        let i = all.partition_point(|&l| l < cur.unwrap_or(top));
+        i.checked_sub(1).and_then(|i| all.get(i)).map(|l| (*l, false)).or(all.last().map(|l| (*l, true)))
+    }
+}
+
+/// The part of a line that is drawn (a tab as four spaces, so the indent of a stack trace shows),
+/// and how many chars before it are left out. Of a very long line that is its start, or the text
+/// around the first match when the match lies past that: it could not be seen at all.
+fn shown_text(raw: &str, cut: bool, re: Option<&Regex>) -> (String, usize) {
+    let long = raw.char_indices().nth(MAX_SHOW_CHARS).map(|c| c.0);
+    let skip = match (long, re) {
+        (Some(end), Some(re)) => re.find(raw).filter(|m| m.end() > m.start() && m.end() > end).map_or(0, |m| raw[..m.start()].chars().count().saturating_sub(200)),
+        _ => 0,
+    };
+    let mut out = String::with_capacity(raw.len().min(MAX_SHOW_CHARS) + 8);
+    if skip > 0 {
+        out.push_str("… ");
+    }
+    let mut it = raw.chars().skip(skip);
+    for c in it.by_ref().take(MAX_SHOW_CHARS) {
+        if c == '\t' { out.push_str("    ") } else { out.push(c) }
+    }
+    if cut || it.next().is_some() {
+        out.push_str(" …");
+    }
+    (out, skip)
+}
+
+/// The char of the line at char `at` of its `shown_text` (the nearer side of a tab).
+fn shown_to_raw(raw: &str, skip: usize, at: usize) -> usize {
+    let mut pos = if skip > 0 { 2 } else { 0 };
+    let mut i = skip;
+    for c in raw.chars().skip(skip).take(MAX_SHOW_CHARS) {
+        let w = if c == '\t' { 4 } else { 1 };
+        // At or before the middle of this char: its start.
+        if at <= pos || at - pos <= w / 2 {
+            break;
+        }
+        pos += w;
+        i += 1;
+    }
+    i
+}
+
+/// The other way round: where char `at` of the line is in its `shown_text`.
+fn raw_to_shown(raw: &str, skip: usize, at: usize) -> usize {
+    let lead = if skip > 0 { 2 } else { 0 };
+    lead + raw.chars().skip(skip).take(at.saturating_sub(skip).min(MAX_SHOW_CHARS)).map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()
+}
+
+/// Chars `a..b` of a line.
+fn char_slice(raw: &str, a: usize, b: usize) -> String {
+    raw.chars().skip(a).take(b.saturating_sub(a)).collect()
+}
+
+/// The word at char `at`, as a double click takes it: letters, digits and `_`, with `-` and `.`
+/// inside, so an id, an IP address or a class name comes whole.
+fn word_span(raw: &str, at: usize) -> Option<(usize, usize)> {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let edge = |c: char| matches!(c, '-' | '.');
+    // A click on the right half of the last letter gives the place after it.
+    let from = at.saturating_sub(4096);
+    let v: Vec<char> = raw.chars().skip(from).take(8192).collect();
+    let k = at - from;
+    let k = if v.get(k).is_some_and(|c| word(*c)) { k } else { k.checked_sub(1).filter(|k| v.get(*k).is_some_and(|c| word(*c)))? };
+    let mut a = k - v[..k].iter().rev().take_while(|c| word(**c)).count();
+    let mut b = k + v[k..].iter().take_while(|c| word(**c)).count();
+    while a < b && edge(v[a]) {
+        a += 1;
+    }
+    while b > a && edge(v[b - 1]) {
+        b -= 1;
+    }
+    (a < b).then_some((from + a, from + b))
+}
+
+/// Adds `text` to the texts left out. The box holds one pattern: a second text makes it a regex
+/// (`a|b`), and the search text, which shares the switch, is escaped to keep its meaning.
+fn add_exclude(spec: &mut FilterSpec, text: &str) {
+    if spec.exclude.is_empty() {
+        spec.exclude = if spec.regex { regex::escape(text) } else { text.to_string() };
+        return;
+    }
+    if !spec.regex {
+        spec.regex = true;
+        spec.query = regex::escape(&spec.query);
+        spec.exclude = regex::escape(&spec.exclude);
+    }
+    spec.exclude = format!("{}|{}", spec.exclude, regex::escape(text));
+}
+
+/// What the line menu does with the selected text.
+#[derive(Clone, Copy)]
+enum TextAct {
+    Filter,
+    Exclude,
+    Color,
+}
+
+/// The colours new highlight rules take in turn.
+const RULE_COLORS: [[u8; 3]; 5] = [[0xd9, 0x8e, 0x1c], [0x3b, 0x8e, 0xd8], [0x5f, 0xb7, 0x60], [0x89, 0x57, 0xe5], [0xe5, 0x53, 0x4b]];
+
 /// Lines added since `base` (none while it is not known, or after the file shrank).
 fn new_lines(base: Option<u64>, now: u64) -> u64 {
     base.map_or(0, |b| now.saturating_sub(b))
@@ -1810,6 +1982,12 @@ struct Doc {
     shown: u64,
     /// Selected lines: (anchor, cursor), file line numbers.
     sel: Option<(u64, u64)>,
+    /// Text selected inside the cursor line: (line, from, to) in chars of the line, either order.
+    part: Option<(u64, usize, usize)>,
+    /// Where a drag began: the line, and the char in it (None: on the line numbers).
+    drag: Option<(u64, Option<usize>)>,
+    /// A step to the next (true) or previous match asked for before the filter had found one.
+    pending: Option<bool>,
     expanded: HashSet<u64>,
     /// Scroll so the cursor line is in view on the next frame.
     reveal: bool,
@@ -1857,6 +2035,9 @@ impl Doc {
             max_w: 0.0,
             shown: 1,
             sel: None,
+            part: None,
+            drag: None,
+            pending: None,
             expanded: HashSet::new(),
             reveal: false,
             marks,
@@ -1890,6 +2071,20 @@ impl Doc {
         false
     }
 
+    /// The text selected inside the cursor line, in order (a cursor moved elsewhere drops it).
+    fn part(&self) -> Option<(u64, usize, usize)> {
+        self.part.filter(|(l, a, b)| a != b && self.sel == Some((*l, *l))).map(|(l, a, b)| (l, a.min(b), a.max(b)))
+    }
+
+    /// The whole file is indexed and filtered: `shown_ranges` misses nothing.
+    fn settled(&self) -> bool {
+        let ix = self.shared.index.read().unwrap();
+        !ix.indexing && self.job.as_ref().is_none_or(|j| {
+            let o = j.out.lock().unwrap();
+            o.caught_up && o.generation == ix.generation
+        })
+    }
+
     /// Byte ranges of the lines shown now: the filter's matches, or every line.
     fn shown_ranges(&self) -> (Enc, Vec<(u64, u64)>) {
         let ix = self.shared.index.read().unwrap();
@@ -1910,6 +2105,7 @@ impl Doc {
             self.file_gen = ix.generation;
             self.cache.clear();
             self.expanded.clear();
+            self.part = None;
             self.max_w = 0.0;
         }
         if let Some(l) = self.cache.get(&i) {
@@ -1960,6 +2156,7 @@ impl Doc {
         self.job_spec = Some(spec.clone());
         self.job = None;
         self.hl = None;
+        self.pending = None;
         self.keep_place();
         if !spec.active() {
             return None;
@@ -2059,6 +2256,8 @@ pub struct State {
     /// Test switch DEVSUITE_NATIVE_LOGVIEW_OPEN: files (parted by "|") opened on the first frame,
     /// so a screenshot run can show a log.
     open_env: Option<String>,
+    /// Test switch DEVSUITE_NATIVE_LOGVIEW_SET (screenshot runs only), see `preset`.
+    set_env: Option<String>,
     /// Scroll the tab strip to the current tab.
     tab_reveal: bool,
 }
@@ -2091,6 +2290,7 @@ impl Default for State {
             marks_clear_armed: false,
             queries: s.queries,
             open_env: std::env::var("DEVSUITE_NATIVE_LOGVIEW_OPEN").ok(),
+            set_env: std::env::var_os("DEVSUITE_NATIVE_SHOT").and_then(|_| std::env::var("DEVSUITE_NATIVE_LOGVIEW_SET").ok()),
             tab_reveal: false,
         }
     }
@@ -2197,6 +2397,9 @@ impl State {
             for f in files.split('|').filter(|f| !f.is_empty()) {
                 self.open(PathBuf::from(f), &ctx);
             }
+            if let Some(set) = self.set_env.take() {
+                self.preset(&set);
+            }
         }
         // Files dropped on the window.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -2282,6 +2485,17 @@ impl State {
                 self.filter_err = None;
             }
         }
+        // A step asked for while the filter was still looking (only looked at once it may be there:
+        // the list of matches is long).
+        let step = self.docs.get(self.cur).and_then(|d| {
+            let (fwd, j) = (d.pending?, d.job.as_ref()?);
+            let o = j.out.lock().unwrap();
+            let from = d.sel.map_or(d.top_line, |s| s.1);
+            (o.caught_up || (fwd && o.hit_lines().last().is_some_and(|l| *l > from))).then_some(fwd)
+        });
+        if let Some(fwd) = step {
+            self.next_match(fwd, &ctx);
+        }
         self.rules_window(&ctx, p);
         if self.docs.is_empty() {
             self.empty(ui, p);
@@ -2303,6 +2517,65 @@ impl State {
             let r = full.shrink(10.0);
             ui.painter().rect(r, 10.0, kit::accent_bg(p), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả file log vào đây để mở"), FontId::proportional(15.0), p.fg);
+        }
+    }
+
+    /// Puts the page in a state a screenshot cannot click its way to: parts split by "&&", each
+    /// q=… ex=… from=… to=… levels=EWIDT sel=5 or 5-9 part=5:24-30 (line, chars) json=5, or
+    /// regex, follow, rules.
+    fn preset(&mut self, set: &str) {
+        let nums = |v: &str| v.split([':', '-']).filter_map(|n| n.parse::<u64>().ok()).collect::<Vec<_>>();
+        for part in set.split("&&") {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            match k {
+                "q" => self.spec.query = v.into(),
+                "ex" => self.spec.exclude = v.into(),
+                "from" => self.time_from = v.into(),
+                "to" => self.time_to = v.into(),
+                "levels" => self.spec.levels = std::array::from_fn(|i| v.contains(&LEVELS[i].name()[..1])),
+                "regex" => self.spec.regex = true,
+                "follow" => self.follow = true,
+                "rules" => self.rules_open = true,
+                _ => {
+                    let Some(d) = self.docs.get_mut(self.cur) else { continue };
+                    match (k, nums(v).as_slice()) {
+                        ("sel", [a, rest @ ..]) => d.sel = Some((a - 1, rest.first().unwrap_or(a) - 1)),
+                        ("json", [l]) => {
+                            d.expanded.insert(l - 1);
+                        }
+                        ("part", [l, a, b]) => {
+                            d.sel = Some((l - 1, l - 1));
+                            d.part = Some((l - 1, *a as usize, *b as usize));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Does `act` with a text taken from a line.
+    fn text_act(&mut self, act: TextAct, text: &str, ctx: &egui::Context) {
+        match act {
+            TextAct::Filter => {
+                self.spec.query = if self.spec.regex { regex::escape(text) } else { text.to_string() };
+                push_query(&mut self.queries, &self.spec.query, self.spec.regex);
+                self.save();
+            }
+            TextAct::Exclude => add_exclude(&mut self.spec, text),
+            TextAct::Color => {
+                let pattern = regex::escape(text);
+                if let Some(r) = self.rules.iter_mut().find(|r| r.pattern == pattern) {
+                    r.on = true;
+                } else if self.rules.len() >= MAX_RULES {
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Tối đa {MAX_RULES} quy tắc tô màu")));
+                    return;
+                } else {
+                    self.rules.push(HlRule { pattern, color: RULE_COLORS[self.rules.len() % RULE_COLORS.len()], on: true });
+                }
+                (self.rules_re, self.rules_err) = compile_rules(&self.rules);
+                self.save();
+            }
         }
     }
 
@@ -2385,6 +2658,11 @@ impl State {
         if self.exporting.is_some() {
             return;
         }
+        // The lines not found yet would be missing from the new file, without a word.
+        if !d.settled() {
+            kit::toast(ctx, kit::Kind::Info, t("Đang đọc hoặc lọc file: chờ xong rồi xuất để không thiếu dòng"));
+            return;
+        }
         let (enc, ranges) = d.shown_ranges();
         if ranges.is_empty() {
             kit::toast(ctx, kit::Kind::Info, t("Không có dòng nào để xuất"));
@@ -2444,6 +2722,8 @@ impl State {
         }
         push_recent(&mut self.recent, &path.to_string_lossy());
         self.save();
+        // The arrows and Page Down work at once, without a click in the log first.
+        ctx.memory_mut(|m| m.request_focus(view_id()));
         // Already open: show that tab.
         if let Some(i) = self.docs.iter().position(|d| d.path == path || d.path.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy())) {
             self.switch_tab(i);
@@ -2521,6 +2801,7 @@ impl State {
             self.close_tab(i);
         } else if let Some(i) = pick {
             self.switch_tab(i);
+            ui.ctx().memory_mut(|m| m.request_focus(view_id()));
         }
     }
 
@@ -2583,8 +2864,7 @@ impl State {
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(self.rules.len() < MAX_RULES, |ui| {
                         if kit::btn(ui, p, "plus", t("Thêm quy tắc")).clicked() {
-                            let palette = [[0xd9, 0x8e, 0x1c], [0x3b, 0x8e, 0xd8], [0x5f, 0xb7, 0x60], [0x89, 0x57, 0xe5], [0xe5, 0x53, 0x4b]];
-                            self.rules.push(HlRule { pattern: String::new(), color: palette[self.rules.len() % palette.len()], on: true });
+                            self.rules.push(HlRule { pattern: String::new(), color: RULE_COLORS[self.rules.len() % RULE_COLORS.len()], on: true });
                             changed = true;
                         }
                     });
@@ -2623,12 +2903,15 @@ impl State {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 let narrow = ui.available_width() < NARROW;
+                // With tabs on a narrow page, one row: the tab says the name and closes the file.
+                let compact = narrow && self.docs.len() > 1;
                 let mut rb = None;
                 group(ui, p, "open", true, |ui| {
-                    if kit::btn(ui, p, "folder", t("Mở file")).on_hover_text("Ctrl+O").clicked() {
+                    if kit::btn(ui, p, "folder", if compact { "" } else { t("Mở file") }).on_hover_text(if compact { format!("{} (Ctrl+O)", t("Mở file")) } else { "Ctrl+O".into() }).clicked() {
                         self.pick(&ctx);
                     }
-                    rb = Some(kit::btn(ui, p, "history", t("Gần đây")));
+                    let b = kit::btn(ui, p, "history", if compact { "" } else { t("Gần đây") });
+                    rb = Some(if compact { b.on_hover_text(t("Gần đây")) } else { b });
                 });
                 let Some(rb) = rb else { return };
                 let mut open = None;
@@ -2668,8 +2951,10 @@ impl State {
                 let name = doc.name();
                 let w = (ui.available_width() - if narrow { 310.0 } else { 800.0 }).clamp(80.0, 420.0);
                 group(ui, p, "name", false, |ui| {
-                    let short = kit::elide_middle(ui, &name, w, 13.5);
-                    ui.add(egui::Label::new(RichText::new(short).size(13.5).strong().color(p.fg)).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(doc.path.to_string_lossy());
+                    if !compact {
+                        let short = kit::elide_middle(ui, &name, w, 13.5);
+                        ui.add(egui::Label::new(RichText::new(short).size(13.5).strong().color(p.fg)).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(doc.path.to_string_lossy());
+                    }
                     if kit::icon_btn(ui, p, "copy", t("Sao chép đường dẫn")).clicked() {
                         ctx.copy_text(doc.path.to_string_lossy().into_owned());
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép đường dẫn"));
@@ -2711,9 +2996,9 @@ impl State {
                         self.export(&ctx);
                     }
                     crate::icons::show(ui, "keyboard", 16.0, p.fg3).on_hover_text(t(
-                        "Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nCtrl+C  sao chép dòng đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Esc  bỏ chọn\nCtrl+Home  đầu file · Ctrl+End  cuối file và theo dõi\nCtrl+Shift+S  xuất các dòng đang hiện",
+                        "Phím tắt:\nCtrl+O  mở file · Ctrl+W  đóng thẻ\nCtrl+Tab / Ctrl+Shift+Tab  chuyển thẻ\nCtrl+F  lọc · F3 / Shift+F3  kết quả tiếp / trước\nCtrl+G  tới dòng\nCtrl+F2  đánh dấu dòng · F2 / Shift+F2  dấu trang tiếp / trước\nKéo trong một dòng, hoặc bấm đúp một từ  chọn chữ\nCtrl+C  sao chép phần đã chọn · Ctrl+A  chọn hết\nEnter  mở / gập JSON · Esc  bỏ chọn\nCtrl+Home  đầu file · Ctrl+End  cuối file và theo dõi\nCtrl+Shift+S  xuất các dòng đang hiện",
                     ));
-                    if kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file (Ctrl+W)")).clicked() {
+                    if !compact && kit::btn(ui, p, "x", "").on_hover_text(t("Đóng file (Ctrl+W)")).clicked() {
                         self.close_tab(self.cur);
                     }
                 });
@@ -3098,7 +3383,8 @@ impl State {
                 if !o.caught_up && total > 0 {
                     mid.push(tf(format!("đang đếm {:.0}%", o.done as f64 * 100.0 / total as f64)));
                 }
-                if o.hist.no_ts > 0 {
+                // With no stamp at all the message above has said it.
+                if o.hist.no_ts > 0 && cols.is_some() {
                     mid.push(tf(format!("{} dòng đầu không có dấu thời gian", fmt_count(o.hist.no_ts))));
                 }
                 if !mid.is_empty() {
@@ -3135,25 +3421,23 @@ impl State {
         let o = job.out.lock().unwrap();
         let cur = doc.sel.map(|s| s.1);
         let done = o.caught_up;
-        let all: Vec<u64> = o.all_hits();
-        let hit = if fwd {
-            let i = cur.map_or(0, |c| all.partition_point(|&l| l <= c));
-            all.get(i).or(all.first()).copied()
-        } else {
-            let i = cur.map_or(all.len(), |c| all.partition_point(|&l| l < c));
-            if i > 0 { all.get(i - 1).copied() } else { all.last().copied() }
-        };
+        let hit = step_hit(&o.all_hits(), cur, doc.top_line, fwd);
         drop(o);
+        doc.pending = None;
         match hit {
-            Some(l) => {
+            Some((l, wrapped)) if done || !wrapped => {
+                if wrapped && cur != Some(l) {
+                    kit::toast(ctx, kit::Kind::Info, if fwd { t("Hết kết quả: quay lại từ đầu file") } else { t("Hết kết quả: quay lại từ cuối file") });
+                }
                 doc.sel = Some((l, l));
+                doc.part = None;
                 doc.reveal = true;
                 doc.reveal_x = true;
                 self.follow = false;
             }
-            // Still reading the file: a match may yet come.
-            None if !done => {}
-            None => kit::toast(ctx, kit::Kind::Info, t("Không có dòng nào khớp")),
+            // Still reading the file: a match may yet come, and the step is made then.
+            _ if !done => doc.pending = Some(fwd),
+            _ => kit::toast(ctx, kit::Kind::Info, t("Không có dòng nào khớp")),
         }
     }
 
@@ -3249,6 +3533,9 @@ impl State {
                 }
             }
             right.push(if n == 1 { tf(format!("Dòng {}", fmt_count(b + 1))) } else { tf(format!("Đã chọn {} dòng", fmt_count(n))) });
+        }
+        if let Some((_, a, b)) = doc.part() {
+            right.push(tf(format!("Đã chọn {} ký tự", fmt_count((b - a) as u64))));
         }
         if let Some(ms) = span {
             right.push(tf(format!("Khoảng thời gian {}", fmt_dur(ms))));
@@ -3398,6 +3685,7 @@ impl State {
                     (Some((a, _)), true) => (a, l),
                     _ => (l, l),
                 });
+                doc.part = None;
                 doc.reveal = true;
                 // Ctrl+End follows the file from there on (like less +F); any other move stops.
                 *follow = to_end;
@@ -3408,6 +3696,7 @@ impl State {
             if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) && total > 0 {
                 if let (Some(a), Some(b)) = (row_line(0), row_line(total - 1)) {
                     doc.sel = Some((a, b));
+                    doc.part = None;
                 }
             }
             if ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -3421,11 +3710,15 @@ impl State {
         // Escape takes the focus away before the view runs: it still clears the selection.
         if (focused || resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Escape)) {
             doc.sel = None;
+            doc.part = None;
         }
 
         // Row layout: text (with match highlights), level colour, an expanded JSON block.
         struct RowLay {
             line: u64,
+            src: Arc<Line>,
+            /// Chars of the line before the part that is laid out.
+            skip: usize,
             text: Arc<egui::Galley>,
             json: Option<Arc<egui::Galley>>,
             level: Option<Level>,
@@ -3442,14 +3735,7 @@ impl State {
             }
             let l = row_line(r)?;
             let line = doc.line(&ix, l);
-            // A tab is drawn as four spaces, so the indent of a stack trace shows.
-            let mut shown = String::with_capacity(line.text.len().min(MAX_SHOW_CHARS) + 8);
-            for c in line.text.chars().take(MAX_SHOW_CHARS) {
-                if c == '\t' { shown.push_str("    ") } else { shown.push(c) }
-            }
-            if line.cut || line.text.chars().nth(MAX_SHOW_CHARS).is_some() {
-                shown.push_str(" …");
-            }
+            let (shown, skip) = shown_text(&line.text, line.cut, hl.as_ref());
             let base = match line.level {
                 Some(Level::Error) => Level::Error.color(p),
                 Some(Level::Warn) => Level::Warn.color(p),
@@ -3500,7 +3786,7 @@ impl State {
                 None
             };
             let h = text.size().y.max(row_h - 4.0) + 4.0 + json.as_ref().map_or(0.0, |g| g.size().y + 14.0);
-            lays.insert(r, RowLay { line: l, text, json, level: line.level, dim, is_json: line.pretty.is_some(), h });
+            lays.insert(r, RowLay { line: l, skip, text, json, level: line.level, dim, is_json: line.pretty.is_some(), h, src: line });
             Some(())
         };
 
@@ -3613,7 +3899,12 @@ impl State {
         let mut r = doc.top;
         let mut fully = 0;
         let mut max_w: f32 = 0.0;
-        painter.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter, rect.bottom())), 0.0, p.bg2);
+        let hscroll = if wrap { 0.0 } else { doc.hscroll };
+        let part = doc.part();
+        // No empty column of line numbers beside "nothing here".
+        if total > 0 {
+            painter.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter, rect.bottom())), 0.0, p.bg2);
+        }
         // With context lines, a dashed line parts groups that are not next to each other (grep's "--").
         let groups = rows_only && fo.is_some_and(|o| o.with_context);
         while r < total && y < rect.bottom() {
@@ -3622,7 +3913,7 @@ impl State {
             }
             let lay = &lays[&r];
             let row = egui::Rect::from_min_size(egui::pos2(rect.left(), y), egui::vec2(rect.width() - bar_w, lay.h));
-            if sel.is_some_and(|(a, b)| (a..=b).contains(&lay.line)) {
+            if part.is_none() && sel.is_some_and(|(a, b)| (a..=b).contains(&lay.line)) {
                 painter.rect_filled(row, 0.0, p.sel);
             } else if !lay.dim {
                 match lay.level {
@@ -3656,9 +3947,24 @@ impl State {
                 crate::icons::paint(ui, tr, if open { "chevron-down" } else { "chevron-right" }, 12.0, if open { p.accent } else { p.fg3 });
                 toggles.push((tr.expand(2.0), lay.line));
             }
-            let tx = if wrap { text_x } else { text_x - doc.hscroll };
+            let tx = text_x - hscroll;
             max_w = max_w.max(lay.text.size().x);
             let text_clip = painter.with_clip_rect(egui::Rect::from_min_max(egui::pos2(rect.left() + gutter + 2.0, rect.top()), egui::pos2(rect.right() - bar_w, rect.bottom())));
+            // The text selected inside the line, over each of its wrapped rows.
+            if let Some((_, a, b)) = part.filter(|x| x.0 == lay.line) {
+                let (a, b) = (raw_to_shown(&lay.src.text, lay.skip, a), raw_to_shown(&lay.src.text, lay.skip, b));
+                let mut at = 0;
+                for gr in &lay.text.rows {
+                    let n = gr.char_count_excluding_newline().0;
+                    let (s, e) = (a.max(at), b.min(at + n));
+                    if s < e {
+                        let x = |c: usize| tx + gr.pos.x + gr.x_offset(egui::text::CharIndex(c - at));
+                        let sel_r = egui::Rect::from_min_max(egui::pos2(x(s), y + 2.0 + gr.min_y()), egui::pos2(x(e), y + 2.0 + gr.max_y()));
+                        text_clip.rect_filled(sel_r, 2.0, p.accent.gamma_multiply(if p.dark { 0.5 } else { 0.3 }));
+                    }
+                    at += gr.char_count_including_newline().0;
+                }
+            }
             text_clip.galley(egui::pos2(tx, y + 2.0), lay.text.clone(), p.fg);
             if let Some(g) = &lay.json {
                 let top = y + lay.text.size().y.max(row_h - 4.0) + 6.0;
@@ -3679,7 +3985,9 @@ impl State {
         if doc.anchor.is_none() && !doc.reveal {
             doc.top_line = row_line(doc.top).unwrap_or(0);
         }
-        painter.vline(rect.left() + gutter, rect.y_range(), Stroke::new(1.0, p.border));
+        if total > 0 {
+            painter.vline(rect.left() + gutter, rect.y_range(), Stroke::new(1.0, p.border));
+        }
 
         if total == 0 && rows_only && fo.is_some_and(|o| o.caught_up) {
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -3702,6 +4010,26 @@ impl State {
         // Clicks: JSON toggles, selection (Shift extends, dragging selects a range).
         let line_at = |py: f32| -> Option<u64> { hits.iter().find(|h| py >= h.0 && py < h.1).map(|h| h.3).or_else(|| if py >= y { hits.last().map(|h| h.3) } else { hits.first().map(|h| h.3) }) };
         let pointer = ui.input(|i| i.pointer.interact_pos());
+        // The char of the line under a place in its text (None: on the line numbers, or in the open
+        // JSON when `strict`).
+        let char_at = |pos: egui::Pos2, strict: bool| -> Option<usize> {
+            let (y0, _, r, _) = hits.iter().find(|h| pos.y >= h.0 && pos.y < h.1)?;
+            let lay = lays.get(r)?;
+            let at = pos - egui::pos2(text_x - hscroll, y0 + 2.0);
+            if pos.x < rect.left() + gutter || (strict && at.y > lay.text.size().y + 2.0) {
+                return None;
+            }
+            Some(shown_to_raw(&lay.src.text, lay.skip, lay.text.cursor_from_pos(at).index.0))
+        };
+        // The word under a place in the text.
+        let word_at = |pos: egui::Pos2| -> Option<(u64, usize, usize)> {
+            let c = char_at(pos, true)?;
+            let (_, _, r, l) = hits.iter().find(|h| pos.y >= h.0 && pos.y < h.1)?;
+            word_span(&lays.get(r)?.src.text, c).map(|(a, b)| (*l, a, b))
+        };
+        if resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|pos| char_at(pos, true).is_some()) {
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
+        }
         if resp.clicked() {
             if let Some(pos) = pointer {
                 if let Some((_, l)) = toggles.iter().find(|(tr, _)| tr.contains(pos)) {
@@ -3716,21 +4044,25 @@ impl State {
                         (Some((a, _)), true) => (a, l),
                         _ => (l, l),
                     });
+                    doc.part = None;
                 }
             }
         }
         if resp.double_clicked() {
-            // Not on the JSON arrow or the bookmark strip: their two clicks have done their work.
-            let own = |pos: &egui::Pos2| toggles.iter().chain(&mark_hits).any(|(r, _)| r.contains(*pos));
-            if let Some(l) = pointer.filter(|pos| !own(pos)).and_then(|pos| line_at(pos.y)) {
-                if !doc.expanded.remove(&l) {
-                    doc.expanded.insert(l);
-                }
+            // A word, as in any editor (the arrow and Enter open the JSON).
+            if let Some(w) = pointer.and_then(word_at) {
+                doc.sel = Some((w.0, w.0));
+                doc.part = Some(w);
             }
         }
         if resp.drag_started() {
-            if let Some(l) = pointer.and_then(|pos| line_at(pos.y)) {
-                doc.sel = Some((l, l));
+            // From where the button went down: the drag is only seen some pixels later.
+            if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(pointer) {
+                if let Some(l) = line_at(pos.y) {
+                    doc.sel = Some((l, l));
+                    doc.part = None;
+                    doc.drag = Some((l, char_at(pos, true)));
+                }
             }
         }
         if resp.dragged() {
@@ -3741,8 +4073,21 @@ impl State {
                 } else if pos.y > rect.bottom() {
                     doc.top = (doc.top + 1).min(max_top);
                 }
-                if let (Some(l), Some((a, _))) = (line_at(pos.y), doc.sel) {
+                if let (Some(l), Some((a, from))) = (line_at(pos.y), doc.drag) {
                     doc.sel = Some((a, l));
+                    // Inside one line the drag takes text; over several, whole lines.
+                    doc.part = None;
+                    if let Some(from) = from.filter(|_| l == a) {
+                        let x = pos.x.max(rect.left() + gutter);
+                        let to = char_at(egui::pos2(x, pos.y), false).unwrap_or(from);
+                        doc.part = Some((l, from, to));
+                        // Past a side of the view: the line moves under the pointer.
+                        if hbar && pos.x > rect.right() - bar_w {
+                            doc.hscroll = (doc.hscroll + 12.0).min(max_h);
+                        } else if hbar && pos.x < text_x {
+                            doc.hscroll = (doc.hscroll - 12.0).max(0.0);
+                        }
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -3753,12 +4098,35 @@ impl State {
                     doc.sel = Some((l, l));
                 }
             }
+            // On one line with no text selected: the menu offers the word under the pointer.
+            if doc.part().is_none() {
+                if let Some(w) = pointer.and_then(word_at).filter(|w| doc.sel == Some((w.0, w.0))) {
+                    doc.part = Some(w);
+                }
+            }
         }
+        let part_text = doc.part().map(|(l, a, b)| char_slice(&doc.line(&ix, l).text, a, b));
         let mut menu_copy = false;
+        let mut menu_text = false;
+        let mut act: Option<TextAct> = None;
         let mut menu_json = None;
         let mut show_all = false;
         let mut set_bound: Option<(bool, String)> = None;
         resp.context_menu(|ui| {
+            if let Some(text) = &part_text {
+                let short = if text.chars().count() > 32 { format!("{}…", char_slice(text, 0, 31)) } else { text.clone() };
+                if ui.button(tf(format!("Sao chép “{short}”"))).clicked() {
+                    menu_text = true;
+                    ui.close();
+                }
+                for (a, label) in [(TextAct::Filter, tf(format!("Lọc theo “{short}”"))), (TextAct::Exclude, tf(format!("Loại trừ “{short}”"))), (TextAct::Color, tf(format!("Tô màu “{short}”")))] {
+                    if ui.button(label).clicked() {
+                        act = Some(a);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+            }
             if ui.button(t("Sao chép dòng đã chọn")).clicked() {
                 menu_copy = true;
                 ui.close();
@@ -3894,7 +4262,11 @@ impl State {
         drop(guard);
         drop(ix);
 
-        if copy || menu_copy || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::C))) {
+        let copy = copy || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::C)));
+        if let Some(text) = part_text.as_ref().filter(|_| menu_text || (copy && !menu_copy)) {
+            ctx.copy_text(text.clone());
+            kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {} ký tự", fmt_count(text.chars().count() as u64))));
+        } else if copy || menu_copy {
             match doc.selected_text(rows_only) {
                 Some((text, n, cut)) => {
                     ctx.copy_text(text);
@@ -3905,8 +4277,12 @@ impl State {
             }
         }
         if let Some(l) = mark_toggle {
-            if !doc.marks.remove(&l) && doc.marks.len() < MAX_MARKS {
-                doc.marks.insert(l);
+            if !doc.marks.remove(&l) {
+                if doc.marks.len() < MAX_MARKS {
+                    doc.marks.insert(l);
+                } else {
+                    kit::toast(&ctx, kit::Kind::Error, tf(format!("Tối đa {MAX_MARKS} dấu trang mỗi file")));
+                }
             }
             self.save_marks();
         }
@@ -3919,6 +4295,9 @@ impl State {
             self.spec = FilterSpec { context: self.spec.context, regex: self.spec.regex, case: self.spec.case, ..Default::default() };
             self.time_from.clear();
             self.time_to.clear();
+        }
+        if let (Some(a), Some(text)) = (act, &part_text) {
+            self.text_act(a, text, &ctx);
         }
         match set_bound {
             Some((false, b)) => self.time_from = b,
@@ -4559,6 +4938,109 @@ mod tests {
         let plain = FilterOut { matches: vec![2, 5], tail: Some(9), tail_hit: true, ..Default::default() };
         assert_eq!((plain.hit_count(), plain.all_hits()), (3, vec![2, 5, 9]));
         assert!(plain.is_hit(5) && !plain.is_hit(3));
+    }
+
+    #[test]
+    fn access_log_status_gives_the_level() {
+        let line = |req: &str, code: &str| format!("1.2.3.4 - - [01/May/2024:10:00:02 +0700] \"GET {req} HTTP/1.1\" {code} 512 \"-\" \"curl\"");
+        assert_eq!(detect_level(&line("/", "200")), Some(Level::Info));
+        assert_eq!(detect_level(&line("/", "404")), Some(Level::Warn));
+        assert_eq!(detect_level(&line("/", "502")), Some(Level::Error));
+        // The words of the request are not its level; one written before it is.
+        assert_eq!(detect_level(&line("/logs?level=error", "200")), Some(Level::Info));
+        assert_eq!(detect_level("DEBUG \"GET / HTTP/1.1\" 500"), Some(Level::Debug));
+        assert_eq!(detect_level("\"GET / HTTP/1.1\" 2000"), None);
+        assert_eq!(detect_level("speaks HTTP/1.1 only"), None);
+    }
+
+    #[test]
+    fn json_time_fields() {
+        let ms = 1_714_550_400_123i64;
+        let want = epoch_ts(ms).unwrap();
+        assert_eq!(want.ms % 1000, 123);
+        assert_eq!(parse_ts(r#"{"level":30,"time":1714550400123,"msg":"x"}"#), Some(want));
+        assert_eq!(parse_ts(r#"{"ts":1714550400.123456}"#), Some(want));
+        assert_eq!(parse_ts(r#"{"ts":1714550400123456789}"#), Some(want));
+        assert_eq!(parse_ts(r#"{"ts": 1714550400}"#), epoch_ts(1_714_550_400_000));
+        // The last field, after a long message with another time in it.
+        let long = format!(r#"{{"msg":"at 11:22:33 {}","timestamp":"2024-05-01T10:00:00.5Z"}}"#, "é".repeat(300));
+        assert_eq!(parse_ts(&long), Some(Ts { day: day(2024, 5, 1), ms: 36_000_500 }));
+        // A duration is not a time.
+        assert_eq!(parse_ts(r#"{"time":152,"msg":"x"}"#), None);
+    }
+
+    #[test]
+    fn histogram_columns_hold_whole_buckets() {
+        let mut h = Hist::default();
+        for s in 0..40u32 {
+            h.add(Ts { day: None, ms: s * 1000 }, None);
+        }
+        let (_, w, cols) = h.columns(80).unwrap();
+        assert_eq!((w, cols.len()), (1000, 40));
+        assert!(cols.iter().all(|c| c[5] == 1));
+        let (_, w, cols) = h.columns(15).unwrap();
+        assert_eq!((w, cols.len()), (3000, 14));
+        assert_eq!(cols.iter().map(|c| c[5]).sum::<u32>(), 40);
+    }
+
+    #[test]
+    fn stepping_through_matches() {
+        let all = [3, 10, 20];
+        assert_eq!(step_hit(&all, Some(3), 0, true), Some((10, false)));
+        assert_eq!(step_hit(&all, Some(20), 0, true), Some((3, true)));
+        assert_eq!(step_hit(&all, Some(3), 0, false), Some((20, true)));
+        // Without a cursor: from the top of the view.
+        assert_eq!(step_hit(&all, None, 10, true), Some((10, false)));
+        assert_eq!(step_hit(&all, None, 10, false), Some((3, false)));
+        assert_eq!(step_hit(&[], None, 0, true), None);
+    }
+
+    #[test]
+    fn long_line_shows_the_text_around_its_match() {
+        let raw = format!("{}needle{}", "é".repeat(9_000), "z".repeat(9_000));
+        let re = Regex::new("needle").unwrap();
+        let (shown, skip) = shown_text(&raw, false, Some(&re));
+        assert_eq!(skip, 8_800);
+        assert!(shown.starts_with("… é") && shown.ends_with("z …") && shown.contains("needle"));
+        assert_eq!(shown_text(&raw, false, None).1, 0);
+        assert_eq!(shown_text("a\tb", false, Some(&re)), ("a    b".to_string(), 0));
+        // Places go both ways.
+        let at = raw_to_shown(&raw, skip, 9_000);
+        assert_eq!((at, shown_to_raw(&raw, skip, at)), (202, 9_000));
+        assert_eq!(shown_to_raw(&raw, skip, 0), skip);
+        assert_eq!(shown_to_raw(&raw, skip, 99_999), skip + MAX_SHOW_CHARS);
+    }
+
+    #[test]
+    fn text_places_with_tabs() {
+        // "a", a tab drawn as chars 1..5, "b".
+        let got: Vec<usize> = (0..=6).map(|i| shown_to_raw("a\tb", 0, i)).collect();
+        assert_eq!(got, vec![0, 1, 1, 1, 2, 2, 3]);
+        assert_eq!((0..=3).map(|i| raw_to_shown("a\tb", 0, i)).collect::<Vec<_>>(), vec![0, 1, 5, 6]);
+        assert_eq!(char_slice("aéb", 1, 3), "éb");
+    }
+
+    #[test]
+    fn double_click_takes_a_word() {
+        let word = |s: &str, at: usize| word_span(s, at).map(|(a, b)| char_slice(s, a, b));
+        assert_eq!(word("from 10.0.4.17:5432.", 7).as_deref(), Some("10.0.4.17"));
+        assert_eq!(word("id=7f3c-9b1e, ok", 5).as_deref(), Some("7f3c-9b1e"));
+        assert_eq!(word("Đơn hàng.", 9).as_deref(), Some("hàng"));
+        // Just after the last letter still counts; between two spaces nothing does.
+        assert_eq!(word("abc  d", 3).as_deref(), Some("abc"));
+        assert_eq!(word("abc  d", 4), None);
+        assert_eq!(word(" - ", 1), None);
+        assert_eq!(word("", 0), None);
+    }
+
+    #[test]
+    fn exclude_from_the_menu_adds_up() {
+        let mut s = spec("a.b");
+        add_exclude(&mut s, "x.y");
+        assert_eq!((s.exclude.as_str(), s.regex), ("x.y", false));
+        add_exclude(&mut s, "p|q");
+        assert_eq!((s.query.as_str(), s.exclude.as_str(), s.regex), (r"a\.b", r"x\.y|p\|q", true));
+        assert_eq!(filter_lines(&["a.b", "a.b x.y", "a.b p|q", "axb"], &s).unwrap(), vec![0]);
     }
 
     #[test]
