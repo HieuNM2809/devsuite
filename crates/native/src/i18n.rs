@@ -9409,6 +9409,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chưa có thư mục sao lưu: chọn trong Cài đặt, thẻ Sao lưu.", "No backup folder yet: choose one in Settings, Backup tab."),
             ("Thư mục của bản này bị xoá hẳn, không vào Thùng rác.", "This backup's folder is deleted for good, not moved to the Recycle Bin."),
             ("Gồm cài đặt các tool, ngày đã lưu trong Lịch, máy Linux và kết nối DB; không kèm mật khẩu và nội dung chưa lưu trong Code, Git.", "Includes tool settings, dates saved in Calendar, Linux hosts and DB connections; not passwords or unsaved text in Code and Git."),
+            ("đang nằm trong thư mục cùng tên sẽ bị ghi đè; hãy đổi tên một trong hai trước", "it lies inside the folder of the same name that would be overwritten; rename one of them first"),
+            ("Tên, vd: Giỗ ông", "Name, e.g. a birthday"),
+            ("Mỗi ngày", "Every day"),
+            ("Mỗi ngày làm việc", "Every working day"),
+            ("Mỗi tuần", "Every week"),
+            ("Mỗi tháng", "Every month"),
+            ("Lặp lại", "Repeat"),
+            ("Không lặp", "Does not repeat"),
+            ("Đã xong · lần tới: {}", "Done · next: {}"),
+            ("Tìm việc… (Ctrl+F)", "Search tasks… (Ctrl+F)"),
+            ("Không có việc nào khớp.", "No task matches."),
+            ("Thêm việc… (Enter) — @mai, @25/12, @mỗi tuần; ! ưu tiên cao", "Add a task… (Enter) — @tomorrow, @25/12, @every week; ! high priority"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())
