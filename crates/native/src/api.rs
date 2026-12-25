@@ -5852,7 +5852,7 @@ fn masked_part(req: &Value, auth: &Value) -> Option<(ReqTab, &'static str)> {
         "urlencoded" => rows(&b["urlencoded"]),
         "formdata" => rows(&b["formdata"]),
         "raw" => hit(&b["raw"]),
-        "graphql" => hit(&b["graphql"]["variables"]),
+        "graphql" => hit(&b["graphql"]["query"]) || hit(&b["graphql"]["variables"]),
         _ => false,
     };
     in_body.then_some((ReqTab::Body, "Body"))
@@ -7045,10 +7045,22 @@ fn gen_code(spec: &Value, lang: &str) -> String {
     let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let dq = |s: &str| serde_json::to_string(s).unwrap_or_default();
     // Basic auth from "Copy as" (variables kept): the snippet encodes it.
+    let file_name = |f: &str| std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let basic: Option<String> = spec["basic"].as_array().map(|b| format!("{}:{}", b[0].as_str().unwrap_or(""), b[1].as_str().unwrap_or("")));
     match lang {
         "cURL" => {
             let mut o = format!("curl --location --request {} {}", if plain_method { method.to_string() } else { sq(method) }, sq(url));
+            // curl reads [ ] and { } in an address as ranges and lists ({{variables}} are filled in first).
+            let mut at = 0;
+            let mut bare = String::new();
+            for (a, b, _) in crate::apix::var_spans(url) {
+                bare.push_str(&url[at..a]);
+                at = b;
+            }
+            bare.push_str(&url[at..]);
+            if bare.contains(['[', ']', '{', '}']) {
+                o.push_str(" --globoff");
+            }
             for (k, v) in &headers_nomp {
                 o.push_str(&format!(" \\\n  --header {}", sq(&format!("{k}: {v}"))));
             }
@@ -7060,9 +7072,10 @@ fn gen_code(spec: &Value, lang: &str) -> String {
                 match m["file"].as_str() {
                     Some(f) => o.push_str(&format!(" \\\n  --form {}", sq(&format!("{k}=@\"{}\"", f.replace('\\', "\\\\").replace('"', "\\\""))))),
                     None => {
-                        // With --form a value starting with @ or < would send a local file.
+                        // With --form a value starting with @ or < would send a local file, and one
+                        // with quotes or ";type=" would be read as more than a text.
                         let v = m["value"].as_str().unwrap_or("");
-                        o.push_str(&format!(" \\\n  {} {}", if v.starts_with(['@', '<']) { "--form-string" } else { "--form" }, sq(&format!("{k}={v}"))));
+                        o.push_str(&format!(" \\\n  {} {}", if v.starts_with(['@', '<', '"']) || v.contains(';') { "--form-string" } else { "--form" }, sq(&format!("{k}={v}"))));
                     }
                 }
             }
@@ -7091,6 +7104,9 @@ fn gen_code(spec: &Value, lang: &str) -> String {
                     }
                 }
                 body_line = "  body,\n".into();
+            } else if !file.is_empty() {
+                o.push_str("\n// The file to send, picked in an <input type=\"file\">\nconst body = fileInput.files[0];\n");
+                body_line = "  body,\n".into();
             } else if !body.is_empty() {
                 o.push_str(&format!("\nconst body = {};\n", dq(body)));
                 body_line = "  body,\n".into();
@@ -7110,6 +7126,9 @@ fn gen_code(spec: &Value, lang: &str) -> String {
                 }
                 o.push('\n');
                 "  data,\n".to_string()
+            } else if !file.is_empty() {
+                o.push_str("const fs = require('fs');\n\n");
+                format!("  data: fs.createReadStream({}),\n", dq(file))
             } else if !body.is_empty() {
                 format!("  data: {},\n", dq(body))
             } else {
@@ -7140,16 +7159,18 @@ fn gen_code(spec: &Value, lang: &str) -> String {
                 args.push_str(&format!(", auth=({}, {})", dq(u), dq(pw)));
             }
             if !multipart.is_empty() {
-                o.push_str("data = {\n");
-                for m in multipart.iter().filter(|m| m["file"].is_null()) {
-                    o.push_str(&format!("    {}: {},\n", dq(m["key"].as_str().unwrap_or("")), dq(m["value"].as_str().unwrap_or(""))));
+                // One list: a dict keeps only the last part of a name. (None, text) is a text part, so
+                // the body is multipart without a file too.
+                o.push_str("files = [\n");
+                for m in &multipart {
+                    let k = dq(m["key"].as_str().unwrap_or(""));
+                    match m["file"].as_str() {
+                        Some(f) => o.push_str(&format!("    ({k}, open({}, \"rb\")),\n", dq(f))),
+                        None => o.push_str(&format!("    ({k}, (None, {})),\n", dq(m["value"].as_str().unwrap_or("")))),
+                    }
                 }
-                o.push_str("}\nfiles = {\n");
-                for m in multipart.iter().filter(|m| !m["file"].is_null()) {
-                    o.push_str(&format!("    {}: open({}, \"rb\"),\n", dq(m["key"].as_str().unwrap_or("")), dq(m["file"].as_str().unwrap_or(""))));
-                }
-                o.push_str("}\n");
-                args.push_str(", data=data, files=files");
+                o.push_str("]\n");
+                args.push_str(", files=files");
             } else if !file.is_empty() {
                 o.push_str(&format!("data = open({}, \"rb\")\n", dq(file)));
                 args.push_str(", data=data");
@@ -7161,11 +7182,36 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             o
         }
         "Go – net/http" => {
-            let mut o = String::from("package main\n\nimport (\n  \"fmt\"\n  \"io\"\n  \"net/http\"\n  \"strings\"\n)\n\nfunc main() {\n");
-            o.push_str(&format!("  payload := strings.NewReader({})\n", dq(body)));
-            o.push_str(&format!("  req, err := http.NewRequest({}, {}, payload)\n  if err != nil {{\n    panic(err)\n  }}\n", dq(method), dq(url)));
-            for (k, v) in &headers {
+            let form = !multipart.is_empty();
+            let part_file = multipart.iter().any(|m| m["file"].is_string());
+            let imports: Vec<&str> = [(form || !file.is_empty(), "bytes"), (true, "fmt"), (true, "io"), (form, "mime/multipart"), (true, "net/http"), (part_file || (!form && !file.is_empty()), "os"), (!form && file.is_empty(), "strings")].iter().filter(|x| x.0).map(|x| x.1).collect();
+            let mut o = String::from("package main\n\nimport (\n");
+            for x in imports {
+                o.push_str(&format!("  \"{x}\"\n"));
+            }
+            o.push_str(")\n\nfunc main() {\n");
+            let check = |pad: &str| format!("{pad}if err != nil {{\n{pad}  panic(err)\n{pad}}}\n");
+            if form {
+                o.push_str("  payload := &bytes.Buffer{}\n  writer := multipart.NewWriter(payload)\n");
+                for m in &multipart {
+                    let k = dq(m["key"].as_str().unwrap_or(""));
+                    match m["file"].as_str() {
+                        Some(f) => o.push_str(&format!("  {{\n    data, err := os.ReadFile({})\n{}    part, err := writer.CreateFormFile({k}, {})\n{}    part.Write(data)\n  }}\n", dq(f), check("    "), dq(&file_name(f)), check("    "))),
+                        None => o.push_str(&format!("  writer.WriteField({k}, {})\n", dq(m["value"].as_str().unwrap_or("")))),
+                    }
+                }
+                o.push_str("  writer.Close()\n");
+            } else if !file.is_empty() {
+                o.push_str(&format!("  data, err := os.ReadFile({})\n{}  payload := bytes.NewReader(data)\n", dq(file), check("  ")));
+            } else {
+                o.push_str(&format!("  payload := strings.NewReader({})\n", dq(body)));
+            }
+            o.push_str(&format!("  req, err := http.NewRequest({}, {}, payload)\n{}", dq(method), dq(url), check("  ")));
+            for (k, v) in &headers_nomp {
                 o.push_str(&format!("  req.Header.Add({}, {})\n", dq(k), dq(v)));
+            }
+            if form {
+                o.push_str("  req.Header.Set(\"Content-Type\", writer.FormDataContentType())\n");
             }
             if let Some((u, pw)) = basic.as_deref().and_then(|b| b.split_once(':')) {
                 o.push_str(&format!("  req.SetBasicAuth({}, {})\n", dq(u), dq(pw)));
@@ -7199,11 +7245,22 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             let mut args = format!("-Uri {} -Method {method} -Headers $headers", psq(url));
             if !multipart.is_empty() {
                 o.push_str("$form = @{\n");
+                // Parts of one name go into a list: the same key twice is an error.
+                let mut parts: Vec<(&str, Vec<String>)> = vec![];
                 for m in &multipart {
-                    match m["file"].as_str() {
-                        Some(f) => o.push_str(&format!("    {} = Get-Item {}\n", psq(m["key"].as_str().unwrap_or("")), psq(f))),
-                        None => o.push_str(&format!("    {} = {}\n", psq(m["key"].as_str().unwrap_or("")), psq(m["value"].as_str().unwrap_or("")))),
+                    let k = m["key"].as_str().unwrap_or("");
+                    let v = match m["file"].as_str() {
+                        Some(f) => format!("(Get-Item {})", psq(f)),
+                        None => psq(m["value"].as_str().unwrap_or("")),
+                    };
+                    match parts.iter_mut().find(|x| x.0 == k) {
+                        Some(x) => x.1.push(v),
+                        None => parts.push((k, vec![v])),
                     }
+                }
+                for (k, v) in parts {
+                    let v = if let [one] = v.as_slice() { one.clone() } else { format!("@({})", v.join(", ")) };
+                    o.push_str(&format!("    {} = {v}\n", psq(k)));
                 }
                 o.push_str("}\n");
                 args.push_str(" -Form $form");
@@ -7289,7 +7346,19 @@ fn gen_code(spec: &Value, lang: &str) -> String {
             if let Some(b) = &basic {
                 o.push_str(&format!("request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(\"Basic\", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes({})));\n", dq(b)));
             }
-            if !body.is_empty() && multipart.is_empty() {
+            if !multipart.is_empty() {
+                o.push_str("var form = new MultipartFormDataContent();\n");
+                for m in &multipart {
+                    let k = dq(m["key"].as_str().unwrap_or(""));
+                    match m["file"].as_str() {
+                        Some(f) => o.push_str(&format!("form.Add(new ByteArrayContent(File.ReadAllBytes({})), {k}, {});\n", dq(f), dq(&file_name(f)))),
+                        None => o.push_str(&format!("form.Add(new StringContent({}), {k});\n", dq(m["value"].as_str().unwrap_or("")))),
+                    }
+                }
+                o.push_str("request.Content = form;\n");
+            } else if !file.is_empty() {
+                o.push_str(&format!("request.Content = new ByteArrayContent(File.ReadAllBytes({}));\nrequest.Content.Headers.TryAddWithoutValidation(\"Content-Type\", {});\n", dq(file), dq(&ct)));
+            } else if !body.is_empty() {
                 let media = ct.split(';').next().unwrap_or("text/plain").trim().to_string();
                 o.push_str(&format!("request.Content = new StringContent({}, System.Text.Encoding.UTF8, {});\n", dq(body), dq(&media)));
             }
@@ -7928,6 +7997,7 @@ fn curl_summary(req: &Value) -> String {
         "raw" => parts.push(format!("body raw ({})", raw_lang(body))),
         "urlencoded" => parts.push(format!("body urlencoded ({})", body["urlencoded"].as_array().map_or(0, Vec::len))),
         "formdata" => parts.push(format!("body form-data ({})", body["formdata"].as_array().map_or(0, Vec::len))),
+        "binary" => parts.push(format!("body binary ({})", body["file"].as_str().unwrap_or(""))),
         _ => {}
     }
     match req["auth"]["type"].as_str() {
@@ -7954,25 +8024,49 @@ fn is_curl_text(text: &str) -> bool {
     !rest.is_empty() && (first.eq_ignore_ascii_case("curl") || first.eq_ignore_ascii_case("curl.exe"))
 }
 
+/// One curl word of several short options cut after its first letter: ("-X", "POST") for a letter
+/// with a value, else the rest as options again ("-s", "-kL").
+fn short_option(word: &str) -> Option<(String, String)> {
+    let mut it = word.strip_prefix('-')?.chars();
+    let c = it.next().filter(|c| *c != '-')?;
+    let rest = it.as_str();
+    if rest.is_empty() {
+        return None;
+    }
+    let value = "AbcCdDeEFHKmoPQrtTuUwxXyYz".contains(c);
+    Some((format!("-{c}"), if value { rest.to_string() } else { format!("-{rest}") }))
+}
+
+/// The path of `-F name=@path;type=…`; in quotes it may hold ";" and has `\\` and `\"` escaped.
+fn form_path(s: &str) -> String {
+    let Some(q) = s.strip_prefix('"') else { return s.split(';').next().unwrap_or(s).to_string() };
+    let mut out = String::new();
+    let mut it = q.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' => match it.next() {
+                Some(e @ ('"' | '\\')) => out.push(e),
+                Some(e) => out.extend(['\\', e]),
+                None => out.push('\\'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Fills a request from a `curl …` command (method, URL, headers, body, basic auth).
 fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
-    let w = shell_words(cmd.trim());
+    let mut w = shell_words(cmd.trim());
     if !w.first().is_some_and(|x| x.eq_ignore_ascii_case("curl") || x.eq_ignore_ascii_case("curl.exe")) {
         return Err(tr("không phải lệnh curl").into());
     }
-    // Short options written together with their value (-XPOST, -H'Accept: x', -uuser:pw).
-    let mut w2: Vec<String> = vec![];
-    for (k, a) in w.iter().enumerate() {
-        let glued = k > 0 && !a.starts_with("--") && a.len() > 2 && a.starts_with(['-']) && matches!(a.as_bytes()[1], b'X' | b'H' | b'd' | b'u' | b'F' | b'A' | b'e' | b'b' | b'm' | b'o');
-        if glued {
-            w2.push(a[..2].to_string());
-            w2.push(a[2..].to_string());
-        } else {
-            w2.push(a.clone());
-        }
-    }
-    let w = w2;
-    let (mut method, mut url, mut headers, mut data, mut user, mut form) = (None::<String>, None::<String>, vec![], vec![], None::<String>, vec![]);
+    let (mut method, mut url, mut headers, mut data, mut user) = (None::<String>, None::<String>, vec![], vec![], None::<String>);
+    // -F fields (text, may name a file) and the files of -d @file.
+    let mut form: Vec<(String, bool)> = vec![];
+    let mut files: Vec<String> = vec![];
+    let mut mixed = false;
     let mut get = false;
     let mut head = false;
     // --data-urlencode pairs, kept unencoded; --url-query parts.
@@ -7982,6 +8076,12 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let (mut insecure, mut follow, mut timeout) = (false, false, None::<u64>);
     let mut i = 1;
     while i < w.len() {
+        // Short options in one word (-sX POST, -XPOST, -kL): a letter with a value takes the rest
+        // of the word, any other stands alone. Done here, so a value is never split.
+        if let Some((first, rest)) = short_option(&w[i]) {
+            w[i] = first;
+            w.insert(i + 1, rest);
+        }
         let a = w[i].clone();
         let mut val = || {
             i += 1;
@@ -7994,7 +8094,11 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
                 if a == "--json" {
                     headers.push("Content-Type: application/json".into());
                 }
-                data.push(val())
+                let v = val();
+                match v.strip_prefix('@') {
+                    Some(path) if a != "--data-raw" => files.push(path.to_string()),
+                    _ => data.push(v),
+                }
             }
             "--data-urlencode" => {
                 let v = val();
@@ -8002,6 +8106,8 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
                 match v.split_once('=') {
                     Some((k, c)) if !k.is_empty() => durl.push((k.to_string(), c.to_string())),
                     Some((_, c)) => durl.push((String::new(), c.to_string())),
+                    // name@file
+                    None if v.contains('@') => mixed = true,
                     None => durl.push((String::new(), v)),
                 }
             }
@@ -8011,7 +8117,8 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
             "-k" | "--insecure" => insecure = true,
             "-L" | "--location" => follow = true,
             "-m" | "--max-time" => timeout = val().trim().parse::<f64>().ok().map(|s| (s * 1000.0).round() as u64),
-            "-F" | "--form" | "--form-string" => form.push(val()),
+            "-F" | "--form" => form.push((val(), true)),
+            "--form-string" => form.push((val(), false)),
             "-u" | "--user" => user = Some(val()),
             "-G" | "--get" => get = true,
             "--url" => url = Some(val()),
@@ -8020,7 +8127,7 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
             "-b" | "--cookie" => headers.push(format!("Cookie: {}", val())),
             // Options with a value this import does not use: the value is skipped, so it is not
             // taken for the URL (`curl --max-redirs 5 https://…` read "5" as the URL).
-            "-o" | "--output" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" | "--max-redirs" | "--cacert" | "--capath" | "-E" | "--cert" | "--cert-type" | "--key" | "--key-type" | "--pass" | "-c" | "--cookie-jar" | "-D" | "--dump-header" | "-T" | "--upload-file" | "--resolve" | "--connect-to" | "--interface" | "--limit-rate" | "-r" | "--range" | "--retry-delay" | "--retry-max-time" | "-U" | "--proxy-user" | "-K" | "--config" | "--trace" | "--trace-ascii" | "--stderr" | "-y" | "--speed-time" | "-Y" | "--speed-limit" | "--keepalive-time" | "--expect100-timeout" | "--happy-eyeballs-timeout-ms" | "--dns-servers" | "--noproxy" | "--proxy-header" | "--ciphers" | "--tls-max" | "--aws-sigv4" | "--unix-socket" | "--abstract-unix-socket" => {
+            "-o" | "--output" | "--connect-timeout" | "-w" | "--write-out" | "--retry" | "-x" | "--proxy" | "--max-redirs" | "--cacert" | "--capath" | "-E" | "--cert" | "--cert-type" | "--key" | "--key-type" | "--pass" | "-c" | "--cookie-jar" | "-D" | "--dump-header" | "-T" | "--upload-file" | "--resolve" | "--connect-to" | "--interface" | "--limit-rate" | "-r" | "--range" | "--retry-delay" | "--retry-max-time" | "-U" | "--proxy-user" | "-K" | "--config" | "--trace" | "--trace-ascii" | "--stderr" | "-y" | "--speed-time" | "-Y" | "--speed-limit" | "--keepalive-time" | "--expect100-timeout" | "--happy-eyeballs-timeout-ms" | "--dns-servers" | "--noproxy" | "--proxy-header" | "--ciphers" | "--tls-max" | "--aws-sigv4" | "--unix-socket" | "--abstract-unix-socket" | "-C" | "--continue-at" | "-P" | "--ftp-port" | "-Q" | "--quote" | "-t" | "--telnet-option" | "-z" | "--time-cond" | "--proto" | "--proto-default" | "--proto-redir" | "--output-dir" | "--max-filesize" | "--netrc-file" | "--doh-url" | "--pinnedpubkey" | "--request-target" | "--etag-save" | "--etag-compare" | "--tls13-ciphers" | "--curves" | "--socks4" | "--socks4a" | "--socks5" | "--socks5-hostname" | "--preproxy" | "--crlfile" | "--local-port" => {
                 val();
             }
             s if s.starts_with('-') => {}
@@ -8033,6 +8140,13 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
         i += 1;
     }
     let mut url = url.ok_or_else(|| tr("lệnh không có URL").to_string())?;
+    // A file is a body only on its own; its text cannot be put into a form, a query or beside other data.
+    let file = files.pop();
+    mixed |= !files.is_empty() || file.as_deref() == Some("-") || (file.is_some() && (get || !data.is_empty() || !durl.is_empty() || !form.is_empty()));
+    mixed |= form.iter().any(|(f, read)| *read && f.split_once('=').is_some_and(|(_, v)| v.starts_with('<')));
+    if mixed {
+        return Err(tr("chưa nhập được lệnh lấy một phần dữ liệu từ tệp hoặc stdin; chỉ nhận một tệp làm cả body (--data-binary @tệp) hoặc tệp trong form (-F tên=@tệp)").into());
+    }
     let enc_pair = |(k, v): &(String, String)| if k.is_empty() { enc(v) } else { format!("{k}={}", enc(v)) };
     if !uquery.is_empty() {
         let q: Vec<String> = uquery.iter().map(|x| x.split_once('=').map_or_else(|| enc(x), |(k, v)| format!("{k}={}", enc(v)))).collect();
@@ -8045,7 +8159,7 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     let method = method.unwrap_or_else(|| {
         if head {
             "HEAD".into()
-        } else if !data.is_empty() || !form.is_empty() || !durl.is_empty() {
+        } else if file.is_some() || !data.is_empty() || !form.is_empty() || !durl.is_empty() {
             "POST".into()
         } else {
             "GET".into()
@@ -8054,6 +8168,10 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
     req["method"] = json!(method);
     req["url"] = json!(url);
     let mut ctype = String::new();
+    if file.is_some() && !headers.iter().any(|h| h.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-type"))) {
+        // What curl sends for -d and --data-binary.
+        headers.push("Content-Type: application/x-www-form-urlencoded".into());
+    }
     let hs: Vec<Value> = headers
         .iter()
         .filter_map(|h| h.split_once(':'))
@@ -8070,13 +8188,16 @@ fn apply_curl(req: &mut Value, cmd: &str) -> Result<(), String> {
         body["mode"] = json!("formdata");
         body["formdata"] = json!(form
             .iter()
-            .filter_map(|f| f.split_once('='))
-            .map(|(k, v)| match v.strip_prefix('@') {
+            .filter_map(|(f, read)| f.split_once('=').map(|(k, v)| (k, v, v.strip_prefix('@').filter(|_| *read))))
+            .map(|(k, v, path)| match path {
                 // -F file=@path;type=image/png: a file part.
-                Some(path) => json!({ "key": k, "type": "file", "src": path.split(";type=").next().unwrap_or(path).trim_matches('"'), "value": "", "enabled": true }),
-                None => json!({ "key": k, "value": v.strip_prefix('<').map_or(v, |_| v), "enabled": true }),
+                Some(path) => json!({ "key": k, "type": "file", "src": form_path(path), "value": "", "enabled": true }),
+                None => json!({ "key": k, "value": v, "enabled": true }),
             })
             .collect::<Vec<_>>());
+    } else if let Some(f) = file {
+        body["mode"] = json!("binary");
+        body["file"] = json!(f);
     } else if !data.is_empty() || !durl.is_empty() {
         let joined = data.join("&");
         let looks_form = ctype.is_empty() && !joined.trim_start().starts_with(['{', '[', '<']) && (joined.contains('=') || joined.is_empty());
@@ -8320,6 +8441,90 @@ mod curl_tests {
         assert_eq!(filter_headers(&r, " JSON "), vec![("Content-Type".to_string(), "application/json".to_string())]);
         assert_eq!(filter_headers(&r, "request").len(), 1);
         assert!(shortcuts().iter().any(|(_, k)| *k == "Ctrl+Enter"));
+    }
+
+    #[test]
+    fn curl_short_options_in_one_word() {
+        let read = |c: &str| {
+            let mut r = blank_request("x");
+            apply_curl(&mut r, c).unwrap();
+            r
+        };
+        let r = read("curl -sX POST https://h/a -d '{\"a\":1}'");
+        assert_eq!((&r["method"], &r["url"], &r["body"]["raw"]), (&json!("POST"), &json!("https://h/a"), &json!("{\"a\":1}")));
+        assert_eq!(read("curl -sSLo out.json https://h/a")["url"], "https://h/a");
+        let r = read("curl -sH 'A: b' -kL https://h/a");
+        assert_eq!((&r["url"], &r["headers"][0]["key"], &r["settings"]["verifySsl"], &r["settings"]["followRedirects"]), (&json!("https://h/a"), &json!("A"), &json!(false), &json!(true)));
+        assert_eq!(read("curl -sI https://h/a")["method"], "HEAD");
+        assert_eq!(read("curl -sG https://h/a -d q=1")["url"], "https://h/a?q=1");
+        // A value that starts with "-" is left whole.
+        assert_eq!(read("curl https://h/a -H 'Content-Type: text/plain' -d '-sX'")["body"]["raw"], "-sX");
+        assert_eq!(short_option("-é1"), Some(("-é".to_string(), "-1".to_string())));
+        assert_eq!((short_option("-"), short_option("-s"), short_option("--url"), short_option("x")), (None, None, None, None));
+    }
+
+    #[test]
+    fn curl_file_bodies() {
+        let mut r = blank_request("x");
+        apply_curl(&mut r, "curl -X PUT https://h/a -H 'Content-Type: application/json' --data-binary @payload.json").unwrap();
+        assert_eq!((&r["method"], &r["body"]["mode"], &r["body"]["file"], &r["headers"]), (&json!("PUT"), &json!("binary"), &json!("payload.json"), &json!([{ "key": "Content-Type", "value": "application/json", "enabled": true }])));
+        let mut r = blank_request("x");
+        apply_curl(&mut r, "curl https://h/a -d @f").unwrap();
+        assert_eq!((&r["method"], &r["headers"][0]["value"]), (&json!("POST"), &json!("application/x-www-form-urlencoded")));
+        let mut r = blank_request("x");
+        apply_curl(&mut r, "curl https://h/a -H 'Content-Type: text/plain' --data-raw @f").unwrap();
+        assert_eq!((&r["body"]["mode"], &r["body"]["raw"]), (&json!("raw"), &json!("@f")));
+        // --form-string never names a file.
+        apply_curl(&mut r, "curl https://h/a --form-string 'user=@john' -F 'pic=@\"C:\\\\a;b.png\";type=image/png'").unwrap();
+        assert_eq!(r["body"]["formdata"][0], json!({ "key": "user", "value": "@john", "enabled": true }));
+        assert_eq!((&r["body"]["formdata"][1]["type"], &r["body"]["formdata"][1]["src"]), (&json!("file"), &json!("C:\\a;b.png")));
+        // Relay's own cURL reads back the same.
+        let spec = json!({ "method": "POST", "url": "https://h/a", "headers": [], "multipart": [{ "key": "t", "value": "@x" }, { "key": "u", "value": "1;type=a" }, { "key": "f", "file": "C:\\t\\a.png" }] });
+        apply_curl(&mut r, &gen_code(&spec, "cURL")).unwrap();
+        let f = &r["body"]["formdata"];
+        assert_eq!((&f[0]["value"], &f[1]["value"], &f[2]["src"]), (&json!("@x"), &json!("1;type=a"), &json!("C:\\t\\a.png")));
+        // Only part of the data from a file: an error, and the request stays as it was.
+        let before = r.clone();
+        for c in ["-d a=1 -d @f", "-d @a -d @b", "-G -d @f", "-d @-", "--data-urlencode q@f", "-F 'a=<f'"] {
+            assert!(apply_curl(&mut r, &format!("curl https://h/b {c}")).is_err(), "{c}");
+        }
+        assert_eq!(r, before);
+    }
+
+    #[test]
+    fn snippets_send_files_and_forms() {
+        let form = json!({ "method": "POST", "url": "https://h/a", "headers": [["Content-Type", "multipart/form-data; boundary=zz"]],
+                           "multipart": [{ "key": "a", "value": "1" }, { "key": "f", "file": "/d/x.png" }, { "key": "f", "file": "/d/y.png" }] });
+        let go = gen_code(&form, "Go – net/http");
+        assert!(go.contains("writer.WriteField(\"a\", \"1\")") && go.contains("os.ReadFile(\"/d/y.png\")") && go.contains("writer.CreateFormFile(\"f\", \"y.png\")"), "{go}");
+        assert!(go.contains("writer.FormDataContentType()") && !go.contains("boundary=") && !go.contains("\"strings\""), "{go}");
+        let cs = gen_code(&form, "C# – HttpClient");
+        assert!(cs.contains("form.Add(new StringContent(\"1\"), \"a\");") && cs.contains("File.ReadAllBytes(\"/d/x.png\")), \"f\", \"x.png\");") && cs.contains("request.Content = form;"), "{cs}");
+        let py = gen_code(&form, "Python – requests");
+        assert!(py.contains("files = [\n    (\"a\", (None, \"1\")),\n    (\"f\", open(\"/d/x.png\", \"rb\")),\n    (\"f\", open(\"/d/y.png\", \"rb\")),\n]\n"), "{py}");
+        assert!(py.contains("headers=headers, files=files)"), "{py}");
+        let ps = gen_code(&form, "PowerShell");
+        assert!(ps.contains("    'f' = @((Get-Item '/d/x.png'), (Get-Item '/d/y.png'))\n") && ps.contains("    'a' = '1'\n"), "{ps}");
+        let bin = json!({ "method": "PUT", "url": "https://h/a", "headers": [["Content-Type", "image/png"]], "file": "/d/x.png" });
+        let go = gen_code(&bin, "Go – net/http");
+        assert!(go.contains("  data, err := os.ReadFile(\"/d/x.png\")\n") && go.contains("payload := bytes.NewReader(data)") && !go.contains("mime/multipart"), "{go}");
+        let cs = gen_code(&bin, "C# – HttpClient");
+        assert!(cs.contains("new ByteArrayContent(File.ReadAllBytes(\"/d/x.png\"))") && cs.contains("TryAddWithoutValidation(\"Content-Type\", \"image/png\")"), "{cs}");
+        let js = gen_code(&bin, "JavaScript – fetch");
+        assert!(js.contains("const body = fileInput.files[0];") && js.contains("  body,\n"), "{js}");
+        let ax = gen_code(&bin, "Node.js – axios");
+        assert!(ax.contains("const fs = require('fs');") && ax.contains("  data: fs.createReadStream(\"/d/x.png\"),\n"), "{ax}");
+        // Text bodies are as before.
+        let go = gen_code(&json!({ "method": "POST", "url": "u", "headers": [], "body": "x" }), "Go – net/http");
+        assert!(go.contains("import (\n  \"fmt\"\n  \"io\"\n  \"net/http\"\n  \"strings\"\n)") && go.contains("strings.NewReader(\"x\")"), "{go}");
+    }
+
+    #[test]
+    fn curl_addresses_with_brackets() {
+        let c = |u: &str| gen_code(&json!({ "method": "GET", "url": u, "headers": [["A", "b"]] }), "cURL");
+        assert!(c("https://h/a?filter[name]=x").starts_with("curl --location --request GET 'https://h/a?filter[name]=x' --globoff \\\n"));
+        assert!(c("https://h/{{id}}?f={a,b}").contains("--globoff"));
+        assert!(!c("https://h/{{id}}?q=1").contains("--globoff"));
     }
 
     #[test]
@@ -9128,7 +9333,7 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
     let old = &choices[t.diff_with].1;
     let key = format!("{}|{}|{}|{}|{}", t.diff_with, old["ms"], old["body"].as_str().map_or(0, str::len), r["ms"], r["body"].as_str().map_or(0, str::len));
     if t.diff_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-        let (a, b) = (crate::apix::diff_text(old), crate::apix::diff_text(r));
+        let (a, b) = crate::apix::diff_pair(old, r);
         let lines = crate::apix::diff_lines(&a, &b).into_iter().map(|(o, l)| (o, l.to_string())).collect();
         t.diff_cache = Some((key, lines));
     }
@@ -9142,6 +9347,10 @@ fn diff_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, r: &Value, hist: &[crate
             crate::icons::show(ui, "check", 14.0, kit::ok_text(p));
             ui.label(RichText::new(tr("Hai phản hồi giống nhau.")).color(p.fg2));
         });
+        // Then it holds only for that part. (With changes, the compared text itself says so.)
+        if crate::apix::diff_cut(old, r) {
+            ui.label(RichText::new(tr("Chỉ so sánh 64 KB đầu của nội dung")).size(11.5).color(p.fg3));
+        }
         return;
     }
     ui.horizontal(|ui| {
@@ -9785,6 +9994,10 @@ mod pass13_tests {
         assert_eq!(place(json!({ "auth": { "type": "none", "oauth2": { "clientSecret": m } } })).as_deref(), Some("Authorization (OAuth 2.0)"));
         assert_eq!(place(json!({ "body": { "mode": "none", "formdata": [{ "key": "pw", "value": m }] } })).as_deref(), Some("Body (form-data)"));
         assert!(place(json!({ "message": format!("a {m}") })).is_some());
+        // A GraphQL query is not sent with a masked argument either.
+        let gql = json!({ "url": "u", "body": { "mode": "graphql", "graphql": { "query": format!("{{ a(password: \"{m}\") }}"), "variables": "" } } });
+        assert_eq!(masked_part(&gql, &Value::Null).map(|x| x.1), Some("Body"));
+        assert_eq!(place(gql).as_deref(), Some("Body (GraphQL)"));
         // Nor is such a WebSocket message sent, also with the mark of an edited secret.
         assert!(masked_message(&format!("{{\"token\":\"{m}\"}}")).is_some() && masked_message(MASK_EDITED).is_some());
         assert_eq!(masked_message("{\"token\":\"abc\"} •••"), None);

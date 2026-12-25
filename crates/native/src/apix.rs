@@ -3128,7 +3128,6 @@ pub fn diff_cut(a: &Value, b: &Value) -> bool {
 /// Two responses as text to compare. When one body was cut, a cut JSON body does not parse while
 /// the whole one does, and every line would differ: both are cut and laid out the same way.
 // Called by the API tool's response diff (api.rs).
-#[allow(dead_code)]
 pub fn diff_pair(a: &Value, b: &Value) -> (String, String) {
     if !diff_cut(a, b) {
         return (diff_text(a), diff_text(b));
