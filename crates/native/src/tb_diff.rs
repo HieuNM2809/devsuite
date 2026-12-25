@@ -1518,6 +1518,37 @@ struct Saved {
     gran: Option<Gran>,
     /// Spaces and tabs drawn as · and →.
     show_ws: bool,
+    /// The files (or folders) compared before, newest first: their paths only, never a text.
+    pairs: Vec<(String, String)>,
+}
+
+/// Compared pairs kept.
+const MAX_PAIRS: usize = 8;
+
+/// Puts a pair first in the list, each pair once (in either order: the newest one counts).
+fn push_pair(list: &mut Vec<(String, String)>, l: &str, r: &str) {
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    if same(l, r) {
+        return;
+    }
+    list.retain(|(a, b)| !(same(a, l) && same(b, r) || same(a, r) && same(b, l)));
+    list.insert(0, (l.to_string(), r.to_string()));
+    list.truncate(MAX_PAIRS);
+}
+
+/// How a pair shows in the menu: the two names, each with its folder when they are the same.
+fn pair_names(l: &str, r: &str) -> (String, String) {
+    let part = |s: &str, folder: bool| {
+        let p = Path::new(s);
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        match (name(p), p.parent().filter(|_| folder).and_then(name)) {
+            (Some(n), Some(d)) => format!("{d}\\{n}"),
+            (Some(n), None) => n,
+            _ => s.to_string(),
+        }
+    };
+    let (a, b) = (part(l, false), part(r, false));
+    if a.eq_ignore_ascii_case(&b) { (part(l, true), part(r, true)) } else { (a, b) }
 }
 
 const ROW_H: f32 = 19.0;
@@ -1585,6 +1616,10 @@ pub struct State {
     follow: bool,
     find: Find,
     folders: Option<Folders>,
+    /// See `Saved::pairs`.
+    pairs: Vec<(String, String)>,
+    /// The files open come from the folder list: that pair of folders is remembered, not each file.
+    from_list: bool,
     /// Test switch (see `default`): what a screenshot run opens.
     demo: Option<String>,
 }
@@ -1649,6 +1684,8 @@ impl Default for State {
             follow: false,
             find: Find::default(),
             folders,
+            pairs: s.pairs,
+            from_list: false,
             demo,
         }
     }
@@ -1990,6 +2027,7 @@ impl State {
         self.take_drops(&ctx);
         self.poll(&ctx, now);
         self.poll_folders(&ctx);
+        self.note_pair();
 
         ui.spacing_mut().item_spacing.y = 0.0;
         self.toolbar(ui, p);
@@ -2060,7 +2098,7 @@ impl State {
             return;
         }
         let view = if self.view == View::Folders { View::Side } else { self.view };
-        let s = Saved { view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.gran == Gran::Char, fold: self.fold, gran: Some(self.gran), show_ws: self.show_ws };
+        let s = Saved { view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.gran == Gran::Char, fold: self.fold, gran: Some(self.gran), show_ws: self.show_ws, pairs: self.pairs.clone() };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
@@ -2095,6 +2133,7 @@ impl State {
             Ok(s) => {
                 self.stash(right);
                 *self.side_mut(right) = s;
+                self.from_list = false;
                 self.touch();
                 if self.view == View::Folders {
                     self.open_compare();
@@ -2131,8 +2170,10 @@ impl State {
     }
 
     fn open_folders(&mut self, left: PathBuf, right: PathBuf) {
+        push_pair(&mut self.pairs, &left.to_string_lossy(), &right.to_string_lossy());
         self.folders = Some(Folders::new(left, right));
         self.view = View::Folders;
+        self.save();
     }
 
     /// Starts / collects the comparison of the two folders.
@@ -2199,6 +2240,48 @@ impl State {
                 self.stash(true);
                 self.left = a;
                 self.right = b;
+                self.from_list = true;
+                self.touch();
+                self.open_compare();
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
+        }
+    }
+
+    /// Remembers the two files once they are really compared (not each half of a new pair while
+    /// its files are opened one after the other).
+    fn note_pair(&mut self) {
+        if self.from_list || !self.comparing() || self.diff.is_none() || self.diff_gen != self.gen {
+            return;
+        }
+        let text = |s: &Side| s.path.as_ref().and_then(|p| p.to_str()).map(str::to_string);
+        let (Some(l), Some(r)) = (text(&self.left), text(&self.right)) else { return };
+        if l.eq_ignore_ascii_case(&r) || self.pairs.first().is_some_and(|(a, b)| *a == l && *b == r) {
+            return;
+        }
+        push_pair(&mut self.pairs, &l, &r);
+        self.save();
+    }
+
+    /// Opens a pair compared before: both files, or neither when one cannot be read. What was open
+    /// is kept as each side's undo step.
+    fn open_known(&mut self, ctx: &egui::Context, l: &str, r: &str) {
+        let (l, r) = (PathBuf::from(l), PathBuf::from(r));
+        if l.is_dir() && r.is_dir() {
+            self.open_folders(l, r);
+            return;
+        }
+        let load = |p: PathBuf| {
+            let name = p.to_string_lossy().into_owned();
+            Side::open(p).map_err(|e| format!("{name}: {e}"))
+        };
+        match load(l).and_then(|a| Ok((a, load(r)?))) {
+            Ok((a, b)) => {
+                self.stash(false);
+                self.stash(true);
+                self.left = a;
+                self.right = b;
+                self.from_list = false;
                 self.touch();
                 self.open_compare();
             }
@@ -2875,6 +2958,30 @@ impl State {
             }
             if item(ui, true, t("So sánh hai thư mục…"), "", "") {
                 self.pick_folders();
+            }
+            if !self.pairs.is_empty() {
+                let mut open = None;
+                ui.menu_button(t("Cặp đã so sánh gần đây"), |ui| {
+                    for (l, r) in &self.pairs {
+                        let (a, b) = pair_names(l, r);
+                        let label = format!("{}  ↔  {}", kit::elide_middle(ui, &a, 200.0, 13.0), kit::elide_middle(ui, &b, 200.0, 13.0));
+                        if ui.button(label).on_hover_text(format!("{l}\n{r}")).clicked() {
+                            open = Some((l.clone(), r.clone()));
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t("Xoá danh sách")).clicked() {
+                        open = Some(Default::default());
+                    }
+                });
+                match open {
+                    Some((l, _)) if l.is_empty() => {
+                        self.pairs.clear();
+                        self.save();
+                    }
+                    Some((l, r)) => self.open_known(&ctx, &l, &r),
+                    None => {}
+                }
             }
             if self.view == View::Folders {
                 return;
@@ -4579,6 +4686,28 @@ mod tests {
         assert_eq!(super::labels_to_drop(250.0, 150.0, &ex), 2);
         assert_eq!(super::labels_to_drop(150.0, 150.0, &ex), 3);
         assert_eq!(super::labels_to_drop(10.0, 150.0, &ex), 3);
+    }
+
+    #[test]
+    fn compared_pairs_are_kept_once_newest_first() {
+        let mut v = Vec::new();
+        super::push_pair(&mut v, "C:\\a\\x.yml", "C:\\b\\x.yml");
+        super::push_pair(&mut v, "C:\\a\\1.txt", "C:\\a\\2.txt");
+        super::push_pair(&mut v, "c:\\b\\X.yml", "C:\\a\\x.yml");
+        super::push_pair(&mut v, "C:\\a\\1.txt", "c:\\a\\1.TXT");
+        assert_eq!(v.len(), 2, "either order is the same pair; a file with itself is none");
+        assert_eq!(v[0].0, "c:\\b\\X.yml");
+        for i in 0..20 {
+            super::push_pair(&mut v, "a", &format!("b{i}"));
+        }
+        assert_eq!((v.len(), v[0].1.as_str()), (super::MAX_PAIRS, "b19"));
+        #[cfg(windows)]
+        {
+            assert_eq!(super::pair_names("C:\\a\\1.txt", "C:\\a\\2.txt"), ("1.txt".to_string(), "2.txt".to_string()));
+            assert_eq!(super::pair_names("C:\\a\\x.yml", "C:\\b\\x.yml"), ("a\\x.yml".to_string(), "b\\x.yml".to_string()));
+        }
+        let old: Saved = serde_json::from_str(r#"{"fold":true}"#).unwrap();
+        assert!(old.pairs.is_empty());
     }
 
     #[test]

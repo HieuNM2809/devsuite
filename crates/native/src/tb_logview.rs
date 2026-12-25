@@ -14,6 +14,7 @@
 //! and a third worker draws a histogram of the lines by level over time.
 //! The workers poll a file only while the page shows it (or follows the current file); hidden,
 //! they park and are woken when the page is drawn again.
+//! A gzip file (a rotated log) is unpacked to a temporary file first, deleted with its tab.
 
 use crate::kit;
 use crate::theme::Palette;
@@ -50,6 +51,8 @@ const MAX_TABS: usize = 12;
 const MAX_MARK_FILES: usize = 40;
 const MAX_MARKS: usize = 1000;
 const MAX_RULES: usize = 40;
+/// A gzip log unpacks to at most this much: it goes through memory.
+const MAX_GZ: u64 = 256 << 20;
 const AMBER: Color32 = Color32::from_rgb(0xd9, 0x8e, 0x1c);
 const BLUE: Color32 = Color32::from_rgb(0x3b, 0x8e, 0xd8);
 
@@ -440,6 +443,71 @@ fn read_range(f: &mut File, enc: Enc, (s, e): (u64, u64)) -> std::io::Result<(St
         n &= !1;
     }
     Ok((decode(&read_full(f, s, n)?, enc), e - s > n))
+}
+
+/// Whether the file is gzip, by its first bytes (the names of rotated logs vary).
+fn is_gz(path: &Path) -> bool {
+    let mut b = [0u8; 3];
+    File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && b == [0x1f, 0x8b, 8]
+}
+
+/// The temporary file a gzip log is unpacked to, deleted when dropped. It is held open so that
+/// others can read it but not delete it: what `sweep_unpacked` can delete is left from a run that
+/// ended without doing so.
+struct Unpacked {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+fn unpacked_dir() -> PathBuf {
+    std::env::temp_dir().join("devsuite-logview")
+}
+
+/// Deletes the unpacked logs no running app uses.
+fn sweep_unpacked() {
+    // Elsewhere than on Windows an open file can be deleted too.
+    #[cfg(windows)]
+    for e in std::fs::read_dir(unpacked_dir()).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_file(e.path());
+    }
+}
+
+impl Unpacked {
+    fn new() -> std::io::Result<Unpacked> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        sweep_unpacked();
+        std::fs::create_dir_all(unpacked_dir())?;
+        let path = unpacked_dir().join(format!("{}-{}.log", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.share_mode(1); // FILE_SHARE_READ
+        }
+        let file = Some(o.open(&path)?);
+        Ok(Unpacked { path, file })
+    }
+
+    /// Unpacks the gzip file `src` into it.
+    fn fill(&mut self, src: &Path) -> Result<(), String> {
+        let too_big = || tf(format!("File .gz giải nén ra quá {} MB: hãy tự giải nén rồi mở file đó", MAX_GZ >> 20));
+        if std::fs::metadata(src).map_err(|e| e.to_string())?.len() > MAX_GZ {
+            return Err(too_big());
+        }
+        let packed = std::fs::read(src).map_err(|e| e.to_string())?;
+        // Its own message for the size names the limit of the other page; no other one has a size.
+        let text = crate::tb_encode::gunzip(&packed, MAX_GZ as usize).map_err(|e| if e.contains(" MB") { too_big() } else { e })?;
+        let f = self.file.as_mut().ok_or("closed")?;
+        std::io::Write::write_all(f, &text).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Unpacked {
+    fn drop(&mut self) {
+        self.file = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
@@ -1771,25 +1839,76 @@ struct Saved {
     queries: Vec<SavedQuery>,
 }
 
-/// A filter text from the history, with its regex switch.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A filter from the history. What is None was not kept by earlier versions: picking such an entry
+/// leaves that part as it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedQuery {
     pub q: String,
     #[serde(default)]
     pub regex: bool,
+    #[serde(default)]
+    pub exclude: Option<String>,
+    #[serde(default)]
+    pub case: Option<bool>,
+    #[serde(default)]
+    pub levels: Option<[bool; 5]>,
+}
+
+impl SavedQuery {
+    fn of(s: &FilterSpec) -> SavedQuery {
+        SavedQuery { q: s.query.clone(), regex: s.regex, exclude: Some(s.exclude.clone()), case: Some(s.case), levels: Some(s.levels) }
+    }
+
+    fn put(&self, s: &mut FilterSpec) {
+        s.query = self.q.clone();
+        s.regex = self.regex;
+        if let Some(x) = &self.exclude {
+            s.exclude = x.clone();
+        }
+        s.case = self.case.unwrap_or(s.case);
+        s.levels = self.levels.unwrap_or(s.levels);
+    }
+
+    /// Whether picking it would change nothing.
+    fn is_set(&self, s: &FilterSpec) -> bool {
+        let mut n = s.clone();
+        self.put(&mut n);
+        n == *s
+    }
+
+    fn excluded(&self) -> &str {
+        self.exclude.as_deref().unwrap_or("")
+    }
+
+    /// What it holds besides the text, in short: "− healthcheck · Aa · ERROR WARN".
+    fn extras(&self) -> String {
+        let mut v = Vec::new();
+        if !self.excluded().is_empty() {
+            v.push(format!("− {}", self.excluded()));
+        }
+        if self.case == Some(true) {
+            v.push("Aa".to_string());
+        }
+        if let Some(l) = self.levels.filter(|l| l.contains(&false)) {
+            let on: Vec<&str> = LEVELS.iter().zip(l).filter(|x| x.1).map(|x| x.0.name()).collect();
+            v.push(if on.is_empty() { "–".to_string() } else { on.join(" ") });
+        }
+        v.join(" · ")
+    }
 }
 
 /// Filter texts kept in the history.
 const MAX_QUERIES: usize = 20;
 
-/// Puts `q` first in the history (the same text is kept once, with the latest regex switch).
-pub fn push_query(list: &mut Vec<SavedQuery>, q: &str, regex: bool) {
+/// Puts a filter first in the history (the same texts, shown and excluded, are kept once, with the
+/// latest switches).
+pub fn push_query(list: &mut Vec<SavedQuery>, s: SavedQuery) {
     // Spaces are kept: "ERROR " is a different filter from "ERROR".
-    if q.trim().is_empty() {
+    if s.q.trim().is_empty() {
         return;
     }
-    list.retain(|s| s.q != q);
-    list.insert(0, SavedQuery { q: q.to_string(), regex });
+    list.retain(|o| o.q != s.q || o.excluded() != s.excluded());
+    list.insert(0, s);
     list.truncate(MAX_QUERIES);
 }
 
@@ -2323,6 +2442,8 @@ struct Line {
 
 struct Doc {
     path: PathBuf,
+    /// The file read: `path`, or what a gzip file was unpacked to.
+    read: PathBuf,
     shared: Arc<Shared>,
     file: Option<File>,
     file_gen: u64,
@@ -2396,9 +2517,29 @@ impl Doc {
     fn open(path: PathBuf, ctx: &egui::Context, marks: BTreeSet<u64>) -> Doc {
         let shared = Arc::new(Shared::new(true));
         let (p2, s2, c2) = (path.clone(), shared.clone(), ctx.clone());
-        let _ = std::thread::Builder::new().name("logview-index".into()).spawn(move || index_worker(p2, s2, c2));
+        // Made here, empty, so that the filter's worker has a file to open meanwhile.
+        let unpacked = is_gz(&path).then(Unpacked::new);
+        let read = unpacked.as_ref().and_then(|u| u.as_ref().ok()).map_or_else(|| path.clone(), |u| u.path.clone());
+        let _ = std::thread::Builder::new().name("logview-index".into()).spawn(move || match unpacked {
+            None => index_worker(p2, s2, c2),
+            Some(u) => {
+                // Kept until the tab is closed and the worker ends.
+                let filled = u.map_err(|e| e.to_string()).and_then(|mut u| u.fill(&p2).map(|_| u));
+                match filled {
+                    Ok(u) => index_worker(u.path.clone(), s2, c2),
+                    Err(e) => {
+                        let mut w = s2.index.write().unwrap();
+                        w.error = Some(e);
+                        w.indexing = false;
+                        drop(w);
+                        c2.request_repaint();
+                    }
+                }
+            }
+        });
         Doc {
             path,
+            read,
             shared,
             file: None,
             file_gen: 0,
@@ -2508,7 +2649,7 @@ impl Doc {
         let mut read = self.file.as_mut().and_then(|f| read_range(f, ix.enc, r).ok());
         if read.is_none() {
             // The handle may be dead although the file is fine (a network drive that reconnected).
-            self.file = File::open(&self.path).ok();
+            self.file = File::open(&self.read).ok();
             read = self.file.as_mut().and_then(|f| read_range(f, ix.enc, r).ok());
         }
         let Some((text, cut)) = read else {
@@ -2576,7 +2717,7 @@ impl Doc {
                 self.first_x = self.hl.is_some();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let out = Arc::new(Mutex::new(FilterOut { generation: u64::MAX, ..Default::default() }));
-                let (p2, s2, c2, o2, x2) = (self.path.clone(), self.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
+                let (p2, s2, c2, o2, x2) = (self.read.clone(), self.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
                 let thread = std::thread::Builder::new().name("logview-filter".into()).spawn(move || filter_worker(p2, s2, m, c2, o2, x2)).ok().map(|h| h.thread().clone());
                 self.job = Some(FilterJob { cancel, out, thread });
                 None
@@ -2603,7 +2744,7 @@ impl Doc {
         };
         let ranges: Vec<(u64, u64)> = lines.iter().filter_map(|&i| ix.range(i)).collect();
         // None: the selection lies past the end (the file shrank).
-        (!ranges.is_empty()).then(|| CopyJob { path: self.path.clone(), sig: ix.sig.clone(), enc: ix.enc, ranges, cut: lines.len() >= MAX_COPY_LINES })
+        (!ranges.is_empty()).then(|| CopyJob { path: self.read.clone(), sig: ix.sig.clone(), enc: ix.enc, ranges, cut: lines.len() >= MAX_COPY_LINES })
     }
 }
 
@@ -2659,6 +2800,8 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
+        // Unpacked logs hold what the originals do: none is left lying about after a crash.
+        sweep_unpacked();
         let kept = load_saved(&saved_path());
         let s = kept.value;
         let (rules_re, rules_err) = compile_rules(&s.rules);
@@ -2938,7 +3081,7 @@ impl State {
 
     /// Puts the page in a state a screenshot cannot click its way to: parts split by "&&", each
     /// q=… ex=… from=… to=… levels=EWIDT sel=5 or 5-9 part=5:24-30 (line, chars) json=5, or
-    /// regex, follow, rules, more.
+    /// regex, case, follow, rules, more.
     fn preset(&mut self, set: &str) {
         let nums = |v: &str| v.split([':', '-']).filter_map(|n| n.parse::<u64>().ok()).collect::<Vec<_>>();
         for part in set.split("&&") {
@@ -2950,6 +3093,7 @@ impl State {
                 "to" => self.time_to = v.into(),
                 "levels" => self.spec.levels = std::array::from_fn(|i| v.contains(&LEVELS[i].name()[..1])),
                 "regex" => self.spec.regex = true,
+                "case" => self.spec.case = true,
                 "follow" => self.follow = true,
                 "rules" => self.rules_open = true,
                 "more" => self.more = true,
@@ -2971,13 +3115,22 @@ impl State {
         }
     }
 
+    /// Puts the filter in use first in the history, unless one of its regexes is wrong.
+    fn keep_query(&mut self) {
+        let s = SavedQuery::of(&self.spec);
+        if s.q.trim().is_empty() || self.queries.first() == Some(&s) || [&s.q, s.exclude.as_ref().unwrap_or(&s.q)].iter().any(|x| spec_pattern(&self.spec, x).is_err()) {
+            return;
+        }
+        push_query(&mut self.queries, s);
+        self.save();
+    }
+
     /// Does `act` with a text taken from a line.
     fn text_act(&mut self, act: TextAct, text: &str, ctx: &egui::Context) {
         match act {
             TextAct::Filter => {
                 self.spec.query = if self.spec.regex { regex::escape(text) } else { text.to_string() };
-                push_query(&mut self.queries, &self.spec.query, self.spec.regex);
-                self.save();
+                self.keep_query();
             }
             TextAct::Exclude => add_exclude(&mut self.spec, text),
             TextAct::Color => {
@@ -3093,7 +3246,7 @@ impl State {
             return;
         }
         // Opened before the dialog: a log rotated by a rename meanwhile is still read to its end.
-        let mut src = match File::open(&d.path).and_then(|mut f| sig.check(&mut f).map(|_| f)) {
+        let mut src = match File::open(&d.read).and_then(|mut f| sig.check(&mut f).map(|_| f)) {
             Ok(f) => f,
             Err(e) => {
                 kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}")));
@@ -3130,7 +3283,7 @@ impl State {
     }
 
     fn pick(&mut self, ctx: &egui::Context) {
-        let mut d = rfd::FileDialog::new().set_title(t("Mở file log")).add_filter("Log", &["log", "txt", "json", "jsonl", "ndjson", "out", "err"]).add_filter(t("Tất cả file"), &["*"]);
+        let mut d = rfd::FileDialog::new().set_title(t("Mở file log")).add_filter("Log", &["log", "txt", "json", "jsonl", "ndjson", "out", "err", "gz"]).add_filter(t("Tất cả file"), &["*"]);
         if let Some(dir) = self.recent.first().and_then(|r| Path::new(r).parent()) {
             d = d.set_directory(dir);
         }
@@ -3591,12 +3744,15 @@ impl State {
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                         self.spec.query.clear();
                     }
-                    // A text the user settled on (Enter, or left the box) goes to the history.
-                    if r.lost_focus() && !bad_query && !self.spec.query.trim().is_empty() && self.queries.first().is_none_or(|s| s.q != self.spec.query || s.regex != self.spec.regex) {
-                        push_query(&mut self.queries, &self.spec.query, self.spec.regex);
-                        self.save();
+                    // A filter the user settled on (Enter, or left the box) goes to the history; on
+                    // coming back to the box, with the switches and levels set since.
+                    if r.lost_focus() || r.gained_focus() {
+                        self.keep_query();
                     }
                     let hb = ui.add_enabled(!self.queries.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "history", t("Bộ lọc đã dùng"))).on_disabled_hover_text(t("Chưa có bộ lọc nào: nhập văn bản rồi bấm Enter"));
+                    if hb.clicked() {
+                        self.keep_query();
+                    }
                     let mut pick_q: Option<SavedQuery> = None;
                     let mut forget_q = false;
                     egui::Popup::menu(&hb).show(|ui| {
@@ -3604,12 +3760,16 @@ impl State {
                         ui.set_max_width(460.0);
                         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                             for s in &self.queries {
-                                let mut text = RichText::new(kit::elide(ui, &s.q, 400.0, 12.5)).monospace().size(12.5);
-                                if s.regex {
-                                    text = text.color(p.accent);
+                                let extras = s.extras();
+                                let mut tip = if s.regex { tf(format!("Regex: {}", s.q)) } else { s.q.clone() };
+                                let mut text = egui::text::LayoutJob::default();
+                                let fmt = |size: f32, color: Color32| egui::TextFormat { font_id: FontId::monospace(size), color, valign: egui::Align::Center, ..Default::default() };
+                                text.append(&kit::elide(ui, &s.q, if extras.is_empty() { 400.0 } else { 220.0 }, 12.5), 0.0, fmt(12.5, if s.regex { p.accent } else { p.fg }));
+                                if !extras.is_empty() {
+                                    text.append(&kit::elide(ui, &extras, 170.0, 11.0), 12.0, fmt(11.0, p.fg2));
+                                    tip += &format!("\n{extras}");
                                 }
-                                let tip = if s.regex { tf(format!("Regex: {}", s.q)) } else { s.q.clone() };
-                                if ui.selectable_label(s.q == self.spec.query && s.regex == self.spec.regex, text).on_hover_text(tip).clicked() {
+                                if ui.selectable_label(s.is_set(&self.spec), text).on_hover_text(tip).clicked() {
                                     pick_q = Some(s.clone());
                                     ui.close();
                                 }
@@ -3622,8 +3782,7 @@ impl State {
                         }
                     });
                     if let Some(s) = pick_q {
-                        self.spec.query = s.q;
-                        self.spec.regex = s.regex;
+                        s.put(&mut self.spec);
                     }
                     if forget_q {
                         self.queries.clear();
@@ -3654,6 +3813,9 @@ impl State {
                     }
                     if xr.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                         self.spec.exclude.clear();
+                    }
+                    if xr.lost_focus() {
+                        self.keep_query();
                     }
                     match self.filter_err.as_ref().filter(|_| bad_ex) {
                         Some(e) => xr.on_hover_text(tf(format!("Regex không hợp lệ: {e}"))),
@@ -3792,7 +3954,7 @@ impl State {
         if doc.hist.is_none() {
             let cancel = Arc::new(AtomicBool::new(false));
             let out = Arc::new(Mutex::new(HistOut { generation: u64::MAX, ..Default::default() }));
-            let (p2, s2, c2, o2, x2) = (doc.path.clone(), doc.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
+            let (p2, s2, c2, o2, x2) = (doc.read.clone(), doc.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
             let thread = std::thread::Builder::new().name("logview-hist".into()).spawn(move || hist_worker(p2, s2, c2, o2, x2)).ok().map(|h| h.thread().clone());
             doc.hist = Some(HistJob { cancel, out, thread });
         }
@@ -6080,12 +6242,93 @@ mod tests {
     }
 
     #[test]
+    fn filter_history_keeps_the_whole_filter() {
+        let spec = FilterSpec { query: "ERROR".into(), exclude: "healthcheck".into(), case: true, levels: [true, true, false, false, false], ..Default::default() };
+        let s = SavedQuery::of(&spec);
+        assert_eq!(s.extras(), format!("− healthcheck · Aa · {} {}", Level::Error.name(), Level::Warn.name()));
+        let mut back = FilterSpec { context: 3, ..Default::default() };
+        assert!(!s.is_set(&back));
+        s.put(&mut back);
+        assert_eq!(back, FilterSpec { context: 3, ..spec.clone() });
+        assert!(s.is_set(&back));
+        // An entry of an earlier version knows only its text and switch: the rest stays.
+        let old: SavedQuery = serde_json::from_str(r#"{"q":"timeout","regex":true}"#).unwrap();
+        old.put(&mut back);
+        assert_eq!(back, FilterSpec { context: 3, query: "timeout".into(), regex: true, ..spec.clone() });
+        assert_eq!(old.extras(), "");
+        // With and without the exclusion are two filters; the same one with other levels is one.
+        let mut h = Vec::new();
+        super::push_query(&mut h, s.clone());
+        super::push_query(&mut h, SavedQuery { exclude: None, ..s.clone() });
+        super::push_query(&mut h, SavedQuery { levels: Some([true; 5]), ..s.clone() });
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].levels, h[1].exclude.is_none()), (Some([true; 5]), true));
+    }
+
+    #[test]
+    fn opens_a_gzip_log() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-gz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = b"2024-05-01 10:00:00 INFO a\n2024-05-01 10:00:01 ERROR b\n";
+        // One gzip member with a stored block.
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 1];
+        gz.extend((text.len() as u16).to_le_bytes());
+        gz.extend((!(text.len() as u16)).to_le_bytes());
+        gz.extend(text);
+        gz.extend(crate::tb_encode::crc32(text).to_le_bytes());
+        gz.extend((text.len() as u32).to_le_bytes());
+        let (good, bad) = (dir.join("app.log.1.gz"), dir.join("cut.gz"));
+        std::fs::write(&good, &gz).unwrap();
+        std::fs::write(&bad, &gz[..gz.len() - 12]).unwrap();
+        assert!(is_gz(&good) && is_gz(&bad));
+        let ctx = egui::Context::default();
+        let wait = |d: &Doc| {
+            for _ in 0..500 {
+                if d.settled() || d.shared.index.read().unwrap().error.is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("not read in time");
+        };
+        let mut d = Doc::open(good.clone(), &ctx, BTreeSet::new());
+        wait(&d);
+        assert_eq!(d.name(), "app.log.1.gz");
+        assert!(d.read != d.path && d.read.exists());
+        let shared = d.shared.clone();
+        let ix = shared.index.read().unwrap();
+        assert!(ix.error.is_none());
+        assert_eq!(ix.complete(), 2);
+        assert_eq!(d.line(&ix, 1).text, "2024-05-01 10:00:01 ERROR b");
+        drop(ix);
+        // In use: not swept. With the tab closed it is deleted.
+        sweep_unpacked();
+        assert!(d.read.exists());
+        let read = d.read.clone();
+        drop(d);
+        for _ in 0..500 {
+            if !read.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!read.exists());
+        let d = Doc::open(bad, &ctx, BTreeSet::new());
+        wait(&d);
+        assert!(d.shared.index.read().unwrap().error.is_some());
+        drop(d);
+        assert_eq!(std::fs::read(&good).unwrap(), gz);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn filter_history_keeps_recent_texts_once() {
+        let push_query = |h: &mut Vec<SavedQuery>, q: &str, regex: bool| super::push_query(h, SavedQuery { q: q.into(), regex, ..Default::default() });
         let mut h = Vec::new();
         push_query(&mut h, "timeout", false);
         push_query(&mut h, "user_id=\\d+", true);
         push_query(&mut h, "timeout", true);
-        assert_eq!(h, vec![SavedQuery { q: "timeout".into(), regex: true }, SavedQuery { q: "user_id=\\d+".into(), regex: true }]);
+        assert_eq!(h, vec![SavedQuery { q: "timeout".into(), regex: true, ..Default::default() }, SavedQuery { q: "user_id=\\d+".into(), regex: true, ..Default::default() }]);
         push_query(&mut h, "   ", false);
         assert_eq!(h.len(), 2, "blank text is not kept");
         push_query(&mut h, "ERROR ", false);

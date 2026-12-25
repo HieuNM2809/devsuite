@@ -1181,6 +1181,7 @@ pub enum Dialect {
     MySql,
     Postgres,
     Sqlite,
+    SqlServer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1296,6 +1297,7 @@ pub fn sql_ident(name: &str, d: Dialect) -> String {
 pub fn sql_col(name: &str, d: Dialect) -> String {
     match d {
         Dialect::MySql => format!("`{}`", name.replace('`', "``")),
+        Dialect::SqlServer => format!("[{}]", name.replace(']', "]]")),
         _ => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
@@ -1305,12 +1307,16 @@ pub fn sql_lit(v: &Val, d: Dialect, out: &mut String) {
     match v {
         Val::Null => out.push_str("NULL"),
         Val::Bool(b) => out.push_str(match (d, b) {
-            (Dialect::Sqlite, true) => "1",
-            (Dialect::Sqlite, false) => "0",
+            (Dialect::Sqlite | Dialect::SqlServer, true) => "1",
+            (Dialect::Sqlite | Dialect::SqlServer, false) => "0",
             (_, true) => "TRUE",
             (_, false) => "FALSE",
         }),
         Val::Str(s) => {
+            // Without the N, SQL Server turns the letters its code page lacks into "?".
+            if d == Dialect::SqlServer && !s.is_ascii() {
+                out.push('N');
+            }
             out.push('\'');
             for c in s.chars() {
                 match c {
@@ -1345,12 +1351,25 @@ fn sql_type(k: Kind, g: &Gen, d: Dialect) -> String {
         Dialect::MySql => my,
         Dialect::Postgres => pg,
         Dialect::Sqlite => lite.to_string(),
+        Dialect::SqlServer => match my.as_str() {
+            "BOOLEAN" => "BIT".into(),
+            "DATETIME" => "DATETIME2".into(),
+            "CHAR(36)" => "UNIQUEIDENTIFIER".into(),
+            "TEXT" => "NVARCHAR(MAX)".into(),
+            "VARCHAR(255)" => "NVARCHAR(255)".into(),
+            _ => my,
+        },
     }
 }
 
 fn create_table(spec: &Spec, o: &OutOpts, out: &mut String) {
     let table = sql_ident(o.table_name(), o.dialect);
-    out.push_str(&format!("CREATE TABLE IF NOT EXISTS {table} (\n"));
+    if o.dialect == Dialect::SqlServer {
+        // It has no IF NOT EXISTS here.
+        out.push_str(&format!("IF OBJECT_ID(N'{}', N'U') IS NULL\nCREATE TABLE {table} (\n", table.replace('\'', "''")));
+    } else {
+        out.push_str(&format!("CREATE TABLE IF NOT EXISTS {table} (\n"));
+    }
     // A sequence with step 0 repeats its number: not a key.
     let pk = spec.gens.iter().position(|g| matches!(g, Gen::Seq(_, step) if *step != 0));
     for (i, n) in spec.names.iter().enumerate() {
@@ -3125,7 +3144,7 @@ impl State {
             if o.format == Format::Sql {
                 cap_for(ui, p, t("Bảng"), 120.0);
                 field(ui, &mut o.table, 120.0, "data").on_hover_text(t("Tên bảng, có thể kèm schema (public.users); để trống là data"));
-                kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::Sqlite, "SQLite")]);
+                kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::Sqlite, "SQLite"), (Dialect::SqlServer, "SQL Server")]);
                 ui.checkbox(&mut o.create_table, t("Kèm CREATE TABLE"));
             } else {
                 let w = seg_w(ui, &[",", ";", "Tab"]);
@@ -4131,6 +4150,12 @@ mod tests {
         sql_lit(&Val::Bool(false), Dialect::Postgres, &mut s);
         sql_lit(&Val::Null, Dialect::MySql, &mut s);
         assert_eq!(s, "1FALSENULL");
+        s.clear();
+        sql_lit(&Val::Str("Hà \\ O'B".into()), Dialect::SqlServer, &mut s);
+        sql_lit(&Val::Str("x".into()), Dialect::SqlServer, &mut s);
+        sql_lit(&Val::Bool(true), Dialect::SqlServer, &mut s);
+        assert_eq!(s, "N'Hà \\ O''B''x'1");
+        assert_eq!(sql_ident("dbo.a]b", Dialect::SqlServer), "[dbo].[a]]b]");
         assert_eq!(sql_ident("a`b", Dialect::MySql), "`a``b`");
         assert_eq!(sql_ident("public.users", Dialect::Postgres), "\"public\".\"users\"");
 
@@ -4142,6 +4167,9 @@ mod tests {
         assert_eq!(g.text.matches(");\n").count(), 4);
         assert!(g.text.trim_end().ends_with(");"));
         assert!(g.text.contains("TRUE") || g.text.contains("FALSE"));
+        let g = run(&cols, 3, 4, &OutOpts { dialect: Dialect::SqlServer, table: "dbo.users".into(), ..o });
+        assert!(g.text.starts_with("IF OBJECT_ID(N'[dbo].[users]', N'U') IS NULL\nCREATE TABLE [dbo].[users] (\n  [id] BIGINT PRIMARY KEY,"), "{}", g.text);
+        assert!(g.text.contains(" NVARCHAR(255)") && !g.text.contains(" BOOLEAN") && !g.text.contains("TRUE") && !g.text.contains("FALSE"));
     }
 
     #[test]
