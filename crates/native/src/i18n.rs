@@ -8828,6 +8828,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Sin (radian)", "Sine (radians)"),
             ("Cos (radian)", "Cosine (radians)"),
             ("Tan (radian)", "Tangent (radians)"),
+            ("Xem cả năm tới", "Show the whole coming year"),
+            ("Bấm lần nữa để xoá ngày này", "Click again to delete this date"),
+            ("Bấm một ngày để xem, bấm lần nữa hoặc Enter để mở trong Google Calendar.", "Click a day to see it, click it again or press Enter to open it in Google Calendar."),
         ])
     })
 }
