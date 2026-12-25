@@ -60,6 +60,8 @@ Every tool keeps its state while you switch: open files, terminal sessions, quer
 
 **If a settings file is damaged (native app):** DevSuite never writes over a settings file it cannot read. A file that does not parse is copied next to itself as `<name>.bad-<time>` and the tool starts with its defaults; a file that is locked or unreadable is left alone for that run. For the main `native.json`, a red banner above the tools offers **Reload** [*Đọc lại*] (after you fix or restore the file) or **Overwrite** [*Ghi đè*] (the `.bad` copy stays).
 
+**First start (native app):** a card asks for the language, the look and whether to use Vietnamese typing; DevSuite touches the keyboard only after you answer. **Reminder:** once a day a message names the tasks and calendar dates due today (turn it off in Settings). **Backup folder:** Settings › Backup lets you choose another folder instead of OneDrive. Unsaved texts in Code and commit message drafts are not part of a backup.
+
 ---
 
 ## 1. Database
@@ -137,6 +139,8 @@ The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQ
 
 Connections are shared with the standalone Strata app.
 
+**Also in the native app:** the connection form has an SSH tunnel part. You can choose how many rows a query returns at most. The SQL editor has **Ctrl+F** and **Ctrl+H**. The table menu opens scripts to copy, rename, empty or drop a table in the editor; DevSuite never runs them by itself. On an Elasticsearch cluster marked as production, every write asks first.
+
 ## 2. API
 
 The API tool is Relay. It opens already signed in, so there is no login screen. DevSuite keeps its own local account.
@@ -189,6 +193,8 @@ The API tool is Relay. It opens already signed in, so there is no login screen. 
 - Bulk edit also works for environments and keeps descriptions, secret marks and files.
 - If the Relay service is missing or stopped, the page says why and what to do. New requests can still be sent, but collections and environments cannot be opened or saved.
 
+**Also in the native app:** collections and folders have settings of their own: auth shared by the requests inside, and the variables of the collection. Requests and folders can be moved to another folder, up or down. Click a row of a run to see what was sent and received. A request can have a description.
+
 ## 3. Code
 
 - **Open folder** shows the Explorer. Recent folders are listed on the welcome screen. **Ctrl+O** opens a single file and **Ctrl+N** creates a new one.
@@ -215,6 +221,8 @@ The API tool is Relay. It opens already signed in, so there is no login screen. 
 - **Ctrl+C / Ctrl+X** with nothing selected take the whole line. **Ctrl+Shift+F** searches for the selected text.
 - In a narrow pane the sidebar folds away; **Ctrl+B** or the status bar button opens it over the editor, and Esc closes it. Diffs are then shown in one column.
 - If another program changed the open file, saving asks whether to overwrite it or use the file on disk.
+
+**Also in the native app:** a right-click menu in the editor; **F3 / Shift+F3** go to the next / previous match; **F12** goes to the definition of the name at the caret; **Ctrl+P** takes `src/a.rs:12` or `a.cs(12,5)`. **File history** and **Blame**, in Explorer or the command palette, open that file in Git.
 
 ## 4. Git: code review first
 
@@ -314,6 +322,8 @@ The **Analyze code** [*Phân tích code*] box under the commit message is ticked
 - SHA-256 repositories work: search, compare, go to HEAD, undo and amend accept 64-digit ids. **Run again** in Review keeps the files ticked as viewed and the file shown. File history or blame that fails to load shows the error with **Retry**.
 - **Merge editor, more:** **Alt+5** auto-merges the current conflict (when the two sides changed different lines). Each side tints the lines it changed. **F8** (or a button on the Result tab) selects the next conflict marker line in the result. A `<<<<<<<` block that never closes counts as unresolved, so the file cannot be saved and marked resolved with markers left in it; the editor says why and offers a button to the Result tab. Ctrl+S with conflicts left says why nothing was saved. Changed words are marked inside edited lines. When the file changed on disk you can load it again, which drops the choices made so far.
 
+**Also in the native app:** in the details of a commit, right-click a file to restore it to that version or to the one before the commit; this overwrites the current content, so it always asks. You can stash only the selected files, list the earlier positions of HEAD (reflog), and show the graph of the current branch only.
+
 ## 5. Terminal
 
 Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** and **WSL**, whichever are installed.
@@ -345,6 +355,8 @@ Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **G
 - **Shift+Enter** starts a new line without running the command (the AI agents; PowerShell only where the Windows console supports it).
 - A tab you have not renamed shows the running command or the folder.
 - In a narrow window (such as a popped-out tab): find, clear, saved commands, split and the key help fold into one **More actions** menu, the AI agent buttons fold into one chip, and dialogs fit the window.
+
+**Also in the native app:** save a command you ran as a snippet. When a long command ends while DevSuite is not in front, its taskbar button flashes (can be turned off).
 
 ## 6. Calendar
 
@@ -440,6 +452,8 @@ Right-click a server in the list to open a terminal, edit, duplicate, copy the `
 - **F8** pauses or resumes the log, and **Ctrl+S** saves the log or the command output to a file. A log you may not read offers **Retry with sudo** [*Thử lại với sudo*].
 - Each running container has a button that opens a shell in it (`docker exec`).
 - The server form asks before dropping unsaved changes.
+
+**Also in the native app:** reload, enable and disable a service from the "…" menu; read Docker with sudo when the login may not; fill the server form from `~/.ssh/config`. Before a process is ended, the server checks that the PID is still the process in the list.
 
 ## 9. OneDrive
 
@@ -538,6 +552,8 @@ Small developer utilities, one page each, in the native app's sidebar. The list 
 - **Timers:** in Pomodoro, **S** skips the current phase, and auto-start is set separately for breaks and for work. Running countdowns and Pomodoro show when they will end (*Xong lúc HH:MM*), and the countdown list can pause or resume all. Countdowns and the Pomodoro in progress survive a restart; one that ended while the app was closed says so, and a repeating one counts the missed rounds. `@14:30` or `lúc 14h30` counts down to that clock time (also in presets). Deleting a countdown that was started takes a second click. **Run again**, **Off**, or turning repeat on for a finished countdown starts the round count over. Adding a minute to a countdown changes only the current round. The stopwatch shows the average, fastest and slowest lap.
 - **Cheat sheets:** right-click an entry to copy it, star it, or copy a built-in one into your own sheet to edit. **F2** edits and **Delete** deletes your selected entry. Your entries can be exported and imported as JSON. A **Recent** [*Gần đây*] list keeps the entries you copied. If the data file cannot be read, a banner says changes are not saved and offers **Reload** (entries added meanwhile are kept) or **Overwrite** (the old file is copied aside first). **Shift+Enter** (or Shift+click) fills in the `<…>` blanks of an entry, then copies it. While you search, click a sheet to see only its results.
 - **CSV table** [*Bảng CSV*]: open, edit and filter CSV / TSV, and convert to JSON, SQL, Markdown or HTML. **Ctrl+S** saves back to the file (keeping its delimiter, line endings and BOM) and **Ctrl+Shift+S** saves as. Select a block with Shift+arrows, Shift+click, a mouse drag or Ctrl+A; Ctrl+C / Ctrl+X copy or cut it as TSV, Delete clears it, and the status bar shows its sum and average. Ctrl+Y redoes, **Ctrl+H** finds and replaces in the shown rows, and Ctrl+arrow jumps to the edge of the table. **Ctrl+D** fills down (copies the selection's first row, or the row above, into the rows below). Files that are not UTF-8 are read as Windows-1258 (Vietnamese) or Windows-1252; the **Encoding** [*Bảng mã*] choice in the Source text tab changes it, and saving writes UTF-8 with a BOM. Column stats list the most frequent values (click to filter). The header menu copies the column's distinct shown values as an SQL `IN (…)` list. Hover a cell drawn cut short to see its full text. Ctrl+V into a table with headers but no rows adds the rows. The cell menu has **Hide rows with this value** (adds a `!=` filter for that value on the column). The `=`, `!=`, `>`, … filters compare ids longer than 18 digits exactly (order or card numbers), so they no longer match neighbouring ids. A file refused as too big stays in the recent list. **Ctrl+G** goes to a row by number. **Ctrl+Space / Shift+Space** select the column / row, dragging the row numbers selects rows, and **#** selects everything. **Insert**, **Delete** and **Clean up** are menus. Saving over a file another program changed asks first.
+
+**Also:** JSON remembers the opened file: **Ctrl+S** writes to it and **Ctrl+Shift+S** saves to another one. Table sorts by several columns with **Shift+click** on the headers. The log viewer opens `.gz`. Images can cover or pixelate the selected area. Environment can add, edit or delete one user variable, with a review step and a backup file. Tasks can repeat every day, working day, week or month.
 
 ## 12. Gõ Việt (native app)
 

@@ -58,6 +58,8 @@ Mỗi công cụ giữ nguyên trạng thái khi bạn chuyển qua lại. File 
 
 **Khi file cài đặt bị hỏng (bản native):** DevSuite không bao giờ ghi đè file cài đặt mà nó không đọc được. File hỏng được chép sang `<tên>.bad-<thời gian>` ngay cạnh nó và công cụ chạy với cài đặt mặc định; file đang bị khoá hoặc không đọc được thì được để yên trong lần chạy đó. Với file chính `native.json`, một băng đỏ phía trên các công cụ cho chọn **Đọc lại** (sau khi bạn sửa hoặc khôi phục file) hoặc **Ghi đè** (bản `.bad` vẫn được giữ).
 
+**Lần đầu mở (bản native):** một thẻ hỏi ngôn ngữ, giao diện và có dùng Gõ Việt không; DevSuite chỉ đụng tới bàn phím sau khi bạn trả lời. **Nhắc việc:** mỗi ngày một lần, thông báo nêu việc cần làm và ngày trong lịch đến hạn hôm nay (tắt trong Cài đặt). **Thư mục sao lưu:** Cài đặt › Sao lưu cho chọn thư mục khác thay cho OneDrive. Văn bản chưa lưu trong Code và bản nháp lời nhắn commit không nằm trong bản sao lưu.
+
 ---
 
 ## 1. Database
@@ -135,6 +137,8 @@ Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreS
 
 Kết nối dùng chung với ứng dụng Strata chạy riêng.
 
+**Thêm trong bản native:** form kết nối có phần SSH tunnel. Chọn được số dòng tối đa một truy vấn trả về. Editor SQL có **Ctrl+F** và **Ctrl+H**. Menu của bảng mở script nhân bản, đổi tên, làm rỗng hoặc xoá bảng trong editor; DevSuite không tự chạy các script này. Với cluster Elasticsearch đánh dấu production, mọi lệnh ghi đều hỏi trước.
+
 ## 2. API
 
 Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn hình login. DevSuite tự giữ một tài khoản cục bộ riêng.
@@ -187,6 +191,8 @@ Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn 
 - Sửa hàng loạt dùng được cho environment và giữ lại mô tả, dấu bí mật và file.
 - Nếu dịch vụ Relay bị thiếu hoặc đã dừng, trang cho biết vì sao và cách xử lý. Request mới vẫn gửi được, nhưng chưa mở hay lưu được collection và environment.
 
+**Thêm trong bản native:** bộ sưu tập và thư mục có cài đặt riêng: auth dùng chung cho các request bên trong, và biến của bộ sưu tập. Request và thư mục chuyển được sang thư mục khác hoặc lên, xuống. Bấm một dòng kết quả chạy để xem đã gửi và nhận gì. Request có phần mô tả.
+
 ## 3. Code
 
 - **Mở thư mục** để hiện Explorer. Thư mục gần đây nằm ở màn hình chào. **Ctrl+O** mở một file, **Ctrl+N** tạo file mới.
@@ -213,6 +219,8 @@ Công cụ API là Relay. Mở ra là đã đăng nhập sẵn, không có màn 
 - **Ctrl+C / Ctrl+X** khi không chọn gì sẽ lấy cả dòng. **Ctrl+Shift+F** tìm đoạn đang chọn.
 - Khi khung hẹp, thanh bên tự gập lại; **Ctrl+B** hoặc nút trên thanh trạng thái mở nó đè lên editor, Esc để đóng. Khi đó diff hiện một cột.
 - Nếu chương trình khác đã sửa file đang mở, khi lưu sẽ hỏi ghi đè hay dùng bản trên đĩa.
+
+**Thêm trong bản native:** menu chuột phải trong editor; **F3 / Shift+F3** tới kết quả kế / trước; **F12** tới định nghĩa của tên tại con trỏ; **Ctrl+P** nhận `src/a.rs:12` hoặc `a.cs(12,5)`. **Lịch sử file** và **Blame** trong Explorer hoặc command palette mở file đó trong Git.
 
 ## 4. Git: tập trung review code
 
@@ -314,6 +322,8 @@ Mọi diff trong công cụ Git đều mở trong trình so sánh hai bên, gồ
 - Repository dùng SHA-256 được hỗ trợ: tìm, so sánh, đến HEAD, hoàn tác và amend nhận id 64 ký tự. **Chạy lại** trong Review giữ các file đã tick là đã xem và file đang mở. Lịch sử file hoặc blame tải lỗi thì hiện lỗi kèm nút **Thử lại**.
 - **Trình gộp, thêm:** **Alt+5** tự gộp xung đột đang chọn (khi hai bên sửa các dòng khác nhau). Mỗi bên tô màu các dòng nó đã đổi. **F8** (hoặc nút trên tab Kết quả) chọn dòng dấu xung đột kế tiếp trong kết quả. Khối `<<<<<<<` không đóng được tính là chưa giải quyết, nên file không thể lưu và đánh dấu đã giải quyết khi còn dấu xung đột; trình gộp nói rõ lý do và có nút mở tab Kết quả. Ctrl+S khi còn xung đột cho biết vì sao chưa lưu. Các từ bị đổi được đánh dấu bên trong dòng đã sửa. Khi file đã đổi trên đĩa, bạn có thể mở lại nó; các lựa chọn đã làm sẽ bị bỏ.
 
+**Thêm trong bản native:** trong chi tiết commit, chuột phải vào một file để **Khôi phục file về bản này…** hoặc về bản trước commit; nội dung hiện tại bị ghi đè nên luôn hỏi trước. Có thể chỉ stash các file đã chọn, xem các vị trí trước đây của HEAD (reflog), và chỉ hiện đồ thị của nhánh hiện tại.
+
 ## 5. Terminal
 
 Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **Git Bash** và **WSL**, tuỳ cái nào đã cài.
@@ -345,6 +355,8 @@ Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**,
 - **Shift+Enter** xuống dòng mà không chạy lệnh (các AI agent; PowerShell chỉ khi console của Windows hỗ trợ).
 - Tab chưa đổi tên hiện lệnh đang chạy hoặc thư mục.
 - Khi cửa sổ hẹp (ví dụ tab đã tách ra cửa sổ riêng): các nút tìm, xoá, đoạn lệnh, chia khung và bảng phím được gộp vào một menu "Thao tác khác", nút AI agent gộp thành một chip, và các hộp thoại vừa cửa sổ.
+
+**Thêm trong bản native:** lưu một lệnh đã chạy thành đoạn mẫu. Khi lệnh dài chạy xong mà DevSuite không ở phía trước, nút trên thanh tác vụ nháy (tắt được).
 
 ## 6. Lịch
 
@@ -440,6 +452,8 @@ Chuột phải vào server trong danh sách để mở terminal, sửa, nhân b�
 - **F8** tạm dừng hoặc tiếp tục log, **Ctrl+S** lưu log hoặc kết quả lệnh ra file. Log không có quyền đọc sẽ có nút **Thử lại với sudo**.
 - Mỗi container đang chạy có nút mở shell bên trong nó (`docker exec`).
 - Form server hỏi trước khi bỏ các thay đổi chưa lưu.
+
+**Thêm trong bản native:** reload, enable và disable dịch vụ trong menu "…"; đọc Docker bằng sudo khi tài khoản không có quyền; điền form server từ `~/.ssh/config`. Trước khi dừng một tiến trình, server kiểm tra lại PID vẫn là tiến trình trong danh sách.
 
 ## 9. OneDrive
 
@@ -538,6 +552,8 @@ Các tiện ích nhỏ cho lập trình viên, mỗi tiện ích một trang, n�
 - **Hẹn giờ:** trong Pomodoro, **S** bỏ qua phiên hiện tại, và tự chạy được đặt riêng cho giờ nghỉ và giờ làm. Đếm ngược và Pomodoro đang chạy cho biết lúc kết thúc (*Xong lúc HH:MM*), và danh sách đếm ngược có tạm dừng / tiếp tục tất cả. Đếm ngược và Pomodoro đang chạy được giữ qua lần khởi động lại; hẹn giờ đã hết khi ứng dụng đang đóng sẽ báo lại, hẹn giờ lặp đếm các lượt đã lỡ. `@14:30` hoặc `lúc 14h30` đếm ngược tới đúng giờ đó (cả trong mẫu có sẵn). Xoá đếm ngược đã chạy phải bấm hai lần. **Chạy lại**, **Tắt**, hoặc bật lặp lại cho một đếm ngược đã xong sẽ đếm lại số lượt từ đầu. Thêm một phút cho đếm ngược chỉ đổi lượt hiện tại. Đồng hồ bấm giờ hiện vòng trung bình, nhanh nhất và chậm nhất.
 - **Tra cứu nhanh:** chuột phải vào mục để chép, gắn sao, hoặc chép mục có sẵn vào sheet của bạn để sửa. **F2** sửa và **Delete** xoá mục của bạn đang chọn. Mục của bạn xuất và nhập được dạng JSON. Danh sách **Gần đây** giữ các mục bạn đã chép. Nếu không đọc được file dữ liệu, một băng báo cho biết thay đổi chưa được lưu, kèm **Đọc lại** (mục thêm trong lúc đó vẫn giữ) hoặc **Ghi đè** (file cũ được chép ra chỗ khác trước). **Shift+Enter** (hoặc Shift+bấm) điền các chỗ `<…>` của mục rồi chép. Khi đang tìm, bấm một sheet để chỉ xem kết quả của nó.
 - **Bảng CSV:** mở, sửa và lọc CSV / TSV, đổi sang JSON, SQL, Markdown hoặc HTML. **Ctrl+S** lưu lại vào file (giữ dấu phân cách, kiểu xuống dòng và BOM) và **Ctrl+Shift+S** lưu thành file khác. Chọn vùng bằng Shift+mũi tên, Shift+bấm, kéo chuột hoặc Ctrl+A; Ctrl+C / Ctrl+X chép hoặc cắt vùng đó dạng TSV, Delete xoá nội dung, và thanh trạng thái hiện tổng và trung bình. Ctrl+Y làm lại, **Ctrl+H** tìm và thay trong các dòng đang hiện, Ctrl+mũi tên nhảy tới mép bảng. **Ctrl+D** điền xuống (chép dòng đầu của vùng chọn, hoặc dòng phía trên, xuống các dòng dưới). File không phải UTF-8 được đọc theo Windows-1258 (tiếng Việt) hoặc Windows-1252; đổi ở mục **Bảng mã** trong tab Văn bản nguồn, và khi lưu sẽ ghi UTF-8 có BOM. Thống kê cột liệt kê các giá trị **Hay gặp nhất** (bấm để lọc). Menu tiêu đề cột chép các giá trị khác nhau đang hiện của cột thành danh sách SQL `IN (…)`. Rê chuột lên ô bị cắt ngắn để xem đủ nội dung. Ctrl+V vào bảng có tiêu đề nhưng chưa có dòng sẽ thêm các dòng. Menu của ô có **Ẩn các dòng có giá trị này** (thêm bộ lọc `!=` giá trị đó trên cột). Bộ lọc `=`, `!=`, `>`… so sánh chính xác các mã số dài hơn 18 chữ số (mã đơn hàng, số thẻ), nên không còn khớp cả các mã lân cận. File bị từ chối vì quá lớn vẫn ở lại danh sách gần đây. **Ctrl+G** tới dòng theo số. **Ctrl+Space / Shift+Space** chọn cả cột / cả dòng, kéo trên số dòng để chọn nhiều dòng, và **#** chọn tất cả. **Chèn**, **Xoá** và **Dọn dữ liệu** là các menu. Lưu đè lên file đã bị chương trình khác sửa sẽ hỏi trước.
+
+**Thêm:** JSON nhớ file đã mở, **Ctrl+S** ghi vào file đó và **Ctrl+Shift+S** lưu thành file khác. Bảng sắp theo nhiều cột bằng **Shift+bấm** vào tiêu đề. Xem log mở được `.gz`. Ảnh che hoặc làm mờ ô vuông vùng đã chọn. Biến môi trường thêm, sửa hoặc xoá được một biến người dùng, có bước xem lại và file dự phòng. Việc cần làm có thể lặp lại theo ngày, ngày làm việc, tuần hoặc tháng.
 
 ## 12. Gõ Việt (bản native)
 

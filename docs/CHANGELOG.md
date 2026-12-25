@@ -2,6 +2,40 @@
 
 [Tiếng Việt](CHANGELOG.vi.md)
 
+## Unreleased: pass 15
+
+Changes from pass 15 of the native app: the everyday features still missing were added, and the changes that write or delete user data were read again by a separate reviewer. The version number has not been raised yet.
+
+**After updating:** backups made before this pass may hold unsaved Code texts (a `.env` file, for example) and commit message drafts. Delete the ones you do not need.
+
+### Native app: shell and backup
+- **New:** a card on first start asks for language, look and Vietnamese typing; the keyboard is touched only after your answer. A daily message names what is due today: tasks and calendar dates (can be turned off in the settings). A notification opens the tool it came from.
+- **New (backup):** a folder other than OneDrive can be chosen. A restore first says what closing would lose, and it, like undoing it, keeps this PC's lock, window place and unsaved texts. **Fixed:** unsaved texts are no longer put in a backup.
+- **Fixed:** in split view a dropped file reaches only the pane under the pointer. Scripts and collection runs go on while locked or minimised. Closing also asks about unsaved JSON, pictures and Database cells.
+
+### Native app: Code, Git and Terminal
+- **Code, new:** a right-click menu in the editor, F3 / Shift+F3, F12 to a definition, `file:line` in Ctrl+P, stage and unstage per file, and **File history** and **Blame** of a file, which open in Git.
+- **Git, new:** bring one file back to a commit's version (always asks), stash only the selected files, earlier HEAD positions (reflog), a graph of the current branch only.
+- **Git, fixed (data loss):** discarding no longer empties a file added with `git add -N`. With several `=======` lines the merge editor finds the right one, or asks. In a rebase, "ours" and "theirs" are named by what they are.
+- **Terminal, new:** save a command as a snippet; the taskbar flashes when a long command ends. **Fixed:** the path of a dropped file is quoted for the shell it goes to, ssh included.
+
+### Native app: Database, Elasticsearch and API
+- **Database, new:** SSH tunnel in the connection form, row limit, find and replace in the SQL editor, scripts to copy, rename, empty or drop a table (opened, never run), running queries. **Fixed:** the write guard sees PostgreSQL comments that end in a lone carriage return; an edit made while a save failed halfway is kept.
+- **Elasticsearch, new:** on a production cluster every write asks first. Typed from / to times, export of up to 10,000 hits, documents around the open one, find in the console's answer.
+- **API, new:** shared auth and variables for a collection or folder, moving and ordering of requests, details of each run, request notes. **Fixed:** what is typed during a save is kept, a silent Relay gives up after 60 seconds, secrets in XML bodies stay out of the history, cURL import reads `-T`.
+
+### Native app: Linux and OneDrive
+- **Linux, new:** reload, enable and disable a service; Docker read with sudo; starter commands; servers from `~/.ssh/config`. **Fixed:** ending a process checks on the server that the PID is still the same process, and dangerous commands are recognised inside `bash -c '…'`.
+- **OneDrive, fixed (data loss):** a folder can no longer be pasted over the folder it lies in, and **Replace** covers only the files the question named.
+
+### Native app: Toolbox
+- **JSON:** Ctrl+S writes to the opened file, with its encoding and line ends, and asks when another program changed it. **Markdown, fixed (security):** "Copy HTML" runs no scripts.
+- **Formatter, fixed:** SQL placeholders, templates in HTML, Less and YAML come out with the same meaning; half an HTML page gets no extra end tags.
+- **Table, new:** sort by several columns. **Fixed:** in Table and Code, "Overwrite" agrees only to the version on disk at that moment. **Logs, new:** open `.gz`. **Compare, new:** recent pairs. **Fake data, new:** SQL Server.
+- **Images, new:** cover or pixelate an area. **Colours, new:** recently picked colours. **Environment, new:** add, edit or delete one user variable, with a review and a backup file.
+- **Tasks, new:** repeating tasks and search. **Calculator:** explains a decimal comma and rewrites it on a click. **Time:** reads a pasted column of dates. **Timers:** Space pauses countdowns.
+- **Regex and Unicode, new:** open or drop a text file. **Encode:** very large pastes no longer freeze the page. **Network, new:** copy a ping command.
+
 ## Unreleased: pass 14
 
 Changes from pass 14 of the native app: every page was finished, then read again by separate reviewers, and what they found was fixed. The version number has not been raised yet.

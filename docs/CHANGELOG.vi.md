@@ -2,6 +2,40 @@
 
 [English](CHANGELOG.md)
 
+## Chưa phát hành: đợt 15
+
+Các thay đổi trong đợt 15 của bản native: thêm những tính năng hằng ngày còn thiếu, và các thay đổi có ghi hoặc xoá dữ liệu của bạn được người khác đọc lại. Số phiên bản chưa được nâng.
+
+**Sau khi cập nhật:** các bản sao lưu tạo trước đợt này có thể chứa văn bản chưa lưu trong Code (ví dụ file `.env`) và bản nháp lời nhắn commit. Hãy xoá những bản không cần nữa.
+
+### Bản native: khung ứng dụng và sao lưu
+- **Mới:** thẻ chào lần đầu mở hỏi ngôn ngữ, giao diện và gõ tiếng Việt; chỉ sau khi bạn trả lời mới đụng tới bàn phím. Mỗi ngày một lần báo việc đến hạn hôm nay, gồm việc cần làm và ngày trong lịch (tắt được trong cài đặt). Thông báo mở đúng công cụ đã gửi nó.
+- **Mới (sao lưu):** chọn được thư mục khác ngoài OneDrive. Khôi phục nói trước những gì sẽ mất khi đóng app; cả khôi phục lẫn hoàn tác khôi phục đều giữ khoá, vị trí cửa sổ và văn bản chưa lưu của máy này. **Sửa:** văn bản chưa lưu không còn bị đưa vào bản sao lưu.
+- **Sửa:** khi chia đôi, file thả vào chỉ tới khung dưới con trỏ. Script và lượt chạy bộ sưu tập chạy tiếp khi khoá hoặc thu nhỏ. Đóng app hỏi cả JSON, ảnh và ô Database chưa lưu.
+
+### Bản native: Code, Git và Terminal
+- **Code, mới:** menu chuột phải trong editor, F3 / Shift+F3, F12 tới định nghĩa, `file:dòng` trong Ctrl+P, stage và bỏ stage từng file, **Lịch sử file** và **Blame** của một file, mở trong Git.
+- **Git, mới:** đưa một file về bản ở một commit (luôn hỏi trước), chỉ stash các file đã chọn, các vị trí trước đây của HEAD (reflog), đồ thị chỉ của nhánh hiện tại.
+- **Git, sửa (mất dữ liệu):** huỷ thay đổi không còn làm rỗng file thêm bằng `git add -N`. Khi có nhiều dòng `=======`, trình gộp tìm đúng dòng hoặc hỏi bạn. Khi rebase, "của ta" và "của họ" được gọi đúng tên.
+- **Terminal, mới:** lưu lệnh thành đoạn mẫu; thanh tác vụ nháy khi lệnh dài chạy xong. **Sửa:** đường dẫn của file kéo vào được đặt trong nháy đúng kiểu của shell nhận nó, kể cả qua ssh.
+
+### Bản native: Database, Elasticsearch và API
+- **Database, mới:** SSH tunnel trong form kết nối, giới hạn số dòng, tìm và thay trong editor SQL, script nhân bản, đổi tên, làm rỗng hoặc xoá bảng (chỉ mở ra, không tự chạy), truy vấn đang chạy. **Sửa:** hàng rào lệnh ghi hiểu chú thích PostgreSQL kết thúc bằng ký tự CR lẻ; phần sửa trong lúc một lượt lưu lỗi giữa chừng được giữ.
+- **Elasticsearch, mới:** trên cluster production mọi lệnh ghi đều hỏi trước. Gõ được khoảng thời gian từ / đến, xuất tới 10.000 kết quả, xem các document quanh document đang mở, tìm trong kết quả của console.
+- **API, mới:** auth và biến dùng chung cho bộ sưu tập hoặc thư mục, chuyển và sắp thứ tự request, chi tiết từng lượt chạy, mô tả request. **Sửa:** phần gõ trong lúc đang lưu được giữ, Relay không trả lời thì dừng sau 60 giây, bí mật trong thân XML không vào lịch sử, nhập cURL hiểu `-T`.
+
+### Bản native: Linux và OneDrive
+- **Linux, mới:** reload, enable và disable dịch vụ; đọc Docker bằng sudo; lệnh mẫu ban đầu; lấy server từ `~/.ssh/config`. **Sửa:** kết thúc tiến trình có kiểm tra ngay trên server rằng PID vẫn là tiến trình đó; nhận ra lệnh nguy hiểm nằm trong `bash -c '…'`.
+- **OneDrive, sửa (mất dữ liệu):** không còn dán được thư mục đè lên chính thư mục chứa nó, và **Thay thế** chỉ áp dụng cho các file đã nêu trong câu hỏi.
+
+### Bản native: Tiện ích
+- **JSON:** Ctrl+S ghi vào file đã mở, giữ bảng mã và kiểu xuống dòng, và hỏi khi chương trình khác đã sửa file. **Markdown, sửa (bảo mật):** "Sao chép HTML" không mang theo script.
+- **Định dạng, sửa:** tham số trong SQL, template trong HTML, Less và YAML giữ nguyên nghĩa; nửa trang HTML không bị thêm thẻ đóng.
+- **Bảng, mới:** sắp theo nhiều cột. **Sửa:** trong Bảng và Code, "Ghi đè" chỉ đồng ý với bản đang nằm trên đĩa lúc đó. **Xem log, mới:** mở `.gz`. **So sánh, mới:** các cặp gần đây. **Dữ liệu giả, mới:** SQL Server.
+- **Ảnh, mới:** che hoặc làm mờ ô vuông một vùng. **Màu, mới:** các màu vừa chọn. **Biến môi trường, mới:** thêm, sửa hoặc xoá một biến người dùng, có xem lại và file dự phòng.
+- **Việc cần làm, mới:** việc lặp lại và tìm việc. **Máy tính:** giải thích dấu phẩy thập phân và sửa giúp khi bấm. **Thời gian:** đọc cả cột ngày dán vào. **Hẹn giờ:** Space tạm dừng đếm ngược.
+- **Regex và Ký tự, mới:** mở hoặc thả file văn bản. **Mã hoá:** dán văn bản rất lớn không còn làm đứng trang. **Mạng, mới:** sao chép lệnh ping.
+
 ## Chưa phát hành: đợt 14
 
 Các thay đổi trong đợt 14 của bản native: mọi trang được làm nốt, rồi được người khác đọc lại và sửa những gì tìm thấy. Số phiên bản chưa được nâng.
