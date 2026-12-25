@@ -9349,6 +9349,20 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Trong editor: tìm / tìm và thay thế", "In the editor: find / find and replace"),
             ("Truy vấn đang chạy", "Running queries"),
             ("Dừng một truy vấn", "Stop a query"),
+            ("Editor: Kết quả tìm tiếp theo", "Editor: Find next"),
+            ("Editor: Kết quả tìm trước đó", "Editor: Find previous"),
+            ("Editor: Đi tới symbol tại con trỏ", "Editor: Go to symbol under the caret"),
+            ("File: Sao chép đường dẫn kèm số dòng", "File: Copy path with line number"),
+            ("Đã stage bản trên đĩa: tab của file này còn thay đổi chưa lưu", "Staged the version on disk: this file's tab still has unsaved changes"),
+            ("Đặt con trỏ vào một tên trước", "Put the caret on a name first"),
+            ("Không thấy chỗ khai báo khác của “{word}” trong file. Mở thư mục để tìm rộng hơn.", "No other definition of “{word}” in this file. Open a folder to search more widely."),
+            ("Đã stage: nhấn để bỏ stage", "Staged: click to unstage"),
+            ("Mới stage một phần: nhấn để stage cả file", "Partly staged: click to stage the whole file"),
+            ("Stage: chỉ file đã stage vào commit tới", "Stage: only staged files go into the next commit"),
+            ("Stage", "Stage"),
+            ("Cắt", "Cut"),
+            ("Đi tới symbol tại con trỏ", "Go to symbol under the caret"),
+            ("Sao chép đường dẫn kèm số dòng", "Copy path with line number"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())
