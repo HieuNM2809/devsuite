@@ -18,11 +18,15 @@ pub enum Pick {
     Auto,
 }
 
+/// Per line of a side, the byte ranges that changed inside it.
+type Words = Vec<Vec<std::ops::Range<usize>>>;
+
 #[derive(Debug)]
 pub enum Seg {
     Same(String),
-    /// `merged`: the block merged line by line when that is safe (see `auto_merge`).
-    Conflict { ours: String, base: Option<String>, theirs: String, ours_name: String, theirs_name: String, pick: Pick, merged: Option<String>, changed: (Vec<bool>, Vec<bool>) },
+    /// `merged`: the block merged line by line when that is safe (see `auto_merge`). `words`: the
+    /// changed parts inside each side's lines (see `side_words`).
+    Conflict { ours: String, base: Option<String>, theirs: String, ours_name: String, theirs_name: String, pick: Pick, merged: Option<String>, changed: (Vec<bool>, Vec<bool>), words: (Words, Words) },
 }
 
 /// A change that throws work away, waiting for the user to confirm it.
@@ -116,7 +120,8 @@ pub fn parse(text: &str) -> Vec<Seg> {
                 stage = 1;
             }
             0 => same.push_str(line),
-            1 | 2 if marker(line, "|||||||") => {
+            // Not in stage 2: a second one would drop the base text read so far.
+            1 if marker(line, "|||||||") => {
                 base = Some(String::new());
                 stage = 2;
             }
@@ -126,7 +131,8 @@ pub fn parse(text: &str) -> Vec<Seg> {
             _ if marker(line, ">>>>>>>") => {
                 let merged = auto_merge(&ours, base.as_deref(), &theirs);
                 let changed = side_changes(&ours, base.as_deref(), &theirs);
-                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None, merged, changed });
+                let words = side_words(&ours, base.as_deref(), &theirs);
+                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None, merged, changed, words });
                 stage = 0;
             }
             _ => theirs.push_str(line),
@@ -375,6 +381,95 @@ fn side_changes(ours: &str, base: Option<&str>, theirs: &str) -> (Vec<bool>, Vec
     }
 }
 
+/// Sides longer than this get no word marks: nobody reads them word by word.
+const WORDS_MAX: usize = 200_000;
+
+/// The changed parts inside the lines of `new` that are an edited form of a line of `old`; other
+/// lines (new or rewritten ones) have none. Empty when no line has any.
+fn changed_words(old: &str, new: &str) -> Words {
+    use crate::tb_diff::engine;
+    if old.len() + new.len() > WORDS_MAX {
+        return Vec::new();
+    }
+    let d = engine::diff_texts(old, new, engine::Opts::default());
+    let mut out = vec![Vec::new(); d.right.len()];
+    for r in &d.rows {
+        if let (engine::Kind::Mod, Some(l), Some(n)) = (r.kind, r.l, r.r) {
+            let (a, b) = (&d.left[l as usize], &d.right[n as usize]);
+            // Marking bits of two unrelated lines would only be noise.
+            if engine::line_similarity(a, b, d.opts) >= 0.4 {
+                out[n as usize] = engine::intra(a, b, false, d.opts).1;
+            }
+        }
+    }
+    if out.iter().all(Vec::is_empty) {
+        return Vec::new();
+    }
+    out
+}
+
+/// The changed words of each side, compared like `side_changes`.
+fn side_words(ours: &str, base: Option<&str>, theirs: &str) -> (Words, Words) {
+    (changed_words(base.unwrap_or(theirs), ours), changed_words(base.unwrap_or(ours), theirs))
+}
+
+/// Which part of a conflict block a line of the result is in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Zone {
+    Plain,
+    Marker,
+    Ours,
+    Base,
+    Theirs,
+}
+
+/// Each line of `text` (with its line end) and its zone. "=======" outside a block is text.
+fn zones(text: &str) -> Vec<(Zone, &str)> {
+    let mut at = Zone::Plain;
+    text.split_inclusive('\n')
+        .map(|line| {
+            let next = match at {
+                Zone::Plain if marker(line, MARKERS[0]) => Some(Zone::Ours),
+                Zone::Ours if marker(line, MARKERS[1]) => Some(Zone::Base),
+                Zone::Ours | Zone::Base if marker(line, MARKERS[2]) => Some(Zone::Theirs),
+                Zone::Theirs if marker(line, MARKERS[3]) => Some(Zone::Plain),
+                _ => None,
+            };
+            match next {
+                Some(z) => {
+                    at = z;
+                    (Zone::Marker, line)
+                }
+                None => (at, line),
+            }
+        })
+        .collect()
+}
+
+/// The result editor's text: the blocks still open stand out in the sides' colours.
+fn result_job(text: &str, p: &Palette, font: egui::FontId) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let tint = |c: Color32| c.gamma_multiply(if p.dark { 0.20 } else { 0.13 });
+    let fmt = |color, background| egui::TextFormat { font_id: font.clone(), color, background, ..Default::default() };
+    for (zone, line) in zones(text) {
+        let f = match zone {
+            Zone::Plain => fmt(p.fg, Color32::TRANSPARENT),
+            Zone::Marker => fmt(ink(p, AMBER), tint(AMBER)),
+            Zone::Ours => fmt(p.fg, tint(OURS)),
+            Zone::Base => fmt(p.fg2, tint(p.fg3)),
+            Zone::Theirs => fmt(p.fg, tint(THEIRS)),
+        };
+        job.append(line, 0.0, f);
+    }
+    job
+}
+
+/// How many lines of an unchanged run to show before and after its fold: only those next to a
+/// conflict, so the run before the first one (or after the last) is folded from the file's end in.
+fn fold_ends(first: bool, last: bool) -> (usize, usize) {
+    (if first { 0 } else { 3 }, if last { 0 } else { 3 })
+}
+
 /// The next marker line at or after char `from` (going round to the first), as a char range
 /// without its line end, to select in the result editor.
 fn next_marker(text: &str, from: usize) -> Option<(usize, usize)> {
@@ -544,6 +639,15 @@ impl Merge {
             return false;
         }
         std::fs::read_to_string(&self.full).map_or(true, |now| now != self.disk)
+    }
+
+    /// Starts over from the file as it is on disk now.
+    fn reload(&mut self) -> Result<(), String> {
+        let raw = read_text(&self.full)?;
+        let mut m = Self::from_text(&self.path, &raw);
+        m.full = std::mem::take(&mut self.full);
+        *self = m;
+        Ok(())
     }
 
     /// Save, asking first when the file changed on disk meanwhile.
@@ -869,14 +973,15 @@ fn card_btn(ui: &mut egui::Ui, p: &Palette, v: Pick, now: Pick) -> bool {
     pick_btn(ui, p, pick_label(v), pick_color(v), now == v).on_hover_text(tip).clicked()
 }
 
-/// A side's text in a framed block; lines flagged in `marks` (see `side_changes`) get a tint.
-fn code_block(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, chosen: bool, marks: &[bool]) {
+/// A side's text in a framed block; lines flagged in `marks` (see `side_changes`) get a tint and
+/// the changed `words` in them a stronger one.
+fn code_block(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, chosen: bool, marks: &[bool], words: &[Vec<std::ops::Range<usize>>]) {
     let fill = if chosen { edge.gamma_multiply(if p.dark { 0.18 } else { 0.10 }) } else { p.bg2 };
     let r = egui::Frame::new().fill(fill).stroke(Stroke::new(if chosen { 1.5 } else { 1.0 }, if chosen { edge } else { p.border })).corner_radius(4).inner_margin(egui::Margin { left: 12, right: 8, top: 6, bottom: 6 }).show(ui, |ui| {
         ui.set_width(ui.available_width());
         // Plain left-aligned text: in the justified layout of `ui.columns` egui drops the first
         // line's indentation and stretches the spaces of wrapped lines.
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| code_text(ui, p, text, edge, marks));
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| code_text(ui, p, text, edge, marks, words));
     });
     // The side's colour as a bar down the left edge.
     let rr = r.response.rect;
@@ -896,33 +1001,53 @@ fn blank_note(text: &str) -> Option<&'static str> {
 }
 
 /// The text of a `code_block`.
-fn code_text(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, marks: &[bool]) {
+fn code_text(ui: &mut egui::Ui, p: &Palette, text: &str, edge: Color32, marks: &[bool], words: &[Vec<std::ops::Range<usize>>]) {
     if let Some(note) = blank_note(text) {
         ui.label(RichText::new(note).size(12.5).italics().color(p.fg3));
         return;
     }
     // Only the last line end: blank lines at the end are part of the side.
     let t = text.strip_suffix('\n').unwrap_or(text);
-    if !marks.contains(&true) {
+    if !marks.contains(&true) && words.is_empty() {
         ui.add(egui::Label::new(RichText::new(t).monospace().size(12.5).color(p.fg)).wrap());
         return;
     }
     let plain = egui::TextFormat { font_id: egui::FontId::monospace(12.5), color: p.fg, ..Default::default() };
     let hl = egui::TextFormat { background: edge.gamma_multiply(if p.dark { 0.30 } else { 0.18 }), ..plain.clone() };
+    let strong = egui::TextFormat { background: edge.gamma_multiply(if p.dark { 0.60 } else { 0.38 }), ..plain.clone() };
     let mut job = egui::text::LayoutJob::default();
     for (k, line) in t.split('\n').enumerate() {
         if k > 0 {
             job.append("\n", 0.0, plain.clone());
         }
         let on = marks.get(k).copied().unwrap_or(false);
+        let f = if on { &hl } else { &plain };
+        let mut pos = 0;
+        for w in words.get(k).map_or(&[][..], |w| w) {
+            // Ranges in order, on character boundaries of this very line; anything else is skipped.
+            if let (Some(a), Some(b)) = (line.get(pos..w.start), line.get(w.clone())) {
+                job.append(a, 0.0, f.clone());
+                job.append(b, 0.0, strong.clone());
+                pos = w.end;
+            }
+        }
         // A changed blank line still shows its tint.
-        job.append(if on && line.is_empty() { " " } else { line }, 0.0, if on { hl.clone() } else { plain.clone() });
+        job.append(if on && line.is_empty() { " " } else { &line[pos..] }, 0.0, f.clone());
     }
     ui.add(egui::Label::new(job).wrap());
 }
 
-/// The confirmation for an `Ask`; returns the answer once given (true = go ahead).
-fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<bool> {
+/// The answer to an `Ask`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    Go,
+    Cancel,
+    /// Read the file from disk again (`Ask::Disk` only).
+    Reload,
+}
+
+/// The confirmation for an `Ask`; returns the answer once given.
+fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<Answer> {
     let mut answer = None;
     let (title, text, ok) = match a {
         Ask::All(pk) if pk != Pick::None => (
@@ -943,15 +1068,18 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<bool> {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let go = egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(kit::RED).stroke(Stroke::new(1.0, kit::RED)).corner_radius(5).min_size(egui::vec2(0.0, 30.0));
             if ui.add(go).clicked() {
-                answer = Some(true);
+                answer = Some(Answer::Go);
+            }
+            if a == Ask::Disk && kit::btn(ui, p, "refresh", crate::i18n::t("Tải lại")).on_hover_text(crate::i18n::t("Mở lại file như đang có trên đĩa và bỏ các lựa chọn ở đây")).clicked() {
+                answer = Some(Answer::Reload);
             }
             if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
-                answer = Some(false);
+                answer = Some(Answer::Cancel);
             }
         });
     });
     if r.should_close() && answer.is_none() {
-        answer = Some(false);
+        answer = Some(Answer::Cancel);
     }
     answer
 }
@@ -961,12 +1089,18 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     let mut out = None;
     if let Some(a) = m.ask {
         match ask_ui(ui.ctx(), p, m, a) {
-            Some(true) => {
+            Some(Answer::Go) => {
                 m.ask = None;
                 // Confirmed: no second question.
                 out = m.apply(a);
             }
-            Some(false) => m.ask = None,
+            Some(Answer::Cancel) => m.ask = None,
+            Some(Answer::Reload) => {
+                m.ask = None;
+                if let Err(e) = m.reload() {
+                    kit::toast(ui.ctx(), kit::Kind::Error, e);
+                }
+            }
             None => {}
         }
     }
@@ -1159,7 +1293,12 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
         egui::ScrollArea::vertical().id_salt("merge-result").auto_shrink(false).show(ui, |ui| {
             // At least as tall as the pane, so a short file's box does not end half way down.
             let room = egui::vec2(0.0, ui.available_height());
-            let out = egui::TextEdit::multiline(&mut m.result).id_salt("merge-result-edit").code_editor().margin(egui::Margin::symmetric(10, 8)).desired_width(f32::INFINITY).min_size(room).show(ui);
+            let mut colours = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+                let mut job = result_job(buf.as_str(), p, egui::TextStyle::Monospace.resolve(ui.style()));
+                job.wrap.max_width = wrap;
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            let out = egui::TextEdit::multiline(&mut m.result).id_salt("merge-result-edit").code_editor().layouter(&mut colours).margin(egui::Margin::symmetric(10, 8)).desired_width(f32::INFINITY).min_size(room).show(ui);
             if out.response.changed() {
                 m.manual = true;
             }
@@ -1222,18 +1361,19 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                             ui.label(RichText::new(ls.join("\n")).monospace().size(12.5).color(p.fg3));
                         }
                     };
-                    if lines.len() <= 7 || m.unfolded.contains(&k) {
+                    let (head, tail) = fold_ends(k == 0, k + 1 == m.segs.len());
+                    if lines.len() <= head + tail + 1 || m.unfolded.contains(&k) {
                         show(ui, &lines);
                     } else {
-                        show(ui, &lines[..3]);
-                        let more = RichText::new(crate::i18n::tf(format!("⋯ {} dòng giống nhau, bấm để hiện", lines.len() - 6))).size(11.5);
+                        show(ui, &lines[..head]);
+                        let more = RichText::new(crate::i18n::tf(format!("⋯ {} dòng giống nhau, bấm để hiện", lines.len() - head - tail))).size(11.5);
                         if ui.add(egui::Button::new(more.color(p.fg3)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             unfold = Some(k);
                         }
-                        show(ui, &lines[lines.len() - 3..]);
+                        show(ui, &lines[lines.len() - tail..]);
                     }
                 }
-                Seg::Conflict { ours, base, theirs, ours_name, theirs_name, pick, merged, changed } => {
+                Seg::Conflict { ours, base, theirs, ours_name, theirs_name, pick, merged, changed, words } => {
                     let i = n;
                     n += 1;
                     let here = i == cur;
@@ -1291,43 +1431,47 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                                 if marks.contains(&true) {
                                     r.on_hover_text(legend);
                                 }
-                                if kit::icon_btn(ui, p, "copy", crate::i18n::t("Copy phần này")).clicked() {
-                                    ui.ctx().copy_text(text.to_string());
-                                    kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã copy"));
-                                }
-                                let room = ui.available_width();
-                                let shown = kit::elide(ui, name, room, 12.0);
-                                let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg3));
-                                if shown != name {
-                                    r.on_hover_text(name);
-                                }
+                                // The copy button at the block's right end, the branch beside the title.
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if kit::icon_btn(ui, p, "copy", crate::i18n::t("Copy phần này")).clicked() {
+                                        ui.ctx().copy_text(text.to_string());
+                                        kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::t("Đã copy"));
+                                    }
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        let shown = kit::elide(ui, name, ui.available_width() - 4.0, 12.0);
+                                        let r = ui.label(RichText::new(&shown).size(12.0).color(p.fg3));
+                                        if shown != name {
+                                            r.on_hover_text(name);
+                                        }
+                                    });
+                                });
                             });
                         };
                         let ours_shown = if ours_name.is_empty() { "HEAD" } else { ours_name.as_str() };
                         if w >= 560.0 {
                             ui.columns(2, |cols| {
                                 side(&mut cols[0], crate::i18n::t("Của mình"), ours_shown, OURS, ours, &changed.0);
-                                code_block(&mut cols[0], p, ours, OURS, on(Pick::Ours), &changed.0);
+                                code_block(&mut cols[0], p, ours, OURS, on(Pick::Ours), &changed.0, &words.0);
                                 side(&mut cols[1], crate::i18n::t("Của họ"), theirs_name, THEIRS, theirs, &changed.1);
-                                code_block(&mut cols[1], p, theirs, THEIRS, on(Pick::Theirs), &changed.1);
+                                code_block(&mut cols[1], p, theirs, THEIRS, on(Pick::Theirs), &changed.1, &words.1);
                             });
                         } else {
                             // Narrow: one side above the other, so code is not squeezed into half the width.
                             side(ui, crate::i18n::t("Của mình"), ours_shown, OURS, ours, &changed.0);
-                            code_block(ui, p, ours, OURS, on(Pick::Ours), &changed.0);
+                            code_block(ui, p, ours, OURS, on(Pick::Ours), &changed.0, &words.0);
                             ui.add_space(4.0);
                             side(ui, crate::i18n::t("Của họ"), theirs_name, THEIRS, theirs, &changed.1);
-                            code_block(ui, p, theirs, THEIRS, on(Pick::Theirs), &changed.1);
+                            code_block(ui, p, theirs, THEIRS, on(Pick::Theirs), &changed.1, &words.1);
                         }
                         if let (Pick::Auto, Some(t)) = (*pick, merged) {
                             ui.add_space(4.0);
                             ui.label(RichText::new(crate::i18n::t("Kết quả tự gộp")).size(12.0).color(ink(p, AUTO)).family(crate::theme::semibold()));
-                            code_block(ui, p, t, AUTO, true, &[]);
+                            code_block(ui, p, t, AUTO, true, &[], &[]);
                         }
                         if let Some(b) = base {
                             ui.add_space(4.0);
                             // Its own id per conflict: the same title on every card would share open state.
-                            egui::CollapsingHeader::new(RichText::new(crate::i18n::t("Bản gốc (base)")).size(12.0).color(p.fg2)).id_salt(("merge-base", i)).show(ui, |ui| code_block(ui, p, b, p.fg3, false, &[]));
+                            egui::CollapsingHeader::new(RichText::new(crate::i18n::t("Bản gốc (base)")).size(12.0).color(p.fg2)).id_salt(("merge-base", i)).show(ui, |ui| code_block(ui, p, b, p.fg3, false, &[], &[]));
                         }
                     });
                     if here && scroll {
@@ -1749,6 +1893,61 @@ mod tests {
         // Parsed blocks carry the marks.
         let s = parse("<<<<<<< HEAD\nk\no\n=======\nk\nt\n>>>>>>> x\n");
         assert!(matches!(&s[0], Seg::Conflict { changed, .. } if *changed == (vec![false, true], vec![false, true])));
+    }
+
+    #[test]
+    fn marks_the_changed_words_inside_edited_lines() {
+        // Against the base: only what each side changed in that line.
+        let (o, t) = side_words("let total = price * qty;\n", Some("let total = price;\n"), "let sum = price;\nnew line here\n");
+        assert_eq!(o.len(), 1);
+        assert!(!o[0].is_empty());
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].iter().map(|r| &"let sum = price;"[r.clone()]).collect::<Vec<_>>(), vec!["sum"]);
+        assert!(t[1].is_empty(), "an added line has no words to mark");
+        // Nothing alike, or nothing changed: no marks.
+        assert!(changed_words("abc\n", "xyz\n").is_empty());
+        assert!(changed_words("same\n", "same\n").is_empty());
+        assert!(changed_words("", "").is_empty());
+    }
+
+    #[test]
+    fn a_second_base_marker_does_not_drop_the_base() {
+        let s = parse("<<<<<<< HEAD\no\n||||||| b\none\n||||||| x\ntwo\n=======\nt\n>>>>>>> f\n");
+        assert!(matches!(&s[0], Seg::Conflict { base: Some(b), .. } if b == "one\n||||||| x\ntwo\n"));
+    }
+
+    #[test]
+    fn result_lines_know_their_side() {
+        use Zone::*;
+        let t = "a\n=======\n<<<<<<< HEAD\no\n||||||| b\nb\n=======\nt\n>>>>>>> x\nz";
+        let z = zones(t);
+        assert_eq!(z.iter().map(|x| x.0).collect::<Vec<_>>(), vec![Plain, Plain, Marker, Ours, Marker, Base, Marker, Theirs, Marker, Plain]);
+        assert_eq!(z.iter().map(|x| x.1).collect::<String>(), t, "every character is laid out");
+        assert!(zones("").is_empty());
+    }
+
+    #[test]
+    fn unchanged_runs_keep_only_the_lines_next_to_a_conflict() {
+        assert_eq!(fold_ends(true, false), (0, 3));
+        assert_eq!(fold_ends(false, false), (3, 3));
+        assert_eq!(fold_ends(false, true), (3, 0));
+    }
+
+    #[test]
+    fn reload_starts_over_from_the_disk() {
+        let dir = std::env::temp_dir().join(format!("ds-merge-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("f.txt");
+        std::fs::write(&f, TWO).unwrap();
+        let mut m = Merge::from_text("f.txt", "old\n");
+        m.full = f.clone();
+        assert!(m.reload().is_ok());
+        assert_eq!((m.remaining(), m.dirty(), m.full == f), (2, false, true));
+        std::fs::remove_file(&f).unwrap();
+        // The file is gone: the work here stays.
+        assert!(m.reload().is_err());
+        assert_eq!(m.remaining(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
