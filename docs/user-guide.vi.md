@@ -342,7 +342,7 @@ Terminal thật trên Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**,
 - **Shift+Delete** gửi phím Delete như thường (trước đây nó thoát nano hoặc bắt đầu tổ hợp Ctrl+X của bash).
 - **Chia khung:** kéo thanh chia để đổi kích thước hai khung; **Alt+mũi tên** sang khung kia.
 - **Thanh cuộn** đánh dấu các lệnh lỗi và các chỗ khớp khi tìm. **Esc** đóng thanh tìm. **Shift+bấm** nối dài vùng chọn.
-- **Shift+Enter** xuống dòng mà không chạy lệnh (PowerShell và các AI agent).
+- **Shift+Enter** xuống dòng mà không chạy lệnh (các AI agent; PowerShell chỉ khi console của Windows hỗ trợ).
 - Tab chưa đổi tên hiện lệnh đang chạy hoặc thư mục.
 - Khi cửa sổ hẹp (ví dụ tab đã tách ra cửa sổ riêng): các nút tìm, xoá, đoạn lệnh, chia khung và bảng phím được gộp vào một menu "Thao tác khác", nút AI agent gộp thành một chip, và các hộp thoại vừa cửa sổ.
 

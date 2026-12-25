@@ -1145,8 +1145,9 @@ fn filter_snippets(list: &[Snippet], query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// What a snippet types at the prompt: one line with no line break anywhere, so nothing runs
-/// until the user presses Enter.
+/// What a snippet (or a dropped path, or a command typed in again) types at the prompt: one line
+/// with none of the line breaks paste_payload sends as Enter, so nothing runs until the user
+/// presses Enter.
 fn snippet_paste_text(text: &str) -> String {
     let one: String = text.chars().map(|c| if matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
     one.trim().to_string()
@@ -1371,9 +1372,9 @@ pub struct Terminal {
     closed: Vec<ClosedTab>,
     /// A saved SSH connection waiting for "Xoá" to be pressed again: its index.
     ssh_del_ask: Option<usize>,
-    /// The tab last scrolled into view in the strip and the strip's room then: another active tab
-    /// or another width scrolls again.
-    strip_seen: (u64, f32),
+    /// The tab last scrolled into view in the strip, its place and the strip's room then: another
+    /// active tab, another place (dragged, or tabs before it closed) or width scrolls again.
+    strip_seen: (u64, usize, f32),
     /// Tabs popped out into their own windows (drawn by popups, not in the tab strip).
     popped: Vec<PopTab>,
     /// A popped-out tab is being drawn: pane and find_bar work on it (see popup_body).
@@ -1775,7 +1776,7 @@ impl Terminal {
             close_ask: None,
             closed: vec![],
             ssh_del_ask: None,
-            strip_seen: (0, 0.0),
+            strip_seen: (0, 0, 0.0),
             popped: vec![],
             in_popup: false,
             pop_req: None,
@@ -2858,23 +2859,24 @@ impl Terminal {
                     let g = t.parser.lock().unwrap();
                     if g.screen().alternate_screen() { None } else { link_at_cell(g.screen(), r, c, &cwd, g.callbacks().wsl.as_deref()) }
                 };
-                if let Some(link) = link {
+                if let Some((parts, link)) = link {
                     let ctrl = ui.input(|i| i.modifiers.command);
-                    let y = area.top() + (r as f32 + 1.0) * rh - 1.5;
-                    let x0 = area.left() + link.0 as f32 * cw;
-                    let x1 = area.left() + link.1 as f32 * cw;
                     let col = if ctrl { p.accent } else { p.fg3 };
-                    ui.painter().hline(x0..=x1, y, egui::Stroke::new(1.0, col));
+                    for (row, c0, c1) in parts {
+                        let y = area.top() + (row as f32 + 1.0) * rh - 1.5;
+                        let x = |c: u16| area.left() + c as f32 * cw;
+                        ui.painter().hline(x(c0)..=x(c1), y, egui::Stroke::new(1.0, col));
+                    }
                     if ctrl {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    let tip = match &link.2 {
+                    let tip = match &link {
                         Link::Url(_) => crate::i18n::t("Ctrl+bấm để mở trong trình duyệt"),
                         Link::File(..) => crate::i18n::t("Ctrl+bấm để mở trong Code"),
                     };
                     let resp = resp.clone().on_hover_text_at_pointer(tip);
                     if ctrl && resp.clicked() {
-                        match link.2 {
+                        match link {
                             Link::Url(u) => { ctx.open_url(egui::OpenUrl::new_tab(u)); }
                             Link::File(pth, l, cc) => { ctx.data_mut(|d| d.insert_temp(egui::Id::NULL.with("open-in-code"), (pth, l, cc))); }
                         }
@@ -3104,6 +3106,8 @@ impl Terminal {
         let n_tabs = self.tabs.len();
         let all_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
         let n_closed = self.closed.len();
+        // This machine's console host reads whole key records (every tab has the same host).
+        let key_records = self.tabs.iter().chain(self.popped.iter().map(|q| &q.tab)).any(|t| t.parser.lock().unwrap().callbacks().win32_input);
         let mut new: Option<String> = None;
         let mut launch: Option<(&str, &str)> = None;
         let (mut ssh_open, mut ssh_edit) = (None::<(String, Vec<String>)>, None);
@@ -3132,8 +3136,9 @@ impl Terminal {
                 // too), so the new-tab buttons and the chips stay in view.
                 let room = (strip_w - self.strip_right_w - 72.0).max(98.0);
                 let act_id = self.tabs.get(self.active).map_or(0, |t| t.id);
-                let to_active = self.strip_seen != (act_id, room);
-                self.strip_seen = (act_id, room);
+                let seen = (act_id, self.active, room);
+                let to_active = self.strip_seen != seen;
+                self.strip_seen = seen;
                 let mut tab_x: Vec<(f32, f32)> = Vec::with_capacity(n_tabs);
                 // A tab being dragged: its index and the pointer.
                 let mut drag: Option<(usize, f32)> = None;
@@ -3511,8 +3516,8 @@ impl Terminal {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.embedded.is_none() && !compact {
                         // Shown on hover; a click keeps it open.
-                        let kb = chip_btn(ui, p, "keyboard", "").on_hover_ui(|ui| keys_ui(ui, p));
-                        egui::Popup::menu(&kb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| keys_ui(ui, p));
+                        let kb = chip_btn(ui, p, "keyboard", "").on_hover_ui(|ui| keys_ui(ui, p, key_records));
+                        egui::Popup::menu(&kb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| keys_ui(ui, p, key_records));
                     }
                     let cb = chip_btn_on(ui, p, "palette", crate::i18n::t("Màu Terminal"), self.colors_open);
                     let mut picked: Option<Colors> = None;
@@ -3630,7 +3635,7 @@ impl Terminal {
                             }
                             if self.embedded.is_none() {
                                 ui.separator();
-                                ui.menu_button(crate::i18n::t("Phím tắt"), |ui| keys_ui(ui, p));
+                                ui.menu_button(crate::i18n::t("Phím tắt"), |ui| keys_ui(ui, p, key_records));
                             }
                         });
                     }
@@ -4104,7 +4109,8 @@ impl Terminal {
         if files.is_empty() || t.done.load(Ordering::SeqCst) {
             return;
         }
-        let text = files.iter().map(|f| quote_path(f, t.profile.id)).collect::<Vec<_>>().join(" ");
+        // A file name may hold a line break of Unicode's (U+2028), which a paste sends as Enter.
+        let text = snippet_paste_text(&files.iter().map(|f| quote_path(f, t.profile.id)).collect::<Vec<_>>().join(" "));
         scroll_to_bottom(t);
         t.paste(&text);
         self.want_focus = true;
@@ -4960,34 +4966,68 @@ enum Link {
     File(PathBuf, usize, usize),
 }
 
+/// The place in brackets that starts at `open`: "(12)", "(12,5)" or a range "(12,5,12,9)", "(12-14)"
+/// as C#, MSBuild and tsc print it: (column after it, line, column or 0).
+fn paren_place(chars: &[char], open: usize) -> Option<(usize, usize, usize)> {
+    if chars.get(open) != Some(&'(') {
+        return None;
+    }
+    let len = chars[open + 1..].iter().take(40).position(|c| *c == ')')?;
+    let end = open + len + 2;
+    // "copy(1).txt" is a name, not a place.
+    if chars.get(end).is_some_and(|c| c.is_alphanumeric() || "_/\\([".contains(*c)) || (chars.get(end) == Some(&'.') && chars.get(end + 1).is_some_and(|c| c.is_alphanumeric())) {
+        return None;
+    }
+    let inner: String = chars[open + 1..end - 1].iter().collect();
+    let mut nums = vec![];
+    for part in inner.split(',') {
+        let mut ends = part.trim().split('-');
+        let first = ends.next().unwrap_or_default();
+        if !first.chars().all(|c| c.is_ascii_digit()) || !ends.all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        nums.push(first.parse::<usize>().ok()?);
+    }
+    (nums.len() <= 4).then(|| (end, nums[0], nums.get(1).copied().unwrap_or(0)))
+}
+
+/// The line in Python's `File "path", line 12`, read from the closing quote at `quote` on.
+fn quoted_line(chars: &[char], quote: usize) -> Option<usize> {
+    let rest: String = chars.get(quote..)?.iter().take(28).collect();
+    let digits: String = rest.strip_prefix("\", line ")?.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 /// The link under column `col` of `line`: (first column, end column, link). Paths are
 /// resolved against `cwd` and must exist. In a WSL session (`wsl` is the distro) an absolute
-/// path is a Linux one.
+/// path is a Linux one. The place after a path may be :12:5, (12,5) or, as Python prints it,
+/// `"path", line 12`.
 fn link_at(line: &str, col: usize, cwd: &Path, wsl: Option<&str>) -> Option<(usize, usize, Link)> {
     let chars: Vec<char> = line.chars().collect();
     if col >= chars.len() || chars[col].is_whitespace() {
         return None;
     }
     let stop = |c: char| c.is_whitespace() || "\"'<>()[]{}|`".contains(c);
-    let mut a = col;
+    // On the place after a path, "(12,5)": the link is the path before it.
+    let open = (col.saturating_sub(40)..=col).rev().find(|&i| chars[i] == '(');
+    let open = open.filter(|&i| i > 0 && !stop(chars[i - 1]) && paren_place(&chars, i).is_some_and(|x| col < x.0));
+    let mut a = open.map_or(col, |i| i - 1);
     while a > 0 && !stop(chars[a - 1]) {
         a -= 1;
     }
-    let mut b = col + 1;
+    let mut b = open.unwrap_or(col + 1);
     while b < chars.len() && !stop(chars[b]) {
         b += 1;
     }
+    let word_end = b;
     let mut word: String = chars[a..b].iter().collect();
     // Trailing punctuation is not part of the link.
     while word.ends_with(['.', ',', ';', '!', '?']) || (word.ends_with(':') && !word.ends_with(":/")) {
         word.pop();
         b -= 1;
     }
-    if col >= b {
-        return None;
-    }
     if word.starts_with("http://") || word.starts_with("https://") {
-        return Some((a, b, Link::Url(word)));
+        return (col < b).then_some((a, b, Link::Url(word)));
     }
     // path, path:line, path:line:col, path(line,col)
     let mut parts: Vec<&str> = word.rsplitn(3, ':').collect();
@@ -4995,6 +5035,18 @@ fn link_at(line: &str, col: usize, cwd: &Path, wsl: Option<&str>) -> Option<(usi
     let mut nums = vec![];
     while parts.len() > 1 && parts.last().is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit())) {
         nums.insert(0, parts.pop().unwrap().parse::<usize>().unwrap_or(0));
+    }
+    // The place after the word, when the word has none and runs right up to it.
+    if nums.is_empty() && b == word_end {
+        if let Some((end, line, column)) = paren_place(&chars, b) {
+            nums = vec![line, column];
+            b = end;
+        } else if let Some(line) = quoted_line(&chars, b) {
+            nums = vec![line];
+        }
+    }
+    if col >= b {
+        return None;
     }
     let path_text = parts.join(":");
     if path_text.len() < 2 || !(path_text.contains(['/', '\\', '.'])) {
@@ -5030,7 +5082,7 @@ fn rerun(ctx: &egui::Context, t: &mut Session, cmd: &str, trusted: bool) {
         t.paste(cmd);
         t.send(b"\r");
     } else {
-        t.paste(&cmd.replace(['\r', '\n'], " "));
+        t.paste(&snippet_paste_text(cmd));
         crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã gõ lại lệnh — nhấn Enter để chạy"));
     }
 }
@@ -5169,6 +5221,11 @@ fn tab_title_room(width: f32, n: usize) -> f32 {
     if per.is_nan() { 200.0 } else { per.clamp(36.0, 200.0) }
 }
 
+/// What Shift+Enter does where the console host reads key records, and where no tab has shown that
+/// it does: there it runs the command in PowerShell (see enter_for_host).
+const NEW_LINE: &str = "Xuống dòng, không chạy (PowerShell, AI)";
+const NEW_LINE_AI: &str = "Xuống dòng, không chạy (AI; PowerShell chỉ khi Windows hỗ trợ)";
+
 /// The keys and mouse presses the shortcut list shows, and what each does.
 const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+T", "Tab mới"),
@@ -5181,7 +5238,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+P", "Đoạn lệnh đã lưu"),
     ("Ctrl+Shift+↑ · ↓", "Lệnh trước · lệnh sau"),
     ("Ctrl+Shift+A", "Chọn tất cả"),
-    ("Shift+Enter", "Xuống dòng, không chạy (PowerShell, AI)"),
+    ("Shift+Enter", NEW_LINE),
     ("Ctrl+= · Ctrl+- · Ctrl+0", "Chữ to hơn · nhỏ hơn · mặc định"),
 ];
 const MOUSE_KEYS: &[(&str, &str)] = &[
@@ -5193,7 +5250,8 @@ const MOUSE_KEYS: &[(&str, &str)] = &[
 ];
 
 /// The shortcut list of the tab strip's keyboard chip: keys on the left, what they do beside them.
-fn keys_ui(ui: &mut egui::Ui, p: &Palette) {
+/// `key_records`: the console host reads them, so Shift+Enter works in PowerShell too.
+fn keys_ui(ui: &mut egui::Ui, p: &Palette, key_records: bool) {
     ui.set_max_width(460.0);
     for (k, (title, rows)) in [("Phím tắt", KEYS), ("Chuột", MOUSE_KEYS)].into_iter().enumerate() {
         if k > 0 {
@@ -5201,7 +5259,8 @@ fn keys_ui(ui: &mut egui::Ui, p: &Palette) {
         }
         ui.label(RichText::new(crate::i18n::t(title)).size(11.5).family(crate::theme::semibold()).color(p.fg2));
         egui::Grid::new(("term-keys", k)).num_columns(2).min_col_width(168.0).min_row_height(20.0).spacing([14.0, 2.0]).show(ui, |ui| {
-            for (key, what) in rows {
+            for &(key, what) in rows {
+                let what = if what == NEW_LINE && !key_records { NEW_LINE_AI } else { what };
                 ui.label(RichText::new(crate::i18n::t(key)).size(12.5).family(crate::theme::semibold()).color(p.fg));
                 ui.label(RichText::new(crate::i18n::t(what)).size(12.5).color(p.fg));
                 ui.end_row();
@@ -5500,17 +5559,50 @@ fn row_cells(s: &vt100::Screen, r: u16) -> (String, Vec<u16>) {
     (text, at)
 }
 
-/// The link under cell (`r`, `c`) of the visible screen: (first column, end column, link), in
-/// cells.
-fn link_at_cell(s: &vt100::Screen, r: u16, c: u16, cwd: &Path, wsl: Option<&str>) -> Option<(u16, u16, Link)> {
-    let (text, at) = row_cells(s, r);
-    let i = match at[..at.len() - 1].binary_search(&c) {
-        Ok(i) => i,
-        // The second half of a wide glyph.
-        Err(i) => i.checked_sub(1)?,
-    };
+/// How many rows above and below the pointer a wrapped line is followed for a link.
+const LINK_ROWS: u16 = 40;
+
+/// The wrapped line that visible row `r` is part of, as text with the cell of each char, and
+/// whether it goes on below the last row read (out of view, or longer than LINK_ROWS).
+fn wrapped_cells(s: &vt100::Screen, r: u16) -> (String, Vec<(u16, u16)>, bool) {
+    let rows = s.size().0.get();
+    let (mut a, mut b) = (r, r);
+    while a > 0 && r - a < LINK_ROWS && s.row_wrapped(a - 1) {
+        a -= 1;
+    }
+    while b + 1 < rows && b - r < LINK_ROWS && s.row_wrapped(b) {
+        b += 1;
+    }
+    let (mut text, mut at) = (String::new(), vec![]);
+    for row in a..=b {
+        let (t, mut cells) = row_cells(s, row);
+        cells.pop();
+        text.push_str(&t);
+        at.extend(cells.into_iter().map(|c| (row, c)));
+    }
+    (text, at, s.row_wrapped(b))
+}
+
+/// The link under cell (`r`, `c`) of the visible screen, also one that wrapped over several rows:
+/// its part on each row as (row, first column, end column), in cells, and the link.
+fn link_at_cell(s: &vt100::Screen, r: u16, c: u16, cwd: &Path, wsl: Option<&str>) -> Option<(Vec<(u16, u16, u16)>, Link)> {
+    let (text, at, more) = wrapped_cells(s, r);
+    // The char at the cell, or the wide glyph whose second half it is.
+    let i = at.partition_point(|x| *x <= (r, c)).checked_sub(1)?;
     let (a, b, link) = link_at(&text, i, cwd, wsl)?;
-    Some((at[a], at[b], link))
+    // It goes on where it cannot be read: no link rather than a wrong one.
+    if more && !text.chars().skip(b).any(char::is_whitespace) {
+        return None;
+    }
+    let mut parts: Vec<(u16, u16, u16)> = vec![];
+    for &(row, col) in &at[a..b] {
+        let end = col + if s.cell(row, col).is_some_and(vt100::Cell::is_wide) { 2 } else { 1 };
+        match parts.last_mut().filter(|x| x.0 == row) {
+            Some(x) => x.2 = end,
+            None => parts.push((row, col, end)),
+        }
+    }
+    Some((parts, link))
 }
 
 /// What a click on a command block asks for.
@@ -6474,6 +6566,71 @@ mod tests {
         vt100::Parser::new_with_callbacks(nz(10), nz(60), 100, Cb { nonce: "k".into(), ..Default::default() })
     }
 
+    /// The link's part on row `r` itself: (first column, end column, link).
+    fn link_at_cell(s: &vt100::Screen, r: u16, c: u16, cwd: &Path, wsl: Option<&str>) -> Option<(u16, u16, Link)> {
+        let (parts, link) = super::link_at_cell(s, r, c, cwd, wsl)?;
+        let part = parts.into_iter().find(|x| x.0 == r).unwrap();
+        Some((part.1, part.2, link))
+    }
+
+    #[test]
+    fn links_keep_the_place_after_the_path() {
+        let dir = std::env::temp_dir().join("ds-term-link-place-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Foo.cs"), "x").unwrap();
+        let file = |line: &str, col: usize| match link_at(line, col, &dir, None) {
+            Some((a, b, Link::File(_, l, c))) => Some((a, b, l, c)),
+            None => None,
+            other => panic!("{other:?}"),
+        };
+        // C#, MSBuild, tsc: on the path, on the brackets and on the numbers.
+        for col in [0, 5, 6, 8, 10, 11] {
+            assert_eq!(file("Foo.cs(12,5): error CS1002", col), Some((0, 12, 12, 5)), "{col}");
+        }
+        assert_eq!(file("Foo.cs(12,5): error CS1002", 12), None);
+        assert_eq!(file("in Foo.cs(12).", 4), Some((3, 13, 12, 0)));
+        assert_eq!(file("Foo.cs(12, 5)", 11), Some((0, 13, 12, 5)));
+        assert_eq!(file("Foo.cs(12,5,14,9)", 1), Some((0, 17, 12, 5)));
+        assert_eq!(file("Foo.cs(12-14)", 1), Some((0, 13, 12, 0)));
+        assert_eq!(file("(Foo.cs:7)", 2), Some((1, 9, 7, 0)));
+        // Python: the line stands after the quotes.
+        assert_eq!(file("  File \"Foo.cs\", line 12, in run", 9), Some((8, 14, 12, 0)));
+        // Not a place: the file alone, as before.
+        for line in ["Foo.cs(a,b)", "Foo.cs()", "Foo.cs(+1)", "Foo.cs(12", "Foo.cs(1).txt", "Foo.cs(99999999999999999999999)", "Foo.cs(-)"] {
+            assert_eq!(file(line, 1), Some((0, 6, 0, 0)), "{line}");
+        }
+        // A web address never takes the brackets after it.
+        assert_eq!(link_at("https://a.vn/x(12)", 3, &dir, None), Some((0, 14, Link::Url("https://a.vn/x".into()))));
+        assert_eq!(link_at("https://a.vn/x(12)", 15, &dir, None), None);
+    }
+
+    #[test]
+    fn wrapped_links_are_whole() {
+        let dir = std::env::temp_dir();
+        let url = format!("https://example.com/{}", "a".repeat(110));
+        let mut p = parser();
+        // 4 + 130 chars on rows of 60: three rows.
+        p.process(format!("see {url} end\r\nnext").as_bytes());
+        for (r, c) in [(0, 4), (0, 59), (1, 0), (1, 30), (2, 13)] {
+            assert_eq!(super::link_at_cell(p.screen(), r, c, &dir, None), Some((vec![(0, 4, 60), (1, 0, 60), (2, 0, 14)], Link::Url(url.clone()))), "{r} {c}");
+        }
+        assert!(super::link_at_cell(p.screen(), 2, 14, &dir, None).is_none());
+        assert!(super::link_at_cell(p.screen(), 3, 0, &dir, None).is_none());
+        // Its end is below the view: no link instead of half of one.
+        p.process(b"\r\n\n\n\n\n\n\n\n\n\n\n\n");
+        p.screen_mut().set_scrollback(usize::MAX);
+        assert!(super::link_at_cell(p.screen(), 0, 4, &dir, None).is_some());
+        let mut p = parser();
+        p.process(format!("{}{url}{}", "\r\n".repeat(9), "\r\n".repeat(9)).as_bytes());
+        p.screen_mut().set_scrollback(usize::MAX);
+        assert!(p.screen().row_wrapped(9));
+        assert!(super::link_at_cell(p.screen(), 9, 4, &dir, None).is_none());
+        // Wide glyphs on both sides of the wrap.
+        let mut p = parser();
+        p.process(format!("https://a.vn/{}日本 x", "b".repeat(45)).as_bytes());
+        assert_eq!(super::link_at_cell(p.screen(), 1, 1, &dir, None), Some((vec![(0, 0, 60), (1, 0, 2)], Link::Url(format!("https://a.vn/{}日本", "b".repeat(45))))));
+    }
+
     #[test]
     fn links_in_text() {
         let dir = std::env::temp_dir().join("ds-term-link-test");
@@ -7293,6 +7450,8 @@ mod tests {
         assert!(!inner.contains(&0x1b));
         // Hidden control characters never act as keys, bracketed or not; tabs stay.
         assert_eq!(paste_payload("a\u{3}b\u{8}\tc\u{1b}[A\u{9b}d", false), b"ab\tc[Ad".to_vec());
+        // What must not run by itself has no break left that a paste would send as Enter.
+        assert!(!paste_payload(&snippet_paste_text("a\r\nb\u{85}c\u{2028}d\u{2029}"), false).contains(&b'\r'));
         assert_eq!(paste_payload("Đà\u{2028}Nẵng", false), "Đà\rNẵng".as_bytes().to_vec());
     }
 

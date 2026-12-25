@@ -342,7 +342,7 @@ Real terminals on Windows ConPTY: **cmd**, **PowerShell**, **PowerShell 7**, **G
 - **Shift+Delete** sends Delete as usual (it used to quit nano or start a bash Ctrl+X chord).
 - **Split:** drag the divider to resize the two panes; **Alt+arrow** moves to the other pane.
 - The **scrollbar** marks failed commands and search matches. **Esc** closes the find bar. **Shift+click** extends a selection.
-- **Shift+Enter** starts a new line without running the command (PowerShell and the AI agents).
+- **Shift+Enter** starts a new line without running the command (the AI agents; PowerShell only where the Windows console supports it).
 - A tab you have not renamed shows the running command or the folder.
 - In a narrow window (such as a popped-out tab): find, clear, saved commands, split and the key help fold into one **More actions** menu, the AI agent buttons fold into one chip, and dialogs fit the window.
 
