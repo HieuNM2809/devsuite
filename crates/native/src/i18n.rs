@@ -8835,6 +8835,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Lọc file: *.rs, src/, !test", "Filter files: *.rs, src/, !test"),
             ("Chỉ hiện và thay trong các file khớp. Cách nhau bằng dấu phẩy; ! ở đầu để loại ra.", "Only show and replace in matching files. Separate with commas; start with ! to exclude."),
             ("Không có thay đổi để commit", "No changes to commit"),
+            ("Danh sách stash đã thay đổi: {reference} không còn là stash đã chọn. Chưa chạy gì; hãy chọn lại.", "The stash list has changed: {reference} is no longer the stash you chose. Nothing was run; please choose again."),
+            ("Branch, tag và stash", "Branches, tags and stashes"),
+            ("Tìm trong cả nội dung message", "Search whole commit messages"),
+            ("Danh sách file", "File list"),
+            ("Bỏ stage {marked} file", "Unstage {marked} files"),
+            ("Stage {marked} file", "Stage {marked} files"),
+            ("Nhấp đúp vào file để stage hoặc bỏ stage. Ctrl+nhấp hoặc Shift+nhấp để chọn nhiều file.", "Double-click a file to stage or unstage it. Ctrl+click or Shift+click to select several files."),
+            ("Các file đã chọn đều chưa được track: không có thay đổi để huỷ.", "The selected files are all untracked: there are no changes to discard."),
+            ("Huỷ thay đổi chưa stage trong {} file đã chọn? File chưa track được giữ. Không thể hoàn tác.", "Discard unstaged changes in {} selected files? Untracked files are kept. This cannot be undone."),
+            ("Commit tất cả", "Commit all"),
+            ("Stage mọi thay đổi, kể cả file mới, rồi commit (Ctrl+Enter)", "Stage every change, including new files, then commit (Ctrl+Enter)"),
+            ("Dòng cuối cũ không có ký tự xuống dòng nên không thể tách riêng các dòng này: hãy chọn cả các dòng + ngay sau nó.", "The old last line has no newline at its end, so these lines cannot be separated: also select the + lines right after it."),
         ])
     })
 }
