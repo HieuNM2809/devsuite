@@ -453,11 +453,16 @@ pub fn flatten_white(img: &DynamicImage) -> image::RgbImage {
     out
 }
 
+/// The size of a w×h image inside an s×s square, its ratio kept.
+fn square_dims(w: u32, h: u32, s: u32) -> (u32, u32) {
+    let (nw, nh) = if w >= h { resize_dims(w, h, Resize::Width(s)) } else { resize_dims(w, h, Resize::Height(s)) };
+    (nw.min(s), nh.min(s))
+}
+
 /// The image scaled to fit an s×s square (keeping its ratio) and centred on a transparent canvas.
 pub fn square_fit(img: &DynamicImage, s: u32) -> RgbaImage {
     let (w, h) = img.dimensions();
-    let (nw, nh) = if w >= h { resize_dims(w, h, Resize::Width(s)) } else { resize_dims(w, h, Resize::Height(s)) };
-    let (nw, nh) = (nw.min(s), nh.min(s));
+    let (nw, nh) = square_dims(w, h, s);
     let scaled = resize_img(img, nw, nh, FilterType::Lanczos3).to_rgba8();
     let mut canvas = RgbaImage::new(s, s);
     image::imageops::overlay(&mut canvas, &scaled, ((s - nw) / 2) as i64, ((s - nh) / 2) as i64);
@@ -471,6 +476,9 @@ pub fn encode_ico(img: &DynamicImage, sizes: &[u32]) -> Result<Vec<u8>, String> 
     }
     let mut frames = Vec::new();
     for s in sizes {
+        if let Some(e) = too_big_to_resize(img.dimensions(), square_dims(img.width(), img.height(), s)) {
+            return Err(e);
+        }
         let sq = square_fit(img, s);
         frames.push(image::codecs::ico::IcoFrame::as_png(sq.as_raw(), s, s, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())?);
     }
@@ -485,17 +493,84 @@ pub fn too_big_to_make(w: u32, h: u32) -> Option<String> {
     (w as u64 * h as u64 > DECODE_MEM / 4).then(|| tf(format!("Ảnh {} × {} px quá lớn để tạo: cần hơn {} bộ nhớ", w, h, human_size(DECODE_MEM))))
 }
 
-/// Encodes the image. `quality` is JPEG's 1..=100; `ico` the ICO sizes.
-pub fn encode(img: &DynamicImage, fmt: OutFmt, quality: u8, ico: &[u32]) -> Result<Vec<u8>, String> {
+/// The most memory the resampler's working copy may take.
+const RESIZE_MEM: u64 = 2 << 30;
+
+/// Why an image of `from` pixels is not resized to `to`, if it is not: `image` first makes a copy of
+/// the old width by the new height at 16 bytes a pixel, which for a wide picture is gigabytes even
+/// when both ends fit.
+pub fn too_big_to_resize(from: (u32, u32), to: (u32, u32)) -> Option<String> {
+    (from != to && from.0 as u64 * to.1 as u64 > RESIZE_MEM / 16)
+        .then(|| tf(format!("Đổi kích thước {} × {} px thành {} × {} px cần hơn {} bộ nhớ: hãy chọn chiều cao nhỏ hơn hoặc cắt bớt chiều rộng trước", from.0, from.1, to.0, to.1, human_size(RESIZE_MEM))))
+}
+
+/// The colour profile `icc` when a file of `fmt` made from an image of `color` can carry it: PNG,
+/// JPEG and WebP hold one, and it must describe the pixels written (not the CMYK a JPEG was stored
+/// in, nor grey for a picture written as RGB).
+pub fn icc_for(icc: Option<&[u8]>, color: image::ColorType, fmt: OutFmt) -> Option<&[u8]> {
+    /// What JPEG's 255 chunks hold.
+    const JPEG_MAX: usize = 255 * (65533 - 14);
+    let icc = icc.filter(|b| b.get(36..40) == Some(b"acsp".as_slice()))?;
+    let rgb = match fmt {
+        OutFmt::Png => color.has_color(),
+        // Always written as RGB / RGBA.
+        OutFmt::Jpeg if icc.len() > JPEG_MAX => return None,
+        OutFmt::Jpeg | OutFmt::WebP => true,
+        OutFmt::Bmp | OutFmt::Gif | OutFmt::Ico => return None,
+    };
+    let want: &[u8] = if rgb { b"RGB " } else { b"GRAY" };
+    (icc.get(16..20) == Some(want)).then_some(icc)
+}
+
+/// Whether `icc` calls itself sRGB: viewers take a file without a profile as sRGB, so nothing is
+/// lost with it.
+fn icc_is_srgb(icc: &[u8]) -> bool {
+    let u32_at = |i: usize| icc.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let n = u32_at(128).unwrap_or(0).min(100);
+    let desc = (0..n).map(|i| 132 + i * 12).find(|&at| icc.get(at..at + 4) == Some(b"desc".as_slice())).and_then(|at| {
+        let from = u32_at(at + 4)?;
+        icc.get(from..from.checked_add(u32_at(at + 8)?)?)
+    });
+    // ASCII (version 2) or UTF-16 (version 4): without the zero bytes both read the same.
+    let name: String = desc.unwrap_or_default().iter().filter(|b| **b != 0).map(|b| b.to_ascii_lowercase() as char).collect();
+    name.contains("srgb") && !name.contains("linear")
+}
+
+/// Whether saving as `fmt` drops a colour profile that matters (the colours will look different).
+pub fn icc_lost(icc: Option<&[u8]>, color: image::ColorType, fmt: OutFmt) -> bool {
+    icc.is_some_and(|b| !icc_is_srgb(b)) && icc_for(icc, color, fmt).is_none()
+}
+
+/// Encodes the image. `quality` is JPEG's 1..=100; `ico` the ICO sizes; `icc` the colour profile of
+/// its pixels, kept in the file when the format can hold it (see [`icc_for`]).
+pub fn encode(img: &DynamicImage, fmt: OutFmt, quality: u8, ico: &[u32], icc: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder as _;
     let mut out = Cursor::new(Vec::new());
     let e = |e: image::ImageError| e.to_string();
+    let icc = icc_for(icc, img.color(), fmt).map(<[u8]>::to_vec);
+    // These three take a profile: the error is for encoders that do not.
     match fmt {
-        OutFmt::Png => img.write_to(&mut out, ImageFormat::Png).map_err(e)?,
+        OutFmt::Png => {
+            let mut enc = image::codecs::png::PngEncoder::new(&mut out);
+            if let Some(b) = icc {
+                enc.set_icc_profile(b).map_err(|e| e.to_string())?;
+            }
+            img.write_with_encoder(enc).map_err(e)?
+        }
         OutFmt::Jpeg => {
-            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
+            if let Some(b) = icc {
+                enc.set_icc_profile(b).map_err(|e| e.to_string())?;
+            }
             DynamicImage::ImageRgb8(flatten_white(img)).write_with_encoder(enc).map_err(e)?
         }
-        OutFmt::WebP => DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut out, ImageFormat::WebP).map_err(e)?,
+        OutFmt::WebP => {
+            let mut enc = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+            if let Some(b) = icc {
+                enc.set_icc_profile(b).map_err(|e| e.to_string())?;
+            }
+            DynamicImage::ImageRgba8(img.to_rgba8()).write_with_encoder(enc).map_err(e)?
+        }
         OutFmt::Bmp => DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut out, ImageFormat::Bmp).map_err(e)?,
         OutFmt::Gif => DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut out, ImageFormat::Gif).map_err(e)?,
         OutFmt::Ico => return encode_ico(img, ico),
@@ -541,13 +616,16 @@ pub fn webmanifest(name: &str) -> String {
 
 /// A favicon pack: favicon.ico (16, 32, 48), PNGs for browsers, iOS (opaque, on white) and
 /// Android, and site.webmanifest. Returns (file name, bytes).
-pub fn favicon_files(img: &DynamicImage, name: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub fn favicon_files(img: &DynamicImage, name: &str, icc: Option<&[u8]>) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut out = vec![("favicon.ico".to_string(), encode_ico(img, &[16, 32, 48])?)];
     for (file, s) in FAVICON_PNGS {
+        if let Some(e) = too_big_to_resize(img.dimensions(), square_dims(img.width(), img.height(), s)) {
+            return Err(e);
+        }
         let sq = DynamicImage::ImageRgba8(square_fit(img, s));
         // iOS fills transparency with black: the touch icon goes on white.
         let sq = if file.starts_with("apple") { DynamicImage::ImageRgb8(flatten_white(&sq)) } else { sq };
-        out.push((file.to_string(), encode(&sq, OutFmt::Png, 90, &[])?));
+        out.push((file.to_string(), encode(&sq, OutFmt::Png, 90, &[], icc)?));
     }
     out.push(("site.webmanifest".to_string(), webmanifest(name).into_bytes()));
     Ok(out)
@@ -555,8 +633,8 @@ pub fn favicon_files(img: &DynamicImage, name: &str) -> Result<Vec<(String, Vec<
 
 /// Writes a favicon pack into `dir` (existing files of the same names are replaced: the caller
 /// asks first). Returns the number of files and bytes written.
-fn write_favicons(img: &DynamicImage, name: &str, dir: &Path) -> Result<(usize, u64), String> {
-    let files = favicon_files(img, name)?;
+fn write_favicons(img: &DynamicImage, name: &str, dir: &Path, icc: Option<&[u8]>) -> Result<(usize, u64), String> {
+    let files = favicon_files(img, name, icc)?;
     let mut bytes = 0;
     for (f, b) in &files {
         write_bytes_atomic(&dir.join(f), b).map_err(|e| format!("{f}: {e}"))?;
@@ -677,22 +755,24 @@ pub(crate) fn decode_picture(bytes: &[u8], name: &str) -> Result<DynamicImage, S
     decode_image(bytes)
 }
 
-/// The SVG source of `bytes`: SVGZ (gzip) is unpacked so the SVG tab shows text, not binary.
-fn svg_source(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        if let Ok(d) = usvg::decompress_svgz(bytes) {
-            return String::from_utf8_lossy(&d).into_owned();
-        }
+/// The most an SVGZ may unpack to: a few MB of it can hold gigabytes, and running out of memory
+/// ends the whole app.
+const SVGZ_MAX: usize = 64 << 20;
+
+/// The SVG text in `bytes`: an SVGZ (gzip) is unpacked, up to `max` bytes.
+fn svg_xml(bytes: &[u8], max: usize) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    crate::tb_encode::gunzip(bytes, max).map(std::borrow::Cow::Owned).map_err(|e| tf(format!("SVG không hợp lệ: {e}")))
 }
 
 /// The bytes a data URI of the original file holds: an SVGZ is unpacked, as browsers do not
 /// gunzip a data URI (its gzip bytes labelled image/svg+xml show nothing).
 fn uri_bytes<'a>(bytes: &'a [u8], mime: &str) -> std::borrow::Cow<'a, [u8]> {
     if mime == "image/svg+xml" && bytes.starts_with(&[0x1f, 0x8b]) {
-        if let Ok(d) = usvg::decompress_svgz(bytes) {
-            return std::borrow::Cow::Owned(d);
+        if let Ok(d) = svg_xml(bytes, SVGZ_MAX) {
+            return d;
         }
     }
     std::borrow::Cow::Borrowed(bytes)
@@ -731,7 +811,15 @@ fn fontdb() -> Arc<usvg::fontdb::Database> {
 /// Rasterises an SVG at w×h (0 for its own size) on an optional background. Returns the image and
 /// the SVG's own size.
 pub fn rasterise_svg(data: &[u8], w: u32, h: u32, bg: Option<[u8; 4]>) -> Result<(DynamicImage, (f32, f32)), String> {
+    let xml = svg_xml(data, SVGZ_MAX)?;
+    let data: &[u8] = &xml;
     let mut opt = usvg::Options::default();
+    // A picture inside the SVG can be an SVGZ too.
+    let load = usvg::ImageHrefResolver::default_data_resolver();
+    opt.image_href_resolver.resolve_data = Box::new(move |mime: &str, data: Arc<Vec<u8>>, o: &usvg::Options| {
+        let data = if data.starts_with(&[0x1f, 0x8b]) { Arc::new(svg_xml(&data, SVGZ_MAX).ok()?.into_owned()) } else { data };
+        load(mime, data, o)
+    });
     if data.windows(5).any(|x| x == b"<text") {
         opt.fontdb = fontdb();
     }
@@ -1056,23 +1144,29 @@ struct Batch {
     cancel: Arc<AtomicBool>,
     /// The file being converted.
     current: Arc<Mutex<String>>,
-    /// (files written, bytes written, folder, errors) at the end.
-    rx: mpsc::Receiver<(usize, u64, PathBuf, Vec<String>)>,
+    /// (files written, bytes written, folder, errors, files that lost their colour profile) at the
+    /// end.
+    rx: mpsc::Receiver<(usize, u64, PathBuf, Vec<String>, usize)>,
 }
 
-/// Converts one file: decode, fit inside `max`, encode, write to a free name in `dir`.
-fn convert_one(src: &Path, dir: &Path, fmt: OutFmt, quality: u8, ico: &[u32], max: u32) -> Result<u64, String> {
+/// Converts one file: decode, fit inside `max`, encode, write to a free name in `dir`. Returns the
+/// bytes written and whether a colour profile that matters was lost.
+fn convert_one(src: &Path, dir: &Path, fmt: OutFmt, quality: u8, ico: &[u32], max: u32) -> Result<(u64, bool), String> {
     let bytes = read_image_file(src)?;
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let img = decode_bytes(bytes, name, None)?.img;
+    let o = decode_bytes(bytes, name, None)?;
+    let (img, icc) = (o.img, o.info.icc);
     let (w, h) = img.dimensions();
     let (nw, nh) = fit_within(w, h, max);
+    if let Some(e) = too_big_to_resize((w, h), (nw, nh)) {
+        return Err(e);
+    }
     let img = if (nw, nh) != (w, h) { resize_img(&img, nw, nh, FilterType::Lanczos3) } else { img };
-    let out = encode(&img, fmt, quality, ico)?;
+    let out = encode(&img, fmt, quality, ico, bytes_of(&icc))?;
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "image".into());
     let path = unique_out(dir, &stem, fmt.ext(), |p| p.exists());
     write_bytes_atomic(&path, &out)?;
-    Ok(out.len() as u64)
+    Ok((out.len() as u64, icc_lost(bytes_of(&icc), img.color(), fmt)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1094,8 +1188,13 @@ struct Info {
     gif: bool,
     /// EXIF fields worth showing (label, value).
     meta: Vec<(&'static str, String)>,
-    /// The embedded colour profile's size in bytes.
-    icc: Option<usize>,
+    /// The embedded colour profile: the pixels are in its colours, so it goes with them into the
+    /// saved file.
+    icc: Option<Arc<Vec<u8>>>,
+}
+
+fn bytes_of(icc: &Option<Arc<Vec<u8>>>) -> Option<&[u8]> {
+    icc.as_ref().map(|b| b.as_slice())
 }
 
 struct Opened {
@@ -1151,8 +1250,9 @@ fn from_color_image(c: &egui::ColorImage) -> DynamicImage {
 fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<Opened, String> {
     let size = bytes.len() as u64;
     if looks_like_svg(&bytes, &name) {
-        let (img, nat) = rasterise_svg(&bytes, 0, 0, None)?;
-        let text = svg_source(&bytes);
+        let xml = svg_xml(&bytes, SVGZ_MAX)?;
+        let (img, nat) = rasterise_svg(&xml, 0, 0, None)?;
+        let text = String::from_utf8_lossy(&xml).into_owned();
         let (w, h) = img.dimensions();
         let info = Info { name, path, format: "SVG".into(), mime: "image/svg+xml".into(), file_size: Some(size), color: "RGBA 8-bit".into(), orientation: None, orig: (w, h), gif: false, meta: Vec::new(), icc: None };
         let color = display_image(&img);
@@ -1168,7 +1268,7 @@ fn decode_bytes(bytes: Vec<u8>, name: String, path: Option<PathBuf>) -> Result<O
         return Err(e);
     }
     let meta = dec.exif_metadata().ok().flatten().map(|c| parse_exif(&c)).unwrap_or_default().into_iter().map(|(k, v)| (k, plain_date(v))).collect();
-    let icc = dec.icc_profile().ok().flatten().map(|v| v.len());
+    let icc = dec.icc_profile().ok().flatten().filter(|v| !v.is_empty()).map(Arc::new);
     let orientation = dec.orientation().ok().filter(|o| *o != Orientation::NoTransforms);
     let ct = dec.color_type();
     let img = DynamicImage::from_decoder(dec).map_err(decode_error)?;
@@ -1605,7 +1705,15 @@ fn num(ui: &mut egui::Ui, label: &str, v: &mut u32, range: std::ops::RangeInclus
     ui.add_sized([w, CTRL_H], egui::DragValue::new(v).range(range).speed(1.0)).changed()
 }
 
+const ICC_LOST: &str = "Hồ sơ màu (ICC) của ảnh không giữ được ở định dạng này: màu có thể khác ảnh gốc.";
+const ICC_FORMATS: &str = "BMP, GIF và ICO không giữ hồ sơ màu (ICC): ảnh Display P3 hoặc Adobe RGB sẽ lệch màu.";
+
 impl State {
+    /// Whether the open image saved as `fmt` loses a colour profile that matters.
+    fn loses_icc(&self, fmt: OutFmt) -> bool {
+        self.doc.as_ref().is_some_and(|d| icc_lost(bytes_of(&d.info.icc), d.img.color(), fmt))
+    }
+
     fn ico_selected(&self) -> Vec<u32> {
         ICO_PRESETS.iter().zip(self.ico).filter(|(_, on)| *on).map(|(s, _)| *s).collect()
     }
@@ -1697,7 +1805,7 @@ impl State {
         let img = doc.img.clone();
         self.spawn(ctx, t("Đang xử lý…"), move || {
             if let Some(e) = match op {
-                Op::Resize(w, h, _) => too_big_to_make(w, h),
+                Op::Resize(w, h, _) => too_big_to_make(w, h).or_else(|| too_big_to_resize(img.dimensions(), (w, h))),
                 _ => None,
             } {
                 return Msg::Edited(Err(e), true);
@@ -1799,9 +1907,9 @@ impl State {
 
     fn save_to(&mut self, ctx: &egui::Context, path: PathBuf) {
         let Some(doc) = &self.doc else { return };
-        let (img, fmt, q, ico) = (doc.img.clone(), self.fmt, self.quality, self.ico_selected());
+        let (img, fmt, q, ico, icc) = (doc.img.clone(), self.fmt, self.quality, self.ico_selected(), doc.info.icc.clone());
         self.spawn(ctx, t("Đang lưu…"), move || {
-            Msg::Saved(encode(&img, fmt, q, &ico).and_then(|b| {
+            Msg::Saved(encode(&img, fmt, q, &ico, bytes_of(&icc)).and_then(|b| {
                 write_bytes_atomic(&path, &b)?;
                 Ok((path, b.len() as u64))
             }))
@@ -1811,7 +1919,7 @@ impl State {
     fn make_uri(&mut self, ctx: &egui::Context) {
         let Some(doc) = &self.doc else { return };
         let original = (self.uri_fmt == UriFmt::Original && !doc.edited).then(|| doc.bytes.clone().map(|b| (b, doc.info.mime.clone()))).flatten();
-        let (img, fmt, q) = (doc.img.clone(), self.uri_fmt, self.quality);
+        let (img, fmt, q, icc) = (doc.img.clone(), self.uri_fmt, self.quality, doc.info.icc.clone());
         self.spawn(ctx, t("Đang mã hoá…"), move || {
             if let Some((b, mime)) = original {
                 return Msg::Uri(Ok(to_data_uri(&mime, &uri_bytes(&b, &mime))));
@@ -1821,7 +1929,7 @@ impl State {
                 UriFmt::WebP => OutFmt::WebP,
                 _ => OutFmt::Png,
             };
-            Msg::Uri(encode(&img, f, q, &[]).map(|b| to_data_uri(f.mime(), &b)))
+            Msg::Uri(encode(&img, f, q, &[], bytes_of(&icc)).map(|b| to_data_uri(f.mime(), &b)))
         });
     }
 
@@ -2680,7 +2788,7 @@ impl State {
             if info.gif {
                 row(ui, "GIF", t("Chỉ khung hình đầu").into());
             }
-            row(ui, t("Hồ sơ màu"), info.icc.map_or_else(|| t("Không có").to_string(), |n| format!("ICC ({})", human_size(n as u64))));
+            row(ui, t("Hồ sơ màu"), info.icc.as_ref().map_or_else(|| t("Không có").to_string(), |b| format!("ICC ({})", human_size(b.len() as u64))));
             ui.label(RichText::new(t("Hướng EXIF")).color(p.fg2));
             match info.orientation {
                 Some(o) => {
@@ -3074,6 +3182,9 @@ impl State {
                 note(ui, p, t("Ảnh không vuông được đặt giữa nền trong suốt."));
             }
         }
+        if self.loses_icc(self.fmt) {
+            ui.label(RichText::new(t(ICC_LOST)).size(11.5).color(kit::warn_text(p)));
+        }
         ui.add_space(6.0);
         let key = self.estimate_key();
         ui.horizontal_wrapped(|ui| {
@@ -3128,6 +3239,9 @@ impl State {
                 ui.label(RichText::new(tf(format!("Ảnh chỉ {}px: bản 512 px sẽ bị phóng to và mờ.", w.max(h)))).size(11.5).color(kit::RED));
             }
         }
+        if self.loses_icc(OutFmt::Ico) {
+            note(ui, p, t(ICC_FORMATS));
+        }
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(self.busy.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, "download", t("Lưu bộ favicon…"))).on_hover_text(t("Chọn thư mục; nếu đã có file cùng tên sẽ hỏi trước khi thay")).clicked() {
@@ -3176,8 +3290,9 @@ impl State {
     fn write_favicons(&mut self, ctx: &egui::Context, dir: PathBuf) {
         let Some(doc) = &self.doc else { return };
         let img = doc.img.clone();
+        let icc = doc.info.icc.clone();
         let name = Path::new(&doc.info.name).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "App".into());
-        self.spawn(ctx, t("Đang tạo favicon…"), move || Msg::Favicon(write_favicons(&img, &name, &dir).map(|(n, b)| (dir, n, b))));
+        self.spawn(ctx, t("Đang tạo favicon…"), move || Msg::Favicon(write_favicons(&img, &name, &dir, bytes_of(&icc)).map(|(n, b)| (dir, n, b))));
     }
 
     fn favicon_modal(&mut self, ctx: &egui::Context, p: &Palette) {
@@ -3259,7 +3374,12 @@ impl State {
         heading(ui, p, t("Data URI → ảnh"));
         // A pasted URI is thousands of lines long: it scrolls, so the button under it stays in view.
         egui::ScrollArea::vertical().id_salt("tb-image-uri-in").max_height(150.0).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(&mut self.uri_in).font(egui::TextStyle::Monospace).desired_rows(5).desired_width(f32::INFINITY).hint_text("data:image/png;base64,iVBORw0KGgo…"));
+            let id = egui::Id::NULL.with("tb-image-uri-edit");
+            crate::tb_encode::take_big_paste(&ctx, id, &mut self.uri_in);
+            if crate::tb_encode::too_long_to_edit(&self.uri_in) {
+                return crate::tb_encode::long_text(ui, p, &self.uri_in, 0.0);
+            }
+            ui.add(egui::TextEdit::multiline(&mut self.uri_in).id(id).font(egui::TextStyle::Monospace).desired_rows(5).desired_width(f32::INFINITY).hint_text("data:image/png;base64,iVBORw0KGgo…"));
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
@@ -3294,7 +3414,14 @@ impl State {
         });
         ui.add_space(4.0);
         egui::ScrollArea::vertical().id_salt("tb-image-svg-src").max_height(180.0).show(ui, |ui| {
-            if ui.add(egui::TextEdit::multiline(&mut self.svg_text).font(egui::TextStyle::Monospace).desired_rows(7).desired_width(f32::INFINITY).hint_text("<svg xmlns=\"http://www.w3.org/2000/svg\" …>")).changed() {
+            let id = egui::Id::NULL.with("tb-image-svg-edit");
+            if crate::tb_encode::take_big_paste(&ctx, id, &mut self.svg_text) {
+                self.svg_changed = true;
+            }
+            if crate::tb_encode::too_long_to_edit(&self.svg_text) {
+                return crate::tb_encode::long_text(ui, p, &self.svg_text, 0.0);
+            }
+            if ui.add(egui::TextEdit::multiline(&mut self.svg_text).id(id).font(egui::TextStyle::Monospace).desired_rows(7).desired_width(f32::INFINITY).hint_text("<svg xmlns=\"http://www.w3.org/2000/svg\" …>")).changed() {
                 self.svg_changed = true;
             }
         });
@@ -3366,16 +3493,16 @@ impl State {
 
     fn estimate(&mut self, ctx: &egui::Context, key: u64) {
         let Some(doc) = &self.doc else { return };
-        let (img, fmt, q, ico) = (doc.img.clone(), self.fmt, self.quality, self.ico_selected());
-        self.spawn(ctx, t("Đang ước tính…"), move || Msg::Estimate(key, encode(&img, fmt, q, &ico).map(|b| b.len() as u64)));
+        let (img, fmt, q, ico, icc) = (doc.img.clone(), self.fmt, self.quality, self.ico_selected(), doc.info.icc.clone());
+        self.spawn(ctx, t("Đang ước tính…"), move || Msg::Estimate(key, encode(&img, fmt, q, &ico, bytes_of(&icc)).map(|b| b.len() as u64)));
     }
 
     /// Finds the best JPEG quality under `max_kb` on the worker.
     fn find_quality(&mut self, ctx: &egui::Context) {
         let Some(doc) = &self.doc else { return };
-        let (img, limit) = (doc.img.clone(), self.max_kb as u64 * 1024);
+        let (img, limit, icc) = (doc.img.clone(), self.max_kb as u64 * 1024, doc.info.icc.clone());
         self.spawn(ctx, t("Đang tìm chất lượng…"), move || {
-            Msg::Quality(best_quality(limit, |q| encode(&img, OutFmt::Jpeg, q, &[]).map(|b| b.len() as u64)))
+            Msg::Quality(best_quality(limit, |q| encode(&img, OutFmt::Jpeg, q, &[], bytes_of(&icc)).map(|b| b.len() as u64)))
         });
     }
 
@@ -3390,7 +3517,7 @@ impl State {
     fn poll_batch(&mut self, ctx: &egui::Context) {
         let Some(b) = &self.batch else { return };
         match b.rx.try_recv() {
-            Ok((n, bytes, dir, errors)) => {
+            Ok((n, bytes, dir, errors, lost)) => {
                 let stopped = b.cancel.load(Ordering::Relaxed);
                 self.batch = None;
                 let head = if stopped { tf(format!("Đã dừng: {n} ảnh ({}) trong {}", human_size(bytes), dir.display())) } else { tf(format!("Đã chuyển {n} ảnh ({}) vào {}", human_size(bytes), dir.display())) };
@@ -3398,6 +3525,9 @@ impl State {
                     kit::toast(ctx, kit::Kind::Ok, head);
                 } else {
                     kit::toast(ctx, kit::Kind::Error, tf(format!("{head} · {} lỗi: {}", errors.len(), errors[0])));
+                }
+                if lost > 0 {
+                    kit::toast(ctx, kit::Kind::Info, tf(format!("{} ảnh mất hồ sơ màu (ICC) khi lưu {}: màu có thể khác ảnh gốc", lost, self.fmt.label())));
                 }
                 if n > 0 {
                     self.last_saved = Some(dir);
@@ -3429,7 +3559,7 @@ impl State {
         let (tx, rx) = mpsc::channel();
         let (d2, c2, cur2, ctx2) = (done.clone(), cancel.clone(), current.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let (mut n, mut bytes, mut errors) = (0usize, 0u64, Vec::new());
+            let (mut n, mut bytes, mut errors, mut lost) = (0usize, 0u64, Vec::new(), 0usize);
             for f in &files {
                 if c2.load(Ordering::Relaxed) {
                     break;
@@ -3439,15 +3569,16 @@ impl State {
                 ctx2.request_repaint();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert_one(f, &dir, fmt, q, &ico, max))).unwrap_or_else(|_| Err(t("Lỗi khi xử lý ảnh").into()));
                 match r {
-                    Ok(b) => {
+                    Ok((b, no_icc)) => {
                         n += 1;
                         bytes += b;
+                        lost += no_icc as usize;
                     }
                     Err(e) => errors.push(format!("{name}: {e}")),
                 }
                 d2.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = tx.send((n, bytes, dir, errors));
+            let _ = tx.send((n, bytes, dir, errors, lost));
             ctx2.request_repaint();
         });
         self.batch = Some(Batch { total, done, cancel, current, rx });
@@ -3520,6 +3651,9 @@ impl State {
                     }
                 });
             }
+            if matches!(self.fmt, OutFmt::Bmp | OutFmt::Gif | OutFmt::Ico) {
+                note(ui, p, t(ICC_FORMATS));
+            }
             ui.horizontal_wrapped(|ui| {
                 num(ui, t("Cạnh dài tối đa"), &mut self.batch_max, 0..=MAX_DIM);
                 ui.label(RichText::new("px").color(p.fg3));
@@ -3588,6 +3722,7 @@ impl State {
     fn overwrite_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let Some(path) = self.confirm_over.clone() else { return };
         let (gif, exif) = self.doc.as_ref().map_or((false, false), |d| (d.info.gif, !d.info.meta.is_empty()));
+        let icc = self.loses_icc(self.fmt);
         let mut answer = None;
         egui::Modal::new(egui::Id::NULL.with("tb-image-overwrite"))
             .frame(egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18))
@@ -3604,6 +3739,9 @@ impl State {
                 }
                 if exif {
                     ui.label(RichText::new(t("Ảnh lưu lại bằng công cụ này không giữ EXIF.")).color(p.fg2));
+                }
+                if icc {
+                    ui.label(RichText::new(t(ICC_LOST)).color(p.fg2));
                 }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -3811,7 +3949,7 @@ mod tests {
         let mut img = RgbaImage::new(3, 2);
         img.put_pixel(1, 1, image::Rgba([10, 20, 30, 128]));
         let img = DynamicImage::ImageRgba8(img);
-        let png = encode(&img, OutFmt::Png, 90, &[]).unwrap();
+        let png = encode(&img, OutFmt::Png, 90, &[], None).unwrap();
         let uri = to_data_uri(OutFmt::Png.mime(), &png);
         let (_, back) = parse_data_uri(&uri).unwrap();
         let o = decode_bytes(back, "x".into(), None).unwrap();
@@ -3842,7 +3980,7 @@ mod tests {
     fn encoders() {
         let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0])));
         for f in OutFmt::ALL {
-            let b = encode(&img, f, 80, &[16]).unwrap_or_else(|e| panic!("{f:?}: {e}"));
+            let b = encode(&img, f, 80, &[16], None).unwrap_or_else(|e| panic!("{f:?}: {e}"));
             assert!(!b.is_empty());
             if f != OutFmt::Ico {
                 assert_eq!(image::load_from_memory(&b).unwrap().dimensions(), (4, 4), "{f:?}");
@@ -4003,12 +4141,12 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let src = base.join("pic.png");
         let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(300, 100, image::Rgba([10, 20, 30, 255])));
-        std::fs::write(&src, encode(&img, OutFmt::Png, 90, &[]).unwrap()).unwrap();
+        std::fs::write(&src, encode(&img, OutFmt::Png, 90, &[], None).unwrap()).unwrap();
         let out = base.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let n1 = convert_one(&src, &out, OutFmt::Jpeg, 80, &[], 150).unwrap();
         let n2 = convert_one(&src, &out, OutFmt::Jpeg, 80, &[], 150).unwrap();
-        assert!(n1 > 0 && n2 > 0);
+        assert!(n1.0 > 0 && n2.0 > 0 && !n1.1);
         let a = image::open(out.join("pic.jpg")).unwrap();
         assert_eq!(a.dimensions(), (150, 50));
         assert!(out.join("pic-2.jpg").is_file(), "the second run never overwrites");
@@ -4050,7 +4188,7 @@ mod tests {
     #[test]
     fn favicon_pack() {
         let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 40, image::Rgba([0, 120, 255, 255])));
-        let files = favicon_files(&img, "My App").unwrap();
+        let files = favicon_files(&img, "My App", None).unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(names, favicon_names());
         for (name, bytes) in &files {
@@ -4082,7 +4220,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, image::Rgba([1, 2, 3, 255])));
-        let (n, bytes) = write_favicons(&img, "x", &dir).unwrap();
+        let (n, bytes) = write_favicons(&img, "x", &dir, None).unwrap();
         assert_eq!(n, favicon_names().len());
         assert!(bytes > 0);
         assert!(favicon_names().iter().all(|f| dir.join(f).is_file()));
@@ -4231,11 +4369,11 @@ mod limit_tests {
     }
 
     #[test]
-    fn svg_source_is_text_even_for_bad_svgz() {
+    fn svg_text_is_unpacked_up_to_a_limit() {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>";
-        assert_eq!(svg_source(svg.as_bytes()), svg);
-        // Bytes that only look like gzip are shown as they are, not dropped.
-        assert_eq!(svg_source(&[0x1f, 0x8b, b'x']).chars().last(), Some('x'));
+        assert_eq!(&*svg_xml(svg.as_bytes(), 10).unwrap(), svg.as_bytes());
+        // Bytes that only look like gzip are an error.
+        assert!(svg_xml(&[0x1f, 0x8b, b'x'], 100).is_err());
     }
 }
 
@@ -4352,6 +4490,9 @@ mod pass10_tests {
         assert_eq!(&*uri_bytes(&gz, "image/png"), &gz[..]);
         assert_eq!(&*uri_bytes(&[0x1f, 0x8b, 1], "image/svg+xml"), &[0x1f, 0x8b, 1][..]);
         assert_eq!(&*uri_bytes(svg, "image/svg+xml"), &svg[..]);
+        // Past the limit it is refused, not unpacked.
+        assert_eq!(&*svg_xml(&gz, svg.len()).unwrap(), &svg[..]);
+        assert!(svg_xml(&gz, svg.len() - 1).is_err());
         // The SVGZ itself opens.
         assert_eq!(rasterise_svg(&gz, 0, 0, None).unwrap().0.dimensions(), (4, 2));
     }
@@ -4417,10 +4558,63 @@ mod pass10_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A profile header and a description tag: enough for what is read here.
+    fn icc(space: &[u8; 4], name: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 128];
+        b[16..20].copy_from_slice(space);
+        b[36..40].copy_from_slice(b"acsp");
+        b.extend(1u32.to_be_bytes());
+        b.extend(b"desc");
+        b.extend(144u32.to_be_bytes());
+        // As version 4 profiles have it: UTF-16.
+        let text: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        b.extend((text.len() as u32).to_be_bytes());
+        b.extend(text);
+        b
+    }
+
+    #[test]
+    fn colour_profiles_go_with_the_pixels() {
+        let p3 = icc(b"RGB ", "Display P3");
+        let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 3, image::Rgb([200, 30, 40])));
+        for f in [OutFmt::Png, OutFmt::Jpeg, OutFmt::WebP] {
+            let b = encode(&rgb, f, 90, &[], Some(&p3)).unwrap();
+            let o = decode_bytes(b, "x".into(), None).unwrap();
+            assert_eq!(o.info.icc.as_deref(), Some(&p3), "{f:?}");
+            assert_eq!(o.img.dimensions(), (4, 3));
+            assert!(!icc_lost(Some(&p3), rgb.color(), f));
+        }
+        for f in [OutFmt::Bmp, OutFmt::Gif, OutFmt::Ico] {
+            assert!(icc_lost(Some(&p3), rgb.color(), f), "{f:?}");
+            assert!(!icc_lost(Some(&icc(b"RGB ", "sRGB IEC61966-2.1")), rgb.color(), f));
+            assert!(!icc_lost(None, rgb.color(), f));
+        }
+        // A profile of other pixels than those written is left out: CMYK, and grey in RGB files.
+        let (cmyk, grey) = (icc(b"CMYK", "Coated FOGRA39"), icc(b"GRAY", "Dot Gain 20%"));
+        assert_eq!(icc_for(Some(&cmyk), rgb.color(), OutFmt::Jpeg), None);
+        assert!(icc_lost(Some(&cmyk), rgb.color(), OutFmt::Png));
+        assert_eq!(icc_for(Some(&grey), image::ColorType::L8, OutFmt::Png), Some(&grey[..]));
+        assert_eq!(icc_for(Some(&grey), image::ColorType::L8, OutFmt::Jpeg), None);
+        assert_eq!(icc_for(Some(b"junk"), rgb.color(), OutFmt::Png), None);
+        assert!(!icc_is_srgb(b"junk"));
+    }
+
+    #[test]
+    fn a_resize_that_needs_gigabytes_is_refused() {
+        // Both ends are allowed; the copy between them (40000 × 16384 × 16 bytes) is not.
+        assert!(too_big_to_make(8192, 16384).is_none());
+        assert!(too_big_to_resize((40000, 4000), (8192, 16384)).is_some());
+        assert!(too_big_to_resize((13000, 13000), (12870, 12870)).is_some());
+        assert!(too_big_to_resize((13000, 13000), (1920, 1920)).is_none());
+        assert!(too_big_to_resize((8064, 6048), (4032, 3024)).is_none());
+        // Nothing is made for the same size.
+        assert!(too_big_to_resize((20000, 8000), (20000, 8000)).is_none());
+    }
+
     #[test]
     fn a_phone_photo_opens_upright() {
         // A 4×2 JPEG with "turn right" (6) in its EXIF.
-        let jpg = encode(&DynamicImage::ImageRgba8(RgbaImage::new(4, 2)), OutFmt::Jpeg, 90, &[]).unwrap();
+        let jpg = encode(&DynamicImage::ImageRgba8(RgbaImage::new(4, 2)), OutFmt::Jpeg, 90, &[], None).unwrap();
         let mut tiff = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
         tiff.extend([0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
         let mut b = jpg[..2].to_vec();
