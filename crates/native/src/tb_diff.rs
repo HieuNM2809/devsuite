@@ -2,7 +2,8 @@
 //! character or automatic (characters for a lone changed line) highlights inside changed lines, clipboard paste into the empty side, options to ignore whitespace / case / blank lines,
 //! next / previous change, copying changes to the left or right (Alt+← / Alt+→, with undo and
 //! redo) and saving an edited file back, finding text (Ctrl+F), UTF-8 and UTF-16 files, a minimap and a patch (unified diff) to
-//! copy or save.
+//! copy or save. Two folders can be compared too: a list of the files that differ, each opened
+//! with a click.
 //!
 //! The diff runs on a worker thread (Myers, linear space, after dropping lines found on one side
 //! only) and the views draw only the rows on screen, so 20 000-line files stay smooth.
@@ -853,21 +854,34 @@ pub mod engine {
 
     /// [`take_block`] as a text: `target` and `source` are the raw texts `d` compared. Lines the
     /// target keeps keep their own line ends; the ones taken over get the target's usual one (the
-    /// source's when the target has none). `nl`: whether the result ends with a line end.
+    /// source's own when the target has none). `nl`: whether the result ends with a line end.
     pub fn take_block_text(d: &Diff, block: Range<u32>, into_left: bool, target: &str, source: &str, nl: bool) -> String {
         let usual = |s: &str| {
             let all = s.bytes().filter(|&c| c == b'\n').count();
             (all > 0).then(|| if s.matches("\r\n").count() * 2 > all { "\r\n" } else { "\n" })
         };
         let eol = usual(target).or_else(|| usual(source)).unwrap_or("\n");
-        let raw: Vec<&str> = target.strip_prefix('\u{feff}').unwrap_or(target).split_inclusive('\n').collect();
+        let split = |s: &str| -> Vec<Range<usize>> {
+            let mut at = s.len() - s.strip_prefix('\u{feff}').unwrap_or(s).len();
+            let lines = s[at..].split_inclusive('\n');
+            lines
+                .map(|l| {
+                    at += l.len();
+                    at - l.len()..at
+                })
+                .collect()
+        };
+        let raw = split(target);
+        // Into a text without line ends (a new file above all): the source's, line by line.
+        let theirs = if usual(target).is_none() { split(source) } else { Vec::new() };
         let mut out: Vec<(&str, &str)> = Vec::with_capacity(raw.len() + 8);
         for (k, row) in d.rows.iter().enumerate() {
             let taken = block.contains(&(k as u32));
             let (line, lines) = if into_left != taken { (row.l, &d.left) } else { (row.r, &d.right) };
             let Some(i) = line else { continue };
             let text = lines[i as usize].as_str();
-            let end = if taken { eol } else { raw.get(i as usize).and_then(|r| r.get(text.len()..)).filter(|e| e.ends_with('\n')).unwrap_or(eol) };
+            let (ends, of) = if taken { (&theirs, source) } else { (&raw, target) };
+            let end = ends.get(i as usize).and_then(|r| of[r.clone()].get(text.len()..)).filter(|e| e.ends_with('\n')).unwrap_or(eol);
             out.push((text, end));
         }
         let last = out.len().saturating_sub(1);
@@ -897,6 +911,22 @@ pub mod engine {
         }
     }
 
+    /// Where `needle` (already lower case) is in `line`, upper / lower case alike: byte ranges of
+    /// `line` itself, whose characters may be longer or shorter in lower case.
+    pub fn find_in(line: &str, needle: &str) -> Vec<Range<usize>> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut low = String::with_capacity(line.len());
+        // For every byte of `low`: the character of `line` it comes from.
+        let mut from: Vec<(usize, usize)> = Vec::with_capacity(line.len());
+        for (i, c) in line.char_indices() {
+            low.extend(c.to_lowercase());
+            from.resize(low.len(), (i, i + c.len_utf8()));
+        }
+        low.match_indices(needle).map(|(k, m)| from[k].0..from[k + m.len() - 1].1).collect()
+    }
+
     /// The change (index in `blocks`, which are sorted and apart) that contains item `i`.
     pub fn block_at(blocks: &[Range<u32>], i: u32) -> Option<usize> {
         let k = blocks.partition_point(|b| b.end <= i);
@@ -911,6 +941,167 @@ pub mod engine {
         }
         let k = d.blocks.partition_point(|b| b.end <= row);
         d.blocks.get(k).is_some_and(|b| b.start <= row && b.end - b.start == 1)
+    }
+}
+
+// =============================================================================================
+// Comparing two folders: std only.
+
+pub mod folders {
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum What {
+        Changed,
+        OnlyLeft,
+        OnlyRight,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub struct Row {
+        /// The path inside the folder, with "/".
+        pub rel: String,
+        pub what: What,
+    }
+
+    #[derive(Default, Debug)]
+    pub struct Report {
+        pub rows: Vec<Row>,
+        /// Files that are the same in both.
+        pub same: usize,
+        /// Folders and files that could not be read, links (not followed) and names that differ from
+        /// another one only in case.
+        pub unread: usize,
+        /// More than `MAX_FILES` files on a side: the rest was left out.
+        pub cut: bool,
+    }
+
+    /// Folders left out: a version history or installed packages would bury the real changes.
+    pub const SKIP: [&str; 4] = [".git", ".hg", ".svn", "node_modules"];
+    pub const MAX_FILES: usize = 50_000;
+
+    /// Every file under `root`: lower-case path inside it (Windows does not tell case apart) to
+    /// that path, the file and its size. Links are not followed, so a loop cannot trap it.
+    fn list(root: &Path, rep: &mut Report, stop: &dyn Fn() -> bool) -> BTreeMap<String, (String, PathBuf, u64)> {
+        let mut out = BTreeMap::new();
+        let mut todo = vec![(root.to_path_buf(), String::new())];
+        while let Some((dir, at)) = todo.pop() {
+            if stop() {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                rep.unread += 1;
+                continue;
+            };
+            for e in entries {
+                let Some((e, kind)) = e.ok().and_then(|e| e.file_type().ok().map(|k| (e, k))) else {
+                    rep.unread += 1;
+                    continue;
+                };
+                let name = e.file_name().to_string_lossy().into_owned();
+                let rel = if at.is_empty() { name.clone() } else { format!("{at}/{name}") };
+                if kind.is_dir() {
+                    if !SKIP.contains(&name.to_lowercase().as_str()) {
+                        todo.push((e.path(), rel));
+                    }
+                } else if kind.is_file() {
+                    if out.len() >= MAX_FILES {
+                        rep.cut = true;
+                        return out;
+                    }
+                    let len = e.metadata().map_or(0, |m| m.len());
+                    if out.insert(rel.to_lowercase(), (rel, e.path(), len)).is_some() {
+                        rep.unread += 1;
+                    }
+                } else if !SKIP.contains(&name.to_lowercase().as_str()) {
+                    rep.unread += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether two files of the same size hold the same bytes.
+    fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+        let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+        let (mut x, mut y) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+        loop {
+            let n = a.read(&mut x)?;
+            if n == 0 {
+                return Ok(b.read(&mut y)? == 0);
+            }
+            if b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Compares two folders file by file; `stop` ends it early (nobody waits any more).
+    pub fn compare(left: &Path, right: &Path, stop: &dyn Fn() -> bool) -> Report {
+        let mut rep = Report::default();
+        let a = list(left, &mut rep, stop);
+        let mut b = list(right, &mut rep, stop);
+        // After an incomplete listing a file may well be there: only the disk says it is not.
+        let partial = rep.cut || rep.unread > 0;
+        let there = |root: &Path, rel: &str| partial && !matches!(root.join(rel).try_exists(), Ok(false));
+        for (key, (rel, pa, la)) in a {
+            if stop() {
+                return rep;
+            }
+            let what = match b.remove(&key) {
+                None if there(right, &rel) => {
+                    rep.unread += 1;
+                    continue;
+                }
+                None => What::OnlyLeft,
+                Some((_, pb, lb)) => {
+                    // A file that cannot be read counts as different: never "the same" unseen.
+                    let same = la == lb && same_bytes(&pa, &pb).unwrap_or_else(|_| {
+                        rep.unread += 1;
+                        false
+                    });
+                    if same {
+                        rep.same += 1;
+                        continue;
+                    }
+                    What::Changed
+                }
+            };
+            rep.rows.push(Row { rel, what });
+        }
+        for (rel, _, _) in b.into_values() {
+            if there(left, &rel) {
+                rep.unread += 1;
+            } else {
+                rep.rows.push(Row { rel, what: What::OnlyRight });
+            }
+        }
+        rep.rows.sort_by_cached_key(|r| r.rel.to_lowercase());
+        rep
+    }
+}
+
+/// The two folders compared, and the list of what differs.
+struct Folders {
+    left: PathBuf,
+    right: PathBuf,
+    report: Option<folders::Report>,
+    rx: Option<mpsc::Receiver<folders::Report>>,
+    /// The worker stops once this is gone (other folders chosen).
+    alive: Arc<()>,
+    /// Compare (again) on the next frame.
+    want: bool,
+    /// The file opened or picked with the arrow keys (index in the report's rows).
+    cur: Option<usize>,
+    /// Scroll the list to `cur`.
+    show_cur: bool,
+}
+
+impl Folders {
+    fn new(left: PathBuf, right: PathBuf) -> Folders {
+        Folders { left, right, report: None, rx: None, alive: Arc::new(()), want: true, cur: None, show_cur: false }
     }
 }
 
@@ -950,6 +1141,8 @@ enum View {
     Input,
     Side,
     Unified,
+    /// The files that differ between two folders (never saved: the folders are not kept).
+    Folders,
 }
 
 /// A file's modification time and size, to notice a change made by another program.
@@ -975,10 +1168,19 @@ struct Side {
     edited: bool,
     /// How the opened file was stored.
     enc: Enc,
+    wide: Wide,
     /// Every line end is CRLF: a line typed in the editor (which adds LF) is saved the same way.
     crlf: bool,
     /// The file on disk when it was read or saved.
     stamp: Option<Stamp>,
+    /// Which text this is: the editor's own undo (Ctrl+Z while typing) is kept per serial, so it
+    /// never brings a replaced text back into the file opened after it.
+    serial: u64,
+}
+
+fn next_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Side {
@@ -996,7 +1198,9 @@ impl Side {
         self.force_edit = false;
         self.edited = false;
         self.enc = Enc::Utf8;
+        self.wide = Wide::default();
         self.stamp = None;
+        self.serial = next_serial();
         self.crlf = engine::eol_of(&self.text) == engine::Eol::Crlf;
         self.reindex();
     }
@@ -1004,11 +1208,12 @@ impl Side {
     fn open(path: PathBuf) -> Result<Side, String> {
         // Before reading: a write in between is then noticed when saving.
         let stamp = stamp(&path);
-        let (text, enc) = read_text(&path)?;
+        let (text, enc, wide) = read_text(&path)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut s = Side::default();
         s.set(text, name, Some(path));
         s.enc = enc;
+        s.wide = wide;
         s.stamp = stamp;
         Ok(s)
     }
@@ -1036,6 +1241,8 @@ enum Ask {
     Reload,
     /// Save one side (right?) over a file that changed on disk since it was read.
     Overwrite(bool),
+    /// Open file `n` of the folder list although the open one has unsaved edits.
+    Leave(usize),
 }
 
 /// The find bar of the comparison.
@@ -1048,6 +1255,8 @@ struct Find {
     /// The items that match, for `key` (text, comparison, unified view).
     hits: Vec<u32>,
     key: Option<(String, u64, bool)>,
+    /// The text in lower case while the bar is open, else empty: marked in the rows.
+    low: String,
     /// The hit shown (index in `hits`).
     at: Option<usize>,
 }
@@ -1063,6 +1272,16 @@ fn push_hist(hist: &mut Vec<(bool, Side)>, right: bool, s: Side) {
     while hist.len() > 1 && (hist.len() > HIST_MAX || bytes > HIST_BYTES) {
         bytes -= hist.remove(0).1.text.len();
     }
+}
+
+/// Puts a replaced side in its undo step. A file as it is on disk never pushes out unsaved edits
+/// kept there: it can be opened again, they are nowhere else.
+fn keep_undo(slot: &mut Option<Side>, old: Side) {
+    let on_disk = old.path.is_some() && !old.edited;
+    if (old.text.is_empty() && !old.dirty()) || (on_disk && slot.as_ref().is_some_and(Side::dirty)) {
+        return;
+    }
+    *slot = Some(old);
 }
 
 /// Where item `i` is among the shown rows: its index, or the start of the fold hiding it.
@@ -1129,6 +1348,8 @@ const DEBOUNCE: f64 = 0.35;
 const RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
 const GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
 const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
+/// Behind the find bar's text (drawn in black, in the light and the dark theme).
+const FOUND: Color32 = Color32::from_rgb(0xff, 0xd3, 0x4d);
 
 struct Job {
     gen: u64,
@@ -1181,6 +1402,7 @@ pub struct State {
     /// Scroll to the current change once the comparison after a copied change is there.
     follow: bool,
     find: Find,
+    folders: Option<Folders>,
     /// Test switch (see `default`): what a screenshot run opens.
     demo: Option<String>,
 }
@@ -1190,11 +1412,16 @@ impl Default for State {
         let mut s = load_saved();
         let (mut left, mut right) = (Side::default(), Side::default());
         let mut demo = None;
+        let mut folders = None;
         // Test switch: DEVSUITE_NATIVE_DIFF=<left file>|<right file>[|input|side|unified[|options|more|pick|find=<text>]]
         // opens two files; the last part (screenshot runs only) opens a menu, picks the second
-        // change or finds a text.
+        // change or finds a text. Two folders open the folder list.
         if let Ok(v) = std::env::var("DEVSUITE_NATIVE_DIFF") {
             let mut it = v.split('|');
+            let two: Vec<PathBuf> = v.split('|').take(2).map(PathBuf::from).collect();
+            if two.len() == 2 && two.iter().all(|x| x.is_dir()) {
+                folders = Some(Folders::new(two[0].clone(), two[1].clone()));
+            }
             for side in [&mut left, &mut right] {
                 if let Ok(s) = Side::open(PathBuf::from(it.next().unwrap_or_default())) {
                     *side = s;
@@ -1203,6 +1430,7 @@ impl Default for State {
             s.view = match it.next() {
                 Some("side") => View::Side,
                 Some("unified") => View::Unified,
+                _ if folders.is_some() => View::Folders,
                 _ => View::Input,
             };
             demo = it.next().filter(|_| std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some()).map(str::to_string);
@@ -1238,6 +1466,7 @@ impl Default for State {
             redo: Vec::new(),
             follow: false,
             find: Find::default(),
+            folders,
             demo,
         }
     }
@@ -1251,15 +1480,42 @@ fn load_saved() -> Saved {
     std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
-/// How a file's text was stored, so saving it back can say what changes.
+/// How a file's text was stored, so it is saved back the same way.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Enc {
     #[default]
     Utf8,
     Utf8Bom,
     Utf16,
-    /// Not valid UTF-8: some bytes were replaced by U+FFFD (saving would damage the file).
+    /// Not valid text: some bytes were replaced by U+FFFD (saving would damage the file).
     Lossy,
+}
+
+/// Which UTF-16 a file is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Wide {
+    big_endian: bool,
+    bom: bool,
+}
+
+/// [`decode_text`] with all that is needed to store the text again. Text that would not give the
+/// very same bytes back (half a UTF-16 character, an odd byte at the end) counts as damaged.
+fn decode_file(bytes: &[u8]) -> Option<(String, Enc, Wide)> {
+    let (text, enc) = decode_text(bytes)?;
+    let wide = Wide { big_endian: bytes.starts_with(&[0xfe, 0xff]), bom: bytes.starts_with(&[0xfe, 0xff]) || bytes.starts_with(&[0xff, 0xfe]) };
+    let enc = if encode_file(&text, enc, wide) == bytes { enc } else { Enc::Lossy };
+    Some((text, enc, wide))
+}
+
+fn encode_file(text: &str, enc: Enc, wide: Wide) -> Vec<u8> {
+    match enc {
+        Enc::Utf16 => {
+            let bom = wide.bom.then_some(0xfeff_u16);
+            bom.into_iter().chain(text.encode_utf16()).flat_map(|u| if wide.big_endian { u.to_be_bytes() } else { u.to_le_bytes() }).collect()
+        }
+        Enc::Utf8Bom => [&[0xef, 0xbb, 0xbf][..], text.as_bytes()].concat(),
+        Enc::Utf8 | Enc::Lossy => text.as_bytes().to_vec(),
+    }
 }
 
 /// Decodes a file's bytes: UTF-8 (with or without a BOM) and UTF-16 (with a BOM, or little
@@ -1298,13 +1554,16 @@ fn decode_text(bytes: &[u8]) -> Option<(String, Enc)> {
 }
 
 /// Reads a text file for comparing (binary files refused).
-fn read_text(path: &Path) -> Result<(String, Enc), String> {
+fn read_text(path: &Path) -> Result<(String, Enc, Wide), String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.is_dir() {
+        return Err(t("đây là thư mục; hãy thả hoặc chọn hai thư mục cùng lúc để so sánh").to_string());
+    }
     if meta.len() > MAX_FILE {
         return Err(t("Tệp quá lớn (tối đa 64 MB)").to_string());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    decode_text(&bytes).ok_or_else(|| t("Đây là tệp nhị phân, không so sánh được").to_string())
+    decode_file(&bytes).ok_or_else(|| t("Đây là tệp nhị phân, không so sánh được").to_string())
 }
 
 /// Builds a view's shown rows: every item, or with unchanged runs folded beyond `CTX` lines.
@@ -1440,13 +1699,39 @@ fn ws_runs(s: &str) -> Vec<(bool, String)> {
     out
 }
 
-/// A line as a layout job: tabs as four spaces, `spans` on a coloured background. With
-/// `ws_col`, spaces and tabs are drawn visibly (see [`ws_runs`]) in that colour.
-fn line_job(text: &str, spans: &[Range<usize>], font: &FontId, fg: Color32, hl: Color32, ws_col: Option<Color32>) -> egui::text::LayoutJob {
+/// A line cut where `spans` (changed text) and `found` (the find bar's text) start and end:
+/// (piece, changed, found). Ranges off a character boundary are left out.
+fn pieces(text: &str, spans: &[Range<usize>], found: &[Range<usize>]) -> Vec<(Range<usize>, bool, bool)> {
+    let clean = |v: &[Range<usize>]| -> Vec<Range<usize>> {
+        v.iter().map(|r| r.start.min(text.len())..r.end.min(text.len())).filter(|r| r.start < r.end && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)).collect()
+    };
+    let (spans, found) = (clean(spans), clean(found));
+    let mut cuts: Vec<usize> = spans.iter().chain(&found).flat_map(|r| [r.start, r.end]).chain([0, text.len()]).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    // The ranges are in order: one step through each list.
+    let (mut a, mut b) = (0, 0);
+    cuts.windows(2)
+        .map(|w| {
+            while a < spans.len() && spans[a].end <= w[0] {
+                a += 1;
+            }
+            while b < found.len() && found[b].end <= w[0] {
+                b += 1;
+            }
+            (w[0]..w[1], spans.get(a).is_some_and(|r| r.start <= w[0]), found.get(b).is_some_and(|r| r.start <= w[0]))
+        })
+        .collect()
+}
+
+/// A line as a layout job: tabs as four spaces, `spans` on a coloured background, `found` on the
+/// find colour. With `ws_col`, spaces and tabs are drawn visibly (see [`ws_runs`]) in that colour.
+fn line_job(text: &str, spans: &[Range<usize>], found: &[Range<usize>], font: &FontId, fg: Color32, hl: Color32, ws_col: Option<Color32>) -> egui::text::LayoutJob {
     let text = engine::shown(text);
     let mut job = egui::text::LayoutJob::default();
     let normal = egui::TextFormat { font_id: font.clone(), color: fg, ..Default::default() };
     let marked = egui::TextFormat { font_id: font.clone(), color: fg, background: hl, ..Default::default() };
+    let hit = egui::TextFormat { font_id: font.clone(), color: Color32::BLACK, background: FOUND, ..Default::default() };
     let mut add = |s: &str, f: &egui::TextFormat| {
         if s.is_empty() {
             return;
@@ -1461,17 +1746,9 @@ fn line_job(text: &str, spans: &[Range<usize>], font: &FontId, fg: Color32, hl: 
             }
         }
     };
-    let mut pos = 0;
-    for r in spans {
-        let (s, e) = (r.start.min(text.len()), r.end.min(text.len()));
-        if s < pos || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
-            continue;
-        }
-        add(&text[pos..s], &normal);
-        add(&text[s..e], &marked);
-        pos = e;
+    for (r, changed, found) in pieces(text, spans, found) {
+        add(&text[r], if found { &hit } else if changed { &marked } else { &normal });
     }
-    add(&text[pos..], &normal);
     job
 }
 
@@ -1487,13 +1764,14 @@ impl State {
         self.take_paste(&ctx, now);
         self.take_drops(&ctx);
         self.poll(&ctx, now);
+        self.poll_folders(&ctx);
 
         ui.spacing_mut().item_spacing.y = 0.0;
         self.toolbar(ui, p);
         let y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.border));
 
-        if self.view != View::Input && self.ask.is_none() && ctx.input(|i| i.key_pressed(egui::Key::F7)) {
+        if self.comparing() && self.ask.is_none() && ctx.input(|i| i.key_pressed(egui::Key::F7)) {
             let back = ctx.input(|i| i.modifiers.shift);
             self.go(if back { -1 } else { 1 });
         }
@@ -1513,6 +1791,7 @@ impl State {
             match self.view {
                 View::Input => self.editors(ui, p),
                 View::Side | View::Unified => self.compare(ui, p),
+                View::Folders => self.folder_list(ui, p),
             }
         });
         ui.scope_builder(egui::UiBuilder::new().max_rect(sb), |ui| self.status(ui, p));
@@ -1520,6 +1799,11 @@ impl State {
     }
 
     // ---------- state changes ----------
+
+    /// One of the two comparison views is shown.
+    fn comparing(&self) -> bool {
+        matches!(self.view, View::Side | View::Unified)
+    }
 
     fn touch(&mut self) {
         self.gen += 1;
@@ -1550,7 +1834,8 @@ impl State {
         if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
             return;
         }
-        let s = Saved { view: self.view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.gran == Gran::Char, fold: self.fold, gran: Some(self.gran), show_ws: self.show_ws };
+        let view = if self.view == View::Folders { View::Side } else { self.view };
+        let s = Saved { view, ws: self.opts.ws, case: self.opts.case, blank: self.opts.blank, chars: self.gran == Gran::Char, fold: self.fold, gran: Some(self.gran), show_ws: self.show_ws };
         if let Ok(t) = serde_json::to_string(&s) {
             let _ = crate::theme::write_atomic(&saved_path(), &t);
         }
@@ -1565,9 +1850,7 @@ impl State {
     fn stash(&mut self, right: bool) {
         self.forget();
         let old = std::mem::take(self.side_mut(right));
-        if !old.text.is_empty() {
-            self.undo[right as usize] = Some(old);
-        }
+        keep_undo(&mut self.undo[right as usize], old);
     }
 
     /// Puts back what a side held before; what it holds now becomes the step to redo.
@@ -1575,9 +1858,7 @@ impl State {
         let Some(old) = self.undo[right as usize].take() else { return };
         self.forget();
         let now = std::mem::replace(self.side_mut(right), old);
-        if !now.text.is_empty() {
-            self.undo[right as usize] = Some(now);
-        }
+        keep_undo(&mut self.undo[right as usize], now);
         self.touch();
     }
 
@@ -1587,6 +1868,9 @@ impl State {
                 self.stash(right);
                 *self.side_mut(right) = s;
                 self.touch();
+                if self.view == View::Folders {
+                    self.open_compare();
+                }
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
         }
@@ -1611,8 +1895,93 @@ impl State {
         }
     }
 
+    fn pick_folders(&mut self) {
+        let ask = |title: &str| rfd::FileDialog::new().set_title(title).pick_folder();
+        let Some(a) = ask(t("Chọn thư mục bên trái")) else { return };
+        let Some(b) = ask(t("Chọn thư mục bên phải")) else { return };
+        self.open_folders(a, b);
+    }
+
+    fn open_folders(&mut self, left: PathBuf, right: PathBuf) {
+        self.folders = Some(Folders::new(left, right));
+        self.view = View::Folders;
+    }
+
+    /// Starts / collects the comparison of the two folders.
+    fn poll_folders(&mut self, ctx: &egui::Context) {
+        // A question about file `n` of the list: the list stays as it is until the answer.
+        if self.ask.is_some() {
+            return;
+        }
+        let Some(f) = &mut self.folders else { return };
+        let got = f.rx.as_ref().map(|rx| rx.try_recv());
+        match got {
+            Some(Ok(rep)) => {
+                // The same file stays the current one when the list was made again.
+                let was = f.cur.and_then(|c| f.report.as_ref()?.rows.get(c)).map(|r| r.rel.clone());
+                f.cur = was.and_then(|w| rep.rows.iter().position(|r| r.rel == w));
+                f.report = Some(rep);
+                f.rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                f.rx = None;
+                kit::toast(ctx, kit::Kind::Error, t("Không so sánh được hai thư mục"));
+            }
+            _ => {}
+        }
+        if f.want && f.rx.is_none() && self.view == View::Folders {
+            f.want = false;
+            let (tx, rx) = mpsc::channel();
+            let (a, b, alive, c) = (f.left.clone(), f.right.clone(), Arc::downgrade(&f.alive), ctx.clone());
+            std::thread::spawn(move || {
+                let rep = folders::compare(&a, &b, &|| alive.strong_count() == 0);
+                let _ = tx.send(rep);
+                c.request_repaint();
+            });
+            f.rx = Some(rx);
+        }
+    }
+
+    /// Opens file `n` of the folder list on both sides, asking first when that would drop edits.
+    fn open_pair(&mut self, ctx: &egui::Context, n: usize, force: bool) {
+        if !force && (self.left.dirty() || self.right.dirty()) {
+            self.ask = Some(Ask::Leave(n));
+            return;
+        }
+        let Some(f) = &mut self.folders else { return };
+        let Some(row) = f.report.as_ref().and_then(|r| r.rows.get(n)) else { return };
+        // The side without the file is an empty text that knows its path: changes copied over to
+        // it can be saved as a new file there.
+        let load = |root: &Path, there: bool| -> Result<Side, String> {
+            let path = root.join(&row.rel);
+            // It may have been made since the folders were compared.
+            if there || path.exists() {
+                return Side::open(path);
+            }
+            let mut s = Side::default();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            s.set(String::new(), name, Some(path));
+            Ok(s)
+        };
+        let two = load(&f.left, row.what != folders::What::OnlyRight).and_then(|a| Ok((a, load(&f.right, row.what != folders::What::OnlyLeft)?)));
+        f.cur = Some(n);
+        match two {
+            Ok((a, b)) => {
+                self.stash(false);
+                self.stash(true);
+                self.left = a;
+                self.right = b;
+                self.touch();
+                self.open_compare();
+            }
+            Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không mở được tệp: {e}"))),
+        }
+    }
+
     fn swap(&mut self) {
         std::mem::swap(&mut self.left, &mut self.right);
+        self.left.serial = next_serial();
+        self.right.serial = next_serial();
         self.undo.swap(0, 1);
         self.hist.iter_mut().chain(&mut self.redo).for_each(|h| h.0 = !h.0);
         self.touch();
@@ -1676,7 +2045,15 @@ impl State {
     /// Files dropped on the window: two fill both sides; one goes to the editor under the
     /// pointer, else the empty side, else the right.
     fn take_drops(&mut self, ctx: &egui::Context) {
+        // A question is about the files open now: they stay until the answer.
+        if self.ask.is_some() {
+            return;
+        }
         let (files, pos) = ctx.input(|i| (i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>(), i.pointer.latest_pos()));
+        if files.len() >= 2 && files[..2].iter().all(|f| f.is_dir()) {
+            self.open_folders(files[0].clone(), files[1].clone());
+            return;
+        }
         match files.len() {
             0 => {}
             1 => {
@@ -1777,9 +2154,6 @@ impl State {
 
     /// Moves to the next (`dir` 1) or previous (-1) change.
     fn go(&mut self, dir: i32) {
-        if self.view == View::Input {
-            self.view = View::Side;
-        }
         let starts = self.lay().starts.clone();
         let nb = starts.len();
         if nb == 0 {
@@ -1809,16 +2183,41 @@ impl State {
             return;
         }
         let sc = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-        if self.diff.is_some() && sc(Modifiers::ALT, Key::ArrowDown) {
+        if self.view == View::Folders {
+            if sc(Modifiers::NONE, Key::F5) {
+                self.rescan();
+            }
+            // Not while a button or a box has the keyboard.
+            if ctx.memory(|m| m.focused()).is_some() {
+                return;
+            }
+            let n = self.folders.as_ref().and_then(|f| f.report.as_ref()).map_or(0, |r| r.rows.len());
+            let (down, up, open) = (sc(Modifiers::NONE, Key::ArrowDown), sc(Modifiers::NONE, Key::ArrowUp), sc(Modifiers::NONE, Key::Enter));
+            let Some(f) = self.folders.as_mut().filter(|_| n > 0) else { return };
+            if down || up {
+                f.cur = Some(match f.cur {
+                    Some(c) if down => (c + 1).min(n - 1),
+                    Some(c) => c.saturating_sub(1),
+                    None => 0,
+                });
+                f.show_cur = true;
+            }
+            if let Some(c) = f.cur.filter(|_| open) {
+                self.open_pair(ctx, c, false);
+            }
+            return;
+        }
+        let moves = self.comparing();
+        if moves && sc(Modifiers::ALT, Key::ArrowDown) {
             self.go(1);
         }
-        if self.diff.is_some() && sc(Modifiers::ALT, Key::ArrowUp) {
+        if moves && sc(Modifiers::ALT, Key::ArrowUp) {
             self.go(-1);
         }
-        if self.view != View::Input && self.ready() && sc(Modifiers::ALT, Key::ArrowLeft) {
+        if self.comparing() && self.ready() && sc(Modifiers::ALT, Key::ArrowLeft) {
             self.apply_change(ctx, true);
         }
-        if self.view != View::Input && self.ready() && sc(Modifiers::ALT, Key::ArrowRight) {
+        if self.comparing() && self.ready() && sc(Modifiers::ALT, Key::ArrowRight) {
             self.apply_change(ctx, false);
         }
         if self.ready() && sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
@@ -1841,7 +2240,7 @@ impl State {
         if self.view == View::Input && !(self.left.text.is_empty() && self.right.text.is_empty()) && sc(Modifiers::COMMAND, Key::Enter) {
             self.open_compare();
         }
-        if self.view != View::Input {
+        if self.comparing() {
             if sc(Modifiers::COMMAND, Key::F) {
                 self.find.open = true;
                 self.find.focus = true;
@@ -1879,6 +2278,14 @@ impl State {
             kit::toast(ctx, kit::Kind::Info, t("Chọn một thay đổi (F7) trước"));
             return;
         };
+        // Bytes that could not be read show as U+FFFD: copied over they would be saved as that.
+        let from = if into_left { &self.right } else { &self.left };
+        let lines = if into_left { &d.right } else { &d.left };
+        if from.enc == Enc::Lossy && d.rows[block.start as usize..block.end as usize].iter().filter_map(|r| if into_left { r.r } else { r.l }).any(|i| lines[i as usize].contains(char::REPLACEMENT_CHARACTER)) {
+            kit::toast(ctx, kit::Kind::Error, t("Phần này có byte không đọc được nên không sao chép, để khỏi ghi ký tự hỏng sang bên kia"));
+            return;
+        }
+        let stored = (from.enc, from.wide);
         // The newline after the last line belongs to that line: it comes along when the
         // change reaches the end.
         let at_end = block.end as usize == d.rows.len();
@@ -1888,12 +2295,16 @@ impl State {
         let text = engine::take_block_text(&d, block, into_left, &target.text, &source.text, if at_end { other_nl } else { own_nl });
         let old = target.clone();
         // The editor's own undo button goes back to before the first copied change.
-        if !self.hist.iter().any(|h| h.0 == into_right) && !old.text.is_empty() {
-            self.undo[into_right as usize] = Some(old.clone());
+        if !self.hist.iter().any(|h| h.0 == into_right) {
+            keep_undo(&mut self.undo[into_right as usize], old.clone());
         }
         let side = self.side_mut(into_right);
-        if old.text.is_empty() {
+        if engine::eol_of(&old.text) == engine::Eol::None {
             side.crlf = engine::eol_of(&text) == engine::Eol::Crlf;
+        }
+        // An empty or new file is stored like the one its text comes from.
+        if old.text.is_empty() && old.enc == Enc::Utf8 && stored.0 != Enc::Lossy {
+            (side.enc, side.wide) = stored;
         }
         side.text = text;
         side.edited = true;
@@ -1920,14 +2331,14 @@ impl State {
         kit::toast(ctx, kit::Kind::Ok, if forward { t("Đã làm lại lần sao chép thay đổi") } else { t("Đã hoàn tác lần sao chép thay đổi") });
     }
 
-    /// Writes an opened file's edited text back over it (same encoding; UTF-16 becomes UTF-8
-    /// with a BOM). A file that was not valid UTF-8 is not written, so it cannot be damaged; one
+    /// Writes an opened file's edited text back over it, in the same encoding and with the file's
+    /// attributes and rights kept. A file that was not valid text is not written, so it cannot be damaged; one
     /// changed on disk since it was read is asked about first unless `force`.
     fn save_side(&mut self, ctx: &egui::Context, right: bool, force: bool) {
         let side = if right { &self.right } else { &self.left };
         let Some(path) = side.path.clone() else { return };
         if side.enc == Enc::Lossy {
-            kit::toast(ctx, kit::Kind::Error, t("Tệp có byte không phải UTF-8 nên không lưu đè, để khỏi làm hỏng tệp"));
+            kit::toast(ctx, kit::Kind::Error, t("Tệp có byte không đọc được thành chữ nên không lưu đè, để khỏi làm hỏng tệp"));
             return;
         }
         if !force && stamp(&path) != side.stamp {
@@ -1937,22 +2348,23 @@ impl State {
         // The editor ends the lines typed in it with LF.
         let fixed = (side.crlf && engine::eol_of(&side.text) != engine::Eol::Crlf).then(|| side.text.replace("\r\n", "\n").replace('\n', "\r\n"));
         let body = fixed.as_ref().unwrap_or(&side.text);
-        let text = if matches!(side.enc, Enc::Utf8Bom | Enc::Utf16) { format!("\u{feff}{body}") } else { body.clone() };
-        match crate::theme::write_atomic(&path, &text) {
+        match crate::code::save_file(&path, &encode_file(body, side.enc, side.wide)) {
             Ok(()) => {
                 let now = stamp(&path);
-                let was = side.enc;
-                let enc = if was == Enc::Utf16 { Enc::Utf8Bom } else { was };
+                let (enc, wide) = (side.enc, side.wide);
+                // The folder list may no longer be right.
+                if let Some(f) = &mut self.folders {
+                    f.want = true;
+                }
                 // The texts kept to step back to no longer match the file: they count as edited.
                 let undo = self.undo.iter_mut().flatten();
                 for old in self.hist.iter_mut().chain(&mut self.redo).map(|h| &mut h.1).chain(undo).filter(|s| s.path.as_ref() == Some(&path)) {
                     old.edited = true;
-                    old.enc = enc;
+                    (old.enc, old.wide) = (enc, wide);
                     old.stamp = now;
                 }
                 let s = self.side_mut(right);
                 s.edited = false;
-                s.enc = enc;
                 s.stamp = now;
                 let name = s.name.clone();
                 if let Some(body) = fixed {
@@ -1960,11 +2372,7 @@ impl State {
                     s.reindex();
                     self.touch();
                 }
-                if was == Enc::Utf16 {
-                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {} (dạng UTF-8)", name)));
-                } else {
-                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", name)));
-                }
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", name)));
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
         }
@@ -1994,6 +2402,10 @@ impl State {
         let mut n = 0;
         for right in [false, true] {
             let Some(path) = self.side_mut(right).path.clone() else { continue };
+            // A side of the folder list without that file: still nothing to read.
+            if self.side_mut(right).stamp.is_none() && !path.exists() {
+                continue;
+            }
             match Side::open(path) {
                 Ok(s) => {
                     *self.side_mut(right) = s;
@@ -2016,6 +2428,7 @@ impl State {
                 let name = if right { &self.right.name } else { &self.left.name };
                 (t("Tệp đã đổi trên đĩa"), tf(format!("{name} đã bị chương trình khác sửa (hoặc xoá) từ lúc mở ở đây. Lưu sẽ ghi đè các thay đổi đó.")), t("Vẫn lưu"))
             }
+            Ask::Leave(_) => (t("Mở tệp khác?"), t("Tệp đang mở có thay đổi chưa lưu. Mở tệp khác sẽ bỏ các thay đổi đó.").to_string(), t("Bỏ thay đổi")),
         };
         let (mut yes, mut no) = (false, false);
         let r = egui::Modal::new(egui::Id::NULL.with("tbdiff-ask"))
@@ -2036,6 +2449,7 @@ impl State {
             match ask {
                 Ask::Reload => self.reload(ctx),
                 Ask::Overwrite(right) => self.save_side(ctx, right, true),
+                Ask::Leave(n) => self.open_pair(ctx, n, true),
             }
         } else if no || r.should_close() {
             self.ask = None;
@@ -2050,21 +2464,27 @@ impl State {
         let ctx = ui.ctx().clone();
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The row starts as tall as its buttons: the lower view switch sat a pixel high.
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 let before = self.view;
-                kit::seg(ui, p, &mut self.view, &[(View::Input, t("Soạn")), (View::Side, t("Song song")), (View::Unified, t("Hợp nhất"))]);
+                let mut views = vec![(View::Input, t("Soạn")), (View::Side, t("Song song")), (View::Unified, t("Hợp nhất"))];
+                if self.folders.is_some() {
+                    views.insert(0, (View::Folders, t("Thư mục")));
+                }
+                kit::seg(ui, p, &mut self.view, &views);
                 if self.view != before {
                     self.scroll_to = Some(0.0);
                     self.cur = None;
                     self.save();
                 }
-                let comparing = self.view != View::Input;
+                let comparing = self.comparing();
                 let nb = self.diff.as_ref().map_or(0, |d| d.blocks.len());
                 if comparing && nb > 0 {
                     // Previous, the counter, next and the two copy buttons.
                     group(ui, p, 202.0);
-                    if kit::btn(ui, p, "chevron-left", "").on_hover_text(t("Thay đổi trước (Shift+F7)")).clicked() {
+                    if kit::btn(ui, p, "chevron-up", "").on_hover_text(t("Thay đổi trước (Shift+F7)")).clicked() {
                         self.go(-1);
                     }
                     let counter = match self.cur {
@@ -2073,7 +2493,7 @@ impl State {
                     };
                     let (r, _) = ui.allocate_exact_size(Vec2::new(58.0, 30.0), Sense::hover());
                     ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, counter, FontId::proportional(12.5), p.fg);
-                    if kit::btn(ui, p, "chevron-right", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).clicked() {
+                    if kit::btn(ui, p, "chevron-down", "").on_hover_text(t("Thay đổi kế tiếp (F7)")).clicked() {
                         self.go(1);
                     }
                     let can = self.ready() && self.cur.is_some();
@@ -2085,6 +2505,14 @@ impl State {
                     if r.on_hover_text(t("Sao chép thay đổi đang chọn sang bên phải (Alt+→)")).on_disabled_hover_text(t("Chọn một thay đổi (F7) trước")).clicked() {
                         self.apply_change(&ctx, false);
                     }
+                }
+                if self.view == View::Folders {
+                    group(ui, p, 66.0);
+                    if kit::btn(ui, p, "refresh", "").on_hover_text(t("So sánh lại hai thư mục (F5)")).clicked() {
+                        self.rescan();
+                    }
+                    self.more_menu(ui, p);
+                    return;
                 }
                 // The actions: labels are dropped while the group does not fit on what is left of the
                 // row, and when it does not fit even so, on a row of its own.
@@ -2105,7 +2533,7 @@ impl State {
                     }
                 }
                 if comparing {
-                    if kit::btn(ui, p, "search", label(0)).on_hover_text(t("Tìm trong hai văn bản (Ctrl+F)")).clicked() {
+                    if btn_if(ui, p, any, "search", label(0)).on_hover_text(t("Tìm trong hai văn bản (Ctrl+F)")).on_disabled_hover_text(t("Chưa có gì để so sánh")).clicked() {
                         self.find.open = true;
                         self.find.focus = true;
                     }
@@ -2193,7 +2621,7 @@ impl State {
                 let r = ui.add_enabled(on, egui::Button::new(label).shortcut_text(RichText::new(keys).size(11.5).color(p.fg3)));
                 (if why.is_empty() { r } else { r.on_disabled_hover_text(why) }).clicked()
             };
-            if self.view != View::Input {
+            if self.comparing() {
                 if item(ui, true, t("Đổi bên"), "", "") {
                     self.swap();
                 }
@@ -2202,10 +2630,16 @@ impl State {
                     self.paste_clipboard(&ctx, now);
                 }
             }
-            let files = self.left.path.is_some() || self.right.path.is_some();
             if item(ui, true, t("Mở hai tệp…"), "", "") {
                 self.pick_two(&ctx);
             }
+            if item(ui, true, t("So sánh hai thư mục…"), "", "") {
+                self.pick_folders();
+            }
+            if self.view == View::Folders {
+                return;
+            }
+            let files = self.left.path.is_some() || self.right.path.is_some();
             if item(ui, files, t("Tải lại tệp từ đĩa"), "F5", t("Chưa mở tệp nào để tải lại")) {
                 self.ask_reload(&ctx);
             }
@@ -2216,7 +2650,7 @@ impl State {
                 ctx.copy_text(self.patch());
                 kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch"));
             }
-            let one = ready && self.view != View::Input && self.cur.is_some();
+            let one = ready && self.comparing() && self.cur.is_some();
             if item(ui, one, t("Sao chép patch chỉ của thay đổi đang chọn"), "", t("Chọn một thay đổi (F7) để sao chép riêng patch của nó")) {
                 if let Some(s) = self.patch_one() {
                     ctx.copy_text(s);
@@ -2271,16 +2705,47 @@ impl State {
         }
     }
 
+    fn folder_status(&self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(f) = &self.folders else { return };
+        let mut left = Vec::new();
+        let mut right = vec![tf(format!("Không so các thư mục {}", folders::SKIP.join(", ")))];
+        if let Some(r) = &f.report {
+            let n = |w| r.rows.iter().filter(|x| x.what == w).count();
+            left.push(tf(format!("{} tệp khác nhau", n(folders::What::Changed))));
+            left.push(tf(format!("{} chỉ bên trái", n(folders::What::OnlyLeft))));
+            left.push(tf(format!("{} chỉ bên phải", n(folders::What::OnlyRight))));
+            left.push(tf(format!("{} tệp giống nhau", r.same)));
+            if r.unread > 0 {
+                left.push(tf(format!("{} mục không đọc được", r.unread)));
+            }
+            if r.cut {
+                left.push(tf(format!("Chỉ so {} tệp đầu", folders::MAX_FILES)));
+            }
+        }
+        if f.rx.is_some() {
+            right = vec![t("Đang so sánh…").to_string()];
+        }
+        ui.spacing_mut().interact_size.y = 18.0;
+        kit::status_bar(ui, p, &left, &right);
+        ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top(), Stroke::new(1.0, p.border));
+    }
+
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.view == View::Folders {
+            self.folder_status(ui, p);
+            return;
+        }
         let mut left = Vec::new();
         let mut right = Vec::new();
         let empty = self.left.text.is_empty() && self.right.text.is_empty();
         if let Some(d) = self.diff.as_ref().filter(|_| !empty) {
-            left.push(format!("+{}  −{}", d.added, d.removed));
-            left.push(tf(format!("{} thay đổi", d.blocks.len())));
-            if d.blocks.is_empty() && !(d.left.is_empty() && d.right.is_empty()) {
-                left.push(t("Giống nhau").to_string());
-            } else if !d.blocks.is_empty() {
+            if d.blocks.is_empty() {
+                // Texts that differ only in their line ends are not called the same.
+                let same = d.exact || self.opts != Opts::default();
+                left.push(if same { t("Giống nhau") } else { t("Chỉ khác cách xuống dòng") }.to_string());
+            } else {
+                left.push(format!("+{}  −{}", d.added, d.removed));
+                left.push(tf(format!("{} thay đổi", d.blocks.len())));
                 left.push(tf(format!("Giống {:.0}%", (engine::similarity(d) * 100.0).floor())));
             }
         }
@@ -2298,7 +2763,8 @@ impl State {
             right.push(t("So sánh thất bại").to_string());
         } else if self.job.is_some() || self.diff_gen != self.gen {
             right.push(t("Đang so sánh…").to_string());
-        } else if self.view != View::Input && self.diff.as_ref().is_some_and(|d| !d.blocks.is_empty()) {
+        } else if self.comparing() && ui.available_width() > 560.0 && self.diff.as_ref().is_some_and(|d| !d.blocks.is_empty()) {
+            // Only with room to spare: in a narrow pane it cut the counts on the left.
             right.push(t("F7 / Shift+F7: thay đổi kế tiếp / trước").to_string());
         }
         // The row is as tall as a control by default, more than this bar: its text hung low.
@@ -2306,7 +2772,7 @@ impl State {
         kit::status_bar(ui, p, &left, &right);
         ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top(), Stroke::new(1.0, p.border));
         // The added / removed counts in colour over the first item.
-        if let Some(d) = self.diff.as_ref().filter(|_| !empty) {
+        if let Some(d) = self.diff.as_ref().filter(|d| !empty && !d.blocks.is_empty()) {
             let r = ui.min_rect();
             let font = FontId::proportional(11.5);
             let plus = format!("+{}", d.added);
@@ -2318,6 +2784,96 @@ impl State {
             ui.painter().text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, &plus, font.clone(), crate::theme::readable(GREEN, p.panel, p.fg, 3.0));
             let minus_x = x + w + ui.fonts_mut(|f| f.layout_no_wrap("  ".into(), font.clone(), p.fg).size().x);
             ui.painter().text(egui::pos2(minus_x, y), egui::Align2::LEFT_CENTER, format!("−{}", d.removed), font, crate::theme::readable(RED, p.panel, p.fg, 3.0));
+        }
+    }
+
+    // ---------- folder list ----------
+
+    /// Compares the two folders again.
+    fn rescan(&mut self) {
+        if let Some(f) = &mut self.folders {
+            f.want = true;
+        }
+    }
+
+    fn folder_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let Some(f) = &mut self.folders else {
+            self.view = View::Input;
+            return;
+        };
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // The two folders over the list, like the file names over a comparison.
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, p.bg2);
+        ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
+        let (a, b) = r.split_left_right_at_fraction(0.5);
+        for (k, (half, dir)) in [(a, &f.left), (b, &f.right)].into_iter().enumerate() {
+            let full = dir.display().to_string();
+            let name = kit::elide_middle(ui, &full, half.width() - 20.0, 12.0);
+            ui.painter().text(egui::pos2(half.left() + 10.0, half.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(12.0), p.fg2);
+            ui.interact(half, ui.scope_id().with(("tbdiff-dir", k)), Sense::hover()).on_hover_text(full);
+        }
+        ui.painter().vline(b.left(), r.y_range(), Stroke::new(1.0, p.border));
+        let Some(rep) = &f.report else {
+            if f.rx.is_some() || f.want {
+                kit::loading(ui, p, t("Đang so sánh hai thư mục…"));
+            } else {
+                kit::empty_state(ui, p, "alert", RichText::new(t("Không so sánh được hai thư mục")).family(crate::theme::semibold()).size(15.0), t("Bấm F5 để thử lại."), |_| {});
+            }
+            return;
+        };
+        if rep.rows.is_empty() {
+            let (title, help) = if rep.unread > 0 || rep.cut {
+                (t("Chưa thấy khác biệt"), t("Có tệp hoặc thư mục không đọc được, nên chưa chắc hai bên giống nhau.").to_string())
+            } else if rep.same == 0 {
+                (t("Hai thư mục đều không có tệp nào"), String::new())
+            } else {
+                (t("Hai thư mục giống nhau"), tf(format!("{} tệp giống hệt nhau.", rep.same)))
+            };
+            kit::empty_state(ui, p, if rep.unread > 0 || rep.cut { "alert" } else { "ok" }, RichText::new(title).family(crate::theme::semibold()).size(15.0), &help, |_| {});
+            return;
+        }
+        const H: f32 = 28.0;
+        let tags = [t("Khác nội dung"), t("Chỉ bên trái"), t("Chỉ bên phải")];
+        let font = FontId::proportional(12.0);
+        let tag_w = tags.iter().map(|s| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), font.clone(), p.fg).size().x)).fold(0.0, f32::max);
+        let mut open = None;
+        let mut sa = egui::ScrollArea::vertical().id_salt("tbdiff-folders").auto_shrink([false; 2]);
+        if let Some(c) = f.cur.filter(|_| std::mem::take(&mut f.show_cur)) {
+            sa = sa.vertical_scroll_offset((c as f32 * H - ui.available_height() * 0.4).max(0.0));
+        }
+        sa.show_rows(ui, H, rep.rows.len(), |ui, range| {
+            for k in range {
+                let row = &rep.rows[k];
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), H), Sense::click());
+                if f.cur == Some(k) {
+                    ui.painter().rect_filled(r, 0.0, p.sel);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, 0.0, p.bg3);
+                }
+                let (tag, c) = match row.what {
+                    folders::What::Changed => (tags[0], AMBER),
+                    folders::What::OnlyLeft => (tags[1], RED),
+                    folders::What::OnlyRight => (tags[2], GREEN),
+                };
+                let ground = if f.cur == Some(k) { p.sel } else { p.bg };
+                ui.painter().circle_filled(egui::pos2(r.left() + 15.0, r.center().y), 3.5, crate::theme::readable(c, ground, p.fg, 3.0));
+                ui.painter().text(egui::pos2(r.left() + 26.0, r.center().y), egui::Align2::LEFT_CENTER, tag, font.clone(), p.fg2);
+                let x = r.left() + 26.0 + tag_w + 20.0;
+                let name = kit::elide_middle(ui, &row.rel, r.right() - 12.0 - x, 13.0);
+                let short = name != row.rel;
+                ui.painter().text(egui::pos2(x, r.center().y), egui::Align2::LEFT_CENTER, name, FontId::proportional(13.0), p.fg);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, f.cur == Some(k), &row.rel));
+                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let resp = if short { resp.on_hover_text(&row.rel) } else { resp };
+                if resp.clicked() {
+                    open = Some(k);
+                }
+            }
+        });
+        if let Some(k) = open {
+            self.open_pair(&ctx, k, false);
         }
     }
 
@@ -2373,10 +2929,17 @@ impl State {
                 paste = r.on_hover_text(t("Dán từ bộ nhớ tạm, thay nội dung hiện có")).clicked();
                 let r = if compact { kit::btn(ui, p, "folder", "").on_hover_text(t("Mở tệp…")) } else { kit::btn(ui, p, "folder", t("Mở tệp…")) };
                 open = r.clicked();
-                let info = if side.text.is_empty() { String::new() } else { tf(format!("{} dòng", side.lines())) };
+                let info = if side.text.is_empty() { String::new() } else { tf(format!("Số dòng: {}", side.lines())) };
                 let room = (ui.available_width() - 8.0).max(0.0);
-                let label = if side.name.is_empty() { info } else { format!("{} · {}", side.name, info) };
-                let label = kit::elide(ui, &label, room, 12.0);
+                // A long file name is cut, never the line count after it.
+                let label = if side.name.is_empty() {
+                    kit::elide(ui, &info, room, 12.0)
+                } else {
+                    let tail = if info.is_empty() { info } else { format!(" · {info}") };
+                    let tail_w = ui.fonts_mut(|f| f.layout_no_wrap(tail.clone(), FontId::proportional(12.0), p.fg3).size().x);
+                    let name = kit::elide_middle(ui, &side.name, room - tail_w, 12.0);
+                    if name.is_empty() { kit::elide(ui, &side.name, room, 12.0) } else { name + &tail }
+                };
                 let r = ui.label(RichText::new(label).size(12.0).color(p.fg3));
                 if let Some(path) = &side.path {
                     r.on_hover_text(path.display().to_string());
@@ -2420,7 +2983,7 @@ impl State {
                     egui::ScrollArea::both().id_salt(("tbdiff-edit", right)).auto_shrink([false; 2]).show(ui, |ui| {
                         let hint = t("Gõ, dán (Ctrl+V) hoặc thả tệp vào đây");
                         let size = ui.available_size();
-                        let r = ui.add(egui::TextEdit::multiline(&mut side.text).code_editor().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6))).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
+                        let r = ui.add(egui::TextEdit::multiline(&mut side.text).id_salt(("tbdiff-text", right, side.serial)).code_editor().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6))).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
                         if r.changed() {
                             side.reindex();
                             side.edited = true;
@@ -2461,11 +3024,14 @@ impl State {
 
     fn compare(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        // A file dropped on one half of the side-by-side view goes to that side.
+        let area = ui.available_rect_before_wrap();
+        self.ed_rects = if self.view == View::Side { let (a, b) = area.split_left_right_at_fraction(0.5); [a, b] } else { [Rect::NOTHING; 2] };
         if self.left.text.is_empty() && self.right.text.is_empty() {
             let mut go_input = false;
             let mut open = false;
             let mut clip = false;
-            kit::empty_state(ui, p, "split", RichText::new(t("Chưa có gì để so sánh")).family(crate::theme::semibold()).size(15.0), t("Dán hoặc gõ hai văn bản ở thẻ Soạn, mở hai tệp, hoặc thả hai tệp vào cửa sổ."), |ui| {
+            kit::empty_state(ui, p, "split", RichText::new(t("Chưa có gì để so sánh")).family(crate::theme::semibold()).size(15.0), t("Dán hoặc gõ hai văn bản ở thẻ Soạn, mở hai tệp, hoặc thả hai tệp hay hai thư mục vào cửa sổ."), |ui| {
                 kit::centered_row(ui, |ui| {
                     go_input = kit::btn(ui, p, "edit", t("Nhập văn bản")).clicked();
                     open = kit::btn(ui, p, "folder", t("Mở hai tệp…")).clicked();
@@ -2531,15 +3097,17 @@ impl State {
             }
         }
         let uni = self.view == View::Unified;
-        let full = ui.available_rect_before_wrap();
         let mm_w = 12.0;
+        if !uni {
+            // Over the minimap too, which then starts level with the first row.
+            let w = ui.available_width() - mm_w - 4.0;
+            self.side_header(ui, p, w);
+        }
+        let full = ui.available_rect_before_wrap();
         let main = Rect::from_min_max(full.min, egui::pos2(full.max.x - mm_w - 4.0, full.max.y));
-        let mm = Rect::from_min_max(egui::pos2(full.max.x - mm_w - 2.0, full.min.y + 2.0), egui::pos2(full.max.x - 2.0, full.max.y - 2.0));
+        let mm = Rect::from_min_max(egui::pos2(full.max.x - mm_w - 2.0, full.min.y), egui::pos2(full.max.x - 2.0, full.max.y - 2.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            if !uni {
-                self.side_header(ui, p, main.width());
-            }
             self.rows(ui, p, &d, uni);
         });
         self.minimap(ui, p, mm);
@@ -2576,6 +3144,8 @@ impl State {
                     }
                 }
                 let n = self.find.hits.len();
+                // Its place now, its text once the buttons after it have moved on.
+                let (count, _) = ui.allocate_exact_size(Vec2::new(64.0, 30.0), Sense::hover());
                 if btn_if(ui, p, n > 0, "chevron-up", "").on_hover_text(t("Kết quả trước (Shift+Enter)")).clicked() {
                     step = -1;
                 }
@@ -2592,7 +3162,7 @@ impl State {
                     (Some(k), _) => format!("{} / {n}", k + 1),
                     _ => format!("– / {n}"),
                 };
-                ui.label(RichText::new(label).size(12.5).color(p.fg2));
+                ui.painter().text(count.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(12.5), p.fg2);
             });
         });
         let y = ui.cursor().top();
@@ -2637,8 +3207,9 @@ impl State {
 
     fn side_header(&mut self, ui: &mut egui::Ui, p: &Palette, w: f32) {
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
-        ui.painter().rect_filled(r, 0.0, p.bg2);
-        ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
+        let band = r.with_max_x(ui.max_rect().right());
+        ui.painter().rect_filled(band, 0.0, p.bg2);
+        ui.painter().hline(band.x_range(), r.bottom() - 0.5, Stroke::new(1.0, p.border));
         let half = r.width() / 2.0;
         let font = FontId::proportional(12.0);
         let mut save = None;
@@ -2646,6 +3217,9 @@ impl State {
             let x = r.left() + half * k as f32 + 10.0;
             let fallback = if k == 0 { t("Văn bản gốc (trái)") } else { t("Văn bản mới (phải)") };
             let mut name = if s.name.is_empty() { fallback.to_string() } else { s.name.clone() };
+            if s.path.is_some() && s.stamp.is_none() {
+                name = format!("{name} {}", t("(chưa có tệp này)"));
+            }
             // An opened file changed here (typed or a copied change) can be saved from here.
             let dirty = s.dirty();
             let hr = Rect::from_min_size(egui::pos2(r.left() + half * k as f32, r.top()), Vec2::new(half - if dirty { 32.0 } else { 0.0 }, r.height()));
@@ -2691,6 +3265,7 @@ impl State {
         sa = sa.max_height((ui.available_height() - bar_h).max(ROW_H));
         let hscroll = self.hscroll;
         // The rows the find bar matches.
+        self.find.low = if self.find.open { self.find.text.to_lowercase() } else { String::new() };
         let hits = if self.find.open { std::mem::take(&mut self.find.hits) } else { Vec::new() };
         let hit = self.find.at.and_then(|k| hits.get(k).copied());
         // A click on a changed row makes its change the current one; the right-click menu copies
@@ -2752,11 +3327,9 @@ impl State {
                         });
                         let w_line = if uni { self.paint_uline(ui, p, d, i, r, gw, &font, &num_font, hscroll) } else { self.paint_row(ui, p, d, i, r, gw, &font, &num_font, hscroll) };
                         max_w = max_w.max(w_line);
-                        if hits.binary_search(&i).is_ok() {
-                            ui.painter().rect_filled(r, 0.0, AMBER.gamma_multiply(0.16));
-                            if hit == Some(i) {
-                                ui.painter().rect_stroke(r, 0.0, Stroke::new(1.5, AMBER), egui::StrokeKind::Inside);
-                            }
+                        // The text itself is marked in every row; the row shown now has a frame.
+                        if hit == Some(i) {
+                            ui.painter().rect_stroke(r, 0.0, Stroke::new(1.5, AMBER), egui::StrokeKind::Inside);
                         }
                         if cur_block.as_ref().is_some_and(|b| b.contains(&i)) {
                             ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), 0.0, p.accent);
@@ -2767,6 +3340,14 @@ impl State {
         });
         if self.find.open {
             self.find.hits = hits;
+        }
+        if !uni {
+            // The line between the sides goes on below the last row of a short text.
+            let r = out.inner_rect;
+            let y = r.top() + n as f32 * ROW_H - out.state.clamped_offset().y;
+            if y < r.bottom() {
+                ui.painter().vline(r.left() + (r.width() / 2.0).floor() + 0.5, y..=r.bottom(), Stroke::new(1.0, p.border));
+            }
         }
         self.off = out.state.clamped_offset().y;
         self.view_h = out.inner_rect.height();
@@ -2843,7 +3424,7 @@ impl State {
 
     /// Paints one half (gutter + text) of a row; returns the text width.
     #[allow(clippy::too_many_arguments)]
-    fn paint_text(ui: &egui::Ui, p: &Palette, r: Rect, num: Option<u32>, text: &str, spans: &[Range<usize>], bg: Option<(Color32, Color32)>, gw: f32, font: &FontId, num_font: &FontId, hscroll: f32, ws_col: Option<Color32>) -> f32 {
+    fn paint_text(ui: &egui::Ui, p: &Palette, r: Rect, num: Option<u32>, text: &str, spans: &[Range<usize>], bg: Option<(Color32, Color32)>, gw: f32, font: &FontId, num_font: &FontId, hscroll: f32, ws_col: Option<Color32>, needle: &str) -> f32 {
         let painter = ui.painter();
         if let Some((line_bg, _)) = bg {
             painter.rect_filled(r, 0.0, line_bg);
@@ -2854,7 +3435,7 @@ impl State {
         }
         let tr = Rect::from_min_max(egui::pos2(g.right() + 4.0, r.top()), r.max);
         let hl = bg.map_or(Color32::TRANSPARENT, |b| b.1);
-        let galley = painter.layout_job(line_job(text, if bg.is_some() { spans } else { &[] }, font, p.fg, hl, ws_col));
+        let galley = painter.layout_job(line_job(text, if bg.is_some() { spans } else { &[] }, &engine::find_in(engine::shown(text), needle), font, p.fg, hl, ws_col));
         let w = galley.size().x;
         let pos = egui::pos2(tr.left() + 4.0 - hscroll, tr.center().y - galley.size().y / 2.0);
         painter.with_clip_rect(tr.intersect(painter.clip_rect())).galley(pos, galley, p.fg);
@@ -2882,7 +3463,7 @@ impl State {
                 Some(n) => {
                     let text = &lines[n as usize];
                     let faint = row.kind == Kind::Ign;
-                    let tw = Self::paint_text(ui, p, rect, Some(n), text, spans, bg, gw, font, num_font, hscroll, self.show_ws.then_some(p.fg3));
+                    let tw = Self::paint_text(ui, p, rect, Some(n), text, spans, bg, gw, font, num_font, hscroll, self.show_ws.then_some(p.fg3), &self.find.low);
                     if faint {
                         ui.painter().rect_filled(rect, 0.0, p.bg.gamma_multiply(0.35));
                     }
@@ -2942,9 +3523,9 @@ impl State {
             (b'+', true) => crate::theme::readable(GREEN, p.bg, p.fg, 3.0),
             _ => p.fg3,
         };
-        ui.painter().text(egui::pos2(g2.right() + 8.0, r.center().y), egui::Align2::CENTER_CENTER, (u.sign as char).to_string(), font.clone(), sign_c);
+        ui.painter().text(egui::pos2(g2.right() + 8.0, r.center().y), egui::Align2::CENTER_CENTER, if u.sign == b'-' { "−".to_string() } else { (u.sign as char).to_string() }, font.clone(), sign_c);
         let tr = Rect::from_min_max(egui::pos2(g2.right() + 10.0, r.top()), r.max);
-        let tw = Self::paint_text(ui, p, tr, None, text, &ref_spans, bg.map(|b| (Color32::TRANSPARENT, b.1)), 6.0, font, num_font, hscroll, self.show_ws.then_some(p.fg3));
+        let tw = Self::paint_text(ui, p, tr, None, text, &ref_spans, bg.map(|b| (Color32::TRANSPARENT, b.1)), 6.0, font, num_font, hscroll, self.show_ws.then_some(p.fg3), &self.find.low);
         if !u.change && u.sign != b' ' {
             ui.painter().rect_filled(r, 0.0, p.bg.gamma_multiply(0.35));
         }
@@ -2957,7 +3538,8 @@ impl State {
         painter.rect_filled(mm, 4.0, p.bg2);
         let lay = self.lay();
         let n = lay.disp.len().max(1) as f32;
-        let h = mm.height();
+        // A text shorter than the view: each mark level with its row, not stretched down the bar.
+        let h = mm.height().min(n * ROW_H);
         let mut last: Option<(i32, u8)> = None;
         for &(i, c) in &lay.marks {
             let y = mm.top() + i as f32 / n * h;
@@ -2969,7 +3551,7 @@ impl State {
             let col = match c {
                 1 => RED,
                 2 => GREEN,
-                _ => Color32::from_rgb(0xd2, 0x99, 0x22),
+                _ => AMBER,
             };
             painter.rect_filled(Rect::from_min_size(egui::pos2(mm.left() + 2.0, y), Vec2::new(mm.width() - 4.0, (h / n).max(2.0))), 1.0, col);
         }
@@ -3394,6 +3976,51 @@ mod tests {
     }
 
     #[test]
+    fn two_folders_list_what_differs() {
+        use super::folders::{compare, Row, What};
+        let root = std::env::temp_dir().join(format!("devsuite-tbdiff-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |rel: &str, text: &str| {
+            let f = root.join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        };
+        put("a/same.txt", "x\n");
+        put("b/same.txt", "x\n");
+        put("a/src/size.rs", "one");
+        put("b/src/size.rs", "three");
+        put("a/src/bytes.rs", "abc");
+        put("b/src/bytes.rs", "abd");
+        put("a/old.txt", "");
+        put("b/Tiếng Việt/mới.txt", "é");
+        put("a/.git/config", "1");
+        put("b/node_modules/x/index.js", "1");
+        let rep = compare(&root.join("a"), &root.join("b"), &|| false);
+        let row = |rel: &str, what| Row { rel: rel.into(), what };
+        assert_eq!(rep.rows, [row("old.txt", What::OnlyLeft), row("src/bytes.rs", What::Changed), row("src/size.rs", What::Changed), row("Tiếng Việt/mới.txt", What::OnlyRight)]);
+        assert_eq!((rep.same, rep.unread, rep.cut), (1, 0, false));
+        let gone = compare(&root.join("a"), &root.join("missing"), &|| false);
+        assert_eq!((gone.unread, gone.rows.len()), (1, 4), "a folder that cannot be read is said so");
+        assert!(compare(&root.join("a"), &root.join("b"), &|| true).rows.is_empty(), "stopped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn found_text_is_marked_where_it_stands() {
+        assert_eq!(find_in("Total = total(TOTAL)", "total"), vec![0..5, 8..13, 14..19]);
+        assert_eq!(find_in("Tổng TIỀN", "tiền"), vec![7..13]);
+        // "İ" is two characters in lower case; both belong to the one in the line.
+        assert_eq!(find_in("aİb", "b"), vec![3..4]);
+        assert_eq!(find_in("aİb", "i"), vec![1..3]);
+        assert!(find_in("abc", "").is_empty() && find_in("", "a").is_empty());
+        // Found text over changed text: cut where either starts or ends.
+        assert_eq!(super::pieces("abcdef", &[1..4], &[3..5]), vec![(0..1, false, false), (1..3, true, false), (3..4, true, true), (4..5, false, true), (5..6, false, false)]);
+        assert_eq!(super::pieces("ab", &[], &[]), vec![(0..2, false, false)]);
+        assert!(super::pieces("", &[0..3], &[]).is_empty());
+        assert_eq!(super::pieces("é", &[1..2], &[]), vec![(0..2, false, false)], "inside a character");
+    }
+
+    #[test]
     fn copied_changes_kept_to_step_back_are_bounded() {
         let mut h = Vec::new();
         for k in 0..super::HIST_MAX + 5 {
@@ -3417,6 +4044,53 @@ mod tests {
         assert_eq!(decode_text(&nobom).map(|x| x.1), Some(Enc::Utf16));
         assert_eq!(decode_text(&[0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00]), None, "binary");
         assert_eq!(decode_text(&[b'a', 0xff, b'b']).map(|x| x.1), Some(Enc::Lossy));
+    }
+
+    #[test]
+    fn files_are_stored_as_they_were() {
+        use super::{decode_file, encode_file, Enc};
+        let wide = |s: &str, be: bool| -> Vec<u8> { s.encode_utf16().flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).collect() };
+        let all: [(Vec<u8>, Enc); 7] = [
+            (b"a\r\nb".to_vec(), Enc::Utf8),
+            (Vec::new(), Enc::Utf8),
+            ("\u{feff}Việt\n".as_bytes().to_vec(), Enc::Utf8Bom),
+            (wide("\u{feff}Tiếng 😀\r\n", false), Enc::Utf16),
+            (wide("\u{feff}Tiếng 😀\r\n", true), Enc::Utf16),
+            (wide("\u{feff}", false), Enc::Utf16),
+            (wide("Name  Value\r\n", false), Enc::Utf16),
+        ];
+        for (bytes, want) in all {
+            let (text, enc, w) = decode_file(&bytes).unwrap();
+            assert_eq!(enc, want);
+            assert_eq!(encode_file(&text, enc, w), bytes);
+        }
+        // Damaged UTF-16 is never written back: an odd byte at the end, half a character.
+        assert_eq!(decode_file(&[0xff, 0xfe, b'a', 0, b'b']).map(|x| x.1), Some(Enc::Lossy));
+        assert_eq!(decode_file(&[0xff, 0xfe, 0x00, 0xd8]).map(|x| x.1), Some(Enc::Lossy));
+        assert_eq!(decode_file(&[b'a', 0xff]).map(|x| x.1), Some(Enc::Lossy));
+    }
+
+    #[test]
+    fn unsaved_edits_stay_in_the_undo_step() {
+        let side = |text: &str, file: bool, edited| super::Side { text: text.into(), path: file.then(|| "x.txt".into()), edited, ..Default::default() };
+        let mut slot = None;
+        super::keep_undo(&mut slot, side("clean", true, false));
+        assert_eq!(slot.as_ref().unwrap().text, "clean");
+        super::keep_undo(&mut slot, side("edited", true, true));
+        super::keep_undo(&mut slot, side("another file", true, false));
+        super::keep_undo(&mut slot, side("", false, false));
+        assert_eq!(slot.as_ref().unwrap().text, "edited");
+        super::keep_undo(&mut slot, side("typed", false, true));
+        assert_eq!(slot.as_ref().unwrap().text, "typed");
+        super::keep_undo(&mut slot, side("", true, true));
+        assert_eq!(slot.as_ref().unwrap().text, "", "a file emptied but not saved");
+    }
+
+    #[test]
+    fn a_text_copied_whole_keeps_its_line_ends() {
+        let src = "a\r\nb\nc\r\nd";
+        let x = d("", src);
+        assert_eq!(take_block_text(&x, 0..4, true, "", src, false), src);
     }
 
     #[test]
