@@ -213,6 +213,53 @@ impl LineIndexer {
     }
 }
 
+/// Bytes that tell a log that grew from another file under the same name: its first ones, and the
+/// last ones indexed (many logs open with the same banner). NUL padding at the end of either is left
+/// out: a file allocated ahead of its text gets the text there later, and is still the same log.
+#[derive(Clone, Default)]
+struct FileSig {
+    head: Vec<u8>,
+    /// Where `tail` ends in the file.
+    end: u64,
+    tail: Vec<u8>,
+}
+
+fn trim_nul(b: &[u8]) -> &[u8] {
+    &b[..b.iter().rposition(|c| *c != 0).map_or(0, |i| i + 1)]
+}
+
+impl FileSig {
+    /// Notes the bytes just indexed, `chunk` at offset `at`.
+    fn feed(&mut self, at: u64, chunk: &[u8]) {
+        let b = trim_nul(chunk);
+        if b.is_empty() {
+            return;
+        }
+        if self.end != at {
+            self.tail.clear();
+        }
+        self.tail.extend_from_slice(&b[b.len().saturating_sub(256)..]);
+        let over = self.tail.len().saturating_sub(256);
+        self.tail.drain(..over);
+        self.end = at + b.len() as u64;
+    }
+
+    /// `f` still has the bytes indexed last.
+    fn tail_in(&self, f: &mut File) -> std::io::Result<bool> {
+        Ok(self.tail.is_empty() || read_at(f, self.end - self.tail.len() as u64, self.tail.len() as u64)? == self.tail)
+    }
+
+    /// `f` is the file that was indexed (it may have grown).
+    fn holds(&self, f: &mut File) -> std::io::Result<bool> {
+        Ok(read_at(f, 0, self.head.len() as u64)? == self.head && self.tail_in(f)?)
+    }
+
+    /// An error unless `f` is the file that was indexed.
+    fn check(&self, f: &mut File) -> std::io::Result<()> {
+        if self.holds(f)? { Ok(()) } else { Err(std::io::Error::other(t("File đã bị thay thế trong lúc đang đọc: hãy thử lại"))) }
+    }
+}
+
 /// What the index worker knows about the file.
 pub struct Index {
     pub enc: Enc,
@@ -226,11 +273,13 @@ pub struct Index {
     pub generation: u64,
     pub indexing: bool,
     pub error: Option<String>,
+    /// Belongs to the bytes up to `scanned`.
+    sig: FileSig,
 }
 
 impl Default for Index {
     fn default() -> Self {
-        Index { enc: Enc::Utf8, starts: Vec::new(), scanned: 0, len: 0, generation: 0, indexing: true, error: None }
+        Index { enc: Enc::Utf8, starts: Vec::new(), scanned: 0, len: 0, generation: 0, indexing: true, error: None, sig: FileSig::default() }
     }
 }
 
@@ -266,18 +315,23 @@ struct Shared {
     seen: Mutex<Option<Instant>>,
     /// The page follows this file (tail -f): it keeps polling even while hidden.
     follow: AtomicBool,
+    /// A worker is parked, or about to be: the next frame wakes it.
+    parked: AtomicBool,
     /// The worker threads, woken when the page shows the file again or closes it.
     threads: Mutex<Vec<std::thread::Thread>>,
 }
 
 /// The page counts as hidden when it has not drawn the file for this long.
 const HIDDEN_AFTER: Duration = Duration::from_secs(2);
+/// A page on screen draws itself this often even when nothing happens: a frame is the only sign that
+/// it is still shown, and without one the workers would park and the log stop updating.
+const SHOWN_TICK: Duration = Duration::from_secs(1);
 /// Polling a file that cannot be opened.
 const MISSING_POLL: Duration = Duration::from_secs(2);
 
 impl Shared {
     fn new(track: bool) -> Shared {
-        Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false), seen: Mutex::new(track.then(Instant::now)), follow: AtomicBool::new(false), threads: Mutex::new(Vec::new()) }
+        Shared { index: RwLock::new(Index::default()), stop: AtomicBool::new(false), seen: Mutex::new(track.then(Instant::now)), follow: AtomicBool::new(false), parked: AtomicBool::new(false), threads: Mutex::new(Vec::new()) }
     }
 
     fn hidden(&self) -> bool {
@@ -300,13 +354,12 @@ impl Shared {
         }
     }
 
-    /// Notes that the page drew the file now; wakes the workers when it had been hidden.
+    /// Notes that the page drew the file now; wakes the workers that are parked.
     fn mark_seen(&self) {
-        let was_hidden = self.hidden();
         if let Ok(mut g) = self.seen.lock() {
             *g = Some(Instant::now());
         }
-        if was_hidden {
+        if self.parked.swap(false, Ordering::SeqCst) {
             self.wake();
         }
     }
@@ -316,7 +369,11 @@ impl Shared {
     /// costs no wake-ups at all. (A spurious wake-up only means one more look and park.)
     fn idle(&self, base: Duration) {
         if self.hidden() && !self.follow.load(Ordering::Relaxed) {
-            std::thread::park();
+            self.parked.store(true, Ordering::SeqCst);
+            // Shown since the look above? Then that frame may not have seen the flag.
+            if self.hidden() {
+                std::thread::park();
+            }
         } else {
             std::thread::sleep(base);
         }
@@ -355,20 +412,20 @@ fn read_full(f: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
 const FAILS_SHOWN: u32 = 3;
 
 /// The text of a batch of whole lines (`offs`: their starts, and the end of the last), at most
-/// `max` bytes of each. All of them or an error: a line that was not read must not pass for an
+/// `MAX_LINE_READ` bytes of each. All of them or an error: a line that was not read must not pass for an
 /// empty one.
-fn read_batch(f: &mut File, enc: Enc, offs: &[u64], max: u64) -> std::io::Result<Vec<String>> {
+fn read_batch(f: &mut File, enc: Enc, offs: &[u64]) -> std::io::Result<Vec<String>> {
     let (s, e) = (offs[0], offs[offs.len() - 1]);
     if e - s > FILTER_SPAN {
         // One huge line.
-        return Ok(vec![decode(&read_full(f, s, (e - s).min(max) & !1)?, enc)]);
+        return Ok(vec![decode(&read_full(f, s, (e - s).min(MAX_LINE_READ) & !1)?, enc)]);
     }
     let bytes = read_full(f, s, e - s)?;
     Ok(offs
         .windows(2)
         .map(|w| {
             let a = (w[0] - s) as usize;
-            let b = ((w[1] - s) as usize).min(a + max as usize);
+            let b = ((w[1] - s) as usize).min(a + MAX_LINE_READ as usize);
             let b = if enc == Enc::Utf8 { b } else { a + ((b - a) & !1) };
             decode(&bytes[a..b], enc)
         })
@@ -386,7 +443,6 @@ fn read_range(f: &mut File, enc: Enc, (s, e): (u64, u64)) -> std::io::Result<(St
 }
 
 fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
-    let mut head_sig: Vec<u8> = Vec::new();
     // The encoding guess, and how many bytes it was made from.
     let mut guess = (Enc::Utf8, 0u64);
     let mut guess_len = 0usize;
@@ -396,8 +452,10 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
     let _reg = sh.register();
     while !sh.stop.load(Ordering::Relaxed) {
         // A fresh handle on every round: a rotated log is a new file under the same name.
-        let mut f = match File::open(&path) {
-            Ok(f) => f,
+        // Its size comes with it: a failed size query must not pass for a file cut to nothing (that
+        // drops the bookmarks).
+        let (mut f, len) = match File::open(&path).and_then(|f| f.metadata().map(|m| (f, m.len()))) {
+            Ok(x) => x,
             Err(e) => {
                 let mut w = sh.index.write().unwrap();
                 if w.error.is_none() {
@@ -410,11 +468,12 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                 continue;
             }
         };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         // A head that cannot be read (a range locked by the writer) would look like a new file
         // and restart the index with a wrong encoding guess: wait and look again instead.
-        let head = match read_at(&mut f, 0, len.min(4096)) {
-            Ok(h) => h,
+        let sig = sh.index.read().unwrap().sig.clone();
+        let looked = read_at(&mut f, 0, len.min(4096)).and_then(|h| Ok((sig.tail_in(&mut f)?, h)));
+        let (same_tail, head) = match looked {
+            Ok(x) => x,
             Err(e) => {
                 // Never read yet: say why instead of "loading" for ever.
                 let mut w = sh.index.write().unwrap();
@@ -439,20 +498,22 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
         // A log opened while empty (or with only its first bytes there) was guessed from too little:
         // start again when the full head says something else.
         let reguess = guess_len < 4096 && head.len() > guess_len && now != guess;
-        let reset = ix.is_none() || len < scanned || !head.starts_with(&head_sig) || reguess;
+        let reset = ix.is_none() || len < scanned || !head.starts_with(&sig.head) || !same_tail || reguess;
         if reset {
             guess = now;
             let (enc, bom) = now;
             let bom = bom.min(len);
             let mut w = sh.index.write().unwrap();
             let generation = w.generation + 1;
-            *w = Index { enc, starts: vec![bom], scanned: bom, len, generation, indexing: true, error: None };
+            *w = Index { enc, starts: vec![bom], scanned: bom, len, generation, indexing: true, error: None, sig: FileSig::default() };
             drop(w);
             ix = Some(LineIndexer::new(enc, bom));
             ctx.request_repaint();
         }
         guess_len = head.len();
-        head_sig = head[..head.len().min(256)].to_vec();
+        if reset || trim_nul(&head) != sig.head {
+            sh.index.write().unwrap().sig.head = trim_nul(&head).to_vec();
+        }
         let indexer = ix.as_mut().unwrap();
         let mut pos = sh.index.read().unwrap().scanned;
         if len > pos && f.seek(SeekFrom::Start(pos)).is_ok() {
@@ -474,8 +535,9 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
                 };
                 found.clear();
                 indexer.feed(&buf[..n], &mut found);
-                pos += n as u64;
                 let mut w = sh.index.write().unwrap();
+                w.sig.feed(pos, &buf[..n]);
+                pos += n as u64;
                 w.starts.extend_from_slice(&found);
                 w.scanned = pos;
                 w.len = w.len.max(pos);
@@ -801,6 +863,12 @@ fn yearless_day(m: u32, d: u32, today: chrono::NaiveDate) -> Option<i32> {
     day_number(y, m, d).filter(|n| *n <= today.num_days_from_ce() + 1).or_else(|| day_number(y - 1, m, d))
 }
 
+/// Days a log line can be from, 1970 to 2199. Others are placeholders in its text (`0001-01-01`,
+/// `9999-12-31`), not its stamp.
+fn log_day(day: i32) -> bool {
+    (719_163..803_169).contains(&day)
+}
+
 fn day_number(y: u32, m: u32, d: u32) -> Option<i32> {
     use chrono::Datelike;
     chrono::NaiveDate::from_ymd_opt(y as i32, m, d).map(|x| x.num_days_from_ce())
@@ -922,23 +990,33 @@ fn text_ts(line: &str) -> Option<Ts> {
     }
     let b = &line.as_bytes()[..line.len().min(160)];
     let word = |c: u8| c.is_ascii_alphanumeric();
+    // The end of a placeholder date: its time is no stamp either.
+    let mut skip = 0;
     for i in 0..b.len() {
-        if i > 0 && word(b[i - 1]) {
+        if i < skip || (i > 0 && word(b[i - 1])) {
             continue;
         }
         let c = b[i];
         if c.is_ascii_digit() {
             if let Some((day, e)) = date_at(b, i) {
                 let t = match b.get(e) {
-                    Some(b'T' | b' ' | b'_') => time_at(b, e + 1, true).map(|x| x.0),
+                    Some(b'T' | b' ' | b'_') => time_at(b, e + 1, true),
                     _ => None,
                 };
-                return Some(Ts { day: Some(day), ms: t.unwrap_or(0) });
+                if !log_day(day) {
+                    skip = t.map_or(e, |x| x.1);
+                    continue;
+                }
+                return Some(Ts { day: Some(day), ms: t.map_or(0, |x| x.0) });
             }
             // Apache: 01/May/2024:10:00:00
             if b.get(i + 2) == Some(&b'/') && b.get(i + 6) == Some(&b'/') && b.get(i + 11) == Some(&b':') {
                 if let (Some(d), Some(m), Some(y)) = (digits(b, i, 2), month_at(b, i + 3), digits(b, i + 7, 4)) {
                     if let (Some(day), Some((ms, _, _))) = (day_number(y, m, d), time_at(b, i + 12, false)) {
+                        if !log_day(day) {
+                            skip = i + 20;
+                            continue;
+                        }
                         return Some(Ts { day: Some(day), ms });
                     }
                 }
@@ -1055,7 +1133,7 @@ pub fn fmt_dur(ms: i64) -> String {
 pub struct Hist {
     pub res: i64,
     pub buckets: std::collections::BTreeMap<i64, [u32; 6]>,
-    /// Lines before the first timestamp.
+    /// Lines before the first timestamp (once there are dates: before the first date).
     pub no_ts: u64,
     /// The stamps have dates (else they are times of day).
     pub dated: bool,
@@ -1088,8 +1166,14 @@ impl Hist {
     }
 
     fn add_n(&mut self, t: Ts, slot: usize, n: u32) {
-        if t.day.is_some() {
+        if t.day.is_some() && !self.dated {
+            // Times of day seen before the first date have no place on a line of dates.
+            self.no_ts += std::mem::take(&mut self.buckets).values().flatten().map(|n| *n as u64).sum::<u64>();
+            self.res = 1000;
             self.dated = true;
+        } else if t.day.is_none() && self.dated {
+            self.no_ts += n as u64;
+            return;
         }
         let k = t.key().div_euclid(self.res);
         self.buckets.entry(k).or_default()[slot.min(5)] += n;
@@ -1307,6 +1391,10 @@ struct FilterOut {
     caught_up: bool,
     /// The file cannot be read (the worker goes on trying): the results are not complete.
     error: Option<String>,
+    /// Lines longer than `MAX_LINE_READ`, of which only the start was tested; and whether the
+    /// unfinished last line is one.
+    long: u64,
+    tail_long: bool,
 }
 
 impl FilterOut {
@@ -1447,7 +1535,7 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             continue;
         };
         if offs.len() >= 2 {
-            let texts = match read_batch(f, enc, &offs, MAX_LINE_READ) {
+            let texts = match read_batch(f, enc, &offs) {
                 Ok(t) => t,
                 Err(e) => {
                     file = None;
@@ -1469,7 +1557,9 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
                 }
             }
             next += offs.len() as u64 - 1;
+            let long = offs.windows(2).filter(|w| w[1] - w[0] > MAX_LINE_READ).count() as u64;
             let mut o = out.lock().unwrap();
+            o.long += long;
             // The context shown before the unfinished last line goes: `shown` has it again if
             // that line (now complete) still matches.
             o.set_provisional(&[]);
@@ -1492,7 +1582,7 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
         }
         // Caught up: test the unfinished last line without making it final. It is shown when it
         // matches, or as context after the last match.
-        let last = match tail.filter(|_| !indexing).map(|(line, r)| read_range(f, enc, r).map(|t| (line, t.0))).transpose() {
+        let last = match tail.filter(|_| !indexing).map(|(line, r)| read_range(f, enc, r).map(|t| (line, t.0, t.1))).transpose() {
             Ok(l) => l,
             Err(e) => {
                 file = None;
@@ -1501,7 +1591,8 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             }
         };
         fails = 0;
-        let tail_state = last.and_then(|(line, text)| {
+        let tail_long = last.as_ref().is_some_and(|l| l.2);
+        let tail_state = last.and_then(|(line, text, _)| {
             let hit = m.peek(&text);
             (hit || cx.as_ref().is_some_and(|c| c.wants_next())).then_some((line, hit))
         });
@@ -1514,8 +1605,9 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
         let mut o = out.lock().unwrap();
         let moved = o.set_provisional(&before);
         let changed = moved || o.tail != tail_line || o.tail_hit != tail_hit || o.caught_up == indexing;
-        let changed = changed || o.error.is_some();
+        let changed = changed || o.error.is_some() || o.tail_long != tail_long;
         o.error = None;
+        o.tail_long = tail_long;
         o.tail = tail_line;
         o.tail_hit = tail_hit;
         o.caught_up = !indexing;
@@ -1605,8 +1697,9 @@ fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc
             continue;
         };
         if offs.len() >= 2 {
-            // At most 4 KB of each line: stamps and levels are at the start.
-            let texts = match read_batch(f, enc, &offs, 4096) {
+            // As much of each line as the filter reads: a JSON line has its time at the end, and
+            // cut short it is no JSON at all.
+            let texts = match read_batch(f, enc, &offs) {
                 Ok(t) => t,
                 Err(e) => {
                     file = None;
@@ -1788,13 +1881,51 @@ fn sample_rules() -> Vec<HlRule> {
     ]
 }
 
-/// Writes the lines at `ranges` of `src` to `dest`, one per line ending in "\n": UTF-8 lines are
-/// copied as they are, UTF-16 lines are written as UTF-8. Whole lines, however long. Stops early
-/// (with an error) when `cancel` is set.
+/// The lines an export writes.
+enum Rows {
+    /// The filter's, by byte range.
+    Ranges(Vec<(u64, u64)>),
+    /// Every line of the index as it was: `lines` of them, ending at `end`. They are taken from the
+    /// index bit by bit: a list of 100 million ranges would be 1.6 GB.
+    All { sh: Arc<Shared>, generation: u64, lines: u64, end: u64 },
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        match self {
+            Rows::Ranges(v) => v.len(),
+            Rows::All { lines, .. } => *lines as usize,
+        }
+    }
+
+    /// The ranges of at most `EXPORT_ROWS` lines from the `from`-th on (none: past the end).
+    fn batch(&self, from: usize, sig: &FileSig, src: &mut File) -> std::io::Result<Vec<(u64, u64)>> {
+        let to = (from + EXPORT_ROWS).min(self.len());
+        match self {
+            Rows::Ranges(v) => Ok(v[from..to].to_vec()),
+            Rows::All { sh, generation, end, .. } => {
+                let ix = sh.index.read().unwrap();
+                if ix.generation == *generation {
+                    return Ok((from as u64..to as u64).filter_map(|l| ix.range(l)).map(|(s, e)| (s, e.min(*end))).collect());
+                }
+                drop(ix);
+                // The index is of another file now.
+                sig.check(src)?;
+                Err(std::io::Error::other(t("File đã bị thay thế trong lúc đang đọc: hãy thử lại")))
+            }
+        }
+    }
+}
+
+/// Writes the lines `rows` of `src` (the file `sig` was taken from) to `dest`, one per line ending in
+/// "\n": UTF-8 lines are copied as they are, UTF-16 lines are written as UTF-8. Whole lines, however
+/// long. Stops early (with an error) when `cancel` is set, and gives an error when `src` was
+/// overwritten since it was indexed, before or during the export.
 /// The lines go to a new temporary file beside `dest` (never one that is already there: a fixed
 /// name could be the very log being read) that replaces it only once complete: a failed
 /// or cancelled export leaves no half file, and an existing `dest` stays as it was.
-pub fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
+fn export_rows(src: &mut File, sig: &FileSig, enc: Enc, rows: &Rows, dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
+    sig.check(src)?;
     let base = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     let mut n = 0;
     let (tmp, file) = loop {
@@ -1807,13 +1938,18 @@ pub fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, ca
             Err(e) => return Err(e),
         }
     };
-    let res = write_lines(src, enc, ranges, file, cancel).and_then(|n| std::fs::rename(&tmp, dest).map(|_| n));
+    let res = write_lines(src, sig, enc, rows, file, cancel).and_then(|n| {
+        sig.check(src)?;
+        std::fs::rename(&tmp, dest).map(|_| n)
+    });
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res
 }
 
+/// Lines an export looks up at once.
+const EXPORT_ROWS: usize = 4096;
 /// Bytes an export copies at once (even, so UTF-16 units are never split).
 const EXPORT_CHUNK: usize = 1 << 20;
 
@@ -1835,19 +1971,29 @@ fn line_break_len(tail: &[u8], enc: Enc, odd: bool) -> u64 {
     }
 }
 
-fn write_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: File, cancel: &AtomicBool) -> std::io::Result<usize> {
+fn write_lines(f: &mut File, sig: &FileSig, enc: Enc, rows: &Rows, dest: File, cancel: &AtomicBool) -> std::io::Result<usize> {
     use std::io::Write;
-    let mut f = File::open(src)?;
     let mut out = std::io::BufWriter::new(dest);
     let mut buf = vec![0u8; EXPORT_CHUNK];
-    for (n, &(s, e)) in ranges.iter().enumerate() {
-        if n % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-            return Err(std::io::Error::other(t("Đã huỷ")));
-        }
+    let mut n = 0;
+    let mut batch = Vec::new().into_iter();
+    while n < rows.len() {
+        let Some((s, e)) = batch.next() else {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other(t("Đã huỷ")));
+            }
+            let b = rows.batch(n, sig, f)?;
+            if b.is_empty() {
+                break;
+            }
+            batch = b.into_iter();
+            continue;
+        };
+        n += 1;
         let e = e.max(s);
         // The line break at the end is left out (a "\n" is written instead).
         let tail_len = (e - s).min(64);
-        let tail = read_at(&mut f, e - tail_len, tail_len)?;
+        let tail = read_at(f, e - tail_len, tail_len)?;
         let end = e - line_break_len(&tail, enc, (e - s) % 2 == 1);
         // The line goes through in pieces: one minified line of a few GB must not have to fit
         // in memory.
@@ -1881,7 +2027,84 @@ fn write_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: File, cancel: 
         out.write_all(b"\n")?;
     }
     out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    Ok(ranges.len())
+    Ok(n)
+}
+
+/// Lines closer than `COPY_GAP` are read for a copy in one go, at most `COPY_BLOCK` bytes.
+const COPY_BLOCK: u64 = 1 << 20;
+const COPY_GAP: u64 = 64 << 10;
+
+/// The text of the lines at `ranges` (ascending), how many, and whether some of it was left out
+/// (`MAX_COPY_BYTES`, or a line longer than `MAX_LINE_READ`).
+fn copy_ranges(f: &mut File, enc: Enc, ranges: &[(u64, u64)]) -> std::io::Result<(String, usize, bool)> {
+    let (mut text, mut n, mut cut) = (String::new(), 0, false);
+    let mut i = 0;
+    while i < ranges.len() {
+        let s = ranges[i].0;
+        let mut j = i + 1;
+        while j < ranges.len() && ranges[j].1 - s <= COPY_BLOCK && ranges[j].0 - ranges[j - 1].1 <= COPY_GAP {
+            j += 1;
+        }
+        let block = if j > i + 1 { read_full(f, s, ranges[j - 1].1 - s)? } else { Vec::new() };
+        for &(a, b) in &ranges[i..j] {
+            let (line, line_cut) = if block.is_empty() {
+                read_range(f, enc, (a, b))?
+            } else {
+                let len = (b - a).min(MAX_LINE_READ);
+                (decode(&block[(a - s) as usize..(a - s + len) as usize], enc), b - a > len)
+            };
+            // A line longer than `MAX_LINE_READ` is copied in part: say so.
+            cut |= line_cut;
+            if n > 0 && text.len() + line.len() + 1 > MAX_COPY_BYTES {
+                return Ok((text, n, true));
+            }
+            if n > 0 {
+                text.push('\n');
+            }
+            text.push_str(&line);
+            n += 1;
+        }
+        i = j;
+    }
+    Ok((text, n, cut))
+}
+
+/// The lines of a copy, found but not read yet.
+struct CopyJob {
+    path: PathBuf,
+    sig: FileSig,
+    enc: Enc,
+    ranges: Vec<(u64, u64)>,
+    /// Not all the selected lines (`MAX_COPY_LINES`).
+    cut: bool,
+}
+
+type Copied = std::io::Result<(String, usize, bool)>;
+
+impl CopyJob {
+    /// Few enough bytes, close together, to be read at once in the frame of the key press.
+    fn small(&self) -> bool {
+        self.ranges.first().zip(self.ranges.last()).is_none_or(|(a, b)| b.1 - a.0 <= COPY_GAP)
+    }
+
+    fn run(&self) -> Copied {
+        let mut f = File::open(&self.path)?;
+        self.sig.check(&mut f)?;
+        let (text, n, cut) = copy_ranges(&mut f, self.enc, &self.ranges)?;
+        Ok((text, n, cut || self.cut))
+    }
+}
+
+/// Puts the copied lines on the clipboard and says so.
+fn finish_copy(ctx: &egui::Context, r: Copied) {
+    match r {
+        Ok((text, n, cut)) => {
+            ctx.copy_text(text);
+            let msg = if cut { tf(format!("Đã sao chép {} dòng (giới hạn)", fmt_count(n as u64))) } else { tf(format!("Đã sao chép {} dòng", fmt_count(n as u64))) };
+            kit::toast(ctx, kit::Kind::Ok, msg);
+        }
+        Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}"))),
+    }
 }
 
 fn saved_path() -> PathBuf {
@@ -2051,6 +2274,13 @@ enum TextAct {
 /// The colours new highlight rules take in turn.
 const RULE_COLORS: [[u8; 3]; 5] = [[0xd9, 0x8e, 0x1c], [0x3b, 0x8e, 0xd8], [0x5f, 0xb7, 0x60], [0x89, 0x57, 0xe5], [0xe5, 0x53, 0x4b]];
 
+/// The length of a scroll bar's handle that stands for `share` of its track: at least 24 px, but
+/// never more than the track (`clamp` panics when its limits are the wrong way round).
+fn thumb_len(track: f32, share: f32) -> f32 {
+    let track = track.max(0.0);
+    (track * share).clamp(24.0_f32.min(track), track)
+}
+
 /// Lines added since `base` (none while it is not known, or after the file shrank).
 fn new_lines(base: Option<u64>, now: u64) -> u64 {
     base.map_or(0, |b| now.saturating_sub(b))
@@ -2096,6 +2326,9 @@ struct Doc {
     shared: Arc<Shared>,
     file: Option<File>,
     file_gen: u64,
+    /// When a line could not be read: until `READ_RETRY` later the disk is left alone (a dead
+    /// network drive can take long to answer, and this is the UI thread).
+    read_failed: Option<Instant>,
     cache: HashMap<u64, Arc<Line>>,
     job: Option<FilterJob>,
     job_spec: Option<FilterSpec>,
@@ -2144,6 +2377,14 @@ struct Doc {
     base_lines: Option<u64>,
 }
 
+/// Less than `SHOWN_TICK`: the next frame of an idle page tries again.
+const READ_RETRY: Duration = Duration::from_millis(900);
+
+/// Shown for a line that could not be read (it must not pass for an empty one).
+fn unread_line() -> Arc<Line> {
+    Arc::new(Line { text: t("Không đọc được dòng này").to_string(), cut: false, level: None, pretty: None })
+}
+
 impl Drop for Doc {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -2161,6 +2402,7 @@ impl Doc {
             shared,
             file: None,
             file_gen: 0,
+            read_failed: None,
             cache: HashMap::new(),
             job: None,
             job_spec: None,
@@ -2219,7 +2461,7 @@ impl Doc {
         self.part.filter(|(l, a, b)| a != b && self.sel == Some((*l, *l))).map(|(l, a, b)| (l, a.min(b), a.max(b)))
     }
 
-    /// The whole file is indexed and filtered: `shown_ranges` misses nothing.
+    /// The whole file is indexed and filtered: `shown_rows` misses nothing.
     fn settled(&self) -> bool {
         let ix = self.shared.index.read().unwrap();
         // Bytes the index worker could not read (yet) are missing lines too.
@@ -2229,23 +2471,24 @@ impl Doc {
         })
     }
 
-    /// Byte ranges of the lines shown now: the filter's matches, or every line.
-    fn shown_ranges(&self) -> (Enc, Vec<(u64, u64)>) {
+    /// The lines shown now, the filter's or every one, and what the file they are in looks like.
+    fn shown_rows(&self) -> (Enc, FileSig, Rows) {
         let ix = self.shared.index.read().unwrap();
-        let lines: Vec<u64> = match &self.job {
+        let rows = match &self.job {
             Some(j) => {
                 let o = j.out.lock().unwrap();
-                o.matches.iter().copied().chain(o.tail).collect()
+                Rows::Ranges(o.matches.iter().copied().chain(o.tail).filter_map(|l| ix.range(l)).collect())
             }
-            None => (0..ix.lines()).collect(),
+            None => Rows::All { sh: self.shared.clone(), generation: ix.generation, lines: ix.lines(), end: ix.scanned },
         };
-        (ix.enc, lines.into_iter().filter_map(|l| ix.range(l)).collect())
+        (ix.enc, ix.sig.clone(), rows)
     }
 
     /// Line `i` as shown (cached; the last line is re-read while it may still grow).
     fn line(&mut self, ix: &Index, i: u64) -> Arc<Line> {
-        if self.file_gen != ix.generation || self.file.is_none() {
-            self.file = File::open(&self.path).ok();
+        if self.file_gen != ix.generation {
+            self.file = None;
+            self.read_failed = None;
             self.cache.clear();
             // Another file under the same name (0: this one was only opened).
             if self.file_gen != 0 {
@@ -2259,13 +2502,24 @@ impl Doc {
             return l.clone();
         }
         let Some(r) = ix.range(i) else { return Arc::new(Line { text: String::new(), cut: false, level: None, pretty: None }) };
-        let read = self.file.as_mut().and_then(|f| read_range(f, ix.enc, r).ok());
-        let ok = read.is_some();
-        let (text, cut) = read.unwrap_or_default();
+        if self.read_failed.is_some_and(|t| t.elapsed() < READ_RETRY) {
+            return unread_line();
+        }
+        let mut read = self.file.as_mut().and_then(|f| read_range(f, ix.enc, r).ok());
+        if read.is_none() {
+            // The handle may be dead although the file is fine (a network drive that reconnected).
+            self.file = File::open(&self.path).ok();
+            read = self.file.as_mut().and_then(|f| read_range(f, ix.enc, r).ok());
+        }
+        let Some((text, cut)) = read else {
+            self.file = None;
+            self.read_failed = Some(Instant::now());
+            return unread_line();
+        };
+        self.read_failed = None;
         let (level, pretty) = analyze(&text);
         let line = Arc::new(Line { text, cut, level, pretty });
-        // A line that could not be read is tried again on the next frame.
-        if ok && i < ix.complete() {
+        if i < ix.complete() {
             if self.cache.len() > 4000 {
                 self.cache.clear();
             }
@@ -2330,13 +2584,11 @@ impl Doc {
         }
     }
 
-    /// The text of the selected lines (only the shown ones when filtering), how many, and
-    /// whether the copy was cut short (`MAX_COPY_LINES` or `MAX_COPY_BYTES`).
-    fn selected_text(&mut self, only: bool) -> Option<(String, usize, bool)> {
+    /// The selected lines (only the shown ones when filtering), to be read by `CopyJob::run`.
+    fn selected(&self, only: bool) -> Option<CopyJob> {
         let (a, b) = self.sel?;
         let (a, b) = (a.min(b), a.max(b));
-        let shared = self.shared.clone();
-        let ix = shared.index.read().unwrap();
+        let ix = self.shared.index.read().unwrap();
         let lines: Vec<u64> = match (&self.job, only) {
             (Some(j), true) => {
                 let o = j.out.lock().unwrap();
@@ -2349,32 +2601,9 @@ impl Doc {
             }
             _ => (a..=b.min(ix.lines().saturating_sub(1))).take(MAX_COPY_LINES).collect(),
         };
-        if lines.is_empty() {
-            return None;
-        }
-        let mut f = File::open(&self.path).ok()?;
-        let mut cut = lines.len() >= MAX_COPY_LINES;
-        let mut text = String::new();
-        let mut n = 0;
-        for r in lines.iter().filter_map(|&i| ix.range(i)) {
-            let Ok((line, line_cut)) = read_range(&mut f, ix.enc, r) else {
-                cut = true;
-                break;
-            };
-            // A line longer than `MAX_LINE_READ` is copied in part: say so.
-            cut |= line_cut;
-            if n > 0 && text.len() + line.len() + 1 > MAX_COPY_BYTES {
-                cut = true;
-                break;
-            }
-            if n > 0 {
-                text.push('\n');
-            }
-            text.push_str(&line);
-            n += 1;
-        }
-        // The selection lies past the end (the file shrank): nothing to copy.
-        (n > 0).then_some((text, n, cut))
+        let ranges: Vec<(u64, u64)> = lines.iter().filter_map(|&i| ix.range(i)).collect();
+        // None: the selection lies past the end (the file shrank).
+        (!ranges.is_empty()).then(|| CopyJob { path: self.path.clone(), sig: ix.sig.clone(), enc: ix.enc, ranges, cut: lines.len() >= MAX_COPY_LINES })
     }
 }
 
@@ -2402,6 +2631,8 @@ pub struct State {
     marks: Vec<(String, Vec<u64>)>,
     /// An export running in the background.
     exporting: Option<Arc<AtomicBool>>,
+    /// A copy of many lines being read, and its text once done.
+    copying: Option<Arc<Mutex<Option<Copied>>>>,
     /// The time range as typed, and whether each part is not a time.
     time_from: String,
     time_to: String,
@@ -2448,6 +2679,7 @@ impl Default for State {
             rules_dirty: false,
             marks: s.marks,
             exporting: None,
+            copying: None,
             time_from: String::new(),
             time_to: String::new(),
             time_bad: (false, false),
@@ -2586,6 +2818,10 @@ impl State {
         if self.exporting.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
             self.exporting = None;
         }
+        if let Some(r) = self.copying.as_ref().and_then(|c| c.lock().unwrap().take()) {
+            self.copying = None;
+            finish_copy(&ctx, r);
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::O)) {
             self.pick(&ctx);
         }
@@ -2622,6 +2858,9 @@ impl State {
         for (i, d) in self.docs.iter().enumerate() {
             if i == self.cur {
                 d.shared.mark_seen();
+                if !ctx.input(|i| i.viewport().minimized == Some(true)) {
+                    ctx.request_repaint_after(SHOWN_TICK);
+                }
             }
             d.shared.follow.store(self.follow && i == self.cur, Ordering::Relaxed);
         }
@@ -2848,11 +3087,19 @@ impl State {
             kit::toast(ctx, kit::Kind::Info, t("Đang đọc hoặc lọc file: chờ xong rồi xuất để không thiếu dòng"));
             return;
         }
-        let (enc, ranges) = d.shown_ranges();
-        if ranges.is_empty() {
+        let (enc, sig, rows) = d.shown_rows();
+        if rows.len() == 0 {
             kit::toast(ctx, kit::Kind::Info, t("Không có dòng nào để xuất"));
             return;
         }
+        // Opened before the dialog: a log rotated by a rename meanwhile is still read to its end.
+        let mut src = match File::open(&d.path).and_then(|mut f| sig.check(&mut f).map(|_| f)) {
+            Ok(f) => f,
+            Err(e) => {
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}")));
+                return;
+            }
+        };
         let stem = d.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "log".into());
         let name = if d.job.is_some() { format!("{stem}-filtered.log") } else { format!("{stem}-copy.log") };
         let mut dlg = rfd::FileDialog::new().set_title(t("Xuất các dòng đang hiện")).set_file_name(&name).add_filter("Log", &["log", "txt"]);
@@ -2868,12 +3115,11 @@ impl State {
             kit::toast(ctx, kit::Kind::Error, t("Không thể ghi đè chính file log đang xem: chọn tên khác"));
             return;
         }
-        let src = d.path.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.exporting = Some(cancel.clone());
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("logview-export".into()).spawn(move || {
-            match export_lines(&src, enc, &ranges, &dest, &cancel) {
+            match export_rows(&mut src, &sig, enc, &rows, &dest, &cancel) {
                 Ok(n) => kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã xuất {} dòng vào {}", fmt_count(n as u64), dest.display()))),
                 Err(e) => kit::toast(&ctx, kit::Kind::Error, tf(format!("Không xuất được: {e}"))),
             }
@@ -3785,6 +4031,10 @@ impl State {
                 s += &tf(format!(" (đang lọc {:.0}%)", o.done as f64 * 100.0 / total as f64));
             }
             left.push(s);
+            let long = o.long + o.tail_long as u64;
+            if long > 0 {
+                left.push(tf(format!("Chỉ tìm trong 256 KB đầu của {} dòng quá dài", fmt_count(long))));
+            }
         }
         let mut right = Vec::new();
         if let Some((a, b)) = doc.sel {
@@ -3874,6 +4124,10 @@ impl State {
         }
         let max_h = (doc.max_w - text_w + 40.0).max(0.0);
         doc.hscroll = if hbar { doc.hscroll.min(max_h) } else { 0.0 };
+        // A small window whose controls took all the height: no room for one line.
+        if rect.height() < row_h {
+            return;
+        }
 
         let id = view_id();
         let resp = ui.interact(rect, id, Sense::click_and_drag());
@@ -4455,7 +4709,7 @@ impl State {
             let track = egui::Rect::from_min_max(egui::pos2(rect.right() - bar_w, rect.top()), rect.right_bottom());
             let sresp = ui.interact(track, id.with("bar"), Sense::click_and_drag());
             let span = max_top.max(1) as f32;
-            let th = if max_top == 0 { track.height() } else { (track.height() * vis as f32 / total as f32).clamp(24.0, track.height()) };
+            let th = if max_top == 0 { track.height() } else { thumb_len(track.height(), vis as f32 / total as f32) };
             let ty = track.top() + (track.height() - th) * (doc.top as f32 / span).min(1.0);
             if (sresp.dragged() || sresp.clicked()) && max_top > 0 {
                 if let Some(pos) = pointer {
@@ -4494,7 +4748,7 @@ impl State {
             let strip = egui::Rect::from_min_max(egui::pos2(rect.left(), rect.bottom()), outer.right_bottom());
             let track = egui::Rect::from_min_max(egui::pos2(rect.left() + gutter, rect.bottom()), egui::pos2(rect.right() - bar_w, outer.bottom()));
             let hresp = ui.interact(track, id.with("hbar"), Sense::click_and_drag());
-            let tw = (track.width() * text_w / (text_w + max_h)).clamp(24.0_f32.min(track.width()), track.width());
+            let tw = thumb_len(track.width(), text_w / (text_w + max_h));
             if let Some(pos) = pointer.filter(|_| hresp.dragged() || hresp.clicked()) {
                 doc.hscroll = ((pos.x - track.left() - tw / 2.0) / (track.width() - tw).max(1.0)).clamp(0.0, 1.0) * max_h;
             }
@@ -4542,11 +4796,20 @@ impl State {
             ctx.copy_text(text.clone());
             kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {} ký tự", fmt_count(text.chars().count() as u64))));
         } else if copy || menu_copy {
-            match doc.selected_text(rows_only) {
-                Some((text, n, cut)) => {
-                    ctx.copy_text(text);
-                    let msg = if cut { tf(format!("Đã sao chép {} dòng (giới hạn)", fmt_count(n as u64))) } else { tf(format!("Đã sao chép {} dòng", fmt_count(n as u64))) };
-                    kit::toast(&ctx, kit::Kind::Ok, msg);
+            match doc.selected(rows_only) {
+                Some(job) if job.small() => finish_copy(&ctx, job.run()),
+                Some(job) => {
+                    // Many lines, maybe on a slow drive: read beside the page, which takes the text
+                    // from the slot. A newer copy replaces the slot.
+                    let slot = Arc::new(Mutex::new(None));
+                    let (s2, c2) = (slot.clone(), ctx.clone());
+                    let _ = std::thread::Builder::new().name("logview-copy".into()).spawn(move || {
+                        let r = job.run();
+                        *s2.lock().unwrap() = Some(r);
+                        c2.request_repaint();
+                    });
+                    self.copying = Some(slot);
+                    kit::toast(&ctx, kit::Kind::Info, t("Đang sao chép…"));
                 }
                 None => kit::toast(&ctx, kit::Kind::Info, t("Chưa chọn dòng nào")),
             }
@@ -4587,6 +4850,254 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exports `ranges` of the file `src`.
+    fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
+        export_rows(&mut File::open(src)?, &FileSig::default(), enc, &Rows::Ranges(ranges.to_vec()), dest, cancel)
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The signature of a file indexed to its end.
+    fn sig_of(path: &Path) -> FileSig {
+        let b = std::fs::read(path).unwrap();
+        let mut sig = FileSig { head: trim_nul(&b[..b.len().min(4096)]).to_vec(), ..Default::default() };
+        sig.feed(0, &b);
+        sig
+    }
+
+    #[test]
+    fn a_scroll_handle_fits_a_track_of_any_height() {
+        assert_eq!(thumb_len(100.0, 0.5), 50.0);
+        assert_eq!(thumb_len(100.0, 0.01), 24.0);
+        assert_eq!(thumb_len(10.0, 0.01), 10.0);
+        assert_eq!(thumb_len(0.0, 0.5), 0.0);
+        assert_eq!(thumb_len(-5.0, 0.5), 0.0);
+    }
+
+    #[test]
+    fn a_signature_tells_growth_from_another_file() {
+        let dir = test_dir("sig");
+        let path = dir.join("a.log");
+        let banner = "=".repeat(5000);
+        std::fs::write(&path, format!("{banner}\nrun 1 a\n")).unwrap();
+        let sig = sig_of(&path);
+        assert_eq!((sig.tail.len(), sig.end), (256, 5009));
+        let holds = |s: &FileSig| s.holds(&mut File::open(&path).unwrap()).unwrap();
+        std::fs::write(&path, format!("{banner}\nrun 1 a\nmore\n")).unwrap();
+        assert!(holds(&sig), "it grew");
+        std::fs::write(&path, format!("{banner}\nrun 2 b\nmore\n")).unwrap();
+        assert!(!holds(&sig), "same first 4 KB, other lines");
+        std::fs::write(&path, "x").unwrap();
+        assert!(!holds(&sig), "cut");
+        // Bytes fed in pieces are joined; a gap (NUL padding) starts again after it.
+        let mut s = FileSig::default();
+        s.feed(0, b"ab");
+        s.feed(2, b"cd\0\0");
+        assert_eq!((s.tail.as_slice(), s.end), (&b"abcd"[..], 4));
+        s.feed(6, b"\0\0");
+        assert_eq!(s.end, 4);
+        s.feed(8, b"ef");
+        assert_eq!((s.tail.as_slice(), s.end), (&b"ef"[..], 10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restarted_log_with_the_same_banner_is_a_new_file() {
+        let dir = test_dir("banner");
+        let path = dir.join("app.log");
+        let banner = "#".repeat(300);
+        std::fs::write(&path, format!("{banner}\nfirst\n")).unwrap();
+        let sh = Arc::new(Shared::new(false));
+        let (p2, s2) = (path.clone(), sh.clone());
+        let th = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
+        let wait = |f: &dyn Fn(&Index) -> bool| {
+            (0..200).any(|_| {
+                let ok = f(&sh.index.read().unwrap());
+                if !ok {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                ok
+            })
+        };
+        let one = wait(&|ix| ix.lines() == 2 && !ix.indexing);
+        let g = sh.index.read().unwrap().generation;
+        // Longer than before, in one write over the old bytes: the size never shrinks.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all(format!("{banner}\na\nb\nc\nd\ne\nf\n").as_bytes()).unwrap();
+        }
+        let two = wait(&|ix| ix.generation > g && ix.lines() == 7 && !ix.indexing);
+        sh.stop.store(true, Ordering::Relaxed);
+        th.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(one && two);
+    }
+
+    #[test]
+    fn a_dead_handle_is_opened_again_and_a_failed_line_says_so() {
+        let dir = test_dir("reopen");
+        let (path, other) = (dir.join("a.log"), dir.join("empty"));
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let mut d = Doc::open(path.clone(), &egui::Context::default(), BTreeSet::new());
+        let ix = Index { starts: vec![0, 4, 8], scanned: 8, len: 8, generation: 1, indexing: false, ..Default::default() };
+        assert_eq!(d.line(&ix, 0).text, "one");
+        // A handle that gives nothing any more, while the file is fine.
+        d.file = Some(File::open(&other).unwrap());
+        assert_eq!(d.line(&ix, 1).text, "two");
+        d.cache.clear();
+        std::fs::write(&path, "").unwrap();
+        let bad = unread_line().text.clone();
+        assert_eq!(d.line(&ix, 1).text, bad);
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        d.read_failed = Some(Instant::now());
+        assert_eq!(d.line(&ix, 1).text, bad, "not tried on every frame");
+        d.read_failed = None;
+        assert_eq!(d.line(&ix, 1).text, "two");
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_worker_about_to_park_is_not_missed() {
+        let sh = Shared::new(true);
+        // The flag is up although the page does not look hidden: the frame still wakes and clears it.
+        sh.parked.store(true, Ordering::SeqCst);
+        sh.threads.lock().unwrap().push(std::thread::current());
+        sh.mark_seen();
+        assert!(!sh.parked.load(Ordering::SeqCst));
+        // Its wake-up is kept for the park that comes after it.
+        let t0 = Instant::now();
+        std::thread::park_timeout(Duration::from_secs(20));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        assert!(SHOWN_TICK < HIDDEN_AFTER && READ_RETRY < SHOWN_TICK);
+    }
+
+    #[test]
+    fn an_export_of_a_replaced_log_fails() {
+        let dir = test_dir("rotated");
+        let (path, dest) = (dir.join("a.log"), dir.join("out.log"));
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let sig = sig_of(&path);
+        let go = AtomicBool::new(false);
+        let sh = Arc::new(Shared::new(false));
+        *sh.index.write().unwrap() = Index { starts: vec![0, 4, 8], scanned: 8, len: 8, generation: 1, indexing: false, ..Default::default() };
+        let all = Rows::All { sh: sh.clone(), generation: 1, lines: 2, end: 8 };
+        let some = Rows::Ranges(vec![(4, 8)]);
+        let mut f = File::open(&path).unwrap();
+        assert_eq!(export_rows(&mut f, &sig, Enc::Utf8, &all, &dest, &go).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one\ntwo\n");
+        // Overwritten in place (copytruncate), and longer than before.
+        std::fs::write(&path, "uno\ndos\ntres\n").unwrap();
+        assert!(export_rows(&mut f, &sig, Enc::Utf8, &some, &dest, &go).is_err());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one\ntwo\n", "the old export stays");
+        // The index went on to another file: its line starts are not this one's.
+        let sig = sig_of(&path);
+        sh.index.write().unwrap().generation = 2;
+        assert!(export_rows(&mut f, &sig, Enc::Utf8, &all, &dest, &go).is_err());
+        assert_eq!(export_rows(&mut f, &sig, Enc::Utf8, &some, &dest, &go).unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "dos\n");
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_export_takes_its_lines_from_the_index_in_batches() {
+        let dir = test_dir("batches");
+        let (path, dest) = (dir.join("a.log"), dir.join("out.log"));
+        let n = EXPORT_ROWS * 2 + 5;
+        let text = "ab\n".repeat(n);
+        std::fs::write(&path, format!("{text}later\n")).unwrap();
+        let sh = Arc::new(Shared::new(false));
+        // A line came after the export was asked for: it is left out.
+        let starts = (0..=n as u64).map(|i| i * 3).chain([n as u64 * 3 + 6]).collect();
+        *sh.index.write().unwrap() = Index { starts, scanned: n as u64 * 3 + 6, generation: 1, ..Default::default() };
+        let rows = Rows::All { sh, generation: 1, lines: n as u64, end: n as u64 * 3 };
+        assert_eq!(export_rows(&mut File::open(&path).unwrap(), &FileSig::default(), Enc::Utf8, &rows, &dest, &AtomicBool::new(false)).unwrap(), n);
+        assert!(std::fs::read_to_string(&dest).unwrap() == text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_reads_near_and_far_lines() {
+        let dir = test_dir("copy");
+        let path = dir.join("a.log");
+        let far = "x".repeat(COPY_GAP as usize + 1);
+        let long = "y".repeat(MAX_LINE_READ as usize + 3);
+        std::fs::write(&path, format!("one\r\ntwo\n{far}\nthree\n{long}\nend")).unwrap();
+        let a = 9 + far.len() as u64 + 1;
+        let b = a + 6 + long.len() as u64 + 1;
+        let mut f = File::open(&path).unwrap();
+        assert_eq!(copy_ranges(&mut f, Enc::Utf8, &[(0, 5), (5, 9), (a, a + 6)]).unwrap(), ("one\ntwo\nthree".to_string(), 3, false));
+        let (text, n, cut) = copy_ranges(&mut f, Enc::Utf8, &[(a, a + 6), (a + 6, b), (b, b + 3)]).unwrap();
+        assert!(cut && n == 3 && text == format!("three\n{}\nend", &long[..MAX_LINE_READ as usize]));
+        assert!(copy_ranges(&mut f, Enc::Utf8, &[(b, b + 9)]).is_err(), "past the end");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_lines_are_counted_and_read_whole_enough() {
+        let dir = test_dir("long");
+        let path = dir.join("a.log");
+        // The level is lost and the time not seen when a JSON line is cut at 4 KB.
+        let json = format!("{{\"level\":50,\"msg\":\"{}\",\"time\":1714550400000}}", "m".repeat(5000));
+        let long = "z".repeat(MAX_LINE_READ as usize + 1);
+        std::fs::write(&path, format!("{json}\n{long}\n")).unwrap();
+        let (a, b) = (json.len() as u64 + 1, (json.len() + long.len()) as u64 + 2);
+        let sh = Arc::new(Shared::new(false));
+        *sh.index.write().unwrap() = Index { starts: vec![0, a, b], scanned: b, len: b, generation: 1, indexing: false, ..Default::default() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (out, hist) = (Arc::new(Mutex::new(FilterOut::default())), Arc::new(Mutex::new(HistOut::default())));
+        let m = Matcher::new(&FilterSpec { query: "needle".into(), ..Default::default() }).unwrap();
+        let (p, s, c, o) = (path.clone(), sh.clone(), cancel.clone(), out.clone());
+        let t1 = std::thread::spawn(move || filter_worker(p, s, m, c, o, egui::Context::default()));
+        let (p, s, c, o) = (path.clone(), sh.clone(), cancel.clone(), hist.clone());
+        let t2 = std::thread::spawn(move || hist_worker(p, s, c, o, egui::Context::default()));
+        let done = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            out.lock().unwrap().caught_up && hist.lock().unwrap().caught_up
+        });
+        cancel.store(true, Ordering::Relaxed);
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(done);
+        assert_eq!(out.lock().unwrap().long, 1);
+        let h = &hist.lock().unwrap().hist;
+        // Both lines: the second takes the level and the time of the first.
+        assert_eq!(h.buckets.iter().map(|(k, c)| (*k, c[0])).collect::<Vec<_>>(), vec![(epoch_ts(1_714_550_400_000).unwrap().key() / 1000, 2)]);
+    }
+
+    #[test]
+    fn odd_stamps_do_not_stretch_the_histogram() {
+        let d = day(2024, 5, 1);
+        let mut h = Hist::default();
+        h.add(Ts { day: None, ms: 36_000_000 }, None);
+        h.add(Ts { day: d, ms: 0 }, None);
+        h.add(Ts { day: None, ms: 5 }, None);
+        assert_eq!((h.no_ts, h.buckets.len(), h.dated), (2, 1, true));
+        let mut undated = Hist::default();
+        undated.add(Ts { day: None, ms: 7 }, Some(Level::Info));
+        let dated = h.clone();
+        h.merge(undated.clone());
+        assert_eq!((h.no_ts, h.buckets.len()), (3, 1));
+        undated.merge(dated);
+        assert_eq!((undated.no_ts, undated.buckets.len(), undated.dated), (3, 1, true));
+        // Placeholder dates in the text are not the line's stamp.
+        assert!(log_day(day(1970, 1, 1).unwrap()) && !log_day(day(1969, 12, 31).unwrap()));
+        assert!(log_day(day(2199, 12, 31).unwrap()) && !log_day(day(2200, 1, 1).unwrap()));
+        assert_eq!(parse_ts("  expires=0001-01-01T00:00:00Z"), None);
+        assert_eq!(parse_ts("  expires=9999-12-31 23:59:59"), None);
+        assert_eq!(parse_ts("[01/Jan/0001:00:00:00 +0000]"), None);
+        assert_eq!(parse_ts(r#"{"time":"0001-01-01T00:00:00Z","ts":1714550400}"#), epoch_ts(1_714_550_400_000));
+        assert_eq!(parse_ts("until 0001-01-01 00:00:00, at 2024-05-01 00:00:05"), Some(Ts { day: d, ms: 5000 }));
+    }
 
     #[test]
     fn ansi_sequences_are_dropped() {
