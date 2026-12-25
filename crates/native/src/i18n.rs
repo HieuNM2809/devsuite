@@ -9120,6 +9120,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Kết quả trống", "Empty result"),
             ("Công cụ này không giữ lại gì từ đầu vào.", "This tool kept nothing from the input."),
             ("Văn bản lớn: chỉ hiện phần đầu, không sửa được. Công cụ, sao chép và lưu vẫn dùng toàn bộ.", "Large text: only the start is shown, read-only. The tool, copying and saving still use all of it."),
+            ("Trường thời gian đã lưu {f} không còn trong index này", "The saved time field {f} is no longer in this index"),
         ])
     })
 }
