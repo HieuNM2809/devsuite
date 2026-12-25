@@ -55,12 +55,14 @@ const KEYS_HELP: &str = "Phím tắt\n\
 Ctrl+O   Mở file\n\
 Ctrl+S / Ctrl+Shift+S   Lưu bảng vào file / Lưu thành file khác\n\
 Ctrl+V   Dán bảng mới (khi chưa có bảng) hoặc dán vào ô đang chọn (thêm dòng nếu cần)\n\
-Ctrl+F   Lọc dòng\n\
+Ctrl+F   Lọc dòng (Enter: về bảng)\n\
+Ctrl+G   Tới dòng theo số\n\
 Ctrl+H   Tìm và thay thế trong các dòng đang hiện\n\
 Mũi tên, Tab, PgUp/PgDn, Home/End   Di chuyển giữa các ô\n\
 Ctrl+mũi tên, Ctrl+Home/End   Tới mép bảng\n\
 Shift+di chuyển, Shift+nhấp, kéo chuột   Chọn vùng; Ctrl+A chọn tất cả\n\
-Nhấp số dòng   Chọn cả dòng\n\
+Nhấp hoặc kéo trên số dòng   Chọn cả dòng; nhấp # chọn tất cả\n\
+Ctrl+Space / Shift+Space   Chọn cả cột / cả dòng\n\
 Enter, F2 hoặc gõ phím   Sửa ô (Enter lưu, Esc huỷ)\n\
 Delete   Xoá nội dung ô / vùng chọn\n\
 Ctrl+D   Điền xuống: chép dòng đầu của vùng chọn (hoặc dòng phía trên) xuống\n\
@@ -1696,6 +1698,47 @@ pub fn moved_col(c: usize, from: usize, to: usize) -> usize {
     }
 }
 
+/// Which of a line's items (rank, width) to keep so they fit in `room`, `gap` apart: the highest
+/// ranks go first (the last one on a tie); rank 0 always stays.
+pub fn fit_items(items: &[(u8, f32)], room: f32, gap: f32) -> Vec<bool> {
+    let mut keep = vec![true; items.len()];
+    loop {
+        let used: f32 = items.iter().zip(&keep).filter(|(_, k)| **k).map(|(i, _)| i.1 + gap).sum::<f32>() - gap;
+        if used <= room {
+            return keep;
+        }
+        match (0..items.len()).filter(|&i| keep[i] && items[i].0 > 0).max_by_key(|&i| items[i].0) {
+            Some(i) => keep[i] = false,
+            None => return keep,
+        }
+    }
+}
+
+/// Clipboard text as cells: one line without a Tab is one value as it is (its commas do not split
+/// it); more is a block, blank lines and blank cells at its end included.
+pub fn paste_records(s: &str) -> Vec<Vec<String>> {
+    let one = s.strip_suffix('\n').map_or(s, |x| x.strip_suffix('\r').unwrap_or(x));
+    if !one.contains(['\n', '\t']) {
+        return vec![vec![one.to_string()]];
+    }
+    parse_records_opt(s, if one.contains('\t') { b'\t' } else { detect_delimiter(one) }, true)
+}
+
+/// The delimiter chosen by hand, unless it never occurs in the first records: a choice kept from an
+/// earlier file would read this one as a single column, so it is guessed instead (None).
+pub fn usable_delim(text: &str, forced: Option<u8>) -> Option<u8> {
+    let b = text.as_bytes();
+    let b = &b[..b.len().min(64 * 1024)];
+    forced.filter(|&d| count_per_record(b, d, 50).iter().any(|&n| n > 0))
+}
+
+/// Size and time of a file, to notice that another program wrote it.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
+}
+
 /// Column widths guessed from the header and the first 300 rows.
 fn auto_widths(t: &Table) -> Vec<f32> {
     (0..t.cols())
@@ -1875,6 +1918,8 @@ enum Pending {
     Clear,
     /// Column and how many of its cells hold data.
     DelCol(usize, usize),
+    /// Save over the file though another program changed it since it was read.
+    Overwrite,
 }
 
 /// A table written to a file: where, the text, its delimiter, and the data revision and undo
@@ -1885,6 +1930,7 @@ struct SaveDone {
     delim: u8,
     rev: u64,
     undo_len: usize,
+    stamp: Option<Stamp>,
 }
 
 struct SaveJob {
@@ -1933,10 +1979,22 @@ enum Act {
     DelCol(usize),
     /// Column and where it goes.
     MoveCol(usize, usize),
+    SelCol(usize),
+    Goto,
     ClearCell,
     CopySel,
     Paste,
     FillDown,
+}
+
+/// What the file buttons (or their menu) ask for.
+enum FileCmd {
+    Pick,
+    Open(String),
+    ClearRecent,
+    Paste,
+    Save(bool),
+    Close,
 }
 
 struct Loaded {
@@ -1951,6 +2009,8 @@ struct Loaded {
     crlf: bool,
     /// The encoding the bytes were read with ("" for typed or pasted text).
     enc: &'static str,
+    /// The file as it was when read.
+    stamp: Option<Stamp>,
 }
 
 struct ViewJob {
@@ -2038,11 +2098,22 @@ pub struct State {
     sum_cache: Option<((u64, u64, Option<(usize, usize)>, Option<(usize, usize)>), Option<Summary>)>,
     /// A mouse drag is selecting a block.
     drag_sel: bool,
+    /// That drag began on the row numbers: it selects whole rows.
+    drag_rows: bool,
     dirty: bool,
     /// Undo depth at the last load or save (usize::MAX: unknown).
     clean_len: usize,
     reveal: bool,
     pending: Option<Pending>,
+    /// When it was asked: the Enter that pressed the button must not confirm it in the same frame.
+    pending_at: f64,
+    /// The open file as last read or written.
+    stamp: Option<Stamp>,
+    /// The "go to row" box: its text, and what is wrong with it.
+    goto: Option<(String, Option<String>)>,
+    goto_focus: bool,
+    /// The one cell copied last, when its text would paste back as several.
+    copied: Option<String>,
     /// A paste asked for by a button (when, and whether into the cells rather than as a new table).
     paste_wait: Option<(f64, bool)>,
     opts: OutOpts,
@@ -2103,10 +2174,16 @@ impl State {
             replace_with: String::new(),
             sum_cache: None,
             drag_sel: false,
+            drag_rows: false,
             dirty: false,
             clean_len: 0,
             reveal: false,
             pending: None,
+            pending_at: 0.0,
+            stamp: None,
+            goto: None,
+            goto_focus: false,
+            copied: None,
             paste_wait: None,
             opts: s.out.clone(),
             recent: s.recent.clone(),
@@ -2210,6 +2287,8 @@ impl State {
         self.src_bom = false;
         self.src_crlf = false;
         self.enc = "";
+        self.stamp = None;
+        self.goto = None;
         self.name = name;
         self.path = path;
         self.delim = delim;
@@ -2236,6 +2315,7 @@ impl State {
         self.src_bom = l.bom;
         self.src_crlf = l.crlf;
         self.enc = l.enc;
+        self.stamp = l.stamp;
         if self.tab == Tab::Source {
             self.tab = Tab::Grid;
         }
@@ -2262,23 +2342,27 @@ impl State {
                 // Too big is not missing: no path, so the file stays in the recent list.
                 return Err((None, tf(format!("File quá lớn ({}); giới hạn là {}.", fmt_size(meta.len()), fmt_size(MAX_FILE)))));
             }
+            // Taken before reading: a write in between then shows as a change.
+            let seen = stamp(&path);
             let bytes = std::fs::read(&path).map_err(err)?;
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             // A UTF-16 or legacy code page file is written back as UTF-8, with a BOM so Excel still
             // reads it right (UTF-8 without one would garble every accented letter in Excel).
             let (text, enc) = decode_with(bytes, in_enc);
+            let forced = usable_delim(&text, forced);
             let mut l = build(Arc::new(text), forced, header, name, Some(path.clone()), t0).map_err(|e| (None, e))?;
             l.bom = enc != "UTF-8";
             l.enc = enc;
+            l.stamp = seen;
             Ok(l)
         }));
     }
 
-    fn start_text(&mut self, ctx: &egui::Context, raw: Arc<String>, name: String, path: Option<PathBuf>) {
+    fn start_text(&mut self, ctx: &egui::Context, raw: Arc<String>, name: String) {
         let header = self.header;
         let forced = self.in_delim.byte();
         // A text too big to parse is not a missing file: no path, so it stays in the recent list.
-        self.load_job = Some(spawn(ctx, "csv-parse", move || build(raw, forced, header, name, path, Instant::now()).map_err(|e| (None, e))));
+        self.load_job = Some(spawn(ctx, "csv-parse", move || build(raw, forced, header, name, None, Instant::now()).map_err(|e| (None, e))));
     }
 
     fn pick(&mut self, ctx: &egui::Context) {
@@ -2303,18 +2387,23 @@ impl State {
             _ => self.dirty,
         };
         if ask {
-            self.pending = Some(p);
+            self.ask(ctx, p);
         } else {
             self.run_pending(ctx, p);
         }
+    }
+
+    fn ask(&mut self, ctx: &egui::Context, p: Pending) {
+        self.pending = Some(p);
+        self.pending_at = ctx.input(|i| i.time);
     }
 
     fn run_pending(&mut self, ctx: &egui::Context, p: Pending) {
         self.commit_edit();
         match p {
             Pending::Open(path) => self.start_open(ctx, path),
-            Pending::Text(s, name) => self.start_text(ctx, s, name, None),
-            Pending::Sample => self.start_text(ctx, Arc::new(SAMPLE.to_string()), t("Ví dụ").to_string(), None),
+            Pending::Text(s, name) => self.start_text(ctx, s, name),
+            Pending::Sample => self.start_text(ctx, Arc::new(SAMPLE.to_string()), t("Ví dụ").to_string()),
             Pending::Blank => {
                 self.set_table(Table::blank(3, 5), t("Bảng mới").to_string(), None, None, b',', 0);
                 self.src.clear();
@@ -2323,8 +2412,17 @@ impl State {
             }
             Pending::Reparse => {
                 if let Some(raw) = self.raw.clone() {
-                    let (name, path) = (self.name.clone(), self.path.clone());
-                    self.start_text(ctx, raw, name, path);
+                    // Still the same file: how it was encoded goes with it, or saving would drop its
+                    // BOM and Excel garble every accented letter.
+                    let (name, path, header, forced) = (self.name.clone(), self.path.clone(), self.header, self.in_delim.byte());
+                    let (bom, enc, stamp) = (self.src_bom, self.enc, self.stamp);
+                    self.load_job = Some(spawn(ctx, "csv-parse", move || {
+                        let mut l = build(raw, forced, header, name, path, Instant::now()).map_err(|e| (None, e))?;
+                        l.bom = bom;
+                        l.enc = enc;
+                        l.stamp = stamp;
+                        Ok(l)
+                    }));
                 }
             }
             Pending::Clear => {
@@ -2332,11 +2430,17 @@ impl State {
                 self.src.clear();
             }
             Pending::DelCol(c, _) => self.delete_col_now(ctx, c),
+            Pending::Overwrite => {
+                self.stamp = None;
+                self.save_table(ctx, false);
+            }
         }
     }
 
     fn load_src(&mut self, ctx: &egui::Context) {
-        if !self.src.trim().is_empty() {
+        // The file's own text, only read again (another delimiter): the table stays that file's.
+        let same = self.raw.as_ref().is_some_and(|r| strip_bom(r) == self.src);
+        if !same && !self.src.trim().is_empty() {
             let s = Arc::new(self.src.clone());
             self.guard(ctx, Pending::Text(s, t("Văn bản nguồn").to_string()));
         } else if self.raw.is_some() {
@@ -2444,6 +2548,7 @@ impl State {
         self.name = name;
         self.path = Some(d.path);
         self.delim = d.delim;
+        self.stamp = d.stamp;
         // Text typed in the source box and not loaded yet is kept; otherwise the box follows the file.
         if self.src.is_empty() || self.raw.as_ref().is_some_and(|r| strip_bom(r) == self.src) {
             self.src = if d.text.len() <= SRC_MAX { d.text.to_string() } else { String::new() };
@@ -2482,6 +2587,13 @@ impl State {
                 p
             }
         };
+        if !save_as && self.path.as_ref() == Some(&path) && self.stamp.is_some() {
+            // Gone is fine (it is written again); changed by someone else is asked about first.
+            if stamp(&path).is_some_and(|now| Some(now) != self.stamp) {
+                self.ask(ctx, Pending::Overwrite);
+                return;
+            }
+        }
         let delim = save_delim(&path, self.delim);
         let header = writes_header(self.header, &self.table.headers);
         let (tbl, crlf, bom) = (self.table.clone(), self.src_crlf, self.src_bom);
@@ -2491,7 +2603,8 @@ impl State {
             let text = to_csv(&tbl, &rows, delim, header, crlf);
             let data: Cow<str> = if bom { Cow::Owned(format!("\u{feff}{text}")) } else { Cow::Borrowed(text.as_str()) };
             crate::theme::write_atomic(&path, &data)?;
-            Ok(SaveDone { path, text: Arc::new(text), delim, rev, undo_len })
+            let stamp = stamp(&path);
+            Ok(SaveDone { path, text: Arc::new(text), delim, rev, undo_len, stamp })
         });
         self.save_job = Some(SaveJob { gen: self.gen, rx });
     }
@@ -3060,13 +3173,10 @@ impl State {
         let empty = (self.table.rows.is_empty() && self.has_data()).then_some((0, 0, 0, 0));
         let Some((v0, v1, c0, c1)) = self.sel_range().or(empty) else { return };
         self.commit_edit();
-        let text = s.trim_end_matches(['\n', '\r']);
-        let mut recs = if text.contains('\t') {
-            parse_records_opt(text, b'\t', true)
-        } else if text.contains('\n') {
-            parse_records_opt(text, detect_delimiter(text), true)
-        } else {
-            vec![vec![text.to_string()]]
+        // One cell copied here pastes back as that one cell, line breaks and Tabs included.
+        let mut recs = match self.copied.as_ref().filter(|c| c.replace("\r\n", "\n") == s.replace("\r\n", "\n")) {
+            Some(c) => vec![vec![c.clone()]],
+            None => paste_records(s),
         };
         if recs.len() == 1 && recs[0].len() == 1 && (v0 != v1 || c0 != c1) {
             let v = recs[0][0].clone();
@@ -3189,11 +3299,40 @@ impl State {
         Some(out)
     }
 
-    fn copy_sel(&self, ctx: &egui::Context) {
+    fn copy_sel(&mut self, ctx: &egui::Context) {
         let Some(text) = self.sel_text() else { return };
+        self.keep_copied((!self.has_block()).then_some(text.as_str()));
         let msg = if self.has_block() { tf(format!("Đã sao chép {} ô (TSV)", fmt_count(self.sel_cells()))) } else { t("Đã sao chép ô").to_string() };
         ctx.copy_text(text);
         kit::toast(ctx, kit::Kind::Ok, msg);
+    }
+
+    /// Remembers a single copied cell whose text would read as several cells when pasted.
+    fn keep_copied(&mut self, cell: Option<&str>) {
+        self.copied = cell.filter(|s| s.contains(['\n', '\t'])).map(str::to_string);
+    }
+
+    /// Grows the selection to whole columns (or whole rows); the cursor goes to its first cell.
+    fn select_lines(&mut self, columns: bool) {
+        let Some((v0, v1, c0, c1)) = self.sel_range() else { return };
+        self.commit_edit();
+        let (v0, v1, c0, c1) = if columns { (0, self.view.len() - 1, c0, c1) } else { (v0, v1, 0, self.table.cols() - 1) };
+        self.sel = Some((self.view[v0] as usize, c0));
+        self.anchor = Some((self.view[v1] as usize, c1));
+    }
+
+    /// The view position of the row numbered `text` in the grid, or why there is none.
+    fn find_row(&self, text: &str) -> Result<usize, String> {
+        let digits: String = text.chars().filter(|c| !matches!(c, '.' | ',' | ' ' | '_')).collect();
+        let r = digits.parse::<usize>().ok().filter(|n| (1..=self.table.rows.len()).contains(n)).ok_or_else(|| t("Nhập một số dòng có trong bảng").to_string())?;
+        self.vpos_of(r - 1).ok_or_else(|| tf(format!("Dòng {r} đang bị bộ lọc ẩn")))
+    }
+
+    fn open_goto(&mut self) {
+        self.commit_edit();
+        self.tab = Tab::Grid;
+        self.goto = Some((String::new(), None));
+        self.goto_focus = true;
     }
 
     fn sel_cells(&self) -> usize {
@@ -3372,8 +3511,10 @@ impl State {
         for a in acts {
             match a {
                 Act::Commit(dr, dc) => {
+                    // A renamed column keeps the cursor where it is.
+                    let head = matches!(self.edit, Some(Edit::Header(_)));
                     self.commit_edit();
-                    if dr != 0 || dc != 0 {
+                    if !head && (dr != 0 || dc != 0) {
                         self.move_sel(dr, dc, false);
                     }
                     ctx.memory_mut(|m| m.request_focus(grid_id()));
@@ -3390,7 +3531,11 @@ impl State {
                     self.spec_at = -1.0;
                 }
                 Act::Fit(c) => self.fit_col(ui, c),
-                Act::CopyCell(r, c) => copy(self.table.cell(r, c).to_string(), t("Đã sao chép ô")),
+                Act::CopyCell(r, c) => {
+                    let s = self.table.cell(r, c).to_string();
+                    self.keep_copied(Some(&s));
+                    copy(s, t("Đã sao chép ô"));
+                }
                 Act::CopyRow(r) => copy(self.copy_row(r), t("Đã sao chép dòng (TSV)")),
                 Act::CopyCol(c) => copy(self.copy_col(c), t("Đã sao chép cột")),
                 Act::CopyIn(c) => {
@@ -3412,6 +3557,14 @@ impl State {
                 Act::InsCol(at) => self.insert_col(at),
                 Act::DelCol(c) => self.delete_col(&ctx, c),
                 Act::MoveCol(c, to) => self.move_col(c, to),
+                Act::SelCol(c) => {
+                    if let Some(&r) = self.view.first() {
+                        self.select(r as usize, c);
+                        self.select_lines(true);
+                        ctx.memory_mut(|m| m.request_focus(grid_id()));
+                    }
+                }
+                Act::Goto => self.open_goto(),
                 Act::ClearCell => self.clear_sel(),
                 Act::CopySel => self.copy_sel(&ctx),
                 Act::FillDown => self.fill_down_toast(&ctx),
@@ -3428,7 +3581,7 @@ impl State {
 
     fn inputs(&mut self, ctx: &egui::Context, now: f64) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.goto.is_some() {
             return;
         }
         if let Some(path) = dropped.into_iter().next() {
@@ -3444,6 +3597,10 @@ impl State {
             self.commit_edit();
             self.tab = Tab::Grid;
             ctx.memory_mut(|m| m.request_focus(filter_id()));
+        }
+        if self.has_data() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::G)) {
+            self.open_goto();
+            return;
         }
         let (cmd, shift) = (egui::Modifiers::COMMAND, egui::Modifiers::SHIFT);
         if free && self.edit.is_none() {
@@ -3529,7 +3686,13 @@ impl State {
         let mut jump: Option<(Option<usize>, Option<usize>, bool)> = None;
         let (mut edit, mut clear, mut copy, mut cut, mut all, mut fill) = (false, false, false, false, false, false);
         let mut typed: Option<String> = None;
+        let mut lines: Option<bool> = None;
         ctx.input_mut(|i| {
+            if i.consume_key(cmd, Key::Space) {
+                lines = Some(true);
+            } else if i.consume_key(shift, Key::Space) {
+                lines = Some(false);
+            }
             // Shifted and Ctrl variants first: a plain pattern also matches an extra Shift.
             for (m, ext) in [(cmd | shift, true), (cmd, false)] {
                 if jump.is_some() {
@@ -3600,6 +3763,8 @@ impl State {
                     cut = true;
                     false
                 }
+                // The space of the shortcut is not typed into the cell.
+                egui::Event::Text(s) if lines.is_some() && s == " " => false,
                 egui::Event::Text(s) if typed.is_none() && !s.chars().any(char::is_control) => {
                     typed = Some(s.clone());
                     false
@@ -3621,6 +3786,9 @@ impl State {
         }
         if all {
             self.select_all();
+        }
+        if let Some(columns) = lines {
+            self.select_lines(columns);
         }
         if fill {
             self.fill_down_toast(ctx);
@@ -3682,7 +3850,8 @@ impl State {
     // ----- drawing -----
 
     /// Screenshot runs only: `DEVSUITE_TABLE_SHOT` fills the page with made-up rows and opens one
-    /// state: grid, block, filter, nomatch, replace, edit, source, stats, csv, json, md, sql, html.
+    /// state: grid, block, filter, nomatch, replace, edit, source, stats, csv, json, md, sql, html,
+    /// goto, overwrite, delcol, or big (200k rows, the last ones in view).
     fn shot_setup(&mut self) {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -3691,9 +3860,9 @@ impl State {
             }
             let Ok(what) = std::env::var("DEVSUITE_TABLE_SHOT") else { return };
             let mut s = String::from("id,name,city,joined,score,\"note\nfrom import\",active\n");
-            for i in 1..=80 {
+            for i in 1..=if what == "big" { 200_000 } else { 80 } {
                 let city = ["Hà Nội", "Đà Nẵng", "\"Cần Thơ, VN\"", "Huế"][i % 4];
-                let note = ["", "gọi lại tuần sau", "đã gửi hợp đồng qua email, chờ khách ký và gửi lại bản gốc trước cuối tháng"][i % 3];
+                let note = ["", "gọi lại tuần sau", "\"đã gửi hợp đồng qua email, chờ khách ký và gửi lại bản gốc trước cuối tháng\""][i % 3];
                 let _ = writeln!(s, "{i},Khách hàng {i},{city},2024-{:02}-{:02},{}.5,{note},{}", i % 12 + 1, i % 28 + 1, i * 7 % 100, i % 2 == 0);
             }
             let raw = Arc::new(s);
@@ -3711,8 +3880,8 @@ impl State {
             match what.as_str() {
                 "block" => {
                     self.anchor = Some((9, 4));
-                    self.set_cell_raw(0, 1, "Đã sửa".into());
-                    self.dirty = true;
+                    let old = self.set_cell_raw(0, 1, "Đã sửa".into());
+                    self.push(Op::Cell { r: 0, c: 1, old });
                 }
                 "filter" => {
                     self.spec = Spec { query: ">50".into(), col: Some(4), sort: Some((4, true)) };
@@ -3723,6 +3892,16 @@ impl State {
                     self.show_replace = true;
                 }
                 "edit" => self.begin_edit(None),
+                "goto" => {
+                    self.goto = Some(("200".into(), self.find_row("200").err()));
+                    self.goto_focus = true;
+                }
+                "overwrite" => self.pending = Some(Pending::Overwrite),
+                "delcol" => self.pending = Some(Pending::DelCol(5, 54)),
+                "big" => {
+                    self.select(199_999, 1);
+                    self.reveal = true;
+                }
                 "source" => self.tab = Tab::Source,
                 "stats" => self.tab = Tab::Stats,
                 "csv" | "json" | "md" | "sql" | "html" => self.tab = Tab::Export,
@@ -3780,79 +3959,115 @@ impl State {
             if self.tab != before {
                 self.commit_edit();
             }
-            // The file buttons stay on one line: under the tabs when they do not fit beside them.
+            // The file buttons beside the tabs: with labels when there is room, else as icons with the
+            // rarer ones in a menu (a line of their own took a row away from the table).
+            let data = self.has_data();
+            let busy = self.save_job.is_some();
+            let save_l = if busy { t("Đang lưu…") } else { t("Lưu") };
             let mut need = vec![btn_w(ui, t("Mở file")), btn_w(ui, t("Dán")), 24.0];
             if !self.recent.is_empty() {
                 need.push(CTRL_H);
             }
-            if self.has_data() {
-                let save = if self.save_job.is_some() { t("Đang lưu…") } else { t("Lưu") };
-                need.extend([btn_w(ui, save), btn_w(ui, t("Lưu thành…")), btn_w(ui, t("Đóng"))]);
+            if data {
+                need.extend([btn_w(ui, save_l), btn_w(ui, t("Lưu thành…")), btn_w(ui, t("Đóng"))]);
             }
-            if ui.available_size_before_wrap().x >= 6.0 + row_w(&need, 6.0) {
+            let room = ui.available_size_before_wrap().x - 6.0;
+            let tight = room < row_w(&need, 6.0);
+            if room >= if tight { row_w(&[CTRL_H, CTRL_H, CTRL_H, CTRL_H, 24.0], 6.0) } else { 0.0 } {
                 ui.add_space(6.0);
             } else {
                 new_line(ui);
             }
-            if kit::btn(ui, p, "folder", t("Mở file")).on_hover_text(t("Mở file CSV / TSV  (Ctrl+O)")).clicked() {
-                self.pick(ctx);
+            let label = |s: &'static str| if tight { "" } else { s };
+            let mut cmd: Option<FileCmd> = None;
+            if kit::btn(ui, p, "folder", label(t("Mở file"))).on_hover_text(t("Mở file CSV / TSV  (Ctrl+O)")).clicked() {
+                cmd = Some(FileCmd::Pick);
             }
-            if !self.recent.is_empty() {
+            if !tight && !self.recent.is_empty() {
                 let rb = kit::btn(ui, p, "history", "").on_hover_text(t("File gần đây"));
-                let mut open: Option<String> = None;
-                let mut clear = false;
-                egui::Popup::menu(&rb).show(|ui| {
-                    for path in &self.recent {
-                        if ui.button(file_name(path)).on_hover_text(path).clicked() {
-                            open = Some(path.clone());
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button(t("Xoá danh sách gần đây")).clicked() {
-                        clear = true;
-                        ui.close();
-                    }
-                });
-                if let Some(path) = open {
-                    self.guard(ctx, Pending::Open(PathBuf::from(path)));
-                }
-                if clear {
-                    self.recent.clear();
-                }
+                egui::Popup::menu(&rb).show(|ui| self.recent_menu(ui, &mut cmd));
             }
-            if kit::btn(ui, p, "copy", t("Dán")).on_hover_text(t("Dán bảng từ clipboard, thay bảng hiện tại  (Ctrl+V)")).clicked() {
-                self.paste_wait = Some((ctx.input(|i| i.time), false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                ctx.request_repaint();
+            if kit::btn(ui, p, "copy", label(t("Dán"))).on_hover_text(t("Dán bảng từ clipboard, thay bảng hiện tại  (Ctrl+V)")).clicked() {
+                cmd = Some(FileCmd::Paste);
             }
-            if self.has_data() {
+            if data {
                 let tip = match &self.path {
                     Some(path) => tf(format!("Lưu bảng vào {}  (Ctrl+S)", path.display())),
                     None => t("Lưu bảng thành file CSV / TSV  (Ctrl+S)").to_string(),
                 };
-                let busy = self.save_job.is_some();
-                let save = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "save", if busy { t("Đang lưu…") } else { t("Lưu") }));
-                if save.on_hover_text(tip).clicked() {
-                    self.save_table(ctx, false);
+                let save = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "save", label(save_l)));
+                if save.on_hover_text(tip).on_disabled_hover_text(t("Đang lưu…")).clicked() {
+                    cmd = Some(FileCmd::Save(false));
                 }
-                let save_as = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu thành…")));
-                if save_as.on_hover_text(t("Lưu bảng ra file khác  (Ctrl+Shift+S)")).clicked() {
-                    self.save_table(ctx, true);
+                if !tight {
+                    let save_as = ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu thành…")));
+                    if save_as.on_hover_text(t("Lưu bảng ra file khác  (Ctrl+Shift+S)")).on_disabled_hover_text(t("Đang lưu…")).clicked() {
+                        cmd = Some(FileCmd::Save(true));
+                    }
+                    if kit::btn(ui, p, "x", t("Đóng")).on_hover_text(t("Đóng bảng hiện tại")).clicked() {
+                        cmd = Some(FileCmd::Close);
+                    }
                 }
-                if kit::btn(ui, p, "x", t("Đóng")).on_hover_text(t("Đóng bảng hiện tại")).clicked() {
-                    self.guard(ctx, Pending::Clear);
+            }
+            if tight && (data || !self.recent.is_empty()) {
+                let more = kit::btn(ui, p, "more", "").on_hover_text(t("Thao tác khác"));
+                egui::Popup::menu(&more).show(|ui| {
+                    if data {
+                        if ui.add_enabled(!busy, egui::Button::new(t("Lưu thành…")).shortcut_text("Ctrl+Shift+S")).clicked() {
+                            cmd = Some(FileCmd::Save(true));
+                            ui.close();
+                        }
+                        if ui.button(t("Đóng bảng hiện tại")).clicked() {
+                            cmd = Some(FileCmd::Close);
+                            ui.close();
+                        }
+                    }
+                    if !self.recent.is_empty() {
+                        if data {
+                            ui.separator();
+                        }
+                        ui.label(RichText::new(t("File gần đây")).size(12.0).color(p.fg3));
+                        self.recent_menu(ui, &mut cmd);
+                    }
+                });
+            }
+            match cmd {
+                Some(FileCmd::Pick) => self.pick(ctx),
+                Some(FileCmd::Open(path)) => self.guard(ctx, Pending::Open(PathBuf::from(path))),
+                Some(FileCmd::ClearRecent) => self.recent.clear(),
+                Some(FileCmd::Paste) => {
+                    self.paste_wait = Some((ctx.input(|i| i.time), false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ctx.request_repaint();
                 }
+                Some(FileCmd::Save(save_as)) => self.save_table(ctx, save_as),
+                Some(FileCmd::Close) => self.guard(ctx, Pending::Clear),
+                None => {}
             }
             let _ = kit::icon_btn(ui, p, "help", t(KEYS_HELP));
         });
+    }
+
+    fn recent_menu(&self, ui: &mut egui::Ui, cmd: &mut Option<FileCmd>) {
+        for path in &self.recent {
+            let name = kit::elide_middle(ui, &file_name(path), 320.0, 13.0);
+            if ui.button(name).on_hover_text(path).clicked() {
+                *cmd = Some(FileCmd::Open(path.clone()));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button(t("Xoá danh sách gần đây")).clicked() {
+            *cmd = Some(FileCmd::ClearRecent);
+            ui.close();
+        }
     }
 
     fn sub_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
         match self.tab {
             Tab::Grid if self.has_data() => self.grid_bar(ui, p, ctx, now),
             Tab::Source => self.source_bar(ui, p, ctx),
-            Tab::Export if self.has_data() => self.export_bar(ui, p),
+            Tab::Export if self.has_data() => self.export_bar(ui, p, ctx),
             _ => {}
         }
     }
@@ -3864,7 +4079,12 @@ impl State {
             ui.spacing_mut().item_spacing.x = 6.0;
             // The box takes what the rest of its line leaves (icon, column, separator, check box).
             let header_w = text_w(ui, t("Dòng đầu là tiêu đề")) + 32.0;
-            let w = (ui.available_width() - row_w(&[24.0, FCOL_W + 16.0, 13.0, header_w], 6.0) - 6.0).clamp(140.0, 260.0);
+            let menus = [t("Chèn"), t("Xoá"), t("Dọn dữ liệu")].map(|l| format!("{l} ▾"));
+            let edit_w = row_w(&[btn_w(ui, &menus[0]), btn_w(ui, &menus[1]), btn_w(ui, &menus[2]), CTRL_H, CTRL_H, CTRL_H], 6.0);
+            let left = ui.available_width() - row_w(&[24.0, FCOL_W + 16.0, 13.0, header_w], 6.0) - 6.0;
+            // Narrower when that keeps the edit buttons (and their separator) on the same line.
+            let with_edit = left - edit_w - 27.0;
+            let w = if with_edit >= 160.0 { with_edit.min(260.0) } else { left.clamp(140.0, 260.0) };
             filter_w = w;
             let cond = parse_cond(&self.spec.query).is_some();
             let cond_w = if cond { text_w(ui, t("Điều kiện")) + 12.0 } else { 0.0 };
@@ -3884,6 +4104,11 @@ impl State {
             if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) && !self.spec.query.is_empty() {
                 self.spec.query.clear();
                 self.spec_at = -1.0;
+            }
+            if r.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+                // On to the rows found, without reaching for the mouse.
+                self.spec_at = -1.0;
+                ui.memory_mut(|m| m.request_focus(grid_id()));
             }
             // Inside the box, so the controls after it do not jump while typing.
             if !self.spec.query.is_empty() {
@@ -3922,20 +4147,35 @@ impl State {
                 self.toggle_header();
             }
             // The edit buttons form one group: after the filter when there is room, else on a line of
-            // their own; on a narrow one with short labels (the tooltips say the rest).
-            let full = [t("Dòng"), t("Cột"), t("Dọn dữ liệu"), t("Xoá dòng"), t("Xoá cột"), t("Hoàn tác"), t("Làm lại")];
-            let full_w = row_w(&full.map(|l| btn_w(ui, l)), 6.0);
-            let tight = full_w > ui.available_width();
-            sep_or_line(ui, p, full_w);
-            let [_, _, _, l_row, l_col, l_undo, l_redo] = if tight { [full[0], full[1], full[2], full[0], full[1], "", ""] } else { full };
-            if kit::btn(ui, p, "plus", t("Dòng")).on_hover_text(t("Thêm dòng dưới ô đang chọn")).clicked() {
-                self.insert_row(true);
-            }
-            if kit::btn(ui, p, "plus", t("Cột")).on_hover_text(t("Thêm cột bên phải ô đang chọn")).clicked() {
-                let at = self.sel.map_or(self.table.cols(), |s| s.1 + 1);
-                self.insert_col(at);
-            }
-            let cb = kit::btn(ui, p, "sliders", t("Dọn dữ liệu")).on_hover_text(t("Cắt khoảng trắng, xoá dòng trống hoặc dòng trùng lặp trong cả bảng (Ctrl+Z để hoàn tác)"));
+            // their own. Rows and columns share a menu each for adding and deleting: two "Row"
+            // buttons told apart only by their icon were easy to mix up.
+            sep_or_line(ui, p, edit_w);
+            let has_sel = self.sel.is_some();
+            let mut acts: Vec<Act> = Vec::new();
+            let mut item = |ui: &mut egui::Ui, on: bool, label: &str, act: Act| {
+                if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                    acts.push(act);
+                    ui.close();
+                }
+            };
+            let ins = kit::btn(ui, p, "plus", &menus[0]).on_hover_text(t("Chèn dòng hoặc cột cạnh ô đang chọn"));
+            egui::Popup::menu(&ins).show(|ui| {
+                let (l, r) = self.sel.map_or((0, self.table.cols()), |(_, c)| (c, c + 1));
+                item(ui, true, t("Chèn dòng phía trên"), Act::InsRow(false));
+                item(ui, true, t("Chèn dòng phía dưới"), Act::InsRow(true));
+                ui.separator();
+                item(ui, true, t("Chèn cột bên trái"), Act::InsCol(l));
+                item(ui, true, t("Chèn cột bên phải"), Act::InsCol(r));
+            });
+            let del = ui.add_enabled(has_sel, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", &menus[1]));
+            let del = del.on_hover_text(t("Xoá dòng hoặc cột đang chọn")).on_disabled_hover_text(t("Chọn một ô trước"));
+            egui::Popup::menu(&del).show(|ui| {
+                item(ui, true, &self.del_rows_label(), Act::DelRow);
+                if let Some((_, c)) = self.sel {
+                    item(ui, self.table.cols() > 1, t("Xoá cột"), Act::DelCol(c));
+                }
+            });
+            let cb = kit::btn(ui, p, "sliders", &menus[2]).on_hover_text(t("Cắt khoảng trắng, xoá dòng trống hoặc dòng trùng lặp trong cả bảng (Ctrl+Z để hoàn tác)"));
             let mut clean: Option<Clean> = None;
             egui::Popup::menu(&cb).show(|ui| {
                 for (what, label) in [(Clean::Trim, t("Cắt khoảng trắng đầu / cuối ô")), (Clean::Blank, t("Xoá dòng trống")), (Clean::Dupes, t("Xoá dòng trùng lặp (giữ dòng đầu)"))] {
@@ -3945,27 +4185,18 @@ impl State {
                     }
                 }
             });
+            if kit::btn(ui, p, "hash", "").on_hover_text(t("Tới dòng theo số  (Ctrl+G)")).clicked() {
+                acts.push(Act::Goto);
+            }
+            self.apply_acts(ui, acts);
             if let Some(what) = clean {
                 self.clean(ctx, what);
             }
-            let has_sel = self.sel.is_some();
-            let del_row = ui.add_enabled(has_sel, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", l_row));
-            if del_row.on_hover_text(t("Xoá dòng đang chọn (mọi dòng của vùng chọn)")).on_disabled_hover_text(t("Chọn một ô trước")).clicked() {
-                self.delete_row(ctx);
-            }
-            let one_col = self.table.cols() <= 1;
-            let del_col = ui.add_enabled(has_sel && !one_col, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", l_col));
-            let why = if one_col { t("Bảng cần ít nhất một cột; bấm Đóng để bỏ cả bảng") } else { t("Chọn một ô trước") };
-            if del_col.on_hover_text(t("Xoá cột đang chọn")).on_disabled_hover_text(why).clicked() {
-                if let Some((_, c)) = self.sel {
-                    self.delete_col(ctx, c);
-                }
-            }
-            let undo = ui.add_enabled(!self.undo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "history", l_undo));
+            let undo = ui.add_enabled(!self.undo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "history", ""));
             if undo.on_hover_text(t("Hoàn tác thay đổi gần nhất  (Ctrl+Z)")).on_disabled_hover_text(t("Không còn gì để hoàn tác")).clicked() {
                 self.undo_last(ctx);
             }
-            let redo = ui.add_enabled(!self.redo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", l_redo));
+            let redo = ui.add_enabled(!self.redo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", ""));
             if redo.on_hover_text(t("Làm lại thay đổi vừa hoàn tác  (Ctrl+Y)")).on_disabled_hover_text(t("Không còn gì để làm lại")).clicked() {
                 self.redo_last(ctx);
             }
@@ -4048,7 +4279,7 @@ impl State {
         });
     }
 
-    fn export_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn export_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             kit::seg(ui, p, &mut self.opts.fmt, &[(Fmt::Csv, "CSV / TSV"), (Fmt::Json, "JSON"), (Fmt::Markdown, "Markdown"), (Fmt::Sql, "SQL INSERT"), (Fmt::Html, "HTML")]);
@@ -4091,7 +4322,30 @@ impl State {
                     ui.label(RichText::new(t("Bảng HTML có <thead> và <tbody>; ký tự đặc biệt được thoát.")).color(p.fg2));
                 }
             }
+            self.export_actions(ui, p, ctx);
         });
+    }
+
+    /// Copy, Save and the size of the result: after the options when they fit there.
+    fn export_actions(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let key = self.out_key_now();
+        let done = self.out.as_ref().filter(|o| o.key == key);
+        let ready = done.is_some();
+        let info = done.map_or_else(|| t("Đang tạo…").to_string(), |o| tf(format!("{} · {} dòng văn bản", fmt_size(o.text.len() as u64), fmt_count(o.lines))));
+        let need = row_w(&[text_w(ui, t("Sao chép")) + 24.0, btn_w(ui, t("Lưu file…")), text_w(ui, &info) + 21.0], 8.0);
+        sep_or_line(ui, p, need);
+        let copy = ui.add_enabled(ready, kit::primary(t("Sao chép"), p).min_size(egui::vec2(0.0, 30.0)));
+        if copy.on_hover_text(t("Sao chép toàn bộ kết quả  (Ctrl+Shift+C)")).on_disabled_hover_text(t("Đang tạo…")).clicked() {
+            self.copy_output(ctx);
+        }
+        let save = ui.add_enabled(ready, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu file…")));
+        if save.on_hover_text(t("Lưu kết quả ra file  (Ctrl+S)")).on_disabled_hover_text(t("Đang tạo…")).clicked() {
+            self.save_output(ctx);
+        }
+        if !ready {
+            ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+        }
+        ui.label(RichText::new(info).size(13.0).color(p.fg2));
     }
 
     fn body(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
@@ -4110,7 +4364,7 @@ impl State {
         match self.tab {
             Tab::Grid => self.grid(ui, p),
             Tab::Stats => self.stats_view(ui, p),
-            Tab::Export => self.export_view(ui, p, ctx),
+            Tab::Export => self.export_view(ui, p),
             Tab::Source => {}
         }
     }
@@ -4197,7 +4451,7 @@ impl State {
         if ctx.memory(|m| m.has_focus(gid)) {
             ctx.memory_mut(|m| m.set_focus_lock_filter(gid, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false }));
             // Keys under the confirmation dialog (Enter, Delete) are its own, not the grid's.
-            if self.edit.is_none() && self.pending.is_none() {
+            if self.edit.is_none() && self.pending.is_none() && self.goto.is_none() {
                 self.grid_keys(&ctx);
             }
         }
@@ -4264,6 +4518,8 @@ impl State {
                             } else {
                                 self.cycle_sort(c);
                             }
+                        } else if in_gut && !secondary {
+                            self.select_all();
                         }
                     } else if let Some(vi) = row {
                         self.commit_edit();
@@ -4302,12 +4558,18 @@ impl State {
             }
             if n > 0 && cols > 0 {
                 if resp.drag_started_by(egui::PointerButton::Primary) {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        if pos.y >= scr.top() + HEAD_H && pos.x >= scr.left() + gut {
+                    // From where the button went down: a quick drag is already some cells further.
+                    if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+                        if pos.y >= scr.top() + HEAD_H {
                             self.commit_edit();
                             let (v, c) = cell_at(pos);
-                            if !(shift_held && self.sel.is_some()) {
-                                self.select(self.view[v] as usize, c);
+                            self.drag_rows = pos.x < scr.left() + gut;
+                            let r = self.view[v] as usize;
+                            if self.drag_rows {
+                                self.sel = Some((r, 0));
+                                self.anchor = Some((r, cols - 1));
+                            } else if !(shift_held && self.sel.is_some()) {
+                                self.select(r, c);
                             }
                             self.drag_sel = true;
                             resp.request_focus();
@@ -4317,6 +4579,7 @@ impl State {
                 if self.drag_sel && resp.dragged_by(egui::PointerButton::Primary) {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         let (v, c) = cell_at(pos);
+                        let c = if self.drag_rows { 0 } else { c };
                         if self.anchor.is_none() {
                             self.anchor = self.sel;
                         }
@@ -4531,23 +4794,41 @@ impl State {
         let empty_msg = if !self.spec.query.trim().is_empty() {
             Some(t("Không có dòng nào khớp bộ lọc"))
         } else if self.table.rows.is_empty() {
-            Some(t("Bảng chưa có dòng nào: bấm “Dòng” hoặc dán (Ctrl+V) để thêm"))
+            Some(t("Bảng chưa có dòng nào: bấm “Chèn” hoặc dán (Ctrl+V) để thêm"))
         } else {
             None
         };
         if let Some(empty_msg) = empty_msg.filter(|_| n == 0) {
+            let filtered = !self.spec.query.trim().is_empty();
             // Under the header, in the middle of what is in view (not of the whole page, whose top is
             // the toolbar).
             let r = out.inner_rect;
             let w = (r.width() - 40.0).max(80.0);
             let g = ui.fonts_mut(|f| f.layout(empty_msg.to_string(), FontId::proportional(13.5), p.fg2, w));
+            let below = r.top() + HEAD_H + 32.0 + g.size().y + 12.0;
             ui.painter().galley(egui::pos2(r.center().x - g.size().x / 2.0, r.top() + HEAD_H + 32.0), g, p.fg2);
+            if filtered && below + CTRL_H < r.bottom() {
+                let bw = btn_w(ui, t("Bỏ lọc"));
+                let at = egui::Rect::from_min_size(egui::pos2(r.center().x - bw / 2.0, below), Vec2::new(bw, CTRL_H));
+                let mut over = ui.new_child(egui::UiBuilder::new().id_salt("tbt-nomatch").max_rect(at));
+                if kit::btn(&mut over, p, "x", t("Bỏ lọc")).clicked() {
+                    self.spec.query.clear();
+                    self.spec_at = -1.0;
+                }
+            }
         }
         ui.painter().rect_stroke(out.inner_rect, 0.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         if end_hidden_edit && acts.is_empty() {
             self.commit_edit();
         }
         self.apply_acts(ui, acts);
+    }
+
+    fn del_rows_label(&self) -> String {
+        match self.sel_range().map_or(1, |(v0, v1, _, _)| v1 - v0 + 1) {
+            1 => t("Xoá dòng đang chọn").to_string(),
+            n => tf(format!("Xoá {} dòng đã chọn", fmt_count(n))),
+        }
     }
 
     fn menu_ui(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
@@ -4579,9 +4860,8 @@ impl State {
                 ui.separator();
                 item(ui, t("Chèn dòng phía trên"), Act::InsRow(false));
                 item(ui, t("Chèn dòng phía dưới"), Act::InsRow(true));
-                let rows = self.sel_range().map_or(1, |(v0, v1, _, _)| v1 - v0 + 1);
-                let del = if rows > 1 { tf(format!("Xoá {} dòng đã chọn", fmt_count(rows))) } else { t("Xoá dòng").to_string() };
-                item(ui, &del, Act::DelRow);
+                item(ui, &self.del_rows_label(), Act::DelRow);
+                item(ui, t("Tới dòng…  (Ctrl+G)"), Act::Goto);
                 ui.separator();
                 item(ui, t("Chèn cột bên trái"), Act::InsCol(c));
                 item(ui, t("Chèn cột bên phải"), Act::InsCol(c + 1));
@@ -4594,6 +4874,7 @@ impl State {
                     item(ui, t("Bỏ sắp xếp"), Act::Sort(c, None));
                 }
                 ui.separator();
+                item(ui, t("Chọn cả cột"), Act::SelCol(c));
                 item(ui, t("Đổi tên cột"), Act::EditHeader(c));
                 item(ui, t("Vừa khít nội dung"), Act::Fit(c));
                 item(ui, t("Sao chép cả cột"), Act::CopyCol(c));
@@ -4630,33 +4911,63 @@ impl State {
         }
         let mut goto: Option<usize> = None;
         let mut filter: Option<(usize, String)> = None;
+        // Numbers are right-aligned under their heading: each such column is as wide as its widest.
+        const NUM: [usize; 5] = [2, 3, 4, 7, 8];
+        let heads = [t("Tên cột"), t("Kiểu"), t("Có giá trị"), t("Trống"), t("Khác nhau"), t("Nhỏ nhất"), t("Lớn nhất"), t("Trung bình"), t("Tổng"), t("Hay gặp nhất")];
+        let num = |v: Option<f64>| v.map_or("—".to_string(), fmt_num);
+        let cells: Vec<[String; 5]> = self.stats.iter().map(|s| [fmt_count(s.filled), fmt_count(s.empty), fmt_count(s.distinct), num(s.mean), num(s.sum)]).collect();
+        let hfont = FontId::new(13.0, crate::theme::semibold());
+        let mut ws = NUM.map(|h| ui.fonts_mut(|f| f.layout_no_wrap(heads[h].to_string(), hfont.clone(), p.fg2).size().x));
+        for row in &cells {
+            for (w, s) in ws.iter_mut().zip(row) {
+                *w = w.max(text_w(ui, s));
+            }
+        }
+        let right = |ui: &mut egui::Ui, w: f32, s: &str, font: FontId, color: Color32, sense: Sense| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w.ceil(), 20.0), sense);
+            let color = if sense.senses_click() && resp.hovered() { p.fg } else { color };
+            ui.painter().text(r.right_center(), egui::Align2::RIGHT_CENTER, s, font, color);
+            resp
+        };
+        let font = FontId::proportional(13.0);
         egui::ScrollArea::both().id_salt("tbt-stats").auto_shrink(false).show(ui, |ui| {
             egui::Grid::new("tbt-stats-grid").striped(true).spacing([18.0, 8.0]).min_row_height(24.0).show(ui, |ui| {
-                for h in [t("Cột"), t("Kiểu"), t("Có giá trị"), t("Trống"), t("Khác nhau"), t("Nhỏ nhất"), t("Lớn nhất"), t("Trung bình"), t("Tổng"), t("Hay gặp nhất")] {
-                    ui.label(RichText::new(h).color(p.fg2).family(crate::theme::semibold()));
+                for (i, h) in heads.iter().enumerate() {
+                    match NUM.iter().position(|&n| n == i) {
+                        Some(k) => {
+                            right(ui, ws[k], h, hfont.clone(), p.fg2, Sense::hover());
+                        }
+                        None => {
+                            ui.label(RichText::new(*h).color(p.fg2).size(13.0).family(crate::theme::semibold()));
+                        }
+                    }
                 }
                 ui.end_row();
-                for (c, s) in self.stats.iter().enumerate() {
+                for (c, (s, n)) in self.stats.iter().zip(&cells).enumerate() {
                     let name = self.table.headers.get(c).map_or("", |h| h.as_str());
                     if ui.link(short_line(name, 32)).on_hover_text(t("Tới cột này trong bảng")).clicked() {
                         goto = Some(c);
                     }
                     kit::badge(ui, p, kind_label(s.kind));
-                    ui.label(fmt_count(s.filled));
-                    ui.label(RichText::new(fmt_count(s.empty)).color(if s.empty > 0 { p.fg } else { p.fg3 }));
-                    ui.label(fmt_count(s.distinct));
+                    right(ui, ws[0], &n[0], font.clone(), p.fg, Sense::hover());
+                    if s.empty > 0 {
+                        let r = right(ui, ws[1], &n[1], font.clone(), p.accent, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if r.on_hover_text(t("Nhấp để lọc các dòng trống ở cột này")).clicked() {
+                            filter = Some((c, String::new()));
+                        }
+                    } else {
+                        right(ui, ws[1], &n[1], font.clone(), p.fg3, Sense::hover());
+                    }
+                    right(ui, ws[2], &n[2], font.clone(), p.fg, Sense::hover());
                     for v in [&s.min, &s.max] {
                         if v.is_empty() {
                             ui.label(RichText::new("—").color(p.fg3));
                         } else {
-                            ui.label(RichText::new(short_line(v, 28)).monospace()).on_hover_text(v.as_str());
+                            ui.label(RichText::new(short_line(v, 28)).size(13.0)).on_hover_text(short(v, 2000));
                         }
                     }
-                    for v in [s.mean, s.sum] {
-                        match v {
-                            Some(x) => ui.label(RichText::new(fmt_num(x)).monospace()),
-                            None => ui.label(RichText::new("—").color(p.fg3)),
-                        };
+                    for (k, v) in [(3, s.mean), (4, s.sum)] {
+                        right(ui, ws[k], &n[k], font.clone(), if v.is_some() { p.fg } else { p.fg3 }, Sense::hover());
                     }
                     match s.top.first() {
                         Some((v, n)) => {
@@ -4664,7 +4975,7 @@ impl State {
                             for (tv, tn) in &s.top {
                                 let _ = write!(tip, "\n{}  ×{}", short_line(tv, 60), fmt_count(*tn));
                             }
-                            if ui.link(RichText::new(format!("{}  ×{}", short_line(v, 24), fmt_count(*n))).monospace()).on_hover_text(tip).clicked() {
+                            if ui.link(RichText::new(format!("{}  ×{}", short_line(v.trim(), 24), fmt_count(*n))).size(13.0)).on_hover_text(tip).clicked() {
                                 filter = Some((c, v.clone()));
                             }
                         }
@@ -4692,27 +5003,7 @@ impl State {
         }
     }
 
-    fn export_view(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
-        let key = self.out_key_now();
-        let ready = self.out.as_ref().is_some_and(|o| o.key == key);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let copy = ui.add_enabled(ready, kit::primary(t("Sao chép"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(t("Sao chép toàn bộ kết quả  (Ctrl+Shift+C)"));
-            if copy.clicked() {
-                self.copy_output(ctx);
-            }
-            let save = ui.add_enabled(ready, |ui: &mut egui::Ui| kit::btn(ui, p, "save", t("Lưu file…")));
-            if save.on_hover_text(t("Lưu kết quả ra file  (Ctrl+S)")).clicked() {
-                self.save_output(ctx);
-            }
-            if let Some(o) = &self.out {
-                ui.label(RichText::new(tf(format!("{} · {} dòng", fmt_size(o.text.len() as u64), fmt_count(o.lines)))).color(p.fg2));
-            }
-            if !ready {
-                ui.add(egui::Spinner::new().size(13.0).color(p.accent));
-                ui.label(RichText::new(t("Đang tạo…")).color(p.fg2));
-            }
-        });
+    fn export_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let Some(o) = &self.out else {
             kit::loading(ui, p, t("Đang chuyển đổi…"));
             return;
@@ -4744,7 +5035,7 @@ impl State {
     /// Count / sum / mean of the selected block, cached until the data or the selection changes;
     /// None for a block too big to add up on every change (over `SUM_MAX` cells).
     fn block_summary(&mut self) -> Option<Summary> {
-        const SUM_MAX: usize = 200_000;
+        const SUM_MAX: usize = 500_000;
         let key = (self.rev, self.vrev, self.sel, self.anchor);
         if let Some((k, s)) = &self.sum_cache {
             if *k == key {
@@ -4765,41 +5056,41 @@ impl State {
     }
 
     fn status(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let mut left = Vec::new();
+        // Each with a rank: on a narrow window the highest ranks are left out.
+        let mut left: Vec<(u8, String)> = Vec::new();
         let mut right = Vec::new();
         // The bar is 24 px: rows of the default control height (26 px, plus its margins) pushed the
         // text to its bottom edge.
         ui.spacing_mut().interact_size.y = 18.0;
         if self.has_data() {
             let rows = self.table.rows.len();
-            left.push(tf(format!("{} dòng × {} cột", fmt_count(rows), self.table.cols())));
-            // First, so a narrow window does not cut them off.
+            left.push((2, tf(format!("{} dòng × {} cột", fmt_count(rows), self.table.cols()))));
             if self.save_job.is_some() {
-                left.push(t("Đang lưu…").to_string());
+                left.push((0, t("Đang lưu…").to_string()));
             }
             if self.dirty {
-                left.push(t("● Đã sửa, chưa lưu").to_string());
+                left.push((0, t("● Đã sửa, chưa lưu").to_string()));
             }
             if self.view.len() != rows {
-                left.push(tf(format!("{} dòng khớp bộ lọc", fmt_count(self.view.len()))));
+                left.push((1, tf(format!("{} dòng khớp bộ lọc", fmt_count(self.view.len())))));
             }
             if let Some((r, c)) = self.sel {
                 if let Some(h) = self.table.headers.get(c) {
-                    left.push(tf(format!("Ô: dòng {}, cột {}", r + 1, short_line(h, 24))));
+                    left.push((6, tf(format!("Ô: dòng {}, cột {}", r + 1, short_line(h, 24)))));
                 }
             }
             if let Some((v0, v1, c0, c1)) = self.sel_range().filter(|(v0, v1, c0, c1)| v0 != v1 || c0 != c1) {
-                left.push(tf(format!("Chọn {} × {}", fmt_count(v1 - v0 + 1), c1 - c0 + 1)));
+                left.push((1, tf(format!("Chọn {} × {}", fmt_count(v1 - v0 + 1), c1 - c0 + 1))));
                 if let Some(s) = self.block_summary() {
                     if s.nums > 0 {
-                        left.push(tf(format!("Tổng: {}", fmt_num(s.sum))));
-                        left.push(tf(format!("TB: {}", fmt_num(s.mean().unwrap_or(0.0)))));
+                        left.push((1, tf(format!("Tổng: {}", fmt_num(s.sum)))));
+                        left.push((3, tf(format!("TB: {}", fmt_num(s.mean().unwrap_or(0.0))))));
                     }
-                    left.push(tf(format!("Có giá trị: {}", fmt_count(s.filled))));
+                    left.push((5, tf(format!("Có giá trị: {}", fmt_count(s.filled)))));
                 }
             }
             if self.view_job.is_some() {
-                left.push(t("Đang lọc…").to_string());
+                left.push((0, t("Đang lọc…").to_string()));
             }
             // The bar is one line: on a narrow window the least useful facts are left out.
             let w = ui.available_width();
@@ -4810,25 +5101,85 @@ impl State {
                 if !self.enc.is_empty() && w >= 640.0 {
                     right.push(self.enc.to_string());
                 }
-                right.push(tf(format!("Phân cách: {}", delim_label(self.delim))));
+                if w >= 640.0 || !self.has_block() {
+                    right.push(tf(format!("Phân cách: {}", delim_label(self.delim))));
+                }
                 if w >= 900.0 {
                     right.push(tf(format!("Phân tích {} ms", self.parse_ms)));
                 }
             }
         } else if self.load_job.is_some() {
-            left.push(t("Đang đọc…").to_string());
+            left.push((0, t("Đang đọc…").to_string()));
         } else {
-            left.push(t("Chưa có dữ liệu").to_string());
+            left.push((0, t("Chưa có dữ liệu").to_string()));
         }
+        let width = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), FontId::proportional(11.5), Color32::WHITE).size().x);
+        // The bar's padding, and its 16 px between items.
+        let taken: f32 = 24.0 + right.iter().map(|s| width(s) + 16.0).sum::<f32>();
+        let sizes: Vec<(u8, f32)> = left.iter().map(|(k, s)| (*k, width(s))).collect();
+        let keep = fit_items(&sizes, ui.available_width() - taken, 16.0);
+        let left: Vec<String> = left.into_iter().zip(keep).filter(|(_, k)| *k).map(|((_, s), _)| s).collect();
         kit::status_bar(ui, p, &left, &right);
     }
 
+    /// Ctrl+G: a row by its number.
+    fn goto_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some((mut text, err)) = self.goto.take() else { return };
+        let (mut go, mut close) = (false, false);
+        let title = tf(format!("Tới dòng (1–{})", fmt_count(self.table.rows.len())));
+        let r = egui::Modal::new(egui::Id::NULL.with("tbt-goto")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(280.0_f32.min(ctx.content_rect().width() - 60.0));
+            ui.label(RichText::new(title).family(crate::theme::semibold()).size(15.0));
+            ui.add_space(8.0);
+            let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(t("Số dòng")).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 4)).min_size(egui::vec2(0.0, CTRL_H)).align(egui::Align2::LEFT_CENTER));
+            if std::mem::take(&mut self.goto_focus) {
+                r.request_focus();
+            }
+            go = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if let Some(e) = &err {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e).color(kit::bad_text(p)));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    go |= ui.add(kit::primary(t("Tới"), p).min_size(egui::vec2(0.0, CTRL_H))).clicked();
+                    close = kit::btn(ui, p, "", t("Huỷ")).clicked();
+                });
+            });
+        });
+        if close || r.should_close() {
+            ctx.memory_mut(|m| m.request_focus(grid_id()));
+            return;
+        }
+        if !go {
+            self.goto = Some((text, err));
+            return;
+        }
+        match self.find_row(&text) {
+            Ok(vp) => {
+                let c = self.sel.map_or(0, |s| s.1);
+                self.jump_sel(vp, c, false);
+                ctx.memory_mut(|m| m.request_focus(grid_id()));
+                ctx.request_repaint();
+            }
+            Err(e) => {
+                self.goto = Some((text, Some(e)));
+                self.goto_focus = true;
+            }
+        }
+    }
+
     fn modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        self.goto_modal(ctx, p);
         let Some(pending) = &self.pending else { return };
+        let fresh = ctx.input(|i| i.time) <= self.pending_at;
+        let icon = if matches!(pending, Pending::Overwrite) { "save" } else { "trash" };
         let (title, body, ok) = match pending {
+            Pending::Overwrite => (t("File đã thay đổi trên đĩa").to_string(), t("Chương trình khác đã sửa file này sau khi bạn mở. Ghi đè sẽ mất các thay đổi đó; để giữ cả hai, bấm Huỷ rồi chọn “Lưu thành…”.").to_string(), t("Ghi đè")),
             Pending::DelCol(c, filled) => {
                 let (c, filled) = (*c, *filled);
-                let name = self.table.headers.get(c).cloned().unwrap_or_default();
+                let name = self.table.headers.get(c).map_or(String::new(), |h| short_line(h, 60));
                 (tf(format!("Xoá cột “{name}”?")), tf(format!("Cột này có {} ô có dữ liệu. Có thể hoàn tác bằng Ctrl+Z.", fmt_count(filled))), t("Xoá cột"))
             }
             _ => (t("Bỏ các chỉnh sửa?").to_string(), t("Bảng có chỉnh sửa chưa được lưu ra file. Tiếp tục sẽ bỏ các chỉnh sửa này.").to_string(), t("Bỏ chỉnh sửa")),
@@ -4842,8 +5193,8 @@ impl State {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = kit::danger_btn(ui, p, "trash", ok);
-                    if b.clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    let b = kit::danger_btn(ui, p, icon, ok);
+                    if b.clicked() || (!fresh && ui.input(|i| i.key_pressed(Key::Enter))) {
                         choice = Some(true);
                     }
                     if kit::btn(ui, p, "", t("Huỷ")).clicked() {
@@ -4914,7 +5265,7 @@ fn build(raw: Arc<String>, forced: Option<u8>, header: bool, name: String, path:
     }
     let table = Table::from_records(parse_records(text, delim), header);
     let crlf = uses_crlf(text);
-    Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf, enc: "" })
+    Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf, enc: "", stamp: None })
 }
 
 /// Whether the first line break of `text` (in its first 64 KB) is CRLF.
@@ -5666,7 +6017,7 @@ mod tests {
     #[test]
     fn saving_keeps_source_text_not_loaded_yet() {
         let ctx = egui::Context::default();
-        let done = |s: &State| SaveDone { path: PathBuf::from("x.csv"), text: Arc::new("a\n2\n".to_string()), delim: b',', rev: s.rev, undo_len: s.undo.len() };
+        let done = |s: &State| SaveDone { path: PathBuf::from("x.csv"), text: Arc::new("a\n2\n".to_string()), delim: b',', rev: s.rev, undo_len: s.undo.len(), stamp: None };
         let mut s = State::with_saved(Saved::default());
         s.set_table(tbl("a\n1\n"), "t".into(), None, Some(Arc::new("a\n1\n".to_string())), b',', 0);
         let (g, d) = (s.gen, done(&s));
@@ -5684,5 +6035,91 @@ mod tests {
         assert_eq!(short_line("abcdef", 3), "abc…");
         assert_eq!(row_w(&[10.0, 20.0, 30.0], 6.0), 72.0);
         assert_eq!(row_w(&[], 6.0), 0.0);
+    }
+
+    #[test]
+    fn keeps_the_items_that_fit() {
+        let items = [(2, 100.0), (0, 90.0), (6, 120.0), (1, 60.0), (3, 50.0)];
+        assert_eq!(fit_items(&items, 500.0, 10.0), vec![true; 5]);
+        assert_eq!(fit_items(&items, 350.0, 10.0), vec![true, true, false, true, true]);
+        assert_eq!(fit_items(&items, 0.0, 10.0), vec![false, true, false, false, false]);
+        assert_eq!(fit_items(&[], 0.0, 10.0), Vec::<bool>::new());
+    }
+
+    #[test]
+    fn clipboard_text_to_cells() {
+        assert_eq!(paste_records("one, value\r\n"), vec![vec!["one, value"]]);
+        assert_eq!(paste_records("a\r\n\r\n\r\n"), vec![vec!["a"], vec![""], vec![""]]);
+        assert_eq!(paste_records("a\tb\n\t\n"), vec![vec!["a", "b"], vec!["", ""]]);
+        assert_eq!(paste_records("\"x\ny\"\n"), vec![vec!["x\ny"]]);
+        assert_eq!(paste_records(""), vec![vec![""]]);
+    }
+
+    #[test]
+    fn a_forced_delimiter_that_never_occurs_is_guessed() {
+        assert_eq!(usable_delim("a,b\n1,2\n", Some(b';')), None);
+        assert_eq!(usable_delim("a;b\n1;2\n", Some(b';')), Some(b';'));
+        assert_eq!(usable_delim("a,b\n", None), None);
+    }
+
+    #[test]
+    fn copies_a_cell_with_a_line_break_as_one_cell() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a,b\n\"x\ny\",2\n3,4\n");
+        s.select(0, 0);
+        s.copy_sel(&ctx);
+        s.select(0, 1);
+        s.paste_cells(&ctx, "x\r\ny");
+        assert_eq!(s.table.rows, vec![vec!["x\ny", "x\ny"], vec!["3", "4"]]);
+    }
+
+    #[test]
+    fn selects_lines_and_finds_rows() {
+        let mut s = state_with("a,b\n1,2\n3,4\n5,6\n");
+        s.select(1, 1);
+        s.select_lines(true);
+        assert_eq!(s.sel_range(), Some((0, 2, 1, 1)));
+        s.select(1, 1);
+        s.select_lines(false);
+        assert_eq!(s.sel_range(), Some((1, 1, 0, 1)));
+        assert_eq!(s.find_row(" 3 "), Ok(2));
+        assert!(s.find_row("0").is_err() && s.find_row("4").is_err() && s.find_row("x").is_err());
+        s.view = Arc::new(vec![2, 0]);
+        assert_eq!(s.find_row("3"), Ok(0));
+        assert!(s.find_row("2").is_err());
+    }
+
+    #[test]
+    fn parsing_the_file_again_keeps_its_file_and_encoding() {
+        let ctx = egui::Context::default();
+        let mut s = State::with_saved(Saved::default());
+        let raw = Arc::new("a;b\n1;2\n".to_string());
+        s.set_table(tbl("a;b\n1;2\n"), "f.csv".into(), Some("f.csv".into()), Some(raw), b',', 0);
+        s.src_bom = true;
+        s.enc = "Windows-1258";
+        s.in_delim = InDelim::Semi;
+        s.load_src(&ctx);
+        let l = s.load_job.take().unwrap().recv().unwrap().unwrap_or_else(|e| panic!("{}", e.1));
+        assert_eq!(l.table.headers, vec!["a", "b"]);
+        assert_eq!((l.path, l.bom, l.enc), (Some(PathBuf::from("f.csv")), true, "Windows-1258"));
+    }
+
+    #[test]
+    fn asks_before_saving_over_a_file_changed_elsewhere() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!("devsuite-tbt-{}.csv", std::process::id()));
+        std::fs::write(&path, "a\n1\n").unwrap();
+        let mut s = state_with("a\n2\n");
+        s.path = Some(path.clone());
+        s.stamp = stamp(&path);
+        std::fs::write(&path, "a\n1\nadded elsewhere\n").unwrap();
+        s.save_table(&ctx, false);
+        assert!(matches!(s.pending, Some(Pending::Overwrite)) && s.save_job.is_none());
+        let p = s.pending.take().unwrap();
+        s.run_pending(&ctx, p);
+        let done = s.save_job.take().unwrap().rx.recv().unwrap().unwrap();
+        assert_eq!(done.stamp, stamp(&path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\n2\n");
+        let _ = std::fs::remove_file(&path);
     }
 }
