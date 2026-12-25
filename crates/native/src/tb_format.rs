@@ -385,14 +385,15 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
             let close = find_from(src, j + 1, &delim).ok_or_else(|| FmtError::at(src, st, tf(format!("Chuỗi {delim} chưa đóng"))))?;
             i = close + delim.chars().count();
             Tk::Lit(s_of(src, st, i))
-        } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|x| x.is_ascii_digit()) && !(i > 0 && (word_char(src[i - 1]) || matches!(src[i - 1], '`' | '"' | ']')))) {
+        } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|x| x.is_ascii_digit()) && !(i > 0 && (word_char(src[i - 1]) || matches!(src[i - 1], '`' | '"' | ']' | '.')))) {
             if c == '0' && matches!(next, Some('x' | 'X')) {
                 i += 2;
                 while i < n && src[i].is_ascii_hexdigit() {
                     i += 1;
                 }
             } else {
-                while i < n && (src[i].is_ascii_digit() || src[i] == '.') {
+                // "1..n" in PL/pgSQL's FOR is a range, not a number.
+                while i < n && (src[i].is_ascii_digit() || (src[i] == '.' && src.get(i + 1) != Some(&'.'))) {
                     i += 1;
                 }
                 if i < n && matches!(src[i], 'e' | 'E') && src.get(i + 1).is_some_and(|x| x.is_ascii_digit() || ((*x == '-' || *x == '+') && src.get(i + 2).is_some_and(|y| y.is_ascii_digit()))) {
@@ -619,9 +620,55 @@ fn pop_cases(st: &mut Vec<Level>) {
     }
 }
 
+/// The body of the PostgreSQL function, procedure or DO block that token `i` is, laid out. None when
+/// it is no such body, is in another language, or would not read back the same: then it is copied.
+fn pg_body(toks: &[STok], i: usize, stmt: &str, o: &SqlOpts) -> Option<String> {
+    let Tk::Lit(s) = &toks[i].k else { return None };
+    let is = |k: usize, w: &str| matches!(toks.get(k).map(|t| &t.k), Some(Tk::Word(x)) if x.eq_ignore_ascii_case(w));
+    if o.dialect != Dialect::Postgres || !s.starts_with('$') || i == 0 || !(stmt == "do" || (stmt == "create" && is(i - 1, "as"))) {
+        return None;
+    }
+    let ends = |t: &STok| matches!(t.k, Tk::Semi | Tk::Client(_));
+    let from = toks[..i].iter().rposition(ends).map_or(0, |k| k + 1);
+    let to = toks[i..].iter().position(ends).map_or(toks.len(), |k| i + k);
+    // CREATE [OR REPLACE] FUNCTION, after any comments.
+    if stmt == "create" && !(from..i).any(|k| is(k, "function") || is(k, "procedure")) {
+        return None;
+    }
+    let lang = (from..to).find(|&k| is(k, "language")).and_then(|k| match toks.get(k + 1).map(|t| &t.k) {
+        Some(Tk::Word(x) | Tk::Lit(x)) => Some(x.trim_matches(['\'', '"']).to_lowercase()),
+        _ => None,
+    });
+    let pl = match lang.as_deref() {
+        Some("plpgsql") => true,
+        Some("sql") => false,
+        None if stmt == "do" => true,
+        _ => return None,
+    };
+    let (open, rest) = s.split_at(s[1..].find('$')? + 2);
+    let body = rest.strip_suffix(open)?;
+    // "#variable_conflict …" is a line of its own.
+    if body.lines().any(|l| l.trim_start().starts_with('#')) {
+        return None;
+    }
+    let out = sql_layout(body, o, Some(pl)).ok()?;
+    let kinds = |x: &str| -> Option<Vec<Tk>> {
+        let chars: Vec<char> = x.chars().collect();
+        Some(sql_tokens(&chars, o.dialect).ok()?.into_iter().map(|t| if let Tk::Word(w) = t.k { Tk::Word(w.to_lowercase()) } else { t.k }).collect())
+    };
+    (!out.is_empty() && !out.contains(open) && kinds(&out)? == kinds(body)?).then(|| format!("{open}\n{out}{open}"))
+}
+
 /// Formats SQL: clauses on their own lines, subqueries indented, keywords in the chosen case.
-/// Strings, quoted names, dollar quotes and comments are copied as they are.
+/// Strings, quoted names and comments are copied as they are, and so are dollar quotes unless they
+/// hold the body of a function in SQL or PL/pgSQL.
 pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
+    sql_layout(src, o, None)
+}
+
+/// `format_sql`; `body` is set inside a PostgreSQL function body: true for PL/pgSQL, false for SQL.
+fn sql_layout(src: &str, o: &SqlOpts, body: Option<bool>) -> Result<String, FmtError> {
+    let pl = body == Some(true);
     let chars: Vec<char> = src.chars().collect();
     let toks = sql_tokens(&chars, o.dialect)?;
     let case = |w: &str| match o.case {
@@ -636,6 +683,8 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
     let mut w = SqlOut { out: String::new(), unit: o.indent.unit(), cur: 0, space: false, force_nl: false };
     let mut st = vec![Level::new(PKind::Block, 0, 0, "", 0)];
     let mut stmt = String::new();
+    // In a PostgreSQL CREATE FUNCTION / PROCEDURE with its body in dollar quotes.
+    let mut func = false;
     // The open BEGIN / IF / LOOP / CASE blocks of a procedure; their number is the indentation.
     let mut blocks: Vec<&'static str> = Vec::new();
     let mut prev: Option<Tk> = None;
@@ -644,7 +693,7 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
     let mut i = 0;
     while i < toks.len() {
         let tk = &toks[i];
-        let (kind, base) = {
+        let (kind, mut base) = {
             let l = st.last().unwrap();
             (l.kind, l.base)
         };
@@ -714,8 +763,15 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 let next = toks.get(i + 1).map(|t| &t.k);
                 let next_word = word(i + 1);
                 let (my, ss) = (o.dialect == Dialect::MySql, o.dialect == Dialect::SqlServer);
-                let named = matches!(&prev, Some(Tk::Dot | Tk::Comma)) || matches!(&prev, Some(Tk::Op(x)) if x != ":") || matches!(next, Some(Tk::Dot | Tk::Comma | Tk::Op(_)));
+                // "WHEN -1 THEN": a sign, not something done with a column of that name.
+                let sign = matches!(next, Some(Tk::Op(x)) if x == "-" || x == "+") && matches!(l.as_str(), "when" | "if" | "while" | "until" | "elseif" | "elsif" | "return")
+                    // "BEGIN <<label>>".
+                    || pl && matches!(next, Some(Tk::Op(x)) if x == "<<") && matches!(l.as_str(), "begin" | "then" | "else" | "loop");
+                let named = matches!(&prev, Some(Tk::Dot | Tk::Comma)) || matches!(&prev, Some(Tk::Op(x)) if x != ":") || (matches!(next, Some(Tk::Dot | Tk::Comma | Tk::Op(_))) && !sign);
                 if ss && st.len() == 1 && tk.own_line && !at_start && !named && tsql_starts(&l, &prev_word, &stmt, &clause) {
+                    // Not under the query of a DECLARE … CURSOR FOR before it.
+                    base = blocks.len();
+                    st[0].base = base;
                     w.nl(base);
                     stmt.clear();
                     clause.clear();
@@ -725,13 +781,32 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 if at_start && matches!(l.as_str(), "while" | "loop" | "repeat" | "call" | "print" | "return" | "elseif" | "elsif" | "until" | "leave" | "iterate" | "open" | "close" | "execute" | "throw" | "raiserror") && !named {
                     kw = true;
                 }
+                let pl_word = pl
+                    && !named
+                    && match prev_word.as_str() {
+                        "return" => matches!(l.as_str(), "query" | "next"),
+                        "raise" => matches!(l.as_str(), "exception" | "notice" | "warning" | "info" | "debug" | "log"),
+                        "get" => l == "diagnostics",
+                        "in" => stmt == "for" && l == "execute" || stmt == "foreach" && l == "array",
+                        _ if l == "cursor" => next_word == "for",
+                        _ => at_start && matches!(l.as_str(), "perform" | "raise" | "exception" | "exit" | "continue" | "foreach" | "get" | "assert"),
+                    };
+                // The words between a function's name and its body.
+                let head_word = func && blocks.is_empty() && st.len() == 1 && clause.is_empty() && !named && !matches!(prev_word.as_str(), "function" | "procedure" | "exists" | "language")
+                    && matches!(l.as_str(), "returns" | "language" | "setof" | "immutable" | "stable" | "volatile" | "strict" | "security" | "definer" | "invoker" | "parallel");
+                if pl_word || head_word {
+                    kw = true;
+                }
                 if stmt.is_empty() {
                     stmt = l.clone();
+                }
+                if stmt == "create" && clause.is_empty() && matches!(l.as_str(), "function" | "procedure") {
+                    func = o.dialect == Dialect::Postgres && toks[i..].iter().take_while(|t| !matches!(t.k, Tk::Semi)).any(|t| matches!(&t.k, Tk::Lit(s) if s.starts_with('$')));
                 }
                 let shown = if kw { case(text) } else { text.clone() };
                 // CASE … END, one WHEN per line when it has several.
                 let in_case = st.last().is_some_and(|x| x.clause == "case");
-                if kw && l == "case" && !(at_start && my && !blocks.is_empty()) {
+                if kw && l == "case" && !(at_start && (my || pl) && !blocks.is_empty()) {
                     w.put(&shown, true);
                     let mut lv = Level::new(PKind::Inline, base, w.cur, "case", tk.pos);
                     lv.multi = case_whens(&toks, i) > 1;
@@ -760,15 +835,34 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     let mut opens: Option<&'static str> = None;
                     let mut done = true;
                     match l.as_str() {
+                        "declare" if pl && at_start => {
+                            if last == "declare" {
+                                blocks.pop();
+                            }
+                            w.nl(blocks.len());
+                            w.put(&shown, true);
+                            opens = Some("declare");
+                        }
+                        "exception" if pl && at_start && last == "begin" => {
+                            // Its WHENs are laid out like those of a CASE.
+                            blocks.pop();
+                            w.nl(blocks.len());
+                            w.put(&shown, true);
+                            blocks.push("case");
+                        }
                         "begin"
                             if next.is_some_and(|k| !matches!(k, Tk::Semi | Tk::Close | Tk::Delim(_)))
                                 && !matches!(next_word.as_str(), "tran" | "transaction" | "work" | "isolation" | "read" | "deferred" | "immediate" | "exclusive" | "dialog" | "distributed")
                                 && match o.dialect {
                                     Dialect::MySql => clause.is_empty(),
-                                    Dialect::Postgres => next_word == "atomic",
+                                    Dialect::Postgres => next_word == "atomic" || (pl && at_start),
                                     Dialect::SqlServer => true,
                                 } =>
                         {
+                            if last == "declare" {
+                                blocks.pop();
+                                base = blocks.len();
+                            }
                             w.nl(base);
                             w.put(&shown, true);
                             if matches!(next_word.as_str(), "try" | "catch" | "atomic") {
@@ -784,12 +878,12 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                             blocks.pop();
                             w.nl(blocks.len());
                             w.put(&shown, true);
-                            if (my && matches!(next_word.as_str(), "if" | "loop" | "while" | "repeat" | "case")) || (ss && matches!(next_word.as_str(), "try" | "catch")) {
+                            if ((my || pl) && matches!(next_word.as_str(), "if" | "loop" | "while" | "repeat" | "case")) || (ss && matches!(next_word.as_str(), "try" | "catch")) {
                                 w.put(&case(&next_word), true);
                                 i += 1;
                             }
                         }
-                        "then" if my && (matches!(stmt.as_str(), "if" | "elseif" | "elsif") || (stmt == "when" && last == "case")) => {
+                        "then" if (my || pl) && (matches!(stmt.as_str(), "if" | "elseif" | "elsif") || (stmt == "when" && last == "case")) => {
                             w.put(&case(text), true);
                             opens = Some(if stmt == "when" { "when" } else { "if" });
                         }
@@ -816,18 +910,23 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                             i += 1;
                             continue;
                         }
-                        "case" if my && at_start && !blocks.is_empty() => {
+                        "case" if (my || pl) && at_start && !blocks.is_empty() => {
                             w.put(&shown, true);
                             blocks.push("case");
                         }
-                        "when" if matches!(last, "when" | "case") => {
+                        // EXIT WHEN / CONTINUE WHEN inside a CASE has its own WHEN.
+                        "when" if matches!(last, "when" | "case") && !matches!(prev_word.as_str(), "exit" | "continue") && !matches!(stmt.as_str(), "exit" | "continue") => {
                             if last == "when" {
                                 blocks.pop();
                             }
                             w.nl(blocks.len());
                             w.put(&shown, true);
                         }
-                        "loop" if my && clause.is_empty() && stmt != "end" => {
+                        "loop" if ((my && clause.is_empty()) || pl) && stmt != "end" => {
+                            if !clause.is_empty() {
+                                // After the query of FOR r IN SELECT ….
+                                w.nl(blocks.len());
+                            }
                             w.put(&case(text), true);
                             opens = Some("loop");
                         }
@@ -865,9 +964,17 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                         continue;
                     }
                 }
+                // The query of RETURN QUERY, FOR r IN and CURSOR FOR stands deeper than its statement.
+                let query = kw && st.len() == 1 && clause.is_empty() && matches!(l.as_str(), "select" | "with" | "insert" | "update" | "delete" | "values");
+                if query && (stmt == "declare" && prev_word == "for" || pl && (matches!(prev_word.as_str(), "query" | "for") || (stmt == "for" && prev_word == "in"))) {
+                    base = blocks.len() + 1;
+                    st[0].base = base;
+                }
                 let mut handled = true;
                 if kw && kind == PKind::Block {
                     match l.as_str() {
+                        // RAISE … USING, EXECUTE … USING.
+                        "using" if pl && clause.is_empty() => handled = false,
                         // GRANT SELECT, INSERT ON t: privileges, not statements.
                         "select" | "insert" | "update" | "delete" | "truncate" | "references" if matches!(stmt.as_str(), "grant" | "revoke" | "deny") => handled = false,
                         // CREATE TRIGGER … BEFORE INSERT OR UPDATE ON t; ON DELETE CASCADE.
@@ -1059,7 +1166,10 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     let c = w.cur;
                     w.nl(c);
                 }
-                w.put(s, !sql_at_host(prev.as_ref(), tk));
+                match pg_body(&toks, i, &stmt, o).filter(|_| body.is_none() && st.len() == 1) {
+                    Some(b) => w.put(&b, true),
+                    None => w.put(s, !sql_at_host(prev.as_ref(), tk)),
+                }
                 i += 1;
             }
             Tk::Op(op) => {
@@ -1067,7 +1177,23 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     // "- @x" is a sign and an operator, "-@" would be one.
                     w.space = true;
                 }
-                if op == "[" {
+                let label = match (toks.get(i + 1).map(|t| &t.k), toks.get(i + 2).map(|t| &t.k)) {
+                    (Some(Tk::Word(x)), Some(Tk::Op(e))) if pl && op == "<<" && e == ">>" && st.len() == 1 && matches!(prev, None | Some(Tk::Semi)) => Some(format!("<<{x}>>")),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    // <<outer>> names the loop or block under it.
+                    w.put(&label, true);
+                    w.force_nl = true;
+                    prev = Some(Tk::Semi);
+                    i += 3;
+                    continue;
+                }
+                if op == "%" && o.dialect == Dialect::Postgres && matches!(word(i + 1).as_str(), "type" | "rowtype") {
+                    // t.x%TYPE
+                    w.put("%", false);
+                    w.space = false;
+                } else if op == "[" {
                     // An array subscript or literal (a[1], ARRAY['x']): no spaces inside, and its
                     // commas never break the line.
                     let tight = matches!(prev, Some(Tk::Word(_) | Tk::Close | Tk::Lit(_) | Tk::Param(_))) || matches!(&prev, Some(Tk::Op(x)) if x == "]");
@@ -1093,7 +1219,7 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 } else if (op == "-" || op == "+") && match &prev {
                     None | Some(Tk::Open) | Some(Tk::Comma) | Some(Tk::Semi) => true,
                     Some(Tk::Op(x)) => x != "]",
-                    Some(Tk::Word(x)) => is_kw(&x.to_lowercase()) && !SQL_FUNCS.contains(&x.to_lowercase().as_str()),
+                    Some(Tk::Word(x)) => (is_kw(&x.to_lowercase()) && !SQL_FUNCS.contains(&x.to_lowercase().as_str())) || (!blocks.is_empty() && ["return", "elsif", "elseif", "while", "until"].iter().any(|k| x.eq_ignore_ascii_case(k))),
                     _ => false,
                 } {
                     // A sign: -1, +x.
@@ -1196,8 +1322,10 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     w.out.push('\n');
                 }
                 stmt.clear();
+                func = false;
                 st[0].clause.clear();
                 st[0].between = false;
+                st[0].base = blocks.len();
                 if let Tk::Delim(d) = &tk.k {
                     if !w.out.is_empty() && !w.out.ends_with('\n') {
                         w.out.push(' ');
@@ -1663,6 +1791,14 @@ fn html_el(e: &El, depth: usize, unit: &str) -> String {
                 s.push('\n');
                 push_indent(&mut s, unit, depth);
             }
+            return s + &format!("</{}>", e.name);
+        }
+    }
+    // A script is copied, but its end tag on a line of its own stands under the start tag.
+    if let Some((body, last)) = e.raw.as_deref().filter(|_| e.name.eq_ignore_ascii_case("script")).and_then(|r| r.rsplit_once('\n')) {
+        if !body.trim().is_empty() && last.trim().is_empty() {
+            let mut s = format!("{}>{body}\n", open_tag(e));
+            push_indent(&mut s, unit, depth);
             return s + &format!("</{}>", e.name);
         }
     }
@@ -2562,18 +2698,21 @@ struct Yp {
     anchors: std::cell::RefCell<std::collections::HashMap<String, (J, usize)>>,
     /// How much the aliases added.
     spent: std::cell::Cell<usize>,
+    /// The next plain value is text whatever it looks like (see `raw_tag`).
+    raw: std::cell::Cell<bool>,
 }
 
 /// The aliases of one document may add this many bytes: "a billion laughs" stops here.
 const ALIAS_MAX: usize = 64 * 1024 * 1024;
 
-/// About how much memory a value takes.
-fn weight(v: &J) -> usize {
-    32 + match v {
-        J::Null | J::Bool(_) => 0,
-        J::Num(s) | J::Str(s) => s.len(),
-        J::Arr(a) => a.iter().map(weight).sum(),
-        J::Obj(m) => m.iter().map(|(k, v)| k.len() + weight(v)).sum(),
+/// About how much memory a value takes, and how many levels deep it is.
+fn weight(v: &J) -> (usize, usize) {
+    let sum = |(size, depth): (usize, usize), (s, d): (usize, usize)| (size + s, depth.max(d + 1));
+    match v {
+        J::Null | J::Bool(_) => (32, 0),
+        J::Num(s) | J::Str(s) => (32 + s.len(), 0),
+        J::Arr(a) => a.iter().map(weight).fold((32, 1), sum),
+        J::Obj(m) => m.iter().map(|(k, v)| (k.len(), weight(v))).fold((32, 1), |t, (k, w)| sum(t, (k + w.0, w.1))),
     }
 }
 
@@ -2583,6 +2722,38 @@ fn split_anchor(s: &str) -> Option<(&str, &str)> {
     let end = s.find(char::is_whitespace).unwrap_or(s.len());
     (end > 0).then(|| (&s[..end], s[end..].trim_start()))
 }
+
+/// The tag and the anchor a value begins with ("!Sub &a x"), in either order, and the rest.
+fn split_props(s: &str) -> (Option<&str>, Option<&str>, &str) {
+    let (mut tag, mut name, mut rest) = (None, None, s);
+    loop {
+        if tag.is_none() && rest.starts_with('!') {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            tag = Some(&rest[..end]);
+            rest = rest[end..].trim_start();
+        } else if let Some((n, r)) = split_anchor(rest).filter(|_| name.is_none()) {
+            name = Some(n);
+            rest = r;
+        } else {
+            return (tag, name, rest);
+        }
+    }
+}
+
+/// The name of one of YAML's own tags: !!str or !<tag:yaml.org,2002:str> → "str".
+fn core_tag(tag: &str) -> Option<&str> {
+    tag.strip_prefix("!!").or_else(|| tag.strip_prefix("!<tag:yaml.org,2002:")?.strip_suffix('>'))
+}
+
+/// Whether a plain value with this tag is read as text first: "!!str 007", "!!str 1.50".
+fn raw_tag(tag: &str) -> bool {
+    tag == "!" || matches!(core_tag(tag), Some("str" | "int" | "float" | "bool" | "null" | "binary" | "timestamp"))
+}
+
+/// CloudFormation's short forms that stand for {"Fn::Name": …}.
+const CFN_TAGS: &[&str] = &[
+    "And", "Base64", "Cidr", "Equals", "FindInMap", "GetAtt", "GetAZs", "If", "ImportValue", "Join", "Length", "Not", "Or", "Select", "Split", "Sub", "ToJsonString", "Transform",
+];
 
 /// Puts the keys of `v` (a map, or a list of maps) in `m` at `at`, as "<<" does: keys `m` has win,
 /// then earlier maps. False when `v` is something else.
@@ -2685,6 +2856,10 @@ fn yaml_num(s: &str) -> Option<String> {
         b'+' => ("", &s[1..]),
         _ => ("", s),
     };
+    // from_str_radix would take another sign: "0x+1".
+    if body.get(2..3) == Some("+") {
+        return None;
+    }
     if let Some(h) = body.strip_prefix("0x") {
         return u64::from_str_radix(h, 16).ok().map(|n| format!("{sign}{n}"));
     }
@@ -2757,7 +2932,7 @@ fn yaml_dq(s: &str) -> Result<(String, usize), String> {
                 let Some((_, e)) = it.next() else { break };
                 let mut hex = |n: usize| -> Result<char, String> {
                     let h: String = (0..n).filter_map(|_| it.next().map(|x| x.1)).collect();
-                    u32::from_str_radix(&h, 16).ok().filter(|_| h.len() == n).and_then(char::from_u32).ok_or_else(|| t("Mã escape hex không hợp lệ").to_string())
+                    u32::from_str_radix(&h, 16).ok().filter(|_| h.len() == n && !h.starts_with('+')).and_then(char::from_u32).ok_or_else(|| t("Mã escape hex không hợp lệ").to_string())
                 };
                 match e {
                     'n' => out.push('\n'),
@@ -2839,11 +3014,72 @@ fn yaml_unsupported(s: &str) -> Option<String> {
 
 impl Yp {
     fn new(ls: Vec<YLine>, starts: Vec<usize>, full: bool) -> Self {
-        Yp { ls, i: 0, starts, depth: 0, full, lo: None, anchors: Default::default(), spent: Default::default() }
+        Yp { ls, i: 0, starts, depth: 0, full, lo: None, anchors: Default::default(), spent: Default::default(), raw: Default::default() }
     }
 
-    fn set_anchor(&self, name: &str, v: &J) {
-        self.anchors.borrow_mut().insert(name.to_string(), (v.clone(), weight(v)));
+    /// Keeps the value of an anchor. One that aliases made too deep is refused: each anchor could
+    /// nest the one before it, and walking such a value overflows the stack, which ends the app.
+    fn set_anchor(&self, name: &str, v: &J, no: usize, col: usize) -> Result<(), FmtError> {
+        let (size, depth) = weight(v);
+        if depth > MAX_DEPTH {
+            return Err(self.err(no, col, t("Lồng quá sâu")));
+        }
+        self.anchors.borrow_mut().insert(name.to_string(), (v.clone(), size));
+        Ok(())
+    }
+
+    /// `v` as its tag says. YAML's own tags set the type and CloudFormation's short forms become the
+    /// long ones; JSON has no place for any other tag, so it becomes a key: {"!include": "a.yaml"}.
+    fn tagged(&self, tag: Option<&str>, v: J, no: usize, col: usize) -> Result<J, FmtError> {
+        let Some(tag) = tag else { return Ok(v) };
+        self.raw.set(false);
+        let text = |v: &J| match v {
+            J::Str(s) | J::Num(s) => Some(s.clone()),
+            J::Bool(b) => Some(b.to_string()),
+            J::Null => Some(String::new()),
+            _ => None,
+        };
+        let core = if tag == "!" { Some("") } else { core_tag(tag) };
+        let made = match core {
+            Some("") => Some(text(&v).map_or(v, J::Str)),
+            Some("str" | "timestamp") => text(&v).map(J::Str),
+            Some("binary") => text(&v).map(|s| J::Str(s.split_whitespace().collect())),
+            Some("int") => text(&v).and_then(|s| yaml_num(s.trim())).filter(|n| !n.contains(['.', 'e', 'E'])).map(J::Num),
+            // JSON has no infinity or NaN: they stay text, as without the tag.
+            Some("float") => text(&v).and_then(|s| match s.trim().trim_start_matches(['-', '+']).to_lowercase().as_str() {
+                ".inf" | ".nan" => Some(J::Str(s)),
+                _ => yaml_num(s.trim()).map(J::Num),
+            }),
+            Some("bool") => text(&v).map(|s| plain_scalar(s.trim())).filter(|b| matches!(b, J::Bool(_))),
+            Some("null") => text(&v).map(|s| plain_scalar(s.trim())).filter(|b| matches!(b, J::Null)),
+            Some("map" | "set") => Some(v).filter(|v| matches!(v, J::Obj(_))),
+            Some("seq" | "omap" | "pairs") => Some(v).filter(|v| matches!(v, J::Arr(_))),
+            _ => {
+                let short = &tag[1..];
+                let key = if matches!(short, "Ref" | "Condition") {
+                    short.to_string()
+                } else if CFN_TAGS.contains(&short) {
+                    format!("Fn::{short}")
+                } else {
+                    tag.to_string()
+                };
+                let v = match v {
+                    // !GetAtt Queue.Arn
+                    J::Str(s) if short == "GetAtt" => match s.split_once('.') {
+                        Some((a, b)) => J::Arr(vec![J::Str(a.into()), J::Str(b.into())]),
+                        None => J::Str(s),
+                    },
+                    v => v,
+                };
+                Some(J::Obj(vec![(key, v)]))
+            }
+        };
+        made.ok_or_else(|| self.err(no, col, tf(format!("Giá trị không hợp với thẻ {tag}"))))
+    }
+
+    /// A value without quotes.
+    fn plain(&self, s: &str) -> J {
+        if self.raw.take() { J::Str(s.to_string()) } else { plain_scalar(s) }
     }
 
     fn alias(&self, name: &str, no: usize, col: usize) -> Result<J, FmtError> {
@@ -3084,8 +3320,11 @@ impl Yp {
         let lo = self.lo.take().unwrap_or(ind);
         self.no_tab()?;
         let body = self.body();
-        // "&name value"; before a "key: value" it names the key, which is not supported.
-        if let Some((name, rest)) = split_anchor(&body).filter(|(_, rest)| self.full && map_colon(rest).is_none() && !is_dash(rest)) {
+        // "&name value", "!tag value"; before a "key: value" they belong to the key: not supported.
+        let (tag, name, rest) = split_props(&body);
+        if self.full && (tag.is_some() || name.is_some()) && map_colon(rest).is_none() && !is_dash(rest) {
+            let at = self.ls[self.i].no;
+            self.raw.set(tag.is_some_and(raw_tag));
             let v = if rest.is_empty() {
                 self.i += 1;
                 self.skip();
@@ -3101,7 +3340,10 @@ impl Yp {
                 self.lo = Some(lo);
                 self.node(d)?
             };
-            self.set_anchor(name, &v);
+            let v = self.tagged(tag, v, at, ind + 1)?;
+            if let Some(name) = name {
+                self.set_anchor(name, &v, at, ind + 1)?;
+            }
             return Ok(v);
         }
         if is_dash(&body) {
@@ -3221,11 +3463,13 @@ impl Yp {
             let after = &body[c + 1..];
             let mut rest = after.trim();
             let mut vcol = ind + 1 + body[..c + 1].chars().count() + after.chars().take_while(|x| x.is_whitespace()).count();
-            let mut anchor = None;
-            if let Some((name, r)) = split_anchor(rest).filter(|_| self.full) {
+            let (mut tag, mut anchor, tcol) = (None, None, vcol);
+            if self.full {
+                let r;
+                (tag, anchor, r) = split_props(rest);
                 vcol += rest[..rest.len() - r.len()].chars().count();
-                anchor = Some(name);
                 rest = r;
+                self.raw.set(tag.is_some_and(raw_tag));
             }
             let v = if rest.is_empty() {
                 self.i += 1;
@@ -3252,8 +3496,9 @@ impl Yp {
                 }
                 v
             };
+            let v = self.tagged(tag, v, no, tcol)?;
             if let Some(name) = anchor {
-                self.set_anchor(name, &v);
+                self.set_anchor(name, &v, no, tcol)?;
             }
             if self.full && body[..c].trim() == "<<" {
                 merge = Some((m.len(), v, no, vcol));
@@ -3306,7 +3551,7 @@ impl Yp {
         if let Some(m) = yaml_unsupported(text) {
             return Err(self.err(no, col, m));
         }
-        Ok(plain_scalar(text))
+        Ok(self.plain(text))
     }
 
     /// A flow collection or scalar ([a, b], {k: v}) on one line.
@@ -3321,13 +3566,26 @@ impl Yp {
         }
         skip(k);
         let unclosed = |k: usize, c: char| self.err(no, col + k, tf(format!("Thiếu '{c}' đóng khối")));
-        if self.full && s.get(*k) == Some(&'&') {
-            let name: String = s[*k + 1..].iter().take_while(|c| !c.is_whitespace() && !",[]{}".contains(**c)).collect();
-            if !name.is_empty() {
-                *k += 1 + name.chars().count();
+        if self.full && matches!(s.get(*k), Some('&' | '!')) {
+            let at = *k;
+            let (mut tag, mut anchor) = (None::<String>, None::<String>);
+            while let Some(c) = s.get(*k).copied() {
+                let word: String = s[*k..].iter().take_while(|c| !c.is_whitespace() && !",[]{}".contains(**c)).collect();
+                match c {
+                    '!' if tag.is_none() => tag = Some(word.clone()),
+                    '&' if anchor.is_none() && word.len() > 1 => anchor = Some(word[1..].to_string()),
+                    _ => break,
+                }
+                *k += word.chars().count();
                 skip(k);
+            }
+            if tag.is_some() || anchor.is_some() {
+                self.raw.set(tag.as_deref().is_some_and(raw_tag));
                 let v = if matches!(s.get(*k), Some(',' | ']' | '}')) { J::Null } else { self.flow(s, k, no, col, depth + 1)? };
-                self.set_anchor(&name, &v);
+                let v = self.tagged(tag.as_deref(), v, no, col + at)?;
+                if let Some(name) = anchor {
+                    self.set_anchor(&name, &v, no, col + at)?;
+                }
                 return Ok(v);
             }
         }
@@ -3445,7 +3703,7 @@ impl Yp {
         if let Some(m) = yaml_unsupported(&text) {
             return Err(self.err(no, col + a, m));
         }
-        Ok(if key { J::Str(text) } else { plain_scalar(&text) })
+        Ok(if key { J::Str(text) } else { self.plain(&text) })
     }
 
     /// A literal (|) or folded (>) block: the lines indented deeper than `parent`.
@@ -3556,7 +3814,12 @@ impl Yp {
             return Ok(J::Null);
         }
         let ind = self.ls[self.i].ind;
+        let no = self.ls[self.i].no;
         let v = self.node(ind)?;
+        // Aliases put whole values deeper than the nesting the parser counts.
+        if self.spent.get() > 0 && weight(&v).1 > MAX_DEPTH {
+            return Err(self.err(no, ind + 1, t("Lồng quá sâu")));
+        }
         self.skip();
         if self.i < self.ls.len() {
             self.no_tab()?;
@@ -3569,7 +3832,7 @@ impl Yp {
 
 /// Like `parse_yaml`, but a stream of several documents ("---" between them, as in Kubernetes
 /// manifests) becomes a JSON list with one item per document. One document reads as itself. It also
-/// reads what `parse_yaml` refuses: anchors, aliases, "<<" merges, and [ ], { }, quoted and plain
+/// reads what `parse_yaml` refuses: tags, anchors, aliases, "<<" merges, and [ ], { }, quoted and plain
 /// values that go over several lines.
 pub fn parse_yaml_stream(src: &str) -> Result<J, FmtError> {
     let (ls, starts) = yaml_lines(src);
@@ -5271,6 +5534,8 @@ pub struct State {
     out_counts: Counts,
     /// Screenshots only: the options menu is open.
     demo_menu: bool,
+    /// Screenshots only: the shortcuts menu is open.
+    demo_keys: bool,
 }
 
 /// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
@@ -5345,11 +5610,11 @@ fn save_opts(o: &Opts) {
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
-        // Test switches (screenshots only): DEVSUITE_NATIVE_FORMAT_DEMO=sample|diff|error|menu starts
+        // Test switches (screenshots only): DEVSUITE_NATIVE_FORMAT_DEMO=sample|diff|error|menu|keys starts
         // with the mode's sample, DEVSUITE_NATIVE_FORMAT_FILE=<path> with a file.
         let demo = std::env::var("DEVSUITE_NATIVE_FORMAT_DEMO").unwrap_or_default();
         let input = match demo.as_str() {
-            "sample" | "diff" | "menu" => sample(&opts).to_string(),
+            "sample" | "diff" | "menu" | "keys" => sample(&opts).to_string(),
             "error" => format!("{}\n'((<a{{\"", sample(&opts)),
             _ => String::new(),
         };
@@ -5388,6 +5653,7 @@ impl Default for State {
             in_counts: Counts::default(),
             out_counts: Counts::default(),
             demo_menu: demo == "menu",
+            demo_keys: demo == "keys",
         }
     }
 }
@@ -5406,14 +5672,19 @@ fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
 }
 
 /// A label and the segmented control it names. In a wrapping row both go to the next line
-/// together: on its own the label stayed behind at the end of the line.
-fn named_seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, name: &str, tip: &str, value: &mut T, items: &[(T, &str)]) -> bool {
+/// together: on its own the label stayed behind at the end of the line. In the options menu the
+/// labels take `name_w`, so the controls under each other line up.
+#[allow(clippy::too_many_arguments)]
+fn named_seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, name: &str, name_w: f32, tip: &str, value: &mut T, items: &[(T, &str)]) -> bool {
     let labels: Vec<&str> = items.iter().map(|i| i.1).collect();
     let need = text_w(ui, name, 12.0) + ui.spacing().item_spacing.x + seg_w(ui, &labels);
     if need > ui.available_size_before_wrap().x && ui.cursor().left() > ui.max_rect().left() + 1.0 {
         ui.end_row();
     }
     let r = ui.label(RichText::new(name).size(12.0).color(p.fg2));
+    if name_w > r.rect.width() {
+        ui.add_space(name_w - r.rect.width());
+    }
     if !tip.is_empty() {
         r.on_hover_text(tip);
     }
@@ -5424,8 +5695,12 @@ fn named_seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, name: &str, ti
 /// info icon with the text on hover (wrapped, it took a line of its own in a small window). In the
 /// options menu it is wrapped text.
 fn hint(ui: &mut egui::Ui, p: &Palette, text: &str, menu: bool) {
-    if menu || text_w(ui, text, 12.0) <= ui.available_size_before_wrap().x {
-        ui.label(RichText::new(text).size(12.0).color(p.fg2));
+    let label = RichText::new(text).size(12.0).color(p.fg2);
+    if menu {
+        // A menu is justified, which stretched the spaces of the first line.
+        ui.add(egui::Label::new(label).halign(egui::Align::LEFT));
+    } else if text_w(ui, text, 12.0) <= ui.available_size_before_wrap().x {
+        ui.label(label);
     } else {
         kit::icon_btn(ui, p, "info", text);
     }
@@ -5461,6 +5736,18 @@ fn is_slow(ui: &egui::Ui, since: f64) -> bool {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
     }
     left <= 0.0
+}
+
+/// The counts of a pane header: when they do not all fit only the first ("12 lines"), with all of
+/// them on hover, rather than "12 lines · 131 ch…".
+fn head_stats(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let room = ui.available_width() - 4.0;
+    let first = text.split(" · ").next().unwrap_or(text);
+    if text_w(ui, text, 11.5) <= room {
+        ui.label(RichText::new(text).size(11.5).color(color));
+    } else if text_w(ui, first, 11.5) <= room {
+        ui.label(RichText::new(first).size(11.5).color(color)).on_hover_text(text);
+    }
 }
 
 /// The small text of a pane header, cut to the room left (in full on hover); nothing when there
@@ -5806,53 +6093,74 @@ impl State {
             ui.set_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 30.0;
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            const MODES: [(Fmt, &str); 6] = [(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Toml, "TOML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")];
+            // For a pane too narrow for the full names, which would be cut to "YAML ↔…".
+            const SHORT: [(Fmt, &str); 6] = [(Fmt::Sql, "SQL"), (Fmt::Markup, "XML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML"), (Fmt::Toml, "TOML"), (Fmt::Query, "Query")];
+            // The two view buttons and the gap before each.
+            let view_w = 2.0 * (24.0 + 8.0);
+            let narrow = seg_w(ui, &MODES.map(|m| m.1)) + view_w > ui.available_width();
             ui.horizontal_wrapped(|ui| {
-                const MODES: [(Fmt, &str); 6] = [(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Toml, "TOML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")];
                 let mut f = self.opts.fmt;
-                if kit::seg(ui, p, &mut f, &MODES) {
+                if kit::seg(ui, p, &mut f, if narrow { &SHORT } else { &MODES }) {
                     self.opts.fmt = f;
                 }
-                let wrap_tip = if self.opts.wrap { t("Bỏ ngắt dòng (Alt+Z)") } else { t("Ngắt dòng dài theo bề rộng khung (Alt+Z)") };
-                if kit::icon_btn_on(ui, p, "wrap", wrap_tip, self.opts.wrap).clicked() {
-                    self.opts.wrap = !self.opts.wrap;
+                if !narrow {
+                    self.view_buttons(ui, p);
                 }
-                let more = kit::icon_btn(ui, p, "more", t("Tự nhận dạng và phím tắt"));
-                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.checkbox(&mut self.opts.auto_detect, t("Tự nhận dạng khi dán")).on_hover_text(t("Dán vào ô đầu vào trống sẽ tự chọn chế độ theo nội dung"));
-                    ui.separator();
-                    ui.label(RichText::new(t("Phím tắt")).strong());
-                    egui::Grid::new("tb-format-keys").num_columns(2).spacing(egui::vec2(16.0, 6.0)).show(ui, |ui| {
-                        for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("F7 / Shift+F7", t("Thay đổi kế tiếp / trước")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay")), ("Alt+Z", t("Ngắt dòng"))] {
-                            ui.label(RichText::new(k).monospace().color(p.accent));
-                            ui.label(what);
-                            ui.end_row();
-                        }
-                    });
-                });
             });
             ui.horizontal_wrapped(|ui| {
-                let room = ui.max_rect().width();
+                let room = ui.max_rect().width() - if narrow { view_w } else { 0.0 };
                 let main = self.main_options(ui, p);
                 let more = self.more_width(ui);
                 if more == 0.0 || main + more <= room {
                     self.more_options(ui, p, false);
                 } else {
                     // Not enough room for all: the rest goes in a menu instead of another row.
-                    let b = kit::btn(ui, p, "sliders", t("Tuỳ chọn")).on_hover_text(t("Các tuỳ chọn khác của chế độ này"));
+                    let tip = t("Các tuỳ chọn khác của chế độ này");
+                    let b = if narrow { kit::icon_btn(ui, p, "sliders", tip) } else { kit::btn(ui, p, "sliders", t("Tuỳ chọn")).on_hover_text(tip) };
                     let mut menu = egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
                     if self.demo_menu {
                         menu = menu.open(true);
                     }
                     menu.show(|ui| {
-                        ui.set_width(320.0);
+                        ui.set_max_width(320.0);
                         ui.spacing_mut().interact_size.y = 30.0;
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                         self.more_options(ui, p, true);
                     });
                 }
+                if narrow {
+                    // In a row of their own they would cost another 38 px.
+                    self.view_buttons(ui, p);
+                }
             });
         });
         ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom() - 0.5, Stroke::new(1.0, p.border));
+    }
+
+    /// Line wrapping, and the menu of auto-detection and shortcuts.
+    fn view_buttons(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let wrap_tip = if self.opts.wrap { t("Bỏ ngắt dòng (Alt+Z)") } else { t("Ngắt dòng dài theo bề rộng khung (Alt+Z)") };
+        if kit::icon_btn_on(ui, p, "wrap", wrap_tip, self.opts.wrap).clicked() {
+            self.opts.wrap = !self.opts.wrap;
+        }
+        let more = kit::icon_btn(ui, p, "more", t("Tự nhận dạng và phím tắt"));
+        let mut menu = egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        if self.demo_keys {
+            menu = menu.open(true);
+        }
+        menu.show(|ui| {
+            ui.checkbox(&mut self.opts.auto_detect, t("Tự nhận dạng khi dán")).on_hover_text(t("Dán vào ô đầu vào trống sẽ tự chọn chế độ theo nội dung"));
+            ui.separator();
+            ui.label(RichText::new(t("Phím tắt")).strong());
+            egui::Grid::new("tb-format-keys").num_columns(2).spacing(egui::vec2(16.0, 6.0)).show(ui, |ui| {
+                for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("F7 / Shift+F7", t("Thay đổi kế tiếp / trước")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay")), ("Alt+Z", t("Ngắt dòng"))] {
+                    ui.label(RichText::new(k).monospace().color(p.accent));
+                    ui.label(what);
+                    ui.end_row();
+                }
+            });
+        });
     }
 
     /// The options every mode shows in the row: what comes in, and pretty or minified. Returns their
@@ -5916,9 +6224,10 @@ impl State {
             }
         }
         let o = &mut self.opts;
+        let name_w = if menu && o.fmt == Fmt::Sql { text_w(ui, t("Từ khóa"), 12.0).max(text_w(ui, t("Thụt lề"), 12.0)) } else { 0.0 };
         if o.fmt == Fmt::Sql {
             row(ui, menu, |ui| {
-                named_seg(ui, p, t("Từ khóa"), "", &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
+                named_seg(ui, p, t("Từ khóa"), name_w, "", &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
             });
         }
         if o.fmt == Fmt::Yaml && o.yaml_dir == Dir::B2A {
@@ -5926,13 +6235,13 @@ impl State {
             let ind = o.indent_mut();
             let mut spaces = if *ind == Indent::Four { Indent::Four } else { Indent::Two };
             row(ui, menu, |ui| {
-                if named_seg(ui, p, t("Thụt lề"), t("YAML chỉ thụt lề bằng dấu cách"), &mut spaces, &[(Indent::Two, "2"), (Indent::Four, "4")]) {
+                if named_seg(ui, p, t("Thụt lề"), name_w, t("YAML chỉ thụt lề bằng dấu cách"), &mut spaces, &[(Indent::Two, "2"), (Indent::Four, "4")]) {
                     *ind = spaces;
                 }
             });
         } else if !o.minified() && (o.json_out() || matches!(o.fmt, Fmt::Sql | Fmt::Markup | Fmt::Css)) {
             row(ui, menu, |ui| {
-                named_seg(ui, p, t("Thụt lề"), t("Mỗi chế độ nhớ độ thụt lề riêng"), o.indent_mut(), &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
+                named_seg(ui, p, t("Thụt lề"), name_w, t("Mỗi chế độ nhớ độ thụt lề riêng"), o.indent_mut(), &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
             });
         }
         match o.fmt {
@@ -5947,7 +6256,7 @@ impl State {
                 }
                 ui.checkbox(&mut o.sort_keys, t("Sắp xếp khóa")).on_hover_text(t("Xếp khóa của mọi đối tượng theo thứ tự chữ cái (danh sách giữ nguyên thứ tự)"));
                 match (o.fmt, o.json_out()) {
-                    (Fmt::Yaml, true) => hint(ui, p, t("Hỗ trợ: map, list, neo & và *, gộp <<, khối | >, [ ] { }, chú thích; nhiều tài liệu --- thành mảng"), menu),
+                    (Fmt::Yaml, true) => hint(ui, p, t("Hỗ trợ: map, list, neo & và *, gộp <<, thẻ !Ref !!str, khối | >, [ ] { }, chú thích; nhiều tài liệu --- thành mảng"), menu),
                     (Fmt::Yaml, false) => {
                         ui.checkbox(&mut o.yaml_docs, t("Mảng → nhiều tài liệu (---)")).on_hover_text(t("Mỗi phần tử của mảng gốc thành một tài liệu YAML, ngăn bằng ---, như tệp manifest Kubernetes"));
                     }
@@ -5980,7 +6289,8 @@ impl State {
 
     fn panes(&mut self, ui: &mut egui::Ui, p: &Palette, page: egui::Rect) {
         let full = egui::Rect::from_min_max(egui::pos2(page.left(), ui.available_rect_before_wrap().top()), page.max);
-        let area = egui::Rect::from_min_max(full.min + egui::vec2(12.0, 10.0), full.max - egui::vec2(12.0, 12.0));
+        // 12 px on every side, the top one from the toolbar's line (without the spacing after it).
+        let area = egui::Rect::from_min_max(egui::pos2(full.left() + 12.0, ui.min_rect().bottom() + 12.0), full.max - egui::vec2(12.0, 12.0));
         if area.width() < 60.0 || area.height() < 60.0 {
             return;
         }
@@ -6049,7 +6359,7 @@ impl State {
                 }
             }
             if chars > 0 {
-                head_text(ui, &tf(format!("{lines} dòng · {chars} ký tự")), "", p.fg3);
+                head_stats(ui, &tf(format!("{lines} dòng · {chars} ký tự")), p.fg3);
             }
             if let Some(name) = file {
                 head_text(ui, &name, &name, p.fg2);
@@ -6064,7 +6374,7 @@ impl State {
             egui::TextEdit::store_state(&ctx, id, st);
             ctx.memory_mut(|m| m.request_focus(id));
         }
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(9.0, 6.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         let font = egui::FontId::monospace(12.5);
         let (dark, fg) = (p.dark, p.fg);
         // The field may change its text while it is being shown, before the revision is bumped:
@@ -6121,7 +6431,7 @@ impl State {
         };
         let mut show_diff = self.show_diff;
         let title = if show_diff { t("Khác biệt") } else { t("Kết quả") };
-        let body = Self::pane_frame(ui, p, rect, title, if show_diff { syntax::Lang::Diff } else { lang }, |ui| {
+        let body = Self::pane_frame(ui, p, rect, title, lang, |ui| {
             for (icon, tip, off, what) in [
                 ("copy", t("Sao chép kết quả (Ctrl+Shift+C)"), (!ok).then_some(t("Chưa có kết quả để sao chép")), Act::Copy),
                 ("save", t("Lưu kết quả ra tệp (Ctrl+S)"), busy.or((!ok).then_some(t("Chưa có kết quả để lưu"))), Act::Save),
@@ -6137,17 +6447,20 @@ impl State {
             if pending {
                 kit::spinner(ui, 13.0, p.accent);
             } else if ok {
-                head_text(ui, &tf(format!("{lines} dòng · {chars} ký tự · {ms:.1} ms")), "", p.fg3);
+                head_stats(ui, &tf(format!("{lines} dòng · {chars} ký tự · {ms:.1} ms")), p.fg3);
                 // How much smaller (or bigger) the output is than the input.
                 if let Some(pct) = size_delta_pct(in_bytes, out_bytes).filter(|&x| x != 0) {
                     let txt = format!("{}{}%", if pct < 0 { "−" } else { "+" }, pct.abs());
                     let col = if pct < 0 { crate::theme::readable(kit::GREEN, p.bg, p.fg, 4.5) } else { p.fg3 };
+                    if ui.available_width() > text_w(ui, &txt, 11.5) + 20.0 {
+                        ui.label(RichText::new("·").size(11.5).color(p.fg3));
+                    }
                     head_text(ui, &txt, &tf(format!("Kích thước: {} → {}", crate::tb_json::human_bytes(in_bytes), crate::tb_json::human_bytes(out_bytes))), col);
                 }
             }
         });
         self.show_diff = show_diff;
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(9.0, 6.0))).layout(egui::Layout::top_down(egui::Align::Min)));
         if self.input.trim().is_empty() {
             let mut load = false;
             let title = RichText::new(t("Chưa có gì để định dạng")).size(14.0).strong().color(p.fg);
@@ -6179,6 +6492,8 @@ impl State {
             egui::Frame::new().fill(kit::RED.gamma_multiply(if p.dark { 0.18 } else { 0.1 })).stroke(Stroke::new(1.0, kit::RED.gamma_multiply(0.6))).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(&mut inner, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    // The text is centred on the button from the start of the row.
+                    ui.spacing_mut().interact_size.y = 30.0;
                     ui.label(RichText::new(tf(format!("Dòng {}, cột {}", e.line, e.col))).strong().color(red));
                     ui.label(RichText::new(&e.msg).color(p.fg));
                     if kit::btn(ui, p, "arrow-left", t("Đến vị trí lỗi")).clicked() {
@@ -7313,7 +7628,7 @@ a: 1"), Some("YAML → JSON"));
             let Ok(out) = css_pretty(src, Indent::Two) else { return };
             assert_eq!(css_pretty(&out, Indent::Two).unwrap(), out, "{src:?}");
         });
-        let html = ["<p>", "</p>", "<div>", "</div>", "<b>", "</b>", "<b>", "</b>", "<br>", "<li>", "<td>", "<tr>", "<table>", "</table>", "<button>", "</button>", "<pre> x\n y</pre>", "<!-- c -->", "<script>s</script>", "<x-y>", "</x-y>", "word", "word", " ", " ", "\n", "\n", "<input>", "<?php e ?>"];
+        let html = ["<p>", "</p>", "<div>", "</div>", "<b>", "</b>", "<b>", "</b>", "<br>", "<li>", "<td>", "<tr>", "<table>", "</table>", "<button>", "</button>", "<pre> x\n y</pre>", "<!-- c -->", "<script>s</script>", "<script>\n s\n </script>", "<x-y>", "</x-y>", "word", "word", " ", " ", "\n", "\n", "<input>", "<?php e ?>"];
         soups(&html, 6000, 24, |src| {
             let out = markup_pretty(src, true, Indent::Two).unwrap();
             assert_eq!(markup_pretty(&out, true, Indent::Two).unwrap(), out, "{src:?}");
@@ -7349,6 +7664,8 @@ a: 1"), Some("YAML → JSON"));
             "delimiter //\n\nCREATE PROCEDURE p()\nBEGIN\n  l: LOOP\n    IF a THEN\n      LEAVE l;\n    ELSE\n      SET x = 1;\n    END IF;\n  END LOOP;\nEND //\n\ndelimiter ;\n"
         );
         assert_eq!(sql("select case when a then 1 end, case when a then 1 when b then 2 end from t"), "SELECT\n  CASE WHEN a THEN 1 END,\n  CASE\n    WHEN a THEN 1\n    WHEN b THEN 2\n  END\nFROM t\n");
+        // The query of a cursor stands under its DECLARE; the next statement does not.
+        assert_eq!(sql_d("declare c cursor for select a from t\nset @a = 1", Dialect::SqlServer).unwrap(), "DECLARE c cursor FOR\n  SELECT\n    a\n  FROM t\nSET @a = 1\n");
         // BEGIN alone starts a transaction, not a block.
         assert_eq!(sql("begin; select 1; end"), "BEGIN;\n\nSELECT\n  1;\n\nEND\n");
         // A BETWEEN inside brackets does not swallow the next AND of the WHERE.
@@ -7363,6 +7680,7 @@ a: 1"), Some("YAML → JSON"));
         assert_eq!(markup_minify("<p>a<b> b</b> <button> x </button></p>", true).unwrap(), "<p>a<b> b</b> <button>x</button></p>");
         // End tags that may be left out come where a browser puts them.
         assert_eq!(markup_minify("<table><tr><td>1<td>2<tr><td>3</table><p>a<div>b</div>", true).unwrap(), "<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table><p>a</p><div>b</div>");
+        assert_eq!(h("<div><script>\n  a;\n</script></div>"), "<div>\n  <script>\n  a;\n  </script>\n</div>\n");
         // <style> is laid out as CSS; a template language in it leaves it alone.
         assert_eq!(h("<style>a{b:c}</style>"), "<style>\n  a {\n    b: c;\n  }\n</style>\n");
         assert_eq!(h("<style>a{b:{{c}}}</style>"), "<style>a{b:{{c}}}</style>\n");
@@ -7399,8 +7717,61 @@ a: 1"), Some("YAML → JSON"));
             bomb.push_str(&format!("a{k}: &a{k} [{}]\n", vec![format!("*a{}", k - 1); 10].join(", ")));
         }
         assert!(parse_yaml_stream(&bomb).is_err());
+        // So are aliases that nest each other thousands of levels deep, which overflowed the stack.
+        let chain = |open: &str, close: &str, merge: &str| {
+            let mut s = format!("a0: &a0 {}1{}\n", open.repeat(150), close.repeat(150));
+            for k in 1..140 {
+                s.push_str(&format!("a{k}: &a{k} {merge}{}*a{}{}\n", open.repeat(150), k - 1, close.repeat(150)));
+            }
+            s
+        };
+        let e = parse_yaml_stream(&chain("[", "]", "")).unwrap_err();
+        // 150 levels a line: the second passes MAX_DEPTH.
+        assert_eq!((e.line, e.col), (2, 5));
+        assert!(parse_yaml_stream(&chain("{k: ", "}", "")).is_err());
+        assert!(parse_yaml_stream(&chain("[", "]", "!Sub ")).is_err());
+        let mut merged = String::from("a0: &a0 {k: 1}\n");
+        for k in 1..3000 {
+            merged.push_str(&format!("a{k}: &a{k}\n  <<: {{k: *a{}}}\n", k - 1));
+        }
+        assert!(parse_yaml_stream(&merged).is_err());
+        assert!(parse_yaml_stream("a: &a [[1]]\nb: &b [*a]\nc: [*b, *a]\n").is_ok());
         // A key "<<" from JSON stays a key.
         assert_eq!(to_yaml(&parse_json(r#"{"<<":1}"#).unwrap()), "\"<<\": 1\n");
+    }
+
+    #[test]
+    fn yaml_tags_set_the_type_or_become_a_key() {
+        let j = |s: &str| parse_yaml_stream(s).map(|v| to_json_min(&v).trim_end().to_string());
+        assert_eq!(j("a: !!str 007\nb: !!str 1.50\nc: !!int '5'\nd: !!float 2\ne: !!str\nf: 1.5\n").unwrap(), r#"{"a":"007","b":"1.50","c":5,"d":2,"e":"","f":1.5}"#);
+        assert_eq!(j("q: !Ref Queue\narn: !GetAtt Queue.Arn\nn: !Sub |\n  a ${b}\nl: !Join\n  - ','\n  - [!Ref A, !Sub '${B}', !!str 1, 2]\n").unwrap(), r#"{"q":{"Ref":"Queue"},"arn":{"Fn::GetAtt":["Queue","Arn"]},"n":{"Fn::Sub":"a ${b}\n"},"l":{"Fn::Join":[",",[{"Ref":"A"},{"Fn::Sub":"${B}"},"1",2]]}}"#);
+        assert_eq!(j("- !include a.yaml\n- !vault\n  k: 1\n- &x !!str 1\n- *x\n- !!map {a: 1}\n").unwrap(), r#"[{"!include":"a.yaml"},{"!vault":{"k":1}},"1","1",{"a":1}]"#);
+        let e = parse_yaml_stream("a: 1\nb: !!int x\n").unwrap_err();
+        assert_eq!((e.line, e.col), (2, 4));
+        assert!(parse_yaml_stream("a: !!str [1]\n").is_err());
+    }
+
+    #[test]
+    fn sql_postgres_function_bodies_are_laid_out() {
+        let pg = |s: &str| sql_d(s, Dialect::Postgres).unwrap();
+        let src = "create function f(a int) returns int as $$ declare n t.x%type := 0; r record; begin <<l>> for r in select x from t where y=1 loop if r.x > 1 then n := n+1; elsif r.x = 0 then continue l; else exit when n > 5; end if; end loop; for i in 1..10 loop null; end loop; return n; exception when others then raise notice 'x %', n; return -1; end; $$ language plpgsql;";
+        let out = pg(src);
+        assert_eq!(out, "CREATE FUNCTION f(\n  a INT\n) RETURNS INT AS $$\nDECLARE\n  n t.x%type := 0;\n  r record;\nBEGIN\n  <<l>>\n  FOR r IN\n    SELECT\n      x\n    FROM t\n    WHERE y = 1\n  LOOP\n    IF r.x > 1 THEN\n      n := n + 1;\n    ELSIF r.x = 0 THEN\n      CONTINUE l;\n    ELSE\n      EXIT WHEN n > 5;\n    END IF;\n  END LOOP;\n  FOR i IN 1..10 LOOP\n    NULL;\n  END LOOP;\n  RETURN n;\nEXCEPTION\n  WHEN others THEN\n    RAISE NOTICE 'x %', n;\n    RETURN -1;\nEND;\n$$ LANGUAGE plpgsql;\n");
+        assert_eq!(pg(&out), out);
+        assert_eq!(pg("create function g() returns setof t language sql as $q$ select * from t $q$"), "CREATE FUNCTION g() RETURNS SETOF t LANGUAGE sql AS $q$\nSELECT\n  *\nFROM t\n$q$\n");
+        assert_eq!(pg("do $$ begin return query select 1; end $$"), "DO $$\nBEGIN\n  RETURN QUERY\n    SELECT\n      1;\nEND\n$$\n");
+        // Another language, a broken body and a plain string are copied.
+        for s in ["CREATE FUNCTION f() RETURNS INT AS $$ return  1 $$ LANGUAGE plpython3u\n", "DO $$ begin  ( $$\n", "SELECT\n  $$ select  1 $$\n"] {
+            assert_eq!(pg(s), s);
+        }
+        // Nothing panics, and a laid out body stays as it is.
+        let atoms = ["begin ", "end ", "end if;", "end loop;", "if ", "then ", "elsif ", "else ", "case ", "when ", "loop ", "for ", "in ", "select ", "from ", "declare ", "exception ", "return ", "query ", "a ", "<<b>>", "1..2 ", "-", "x%type ", "; ", ";", "(", ")", ", ", "-- c\n", "/* d */"];
+        soups(&atoms, 4000, 25, |body| {
+            if let Ok(out) = sql_d(&format!("do $$ {body} $$"), Dialect::Postgres) {
+                assert_eq!(sql_d(&out, Dialect::Postgres).as_ref(), Ok(&out), "{body:?}");
+            }
+        });
+        soups(&["!!str ", "!Ref ", "&a ", "*a ", "a: ", "- ", "[", "]", "{", "}", ", ", "1", "x.y", "\n", "\n  ", "|", "!", "'q'", "ư"], 6000, 20, |y| drop(parse_yaml_stream(y)));
     }
 
     #[test]
