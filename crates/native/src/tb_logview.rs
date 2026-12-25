@@ -345,21 +345,51 @@ fn read_at(f: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Reads `len` bytes at `start`; fewer is an error (the file was cut since it was indexed).
+fn read_full(f: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    let b = read_at(f, start, len)?;
+    if (b.len() as u64) < len { Err(std::io::ErrorKind::UnexpectedEof.into()) } else { Ok(b) }
+}
+
+/// Failed reads in a row after which a worker shows the error (it goes on trying).
+const FAILS_SHOWN: u32 = 3;
+
+/// The text of a batch of whole lines (`offs`: their starts, and the end of the last), at most
+/// `max` bytes of each. All of them or an error: a line that was not read must not pass for an
+/// empty one.
+fn read_batch(f: &mut File, enc: Enc, offs: &[u64], max: u64) -> std::io::Result<Vec<String>> {
+    let (s, e) = (offs[0], offs[offs.len() - 1]);
+    if e - s > FILTER_SPAN {
+        // One huge line.
+        return Ok(vec![decode(&read_full(f, s, (e - s).min(max) & !1)?, enc)]);
+    }
+    let bytes = read_full(f, s, e - s)?;
+    Ok(offs
+        .windows(2)
+        .map(|w| {
+            let a = (w[0] - s) as usize;
+            let b = ((w[1] - s) as usize).min(a + max as usize);
+            let b = if enc == Enc::Utf8 { b } else { a + ((b - a) & !1) };
+            decode(&bytes[a..b], enc)
+        })
+        .collect())
+}
+
 /// Reads line text from a byte range, at most `MAX_LINE_READ` bytes of it. The bool says
 /// whether the line was cut.
-fn read_range(f: &mut File, enc: Enc, (s, e): (u64, u64)) -> (String, bool) {
+fn read_range(f: &mut File, enc: Enc, (s, e): (u64, u64)) -> std::io::Result<(String, bool)> {
     let mut n = (e - s).min(MAX_LINE_READ);
     if enc != Enc::Utf8 {
         n &= !1;
     }
-    match read_at(f, s, n) {
-        Ok(b) => (decode(&b, enc), e - s > n),
-        Err(_) => (String::new(), false),
-    }
+    Ok((decode(&read_full(f, s, n)?, enc), e - s > n))
 }
 
 fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
     let mut head_sig: Vec<u8> = Vec::new();
+    // The encoding guess, and how many bytes it was made from.
+    let mut guess = (Enc::Utf8, 0u64);
+    let mut guess_len = 0usize;
     let mut ix: Option<LineIndexer> = None;
     let mut buf = vec![0u8; CHUNK];
     let mut last_paint = Instant::now();
@@ -405,9 +435,14 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
             ctx.request_repaint();
         }
         let scanned = sh.index.read().unwrap().scanned;
-        let reset = ix.is_none() || len < scanned || !head.starts_with(&head_sig);
+        let now = detect_encoding(&head);
+        // A log opened while empty (or with only its first bytes there) was guessed from too little:
+        // start again when the full head says something else.
+        let reguess = guess_len < 4096 && head.len() > guess_len && now != guess;
+        let reset = ix.is_none() || len < scanned || !head.starts_with(&head_sig) || reguess;
         if reset {
-            let (enc, bom) = detect_encoding(&head);
+            guess = now;
+            let (enc, bom) = now;
             let bom = bom.min(len);
             let mut w = sh.index.write().unwrap();
             let generation = w.generation + 1;
@@ -416,6 +451,7 @@ fn index_worker(path: PathBuf, sh: Arc<Shared>, ctx: egui::Context) {
             ix = Some(LineIndexer::new(enc, bom));
             ctx.request_repaint();
         }
+        guess_len = head.len();
         head_sig = head[..head.len().min(256)].to_vec();
         let indexer = ix.as_mut().unwrap();
         let mut pos = sh.index.read().unwrap().scanned;
@@ -528,6 +564,15 @@ fn level_word(w: &str) -> Option<Level> {
         ("VERBOSE", Level::Trace),
         ("FINER", Level::Trace),
         ("FINEST", Level::Trace),
+        // Serilog, zerolog and .NET console short forms.
+        ("FTL", Level::Error),
+        ("FAIL", Level::Error),
+        ("WRN", Level::Warn),
+        ("INF", Level::Info),
+        ("DBUG", Level::Debug),
+        ("TRC", Level::Trace),
+        ("TRCE", Level::Trace),
+        ("VRB", Level::Trace),
     ];
     TABLE.iter().find(|(n, _)| n.eq_ignore_ascii_case(w)).map(|(_, l)| *l)
 }
@@ -536,7 +581,7 @@ fn level_word(w: &str) -> Option<Level> {
 /// "log.level" as text, or pino's numbers (10 trace … 50 error, 60 fatal).
 fn json_level(v: &serde_json::Value) -> Option<Level> {
     let m = v.as_object()?;
-    let field = ["level", "lvl", "severity", "levelname", "log.level", "loglevel", "@l", "Level", "Severity"]
+    let field = ["level", "lvl", "severity", "levelname", "log.level", "loglevel", "@l", "Level", "Severity", "LogLevel"]
         .iter()
         .find_map(|k| m.get(*k))
         .or_else(|| m.get("log").and_then(|l| l.get("level")))?;
@@ -568,6 +613,9 @@ fn json_level(v: &serde_json::Value) -> Option<Level> {
 /// the words of the request itself (`?level=error`) are not looked at.
 fn text_level(line: &str) -> Option<Level> {
     let t = line.trim_start();
+    if let Some((lv, _)) = klog(t) {
+        return Some(lv);
+    }
     let http = http_status(t);
     let mut cut = t.len().min(300);
     while !t.is_char_boundary(cut) {
@@ -617,6 +665,25 @@ fn text_level(line: &str) -> Option<Level> {
         }
     }
     http.map(|h| h.1)
+}
+
+/// The level and time of a klog line (Kubernetes, etcd, glog): `E0501 10:00:00.123456 …`.
+fn klog(t: &str) -> Option<(Level, Ts)> {
+    let b = t.as_bytes();
+    let lv = match b.first()? {
+        b'E' | b'F' => Level::Error,
+        b'W' => Level::Warn,
+        b'I' => Level::Info,
+        _ => return None,
+    };
+    if b.get(5) != Some(&b' ') {
+        return None;
+    }
+    let (m, d) = (digits(b, 1, 2)?, digits(b, 3, 2)?);
+    let at = 5 + b[5..].iter().take_while(|c| **c == b' ').count();
+    let (ms, _, _) = time_at(b, at, false)?;
+    let day = yearless_day(m, d, chrono::Local::now().date_naive())?;
+    Some((lv, Ts { day: Some(day), ms }))
 }
 
 /// The level of an access log line (nginx, Apache: `"GET / HTTP/1.1" 502 …`) from its status, 5xx an
@@ -726,6 +793,14 @@ fn digits(b: &[u8], i: usize, n: usize) -> Option<u32> {
     Some(s.iter().fold(0u32, |a, &c| a * 10 + (c - b'0') as u32))
 }
 
+/// The day of a stamp without a year (syslog, klog), seen on `today`: this year, or last year when
+/// that would be in the future (a December line read in January). One day of slack for time zones.
+fn yearless_day(m: u32, d: u32, today: chrono::NaiveDate) -> Option<i32> {
+    use chrono::Datelike;
+    let y = today.year() as u32;
+    day_number(y, m, d).filter(|n| *n <= today.num_days_from_ce() + 1).or_else(|| day_number(y - 1, m, d))
+}
+
 fn day_number(y: u32, m: u32, d: u32) -> Option<i32> {
     use chrono::Datelike;
     chrono::NaiveDate::from_ymd_opt(y as i32, m, d).map(|x| x.num_days_from_ce())
@@ -803,7 +878,7 @@ fn month_at(b: &[u8], i: usize) -> Option<u32> {
 
 /// The first timestamp in the first 160 bytes of a line, in one of the common forms:
 /// ISO 8601 / RFC 3339 (`2024-05-01T10:00:00.123Z`, `2024-05-01 10:00:00,123`, `2024/05/01 …`),
-/// Apache / nginx (`[01/May/2024:10:00:00 +0700]`), syslog (`May  1 10:00:00`, this year), or a
+/// Apache / nginx (`[01/May/2024:10:00:00 +0700]`), syslog (`May  1 10:00:00`, the latest such day), or a
 /// time of day (`10:00:00.123`, or `10:00` at the start of the line).
 /// A JSON line gives the stamp of its time field, wherever that is in the line.
 pub fn parse_ts(line: &str) -> Option<Ts> {
@@ -842,6 +917,9 @@ fn epoch_ts(ms: i64) -> Option<Ts> {
 
 fn text_ts(line: &str) -> Option<Ts> {
     let lead = line.len() - line.trim_start().len();
+    if let Some((_, ts)) = klog(&line[lead..]) {
+        return Some(ts);
+    }
     let b = &line.as_bytes()[..line.len().min(160)];
     let word = |c: u8| c.is_ascii_alphanumeric();
     for i in 0..b.len() {
@@ -878,9 +956,7 @@ fn text_ts(line: &str) -> Option<Ts> {
                 let dlen = if b.get(j + 1).is_some_and(u8::is_ascii_digit) { 2 } else { 1 };
                 if j > i + 3 && b.get(j + dlen) == Some(&b' ') {
                     if let (Some(d), Some((ms, _, _))) = (digits(b, j, dlen), time_at(b, j + dlen + 1, false)) {
-                        use chrono::Datelike;
-                        let y = chrono::Local::now().year() as u32;
-                        if let Some(day) = day_number(y, m, d) {
+                        if let Some(day) = yearless_day(m, d, chrono::Local::now().date_naive()) {
                             return Some(Ts { day: Some(day), ms });
                         }
                     }
@@ -934,6 +1010,11 @@ pub fn fmt_ts(t: Ts) -> String {
         Some(d) => format!("{} {time}", d.format("%Y-%m-%d")),
         None => time,
     }
+}
+
+/// The stamp `ms` before `t` (a time of day alone stops at midnight).
+fn back_from(t: Ts, ms: i64) -> Ts {
+    Ts::from_key((t.key() - ms).max(0), t.day.is_some())
 }
 
 /// The time from `a` to `b` in ms: both dated, or both times of day (then a later line with an
@@ -1224,6 +1305,8 @@ struct FilterOut {
     generation: u64,
     /// The whole file has been tested at least once.
     caught_up: bool,
+    /// The file cannot be read (the worker goes on trying): the results are not complete.
+    error: Option<String>,
 }
 
 impl FilterOut {
@@ -1317,6 +1400,19 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
     let mut next = 0u64;
     let mut file: Option<File> = None;
     let mut last_paint = Instant::now();
+    // A failed read: nothing advances, the file is opened again, and the error shows if it goes on.
+    let failed = |fails: &mut u32, e: std::io::Error| {
+        *fails += 1;
+        let mut o = out.lock().unwrap();
+        o.caught_up = false;
+        if *fails >= FAILS_SHOWN && o.error.is_none() {
+            o.error = Some(e.to_string());
+            ctx.request_repaint();
+        }
+        drop(o);
+        sh.idle(POLL);
+    };
+    let mut fails = 0u32;
     let stopped = || cancel.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed);
     let _reg = sh.register();
     while !stopped() {
@@ -1344,35 +1440,33 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             (ix.enc, offs, tail, ix.indexing)
         };
         let Some(f) = file.as_mut() else {
-            sh.idle(MISSING_POLL);
-            file = File::open(&path).ok();
+            match File::open(&path) {
+                Ok(f) => file = Some(f),
+                Err(e) => failed(&mut fails, e),
+            }
             continue;
         };
         if offs.len() >= 2 {
-            let (s, e) = (offs[0], *offs.last().unwrap());
+            let texts = match read_batch(f, enc, &offs, MAX_LINE_READ) {
+                Ok(t) => t,
+                Err(e) => {
+                    file = None;
+                    failed(&mut fails, e);
+                    continue;
+                }
+            };
+            fails = 0;
             // The matches, and (with context) the lines to show.
             let mut found = Vec::new();
             let mut shown = Vec::new();
-            let mut take = |line: u64, hit: bool| {
+            for (k, text) in texts.iter().enumerate() {
+                let (line, hit) = (next + k as u64, m.test(text));
                 if hit {
                     found.push(line);
                 }
                 if let Some(c) = cx.as_mut() {
                     c.feed(line, hit, &mut shown);
                 }
-            };
-            if e - s <= FILTER_SPAN {
-                let bytes = read_at(f, s, e - s).unwrap_or_default();
-                for (k, w) in offs.windows(2).enumerate() {
-                    let a = ((w[0] - s) as usize).min(bytes.len());
-                    let b = ((w[1] - s) as usize).min(bytes.len()).min(a + MAX_LINE_READ as usize);
-                    let b = if enc == Enc::Utf8 { b } else { a + ((b - a) & !1) };
-                    take(next + k as u64, m.test(&decode(&bytes[a..b], enc)));
-                }
-            } else {
-                // One huge line.
-                let (text, _) = read_range(f, enc, (s, e));
-                take(next, m.test(&text));
             }
             next += offs.len() as u64 - 1;
             let mut o = out.lock().unwrap();
@@ -1388,6 +1482,7 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
             o.tail = None;
             o.tail_hit = false;
             o.done = next;
+            o.error = None;
             drop(o);
             if last_paint.elapsed() > Duration::from_millis(150) {
                 last_paint = Instant::now();
@@ -1397,8 +1492,17 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
         }
         // Caught up: test the unfinished last line without making it final. It is shown when it
         // matches, or as context after the last match.
-        let tail_state = tail.filter(|_| !indexing).and_then(|(line, r)| {
-            let hit = m.peek(&read_range(f, enc, r).0);
+        let last = match tail.filter(|_| !indexing).map(|(line, r)| read_range(f, enc, r).map(|t| (line, t.0))).transpose() {
+            Ok(l) => l,
+            Err(e) => {
+                file = None;
+                failed(&mut fails, e);
+                continue;
+            }
+        };
+        fails = 0;
+        let tail_state = last.and_then(|(line, text)| {
+            let hit = m.peek(&text);
             (hit || cx.as_ref().is_some_and(|c| c.wants_next())).then_some((line, hit))
         });
         let (tail_line, tail_hit) = (tail_state.map(|t| t.0), tail_state.is_some_and(|t| t.1));
@@ -1410,6 +1514,8 @@ fn filter_worker(path: PathBuf, sh: Arc<Shared>, mut m: Matcher, cancel: Arc<Ato
         let mut o = out.lock().unwrap();
         let moved = o.set_provisional(&before);
         let changed = moved || o.tail != tail_line || o.tail_hit != tail_hit || o.caught_up == indexing;
+        let changed = changed || o.error.is_some();
+        o.error = None;
         o.tail = tail_line;
         o.tail_hit = tail_hit;
         o.caught_up = !indexing;
@@ -1428,6 +1534,8 @@ struct HistOut {
     done: u64,
     generation: u64,
     caught_up: bool,
+    /// See `FilterOut::error`.
+    error: Option<String>,
 }
 
 struct HistJob {
@@ -1454,6 +1562,19 @@ fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc
     let mut file: Option<File> = None;
     let (mut last_lv, mut last_ts): (Option<Level>, Option<Ts>) = (None, None);
     let mut last_paint = Instant::now();
+    // A failed read: nothing advances, the file is opened again, and the error shows if it goes on.
+    let failed = |fails: &mut u32, e: std::io::Error| {
+        *fails += 1;
+        let mut o = out.lock().unwrap();
+        o.caught_up = false;
+        if *fails >= FAILS_SHOWN && o.error.is_none() {
+            o.error = Some(e.to_string());
+            ctx.request_repaint();
+        }
+        drop(o);
+        sh.idle(POLL);
+    };
+    let mut fails = 0u32;
     let stopped = || cancel.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed);
     let _reg = sh.register();
     while !stopped() {
@@ -1477,26 +1598,23 @@ fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc
             (ix.enc, offs, ix.indexing)
         };
         let Some(f) = file.as_mut() else {
-            sh.idle(MISSING_POLL);
-            file = File::open(&path).ok();
+            match File::open(&path) {
+                Ok(f) => file = Some(f),
+                Err(e) => failed(&mut fails, e),
+            }
             continue;
         };
         if offs.len() >= 2 {
-            let (s, e) = (offs[0], *offs.last().unwrap());
-            // The lines' text (at most 4 KB of each: stamps and levels are at the start).
-            let texts: Vec<String> = if e - s <= FILTER_SPAN {
-                let bytes = read_at(f, s, e - s).unwrap_or_default();
-                offs.windows(2)
-                    .map(|w| {
-                        let a = ((w[0] - s) as usize).min(bytes.len());
-                        let b = ((w[1] - s) as usize).min(bytes.len()).min(a + 4096);
-                        let b = if enc == Enc::Utf8 { b } else { a + ((b - a) & !1) };
-                        decode(&bytes[a..b], enc)
-                    })
-                    .collect()
-            } else {
-                vec![read_range(f, enc, (s, s + 4096)).0]
+            // At most 4 KB of each line: stamps and levels are at the start.
+            let texts = match read_batch(f, enc, &offs, 4096) {
+                Ok(t) => t,
+                Err(e) => {
+                    file = None;
+                    failed(&mut fails, e);
+                    continue;
+                }
             };
+            fails = 0;
             let mut part = Hist::default();
             for text in &texts {
                 let lv = detect_level(text);
@@ -1513,6 +1631,7 @@ fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc
             let mut o = out.lock().unwrap();
             o.hist.merge(part);
             o.done = next;
+            o.error = None;
             drop(o);
             if last_paint.elapsed() > Duration::from_millis(250) {
                 last_paint = Instant::now();
@@ -1521,7 +1640,8 @@ fn hist_worker(path: PathBuf, sh: Arc<Shared>, cancel: Arc<AtomicBool>, out: Arc
             continue;
         }
         let mut o = out.lock().unwrap();
-        let changed = o.caught_up == indexing;
+        let changed = o.caught_up == indexing || o.error.is_some();
+        o.error = None;
         o.caught_up = !indexing;
         drop(o);
         if changed {
@@ -1671,13 +1791,23 @@ fn sample_rules() -> Vec<HlRule> {
 /// Writes the lines at `ranges` of `src` to `dest`, one per line ending in "\n": UTF-8 lines are
 /// copied as they are, UTF-16 lines are written as UTF-8. Whole lines, however long. Stops early
 /// (with an error) when `cancel` is set.
-/// The lines go to a temporary file beside `dest` that replaces it only once complete: a failed
+/// The lines go to a new temporary file beside `dest` (never one that is already there: a fixed
+/// name could be the very log being read) that replaces it only once complete: a failed
 /// or cancelled export leaves no half file, and an existing `dest` stays as it was.
 pub fn export_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
-    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".part");
-    let tmp = dest.with_file_name(name);
-    let res = write_lines(src, enc, ranges, &tmp, cancel).and_then(|n| std::fs::rename(&tmp, dest).map(|_| n));
+    let base = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut n = 0;
+    let (tmp, file) = loop {
+        let mut name = base.clone();
+        name.push(format!(".{}-{n}.part", std::process::id()));
+        let tmp = dest.with_file_name(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let res = write_lines(src, enc, ranges, file, cancel).and_then(|n| std::fs::rename(&tmp, dest).map(|_| n));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1705,10 +1835,10 @@ fn line_break_len(tail: &[u8], enc: Enc, odd: bool) -> u64 {
     }
 }
 
-fn write_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: &Path, cancel: &AtomicBool) -> std::io::Result<usize> {
+fn write_lines(src: &Path, enc: Enc, ranges: &[(u64, u64)], dest: File, cancel: &AtomicBool) -> std::io::Result<usize> {
     use std::io::Write;
     let mut f = File::open(src)?;
-    let mut out = std::io::BufWriter::new(File::create(dest)?);
+    let mut out = std::io::BufWriter::new(dest);
     let mut buf = vec![0u8; EXPORT_CHUNK];
     for (n, &(s, e)) in ranges.iter().enumerate() {
         if n % 4096 == 0 && cancel.load(Ordering::Relaxed) {
@@ -1758,8 +1888,15 @@ fn saved_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native-tb-logview.json")
 }
 
-fn load_saved() -> Saved {
-    std::fs::read_to_string(saved_path()).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
+/// Reads the settings; a file that cannot be read or parsed is kept (`blocked`), never replaced by
+/// defaults: it holds the bookmarks, the rules and the history.
+fn load_saved(path: &Path) -> crate::theme::Kept<Saved> {
+    crate::theme::load_or_keep(path, !cfg!(test) && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none())
+}
+
+/// Writes the settings, unless the file there could not be read (`blocked`). Tells whether it did.
+fn write_saved(path: &Path, blocked: bool, s: &Saved) -> bool {
+    !blocked && serde_json::to_string_pretty(s).is_ok_and(|t| crate::theme::write_atomic(path, &t).is_ok())
 }
 
 /// Puts `path` first in the recent list (no duplicates, at most `MAX_RECENT`).
@@ -1975,6 +2112,8 @@ struct Doc {
     anchor: Option<u64>,
     /// Also scroll sideways to the match on the cursor line.
     reveal_x: bool,
+    /// A new filter: show the match of the first row if it lies far along a very long line.
+    first_x: bool,
     wheel: f32,
     hscroll: f32,
     max_w: f32,
@@ -1998,6 +2137,8 @@ struct Doc {
     marks_gen: u64,
     /// The level histogram worker, while the histogram is shown.
     hist: Option<HistJob>,
+    /// This tab was being followed when another one was shown (the shown tab's is `State::follow`).
+    follow: bool,
     /// Lines in the file when the view last followed it (or first finished reading it): the
     /// lines past that are new to the user.
     base_lines: Option<u64>,
@@ -2030,6 +2171,7 @@ impl Doc {
             sel_seen: false,
             anchor: None,
             reveal_x: false,
+            first_x: false,
             wheel: 0.0,
             hscroll: 0.0,
             max_w: 0.0,
@@ -2043,6 +2185,7 @@ impl Doc {
             marks,
             marks_gen: 0,
             hist: None,
+            follow: false,
             base_lines: None,
         }
     }
@@ -2079,7 +2222,8 @@ impl Doc {
     /// The whole file is indexed and filtered: `shown_ranges` misses nothing.
     fn settled(&self) -> bool {
         let ix = self.shared.index.read().unwrap();
-        !ix.indexing && self.job.as_ref().is_none_or(|j| {
+        // Bytes the index worker could not read (yet) are missing lines too.
+        !ix.indexing && ix.error.is_none() && ix.scanned >= ix.len && self.job.as_ref().is_none_or(|j| {
             let o = j.out.lock().unwrap();
             o.caught_up && o.generation == ix.generation
         })
@@ -2102,23 +2246,26 @@ impl Doc {
     fn line(&mut self, ix: &Index, i: u64) -> Arc<Line> {
         if self.file_gen != ix.generation || self.file.is_none() {
             self.file = File::open(&self.path).ok();
-            self.file_gen = ix.generation;
             self.cache.clear();
-            self.expanded.clear();
-            self.part = None;
+            // Another file under the same name (0: this one was only opened).
+            if self.file_gen != 0 {
+                self.expanded.clear();
+                self.part = None;
+            }
+            self.file_gen = ix.generation;
             self.max_w = 0.0;
         }
         if let Some(l) = self.cache.get(&i) {
             return l.clone();
         }
         let Some(r) = ix.range(i) else { return Arc::new(Line { text: String::new(), cut: false, level: None, pretty: None }) };
-        let (text, cut) = match self.file.as_mut() {
-            Some(f) => read_range(f, ix.enc, r),
-            None => (String::new(), false),
-        };
+        let read = self.file.as_mut().and_then(|f| read_range(f, ix.enc, r).ok());
+        let ok = read.is_some();
+        let (text, cut) = read.unwrap_or_default();
         let (level, pretty) = analyze(&text);
         let line = Arc::new(Line { text, cut, level, pretty });
-        if i < ix.complete() {
+        // A line that could not be read is tried again on the next frame.
+        if ok && i < ix.complete() {
             if self.cache.len() > 4000 {
                 self.cache.clear();
             }
@@ -2132,6 +2279,13 @@ impl Doc {
     fn stamp_near(&mut self, ix: &Index, l: u64, floor: u64) -> Option<Ts> {
         let lo = l.saturating_sub(20).max(floor);
         (lo..=l).rev().find_map(|i| parse_ts(&self.line(ix, i).text))
+    }
+
+    /// The stamp of the last lines of the file.
+    fn last_stamp(&mut self) -> Option<Ts> {
+        let shared = self.shared.clone();
+        let ix = shared.index.read().unwrap();
+        self.stamp_near(&ix, ix.lines().checked_sub(1)?, 0)
     }
 
     /// The rows are about to change (another filter or mode): stay at the cursor line when it is
@@ -2165,6 +2319,7 @@ impl Doc {
             Err(e) => Some(e),
             Ok(m) => {
                 self.hl = m.re.clone();
+                self.first_x = self.hl.is_some();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let out = Arc::new(Mutex::new(FilterOut { generation: u64::MAX, ..Default::default() }));
                 let (p2, s2, c2, o2, x2) = (self.path.clone(), self.shared.clone(), cancel.clone(), out.clone(), ctx.clone());
@@ -2202,7 +2357,10 @@ impl Doc {
         let mut text = String::new();
         let mut n = 0;
         for r in lines.iter().filter_map(|&i| ix.range(i)) {
-            let (line, line_cut) = read_range(&mut f, ix.enc, r);
+            let Ok((line, line_cut)) = read_range(&mut f, ix.enc, r) else {
+                cut = true;
+                break;
+            };
             // A line longer than `MAX_LINE_READ` is copied in part: say so.
             cut |= line_cut;
             if n > 0 && text.len() + line.len() + 1 > MAX_COPY_BYTES {
@@ -2249,6 +2407,8 @@ pub struct State {
     time_to: String,
     time_bad: (bool, bool),
     hist_open: bool,
+    /// On a very narrow page: the whole filter bar is shown, not only the search box.
+    more: bool,
     /// The bookmarks menu's "clear all" was clicked once and waits for the second click.
     marks_clear_armed: bool,
     /// The filter history.
@@ -2260,11 +2420,16 @@ pub struct State {
     set_env: Option<String>,
     /// Scroll the tab strip to the current tab.
     tab_reveal: bool,
+    /// The settings file could not be read or parsed: it is not written in this run.
+    blocked: bool,
+    /// What went wrong reading it, shown once.
+    load_problem: Option<String>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        let s = load_saved();
+        let kept = load_saved(&saved_path());
+        let s = kept.value;
         let (rules_re, rules_err) = compile_rules(&s.rules);
         State {
             docs: Vec::new(),
@@ -2287,11 +2452,14 @@ impl Default for State {
             time_to: String::new(),
             time_bad: (false, false),
             hist_open: s.hist,
+            more: false,
             marks_clear_armed: false,
             queries: s.queries,
             open_env: std::env::var("DEVSUITE_NATIVE_LOGVIEW_OPEN").ok(),
             set_env: std::env::var_os("DEVSUITE_NATIVE_SHOT").and_then(|_| std::env::var("DEVSUITE_NATIVE_LOGVIEW_SET").ok()),
             tab_reveal: false,
+            blocked: kept.blocked,
+            load_problem: kept.problem,
         }
     }
 }
@@ -2340,7 +2508,8 @@ fn chip(ui: &mut egui::Ui, p: &Palette, label: &str, on: bool, dot: Option<Color
         ui.painter().circle_filled(egui::pos2(x + 4.0, rect.center().y), 4.0, if on { c } else { c.gamma_multiply(0.45) });
         x += dw;
     }
-    let fg = if on { p.fg } else { kit::mix(p.fg3, p.fg, h) };
+    // Not the faint grey of a disabled button: an off chip can be clicked.
+    let fg = if on { p.fg } else { kit::mix(p.fg2, p.fg, h) };
     ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, label, font, fg);
     kit::focus_ring(ui, p, &resp, rect, 7.0);
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
@@ -2389,10 +2558,17 @@ fn row_btn(ui: &mut egui::Ui, p: &Palette, on: bool, icon: &str, label: &str, wi
 
 /// Below this width the toolbar shows icons without labels and the boxes get narrower.
 const NARROW: f32 = 860.0;
+/// Below this one (split view) the filter bar is one row, with a button that shows the rest: on
+/// nine rows of controls the log had five lines.
+const TINY: f32 = 480.0;
 
 impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        if let Some(m) = self.load_problem.take() {
+            kit::toast(&ctx, kit::Kind::Error, m);
+            kit::toast(&ctx, kit::Kind::Info, t("Dấu trang, quy tắc và lịch sử lọc của trang log sẽ không được lưu trong lần chạy này"));
+        }
         if let Some(files) = self.open_env.take() {
             for f in files.split('|').filter(|f| !f.is_empty()) {
                 self.open(PathBuf::from(f), &ctx);
@@ -2418,6 +2594,7 @@ impl State {
                 ctx.memory_mut(|m| m.request_focus(filter_id()));
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::G)) {
+                self.more = true;
                 ctx.memory_mut(|m| m.request_focus(goto_id()));
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::W)) {
@@ -2522,7 +2699,7 @@ impl State {
 
     /// Puts the page in a state a screenshot cannot click its way to: parts split by "&&", each
     /// q=… ex=… from=… to=… levels=EWIDT sel=5 or 5-9 part=5:24-30 (line, chars) json=5, or
-    /// regex, follow, rules.
+    /// regex, follow, rules, more.
     fn preset(&mut self, set: &str) {
         let nums = |v: &str| v.split([':', '-']).filter_map(|n| n.parse::<u64>().ok()).collect::<Vec<_>>();
         for part in set.split("&&") {
@@ -2536,6 +2713,7 @@ impl State {
                 "regex" => self.spec.regex = true,
                 "follow" => self.follow = true,
                 "rules" => self.rules_open = true,
+                "more" => self.more = true,
                 _ => {
                     let Some(d) = self.docs.get_mut(self.cur) else { continue };
                     match (k, nums(v).as_slice()) {
@@ -2585,9 +2763,7 @@ impl State {
             return;
         }
         let s = Saved { recent: self.recent.clone(), wrap: self.wrap, highlight: self.highlight, rules: self.rules.clone(), marks: self.marks.clone(), hist: self.hist_open, context: self.spec.context, queries: self.queries.clone() };
-        if let Ok(t) = serde_json::to_string_pretty(&s) {
-            let _ = crate::theme::write_atomic(&saved_path(), &t);
-        }
+        write_saved(&saved_path(), self.blocked, &s);
     }
 
     /// Keeps the bookmarks of the current tab in the settings.
@@ -2606,7 +2782,7 @@ impl State {
             }
             // Closing another tab leaves the one shown as it is.
             if shown {
-                self.follow = false;
+                self.follow = self.docs.get(self.cur).is_some_and(|d| d.follow);
                 self.goto.clear();
             }
             self.tab_reveal = true;
@@ -2615,8 +2791,12 @@ impl State {
 
     fn switch_tab(&mut self, i: usize) {
         if i < self.docs.len() && i != self.cur {
+            // Each tab keeps following (or not) while another one is looked at.
+            if let Some(d) = self.docs.get_mut(self.cur) {
+                d.follow = self.follow;
+            }
             self.cur = i;
-            self.follow = false;
+            self.follow = self.docs[i].follow;
             self.goto.clear();
             self.tab_reveal = true;
         }
@@ -2660,6 +2840,11 @@ impl State {
         }
         // The lines not found yet would be missing from the new file, without a word.
         if !d.settled() {
+            let gone = d.shared.index.read().unwrap().error.clone();
+            if let Some(e) = gone.or_else(|| d.job.as_ref().and_then(|j| j.out.lock().unwrap().error.clone())) {
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}")));
+                return;
+            }
             kit::toast(ctx, kit::Kind::Info, t("Đang đọc hoặc lọc file: chờ xong rồi xuất để không thiếu dòng"));
             return;
         }
@@ -2736,6 +2921,9 @@ impl State {
         }
         let key = path.to_string_lossy().into_owned();
         let marks: BTreeSet<u64> = self.marks.iter().find(|(p, _)| p.eq_ignore_ascii_case(&key)).map(|(_, v)| v.iter().copied().collect()).unwrap_or_default();
+        if let Some(d) = self.docs.get_mut(self.cur) {
+            d.follow = self.follow;
+        }
         self.docs.push(Doc::open(path, ctx, marks));
         self.cur = self.docs.len() - 1;
         self.tab_reveal = true;
@@ -2829,14 +3017,18 @@ impl State {
                     ui.label(RichText::new(t("Chưa có quy tắc nào.")).color(p.fg3));
                 }
                 let n = self.rules.len();
-                for i in 0..n {
+                // Many rules scroll: the window grew past the screen, its buttons with it.
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 260.0).max(120.0)).show(ui, |ui| for i in 0..n {
                     let err = self.rules_err.get(i).cloned().flatten();
                     let r = &mut self.rules[i];
                     ui.horizontal(|ui| {
+                        // The check box and the colour are centred on the taller text box.
+                        ui.set_min_height(30.0);
+                        ui.spacing_mut().interact_size.y = 30.0;
                         ui.spacing_mut().item_spacing.x = 4.0;
                         changed |= ui.checkbox(&mut r.on, "").on_hover_text(t("Bật / tắt quy tắc")).changed();
                         changed |= ui.color_edit_button_srgb(&mut r.color).changed();
-                        let mut te = egui::TextEdit::singleline(&mut r.pattern).align(egui::Align2::LEFT_CENTER).hint_text(t("regex, vd: user_id=\\d+")).font(FontId::monospace(12.5)).desired_width((ui.available_width() - 100.0).max(120.0)).min_size(egui::vec2(0.0, 30.0));
+                        let mut te = egui::TextEdit::singleline(&mut r.pattern).align(egui::Align2::LEFT_CENTER).hint_text(t("regex, vd: user_id=\\d+")).font(FontId::monospace(12.5)).desired_width((ui.available_width() - 88.0).max(120.0)).min_size(egui::vec2(0.0, 30.0));
                         if err.is_some() {
                             te = te.text_color(kit::RED);
                         }
@@ -2859,7 +3051,7 @@ impl State {
                             remove = Some(i);
                         }
                     });
-                }
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(self.rules.len() < MAX_RULES, |ui| {
@@ -2904,14 +3096,16 @@ impl State {
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                 let narrow = ui.available_width() < NARROW;
                 // With tabs on a narrow page, one row: the tab says the name and closes the file.
+                let tiny = ui.available_width() < TINY && !self.docs.is_empty();
                 let compact = narrow && self.docs.len() > 1;
+                let icons = compact || tiny;
                 let mut rb = None;
                 group(ui, p, "open", true, |ui| {
-                    if kit::btn(ui, p, "folder", if compact { "" } else { t("Mở file") }).on_hover_text(if compact { format!("{} (Ctrl+O)", t("Mở file")) } else { "Ctrl+O".into() }).clicked() {
+                    if kit::btn(ui, p, "folder", if icons { "" } else { t("Mở file") }).on_hover_text(if icons { format!("{} (Ctrl+O)", t("Mở file")) } else { "Ctrl+O".into() }).clicked() {
                         self.pick(&ctx);
                     }
-                    let b = kit::btn(ui, p, "history", if compact { "" } else { t("Gần đây") });
-                    rb = Some(if compact { b.on_hover_text(t("Gần đây")) } else { b });
+                    let b = kit::btn(ui, p, "history", if icons { "" } else { t("Gần đây") });
+                    rb = Some(if icons { b.on_hover_text(t("Gần đây")) } else { b });
                 });
                 let Some(rb) = rb else { return };
                 let mut open = None;
@@ -2949,7 +3143,7 @@ impl State {
                 }
                 let Some(doc) = self.docs.get(self.cur) else { return };
                 let name = doc.name();
-                let w = (ui.available_width() - if narrow { 310.0 } else { 800.0 }).clamp(80.0, 420.0);
+                let w = (ui.available_width() - if tiny { 160.0 } else if narrow { 310.0 } else { 800.0 }).clamp(80.0, 420.0);
                 group(ui, p, "name", false, |ui| {
                     if !compact {
                         let short = kit::elide_middle(ui, &name, w, 13.5);
@@ -2964,14 +3158,18 @@ impl State {
                     }
                 });
                 group(ui, p, "view", false, |ui| {
-                    if chip(ui, p, t("Ngắt dòng"), self.wrap, None, t("Ngắt các dòng dài theo chiều rộng")).clicked() {
+                    // A toggle, as an icon when the page is very narrow.
+                    let toggle = |ui: &mut egui::Ui, icon: &str, label: &str, on: bool, dot: Option<Color32>, tip: &str| {
+                        if tiny { kit::icon_btn_on(ui, p, icon, &format!("{label}\n{tip}"), on) } else { chip(ui, p, label, on, dot, tip) }
+                    };
+                    if toggle(ui, "wrap", t("Ngắt dòng"), self.wrap, None, t("Ngắt các dòng dài theo chiều rộng")).clicked() {
                         self.wrap = !self.wrap;
                         self.save();
                     }
-                    if chip(ui, p, t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất (Ctrl+End). Cuộn lên hoặc di chuyển con trỏ sẽ dừng theo dõi.")).clicked() {
+                    if toggle(ui, "arrow-down", t("Theo dõi"), self.follow, Some(kit::GREEN), t("Như tail -f: luôn cuộn tới dòng mới nhất (Ctrl+End). Cuộn lên hoặc di chuyển con trỏ sẽ dừng theo dõi.")).clicked() {
                         self.follow = !self.follow;
                     }
-                    if chip(ui, p, t("Biểu đồ"), self.hist_open, None, t("Biểu đồ số dòng theo mức log và thời gian (cần dòng có dấu thời gian). Bấm một cột để lọc theo khoảng thời gian đó.")).clicked() {
+                    if toggle(ui, "activity", t("Biểu đồ"), self.hist_open, None, t("Biểu đồ số dòng theo mức log và thời gian (cần dòng có dấu thời gian). Bấm một cột để lọc theo khoảng thời gian đó.")).clicked() {
                         self.hist_open = !self.hist_open;
                         self.save();
                     }
@@ -3080,6 +3278,31 @@ impl State {
         }
     }
 
+    /// The "go to line" box of the filter bar.
+    fn goto_box(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        group(ui, p, "goto", false, |ui| {
+            let g = ui.add(egui::TextEdit::singleline(&mut self.goto).id(goto_id()).hint_text(t("Tới dòng… (Ctrl+G)")).desired_width(150.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+            if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                // The view takes the focus in this same frame: it must not see this Enter
+                // too (it would open the JSON of the line jumped to).
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+                match parse_line_no(&self.goto) {
+                    Some(n) => {
+                        if let Some(d) = self.docs.get_mut(self.cur) {
+                            let max = d.shared.index.read().unwrap().lines().saturating_sub(1);
+                            let n = n.min(max);
+                            d.sel = Some((n, n));
+                            d.reveal = true;
+                            self.follow = false;
+                            ctx.memory_mut(|m| m.request_focus(view_id()));
+                        }
+                    }
+                    None => kit::toast(ctx, kit::Kind::Error, t("Số dòng không hợp lệ")),
+                }
+            }
+        });
+    }
+
     fn filter_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let mut nav: Option<bool> = None;
@@ -3090,7 +3313,11 @@ impl State {
                 let avail = ui.available_width();
                 let narrow = avail < NARROW;
                 // A narrow page gives the two boxes the whole row, less the buttons beside them.
-                let (w, ex_w) = if narrow {
+                let tiny = avail < TINY;
+                let show = !tiny || self.more;
+                let (w, ex_w) = if tiny {
+                    (avail - 62.0, avail - 82.0)
+                } else if narrow {
                     let boxes = avail - 122.0;
                     ((boxes * 0.6).max(140.0), (boxes * 0.4).max(100.0))
                 } else {
@@ -3156,6 +3383,17 @@ impl State {
                         self.queries.clear();
                         self.save();
                     }
+                    if tiny {
+                        // Accent also while something hidden there is at work.
+                        let set = !self.spec.exclude.is_empty() || self.spec.regex || self.spec.case || self.spec.levels.iter().any(|l| !l) || self.spec.context > 0 || self.highlight || !self.time_from.is_empty() || !self.time_to.is_empty();
+                        let tip = if self.more { t("Thu gọn các bộ lọc") } else { t("Hiện mọi bộ lọc: loại trừ, regex, mức log, thời gian…") };
+                        if kit::icon_btn_on(ui, p, "sliders", tip, set || self.more).clicked() {
+                            self.more = !self.more;
+                        }
+                    }
+                    if !show {
+                        return;
+                    }
                     let mut te = egui::TextEdit::singleline(&mut self.spec.exclude).id(egui::Id::NULL.with("tb-logview-exclude")).hint_text(t("Loại trừ…")).desired_width(ex_w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.5));
                     if bad_ex {
                         te = te.text_color(kit::RED);
@@ -3182,6 +3420,9 @@ impl State {
                         self.spec.case = !self.spec.case;
                     }
                 });
+                if !show {
+                    return;
+                }
                 group(ui, p, "levels", false, |ui| {
                     for (k, lv) in LEVELS.iter().enumerate() {
                         let r = chip(ui, p, lv.name(), self.spec.levels[k], Some(lv.color(p)), t("Bấm để bật/tắt, Alt+bấm để chỉ hiện mức này"));
@@ -3195,27 +3436,10 @@ impl State {
                         }
                     }
                 });
-                group(ui, p, "goto", false, |ui| {
-                    let g = ui.add(egui::TextEdit::singleline(&mut self.goto).id(goto_id()).hint_text(t("Tới dòng… (Ctrl+G)")).desired_width(150.0).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
-                    if g.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        // The view takes the focus in this same frame: it must not see this Enter
-                        // too (it would open the JSON of the line jumped to).
-                        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-                        match parse_line_no(&self.goto) {
-                            Some(n) => {
-                                if let Some(d) = self.docs.get_mut(self.cur) {
-                                    let max = d.shared.index.read().unwrap().lines().saturating_sub(1);
-                                    let n = n.min(max);
-                                    d.sel = Some((n, n));
-                                    d.reveal = true;
-                                    self.follow = false;
-                                    ctx.memory_mut(|m| m.request_focus(view_id()));
-                                }
-                            }
-                            None => kit::toast(&ctx, kit::Kind::Error, t("Số dòng không hợp lệ")),
-                        }
-                    }
-                });
+                // Wide: the filters stay together and the jump comes last. Narrow: it fills the row of levels.
+                if narrow {
+                    self.goto_box(ui, p, &ctx);
+                }
                 group(ui, p, "mode", false, |ui| {
                     let n = self.spec.context;
                     let label = format!("±{n}");
@@ -3254,11 +3478,15 @@ impl State {
                 });
                 group(ui, p, "time", false, |ui| {
                     let tip = t("Khoảng thời gian (theo dấu thời gian đầu dòng; dòng không có dấu thời gian đi theo dòng trước nó).\nVí dụ: 2024-05-01 · 2024-05-01 10:00 · 2024-05-01T10:00:30 · 10:00 · 10:00:30.5\nNhận ISO 8601, 2024/05/01 …, [01/May/2024:10:00:00] (Apache), May  1 10:00:00 (syslog), 10:00:00.\nĐể trống một đầu: không giới hạn.");
-                    // Wide enough for a full stamp; on a narrow page only once one is typed.
-                    let time_w = if avail < 690.0 && self.time_from.len().max(self.time_to.len()) < 16 { 110.0 } else { 172.0 };
+                    // Wide enough for a full stamp; on a narrow page only once one is typed (before that as
+                    // wide as the hint, so the boxes stay on the row of the mode switch).
+                    let typed = self.time_from.len().max(self.time_to.len());
+                    let hints = [t("Từ thời điểm…"), t("Đến…")];
+                    let hint_w = hints.map(|h| ui.fonts_mut(|f| f.layout_no_wrap(h.to_string(), FontId::proportional(13.0), p.fg).size().x) + 24.0);
                     for (k, txt) in [(0, &mut self.time_from), (1, &mut self.time_to)] {
                         let bad = if k == 0 { self.time_bad.0 } else { self.time_bad.1 };
-                        let hint = if k == 0 { t("Từ thời điểm…") } else { t("Đến…") };
+                        let hint = hints[k];
+                        let time_w = if avail >= 690.0 || typed > 10 { 172.0 } else if typed > 0 { 100.0 } else { hint_w[k].max(80.0) };
                         let mut te = egui::TextEdit::singleline(txt).hint_text(hint).id(egui::Id::NULL.with(("tb-logview-time", k))).desired_width(time_w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).font(FontId::monospace(12.0));
                         if bad {
                             te = te.text_color(kit::RED);
@@ -3272,11 +3500,32 @@ impl State {
                         }
                         r.on_hover_text(if bad { tf(format!("Không hiểu thời điểm này.\n{tip}")) } else { tip.to_string() });
                     }
-                    if (!self.time_from.is_empty() || !self.time_to.is_empty()) && kit::icon_btn(ui, p, "x", t("Bỏ khoảng thời gian")).clicked() {
+                    let cb = kit::icon_btn(ui, p, "clock", t("Khoảng cuối log: tính lùi từ dòng cuối cùng"));
+                    let mut back = None;
+                    egui::Popup::menu(&cb).show(|ui| {
+                        ui.set_min_width(150.0);
+                        for (ms, label) in [(300_000, t("5 phút cuối")), (900_000, t("15 phút cuối")), (3_600_000, t("1 giờ cuối")), (86_400_000, t("24 giờ cuối"))] {
+                            if ui.selectable_label(false, label).clicked() {
+                                back = Some(ms);
+                                ui.close();
+                            }
+                        }
+                    });
+                    if let (Some(ms), Some(d)) = (back, self.docs.get_mut(self.cur)) {
+                        match d.last_stamp() {
+                            // No end: the lines still to come are shown too.
+                            Some(ts) => (self.time_from, self.time_to) = (fmt_ts(back_from(ts, ms)), String::new()),
+                            None => kit::toast(&ctx, kit::Kind::Info, t("Không thấy dấu thời gian ở các dòng cuối")),
+                        }
+                    }
+                    if typed > 0 && kit::icon_btn(ui, p, "x", t("Bỏ khoảng thời gian")).clicked() {
                         self.time_from.clear();
                         self.time_to.clear();
                     }
                 });
+                if !narrow {
+                    self.goto_box(ui, p, &ctx);
+                }
             });
         });
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F3)) {
@@ -3330,6 +3579,9 @@ impl State {
                     let inner = rect.shrink2(Vec2::new(4.0, 4.0));
                     let bw = inner.width() / cols.len() as f32;
                     let colors: [Color32; 6] = [Level::Error.color(p), Level::Warn.color(p), Level::Info.color(p), Level::Debug.color(p), Level::Trace.color(p), p.fg3.gamma_multiply(0.45)];
+                    // On whole pixels: the seams between stacked bars were drawn as pale lines.
+                    let ppp = ui.pixels_per_point();
+                    let snap = |v: f32| (v * ppp).round() / ppp;
                     let hover = resp.hover_pos().map(|pos| (((pos.x - inner.left()) / bw).floor().max(0.0) as usize).min(cols.len() - 1));
                     for (i, c) in cols.iter().enumerate() {
                         let x0 = inner.left() + i as f32 * bw;
@@ -3342,15 +3594,19 @@ impl State {
                         if hover == Some(i) {
                             ui.painter().rect_filled(col_rect, 0.0, p.bg3);
                         }
-                        let mut y = inner.bottom();
+                        let (bl, br) = (snap(x0), (snap(x0 + bw) - 1.0 / ppp).max(snap(x0) + 1.0 / ppp));
+                        let bottom = snap(inner.bottom());
+                        let mut y = bottom;
+                        let mut sum = 0u32;
                         for (j, &k) in c.iter().enumerate() {
                             if k == 0 {
                                 continue;
                             }
-                            let h = (k as f32 / max * inner.height()).max(1.0);
-                            let r = egui::Rect::from_min_max(egui::pos2(x0 + 0.5, y - h), egui::pos2(x0 + bw - 0.5, y));
-                            ui.painter().rect_filled(r, 0.0, colors[j]);
-                            y -= h;
+                            sum += k;
+                            // Every level that is there gets at least a pixel.
+                            let up = snap(bottom - sum as f32 / max * inner.height()).min(y - 1.0 / ppp);
+                            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(bl, up), egui::pos2(br, y)), 0.0, colors[j]);
+                            y = up;
                         }
                     }
                     // The last stamp (to bucket precision), not the end of the last column after it.
@@ -3380,7 +3636,9 @@ impl State {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(foot_l).monospace().size(11.0).color(p.fg3));
                 let mut mid = Vec::new();
-                if !o.caught_up && total > 0 {
+                if let Some(e) = &o.error {
+                    mid.push(tf(format!("Không đọc được file: {e}")));
+                } else if !o.caught_up && total > 0 {
                     mid.push(tf(format!("đang đếm {:.0}%", o.done as f64 * 100.0 / total as f64)));
                 }
                 // With no stamp at all the message above has said it.
@@ -3491,12 +3749,19 @@ impl State {
         let Some(doc) = self.docs.get_mut(self.cur) else { return };
         let shared = doc.shared.clone();
         let ix = shared.index.read().unwrap();
-        let mut left = vec![tf(format!("{} dòng", fmt_count(ix.lines()))), fmt_size(ix.len)];
+        let mut left = vec![tf(format!("{} dòng log", fmt_count(ix.lines()))), fmt_size(ix.len)];
         if !narrow {
             left.push(ix.enc.label().to_string());
         }
+        if !ix.indexing && ix.scanned < ix.len {
+            left.push(t("Chưa đọc được hết file").to_string());
+        }
         if ix.indexing && ix.len > 0 {
             left.push(tf(format!("Đang lập chỉ mục {:.0}%", ix.scanned as f64 * 100.0 / ix.len as f64)));
+        }
+        // Every line shows while a pattern is bad: say that nothing is filtered.
+        if self.filter_err.is_some() {
+            left.push(t("Regex không hợp lệ").to_string());
         }
         let total = ix.lines();
         // The time spanned by a selection of several lines (each end takes the stamp of its line,
@@ -3514,7 +3779,9 @@ impl State {
             if o.with_context && o.rows() > o.hit_count() {
                 s += &tf(format!(" (+{} dòng ngữ cảnh)", fmt_count(o.rows() - o.hit_count())));
             }
-            if !o.caught_up && total > 0 {
+            if let Some(e) = &o.error {
+                s += &format!(" · {}", tf(format!("Không đọc được file: {e}")));
+            } else if !o.caught_up && total > 0 {
                 s += &tf(format!(" (đang lọc {:.0}%)", o.done as f64 * 100.0 / total as f64));
             }
             left.push(s);
@@ -3737,8 +4004,8 @@ impl State {
             let line = doc.line(&ix, l);
             let (shown, skip) = shown_text(&line.text, line.cut, hl.as_ref());
             let base = match line.level {
-                Some(Level::Error) => Level::Error.color(p),
-                Some(Level::Warn) => Level::Warn.color(p),
+                // Whole lines of small text: more contrast than a dot or a bar needs.
+                Some(lv @ (Level::Error | Level::Warn)) => crate::theme::readable_on(lv.color(p), &[p.bg, p.sel], p.fg, 4.5),
                 Some(Level::Debug) | Some(Level::Trace) => p.fg2,
                 _ => p.fg,
             };
@@ -3871,10 +4138,16 @@ impl State {
         layout(&mut lays, doc, ui, top);
         doc.off = doc.off.min(lays.get(&top).map_or(0.0, |l| (l.h - view_h).max(0.0)));
         // A match past the right edge comes into view too.
+        let mut to_x = None;
         if doc.reveal_x && !doc.reveal {
             doc.reveal_x = false;
-            if let Some((_, c)) = doc.sel.filter(|_| !wrap) {
-                let r = line_row(c);
+            to_x = doc.sel.map(|s| line_row(s.1));
+        } else if doc.first_x && doc.anchor.is_none() && fo.is_some_and(|o| o.caught_up || o.rows() > 0) {
+            doc.first_x = false;
+            to_x = Some(top).filter(|r| lays.get(r).is_some_and(|l| l.skip > 0));
+        }
+        if !wrap {
+            if let Some(r) = to_x {
                 layout(&mut lays, doc, ui, r);
                 if let (Some(lay), Some(re)) = (lays.get(&r), hl.as_ref()) {
                     let text = lay.text.text();
@@ -3999,10 +4272,12 @@ impl State {
                 });
             });
         } else if total == 0 {
-            let msg = if rows_only || ix.indexing {
-                t("Đang đọc…")
+            let msg = if let Some(e) = fo.and_then(|o| o.error.as_ref()).filter(|_| rows_only) {
+                tf(format!("Không đọc được file: {e}"))
+            } else if rows_only || ix.indexing {
+                t("Đang đọc…").to_string()
             } else {
-                t("File trống")
+                t("File trống").to_string()
             };
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, msg, FontId::proportional(13.0), p.fg3);
         }
@@ -4448,6 +4723,12 @@ mod tests {
         assert_eq!(detect_level("E/ActivityManager( 123): crash"), Some(Level::Error));
         assert_eq!(detect_level("12:00:01 [I] ready"), Some(Level::Info));
         assert_eq!(detect_level("Info: starting"), Some(Level::Info));
+        // Serilog, .NET console, klog.
+        assert_eq!(detect_level("[10:00:00 WRN] slow"), Some(Level::Warn));
+        assert_eq!(detect_level("fail: Microsoft.Hosting[0]"), Some(Level::Error));
+        assert_eq!(detect_level("W0501 10:00:00.123456       1 a.go:42] late"), Some(Level::Warn));
+        assert_eq!(detect_level("E0501 no time after it"), None);
+        assert_eq!(detect_level("I0é"), None);
         // Plain words in a message are not levels.
         assert_eq!(detect_level("the error was ignored and info is fine"), None);
         assert_eq!(detect_level("I am here"), None);
@@ -4541,6 +4822,7 @@ mod tests {
         let sys = parse_ts("May  1 10:00:03 host sshd[42]: ok").unwrap();
         assert_eq!(sys.ms, at(10, 0, 3, 0));
         assert!(sys.day.is_some());
+        assert_eq!(parse_ts("I0501 10:00:03.250000       1 a.go:42] ok"), Some(Ts { day: sys.day, ms: at(10, 0, 3, 250) }));
         assert_eq!(parse_ts("10:00 INFO start"), Some(Ts { day: None, ms: at(10, 0, 0, 0) }));
         assert_eq!(parse_ts("[I] 12:30:45.250 ready"), Some(Ts { day: None, ms: at(12, 30, 45, 250) }));
         assert_eq!(parse_ts("2024-05-01 only a date"), Some(Ts { day: d, ms: 0 }));
@@ -4869,6 +5151,17 @@ mod tests {
         assert!(!none.exists() && !dir.join("never.log.part").exists());
         // The source is never changed.
         assert!(std::fs::read_to_string(&src).unwrap().starts_with("one\r\n"));
+        // Not even when it is called like a temporary file of the new one.
+        for (k, name) in ["new.log.part".to_string(), format!("new.log.{}-0.part", std::process::id())].iter().enumerate() {
+            let part = dir.join(name);
+            std::fs::write(&part, "a\nb\n").unwrap();
+            let to = dir.join("new.log");
+            assert_eq!(export_lines(&part, Enc::Utf8, &[(0, 2), (2, 4)], &to, &AtomicBool::new(false)).unwrap(), 2, "{k}");
+            assert_eq!(std::fs::read_to_string(&part).unwrap(), "a\nb\n");
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "a\nb\n");
+        }
+        let left = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".part")).count();
+        assert_eq!(left, 2, "only the two logs made here");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
@@ -5146,6 +5439,115 @@ mod tests {
         let night = ["2024-05-01 23:59:50 INFO a", "00:00:05 INFO b", "00:10:00 INFO c"];
         let may2 = FilterSpec { from: parse_bound("2024-05-02", false).unwrap(), ..Default::default() };
         assert_eq!(filter_lines(&night, &may2).unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("native-tb-logview.json");
+        let k = load_saved(&path);
+        assert!(!k.blocked && k.problem.is_none(), "a first start");
+        assert!(write_saved(&path, k.blocked, &Saved { recent: vec!["a.log".into()], ..Default::default() }));
+        let k = load_saved(&path);
+        assert!(!k.blocked && k.value.recent == ["a.log"]);
+        let broken = r#"{"marks":[["a.log",[1,2]]],"rules":["#;
+        std::fs::write(&path, broken).unwrap();
+        let k = load_saved(&path);
+        assert!(k.blocked && k.problem.is_some());
+        assert!(!write_saved(&path, k.blocked, &k.value));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stamp_without_a_year_is_not_in_the_future() {
+        let on = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(yearless_day(12, 31, on(2025, 1, 2)), day(2024, 12, 31));
+        assert_eq!(yearless_day(1, 2, on(2025, 1, 2)), day(2025, 1, 2));
+        assert_eq!(yearless_day(1, 3, on(2025, 1, 2)), day(2025, 1, 3), "a day ahead: another time zone");
+        assert_eq!(yearless_day(1, 4, on(2025, 1, 2)), day(2024, 1, 4));
+        assert_eq!(yearless_day(2, 29, on(2025, 3, 1)), day(2024, 2, 29));
+        assert_eq!(yearless_day(13, 1, on(2025, 3, 1)), None);
+    }
+
+    #[test]
+    fn a_log_opened_empty_gets_its_encoding_later() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        std::fs::write(&path, "").unwrap();
+        let sh = Arc::new(Shared::new(false));
+        let (p2, s2) = (path.clone(), sh.clone());
+        let th = std::thread::spawn(move || index_worker(p2, s2, egui::Context::default()));
+        let wait = |f: &dyn Fn(&Index) -> bool| {
+            (0..200).any(|_| {
+                let ok = f(&sh.index.read().unwrap());
+                if !ok {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                ok
+            })
+        };
+        let empty = wait(&|ix| ix.generation == 1 && !ix.indexing);
+        std::fs::write(&path, utf16("một\r\nhai\r\n", true, true)).unwrap();
+        let found = wait(&|ix| ix.enc == Enc::Utf16Le && ix.starts.first() == Some(&2) && ix.lines() == 2);
+        sh.stop.store(true, Ordering::Relaxed);
+        th.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(empty && found);
+    }
+
+    #[test]
+    fn workers_do_not_count_lines_they_could_not_read() {
+        let dir = std::env::temp_dir().join(format!("devsuite-logview-short-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        std::fs::write(&path, "10:00:00 a\n").unwrap();
+        // The index knows of three lines; the file gives only the first of them for now.
+        let sh = Arc::new(Shared::new(false));
+        *sh.index.write().unwrap() = Index { starts: vec![0, 11, 22, 33], scanned: 33, len: 33, generation: 1, indexing: false, ..Default::default() };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let out = Arc::new(Mutex::new(FilterOut::default()));
+        let hist = Arc::new(Mutex::new(HistOut::default()));
+        let m = Matcher::new(&FilterSpec { exclude: "zzz".into(), ..Default::default() }).unwrap();
+        let (p, s, c, o) = (path.clone(), sh.clone(), cancel.clone(), out.clone());
+        let t1 = std::thread::spawn(move || filter_worker(p, s, m, c, o, egui::Context::default()));
+        let (p, s, c, o) = (path.clone(), sh.clone(), cancel.clone(), hist.clone());
+        let t2 = std::thread::spawn(move || hist_worker(p, s, c, o, egui::Context::default()));
+        let wait = |f: &dyn Fn() -> bool| {
+            (0..200).any(|_| {
+                let ok = f();
+                if !ok {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                ok
+            })
+        };
+        let failed = wait(&|| {
+            let (o, h) = (out.lock().unwrap(), hist.lock().unwrap());
+            o.error.is_some() && h.error.is_some() && !o.caught_up && !h.caught_up && o.done == 0 && h.done == 0 && o.matches.is_empty()
+        });
+        std::fs::write(&path, "10:00:00 a\n10:00:01 b\n10:00:02 c\n").unwrap();
+        let healed = wait(&|| {
+            let (o, h) = (out.lock().unwrap(), hist.lock().unwrap());
+            o.error.is_none() && h.error.is_none() && o.caught_up && h.caught_up && o.matches == [0, 1, 2] && h.hist.buckets.len() == 3
+        });
+        cancel.store(true, Ordering::Relaxed);
+        sh.stop.store(true, Ordering::Relaxed);
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failed, "the error shows and nothing is counted");
+        assert!(healed, "the lines are read once they can be");
+    }
+
+    #[test]
+    fn a_span_back_from_the_last_line() {
+        let d = day(2024, 5, 1);
+        assert_eq!(back_from(Ts { day: d, ms: 600_000 }, 300_000), Ts { day: d, ms: 300_000 });
+        assert_eq!(back_from(Ts { day: d, ms: 0 }, 60_000), Ts { day: day(2024, 4, 30), ms: DAY_MS - 60_000 });
+        assert_eq!(back_from(Ts { day: None, ms: 1000 }, 60_000), Ts { day: None, ms: 0 });
     }
 
     #[test]
