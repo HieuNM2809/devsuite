@@ -9156,6 +9156,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thêm alias", "Add alias"),
             ("Vòng tròn", "Turn"),
             ("Chỉ so sánh 64 KB đầu của nội dung", "Only the first 64 KB of the body were compared"),
+            ("Mật khẩu trong câu lệnh đã được ẩn: nhập lại mật khẩu rồi lưu", "The password in this statement was hidden: type it again, then save"),
+            ("Chưa chạy: giao dịch không kết thúc. Hãy chạy cả giao dịch trong một lần, có COMMIT (ghi) hoặc ROLLBACK (chỉ xem thử) ở cuối", "Not run: the transaction is left open. Run the whole transaction at once, with COMMIT (write) or ROLLBACK (just look) at the end"),
+            ("Script dừng ở lỗi: giao dịch còn mở đã bị huỷ, nhưng phần đã COMMIT hoặc chạy ngoài giao dịch vẫn được ghi", "Script stopped at an error: the open transaction was rolled back, but what was committed or ran outside a transaction stays written"),
+            ("Script dừng ở lỗi: PostgreSQL đã huỷ mọi thay đổi của script", "Script stopped at an error: PostgreSQL rolled back every change of the script"),
+            ("Script dừng ở lỗi: các câu trước câu lỗi đã chạy và được ghi, đừng chạy lại chúng", "Script stopped at an error: the statements before it ran and were written, do not run them again"),
+            ("Đóng tab đang ghi dữ liệu?", "Close the tab while it is writing data?"),
+            ("Đóng tab đang xuất dữ liệu?", "Close the tab while it is exporting data?"),
+            ("“{title}” đang ghi vào bảng. Lệnh đã gửi vẫn chạy tới hết trên server, và kết quả hay lỗi sẽ không hiện ra.", "“{title}” is writing to the table. The command already sent runs to its end on the server, and no result or error will be shown."),
+            ("“{title}” đang xuất dữ liệu. File vẫn được ghi tiếp, nhưng nếu có lỗi thì sẽ không hiện ra.", "“{title}” is exporting data. The file is still written, but an error would not be shown."),
+            ("Đã dán vào {n} ô, thêm {added} dòng, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng", "Pasted into {n} cells, added {added} rows, skipped {skipped} read-only or binary cells; press Save to write them to the table"),
+            ("Đã dán vào {n} ô, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng", "Pasted into {n} cells, skipped {skipped} read-only or binary cells; press Save to write them to the table"),
         ])
     })
 }
