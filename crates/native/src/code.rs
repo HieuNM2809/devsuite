@@ -202,8 +202,9 @@ fn encode_text(text: &str, encoding: &str) -> Vec<u8> {
 /// Saves a user's file whole or not at all: the bytes go to a temp file in the same folder, are
 /// flushed to disk, and then replace the file in one step, so a crash, power cut or full disk never
 /// leaves it truncated. On Windows `ReplaceFileW` keeps the file's attributes, ACL, creation time
-/// and streams; a link is followed and its target is written. Only when no temp file can be made
-/// in the folder (it allows editing files but not creating them) is the file written in place.
+/// and streams; a link is followed and its target is written. Only when the folder refuses new
+/// files (it allows editing the ones there) is the file written in place: on a full disk that would
+/// empty the file first and then have no room for the new text.
 pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -213,7 +214,9 @@ pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let target = if link { std::fs::canonicalize(path)? } else { path.to_path_buf() };
-    let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err(other("not a file path")) };
+    if target.file_name().is_none() {
+        return Err(other("not a file path"));
+    }
     if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -221,11 +224,18 @@ pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = target.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
-    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-        Ok(f) => f,
-        Err(_) => return std::fs::write(&target, bytes),
+    let mut tries = 0;
+    let (tmp, mut f) = loop {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Not built from the file's name: one near the 255 character limit leaves no room.
+        let tmp = target.with_file_name(format!(".devsuite.tmp-{}-n{seq}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            // Left by a killed process that had the same id.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return std::fs::write(&target, bytes),
+            Err(e) => return Err(e),
+        }
     };
     let res = (|| {
         f.write_all(bytes)?;
@@ -236,7 +246,9 @@ pub(crate) fn save_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             None => crate::theme::replace_file(&tmp, &target),
         }
     })();
-    if res.is_err() {
+    // ReplaceFileW can fail after taking the old file away; if the rename after it failed too, the
+    // temp file is the only copy left and stays.
+    if res.is_err() && (existing.is_none() || std::fs::symlink_metadata(&target).is_ok()) {
         let _ = std::fs::remove_file(&tmp);
     }
     res
@@ -291,6 +303,48 @@ fn write_text(path: &Path, text: &str, encoding: &str) -> Result<Value, String> 
     Ok(json!({ "ok": true, "mtime": mtime_ms(path), "encoding": enc, "converted": enc != encoding }))
 }
 
+/// A file's text as the editor holds it (lines end with "\n"), whether its lines end with CRLF
+/// (most of them), and, only for a file that mixes both, how each line ends (true: CRLF).
+fn split_eols(content: &str) -> (String, bool, Vec<bool>) {
+    let all = content.bytes().filter(|b| *b == b'\n').count();
+    let crlf = content.matches("\r\n").count();
+    if crlf == 0 {
+        return (content.to_string(), false, vec![]);
+    }
+    let text = content.replace("\r\n", "\n");
+    if crlf == all {
+        return (text, true, vec![]);
+    }
+    let b = content.as_bytes();
+    let eols = content.match_indices('\n').map(|(i, _)| i > 0 && b[i - 1] == b'\r').collect();
+    (text, crlf * 2 > all, eols)
+}
+
+/// The text to write for `text`, and how its lines end now. In a file with mixed line ends
+/// (`eols`, those of `saved`) every line that is still there keeps its own; new ones get what
+/// most lines have. One CRLF line must not turn all the others into CRLF.
+fn join_eols(text: &str, crlf: bool, saved: &str, eols: &[bool]) -> (String, Vec<bool>) {
+    if eols.is_empty() {
+        return (if crlf { text.replace('\n', "\r\n") } else { text.to_string() }, vec![]);
+    }
+    let (a, b): (Vec<&str>, Vec<&str>) = (saved.split('\n').collect(), text.split('\n').collect());
+    let mut own = vec![crlf; b.len() - 1];
+    for r in side_by_side(&a, &b) {
+        let (Some(old), Some(new)) = (r.old, r.new) else { continue };
+        if let (Some(k), Some(slot)) = (eols.get(old), own.get_mut(new)) {
+            *slot = *k;
+        }
+    }
+    let mut out = String::with_capacity(text.len() + own.len());
+    for (i, l) in b.iter().enumerate() {
+        out.push_str(l);
+        if let Some(k) = own.get(i) {
+            out.push_str(if *k { "\r\n" } else { "\n" });
+        }
+    }
+    (out, own)
+}
+
 enum Body {
     Loading,
     Text,
@@ -318,7 +372,16 @@ struct Changes {
     /// The longest line in chars, and how far the text is scrolled sideways.
     wide: usize,
     x: f32,
+    /// The tab's text the rows were made from.
+    shown: String,
+    /// Making the rows took long: the next time only after a pause in typing.
+    slow: bool,
+    /// The text (hash) waiting for that pause, and since when.
+    wait: Option<(u64, Instant)>,
 }
+
+/// How long the typing must pause before the rows of a big difference are made again.
+const DIFF_PAUSE: Duration = Duration::from_millis(400);
 
 struct Doc {
     id: u64,
@@ -328,7 +391,11 @@ struct Doc {
     saved: String,
     encoding: String,
     crlf: bool,
+    /// How each line of `saved` ends (true: CRLF) in a file that mixes both; else empty.
+    eols: Vec<bool>,
     mtime: u64,
+    /// The version on disk (mtime) that could not be shown as text: not read again and again.
+    unreadable: u64,
     dirty: bool,
     preview: bool,
     lang: Lang,
@@ -375,7 +442,9 @@ impl Doc {
             saved: String::new(),
             encoding: "utf-8".into(),
             crlf: cfg!(windows),
+            eols: vec![],
             mtime: 0,
+            unreadable: 0,
             dirty: false,
             preview: false,
             lang,
@@ -406,6 +475,28 @@ impl Doc {
     /// saving over it would throw away someone else's changes. An mtime of 0 is unknown.
     fn changed_on_disk(&self) -> Option<u64> {
         self.path.as_deref().and_then(mtime_ms).filter(|m| self.mtime != 0 && *m != self.mtime)
+    }
+    /// Takes the line ends of a file just read; returns its text for the editor.
+    fn take_eols(&mut self, content: &str) -> String {
+        let (text, crlf, eols) = split_eols(content);
+        self.crlf = crlf;
+        self.eols = eols;
+        text
+    }
+    /// What is written to disk for the text as it is now, and how its lines end.
+    fn to_disk(&self) -> (String, Vec<bool>) {
+        join_eols(&self.text, self.crlf, &self.saved, &self.eols)
+    }
+    /// `text` went to disk with these line ends, as version `mtime`.
+    fn mark_saved(&mut self, text: String, eols: Vec<bool>, mtime: Option<u64>) {
+        self.saved = text;
+        self.dirty = self.text != self.saved;
+        self.preview = false;
+        self.mtime = mtime.unwrap_or(self.mtime);
+        // Emptied meanwhile: the line ends were changed for the whole file.
+        if !self.eols.is_empty() {
+            self.eols = eols;
+        }
     }
     /// What the session file keeps of this tab: text not saved, or not yet put back.
     fn as_draft(&self) -> Option<Draft> {
@@ -466,7 +557,16 @@ struct ScmItem {
     full: PathBuf,
 }
 
+/// Both sides of a merge changed the file, and it is not resolved.
+fn is_conflict(x: char, y: char) -> bool {
+    x == 'U' || y == 'U' || matches!((x, y), ('A', 'A') | ('D', 'D'))
+}
+
 impl ScmItem {
+    /// Something of the file is in the index, ready for the next commit.
+    fn staged(&self) -> bool {
+        !matches!(self.x, ' ' | '?' | '!') && !is_conflict(self.x, self.y)
+    }
     /// The one letter shown for the two git gives (index, work tree).
     fn letter(&self) -> char {
         if self.x == '?' { 'U' } else if self.y != ' ' { self.y } else { self.x }
@@ -475,9 +575,10 @@ impl ScmItem {
 
 enum Job {
     Open { id: u64, sel: Option<(usize, usize, usize)> },
-    Save { id: u64, text: String },
+    Save { id: u64, text: String, eols: Vec<bool> },
     Gutter { id: u64 },
-    Reload { id: u64 },
+    /// seen: the version on disk (mtime) it was asked for.
+    Reload { id: u64, seen: u64 },
     /// File: Revert File: the text on disk replaces the unsaved edits (as one undo step).
     Revert { id: u64 },
     /// seq: the search it answers; an answer to an older one is dropped.
@@ -487,8 +588,10 @@ enum Job {
     Status,
     Diff { id: u64 },
     Show { id: u64 },
-    /// The tabs whose text the commit writes first: (doc, text written).
-    Commit { saved: Vec<(u64, String)> },
+    /// The tabs a commit saves first: (doc, text written, its line ends).
+    Wrote { saved: Vec<(u64, String, Vec<bool>)> },
+    /// The git part of a commit, with its message.
+    Commit { msg: String },
     /// Moved to the Recycle Bin (or failed).
     Delete { path: PathBuf },
     /// Discarded one file's changes (git checkout, or the Recycle Bin for a new file).
@@ -606,9 +709,9 @@ impl Find {
         self.matches.get(self.cur).copied().filter(|_| go)
     }
 
-    /// Remembers `d` as the text `scope` belongs to.
+    /// Remembers `d` as the text `scope` and `seed` belong to.
     fn snap(&mut self, d: &Doc) {
-        if self.scope.is_none() {
+        if self.scope.is_none() && self.seed.is_none() {
             self.scope_ver = None;
             self.scope_text = None;
             return;
@@ -618,22 +721,36 @@ impl Find {
         self.scope_text = (d.text.len() <= SCOPE_COPY_MAX).then(|| d.text.clone());
     }
 
-    /// The scope after the edits made to `d` since `snap`.
+    /// Moves the scope, and the selection it is taken from, with the edits made to `d` since `snap`.
     fn follow_edits(&mut self, d: &Doc) {
-        let Some(s) = self.scope else { return };
-        if self.scope_ver == Some(d.ver) {
+        if (self.scope.is_none() && self.seed.is_none()) || self.scope_ver == Some(d.ver) {
             return;
         }
         if self.scope_ver.is_some() {
-            self.scope = Some(match &self.scope_text {
+            let after = |s: (usize, usize)| match &self.scope_text {
                 Some(old) => scope_after_edit(s, old, &d.text),
                 None => {
                     let n = d.text.chars().count();
                     let caret = d.last_cursor.map(|c| c.0).unwrap_or(n);
                     shift_scope(s, self.scope_len, n, caret)
                 }
-            });
+            };
+            let (scope, seed) = (self.scope.map(after), self.seed.map(after));
+            self.scope = scope;
+            self.seed = seed;
         }
+        self.snap(d);
+    }
+
+    /// Find in selection on or off. Off keeps where the scope is now, for the next time.
+    fn toggle_scope(&mut self, d: &Doc) {
+        self.scope = match self.scope {
+            Some(s) => {
+                self.seed = Some(s);
+                None
+            }
+            None => self.seed.filter(|(a, b)| a < b),
+        };
         self.snap(d);
     }
 
@@ -946,6 +1063,8 @@ pub struct Code {
     s_for: (String, bool, bool, bool),
     /// Ask to replace once the search now running has answered.
     s_replace: bool,
+    /// The search stopped at its limit: the last file is not listed to its end.
+    s_truncated: bool,
     /// Which files' results are shown (`file_filter`).
     s_filter: String,
     // source control
@@ -959,6 +1078,8 @@ pub struct Code {
     scm_state: String,
     /// A commit job is running: the button waits for it.
     committing: bool,
+    /// HEAD moved: the open diffs are made again with the next status.
+    diff_stale: bool,
     branch: String,
     // overlays
     quick: Option<Quick>,
@@ -1001,7 +1122,8 @@ fn mtime_ms(p: &Path) -> Option<u64> {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().to_string_lossy().eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+    // Not only ASCII: Windows takes "đơn.txt" and "Đơn.txt" for one file too.
+    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Trailing whitespace is meaningful in Markdown (two spaces: a line break) and in diffs and
@@ -1412,11 +1534,6 @@ fn stem_len(name: &str, dir: bool) -> usize {
     }
 }
 
-/// Whether the results shown answer what the search boxes hold now.
-fn same_search(shown: &(String, bool, bool, bool), q: &str, case: bool, word: bool, regex: bool) -> bool {
-    shown.0 == q && (shown.1, shown.2, shown.3) == (case, word, regex)
-}
-
 /// Every match of the search in a found line, as (from, to) in characters; at least the one the
 /// search gave (1-based `col`), which may lie behind the 300 characters sent of a long line.
 fn line_marks(re: Option<&regex::Regex>, text: &str, col: usize, len: usize) -> Vec<(usize, usize)> {
@@ -1535,6 +1652,25 @@ fn parse_status(out: &str, top: &Path) -> Vec<ScmItem> {
         items.push(ScmItem { x, y, full: top.join(rel.replace('/', "\\")), rel: rel.to_string() });
     }
     items
+}
+
+/// The staged files, sorted: what a commit without `add` takes.
+fn staged_files(items: &[ScmItem]) -> Vec<String> {
+    let mut v: Vec<String> = items.iter().filter(|i| i.staged()).map(|i| i.rel.clone()).collect();
+    v.sort();
+    v
+}
+
+/// git's arguments for a file's changes since HEAD, from its status letters. `rel` is a file, not a
+/// pattern: `[id].tsx` would name `i.tsx` too.
+fn diff_args(x: char, y: char, rel: &str) -> Vec<String> {
+    // An added file is not in HEAD; before the first commit there is no HEAD to compare with at all.
+    let args = if x == '?' || (x == 'A' && y != 'D') {
+        vec!["--literal-pathspecs", "diff", "--no-color", "--no-index", "--", if cfg!(windows) { "NUL" } else { "/dev/null" }, rel]
+    } else {
+        vec!["--literal-pathspecs", "diff", "--no-color", "HEAD", "--", rel]
+    };
+    args.into_iter().map(str::to_string).collect()
 }
 
 /// The colour of a git status letter ('•': a folder with changes in it).
@@ -2320,6 +2456,7 @@ impl Code {
             s_seq: 0,
             s_for: Default::default(),
             s_replace: false,
+            s_truncated: false,
             s_filter: String::new(),
             scm_top: None,
             scm_items: vec![],
@@ -2328,6 +2465,7 @@ impl Code {
             scm_msg: String::new(),
             scm_state: String::new(),
             committing: false,
+            diff_stale: false,
             branch: String::new(),
             quick: None,
             files: None,
@@ -2740,11 +2878,11 @@ impl Code {
         };
         d.saving = true;
         let text = d.text.clone();
-        let content = if d.crlf { text.replace('\n', "\r\n") } else { text.clone() };
+        let (content, eols) = d.to_disk();
         // Written by the UI itself, whole or not at all (the backend's /fs/write writes in place).
         let encoding = d.encoding.clone();
         let p = backend::spawn(ctx, async move { tokio::task::spawn_blocking(move || write_text(&path, &content, &encoding)).await.map_err(|e| e.to_string())? });
-        self.jobs.push((Job::Save { id, text }, p));
+        self.jobs.push((Job::Save { id, text, eols }, p));
     }
 
     fn save_all(&mut self, ctx: &egui::Context, auto: bool) {
@@ -2756,6 +2894,12 @@ impl Code {
 
     fn close(&mut self, id: u64, force: bool) {
         let Some(i) = self.docs.iter().position(|d| d.id == id) else { return };
+        // Its unsaved text waits for the file to be read, and there is no other copy.
+        if self.docs[i].draft.is_some() && !force {
+            let name = self.docs[i].name.clone();
+            self.toast(crate::i18n::tf(format!("\"{name}\" còn bản nháp chưa lưu và đang được mở: đợi mở xong rồi đóng")), false);
+            return;
+        }
         if self.docs[i].dirty && !force {
             // A popped-out document asks in its own window.
             if let Some(pop) = self.pops.iter_mut().find(|x| x.id == id) {
@@ -2805,7 +2949,7 @@ impl Code {
 
     /// Closes the focused group's tabs without unsaved changes (Close Saved).
     fn close_saved(&mut self) {
-        let ids: Vec<u64> = self.group_ids(self.fg).into_iter().filter(|id| self.docs.iter().any(|d| d.id == *id && !d.dirty)).collect();
+        let ids: Vec<u64> = self.group_ids(self.fg).into_iter().filter(|id| self.docs.iter().any(|d| d.id == *id && !d.dirty && d.draft.is_none())).collect();
         for id in ids {
             self.close_tab(id);
         }
@@ -2978,15 +3122,47 @@ impl Code {
                 id
             }
         };
-        // An added file is not in HEAD; before the first commit there is no HEAD to compare with at all.
-        let args: Vec<String> = if x == '?' || (x == 'A' && y != 'D') {
-            vec!["diff".into(), "--no-color".into(), "--no-index".into(), "--".into(), if cfg!(windows) { "NUL".into() } else { "/dev/null".into() }, rel.clone()]
-        } else {
-            vec!["diff".into(), "--no-color".into(), "HEAD".into(), "--".into(), rel]
-        };
-        let p = backend::post(ctx, "/git/exec", json!({ "repo": top, "args": args }));
-        self.jobs.push((Job::Diff { id }, p));
+        self.run_diff(ctx, id, &top, diff_args(x, y, &rel));
         self.active = Some(id);
+    }
+
+    fn run_diff(&mut self, ctx: &egui::Context, id: u64, top: &Path, args: Vec<String>) {
+        // An answer still on its way is of an older state.
+        self.jobs.retain(|(j, _)| !matches!(j, Job::Diff { id: x } if *x == id));
+        self.jobs.push((Job::Diff { id }, backend::post(ctx, "/git/exec", json!({ "repo": top, "args": args }))));
+    }
+
+    /// The open diffs against HEAD, made again from a status read after HEAD moved.
+    fn refresh_diffs(&mut self, ctx: &egui::Context, top: &Path) {
+        let open: Vec<(u64, PathBuf)> = self.docs.iter().filter(|d| matches!(d.body, Body::Diff(_))).filter_map(|d| Some((d.id, d.path.clone()?))).filter(|(_, p)| p.starts_with(top)).collect();
+        for (id, path) in open {
+            match self.scm_items.iter().find(|i| same_path(&i.full, &path)).map(|i| diff_args(i.x, i.y, &i.rel)) {
+                Some(args) => self.run_diff(ctx, id, top, args),
+                None => {
+                    self.jobs.retain(|(j, _)| !matches!(j, Job::Diff { id: x } if *x == id));
+                    if let Some(d) = self.doc_mut(id) {
+                        d.body = Body::Diff(vec![(b' ', crate::i18n::t("Không có khác biệt.").to_string())]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads HEAD's text for a side-by-side tab (again): a commit, pull or checkout moves HEAD.
+    fn load_head(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(Body::Changes(c)) = self.docs.iter().find(|d| d.id == id).map(|d| &d.body) else { return };
+        let Some(path) = self.docs.iter().find(|d| d.id == c.src).and_then(|d| d.path.clone()) else { return };
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let p = backend::post(ctx, "/git/show", json!({ "repo": dir, "rev": "HEAD", "path": format!("./{}", file_name(&path)) }));
+        self.jobs.retain(|(j, _)| !matches!(j, Job::Show { id: x } if *x == id));
+        self.jobs.push((Job::Show { id }, p));
+    }
+
+    fn load_heads(&mut self, ctx: &egui::Context) {
+        let ids: Vec<u64> = self.docs.iter().filter(|d| matches!(d.body, Body::Changes(_))).map(|d| d.id).collect();
+        for id in ids {
+            self.load_head(ctx, id);
+        }
     }
 
     // ------------------------------------------------------------------ search / scm
@@ -2995,6 +3171,7 @@ impl Code {
         // Whatever is still on its way answers an older query.
         self.s_seq += 1;
         self.s_replace = false;
+        self.s_truncated = false;
         self.s_results.clear();
         self.s_for = (self.sq.clone(), self.s_case, self.s_word, self.s_re);
         if self.sq.is_empty() {
@@ -3016,16 +3193,17 @@ impl Code {
         for f in &mut self.s_results {
             f.shown = file_filter(&self.s_filter, &f.path.strip_prefix(&root).unwrap_or(&f.path).to_string_lossy());
         }
-        let all: usize = self.s_results.iter().map(|f| f.hits.len()).sum();
         let (total, files) = self.s_results.iter().filter(|f| f.shown).fold((0, 0), |(n, k), f| (n + f.count(), k + 1));
-        self.s_info = if files == 0 { crate::i18n::t("Không có kết quả").to_string() } else { crate::i18n::tf(format!("{total} kết quả trong {files} file{}", if all >= 5000 { crate::i18n::t(" (đã giới hạn)") } else { "" })) };
+        self.s_info = if files == 0 { crate::i18n::t("Không có kết quả").to_string() } else { crate::i18n::tf(format!("{total} kết quả trong {files} file{}", if self.s_truncated { crate::i18n::t(" (đã giới hạn)") } else { "" })) };
     }
 
     /// The preview of "replace all", for the confirmation.
     fn replace_modal(&self) -> Modal {
         let files: Vec<(PathBuf, Vec<(usize, String)>)> = self.s_results.iter().filter(|f| f.shown).map(|f| (f.path.clone(), f.hits.iter().map(|h| (h.line, h.text.clone())).collect())).collect();
         let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.clone()).collect();
-        let plan = plan_replace(&files, &dirty, &self.s_for.0, &self.srep, self.s_for.3, self.s_for.1, self.s_for.2);
+        // The search stopped inside the last file: the rest of its matches would change unseen.
+        let cut = self.s_results.last().filter(|_| self.s_truncated).map(|f| f.path.as_path());
+        let plan = plan_replace(&files, &dirty, cut, &self.s_for.0, &self.srep, self.s_for.3, self.s_for.1, self.s_for.2);
         let on = vec![true; plan.as_ref().map(Vec::len).unwrap_or(0)];
         Modal::ReplaceAll { plan, on }
     }
@@ -3077,40 +3255,68 @@ impl Code {
             self.modal = Some(Modal::Conflict { id: d.id });
             return;
         }
-        // Save first, then add + commit in one job.
-        // A tab counts as saved only once its write has gone through (see Job::Commit).
-        let dirty: Vec<&Doc> = self.docs.iter().filter(|d| d.dirty && d.path.is_some() && d.is_text() && !d.saving).collect();
-        let saved: Vec<(u64, String)> = dirty.iter().map(|d| (d.id, d.text.clone())).collect();
-        let writes: Vec<(String, String, String)> = dirty.iter().map(|d| (d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), if d.crlf { d.text.replace('\n', "\r\n") } else { d.text.clone() }, d.encoding.clone())).collect();
-        let p = backend::spawn(ctx, async move {
-            // `written`: how many of the files were saved before anything failed.
-            let mut written = 0;
-            let fail = |written: usize, e: String| Ok(json!({ "written": written, "error": e }));
+        if self.scm_items.iter().any(|i| is_conflict(i.x, i.y)) {
+            self.toast(crate::i18n::t("Còn file xung đột: giải quyết và stage chúng trong Git trước"), false);
+            return;
+        }
+        // Save first, then commit. Two jobs: a tab is saved once its write has gone through, whatever
+        // the hooks do to the file afterwards and however long they take.
+        let mut saved = vec![];
+        let mut writes = vec![];
+        for d in self.docs.iter_mut().filter(|d| d.dirty && d.is_text() && !d.saving) {
+            let Some(path) = d.path.clone() else { continue };
+            let (content, eols) = d.to_disk();
+            saved.push((d.id, d.text.clone(), eols));
+            writes.push((path, content, d.encoding.clone()));
+            d.saving = true;
+        }
+        // None: every file was written.
+        let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+        let wrote = backend::spawn(ctx, async move {
+            // The version each write left on disk, for the files saved before anything failed.
+            let mut mtimes = vec![];
+            let mut error = None;
             for (path, content, encoding) in writes {
-                let w = tokio::task::spawn_blocking(move || write_text(Path::new(&path), &content, &encoding)).await.map_err(|e| e.to_string()).and_then(|r| r);
-                if let Err(e) = w {
-                    return fail(written, crate::i18n::tf(format!("Lưu lỗi: {e}")));
+                match tokio::task::spawn_blocking(move || write_text(&path, &content, &encoding)).await.map_err(|e| e.to_string()).and_then(|r| r) {
+                    Ok(v) => mtimes.push(v["mtime"].clone()),
+                    Err(e) => {
+                        error = Some(crate::i18n::tf(format!("Lưu lỗi: {e}")));
+                        break;
+                    }
                 }
-                written += 1;
             }
-            let a = match backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["add", "-A"] }))).await {
-                Ok(a) => a,
-                Err(e) => return fail(written, e),
-            };
-            if a["code"].as_i64() != Some(0) {
-                return fail(written, a["stderr"].as_str().unwrap_or("git add failed").to_string());
+            let _ = tx.send(error);
+            Ok(json!(mtimes))
+        });
+        self.jobs.push((Job::Wrote { saved }, wrote));
+        // What was staged by hand is committed alone; every change only when nothing was.
+        let staged = staged_files(&self.scm_items);
+        let text = msg.clone();
+        let p = backend::spawn(ctx, async move {
+            if let Some(e) = rx.await.map_err(|e| e.to_string())? {
+                return Err(e);
             }
-            let c = match backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["commit", "-F", "-"], "input": msg }))).await {
-                Ok(c) => c,
-                Err(e) => return fail(written, e),
-            };
-            if c["code"].as_i64() != Some(0) {
-                return fail(written, format!("{}{}", c["stdout"].as_str().unwrap_or(""), c["stderr"].as_str().unwrap_or("")).trim().to_string());
+            // Staged or unstaged elsewhere since the list was read: not what the button said.
+            let now = git_run(&top, &["status", "--porcelain=v1", "-z", "-uno"], None).await?;
+            let now = parse_status(&now, &top);
+            if staged_files(&now) != staged || now.iter().any(|i| is_conflict(i.x, i.y)) {
+                return Err(crate::i18n::t("Các file đã stage vừa thay đổi nên chưa commit: xem lại danh sách rồi commit lần nữa").to_string());
             }
-            Ok(json!({ "written": written, "error": null }))
+            if staged.is_empty() {
+                git_run(&top, &["add", "-A"], None).await?;
+            }
+            if let Err(e) = git_run(&top, &["commit", "-F", "-"], Some(text)).await {
+                if staged.is_empty() {
+                    // Not staged by hand: left in the index, the next try would commit only this
+                    // version, without what a hook or the user corrects now. The path keeps a merge going.
+                    let _ = git_run(&top, &["reset", "-q", "--", "."], None).await;
+                }
+                return Err(e);
+            }
+            Ok(Value::Null)
         });
         self.committing = true;
-        self.jobs.push((Job::Commit { saved }, p));
+        self.jobs.push((Job::Commit { msg }, p));
     }
 
     /// Throws away one file's changes in the background (asked first by Modal::Discard).
@@ -3119,13 +3325,14 @@ impl Code {
         let path = full.clone();
         let p = backend::spawn(ctx, async move {
             if kind == DiscardKind::Unadd {
-                let r = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["rm", "--cached", "-q", "--", rel.clone()] }))).await?;
+                // -f: git refuses a file edited after it was added. With --cached only the index changes.
+                let r = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["--literal-pathspecs", "rm", "-f", "--cached", "-q", "--", rel.clone()] }))).await?;
                 if r["code"].as_i64() != Some(0) {
                     return Err(r["stderr"].as_str().unwrap_or("git rm failed").trim().to_string());
                 }
             }
             if kind == DiscardKind::Checkout {
-                let r = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["checkout", "HEAD", "--", rel] }))).await?;
+                let r = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": ["--literal-pathspecs", "checkout", "HEAD", "--", rel] }))).await?;
                 if r["code"].as_i64() != Some(0) {
                     return Err(r["stderr"].as_str().unwrap_or("git checkout failed").trim().to_string());
                 }
@@ -3143,7 +3350,7 @@ impl Code {
     /// path left the disk (Recycle Bin): its saved tabs close; tabs with unsaved changes stay
     /// open so their text can still be saved somewhere.
     fn forget_removed(&mut self, ctx: &egui::Context, path: &Path) {
-        let gone: Vec<u64> = self.docs.iter().filter(|d| !d.dirty && d.path.as_ref().is_some_and(|p| p.starts_with(path))).map(|d| d.id).collect();
+        let gone: Vec<u64> = self.docs.iter().filter(|d| !d.dirty && d.draft.is_none() && d.path.as_ref().is_some_and(|p| p.starts_with(path))).map(|d| d.id).collect();
         for id in gone {
             self.close(id, true);
         }
@@ -3195,8 +3402,7 @@ impl Code {
                     Ok(v) if v["binary"].as_bool() == Some(true) => d.body = Body::Binary(crate::i18n::t("File nhị phân: không mở được trong editor.").into()),
                     Ok(v) => {
                         let content = v["content"].as_str().unwrap_or("");
-                        d.crlf = v["eol"].as_str() == Some("CRLF");
-                        d.text = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
+                        d.text = d.take_eols(content);
                         d.saved = d.text.clone();
                         d.encoding = v["encoding"].as_str().unwrap_or("utf-8").to_string();
                         d.mtime = v["mtime"].as_u64().unwrap_or(0);
@@ -3236,7 +3442,7 @@ impl Code {
                     }
                 }
             }
-            Job::Save { id, text } => {
+            Job::Save { id, text, eols } => {
                 let Some(d) = self.doc_mut(id) else {
                     if let Err(e) = r {
                         self.toast(crate::i18n::tf(format!("Lưu lỗi: {e}")), false);
@@ -3247,10 +3453,7 @@ impl Code {
                 let close_now = std::mem::take(&mut d.close_after_save);
                 match r {
                     Ok(v) => {
-                        d.saved = text;
-                        d.dirty = d.text != d.saved;
-                        d.preview = false;
-                        d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
+                        d.mark_saved(text, eols, v["mtime"].as_u64());
                         let converted = v["converted"].as_bool() == Some(true);
                         if let (true, Some(e)) = (converted, v["encoding"].as_str()) {
                             d.encoding = e.to_string();
@@ -3296,17 +3499,21 @@ impl Code {
                     d.gutter = v["ranges"].as_array().map(|a| a.iter().filter_map(|x| Some([x[0].as_u64()? as u32, x[1].as_u64()? as u32, x[2].as_u64()? as u32])).collect()).unwrap_or_default();
                 }
             }
-            Job::Reload { id } => {
+            Job::Reload { id, seen } => {
                 let mut changed = None;
+                // Not read (locked, say): the tab keeps its old version, so the next check tries
+                // again and a save asks first.
                 if let (Some(d), Ok(v)) = (self.doc_mut(id), r) {
-                    if !d.dirty && v["binary"].as_bool() != Some(true) {
-                        if let Some(content) = v["content"].as_str() {
+                    match v["content"].as_str().filter(|_| v["binary"].as_bool() != Some(true)) {
+                        None => d.unreadable = seen,
+                        // The save's answer says what is on disk.
+                        Some(_) if d.saving => {}
+                        Some(content) if !d.dirty => {
                             // The file may have changed its line breaks or encoding too: the next save keeps what is on disk.
-                            d.crlf = v["eol"].as_str().map_or(d.crlf, |e| e == "CRLF");
                             if let Some(e) = v["encoding"].as_str() {
                                 d.encoding = e.to_string();
                             }
-                            let t = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
+                            let t = d.take_eols(content);
                             if t != d.text {
                                 d.text = t.clone();
                                 d.ver = d.ver.wrapping_add(1);
@@ -3317,9 +3524,9 @@ impl Code {
                             d.saved = t;
                             d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
                         }
-                    } else if d.dirty && v["content"].as_str().is_some_and(|c| c.replace("\r\n", "\n") != d.saved) {
-                        // Typed in while the new version was being read: the save must still ask.
-                        d.mtime = 1;
+                        // Typed in while the new version was being read: the save must still ask,
+                        // unless the file only got a new date.
+                        Some(content) => d.mtime = if content.replace("\r\n", "\n") == d.saved { v["mtime"].as_u64().unwrap_or(1) } else { 1 },
                     }
                 }
                 // A pull or checkout outside: the change bars follow the new text.
@@ -3336,10 +3543,9 @@ impl Code {
                     Err(e) => return self.toast(crate::i18n::tf(format!("Không hoàn nguyên được: {e}")), false),
                 };
                 let content = v["content"].as_str().unwrap_or("");
-                d.crlf = v["eol"].as_str() == Some("CRLF");
+                let t = d.take_eols(content);
                 d.encoding = v["encoding"].as_str().unwrap_or("utf-8").to_string();
                 d.mtime = v["mtime"].as_u64().unwrap_or(d.mtime);
-                let t = if d.crlf { content.replace("\r\n", "\n") } else { content.to_string() };
                 d.saved = t.clone();
                 if t != d.text {
                     // One undo step: Ctrl+Z brings the discarded edits back.
@@ -3361,6 +3567,7 @@ impl Code {
             Job::Search { seq } if seq != self.s_seq => {}
             Job::Search { .. } => match r {
                 Ok(v) => {
+                    self.s_truncated = v["truncated"].as_bool() == Some(true);
                     let (q, case, word, rx) = &self.s_for;
                     let re = search_regex(q, *rx, *case, *word).ok();
                     self.s_results = v["results"]
@@ -3443,6 +3650,10 @@ impl Code {
                     self.scm_state = if items.is_empty() { crate::i18n::t("Không có thay đổi.").into() } else { String::new() };
                     self.git_marks = git_marks(&top, &items);
                     self.scm_items = items;
+                    // Asked again meanwhile: this answer may be from before HEAD moved.
+                    if !self.scm_again && std::mem::take(&mut self.diff_stale) {
+                        self.refresh_diffs(ctx, &top);
+                    }
                     if !self.scm_items.is_empty() && std::mem::take(&mut self.demo_diff) {
                         self.open_diff(ctx, 0);
                     }
@@ -3478,37 +3689,58 @@ impl Code {
                     Ok(v) if v["binary"].as_bool() == Some(true) => c.error = Some(crate::i18n::t("File nhị phân: không so sánh được.").into()),
                     Ok(v) if v["tooLarge"].as_bool() == Some(true) => c.error = Some(crate::i18n::t("File quá lớn để so sánh.").into()),
                     // Not in HEAD (a new file): everything is added.
-                    Ok(v) => c.head = Some(v["content"].as_str().unwrap_or("").replace("\r\n", "\n")),
-                    Err(e) => c.error = Some(e),
-                }
-                c.key = 0;
-            }
-            Job::Commit { saved } => {
-                self.committing = false;
-                let (written, error) = match &r {
-                    Ok(v) => (v["written"].as_u64().unwrap_or(0) as usize, v["error"].as_str().map(str::to_string)),
-                    Err(e) => (0, Some(e.clone())),
-                };
-                // The files written before a failure are saved; the others keep their changes.
-                for (id, text) in saved.into_iter().take(written) {
-                    if let Some(d) = self.doc_mut(id) {
-                        // Written as UTF-8 when Windows-1252 could not hold it (`write_text`).
-                        d.encoding = save_encoding(&text, &d.encoding).to_string();
-                        d.saved = text;
-                        d.dirty = d.text != d.saved;
-                        d.preview = false;
-                        if let Some(m) = d.path.as_deref().and_then(mtime_ms) {
-                            d.mtime = m;
+                    Ok(v) => {
+                        c.error = None;
+                        let head = v["content"].as_str().unwrap_or("").replace("\r\n", "\n");
+                        if c.head.as_ref() != Some(&head) {
+                            // Read again: the view stays where it is (0 would go to the first change).
+                            c.key = (c.key != 0) as u64;
+                            // The rows are of the old text: made anew at once.
+                            c.slow = false;
+                            c.head = Some(head);
                         }
                     }
+                    Err(e) => c.error = Some(e),
                 }
-                match error {
-                    None => {
-                        self.scm_msg.clear();
+            }
+            Job::Wrote { saved } => {
+                let mtimes = r.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                let mut close = vec![];
+                // The files written before a failure are saved; the others keep their changes.
+                for (i, (id, text, eols)) in saved.into_iter().enumerate() {
+                    let Some(d) = self.doc_mut(id) else { continue };
+                    d.saving = false;
+                    let closing = std::mem::take(&mut d.close_after_save);
+                    let Some(m) = mtimes.get(i) else { continue };
+                    // Written as UTF-8 when Windows-1252 could not hold it (`write_text`).
+                    d.encoding = save_encoding(&text, &d.encoding).to_string();
+                    // The version written, not the one there now: a hook may have changed the file
+                    // since, and then it is read again.
+                    d.mark_saved(text, eols, m.as_u64());
+                    if closing && !d.dirty {
+                        close.push(id);
+                    }
+                }
+                for id in close {
+                    self.close(id, true);
+                }
+                self.persist();
+            }
+            Job::Commit { msg } => {
+                self.committing = false;
+                match r {
+                    Ok(_) => {
+                        // Still the message committed: the next one may be typed already.
+                        if self.scm_msg.trim() == msg {
+                            self.scm_msg.clear();
+                        }
+                        self.diff_stale = true;
+                        self.load_heads(ctx);
                         self.toast(crate::i18n::t("Đã commit"), true);
                     }
-                    Some(e) => self.toast(e, false),
+                    Err(e) => self.toast(e, false),
                 }
+                self.check_disk(ctx, false);
                 self.refresh_scm(ctx);
                 let docs: Vec<(u64, PathBuf)> = self.docs.iter().filter(|d| d.is_text()).filter_map(|d| Some((d.id, d.path.clone()?))).collect();
                 for (id, p) in docs {
@@ -3616,22 +3848,20 @@ impl Code {
     fn check_disk(&mut self, ctx: &egui::Context, force: bool) {
         let mut reload = vec![];
         for d in &self.docs {
-            if d.dirty || d.saving || !d.is_text() {
+            // Being read already: its answer sets the new version.
+            if d.dirty || d.saving || !d.is_text() || self.jobs.iter().any(|(j, _)| matches!(j, Job::Reload { id, .. } if *id == d.id)) {
                 continue;
             }
             if let Some(p) = &d.path {
                 if let Some(m) = mtime_ms(p) {
-                    if force || (d.mtime != 0 && m != d.mtime) {
-                        reload.push((d.id, p.clone()));
+                    if force || (d.mtime != 0 && m != d.mtime && m != d.unreadable) {
+                        reload.push((d.id, p.clone(), m));
                     }
                 }
             }
         }
-        for (id, p) in reload {
-            if let Some(d) = self.doc_mut(id) {
-                d.mtime = mtime_ms(&p).unwrap_or(0);
-            }
-            self.jobs.push((Job::Reload { id }, backend::get(ctx, &format!("/fs/read?path={}", enc(&p.to_string_lossy())))));
+        for (id, p, seen) in reload {
+            self.jobs.push((Job::Reload { id, seen }, backend::get(ctx, &format!("/fs/read?path={}", enc(&p.to_string_lossy())))));
         }
     }
 
@@ -3745,6 +3975,8 @@ impl Code {
                     // An image or a diff has no line breaks to change: a dirty dot there could never be saved away.
                     if let Some(d) = self.doc_mut(a).filter(|d| d.is_text()) {
                         d.crlf = !d.crlf;
+                        // Every line, also in a file that mixed them.
+                        d.eols.clear();
                         d.dirty = true;
                         d.edited = Some(Instant::now());
                     }
@@ -3958,19 +4190,25 @@ impl Code {
                     f.scope = None;
                     f.seed = None;
                     f.scope_doc = Some(d.id);
+                    f.snap(d);
                 }
+                f.follow_edits(d);
                 // The bar's own matches select text too: only a selection that is not one of them is new.
                 if let Some(r) = scope_seed.filter(|r| !f.matches.contains(r)) {
                     f.seed = Some(r);
                     // Find in selection already on: it moves to the new selection.
                     if f.scope.is_some() {
                         f.scope = scope_seed;
-                        f.snap(d);
                     }
+                    f.snap(d);
                 }
                 f
             }
-            None => Find { q: seed.unwrap_or_default(), replace, focus: true, seed: scope_seed, scope_doc: Some(d.id), ..Default::default() },
+            None => {
+                let mut f = Find { q: seed.unwrap_or_default(), replace, focus: true, seed: scope_seed, scope_doc: Some(d.id), ..Default::default() };
+                f.snap(d);
+                f
+            }
         })
     }
 
@@ -3986,20 +4224,20 @@ impl Code {
         };
         let (src_id, src_lang) = (src.id, src.lang);
         if let Some(d) = self.docs.iter().find(|d| matches!(&d.body, Body::Changes(c) if c.src == src_id)) {
-            self.active = Some(d.id);
+            let id = d.id;
+            self.active = Some(id);
+            self.load_head(ctx, id);
             return;
         }
         let id = self.new_id();
         let mut d = Doc::new(id, None, format!("{} (HEAD ↔ Working)", file_name(&path)));
         // As in the tab: known by its first line, or picked by hand.
         d.lang = src_lang;
-        d.body = Body::Changes(Box::new(Changes { src: src_id, head: None, error: None, rows: vec![], key: 0, starts: vec![], jump: None, cur: 0, wide: 0, x: 0.0 }));
+        d.body = Body::Changes(Box::new(Changes { src: src_id, head: None, error: None, rows: vec![], key: 0, starts: vec![], jump: None, cur: 0, wide: 0, x: 0.0, shown: String::new(), slow: false, wait: None }));
         let at = self.docs.iter().position(|x| x.id == src_id).map(|i| i + 1).unwrap_or(self.docs.len());
         self.docs.insert(at, d);
         self.active = Some(id);
-        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let p = backend::post(ctx, "/git/show", json!({ "repo": dir, "rev": "HEAD", "path": format!("./{}", file_name(&path)) }));
-        self.jobs.push((Job::Show { id }, p));
+        self.load_head(ctx, id);
     }
 
     /// Opens (or shows) the rendered view of the active Markdown / Mermaid / SVG / CSV tab, next to
@@ -4450,7 +4688,10 @@ impl Code {
                 self.refresh_tree();
                 self.check_disk(ctx, false);
                 self.refresh_branch(ctx);
+                // A pull or checkout may have moved HEAD.
+                self.diff_stale = true;
                 self.refresh_scm(ctx);
+                self.load_heads(ctx);
             }
         }
         if self.last_poll.elapsed() > Duration::from_secs(3) {
@@ -4981,14 +5222,9 @@ impl Code {
             self.run_search(ctx);
         }
         if replace && self.s_results.iter().any(|f| f.shown) {
-            if same_search(&self.s_for, &self.sq, self.s_case, self.s_word, self.s_re) {
-                self.modal = Some(self.replace_modal());
-            } else {
-                // The text was changed since: the list (and the preview made from it) is of the
-                // old one, while the files would get the new one. Search first, then ask.
-                self.run_search(ctx);
-                self.s_replace = true;
-            }
+            // Always from a new search: the list may be of another text, or older than the files.
+            self.run_search(ctx);
+            self.s_replace = true;
         }
         if self.s_results.is_empty() && self.s_info.is_empty() {
             side_empty(ui, p, "search", crate::i18n::t("Tìm trong thư mục"), crate::i18n::t("Gõ từ cần tìm rồi nhấn Enter. Aa: phân biệt hoa/thường, ab: nguyên từ, .*: regex."), |_| {});
@@ -5144,10 +5380,29 @@ impl Code {
                 commit = true;
             }
             ui.add_space(4.0);
-            let label = if self.committing { crate::i18n::t("Đang commit…") } else { crate::i18n::t("✓ Commit tất cả") };
-            let tip = crate::i18n::t("Lưu các tab đang sửa, git add -A rồi commit (Ctrl+Enter trong ô message)");
-            let can = !self.scm_items.is_empty() && !self.committing;
-            if ui.add_enabled(can, |ui: &mut egui::Ui| crate::kit::primary_btn(ui, p, "", label)).on_hover_text(tip).on_disabled_hover_text(if self.committing { label } else { crate::i18n::t("Không có thay đổi để commit") }).clicked() {
+            let staged = self.scm_items.iter().filter(|i| i.staged()).count();
+            let conflict = self.scm_items.iter().any(|i| is_conflict(i.x, i.y));
+            let label = if self.committing {
+                crate::i18n::t("Đang commit…").to_string()
+            } else if staged > 0 {
+                crate::i18n::tf(format!("✓ Commit {staged} file đã stage"))
+            } else {
+                crate::i18n::t("✓ Commit tất cả").to_string()
+            };
+            let tip = if staged > 0 {
+                crate::i18n::t("Lưu các tab đang sửa rồi chỉ commit phần đã stage, đúng như lúc stage: sửa sau đó không vào commit (Ctrl+Enter trong ô message)")
+            } else {
+                crate::i18n::t("Lưu các tab đang sửa, git add -A rồi commit (Ctrl+Enter trong ô message)")
+            };
+            let can = !self.scm_items.is_empty() && !self.committing && !conflict;
+            let why = if self.committing {
+                label.as_str()
+            } else if conflict {
+                crate::i18n::t("Còn file xung đột: giải quyết và stage chúng trong Git trước")
+            } else {
+                crate::i18n::t("Không có thay đổi để commit")
+            };
+            if ui.add_enabled(can, |ui: &mut egui::Ui| crate::kit::primary_btn(ui, p, "", &label)).on_hover_text(tip).on_disabled_hover_text(why).clicked() {
                 commit = true;
             }
         });
@@ -6246,8 +6501,21 @@ impl Code {
         };
         // Rows follow the live text.
         let key = text_hash(&[head, &self.docs[si].text]);
-        if key != c.key {
+        // Every key would wait for the rows of a very big difference: those wait for a pause.
+        let left = match c.wait {
+            _ if key == c.key || c.key == 0 || !c.slow => Duration::ZERO,
+            Some((k, t)) if k == key => DIFF_PAUSE.saturating_sub(t.elapsed()),
+            _ => DIFF_PAUSE,
+        };
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
+            let Body::Changes(c) = &mut self.docs[idx].body else { return };
+            if c.wait.is_none_or(|w| w.0 != key) {
+                c.wait = Some((key, Instant::now()));
+            }
+        } else if key != c.key {
             let new_text = self.docs[si].text.clone();
+            let began = Instant::now();
             let Body::Changes(c) = &mut self.docs[idx].body else { return };
             let head = c.head.clone().unwrap_or_default();
             let (a, b): (Vec<&str>, Vec<&str>) = (head.split('\n').collect(), new_text.split('\n').collect());
@@ -6263,11 +6531,14 @@ impl Code {
             if c.cur >= c.starts.len() {
                 c.cur = 0;
             }
+            c.shown = new_text;
+            c.wait = None;
+            c.slow = began.elapsed() > Duration::from_millis(40);
         }
-        let src_text = &self.docs[si].text;
         let Body::Changes(c) = &self.docs[idx].body else { return };
         let head = c.head.as_deref().unwrap_or("");
-        let (a, b): (Vec<&str>, Vec<&str>) = (head.split('\n').collect(), src_text.split('\n').collect());
+        // The text the rows were made from: they may be a moment behind the tab.
+        let (a, b): (Vec<&str>, Vec<&str>) = (head.split('\n').collect(), c.shown.split('\n').collect());
         let (mut adds, mut dels) = (0usize, 0usize);
         for r in &c.rows {
             match r.kind(&a, &b) {
@@ -6591,6 +6862,11 @@ impl Code {
                 })
                 .inner;
             changed = out.response.changed();
+            // The TextEdit changed the text at its own cursor (undo, redo, Ctrl+Backspace): the
+            // extra ones point into the old text.
+            if changed {
+                extra.clear();
+            }
             // Alt+click adds a cursor; a plain click drops the extra ones.
             if out.response.hovered() && ctx.input(|i| i.pointer.primary_pressed()) {
                 if alt_down {
@@ -6682,8 +6958,13 @@ impl Code {
             }
             // Extra cursors: selection under the text, caret on top.
             let mut carets = vec![];
+            // Thousands of cursors: only those in view are placed.
+            let view = if extra.is_empty() { (0, 0) } else { (galley.cursor_from_pos(egui::vec2(0.0, clip.top() - gp.y - row_h)).index.0, galley.cursor_from_pos(egui::vec2(f32::INFINITY, clip.bottom() - gp.y + row_h)).index.0) };
             for &(a, b) in extra.iter() {
                 let (lo, hi) = (a.min(b), a.max(b));
+                if hi < view.0 || lo > view.1 {
+                    continue;
+                }
                 let ra = galley.pos_from_cursor(CCursor::new(lo)).translate(gp.to_vec2());
                 let rb = galley.pos_from_cursor(CCursor::new(hi)).translate(gp.to_vec2());
                 if lo != hi && (ra.top() - rb.top()).abs() < 1.0 {
@@ -6912,6 +7193,7 @@ impl Code {
             f.scope = None;
             f.seed = None;
             f.scope_doc = Some(doc.id);
+            f.snap(doc);
         }
         // Edits since the scope was placed: it moves with the text before it and stretches
         // with the text inside it. Only on an edit, not every frame.
@@ -7085,11 +7367,7 @@ impl Code {
             close = true;
         }
         if toggle_scope {
-            f.scope = match f.scope {
-                Some(_) => None,
-                None => f.seed.filter(|(a, b)| a < b),
-            };
-            f.snap(doc);
+            f.toggle_scope(doc);
         }
         if step != 0 && !f.matches.is_empty() {
             let n = f.matches.len() as i32;
@@ -7105,6 +7383,12 @@ impl Code {
                     let scope = f.scope.map(|(a, b)| (byte_of(&doc.text, a), byte_of(&doc.text, b)));
                     let (out, n) = replace_matches(&doc.text, &re, &tpl, f.regex, f.keep_case, scope);
                     if n > 0 && out != doc.text {
+                        // Replacements stand all over the text: where the kept selection goes is
+                        // counted, not guessed from the one span that changed.
+                        let seed = f.seed.filter(|_| f.scope.is_none()).map(|(a, b)| {
+                            let at = |c| char_after_replace(&doc.text, &re, &tpl, f.regex, f.keep_case, c);
+                            (at(a), at(b))
+                        });
                         let new_chars = out.chars().count();
                         let caret = before.1.min(new_chars);
                         // One undo step; the caret stays (clamped) and the view does not jump.
@@ -7112,6 +7396,10 @@ impl Code {
                         self.persist_at = Some(Instant::now());
                         doc.follow = false;
                         // The scope follows by itself (`Find::follow_edits`) on the next frame.
+                        if seed.is_some() {
+                            f.seed = seed;
+                            f.snap(doc);
+                        }
                     }
                     self.toast = Some((crate::i18n::tf(format!("Đã thay {n} chỗ")), true, Instant::now()));
                 } else {
@@ -7637,9 +7925,15 @@ impl Code {
                             ui.label(RichText::new(e.as_str()).color(crate::kit::bad_text(p)));
                         }
                         Ok(plan) => {
-                            let (n, files) = plan.iter().zip(on.iter()).filter(|(f, on)| **on && !f.dirty).fold((0, 0), |(n, k), (f, _)| (n + f.count, k + 1));
+                            let (n, files) = plan.iter().zip(on.iter()).filter(|(f, on)| **on && !f.skipped()).fold((0, 0), |(n, k), (f, _)| (n + f.count, k + 1));
                             ui.label(crate::i18n::tf(format!("Thay {n} chỗ \"{}\" bằng \"{}\" trong {files} file?", self.s_for.0, self.srep)));
                             ui.label(RichText::new(crate::i18n::t("Bỏ chọn file không muốn đổi. File đang mở chưa lưu sẽ được bỏ qua.")).size(12.0).color(p.fg2));
+                            if self.s_truncated {
+                                ui.label(RichText::new(crate::i18n::t("Có quá nhiều kết quả nên danh sách bị cắt: chỉ thay trong các file hiện ở đây. File cuối chưa liệt kê hết nên được bỏ qua.")).size(12.0).color(crate::kit::warn_text(p)));
+                            }
+                            if plan.iter().any(|f| !f.skipped() && f.lines.iter().any(|l| l.more)) {
+                                ui.label(RichText::new(crate::i18n::t("Dòng rất dài chỉ hiện phần đầu: các chỗ khớp phía sau cũng được thay.")).size(12.0).color(crate::kit::warn_text(p)));
+                            }
                             ui.add_space(8.0);
                             let mono = egui::FontId::monospace(12.0);
                             let (add_bg, del_bg) = if p.dark { (Color32::from_rgba_unmultiplied(46, 160, 67, 40), Color32::from_rgba_unmultiplied(248, 81, 73, 40)) } else { (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9)) };
@@ -7650,22 +7944,23 @@ impl Code {
                                         let dir = self.root.as_ref().and_then(|r| f.path.parent()?.strip_prefix(r).ok().map(|x| x.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
                                         ui.horizontal(|ui| {
                                             ui.set_height(26.0);
-                                            ui.add_enabled_ui(!f.dirty, |ui| ui.checkbox(on, ""));
+                                            ui.add_enabled_ui(!f.skipped(), |ui| ui.checkbox(on, ""));
                                             file_icon(ui, ui.cursor().min + egui::vec2(7.0, 13.0), &name, None);
                                             ui.add_space(18.0);
-                                            let room = ui.available_width() - if f.dirty { 170.0 } else { 60.0 };
+                                            let room = ui.available_width() - if f.skipped() { 170.0 } else { 60.0 };
                                             let (shown, shown_dir) = name_and_dir(ui, &name, &dir, room, 13.0, 11.5);
-                                            ui.label(RichText::new(shown).size(13.0).color(if *on && !f.dirty { p.fg } else { p.fg3 })).on_hover_text(f.path.display().to_string());
+                                            ui.label(RichText::new(shown).size(13.0).color(if *on && !f.skipped() { p.fg } else { p.fg3 })).on_hover_text(f.path.display().to_string());
                                             ui.label(RichText::new(shown_dir).size(11.5).color(p.fg3));
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 ui.add_space(4.0);
                                                 ui.label(RichText::new(f.count.to_string()).size(11.5).color(p.fg2));
-                                                if f.dirty {
-                                                    ui.label(RichText::new(crate::i18n::t("chưa lưu: bỏ qua")).size(11.5).color(crate::kit::warn_text(p)));
+                                                if f.skipped() {
+                                                    let why = if f.dirty { crate::i18n::t("chưa lưu: bỏ qua") } else { crate::i18n::t("chưa liệt kê hết: bỏ qua") };
+                                                    ui.label(RichText::new(why).size(11.5).color(crate::kit::warn_text(p)));
                                                 }
                                             });
                                         });
-                                        if !*on || f.dirty {
+                                        if !*on || f.skipped() {
                                             continue;
                                         }
                                         for l in f.lines.iter().take(30) {
@@ -7676,7 +7971,7 @@ impl Code {
                                                 let num = if sign == "−" { l.line.to_string() } else { String::new() };
                                                 painter.text(egui::pos2(rect.left() + 52.0, rect.center().y), egui::Align2::RIGHT_CENTER, num, egui::FontId::monospace(11.0), p.fg3);
                                                 painter.text(egui::pos2(rect.left() + 60.0, rect.center().y), egui::Align2::LEFT_CENTER, sign, mono.clone(), p.fg2);
-                                                painter.text(egui::pos2(rect.left() + 76.0, rect.center().y), egui::Align2::LEFT_CENTER, text.trim_start().replace('\t', "    "), mono.clone(), p.fg);
+                                                painter.text(egui::pos2(rect.left() + 76.0, rect.center().y), egui::Align2::LEFT_CENTER, text.trim_start().replace('\t', "    ") + if l.more { " …" } else { "" }, mono.clone(), p.fg);
                                             }
                                             ui.add_space(2.0);
                                         }
@@ -7746,6 +8041,16 @@ impl Code {
             if let (Modal::CloseDirty { .. } | Modal::Conflict { .. } | Modal::Revert { .. }, Some(a)) = (&modal, self.active) {
                 self.focus_editor(ctx, a);
             }
+            return;
+        }
+        // The save would bring the old name back, with the newest text in it. It takes a moment.
+        let saving = match &modal {
+            Modal::Rename { path, .. } | Modal::Delete { path, .. } | Modal::Discard { full: path, .. } => self.docs.iter().any(|d| d.saving && d.path.as_ref().is_some_and(|x| x.starts_with(path))),
+            _ => false,
+        };
+        if saving {
+            self.toast(crate::i18n::t("File đang được lưu: thử lại sau giây lát"), false);
+            self.modal = Some(modal);
             return;
         }
         match modal {
@@ -7870,6 +8175,17 @@ async fn backend_call(method: &str, path: &str, body: Option<Value>) -> Result<V
     backend::call_async(method, path, body).await
 }
 
+/// Runs git in `top`; what it printed, or as the error everything it said when it failed.
+async fn git_run(top: &Path, args: &[&str], input: Option<String>) -> Result<String, String> {
+    let r = backend_call("POST", "/git/exec", Some(json!({ "repo": top, "args": args, "input": input }))).await?;
+    let (out, err) = (r["stdout"].as_str().unwrap_or(""), r["stderr"].as_str().unwrap_or(""));
+    if r["code"].as_i64() == Some(0) {
+        return Ok(out.to_string());
+    }
+    let all = format!("{out}{err}").trim().to_string();
+    Err(if all.is_empty() { format!("git {} failed", args[0]) } else { all })
+}
+
 // ------------------------------------------------------------------ editing keys
 
 fn line_col(t: &str, c: usize) -> (usize, usize) {
@@ -7955,6 +8271,10 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
         i.events.retain(|e| {
             let op = match e {
                 egui::Event::Text(t) => Some(MOp::Ins(vec![t.clone()])),
+                // From an input method: at every cursor once a word is finished. The word being
+                // composed would go in at one cursor only and move the text under the others.
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) if !matches!(t.as_str(), "" | "\n" | "\r") => Some(MOp::Ins(vec![t.clone()])),
+                egui::Event::Ime(egui::ImeEvent::Commit(_) | egui::ImeEvent::Preedit { .. }) => return false,
                 egui::Event::Paste(t) => {
                     let ls: Vec<String> = t.replace("\r\n", "\n").split('\n').map(str::to_string).collect();
                     Some(MOp::Ins(if ls.len() == n_cur { ls } else { vec![t.replace("\r\n", "\n")] }))
@@ -7993,7 +8313,8 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
     let mut curs = merge_cursors(curs, d.text.chars().count());
     if copy {
         curs.sort_by_key(|c| c.0.min(c.1));
-        let parts: Vec<String> = curs.iter().map(|&(a, b, _)| d.text.chars().skip(a.min(b)).take(a.abs_diff(b)).collect()).collect();
+        let at = byte_offsets(&d.text, curs.iter().flat_map(|&(a, b, _)| [a.min(b), a.max(b)]));
+        let parts: Vec<&str> = at.chunks(2).map(|x| &d.text[x[0]..x[1]]).collect();
         // Nothing selected anywhere: the clipboard keeps what it has.
         if parts.iter().any(|x| !x.is_empty()) {
             ctx.copy_text(parts.join("\n"));
@@ -8005,67 +8326,9 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
     let mut edited = false;
     for op in ops {
         curs.sort_by_key(|c| c.0.min(c.1));
-        let mut shift: i64 = 0;
-        for (k, c) in curs.iter_mut().enumerate() {
-            let (mut s, mut e) = (c.0.min(c.1), c.0.max(c.1));
-            s = (s as i64 + shift) as usize;
-            e = (e as i64 + shift) as usize;
-            let nchars = d.text.chars().count();
-            let caret;
-            match &op {
-                MOp::Ins(parts) => {
-                    let t = if parts.len() == 1 { &parts[0] } else { &parts[k.min(parts.len() - 1)] };
-                    let (bs, be) = (byte_of(&d.text, s), byte_of(&d.text, e));
-                    d.text.replace_range(bs..be, t);
-                    let tl = t.chars().count();
-                    shift += tl as i64 - (e - s) as i64;
-                    caret = s + tl;
-                    edited = true;
-                }
-                MOp::Back | MOp::Del | MOp::Cut => {
-                    let (ds, de) = if s < e || matches!(op, MOp::Cut) {
-                        (s, e)
-                    } else if matches!(op, MOp::Back) {
-                        (s.saturating_sub(1), s)
-                    } else {
-                        (s, (s + 1).min(nchars))
-                    };
-                    if ds < de {
-                        let (bs, be) = (byte_of(&d.text, ds), byte_of(&d.text, de));
-                        d.text.replace_range(bs..be, "");
-                        shift -= (de - ds) as i64;
-                        edited = true;
-                    }
-                    caret = ds;
-                }
-                MOp::Move(key) => {
-                    let h = c.1 as i64 + shift;
-                    let h = h.max(0) as usize;
-                    caret = match key {
-                        Key::ArrowLeft => if s < e { s } else { h.saturating_sub(1) },
-                        Key::ArrowRight => if s < e { e } else { (h + 1).min(nchars) },
-                        Key::Home => {
-                            let b = byte_of(&d.text, h);
-                            char_of(&d.text, line_start(&d.text, b))
-                        }
-                        Key::End => {
-                            let b = byte_of(&d.text, h);
-                            char_of(&d.text, line_end(&d.text, b))
-                        }
-                        _ => {
-                            let (l, col) = line_col(&d.text, h);
-                            let total = d.text.bytes().filter(|x| *x == b'\n').count();
-                            match key {
-                                Key::ArrowUp if l > 0 => char_at_line(&d.text, l, col + 1),
-                                Key::ArrowDown if l < total => char_at_line(&d.text, l + 2, col + 1),
-                                _ => h,
-                            }
-                        }
-                    };
-                }
-            }
-            c.0 = caret;
-            c.1 = caret;
+        match &op {
+            MOp::Move(key) => move_cursors(&d.text, &mut curs, *key),
+            _ => edited |= edit_at_cursors(&mut d.text, &mut curs, &op),
         }
         // Cursors that met merge into one.
         curs.sort_by_key(|c| (c.1, !c.2));
@@ -8085,6 +8348,91 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
         mark_edit(d);
     }
     edited
+}
+
+/// The byte offsets of char indexes that never go down (past the end: the end), in one pass.
+fn byte_offsets(t: &str, at: impl Iterator<Item = usize>) -> Vec<usize> {
+    let mut starts = t.char_indices().map(|x| x.0).chain([t.len()]).enumerate();
+    let (mut c, mut b) = starts.next().unwrap_or((0, 0));
+    at.map(|want| {
+        while c < want {
+            let Some(next) = starts.next() else { break };
+            (c, b) = next;
+        }
+        b
+    })
+    .collect()
+}
+
+/// Types or deletes at every cursor (sorted, not overlapping), leaving a caret at each. The text is
+/// built once: moving its tail for each of thousands of cursors froze the window. True: it changed.
+fn edit_at_cursors(text: &mut String, curs: &mut [(usize, usize, bool)], op: &MOp) -> bool {
+    let n = text.chars().count();
+    let mut last = 0;
+    let gone: Vec<(usize, usize)> = curs
+        .iter()
+        .map(|c| {
+            let (s, e) = (c.0.min(c.1), c.0.max(c.1));
+            let (s, e) = match op {
+                MOp::Back if s == e => (s.saturating_sub(1), s),
+                MOp::Del if s == e => (s, (s + 1).min(n)),
+                _ => (s, e),
+            };
+            let s = s.max(last);
+            last = e.max(s);
+            (s, last)
+        })
+        .collect();
+    let parts: &[String] = if let MOp::Ins(p) = op { p } else { &[] };
+    let lens: Vec<usize> = parts.iter().map(|p| p.chars().count()).collect();
+    let at = byte_offsets(text, gone.iter().flat_map(|g| [g.0, g.1]));
+    let mut out = String::with_capacity(text.len() + curs.len() * parts.first().map_or(0, String::len));
+    // Where the text not copied yet starts (byte, char), and the chars in `out`.
+    let (mut from, mut from_c, mut len) = (0, 0, 0);
+    for (k, c) in curs.iter_mut().enumerate() {
+        out.push_str(&text[from..at[2 * k]]);
+        len += gone[k].0 - from_c;
+        if let Some(i) = parts.len().checked_sub(1).map(|m| k.min(m)) {
+            out.push_str(&parts[i]);
+            len += lens[i];
+        }
+        (from, from_c) = (at[2 * k + 1], gone[k].1);
+        c.0 = len;
+        c.1 = len;
+    }
+    out.push_str(&text[from..]);
+    *text = out;
+    !parts.is_empty() || gone.iter().any(|g| g.0 < g.1)
+}
+
+/// Moves every cursor by an arrow key, Home or End; selections collapse.
+fn move_cursors(text: &str, curs: &mut [(usize, usize, bool)], key: Key) {
+    let mut n = 0;
+    let mut starts = vec![0usize];
+    for ch in text.chars() {
+        n += 1;
+        if ch == '\n' {
+            starts.push(n);
+        }
+    }
+    let end = |l: usize| starts.get(l + 1).map_or(n, |s| s - 1);
+    for c in curs.iter_mut() {
+        let (s, e, h) = (c.0.min(c.1), c.0.max(c.1), c.1.min(n));
+        let l = starts.partition_point(|x| *x <= h) - 1;
+        let col = h - starts[l];
+        let to = |l: usize| (starts[l] + col).min(end(l));
+        let caret = match key {
+            Key::ArrowLeft => if s < e { s } else { h.saturating_sub(1) },
+            Key::ArrowRight => if s < e { e } else { (h + 1).min(n) },
+            Key::Home => starts[l],
+            Key::End => end(l),
+            Key::ArrowUp if l > 0 => to(l - 1),
+            Key::ArrowDown if l + 1 < starts.len() => to(l + 1),
+            _ => h,
+        };
+        c.0 = caret;
+        c.1 = caret;
+    }
 }
 
 /// Ctrl+D from the selection `prim` (anchor, head): an empty one selects the word at the caret;
@@ -8141,12 +8489,89 @@ fn mark_edit(d: &mut Doc) {
     d.preview = false;
 }
 
-fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
-    // Shift+Tab before Tab: consume_key lets an extra Shift through, so the plain Tab would take it.
-    let (shift_tab, tab, enter) = ctx.input_mut(|i| (i.consume_key(Modifiers::SHIFT, Key::Tab), i.consume_key(Modifiers::NONE, Key::Tab), i.consume_key(Modifiers::NONE, Key::Enter)));
-    if !(tab || shift_tab || enter) {
-        return false;
+/// Finds this frame's first event that is `hit` and does what was typed before it (text,
+/// Backspace, Delete), which would otherwise come after it: a slow frame, or an input method that
+/// sends a burst, puts several in one. Returns where the event is now and whether the text
+/// changed. None: there is none, or something else (a paste, a moved caret) stands before it.
+fn type_up_to(ctx: &egui::Context, id: egui::Id, d: &mut Doc, hit: impl Fn(&egui::Event) -> bool) -> Option<(usize, bool)> {
+    use egui::Event as E;
+    // Some(true): typing; Some(false): nothing to the text or the caret; None: anything else.
+    let typed = |e: &E| match e {
+        E::Text(_) => Some(true),
+        E::Key { key: Key::Backspace | Key::Delete, pressed: true, modifiers, .. } if modifiers.is_none() => Some(true),
+        E::Key { key, pressed: true, modifiers, .. } => {
+            let acts = modifiers.command || modifiers.ctrl || modifiers.mac_cmd || matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End | Key::PageUp | Key::PageDown);
+            (!acts).then_some(false)
+        }
+        E::Paste(_) | E::Copy | E::Cut | E::Ime(_) | E::PointerButton { .. } => None,
+        _ => Some(false),
+    };
+    let (at, before) = ctx.input_mut(|i| {
+        let k = i.events.iter().position(&hit)?;
+        if i.events[..k].iter().any(|e| typed(e).is_none()) {
+            return None;
+        }
+        let (head, rest): (Vec<E>, Vec<E>) = i.events.drain(..k).partition(|e| typed(e) == Some(true));
+        let at = rest.len();
+        i.events.splice(..0, rest);
+        Some((at, head))
+    })?;
+    if before.is_empty() {
+        return Some((at, false));
     }
+    let (mut a, mut b) = sel_range(ctx, id, &d.text);
+    let mut edited = false;
+    for e in before {
+        let ins = match &e {
+            // As the TextEdit: line breaks come as the Enter key.
+            E::Text(t) if matches!(t.as_str(), "" | "\n" | "\r") => continue,
+            E::Text(t) => t.as_str(),
+            E::Key { key: Key::Backspace, .. } => {
+                a = if a == b { a.saturating_sub(1) } else { a };
+                ""
+            }
+            _ => {
+                b = if a == b { b + 1 } else { b };
+                ""
+            }
+        };
+        let (ba, bb) = (byte_of(&d.text, a), byte_of(&d.text, b));
+        edited |= ba < bb || !ins.is_empty();
+        d.text.replace_range(ba..bb, ins);
+        a += ins.chars().count();
+        b = a;
+    }
+    set_sel(ctx, id, a, b);
+    if edited {
+        d.follow = true;
+        mark_edit(d);
+    }
+    Some((at, edited))
+}
+
+/// Enter with auto-indent, Tab and Shift+Tab, each press in its place among this frame's typing.
+fn editor_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
+    let ours = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Enter | Key::Tab, pressed: true, modifiers, .. } if modifiers.matches_logically(Modifiers::NONE));
+    let mut edited = false;
+    while let Some((at, typed)) = type_up_to(ctx, id, d, ours) {
+        edited |= typed;
+        if let egui::Event::Key { key, modifiers, .. } = ctx.input_mut(|i| i.events.remove(at)) {
+            edited |= enter_or_tab(ctx, id, d, key == Key::Enter, modifiers.shift);
+        }
+    }
+    // Left to the TextEdit, in order, after what only it can do; its own Tab would type "\t".
+    ctx.input_mut(|i| {
+        for e in i.events.iter_mut() {
+            if matches!(e, egui::Event::Key { key: Key::Tab, modifiers, .. } if !modifiers.shift) && ours(e) {
+                *e = egui::Event::Text(d.indent.clone());
+            }
+        }
+    });
+    edited
+}
+
+fn enter_or_tab(ctx: &egui::Context, id: egui::Id, d: &mut Doc, enter: bool, shift: bool) -> bool {
+    let (tab, shift_tab) = (!enter && !shift, !enter && shift);
     let (a, b) = sel_range(ctx, id, &d.text);
     if shift_tab || (tab && d.text[byte_of(&d.text, a)..byte_of(&d.text, b)].contains('\n')) {
         // Indent / outdent every line in the selection: the same edit as Ctrl+] / Ctrl+[.
@@ -9157,6 +9582,9 @@ fn line_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
         (cmd, Key::OpenBracket, Cmd::OutdentLine),
         (cmd, Key::J, Cmd::JoinLines),
     ];
+    // What was typed before the key goes in first (at several cursors: `multi_keys`).
+    let typed = d.extra.is_empty()
+        && type_up_to(ctx, id, d, |e| matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if keys.iter().any(|(m, k, _)| k == key && modifiers.matches_exact(*m)))).is_some_and(|x| x.1);
     let mut hit = None;
     ctx.input_mut(|i| {
         for (m, k, c) in keys {
@@ -9165,8 +9593,8 @@ fn line_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
             }
         }
     });
-    let (Some(c), Some(sel)) = (hit, cursor_of(ctx, id)) else { return false };
-    line_cmd(ctx, id, d, c, sel)
+    let (Some(c), Some(sel)) = (hit, cursor_of(ctx, id)) else { return typed };
+    line_cmd(ctx, id, d, c, sel) || typed
 }
 
 /// Bracket and quote pairs. Takes the typed characters (and a Backspace inside an empty pair)
@@ -9671,12 +10099,19 @@ struct PlanLine {
     line: usize,
     before: String,
     after: String,
+    /// The line goes on after the excerpt: matches there are replaced too, unseen.
+    more: bool,
 }
+
+/// The search gives this many characters of a line.
+const EXCERPT: usize = 300;
 
 struct PlanFile {
     path: PathBuf,
     lines: Vec<PlanLine>,
     count: usize,
+    /// The search stopped inside this file, so not every match is listed: left alone.
+    cut: bool,
     /// Open with unsaved changes: left alone.
     dirty: bool,
 }
@@ -9913,6 +10348,13 @@ fn replace_matches(text: &str, re: &regex::Regex, tpl: &str, regex: bool, keep_c
     (out, n)
 }
 
+/// Where the place before char `c` is after `replace_matches` on the whole text.
+fn char_after_replace(text: &str, re: &regex::Regex, tpl: &str, regex: bool, keep_case: bool, c: usize) -> usize {
+    let b = byte_of(text, c);
+    let (out, _) = replace_matches(text, re, tpl, regex, keep_case, Some((0, b)));
+    out.chars().count() - text[b..].chars().count()
+}
+
 /// Replace (one) in the editor: the match starting at byte `at`, matched in the whole text so
 /// anchors and word boundaries hold. Returns its end byte and what it becomes; None when no
 /// match (or an empty one) starts there.
@@ -9997,7 +10439,8 @@ fn merge_cursors(mut curs: Vec<(usize, usize, bool)>, n: usize) -> Vec<(usize, u
 
 /// What "replace all" will do to each matched line, for the preview. Literal replacement unless
 /// `regex` (then `$1` group references work), like the backend.
-fn plan_replace(files: &[(PathBuf, Vec<(usize, String)>)], dirty: &[PathBuf], q: &str, rep: &str, regex: bool, case: bool, word: bool) -> Result<Vec<PlanFile>, String> {
+#[allow(clippy::too_many_arguments)]
+fn plan_replace(files: &[(PathBuf, Vec<(usize, String)>)], dirty: &[PathBuf], cut: Option<&Path>, q: &str, rep: &str, regex: bool, case: bool, word: bool) -> Result<Vec<PlanFile>, String> {
     if q.is_empty() {
         return Err("empty search".into());
     }
@@ -10008,23 +10451,37 @@ fn plan_replace(files: &[(PathBuf, Vec<(usize, String)>)], dirty: &[PathBuf], q:
         let mut count = 0;
         for (line, text) in hits {
             let n = re.find_iter(text).count();
-            if n == 0 {
+            let more = text.chars().count() >= EXCERPT;
+            if n == 0 && !more {
                 continue;
             }
-            count += n;
-            let after = if regex { re.replace_all(text, rep) } else { re.replace_all(text, regex::NoExpand(rep)) };
-            lines.push(PlanLine { line: *line, before: text.clone(), after: after.into_owned() });
+            // The match lies behind the excerpt: listed all the same, it is replaced too.
+            count += n.max(1);
+            let after = if n == 0 {
+                crate::i18n::t("(chỗ khớp nằm sau phần đầu dòng hiện ở đây)").to_string()
+            } else if regex {
+                re.replace_all(text, rep).into_owned()
+            } else {
+                re.replace_all(text, regex::NoExpand(rep)).into_owned()
+            };
+            lines.push(PlanLine { line: *line, before: text.clone(), after, more });
         }
         if count > 0 {
-            out.push(PlanFile { path: path.clone(), lines, count, dirty: dirty.iter().any(|d| same_path(d, path)) });
+            out.push(PlanFile { path: path.clone(), lines, count, cut: cut == Some(path.as_path()), dirty: dirty.iter().any(|d| same_path(d, path)) });
         }
     }
     Ok(out)
 }
 
-/// The files to send to /fs/replace: ticked and not dirty.
+impl PlanFile {
+    fn skipped(&self) -> bool {
+        self.dirty || self.cut
+    }
+}
+
+/// The files to send to /fs/replace: ticked, not dirty and listed to their end.
 fn replace_targets(plan: &[PlanFile], on: &[bool]) -> Vec<String> {
-    plan.iter().zip(on.iter().chain(std::iter::repeat(&true))).filter(|(f, on)| **on && !f.dirty).map(|(f, _)| f.path.to_string_lossy().into_owned()).collect()
+    plan.iter().zip(on.iter().chain(std::iter::repeat(&true))).filter(|(f, on)| **on && !f.skipped()).map(|(f, _)| f.path.to_string_lossy().into_owned()).collect()
 }
 
 #[cfg(test)]
@@ -10085,15 +10542,6 @@ mod pass14_side_tests {
         assert_eq!(list("aế.txt\0ế\0 M \0R\0"), []);
         assert_eq!(list(""), []);
         assert!(discard_kind(' ', 'R').is_none() && discard_kind('A', 'R').is_none());
-    }
-
-    #[test]
-    fn replace_only_with_the_results_of_the_search_typed() {
-        let shown = ("foo".to_string(), false, true, false);
-        assert!(same_search(&shown, "foo", false, true, false));
-        for (q, c, w, r) in [("fo", false, true, false), ("Foo", false, true, false), ("foo", true, true, false), ("foo", false, false, false), ("foo", false, true, true)] {
-            assert!(!same_search(&shown, q, c, w, r), "{q} {c} {w} {r}");
-        }
     }
 
     #[test]
@@ -10299,7 +10747,7 @@ mod replace_plan_tests {
 
     #[test]
     fn literal_case_insensitive() {
-        let plan = plan_replace(&files(), &[], "foo", "x$1", false, false, false).unwrap();
+        let plan = plan_replace(&files(), &[], None, "foo", "x$1", false, false, false).unwrap();
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0].count, 3);
         assert_eq!(plan[0].lines.len(), 1);
@@ -10309,7 +10757,7 @@ mod replace_plan_tests {
 
     #[test]
     fn case_and_whole_word() {
-        let plan = plan_replace(&files(), &[], "foo", "y", false, true, true).unwrap();
+        let plan = plan_replace(&files(), &[], None, "foo", "y", false, true, true).unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].count, 2);
         assert_eq!(plan[0].lines[0].after, "let y = Foo::new(); y.run();");
@@ -10317,17 +10765,17 @@ mod replace_plan_tests {
 
     #[test]
     fn regex_groups() {
-        let plan = plan_replace(&files(), &[], r"(\w+)::new", "$1::default", true, true, false).unwrap();
+        let plan = plan_replace(&files(), &[], None, r"(\w+)::new", "$1::default", true, true, false).unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].lines[0].after, "let foo = Foo::default(); foo.run();");
-        assert!(plan_replace(&files(), &[], "(", "", true, true, false).is_err());
-        assert!(plan_replace(&files(), &[], "", "", false, false, false).is_err());
+        assert!(plan_replace(&files(), &[], None, "(", "", true, true, false).is_err());
+        assert!(plan_replace(&files(), &[], None, "", "", false, false, false).is_err());
     }
 
     #[test]
     fn targets_skip_unticked_and_dirty() {
         let dirty = vec![PathBuf::from("C:/p/b.rs")];
-        let plan = plan_replace(&files(), &dirty, "foo", "z", false, false, false).unwrap();
+        let plan = plan_replace(&files(), &dirty, None, "foo", "z", false, false, false).unwrap();
         assert!(plan[1].dirty && !plan[0].dirty);
         assert_eq!(replace_targets(&plan, &[true, true]), vec!["C:/p/a.rs".to_string()]);
         assert!(replace_targets(&plan, &[false, true]).is_empty());
@@ -12067,5 +12515,244 @@ mod pass14_editor_tests {
         assert_eq!(h.get(&3), None);
         // The same file twice (its text and its diff) needs none.
         assert!(tab_hints(&[(1, p[0].as_path()), (2, p[0].as_path())]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod review14_tests {
+    use super::*;
+
+    fn text_doc(text: &str) -> Doc {
+        let mut d = Doc::new(1, None, "t".into());
+        d.body = Body::Text;
+        d.text = text.into();
+        d.saved = text.into();
+        d
+    }
+
+    fn key(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn typed(t: &str) -> egui::Event {
+        egui::Event::Text(t.into())
+    }
+
+    /// One frame of the editor's keys; returns the events left to the TextEdit.
+    fn frame(ctx: &egui::Context, id: egui::Id, d: &mut Doc, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let mut left = vec![];
+        ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            line_keys(ui.ctx(), id, d);
+            multi_keys(ui.ctx(), id, d);
+            pair_keys(ui.ctx(), id, d);
+            editor_keys(ui.ctx(), id, d);
+            left = ui.input(|i| i.events.clone());
+        })
+        .textures_delta
+        .clear();
+        left
+    }
+
+    #[test]
+    fn mixed_line_ends_come_back_as_they_were() {
+        for t in ["", "a", "a\nb\n", "a\r\nb\r\n", "a\nb\r\nc\n", "a\r\nb\nc\r\n", "\n\r\n", "a\rb\nc\r\r\nd"] {
+            let (text, crlf, eols) = split_eols(t);
+            assert!(!text.contains("\r\n") || t.contains("\r\r\n"), "{t:?}");
+            assert_eq!(join_eols(&text, crlf, &text, &eols).0, t, "{t:?}");
+        }
+        assert_eq!(split_eols("a\nb\r\nc\n"), ("a\nb\nc\n".into(), false, vec![false, true, false]));
+        assert!(split_eols("a\r\nb\nc\r\n").1);
+    }
+
+    #[test]
+    fn an_edit_in_a_mixed_file_keeps_the_other_line_ends() {
+        let (saved, crlf, eols) = split_eols("a\nb\r\nc\nd\n");
+        // A line added at the top, one changed, one added at the end: the new ones get LF.
+        let (out, own) = join_eols("new\na\nB\nc\nd\ne\n", crlf, &saved, &eols);
+        assert_eq!(out, "new\na\nB\r\nc\nd\ne\n");
+        // And the next save starts from those.
+        assert_eq!(join_eols("a\nB\nc\nd\ne\n", crlf, "new\na\nB\nc\nd\ne\n", &own).0, "a\nB\r\nc\nd\ne\n");
+    }
+
+    #[test]
+    fn a_save_keeps_the_version_it_wrote() {
+        let mut d = text_doc("one");
+        d.text = "two".into();
+        d.dirty = true;
+        d.mtime = 5;
+        d.mark_saved("two".into(), vec![], Some(9));
+        assert_eq!((d.mtime, d.dirty, d.saved.as_str()), (9, false, "two"));
+        // Typed on while it was written.
+        d.text = "three".into();
+        d.mark_saved("two".into(), vec![], None);
+        assert_eq!((d.mtime, d.dirty), (9, true));
+    }
+
+    #[test]
+    fn one_file_under_two_spellings() {
+        assert!(same_path(Path::new("C:\\x\\đơn.txt"), Path::new("C:\\X\\Đơn.txt")));
+        assert!(!same_path(Path::new("C:\\x\\đơn.txt"), Path::new("C:\\x\\don.txt")));
+    }
+
+    #[test]
+    fn a_name_near_the_limit_is_saved() {
+        let d = std::env::temp_dir().join(format!("devsuite-code-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Short enough for a path of 260 characters, too long for a name with something added.
+        let f = d.join("n".repeat(250usize.min(255 - d.as_os_str().len())));
+        save_file(&f, b"one").unwrap();
+        save_file(&f, b"two").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn staged_files_are_told_from_the_rest() {
+        let items = parse_status("M  b.rs\0MM a.rs\0 M c.rs\0?? d.rs\0 A e.rs\0UU f.rs\0AA g.rs\0R  new.rs\0old.rs\0D  h.rs\0", Path::new("C:\\r"));
+        assert_eq!(staged_files(&items), ["a.rs", "b.rs", "h.rs", "new.rs"]);
+        assert_eq!(items.iter().filter(|i| is_conflict(i.x, i.y)).count(), 2);
+    }
+
+    #[test]
+    fn diffs_name_one_file() {
+        assert_eq!(diff_args(' ', 'M', "p/[id].tsx"), ["--literal-pathspecs", "diff", "--no-color", "HEAD", "--", "p/[id].tsx"]);
+        assert!(diff_args('?', '?', "a").contains(&"--no-index".to_string()));
+        assert!(!diff_args('A', 'D', "a").contains(&"--no-index".to_string()));
+    }
+
+    #[test]
+    fn replace_lists_matches_behind_the_excerpt_and_skips_a_cut_file() {
+        let long: String = "x".repeat(EXCERPT);
+        let files = vec![(PathBuf::from("a"), vec![(1, "foo".to_string()), (2, long)]), (PathBuf::from("b"), vec![(1, "foo".to_string())])];
+        let plan = plan_replace(&files, &[], Some(Path::new("b")), "foo", "y", false, false, false).unwrap();
+        assert_eq!((plan[0].count, plan[0].lines.len()), (2, 2));
+        assert!(!plan[0].lines[0].more && plan[0].lines[1].more);
+        assert!(plan[1].cut);
+        assert_eq!(replace_targets(&plan, &[true, true]), ["a"]);
+    }
+
+    #[test]
+    fn enter_stands_where_it_was_typed() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("order");
+        let run = |text: &str, at: usize, events: Vec<egui::Event>| {
+            let mut d = text_doc(text);
+            d.indent = "  ".into();
+            set_sel(&ctx, id, at, at);
+            let left = frame(&ctx, id, &mut d, events);
+            (d.text, cursor_of(&ctx, id), left)
+        };
+        let enter = || key(Key::Enter, Modifiers::NONE);
+        assert_eq!(run("", 0, vec![typed("a"), enter()]).0, "a\n");
+        assert_eq!(run("", 0, vec![enter(), enter()]).0, "\n\n");
+        // Text after the key stays for the TextEdit.
+        let (t, c, left) = run("", 0, vec![typed("a"), enter(), typed("b")]);
+        assert_eq!((t.as_str(), c, left), ("a\n", Some((2, 2)), vec![typed("b")]));
+        // An input method: Backspace and the new letter, then Enter.
+        assert_eq!(run("  a", 3, vec![key(Key::Backspace, Modifiers::NONE), typed("ă"), enter()]).0, "  ă\n  ");
+        assert_eq!(run("ab", 0, vec![typed("x"), key(Key::Delete, Modifiers::NONE), key(Key::Tab, Modifiers::NONE)]).0, "x b");
+        // A line command too.
+        assert_eq!(run("a", 1, vec![typed("b"), key(Key::Enter, Modifiers::COMMAND)]).0, "ab\n");
+        // After something only the TextEdit does, the key is left to it, a Tab as the file's indent.
+        let events = vec![egui::Event::Paste("p".into()), enter(), key(Key::Tab, Modifiers::NONE)];
+        let (t, _, left) = run("", 0, events);
+        assert_eq!((t.as_str(), left), ("", vec![egui::Event::Paste("p".into()), enter(), typed("  ")]));
+    }
+
+    #[test]
+    fn an_input_method_types_at_every_cursor() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("ime");
+        let mut d = text_doc("a b");
+        d.extra = vec![(1, 1)];
+        set_sel(&ctx, id, 3, 3);
+        let ime = |e| vec![egui::Event::Ime(e)];
+        assert!(frame(&ctx, id, &mut d, ime(egui::ImeEvent::Preedit { text: "v".into(), active_range_chars: None })).is_empty());
+        assert_eq!(d.text, "a b");
+        frame(&ctx, id, &mut d, ime(egui::ImeEvent::Commit("vị".into())));
+        assert_eq!(d.text, "avị bvị");
+        assert_eq!((d.extra.as_slice(), cursor_of(&ctx, id)), ([(3, 3)].as_slice(), Some((7, 7))));
+    }
+
+    #[test]
+    fn many_cursors_edit_in_one_pass() {
+        // The same as one edit after the other, from the last cursor to the first.
+        let text = "đa\nbộ cd\n\nef";
+        let n = text.chars().count();
+        let sels = [(0, 1, false), (3, 3, true), (6, 4, false), (n, n, false)];
+        for op in [MOp::Ins(vec!["ộ!".into()]), MOp::Ins(vec!["1".into(), "22".into(), "".into(), "4".into()]), MOp::Back, MOp::Del, MOp::Cut] {
+            let mut want: Vec<char> = text.chars().collect();
+            for (k, c) in sels.iter().enumerate().rev() {
+                let (s, e) = (c.0.min(c.1), c.0.max(c.1));
+                let (s, e) = match op {
+                    MOp::Back if s == e => (s - 1, s),
+                    MOp::Del if s == e => (s, (s + 1).min(n)),
+                    _ => (s, e),
+                };
+                let ins: Vec<char> = if let MOp::Ins(p) = &op { p[k.min(p.len() - 1)].chars().collect() } else { vec![] };
+                want.splice(s..e, ins);
+            }
+            let (mut t, mut curs) = (text.to_string(), sels);
+            assert!(edit_at_cursors(&mut t, &mut curs, &op));
+            assert_eq!(t, want.into_iter().collect::<String>());
+            assert_eq!(curs[3].1, t.chars().count());
+        }
+        // Many: at once.
+        let mut t = "ab ".repeat(100_000);
+        let mut curs: Vec<_> = (0..10_000).map(|i| (i * 30, i * 30 + 2, false)).collect();
+        assert!(edit_at_cursors(&mut t, &mut curs, &MOp::Ins(vec!["x".into()])));
+        assert_eq!((t.len(), curs[9_999].1), (290_000, 9_999 * 29 + 1));
+    }
+
+    #[test]
+    fn many_cursors_move_by_lines() {
+        let text = "abc\nd\n\nefgh";
+        let go = |at: usize, k: Key| {
+            let mut c = [(at, at, true)];
+            move_cursors(text, &mut c, k);
+            c[0].1
+        };
+        assert_eq!([go(2, Key::ArrowDown), go(5, Key::ArrowDown), go(6, Key::ArrowDown), go(9, Key::ArrowDown)], [5, 6, 7, 9]);
+        assert_eq!([go(2, Key::ArrowUp), go(10, Key::ArrowUp), go(5, Key::ArrowUp)], [2, 6, 1]);
+        assert_eq!([go(2, Key::Home), go(5, Key::Home), go(8, Key::End), go(1, Key::End), go(6, Key::End)], [0, 4, 11, 3, 6]);
+        assert_eq!([go(0, Key::ArrowLeft), go(11, Key::ArrowRight), go(3, Key::ArrowRight)], [0, 11, 4]);
+        let mut c = [(1, 3, true)];
+        move_cursors(text, &mut c, Key::ArrowLeft);
+        assert_eq!(c[0], (1, 1, true));
+    }
+
+    #[test]
+    fn the_kept_selection_follows_edits() {
+        let mut d = text_doc("one\ntwo\nthree\nfour");
+        d.last_cursor = Some((13, 4));
+        let mut f = Code::open_find(None, Some(&d), true).unwrap();
+        assert_eq!(f.seed, Some((4, 13)));
+        // Lines added at the top before it is switched on.
+        d.text.insert_str(0, "x\ny\n");
+        d.ver += 1;
+        f.follow_edits(&d);
+        f.toggle_scope(&d);
+        assert_eq!(f.scope, Some((8, 17)));
+        // Off, another edit, on again.
+        d.text.insert_str(0, "z");
+        d.ver += 1;
+        f.follow_edits(&d);
+        f.toggle_scope(&d);
+        assert_eq!((f.scope, f.seed), (None, Some((9, 18))));
+        d.text.insert_str(0, "zz");
+        d.ver += 1;
+        f.follow_edits(&d);
+        f.toggle_scope(&d);
+        assert_eq!(f.scope, Some((11, 20)));
+    }
+
+    #[test]
+    fn replace_all_moves_the_kept_selection_exactly() {
+        let re = find_regex("o", false, true, false).unwrap();
+        // "o x o y o": x and y lie between replacements of three characters.
+        let at = |c| char_after_replace("o x o y o", &re, "ooo", false, false, c);
+        assert_eq!([at(0), at(2), at(7), at(9)], [0, 4, 11, 15]);
     }
 }
