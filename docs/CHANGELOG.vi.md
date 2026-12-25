@@ -2,6 +2,40 @@
 
 [English](CHANGELOG.md)
 
+## Chưa phát hành: đợt 14
+
+Các thay đổi trong đợt 14 của bản native: mọi trang được làm nốt, rồi được người khác đọc lại và sửa những gì tìm thấy. Số phiên bản chưa được nâng.
+
+**Sau khi cập nhật:** các bản sao lưu tạo trước đợt này có thể chứa lệnh đã chạy trên server Linux và mật khẩu trong địa chỉ JDBC. Hãy xoá chúng và đổi mật khẩu nào từng nằm trong đó. Server Linux nào từng đổi từ khoá sang mật khẩu mà để trống ô mật khẩu thì cần nhập lại mật khẩu.
+
+### Bản native: khung ứng dụng, khoá và sao lưu
+- **Mới:** đóng DevSuite sẽ hỏi một lần, liệt kê việc đang chạy (terminal, git, SQL, SSH, API, sao chép OneDrive) và phần chưa lưu trong So sánh và Bảng. Không bao giờ cản Windows tắt máy.
+- **Sửa:** hẹn giờ kêu sau khi mở lại app, khi thu nhỏ và khi khoá (màn hình khoá không hiện tên). Công việc chạy tiếp khi cửa sổ thu nhỏ hoặc đang mở công cụ khác. Cửa sổ không còn bị đặt ở chỗ không có màn hình.
+- **Sửa (sao lưu):** khôi phục giữ cài đặt khoá của máy này. Lịch sử lệnh chạy trên server và mật khẩu trong địa chỉ JDBC không được sao lưu nữa.
+
+### Bản native: Code, Git và Terminal
+- **Code, mới:** **Commit** lấy đúng các file đã stage nếu có. **Sửa:** mỗi dòng giữ kiểu xuống dòng của nó; thay trong nhiều file luôn tìm lại trước; bỏ thay đổi, đổi tên và xoá phải đợi file lưu xong.
+- **Git, sửa:** tiếp tục sau xung đột giữ các dòng bắt đầu bằng `#`; Huỷ thắng khi đang giữ Enter; "của ta", "của họ" và Bỏ qua đều hỏi trước; một nhánh hỏng không còn làm trống lịch sử. Trình gộp hỏi lại khi còn sót dòng `=======`.
+- **Terminal, mới:** `Foo.cs(12,5)` và `"x.py", line 12` mở đúng dòng, link bị ngắt hàng mở đủ. **Sửa (bảo mật):** ký tự xuống dòng lạ trong văn bản dán hoặc tên file kéo vào không còn tự chạy lệnh.
+
+### Bản native: Database, Elasticsearch và API
+- **Database, sửa:** hàng rào production thấy cả lệnh bị chú thích lồng nhau che và `DROP/**/TABLE`, không chắc thì hỏi. Lần chạy để giao dịch chưa kết thúc bị từ chối. Đóng tab khi đang lưu, nhập hoặc xuất sẽ hỏi. Bộ định dạng giữ nguyên mọi toán tử.
+- **Elasticsearch, sửa:** lịch sử và tìm kiếm đã lưu mà chưa đọc được thì không bị ghi đè; bí mật được cắt khỏi yêu cầu đã lưu ở nhiều dạng hơn; theo dõi trực tiếp chạy tiếp sau một lượt lỗi.
+- **API, sửa:** lưu thất bại thì bộ sưu tập giữ như cũ và phần sửa vẫn ở trong tab. Bí mật đang che ("••••") không bao giờ được gửi đi. Nhập cURL hiểu tuỳ chọn viết dính và thân `@file`, đoạn mã mẫu có đủ file và biểu mẫu.
+
+### Bản native: Linux và OneDrive
+- **Linux, sửa:** nhận ra lệnh nguy hiểm đứng sau sudo, ssh, docker/kubectl exec, dòng nối và tuỳ chọn có ngoặc kép. Kết quả luôn ghi tên server. Mật khẩu của khoá không còn bị gửi như mật khẩu đăng nhập. Lệnh có việc chạy nền báo đúng kết quả.
+- **OneDrive, mới:** kéo file từ Explorer vào để sao chép; Ctrl+C chép chính các file. **Sửa:** dán hay đổi tên không bao giờ thay một file mà chưa hỏi; giữ trên máy và giải phóng dung lượng không còn làm đứng cửa sổ.
+
+### Bản native: Tiện ích và gõ tiếng Việt
+- **So sánh, mới:** so sánh được hai thư mục. **Sửa:** file giữ bảng mã và kiểu xuống dòng, phần chưa lưu nằm trong các bước hoàn tác, bản vá dùng được với `git apply`.
+- **Bảng, mới:** nhân đôi dòng, sao chép kèm tiêu đề. **Sửa:** tắt tiêu đề trả lại dòng đầu, dán không tràn sang cột bên, số dài và ngày sắp đúng, mã có số 0 đầu vẫn là chữ trong SQL.
+- **Xem log, sửa:** nhận ra log đã bị thay, dòng trống hiện lại khi ổ mạng nối lại, xuất log không bao giờ ghi đè file nguồn.
+- **Markdown:** bản xuất kèm ảnh và sơ đồ, không chạy script; lưu sẽ hỏi khi chương trình khác đã sửa file. **Mermaid, mới:** nhiều sơ đồ trong một file.
+- **Ghi chú và đoạn mẫu, mới:** menu hạn, Tab trong danh sách. **Sửa:** Enter không còn xoá khi đang chọn Huỷ.
+- **Sửa ở trang khác:** kết thúc tiến trình có kiểm tra đúng tiến trình đó; chữ đang gõ trong Lịch và Keep không mất khi rời trang; khoảng thời gian, byte hex, hồ sơ màu, phần trăm trong máy tính và tham số SQL cho kết quả đúng.
+- **Gõ tiếng Việt, sửa:** Alt+Z đi tới ứng dụng đã loại trừ, từ gõ tắt có `#`, `;`, gạch chéo ngược hoặc khoảng trắng ở hai đầu không mất khi xuất và nhập.
+
 ## Chưa phát hành: đợt 13
 
 Các thay đổi trong đợt 13 của bản native: mọi công cụ và trang Tiện ích được rà lại về lỗi, mất dữ liệu, cửa sổ hẹp và các tính năng hằng ngày còn thiếu. Số phiên bản chưa được nâng.

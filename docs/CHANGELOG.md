@@ -2,6 +2,40 @@
 
 [Tiếng Việt](CHANGELOG.vi.md)
 
+## Unreleased: pass 14
+
+Changes from pass 14 of the native app: every page was finished, then read again by separate reviewers, and what they found was fixed. The version number has not been raised yet.
+
+**After updating:** backups made before this pass may hold commands run on Linux servers and passwords in JDBC addresses. Delete them and change any password that was in one. Type the password again for a Linux host that was switched from key to password with the password left empty.
+
+### Native app: shell, lock and backup
+- **New:** closing DevSuite asks once, listing running work (terminals, git, SQL, SSH, API, OneDrive copies) and unsaved Compare and Table edits. A Windows shutdown is never held up.
+- **Fixed:** timers ring after a restart, while minimised and while locked (the lock screen does not name them). Work goes on while the window is minimised or another tool is shown. A window is no longer placed where there is no monitor.
+- **Fixed (backup):** a restore keeps this PC's lock settings. The history of commands run on servers and passwords in JDBC addresses are left out.
+
+### Native app: Code, Git and Terminal
+- **Code, new:** **Commit** takes the staged files when there are any. **Fixed:** each line keeps its own line end; replace in files always searches again first; discard, rename and delete wait for a save in progress.
+- **Git, fixed:** continuing after a conflict keeps message lines that begin with `#`; Cancel wins over a held Enter; ours, theirs and Skip ask first; a broken branch no longer empties the history. The merge editor asks about a `=======` left by hand.
+- **Terminal, new:** `Foo.cs(12,5)` and `"x.py", line 12` open at the line, and wrapped links open whole. **Fixed (security):** unusual line breaks in pasted text or in a dropped file's name can no longer run a command.
+
+### Native app: Database, Elasticsearch and API
+- **Database, fixed:** the production guard sees statements hidden by nested comments and `DROP/**/TABLE`, and asks when it is unsure. A run that leaves a transaction open is refused. Closing a tab during a save, import or export asks. The formatter keeps every operator whole.
+- **Elasticsearch, fixed:** history and saved searches that cannot be read are never overwritten; secrets are cut from saved requests in more forms; live tail goes on after a failed round.
+- **API, fixed:** a failed save leaves the collection as it was and the edits in their tabs. Hidden secrets ("••••") are never sent. cURL import understands joined options and `@file` bodies, and snippets include files and forms.
+
+### Native app: Linux and OneDrive
+- **Linux, fixed:** dangerous commands are recognised behind sudo, ssh, docker/kubectl exec, continued lines and quoted options. Output always names its host. A saved key passphrase is no longer sent as a password. Commands that leave a background job report their real result.
+- **OneDrive, new:** drop files from Explorer to copy them in; Ctrl+C copies the files themselves. **Fixed:** a paste or rename never replaces a file nobody was asked about; keeping on the device and freeing up space no longer freeze the window.
+
+### Native app: Toolbox and typing
+- **Compare, new:** two folders can be compared. **Fixed:** files keep their encoding and line ends, unsaved edits stay in the undo steps, and patches apply with `git apply`.
+- **Table, new:** duplicate rows, copy with headers. **Fixed:** turning the header off gives the first row back, a paste never spills into the next column, long numbers and dates sort correctly, and codes with leading zeros stay text in SQL.
+- **Log viewer, fixed:** a replaced log is recognised, blank rows come back after a network drive reconnects, and an export never writes over a source.
+- **Markdown:** exports carry their images and diagrams and run no scripts; saving asks when another program changed the file. **Mermaid, new:** several diagrams in one file.
+- **Notes and snippets, new:** a due date menu, Tab in lists. **Fixed:** Enter no longer deletes when Cancel has the focus.
+- **Fixed elsewhere:** ending a process checks it is still the same one; typed Calendar and Keep text survives leaving the page; durations, hex bytes, colour profiles, calculator percentages and SQL parameters come out right.
+- **Vietnamese typing, fixed:** Alt+Z passes through in left-out apps, and abbreviations with `#`, `;`, backslashes or edge spaces survive export and import.
+
 ## Unreleased: pass 13
 
 Changes from pass 13 of the native app: every tool and Toolbox page was gone through for bugs, data loss, narrow windows and missing everyday features. The version number has not been raised yet.
