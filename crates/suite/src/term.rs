@@ -207,8 +207,15 @@ fn spawn_shell(
     Ok((pair.master, child, reader, writer))
 }
 
-async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
-    let (master, mut child, mut reader, mut writer) = tokio::task::spawn_blocking(move || spawn_shell(q)).await??;
+async fn run(mut socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
+    let (master, mut child, mut reader, mut writer) = match tokio::task::spawn_blocking(move || spawn_shell(q)).await? {
+        Ok(s) => s,
+        Err(e) => {
+            // Say why in the tab: a shell that is not installed used to leave it empty.
+            let _ = socket.send(Message::Binary(format!("\r\n\x1b[31mKhông mở được shell: {e:#}\x1b[0m\r\n").into_bytes().into())).await;
+            return Err(e);
+        }
+    };
     // ConPTY keeps the output pipe open after the shell exits, so the reader never sees EOF and
     // `exit` used to leave a dead, silent tab. Watch the process itself instead.
     let mut killer = child.clone_killer();
@@ -222,12 +229,15 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
+        let mut page_gone = false;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                        break;
+                    // Keep reading (and dropping) after the page has gone: closing the pseudo
+                    // console waits until its last output is read, before Windows 11 24H2.
+                    if !page_gone {
+                        page_gone = out_tx.blocking_send(buf[..n].to_vec()).is_err();
                     }
                 }
             }
@@ -268,26 +278,32 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
                 break;
             }
         };
-        match msg {
-            Message::Binary(b) => {
-                if in_tx.send(b.to_vec()).await.is_err() {
-                    break;
-                }
-            }
+        let input = match msg {
+            Message::Binary(b) => b.to_vec(),
             Message::Text(t) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str()) {
-                    if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
-                        let size = clamp_size(r.first().and_then(|x| x.as_u64()), r.get(1).and_then(|x| x.as_u64()));
-                        let _ = master.resize(size);
-                    } else if let Some(d) = v.get("data").and_then(|d| d.as_str()) {
-                        if in_tx.send(d.as_bytes().to_vec()).await.is_err() {
-                            break;
-                        }
-                    }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(t.as_str()) else { continue };
+                if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
+                    let size = clamp_size(r.first().and_then(|x| x.as_u64()), r.get(1).and_then(|x| x.as_u64()));
+                    let _ = master.resize(size);
+                    continue;
+                }
+                match v.get("data").and_then(|d| d.as_str()) {
+                    Some(d) => d.as_bytes().to_vec(),
+                    None => continue,
                 }
             }
             Message::Close(_) => break,
-            _ => {}
+            _ => continue,
+        };
+        // The queue is full while the shell does not read: its exit must still be noticed here.
+        tokio::select! {
+            r = in_tx.send(input) => if r.is_err() {
+                break;
+            },
+            _ = &mut exit_rx => {
+                exited = true;
+                break;
+            }
         }
     }
     if !exited {
@@ -295,8 +311,9 @@ async fn run(socket: WebSocket, q: TermQ) -> anyhow::Result<()> {
     }
     drop(in_tx);
     // Closing the pseudo console also ends programs the shell started (ConPTY sends them
-    // CTRL_CLOSE_EVENT; a Unix pty hangs them up) and ends the output pipe.
-    drop(master);
+    // CTRL_CLOSE_EVENT; a Unix pty hangs them up) and ends the output pipe. It can block until
+    // those programs are gone, so not on an async worker.
+    std::thread::spawn(move || drop(master));
     if exited {
         // Let the shell's last words and the Close frame reach the page, which then shows that
         // the process ended.
