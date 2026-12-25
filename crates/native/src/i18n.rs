@@ -8387,6 +8387,14 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mở tool trong cửa sổ riêng / đưa về cửa sổ chính", "Open the tool in its own window / bring it back"),
             ("Tìm tiện ích", "Search tools"),
             ("Tiện ích trước / sau", "Previous / next tool"),
+            ("Ngày hoàng đạo ({star})", "Auspicious day ({star})"),
+            ("Ngày hắc đạo ({star})", "Inauspicious day ({star})"),
+            ("Đang sửa: {name}", "Editing: {name}"),
+            ("Thôi sửa", "Stop editing"),
+            ("Sửa tên hoặc ngày", "Edit name or date"),
+            ("Tháng nhuận", "Leap month"),
+            ("Mở ngày này trong Google Calendar (Enter)", "Open this day in Google Calendar (Enter)"),
+            ("Bấm một ngày để xem, bấm lần nữa (hoặc Enter) để mở trong Google Calendar. ←↑→↓ chọn ngày, PgUp/PgDn đổi tháng (Shift: năm), Home về hôm nay.", "Click a day to see it, click it again (or press Enter) to open it in Google Calendar. ←↑→↓ pick a day, PgUp/PgDn change month (Shift: year), Home goes to today."),
         ])
     })
 }
