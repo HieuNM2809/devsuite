@@ -2079,6 +2079,25 @@ pub fn keep_response(r: &Value) -> Value {
     r
 }
 
+/// The request tabs left open, for the next start (native-api-tabs.json). Never read or written in
+/// tests or screenshot mode.
+fn tabs_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+        return None;
+    }
+    Some(devsuite_server::default_data_dir().join("native-api-tabs.json"))
+}
+
+pub fn load_tabs() -> Value {
+    tabs_path().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+}
+
+pub fn save_tabs(text: &str) {
+    if let Some(f) = tabs_path() {
+        let _ = crate::theme::write_atomic(&f, text);
+    }
+}
+
 pub fn push_history(h: &mut Vec<Hist>, e: Hist) {
     h.push(e);
     if h.len() > HIST_MAX {
