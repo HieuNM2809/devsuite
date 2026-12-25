@@ -385,12 +385,31 @@ pub fn render(keys: &[char], o: &Opts) -> String {
 /// tone was put on it while it was being typed, but as a whole it is no syllable ("keep" shows
 /// "kêp", "two" shows "tưo"). None when the word is fine, was shown as typed anyway, or a key was
 /// typed twice to take a mark off (that undo was on purpose: "ass" stays "as").
-pub fn restore_word(keys: &[char], o: &Opts) -> Option<String> {
+#[cfg(test)]
+fn restore_word(keys: &[char], o: &Opts) -> Option<String> {
     build(keys, o).1.then(|| keys.iter().collect())
 }
 
-/// The text for the keys, and whether the word is restored if it ends here.
-fn build(keys: &[char], o: &Opts) -> (String, bool) {
+/// Letters that sound like a syllable but are never written together, so the word is an English one
+/// ("more" is shown "moẻ", "does" "doé", "ghost" "ghót", "gets" "gét"): c, g and ng do not stand
+/// before i, e, ê, y (k, gh, ngh do), gh and ngh stand only there, and "oe" follows few consonants
+/// (hoè, khoẻ, loé, nhoè, toé, xoè…). k before a is fine: Bắc Kạn, Hồng Kông.
+fn misspelt(plain: &str) -> bool {
+    let at = plain.find(|c| "aăâeêioôơuưy".contains(c)).unwrap_or(plain.len());
+    let (ini, rest) = plain.split_at(at);
+    let front = rest.starts_with(['i', 'e', 'ê', 'y']);
+    match ini {
+        "g" if rest.starts_with('i') => false,
+        "c" | "g" | "ng" if front => true,
+        "gh" | "ngh" => !front,
+        "b" | "c" | "d" | "g" | "m" | "n" | "p" | "ph" | "th" | "v" => rest.starts_with("oe"),
+        _ => false,
+    }
+}
+
+/// The text for the keys, whether the word is restored if it ends here, and whether it is written
+/// as no Vietnamese word is (see `misspelt`).
+fn build(keys: &[char], o: &Opts) -> (String, bool, bool) {
     let mut w = Word::default();
     // What to show when the word is not Vietnamese: the keys as typed.
     let mut raw: Vec<char> = vec![];
@@ -450,16 +469,17 @@ fn build(keys: &[char], o: &Opts) -> (String, bool) {
     if !seen {
         // "www" typed blind stays "www".
         if keys.len() >= 3 && keys.iter().all(|k| k.eq_ignore_ascii_case(&'w')) {
-            return (keys.iter().collect(), false);
+            return (keys.iter().collect(), false, false);
         }
         if let Some((i, _)) = cut.filter(|&(_, n)| n == raw.len()) {
             raw.remove(i);
         }
-        return (raw.iter().collect(), false);
+        return (raw.iter().collect(), false, false);
     }
     // Consonants only ("đ" for đồng) are left alone: no word to judge yet.
-    let restore = o.spell && o.restore && changed && !undone && w.has_vowel() && !check(&w.plain(), w.tone, true, true);
-    (w.text(o.modern), restore)
+    let judged = o.spell && o.restore && changed && !undone && w.has_vowel();
+    let plain = w.plain();
+    (w.text(o.modern), judged && !check(&plain, w.tone, true, true), judged && misspelt(&plain))
 }
 
 /// No English word ends in the letter `tone` twice and then `end` ("sst", "rrk", "fft", "xxt"):
@@ -488,8 +508,8 @@ fn late_hat(w: &Word, tone: u8) -> Option<Word> {
     if w.tone != 0 || e + 1 >= w.ls.len() || !(tone == 5 || (tone == 1 && e - s >= 2)) {
         return None;
     }
-    // "pieces", "nieces".
-    if tone == 1 && v == 'e' && w.ls[w.ls.len() - 2].c == 'c' {
+    // "pieces", "nieces" (but "chieces" is chiếc).
+    if tone == 1 && v == 'e' && w.ls[w.ls.len() - 2].c == 'c' && s == 1 && matches!(w.ls[0].c, 'p' | 'n') {
         return None;
     }
     let i = (s..e).rev().find(|&i| w.ls[i].c == v && w.ls[i].m == Mark::None)?;
@@ -762,12 +782,17 @@ impl Typer {
     }
 
     /// The word ends here (Space, punctuation): the edit that puts back the keys as typed when
-    /// what is shown is not a Vietnamese word (see `restore_word`). The caller then resets.
+    /// what is shown is not a Vietnamese word (see `restore_word` and `misspelt`). The caller then
+    /// resets.
     pub fn finish(&self, o: &Opts) -> Option<Edit> {
         if self.frozen || self.edited || self.keys.is_empty() {
             return None;
         }
-        let raw = restore_word(&self.keys, o)?;
+        let (_, restore, odd) = build(&self.keys, o);
+        if !restore && !odd {
+            return None;
+        }
+        let raw: String = self.keys.iter().collect();
         (raw != self.shown).then(|| diff(&self.shown, &raw))
     }
 
@@ -3152,5 +3177,53 @@ mod tests {
         assert_eq!(simulate_kept("test ", &o, &keep, |w| (w == "test").then(|| "x".to_string())), "x ");
         assert_eq!(simulate_kept("test ", &o, &[], |_| None), "tét ");
         assert_eq!(Typer::default().finish_kept(&keep), None);
+    }
+
+    #[test]
+    fn letters_never_written_together_are_an_english_word() {
+        let o = Opts::default();
+        let words = "more core does goes those pose nose boxes gets gee ghost nginx scores";
+        assert_eq!(simulate(&format!("{words} "), &o, |_| None), format!("{words} "));
+        // Real words with the same letters stay, foreign place names too.
+        for (k, want) in [("loes", "loé"), ("khoer", "khoẻ"), ("nhoef", "nhoè"), ("ngoeoj", "ngoẹo"), ("gif", "gì"), ("gieengs", "giếng"), ("ghees", "ghế"), ("nghix", "nghĩ"), ("Kaj", "Kạ"), ("Koong", "Kông"), ("cuar", "của"), ("DDoes", "Đoé")] {
+            assert_eq!(simulate(&format!("{k} "), &o, |_| None), format!("{want} "), "keys {k}");
+        }
+        // Off, or the mark taken off on purpose: as shown.
+        assert_eq!(simulate("more ", &Opts { restore: false, ..o }, |_| None), "moẻ ");
+        assert_eq!(simulate("getss ", &o, |_| None), "gets ");
+    }
+
+    #[test]
+    fn the_tone_key_and_late_marks_anywhere_after_the_vowel() {
+        // Every real syllable, the tone after any letter from its last marked vowel on, the marks
+        // where they belong or at the end of the word.
+        let mut bad = vec![];
+        for syl in SYLLABLES.split_whitespace() {
+            let (plain, t) = tone_of(syl);
+            if t == 0 {
+                continue;
+            }
+            for m in [Method::Telex, Method::Vni] {
+                let tk = keys_for(&toned('a', t).to_string(), m)[1];
+                let ls: Vec<char> = plain.chars().collect();
+                let from = ls.iter().rposition(|&c| "ăâêôơư".contains(c)).or(ls.iter().rposition(|&c| is_vowel(c))).unwrap_or(0);
+                for at in from..ls.len() {
+                    let mut keys = vec![];
+                    for (i, c) in ls.iter().enumerate() {
+                        keys.extend(keys_for(&c.to_string(), m));
+                        if i == at {
+                            keys.push(tk);
+                        }
+                    }
+                    let ks: String = keys.iter().collect();
+                    let got = simulate(&format!("{ks} "), &Opts { method: m, ..Default::default() }, |_| None);
+                    if got.trim_end() != syl {
+                        bad.push(format!("{m:?} {ks} -> {got}(want {syl})"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));
+        all_typed(Opts::default(), &[("chieces", "chiếc"), ("tieces", "tiếc")]);
     }
 }
