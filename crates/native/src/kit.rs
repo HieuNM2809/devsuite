@@ -4,23 +4,23 @@
 
 use crate::icons;
 use crate::theme::Palette;
-use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 
 pub const GREEN: Color32 = Color32::from_rgb(0x5f, 0xb7, 0x60);
 pub const RED: Color32 = Color32::from_rgb(0xe5, 0x53, 0x4b);
 /// Base amber for warnings. Use `warn_text` for text: plain amber is ~2.5:1 on light themes.
 pub const AMBER: Color32 = Color32::from_rgb(0xd2, 0x99, 0x22);
 
-/// Status colours for TEXT (and thin marks) that keep 4.5:1 contrast on the page background in
-/// every theme. Use these instead of fixed greens, ambers and reds, which fail on light or dark.
+/// Status colours for TEXT (and thin marks) that keep 4.5:1 contrast on the page background, the
+/// cards and the toolbars in every theme. Use these instead of fixed greens, ambers and reds, which fail on light or dark.
 pub fn ok_text(p: &Palette) -> Color32 {
-    crate::theme::readable(GREEN, p.bg, p.fg, 4.5)
+    crate::theme::readable_on(GREEN, &[p.bg, p.bg2, p.panel], p.fg, 4.5)
 }
 pub fn warn_text(p: &Palette) -> Color32 {
-    crate::theme::readable(AMBER, p.bg, p.fg, 4.5)
+    crate::theme::readable_on(AMBER, &[p.bg, p.bg2, p.panel], p.fg, 4.5)
 }
 pub fn bad_text(p: &Palette) -> Color32 {
-    crate::theme::readable(RED, p.bg, p.fg, 4.5)
+    crate::theme::readable_on(RED, &[p.bg, p.bg2, p.panel], p.fg, 4.5)
 }
 
 /// Hover and press amounts (0..1) for a widget, eased over ~120 ms / 80 ms, so fills and colours
@@ -120,8 +120,14 @@ fn fx_fill(p: &Palette, h: f32, d: f32) -> Color32 {
 /// keyboard focus in the app looks the same.
 pub fn focus_ring(ui: &egui::Ui, p: &Palette, resp: &egui::Response, rect: egui::Rect, radius: f32) {
     if resp.focused_via().is_some_and(|d| d != egui::FocusDirection::None) {
-        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, ring_color(p)), egui::StrokeKind::Inside);
     }
+}
+
+/// The accent, moved toward the text colour until a ring in it shows (3:1) on every surface and on
+/// a selected row, where the plain accent sank into the selection.
+fn ring_color(p: &Palette) -> Color32 {
+    crate::theme::readable_on(p.accent, &[p.bg, p.bg2, p.bg3, p.panel, p.sel], p.fg, 3.0)
 }
 
 /// `.tb-btn`: icon (18 px) over an 11 px label, hover fills with bg3.
@@ -254,7 +260,7 @@ fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &
     name_button(&resp, label);
     // White on the accent would hide a white ring: the ring sits just outside the button.
     if resp.focused_via().is_some_and(|f| f != egui::FocusDirection::None) {
-        ui.painter().rect_stroke(r.expand(2.0), 9.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(r.expand(2.0), 9.0, Stroke::new(2.0, ring_color(p)), egui::StrokeKind::Outside);
     }
     resp
 }
@@ -464,6 +470,27 @@ fn toast_life(kind: Kind) -> f64 {
     if kind == Kind::Error { 8.0 } else { 4.0 }
 }
 
+/// The most lines of a toast: a long error (a stack trace, a server's HTML page) covered the window.
+/// The notification centre keeps the whole text.
+const TOAST_ROWS: usize = 8;
+/// The most characters laid out for a toast, well past what `TOAST_ROWS` lines hold.
+const TOAST_CHARS: usize = 3000;
+
+/// The part of a message a toast lays out: without blank ends, at most `TOAST_CHARS` characters.
+fn toast_text(text: &str) -> &str {
+    let text = text.trim();
+    text.char_indices().nth(TOAST_CHARS).map_or(text, |(i, _)| &text[..i])
+}
+
+impl Toast {
+    /// `toast_life`, plus a second for every 20 characters past the first 80 (12 s at most): four
+    /// seconds are too short to read three lines.
+    fn life(&self) -> f64 {
+        let long = toast_text(&self.text).chars().count().saturating_sub(80);
+        toast_life(self.kind) + (long as f64 / 20.0).min(12.0)
+    }
+}
+
 const TOAST_MAX_W: f32 = 420.0;
 
 /// The widest a toast may be in a window `screen_w` wide: `TOAST_MAX_W`, less in a narrow window
@@ -471,6 +498,17 @@ const TOAST_MAX_W: f32 = 420.0;
 fn toast_width(screen_w: f32) -> f32 {
     TOAST_MAX_W.min(screen_w - TOAST_MARGIN.x * 2.0).max(120.0)
 }
+
+/// A toast's width besides its text: 15 px, a 16 px icon, an 8 px gap and 13 px at the end.
+const TOAST_CHROME_W: f32 = 52.0;
+/// The space above and under a toast's text.
+const TOAST_PAD_Y: f32 = 10.0;
+
+/// The width a toast's text wraps at in a toast at most `room` wide.
+fn toast_text_w(room: f32) -> f32 {
+    (room - TOAST_CHROME_W).max(40.0)
+}
+
 /// The toasts' bottom-right corner sits this far inside the window's (above the status bar).
 const TOAST_MARGIN: Vec2 = Vec2::new(16.0, 34.0);
 /// A one-line toast and the gap under it, for the estimate before the first draw.
@@ -496,7 +534,7 @@ fn toast_estimate(screen: egui::Rect, n: usize) -> Option<egui::Rect> {
 #[allow(dead_code)] // For calendar.rs, which hides its WebView2 under toasts.
 pub fn toast_area(ctx: &egui::Context) -> Option<egui::Rect> {
     let now = ctx.input(|i| i.time);
-    let n = ctx.data(|d| d.get_temp::<Vec<Toast>>(toasts_id())).map_or(0, |l| l.iter().filter(|t| now - t.born < toast_life(t.kind)).count());
+    let n = ctx.data(|d| d.get_temp::<Vec<Toast>>(toasts_id())).map_or(0, |l| l.iter().filter(|t| now - t.born < t.life()).count());
     if n == 0 {
         return None;
     }
@@ -625,7 +663,8 @@ pub fn skeleton(ui: &mut egui::Ui, p: &Palette, rows: usize) {
         w if w.is_finite() => w.max(0.0),
         _ => 420.0,
     };
-    let base = if p.dark { p.bg3 } else { p.bg2 };
+    // bg3 on light themes too: bg2 bars were 1.1:1 on White, an empty page.
+    let base = p.bg3;
     let hi = mix(base, if p.dark { Color32::WHITE } else { Color32::BLACK }, 0.05);
     let moving = may_animate(ui.ctx());
     let mut all = egui::Rect::NOTHING;
@@ -706,7 +745,7 @@ pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
 pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     let now = ctx.input(|i| i.time);
     let mut list = ctx.data_mut(|d| d.get_temp::<Vec<Toast>>(toasts_id())).unwrap_or_default();
-    list.retain(|t| now - t.born < toast_life(t.kind));
+    list.retain(|t| now - t.born < t.life());
     if list.is_empty() {
         ctx.data_mut(|d| {
             d.remove::<Vec<Toast>>(toasts_id());
@@ -723,31 +762,45 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
         .pivot(egui::Align2::RIGHT_BOTTOM)
         .fixed_pos(screen.right_bottom() - TOAST_MARGIN)
         .show(ctx, |ui| {
-            ui.set_max_width(toast_width(screen.width()));
-            for (i, t) in list.iter().enumerate() {
-                let fade = toast_opacity(now - t.born, toast_life(t.kind));
+            // Right edges in line: toasts of different widths were lined up on the left, so the short
+            // ones hung in the window away from its edge.
+            let room = toast_width(screen.width());
+            let galleys: Vec<_> = list
+                .iter()
+                .map(|t| {
+                    let mut job = egui::text::LayoutJob::simple(toast_text(&t.text).to_string(), egui::FontId::proportional(13.0), p.fg, toast_text_w(room));
+                    job.wrap.max_rows = TOAST_ROWS;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                })
+                .collect();
+            let widest = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max).ceil() + TOAST_CHROME_W;
+            for (i, (t, g)) in list.iter().zip(galleys).enumerate() {
                 let color = kind_color(p, t.kind);
                 // The whole toast fades: with only its frame fading, the text stood on the page behind.
-                ui.set_opacity(fade);
-                let r = egui::Frame::new()
-                    .fill(p.bg3)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(6)
-                    .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.dark { 90 } else { 30 }) })
-                    .inner_margin(egui::Margin { left: 14, right: 12, top: 9, bottom: 9 })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            icons::show(ui, kind_icon(t.kind), 16.0, color);
-                            ui.add(egui::Label::new(RichText::new(&t.text).color(p.fg)).wrap().selectable(false));
-                        });
-                    });
-                let bar = egui::Rect::from_min_size(r.response.rect.min, egui::vec2(4.0, r.response.rect.height()));
-                ui.painter().rect_filled(bar, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, color);
-                let resp = r.response.interact(Sense::click());
+                ui.set_opacity(toast_opacity(now - t.born, t.life()));
+                let h = g.size().y.max(26.0) + TOAST_PAD_Y * 2.0;
+                let (row, _) = ui.allocate_exact_size(egui::vec2(widest, h), Sense::hover());
+                let rect = egui::Rect::from_min_max(egui::pos2(row.right() - g.size().x.ceil() - TOAST_CHROME_W, row.top()), row.max);
+                let resp = ui.interact(rect, ui.scope_id().with(("toast", i)), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &t.text));
+                let shadow = egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.dark { 90 } else { 30 }) };
+                let painter = ui.painter();
+                painter.add(shadow.as_shape(rect, 6));
+                painter.rect_filled(rect, 6.0, p.bg3);
+                // The side bar is the toast's own shape cut to 4 px, so it follows the round corners.
+                let bar = rect.with_max_x(rect.left() + 4.0).intersect(ui.clip_rect());
+                painter.with_clip_rect(bar).rect_filled(rect, 6.0, color);
+                // A click closes it: the hover outline says it is clickable.
+                let edge = if resp.hovered() { mix(p.border, color, 0.6) } else { p.border };
+                painter.rect_stroke(rect, 6.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+                // The icon sits on the first line, in the middle of a one-line toast.
+                let y = rect.center().y - g.size().y / 2.0;
+                let line = g.size().y / g.rows.len().max(1) as f32;
+                let left = rect.left() + 15.0;
+                icons::paint(ui, egui::Rect::from_center_size(egui::pos2(left + 8.0, y + line / 2.0), Vec2::splat(16.0)), kind_icon(t.kind), 16.0, color);
+                painter.galley(egui::pos2(left + 24.0, y), g, p.fg);
                 if resp.hovered() {
                     hovered = Some(i);
-                    // A click closes it: the hover outline says it is clickable.
-                    ui.painter().rect_stroke(resp.rect, 6.0, Stroke::new(1.0, mix(p.border, color, 0.6)), egui::StrokeKind::Inside);
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if resp.clicked() {
@@ -764,7 +817,7 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
     if let Some(i) = hovered {
         let (dt, focused, still) = ctx.input(|i| (i.unstable_dt as f64, i.focused, i.pointer.time_since_last_movement() as f64));
         if holds_toast(true, focused, still) {
-            list[i].born = hold_born(list[i].born, now, dt, toast_life(list[i].kind));
+            list[i].born = hold_born(list[i].born, now, dt, list[i].life());
         }
     }
     if let Some(i) = closed {
@@ -776,7 +829,7 @@ pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
         d.insert_temp(toasts_rect_id(), (shown, covered));
         d.insert_temp(toasts_id(), list.clone());
     });
-    let ages: Vec<(f64, f64)> = list.iter().map(|t| (now - t.born, toast_life(t.kind))).collect();
+    let ages: Vec<(f64, f64)> = list.iter().map(|t| (now - t.born, t.life())).collect();
     if let Some(wait) = toast_wait(&ages) {
         ctx.request_repaint_after(wait);
     }
@@ -843,11 +896,13 @@ pub fn section(ui: &mut egui::Ui, p: &Palette, id: &str, title: &str, count: usi
         }
         icons::paint(ui, r, "plus", 14.0, if b.hovered() { p.fg } else { p.fg3 });
         focus_ring(ui, p, &b, r, 4.0);
+        name_button(&b, tip);
         add = b.on_hover_text(tip).clicked();
         right -= 24.0;
     }
     ui.painter().text(egui::pos2(right, rect.center().y), egui::Align2::RIGHT_CENTER, count_s, cfont, p.fg3);
     focus_ring(ui, p, &resp, rect, 5.0);
+    name_button(&resp, title);
     if resp.clicked() && !add {
         open = !open;
         ui.data_mut(|d| d.insert_persisted(key, open));
@@ -891,6 +946,7 @@ pub fn tree_row(ui: &mut egui::Ui, p: &Palette, icon: &str, text: &str, extra: &
         ui.painter().text(egui::pos2(pos.x + w + TREE_EXTRA_GAP, rect.center().y), egui::Align2::LEFT_CENTER, extra, xfont, extra_c);
     }
     focus_ring(ui, p, &resp, full, 0.0);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), sel, text));
     resp
 }
 
@@ -1529,6 +1585,29 @@ mod tests {
     }
 
     #[test]
+    fn long_toasts_stay_longer_and_are_cut() {
+        assert_eq!(toast_text("  hai dòng\n"), "hai dòng");
+        // Cut by characters, never inside one.
+        assert_eq!(toast_text(&"ệ".repeat(TOAST_CHARS + 5)).chars().count(), TOAST_CHARS);
+        assert_eq!(toast("short", 0.0).life(), toast_life(Kind::Info));
+        assert_eq!(toast(&"x".repeat(80), 0.0).life(), 4.0);
+        assert_eq!(toast(&"x".repeat(120), 0.0).life(), 6.0);
+        assert_eq!(toast(&"x".repeat(100_000), 0.0).life(), 16.0);
+        // The text left once the icon, its gap, the padding and the border are taken off.
+        assert_eq!(toast_text_w(TOAST_MAX_W), 368.0);
+        assert_eq!(toast_text_w(20.0), 40.0);
+    }
+
+    #[test]
+    fn focus_rings_show_on_every_surface() {
+        for p in all_palettes() {
+            for on in [p.bg, p.bg2, p.bg3, p.panel, p.sel] {
+                assert!(crate::theme::contrast(ring_color(&p), on) >= 3.0, "{}", p.id);
+            }
+        }
+    }
+
+    #[test]
     fn hovered_toasts_hold_their_age() {
         let life = 4.0;
         // Age 2 s stays 2 s over a 16 ms frame.
@@ -1859,7 +1938,14 @@ pub fn popup_window(ctx: &egui::Context, p: &Palette, key: impl std::hash::Hash 
         let mut hu = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).id_salt(("popup-head", id)).layout(egui::Layout::left_to_right(egui::Align::Center)));
         icons::show(&mut hu, icon, 15.0, p.accent);
         let room = (hu.available_width() - 70.0).max(40.0);
-        hu.label(RichText::new(elide(&hu, &title, room, 12.5)).size(12.5).family(crate::theme::semibold()).color(p.fg)).on_hover_text(title.as_str());
+        // Measured in the semibold it is drawn in (wider than the regular face), tooltip only when cut.
+        let tfont = egui::FontId::new(12.5, crate::theme::semibold());
+        let shown = elide_with(&title, room, |t| hu.fonts_mut(|f| f.layout_no_wrap(t.to_string(), tfont.clone(), p.fg).size().x));
+        let cut = shown != title;
+        let r = hu.label(RichText::new(shown).font(tfont).color(p.fg));
+        if cut {
+            r.on_hover_text(title.as_str());
+        }
         hu.with_layout(egui::Layout::right_to_left(egui::Align::Center), |hu| {
             hu.spacing_mut().item_spacing.x = 2.0;
             if icon_btn(hu, &p, "external", &crate::i18n::t("Đưa về cửa sổ chính (Ctrl+Alt+P)")).clicked() {
