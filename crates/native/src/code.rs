@@ -311,9 +311,12 @@ struct Changes {
     /// Hash of the texts the rows were made from.
     key: u64,
     starts: Vec<usize>,
-    /// Scroll to this row on the next frame.
+    /// Scroll to this change (index in `starts`) on the next frame.
     jump: Option<usize>,
     cur: usize,
+    /// The longest line in chars, and how far the text is scrolled sideways.
+    wide: usize,
+    x: f32,
 }
 
 struct Doc {
@@ -450,6 +453,13 @@ struct ScmItem {
     y: char,
     rel: String,
     full: PathBuf,
+}
+
+impl ScmItem {
+    /// The one letter shown for the two git gives (index, work tree).
+    fn letter(&self) -> char {
+        if self.x == '?' { 'U' } else if self.y != ' ' { self.y } else { self.x }
+    }
 }
 
 enum Job {
@@ -813,6 +823,16 @@ pub struct Code {
     next_id: u64,
     pane: Pane,
     side: bool,
+    /// The pane is too narrow for the sidebar beside the editor (measured every frame): it opens
+    /// over the editor instead, while `side_over`.
+    narrow: bool,
+    side_over: bool,
+    /// The Explorer's tree has the keyboard (after a click in it, or Ctrl+Shift+E).
+    tree_keys: bool,
+    /// Scroll the tree to the selected row on the next frame.
+    tree_show: bool,
+    /// Where the tree was scrolled to last frame, and its height.
+    tree_view: (f32, f32),
     panel: bool,
     term: Option<Terminal>,
     font: f32,
@@ -833,6 +853,8 @@ pub struct Code {
     demo_multi: Option<String>,
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO: commands to run once the first file is loaded.
     demo_late: Vec<Cmd>,
+    /// Test switch DEVSUITE_NATIVE_CODE_DEMO=diff: opens the first changed file's diff.
+    demo_diff: bool,
     auto_save: AutoSave,
     /// Take trailing spaces and tabs off the lines when saving.
     trim_ws: bool,
@@ -868,6 +890,10 @@ pub struct Code {
     // source control
     scm_top: Option<PathBuf>,
     scm_items: Vec<ScmItem>,
+    /// Explorer colours: lower-case path → git status letter ('•': a folder with changes).
+    git_marks: HashMap<String, char>,
+    /// The status was asked for again while it was being read: read it once more.
+    scm_again: bool,
     scm_msg: String,
     scm_state: String,
     /// A commit job is running: the button waits for it.
@@ -1279,6 +1305,79 @@ fn file_icon(ui: &egui::Ui, c: egui::Pos2, name: &str, badge: Option<(&str, Colo
     }
 }
 
+/// Below this width the sidebar has no place beside the editor.
+const NARROW: f32 = 520.0;
+/// Row height of the sidebar's lists.
+const ROW_H: f32 = 25.0;
+
+/// The colour of a git status letter ('•': a folder with changes in it).
+fn status_color(p: &Palette, st: char) -> Color32 {
+    match st {
+        'M' | '•' => crate::kit::warn_text(p),
+        'A' | 'U' => crate::kit::ok_text(p),
+        'D' => crate::kit::bad_text(p),
+        'R' => Color32::from_rgb(0xa3, 0x71, 0xf7),
+        _ => p.fg2,
+    }
+}
+
+/// How `git_marks` spells a path: git's case and slashes may differ from the Explorer's on Windows.
+fn mark_key(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
+/// Every changed file's status letter, and '•' on the folders above it (inside the repository).
+fn git_marks(top: &Path, items: &[ScmItem]) -> HashMap<String, char> {
+    let mut m = HashMap::new();
+    for it in items {
+        m.insert(mark_key(&it.full), it.letter());
+        for dir in it.full.ancestors().skip(1).take_while(|d| *d != top && d.starts_with(top)) {
+            // Marked: so are the ones above it.
+            if m.insert(mark_key(dir), '•').is_some() {
+                break;
+            }
+        }
+    }
+    m
+}
+
+const TREE_KEYS: [Key; 7] = [Key::ArrowDown, Key::ArrowUp, Key::ArrowRight, Key::ArrowLeft, Key::Home, Key::End, Key::Enter];
+
+#[derive(Debug, PartialEq)]
+enum TreeMove {
+    Select(usize),
+    /// Open or close the folder.
+    Toggle(usize),
+    /// Open the file.
+    Open(usize),
+    None,
+}
+
+/// What a key does in the Explorer's tree of `n` visible rows, `row(i)` = (depth, folder, open).
+fn tree_step(n: usize, row: impl Fn(usize) -> Option<(usize, bool, bool)>, cur: Option<usize>, key: Key) -> TreeMove {
+    if n == 0 {
+        return TreeMove::None;
+    }
+    let Some(i) = cur.filter(|i| *i < n) else {
+        return TreeMove::Select(if key == Key::End { n - 1 } else { 0 });
+    };
+    let Some((depth, dir, open)) = row(i) else { return TreeMove::None };
+    match key {
+        Key::ArrowDown => TreeMove::Select((i + 1).min(n - 1)),
+        Key::ArrowUp => TreeMove::Select(i.saturating_sub(1)),
+        Key::Home => TreeMove::Select(0),
+        Key::End => TreeMove::Select(n - 1),
+        Key::ArrowRight if dir && !open => TreeMove::Toggle(i),
+        // Into the open folder (an empty one has nothing to go to).
+        Key::ArrowRight if dir => if row(i + 1).is_some_and(|r| r.0 > depth) { TreeMove::Select(i + 1) } else { TreeMove::None },
+        Key::ArrowLeft if open => TreeMove::Toggle(i),
+        Key::ArrowLeft => (0..i).rev().find(|k| row(*k).is_some_and(|r| r.0 < depth)).map_or(TreeMove::None, TreeMove::Select),
+        Key::Enter if dir => TreeMove::Toggle(i),
+        Key::Enter => TreeMove::Open(i),
+        _ => TreeMove::None,
+    }
+}
+
 /// A file name and its folder on one row `room` wide: the name first, the folder in what is left
 /// (6 px after the name), both cut with an ellipsis.
 fn name_and_dir(ui: &egui::Ui, name: &str, dir: &str, room: f32, name_size: f32, dir_size: f32) -> (String, String) {
@@ -1363,6 +1462,14 @@ fn find_bar_sizes(area: f32) -> (f32, f32, f32, bool) {
     (w, left.clamp(60.0, 180.0), info, compact)
 }
 
+/// Room above the first line for the find bar over it, or the bar would hide the first lines (and
+/// the match found there). `gap`: between the bar's rows.
+fn find_bar_room(compact: bool, replace: bool, gap: f32) -> f32 {
+    let rows = 1.0 + if compact { 1.0 } else { 0.0 } + if replace { if compact { 2.0 } else { 1.0 } } else { 0.0 };
+    // 4 above the bar, 14 for its margins and border, 30 a row.
+    4.0 + 14.0 + rows * 30.0 + (rows - 1.0) * gap
+}
+
 /// One breadcrumb above the editor.
 #[derive(Clone)]
 enum Crumb {
@@ -1431,7 +1538,8 @@ fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: 
         let color = if hover || last { p.fg } else { p.fg3 };
         let mut tx = x + 4.0;
         match c {
-            Crumb::File(name) => file_icon(ui, egui::pos2(x + 11.0, cy), name, None),
+            // A diff tab: the icon of its file.
+            Crumb::File(name) => file_icon(ui, egui::pos2(x + 11.0, cy), name.trim_end_matches(" (HEAD ↔ Working)"), None),
             Crumb::Sym(_, _, kind) => {
                 let (b, col) = kind.badge();
                 let g = ui.painter().layout_no_wrap(b.to_string(), egui::FontId::monospace(10.0), col);
@@ -1780,6 +1888,11 @@ impl Code {
             next_id: 1,
             pane: s.pane,
             side: s.side.unwrap_or(true),
+            narrow: false,
+            side_over: false,
+            tree_keys: false,
+            tree_show: false,
+            tree_view: (0.0, 0.0),
             panel: false,
             term: None,
             font: s.font.unwrap_or(14.0).clamp(8.0, 32.0),
@@ -1793,6 +1906,7 @@ impl Code {
             drag_tab: None,
             demo_multi: None,
             demo_late: vec![],
+            demo_diff: false,
             auto_save: s.auto_save,
             trim_ws: s.trim_ws,
             final_nl: s.final_nl,
@@ -1816,6 +1930,8 @@ impl Code {
             s_seq: 0,
             scm_top: None,
             scm_items: vec![],
+            git_marks: HashMap::new(),
+            scm_again: false,
             scm_msg: String::new(),
             scm_state: String::new(),
             committing: false,
@@ -1843,7 +1959,7 @@ impl Code {
                 c.open_file(ctx, &p, false, None);
             }
             // DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term,outline,
-            // wrap,minimap,changes,split,zen — screenshots only.
+            // wrap,minimap,changes,split,zen,side,diff — screenshots only.
             for part in std::env::var("DEVSUITE_NATIVE_CODE_DEMO").unwrap_or_default().split(',') {
                 let (k, v) = part.split_once('=').unwrap_or((part, ""));
                 match k {
@@ -1862,6 +1978,8 @@ impl Code {
                     "term" => c.panel = true,
                     "multi" => c.demo_multi = Some(v.into()),
                     "outline" => c.pane = Pane::Outline,
+                    "side" => c.side_over = true,
+                    "diff" => c.demo_diff = true,
                     "wrap" => c.wrap = true,
                     "minimap" => c.minimap = true,
                     "changes" => c.demo_late.push(Cmd::OpenChanges),
@@ -2000,10 +2118,9 @@ impl Code {
         self.scm_items.clear();
         self.scm_top = None;
         self.branch.clear();
+        self.drop_scm_jobs();
         self.refresh_branch(ctx);
-        if self.pane == Pane::Scm {
-            self.refresh_scm(ctx);
-        }
+        self.refresh_scm(ctx);
         if !restore {
             self.persist();
         }
@@ -2015,6 +2132,7 @@ impl Code {
         self.expanded.clear();
         self.branch.clear();
         self.scm_items.clear();
+        self.drop_scm_jobs();
         // Ctrl+Enter in the message box must not commit in the folder just closed.
         self.scm_top = None;
         self.scm_state = crate::i18n::t("Chưa mở thư mục.").into();
@@ -2067,7 +2185,8 @@ impl Code {
 
     fn new_untitled(&mut self, name: Option<String>, text: String) {
         let id = self.new_id();
-        let n = self.docs.iter().filter(|d| d.path.is_none() && d.name.starts_with("Untitled-")).count() + 1;
+        // The first number free: counting the tabs gave a second "Untitled-2" once "-1" was closed.
+        let n = (1..).find(|n| !self.docs.iter().any(|d| d.path.is_none() && d.name == format!("Untitled-{n}"))).unwrap_or(1);
         let mut d = Doc::new(id, None, name.unwrap_or_else(|| format!("Untitled-{n}")));
         d.body = Body::Text;
         d.dirty = !text.is_empty();
@@ -2080,6 +2199,8 @@ impl Code {
     /// Opens `path` in a tab (or shows its tab). `preview`: replaces the current preview tab.
     /// `sel`: (line, col, len) to select once loaded.
     fn open_file(&mut self, ctx: &egui::Context, path: &Path, preview: bool, sel: Option<(usize, usize, usize)>) {
+        self.side_over = false;
+        let mut focus = false;
         if let Some(d) = self.docs.iter_mut().find(|d| d.path.as_deref().is_some_and(|p| same_path(p, path)) && !matches!(d.body, Body::Diff(_))) {
             if !preview {
                 d.preview = false;
@@ -2089,11 +2210,8 @@ impl Code {
                     let a = char_at_line(&d.text, l, c);
                     d.reveal = Some((a, a + n, true));
                 }
-            } else if !preview {
-                let a = d.last_cursor.map(|c| c.0).unwrap_or(0);
-                if d.is_text() {
-                    d.reveal = Some((a, a, true));
-                }
+            } else {
+                focus = !preview;
             }
             // Shown in its own window: that window comes to the front.
             if d.popped {
@@ -2102,7 +2220,13 @@ impl Code {
                 ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Focus);
                 return;
             }
-            self.active = Some(d.id);
+            let id = d.id;
+            self.active = Some(id);
+            if focus {
+                // Not in this group yet: it joins it.
+                self.normalize_groups();
+                self.focus_editor(ctx, id);
+            }
             self.persist();
             return;
         }
@@ -2424,16 +2548,20 @@ impl Code {
             d = x.parent();
         }
         self.sel = Some(p.to_path_buf());
+        self.tree_show = true;
         self.pane = Pane::Explorer;
         self.side = true;
+        self.side_over = self.narrow;
     }
 
     fn open_diff(&mut self, ctx: &egui::Context, it_idx: usize) {
         let Some(top) = self.scm_top.clone() else { return };
         let Some(it) = self.scm_items.get(it_idx) else { return };
-        let (x, rel, full) = (it.x, it.rel.clone(), it.full.clone());
+        let (x, y, rel, full) = (it.x, it.y, it.rel.clone(), it.full.clone());
         let title = format!("{} (HEAD ↔ Working)", file_name(Path::new(&rel)));
-        let id = match self.docs.iter().find(|d| d.name == title && matches!(d.body, Body::Diff(_))) {
+        self.side_over = false;
+        // By path: two files of one name (mod.rs, index.ts) have the same title.
+        let id = match self.docs.iter().find(|d| matches!(d.body, Body::Diff(_)) && d.path.as_deref().is_some_and(|x| same_path(x, &full))) {
             Some(d) => d.id,
             None => {
                 let id = self.new_id();
@@ -2443,7 +2571,8 @@ impl Code {
                 id
             }
         };
-        let args: Vec<String> = if x == '?' {
+        // An added file is not in HEAD; before the first commit there is no HEAD to compare with at all.
+        let args: Vec<String> = if x == '?' || (x == 'A' && y != 'D') {
             vec!["diff".into(), "--no-color".into(), "--no-index".into(), "--".into(), if cfg!(windows) { "NUL".into() } else { "/dev/null".into() }, rel.clone()]
         } else {
             vec!["diff".into(), "--no-color".into(), "HEAD".into(), "--".into(), rel]
@@ -2486,13 +2615,27 @@ impl Code {
         self.jobs.push((Job::Replace, backend::post(ctx, "/fs/replace", body)));
     }
 
+    /// Answers about the folder open before must not fill the lists of the new one.
+    fn drop_scm_jobs(&mut self) {
+        self.jobs.retain(|(j, _)| !matches!(j, Job::Top | Job::Status));
+        self.scm_again = false;
+        self.git_marks.clear();
+        self.scm_state.clear();
+    }
+
+    /// Reads git's status: the Changes pane, its count and the Explorer's colours.
     fn refresh_scm(&mut self, ctx: &egui::Context) {
         let Some(r) = &self.root else {
             self.scm_state = crate::i18n::t("Chưa mở thư mục.").into();
             return;
         };
-        // A list already shown stays still while it is read again.
-        if self.scm_items.is_empty() {
+        // One at a time: a save every second must not pile them up on a slow repository.
+        if self.jobs.iter().any(|(j, _)| matches!(j, Job::Top | Job::Status)) {
+            self.scm_again = true;
+            return;
+        }
+        // What is shown (a list, "no changes") stays still while it is read again.
+        if self.scm_items.is_empty() && self.scm_state.is_empty() {
             self.scm_state = crate::i18n::t("Đang tải…").into();
         }
         self.jobs.push((Job::Top, backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["rev-parse", "--show-toplevel"] }))));
@@ -2587,9 +2730,7 @@ impl Code {
             self.sel = None;
         }
         self.refresh_tree();
-        if self.pane == Pane::Scm {
-            self.refresh_scm(ctx);
-        }
+        self.refresh_scm(ctx);
         self.persist();
     }
 
@@ -2700,9 +2841,7 @@ impl Code {
                             }
                             self.jobs.push((Job::Gutter { id }, backend::post(ctx, "/git/gutter", json!({ "path": p }))));
                         }
-                        if self.pane == Pane::Scm {
-                            self.refresh_scm(ctx);
-                        }
+                        self.refresh_scm(ctx);
                         if close_now {
                             self.close(id, true);
                         }
@@ -2815,7 +2954,7 @@ impl Code {
                         })
                         .unwrap_or_default();
                     let total = v["total"].as_u64().unwrap_or(0);
-                    self.s_info = crate::i18n::tf(format!("{total} kết quả trong {} file{}", self.s_results.len(), if total >= 5000 { crate::i18n::t(" (đã giới hạn)") } else { "" }));
+                    self.s_info = if self.s_results.is_empty() { crate::i18n::t("Không có kết quả").to_string() } else { crate::i18n::tf(format!("{total} kết quả trong {} file{}", self.s_results.len(), if total >= 5000 { crate::i18n::t(" (đã giới hạn)") } else { "" })) };
                 }
                 Err(e) => self.s_info = e,
             },
@@ -2827,9 +2966,7 @@ impl Code {
                     self.toast(msg, errs == 0);
                     self.check_disk(ctx, true);
                     self.run_search(ctx);
-                    if self.pane == Pane::Scm {
-                        self.refresh_scm(ctx);
-                    }
+                    self.refresh_scm(ctx);
                 }
                 Err(e) => self.toast(e, false),
             },
@@ -2842,7 +2979,11 @@ impl Code {
                 _ => {
                     self.scm_top = None;
                     self.scm_items.clear();
+                    self.git_marks.clear();
                     self.scm_state = "not-repo".into();
+                    if std::mem::take(&mut self.scm_again) {
+                        self.refresh_scm(ctx);
+                    }
                 }
             },
             Job::Status => {
@@ -2853,6 +2994,7 @@ impl Code {
                 if let Err(e) = &r {
                     // Not left on "Loading…".
                     self.scm_items.clear();
+                    self.git_marks.clear();
                     self.scm_state = crate::i18n::tf(format!("Không đọc được trạng thái git: {e}"));
                 }
                 if let (Ok(v), Some(top)) = (r, self.scm_top.clone()) {
@@ -2874,20 +3016,28 @@ impl Code {
                         i += 1;
                     }
                     self.scm_state = if items.is_empty() { crate::i18n::t("Không có thay đổi.").into() } else { String::new() };
+                    self.git_marks = git_marks(&top, &items);
                     self.scm_items = items;
+                    if !self.scm_items.is_empty() && std::mem::take(&mut self.demo_diff) {
+                        self.open_diff(ctx, 0);
+                    }
+                }
+                if std::mem::take(&mut self.scm_again) {
+                    self.refresh_scm(ctx);
                 }
             }
             Job::Diff { id } => {
                 let lines = match r {
                     Ok(v) => {
                         let out = v["stdout"].as_str().unwrap_or("");
-                        if out.is_empty() {
+                        let err = v["stderr"].as_str().unwrap_or("").trim();
+                        // git's 0 and 1 (--no-index) are answers; anything else failed.
+                        if v["code"].as_i64().is_some_and(|c| c != 0 && c != 1) && !err.is_empty() {
+                            err.lines().map(|l| (b'\\', l.to_string())).collect()
+                        } else if out.is_empty() {
                             vec![(b' ', crate::i18n::t("Không có khác biệt.").to_string())]
                         } else {
-                            out.lines()
-                                .filter(|l| !(l.starts_with("diff --git") || l.starts_with("index ") || l.starts_with("--- ") || l.starts_with("+++ ") || l.starts_with("new file mode")))
-                                .map(|l| (l.bytes().next().unwrap_or(b' '), l.to_string()))
-                                .collect()
+                            diff_body(out)
                         }
                     }
                     Err(e) => vec![(b'-', e)],
@@ -2979,8 +3129,13 @@ impl Code {
                 };
             }
             Job::Files => {
-                if let Ok(v) = r {
-                    self.files = Some(v["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default());
+                match r {
+                    Ok(v) => self.files = Some(v["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()),
+                    Err(e) => {
+                        // Not left on "indexing".
+                        self.files = Some(vec![]);
+                        self.toast(e, false);
+                    }
                 }
             }
             Job::Init => {
@@ -3128,12 +3283,9 @@ impl Code {
                 let dir = self.root.clone().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
                 self.term.get_or_insert_with(|| Terminal::embedded(dir.clone())).open_in(ctx, &dir);
             }
-            Cmd::ToggleSide => {
-                self.side = !self.side;
-                self.persist();
-            }
+            Cmd::ToggleSide => self.toggle_side(),
             Cmd::Explorer => self.show_pane(ctx, Pane::Explorer),
-            Cmd::Search => self.show_pane(ctx, Pane::Search),
+            Cmd::Search => self.search_selection(ctx),
             Cmd::Scm => self.show_pane(ctx, Pane::Scm),
             Cmd::Wrap => {
                 self.wrap = !self.wrap;
@@ -3208,9 +3360,7 @@ impl Code {
                     ctx.memory_mut(|m| m.request_focus(ed));
                 }
             }
-            Cmd::ReplaceInFolder => {
-                self.show_pane(ctx, Pane::Search);
-            }
+            Cmd::ReplaceInFolder => self.search_selection(ctx),
             Cmd::OpenInGit => {
                 if let Some(r) = &self.root {
                     actions.push(Action::OpenInGit(r.clone()));
@@ -3249,9 +3399,8 @@ impl Code {
                 self.persist();
             }
             Cmd::OutlinePane => {
-                if self.side && self.pane == Pane::Outline {
-                    self.side = false;
-                    self.persist();
+                if self.side_shown() && self.pane == Pane::Outline {
+                    self.toggle_side();
                 } else {
                     self.show_pane(ctx, Pane::Outline);
                 }
@@ -3409,7 +3558,7 @@ impl Code {
         let id = self.new_id();
         let mut d = Doc::new(id, None, format!("{} (HEAD ↔ Working)", file_name(&path)));
         d.lang = Lang::from_path(&path);
-        d.body = Body::Changes(Box::new(Changes { src: src_id, head: None, error: None, rows: vec![], key: 0, starts: vec![], jump: None, cur: 0 }));
+        d.body = Body::Changes(Box::new(Changes { src: src_id, head: None, error: None, rows: vec![], key: 0, starts: vec![], jump: None, cur: 0, wide: 0, x: 0.0 }));
         let at = self.docs.iter().position(|x| x.id == src_id).map(|i| i + 1).unwrap_or(self.docs.len());
         self.docs.insert(at, d);
         self.active = Some(id);
@@ -3443,9 +3592,69 @@ impl Code {
         self.active = Some(id);
     }
 
+    /// Ctrl+Shift+F / Ctrl+Shift+H: the search pane, for the text selected in the editor (one line).
+    fn search_selection(&mut self, ctx: &egui::Context) {
+        let seed = self.active_doc().filter(|d| d.is_text()).and_then(|d| {
+            let (a, b) = d.last_cursor.map(|(a, b)| (a.min(b), a.max(b)))?;
+            let s: String = d.text.chars().skip(a).take((b - a).min(201)).collect();
+            (!s.trim().is_empty() && b - a <= 200 && !s.contains('\n')).then_some(s)
+        });
+        self.show_pane(ctx, Pane::Search);
+        if let Some(s) = seed.filter(|s| *s != self.sq) {
+            // Taken as it is written, not as a pattern.
+            self.s_re = false;
+            self.sq = s;
+            if self.root.is_some() {
+                self.run_search(ctx);
+            }
+        }
+    }
+
+    /// Whether the sidebar is on screen: beside the editor, or over it in a narrow pane.
+    fn side_shown(&self) -> bool {
+        if self.narrow && !self.docs.iter().all(|d| d.popped) { self.side_over } else { self.side }
+    }
+
+    /// Ctrl+B and the status bar's button.
+    fn toggle_side(&mut self) {
+        if self.narrow && !self.docs.iter().all(|d| d.popped) {
+            self.side_over = !self.side_over;
+        } else {
+            self.side = !self.side;
+            self.persist();
+        }
+    }
+
+    /// Gives the keyboard to a tab's editor where it was left: its scroll position stays (a
+    /// reveal would bring the caret back into view on every change of tabs).
+    fn focus_editor(&mut self, ctx: &egui::Context, id: u64) {
+        let ed = ed_key(id, self.fg);
+        let Some(d) = self.doc_mut(id).filter(|d| d.is_text()) else { return };
+        if cursor_of(ctx, ed).is_some() {
+            ctx.memory_mut(|m| m.request_focus(ed));
+        } else if d.reveal.is_none() {
+            let c = d.last_cursor.map(|c| c.0).unwrap_or(0);
+            d.reveal = Some((c, c, true));
+        }
+    }
+
     fn show_pane(&mut self, ctx: &egui::Context, pane: Pane) {
         self.side = true;
+        self.side_over = self.narrow;
         self.pane = pane;
+        if pane == Pane::Explorer {
+            // The arrow keys go to the tree, starting at the file being edited.
+            if self.sel.is_none() {
+                self.sel = self.active_doc().and_then(|d| d.path.clone());
+            }
+            self.tree_keys = true;
+            self.tree_show = true;
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         if pane == Pane::Search {
             self.s_focus = true;
         }
@@ -3463,6 +3672,12 @@ impl Code {
         let mut quick_open = false;
         let mut cycle = 0;
         // Esc leaves zen mode when nothing else wants it (find bar, pickers, extra cursors).
+        if self.narrow && self.side_over && self.quick.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.side_over = false;
+            if let Some(a) = self.active {
+                self.focus_editor(ctx, a);
+            }
+        }
         let zen_esc = self.zen && self.find.is_none() && self.quick.is_none() && !self.active_doc().is_some_and(|d| !d.extra.is_empty());
         let focused = ctx.memory(|m| m.focused());
         let nav_keys = self.quick.is_none() && (focused.is_none() || self.active.is_some_and(|a| focused == Some(ed_key(a, self.fg))));
@@ -3579,6 +3794,10 @@ impl Code {
         }
         if cycle != 0 {
             self.cycle(cycle);
+            // Typing goes on in the tab shown (its editor had not the keyboard after Ctrl+Tab).
+            if let Some(a) = self.active {
+                self.focus_editor(ctx, a);
+            }
         }
         for c in cmds {
             match c {
@@ -3589,13 +3808,11 @@ impl Code {
     }
 
     fn quick_open(&mut self, ctx: &egui::Context) {
-        let Some(root) = &self.root else {
+        if self.root.is_none() {
             self.pick(ctx, false);
             return;
-        };
-        if self.files.is_none() {
-            self.jobs.push((Job::Files, backend::get(ctx, &format!("/fs/files?root={}", enc(&root.to_string_lossy())))));
         }
+        // The list of files is asked for by `quick_ui`.
         self.quick = Some(Quick { mode: QMode::Files, q: String::new(), sel: 0, focus: true });
     }
 
@@ -3631,8 +3848,14 @@ impl Code {
             egui::Panel::bottom("code-status").exact_size(ui.spacing().interact_size.y + 6.0).frame(egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 0))).show(ui, |ui| self.status_ui(ui, p, &ctx, actions));
         }
         // Beside the start page in a narrow pane (split view) an empty sidebar only takes its room.
-        let idle = self.root.is_none() && self.docs.iter().all(|d| d.popped) && ui.available_width() < 520.0;
-        if self.side && !self.zen && !idle {
+        self.narrow = ui.available_width() < NARROW;
+        if !self.narrow {
+            self.side_over = false;
+        }
+        let empty = self.docs.iter().all(|d| d.popped);
+        // A narrow pane with a folder and no tab: the folder takes the whole of it.
+        let whole = self.narrow && self.side && !self.zen && empty && self.root.is_some();
+        if self.side && !self.zen && !self.narrow {
             // The editor keeps 320 px, whatever the sidebar was dragged to in a bigger window.
             let max = (ui.available_width() - 320.0).clamp(190.0, 700.0);
             egui::Panel::left("code-side").resizable(true).default_size(300.0_f32.min(max)).size_range(190.0..=max).frame(egui::Frame::new().fill(p.panel)).show(ui, |ui| self.side_ui(ui, p, &ctx, actions));
@@ -3663,8 +3886,11 @@ impl Code {
                 }
             });
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
-            if self.zen {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(if whole { p.panel } else { p.bg })).show(ui, |ui| {
+            let pane = ui.available_rect_before_wrap();
+            if whole {
+                self.side_ui(ui, p, &ctx, actions);
+            } else if self.zen {
                 // Text in a centred column, with a way out in the corner.
                 let full = ui.available_rect_before_wrap();
                 let w = zen_width(full.width(), self.font);
@@ -3676,6 +3902,9 @@ impl Code {
                 }
             } else {
                 self.center_ui(ui, p, &ctx, actions);
+                if self.narrow && self.side_over && !empty {
+                    self.side_over_ui(p, &ctx, actions, pane);
+                }
             }
         });
         // Go Back: where the caret of the main editor is now (a jump records where it was).
@@ -3689,6 +3918,28 @@ impl Code {
             self.modal_ui(&ctx, p);
         }
         self.toast_ui(&ctx, p);
+    }
+
+    /// The sidebar over the editor of a narrow pane. A click beside it, Esc or Ctrl+B closes it,
+    /// and so does opening something from it.
+    fn side_over_ui(&mut self, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>, pane: egui::Rect) {
+        let side = egui::Rect::from_min_size(pane.min, egui::vec2((pane.width() - 48.0).clamp(150.0, 300.0), pane.height()));
+        let rest = egui::Rect::from_min_max(egui::pos2(side.right(), pane.top()), pane.max);
+        // Under the menus and dialogs (Foreground).
+        egui::Area::new(egui::Id::NULL.with("code-side-over")).order(egui::Order::Middle).fixed_pos(pane.min).constrain(false).fade_in(false).show(ctx, |ui| {
+            ui.set_clip_rect(pane);
+            ui.allocate_rect(pane, egui::Sense::hover());
+            ui.painter().rect_filled(rest, 0.0, Color32::from_black_alpha(if p.dark { 120 } else { 60 }));
+            if ui.interact(rest, ui.make_persistent_id("code-side-rest"), egui::Sense::click()).clicked() {
+                self.side_over = false;
+            }
+            ui.painter().rect_filled(side, 0.0, p.panel);
+            ui.painter().vline(side.right() - 0.5, side.y_range(), egui::Stroke::new(1.0, p.border));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(side).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                ui.set_clip_rect(side);
+                self.side_ui(ui, p, ctx, actions);
+            });
+        });
     }
 
     /// The tool's toast, in the bottom right corner of the window `ctx` is drawing.
@@ -3726,9 +3977,7 @@ impl Code {
                 self.refresh_tree();
                 self.check_disk(ctx, false);
                 self.refresh_branch(ctx);
-                if self.pane == Pane::Scm {
-                    self.refresh_scm(ctx);
-                }
+                self.refresh_scm(ctx);
             }
         }
         if self.last_poll.elapsed() > Duration::from_secs(3) {
@@ -3828,6 +4077,7 @@ impl Code {
         let shown = outline_filter(&syms, &q);
         let mut jump: Option<usize> = None;
         egui::ScrollArea::vertical().id_salt("code-outline").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             if shown.is_empty() {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -3837,7 +4087,10 @@ impl Code {
             }
             for &i in &shown {
                 let s = &syms[i];
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
                 let is_cur = cur == Some(s.line);
                 if is_cur {
                     ui.painter().rect_filled(rect, 0.0, p.accent.gamma_multiply(0.16));
@@ -3860,6 +4113,7 @@ impl Code {
             }
         });
         if let Some(l) = jump {
+            self.side_over = false;
             if let Some(d) = self.doc_mut(id) {
                 let lt = d.text.split('\n').nth(l.saturating_sub(1)).unwrap_or("");
                 let col = lt.chars().take_while(|c| c.is_whitespace()).count() + 1;
@@ -3954,16 +4208,67 @@ impl Code {
         walk(self, &root, 0, &mut rows);
         let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.clone()).collect();
         let active_path = self.active_doc().and_then(|d| d.path.clone());
-        let row_h = 22.0;
+        let row_h = ROW_H;
+        // The arrow keys walk the tree while it has the keyboard: until a click elsewhere, or
+        // until something else takes the focus.
+        if self.tree_keys && (ctx.memory(|m| m.focused().is_some()) || ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !ui.max_rect().contains(q)))) {
+            self.tree_keys = false;
+        }
+        if self.tree_keys && self.modal.is_none() && self.quick.is_none() {
+            let key = ctx.input_mut(|i| TREE_KEYS.into_iter().find(|k| take_key(i, Modifiers::NONE, *k)));
+            let cur = self.sel.as_ref().and_then(|s| rows.iter().position(|(e, _)| e.path == *s));
+            let shape = |i: usize| rows.get(i).map(|(e, d)| (*d, e.dir, e.dir && self.expanded.contains(&e.path)));
+            match key.map(|k| tree_step(rows.len(), shape, cur, k)) {
+                Some(TreeMove::Select(i)) => {
+                    self.sel = Some(rows[i].0.path.clone());
+                    self.tree_show = true;
+                }
+                Some(TreeMove::Toggle(i)) => {
+                    let path = rows[i].0.path.clone();
+                    if !self.expanded.remove(&path) {
+                        self.expanded.insert(path);
+                    }
+                    self.persist();
+                    // The rows below are of the tree as it was.
+                    ctx.request_repaint();
+                }
+                Some(TreeMove::Open(i)) => {
+                    let path = rows[i].0.path.clone();
+                    self.tree_keys = false;
+                    self.open_file(ctx, &path, false, None);
+                }
+                Some(TreeMove::None) | None => {}
+            }
+        }
+        let mut tree = egui::ScrollArea::vertical().id_salt("code-tree").auto_shrink(false);
+        if self.tree_view.1 <= 0.0 {
+            // Its height is known after the first frame.
+            if self.tree_show {
+                ctx.request_repaint();
+            }
+        } else if std::mem::take(&mut self.tree_show) {
+            if let Some(i) = self.sel.as_ref().and_then(|s| rows.iter().position(|(e, _)| same_path(&e.path, s))) {
+                let (off, h) = self.tree_view;
+                let y = i as f32 * row_h;
+                if y < off || y + row_h > off + h {
+                    tree = tree.vertical_scroll_offset((y - (h - row_h).max(0.0) / 2.0).max(0.0));
+                }
+            }
+        }
         let mut clicked: Option<(Entry, bool)> = None;
         let mut menu: Option<(Entry, &'static str)> = None;
-        egui::ScrollArea::vertical().id_salt("code-tree").auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
+        // No gaps: they broke the indent guides into dashes.
+        let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
+        let out = tree.show_rows(ui, row_h, rows.len(), |ui, range| {
             for (e, depth) in &rows[range] {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
                 let selected = self.sel.as_deref() == Some(e.path.as_path());
                 let is_active = active_path.as_deref() == Some(e.path.as_path());
                 if selected {
                     ui.painter().rect_filled(rect, 0.0, p.sel.gamma_multiply(if p.dark { 0.8 } else { 1.0 }));
+                    if self.tree_keys {
+                        ui.painter().rect_stroke(rect, 0.0, egui::Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+                    }
                 } else if resp.hovered() {
                     ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
                 } else if is_active {
@@ -3986,12 +4291,23 @@ impl Code {
                     file_icon(ui, egui::pos2(x0 + 18.0, cy), &e.name, None);
                 }
                 let is_dirty = dirty.iter().any(|d| same_path(d, &e.path));
-                let color = if is_dirty { crate::kit::warn_text(p) } else { p.fg };
+                // Git's status like VS Code: the name coloured, the letter on the right.
+                let mark = if self.git_marks.is_empty() { None } else { self.git_marks.get(&mark_key(&e.path)).copied() };
+                let color = if is_dirty { crate::kit::warn_text(p) } else { mark.map_or(p.fg, |m| status_color(p, m)) };
+                let mark_w = if mark.is_some() { 16.0 } else { 0.0 };
+                if let Some(m) = mark {
+                    let c = egui::pos2(rect.right() - 12.0, cy);
+                    if m == '•' {
+                        painter.circle_filled(c, 2.5, status_color(p, m).gamma_multiply(0.8));
+                    } else {
+                        painter.text(c, egui::Align2::CENTER_CENTER, m, egui::FontId::monospace(11.5), status_color(p, m));
+                    }
+                }
                 // Cut with an ellipsis at the panel edge (before the dirty dot); the full name on hover.
-                let shown = crate::kit::elide(ui, &e.name, rect.right() - (x0 + 30.0) - if is_dirty { 22.0 } else { 8.0 }, 13.0);
+                let shown = crate::kit::elide(ui, &e.name, rect.right() - (x0 + 30.0) - mark_w - if is_dirty { 22.0 } else { 8.0 }, 13.0);
                 painter.text(egui::pos2(x0 + 30.0, cy), egui::Align2::LEFT_CENTER, &shown, egui::FontId::proportional(13.0), color);
                 if is_dirty {
-                    painter.circle_filled(egui::pos2(rect.right() - 12.0, cy), 3.5, color);
+                    painter.circle_filled(egui::pos2(rect.right() - 12.0 - mark_w, cy), 3.5, color);
                 }
                 let resp = if shown != e.name { resp.on_hover_text(e.name.as_str()) } else { resp };
                 if resp.clicked() {
@@ -4032,6 +4348,8 @@ impl Code {
                 });
             }
         });
+        ui.spacing_mut().item_spacing.y = gap;
+        self.tree_view = (out.state.clamped_offset().y, out.inner_rect.height());
         // Click on empty space: context menu for the root folder.
         let rest = ui.interact(ui.max_rect(), ui.make_persistent_id("tree-bg"), egui::Sense::click());
         rest.context_menu(|ui| {
@@ -4046,6 +4364,7 @@ impl Code {
         });
         if let Some((e, dbl)) = clicked {
             self.sel = Some(e.path.clone());
+            self.tree_keys = !dbl;
             if e.dir {
                 if !dbl {
                     if !self.expanded.remove(&e.path) {
@@ -4079,7 +4398,7 @@ impl Code {
             }
         }
         // F2 / Delete on the selected entry while nothing has keyboard focus.
-        if ui.ui_contains_pointer() && ctx.memory(|m| m.focused().is_none()) {
+        if (self.tree_keys || ui.ui_contains_pointer()) && self.modal.is_none() && self.quick.is_none() && ctx.memory(|m| m.focused().is_none()) {
             if let Some(sel) = self.sel.clone().filter(|s| *s != root) {
                 if ctx.input(|i| i.key_pressed(Key::F2)) {
                     self.modal = Some(Modal::Rename { name: file_name(&sel), path: sel });
@@ -4114,6 +4433,8 @@ impl Code {
                 let r = ui.add(egui::TextEdit::singleline(&mut self.sq).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tìm kiếm (Enter)")).desired_width(w));
                 if std::mem::take(&mut self.s_focus) {
                     r.request_focus();
+                    // Selected: typing replaces the old query.
+                    set_sel(ctx, r.id, 0, self.sq.chars().count());
                 }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     go = true;
@@ -4182,10 +4503,11 @@ impl Code {
         let mut open: Option<(PathBuf, usize, usize, usize)> = None;
         let root = self.root.clone();
         egui::ScrollArea::vertical().id_salt("code-search").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for f in self.s_results.iter_mut() {
                 let name = file_name(&f.path);
                 let dir = root.as_ref().and_then(|r| f.path.parent()?.strip_prefix(r).ok().map(|x| x.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
                 }
@@ -4221,7 +4543,11 @@ impl Code {
                     continue;
                 }
                 for h in &f.hits {
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+                    // Thousands of matches: only those in view are laid out.
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
                     if resp.hovered() {
                         ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
                     }
@@ -4325,16 +4651,14 @@ impl Code {
         let mut open_file = None;
         let mut discard: Option<Modal> = None;
         egui::ScrollArea::vertical().id_salt("code-scm").auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for (i, it) in self.scm_items.iter().enumerate() {
-                let st = if it.x == '?' { 'U' } else if it.y != ' ' { it.y } else { it.x };
-                let color = match st {
-                    'M' => crate::kit::warn_text(p),
-                    'A' | 'U' => crate::kit::ok_text(p),
-                    'D' => crate::kit::bad_text(p),
-                    'R' => Color32::from_rgb(0xa3, 0x71, 0xf7),
-                    _ => p.fg2,
-                };
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::click());
+                let st = it.letter();
+                let color = status_color(p, st);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
                 }
@@ -4614,7 +4938,8 @@ impl Code {
             }
             Body::Text => {
                 self.editor_ui(ui, p, ctx, idx, g);
-                if g == self.fg {
+                // The sidebar over the editor of a narrow pane covers the bar's place.
+                if g == self.fg && !(self.narrow && self.side_over) {
                     self.find_ui(ui, p, ctx, idx, rect, g);
                 }
             }
@@ -4765,6 +5090,8 @@ impl Code {
         let mut on_rect: Option<egui::Rect> = None;
         egui::Frame::new().fill(p.panel).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // The wheel scrolls the tabs without Shift.
+            ui.style_mut().always_scroll_the_only_direction = true;
             egui::ScrollArea::horizontal().id_salt(("code-tabs", g)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -4888,12 +5215,7 @@ impl Code {
         }
         if let Some(id) = activate {
             self.active = Some(id);
-            if let Some(d) = self.doc_mut(id) {
-                let c = d.last_cursor.map(|c| c.0).unwrap_or(0);
-                if d.is_text() {
-                    d.reveal = Some((c, c, true));
-                }
-            }
+            self.focus_editor(ctx, id);
             self.persist();
         }
         if let Some(id) = pin {
@@ -5071,9 +5393,17 @@ impl Code {
         let font = egui::FontId::monospace(self.font - 1.0);
         let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
         let (add_bg, del_bg) = if p.dark { (Color32::from_rgba_unmultiplied(46, 160, 67, 40), Color32::from_rgba_unmultiplied(248, 81, 73, 40)) } else { (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9)) };
+        let nums = diff_numbers(lines);
+        let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let digits = nums.iter().map(|n| n.0.max(n.1)).max().unwrap_or(0);
+        // Two columns of numbers; none for a message.
+        let num_w = if digits == 0 { 0.0 } else { digits.to_string().len().max(3) as f32 * cw + 12.0 };
+        let wide = 2.0 * num_w + 32.0 + cw * lines.iter().map(|(_, l)| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0) as f32;
+        // Rows without gaps: the colours of a change are one block.
+        ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::both().id_salt(("code-diff", self.docs[idx].id, g)).auto_shrink(false).show_rows(ui, row_h, lines.len(), |ui, range| {
-            for (k, l) in &lines[range] {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(1600.0), row_h), egui::Sense::hover());
+            for (i, (k, l)) in lines.iter().enumerate().take(range.end).skip(range.start) {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(wide), row_h), egui::Sense::hover());
                 let (bg, fg) = match k {
                     b'+' => (add_bg, p.fg),
                     b'-' => (del_bg, p.fg),
@@ -5082,7 +5412,12 @@ impl Code {
                     _ => (Color32::TRANSPARENT, p.fg2),
                 };
                 ui.painter().rect_filled(rect, 0.0, bg);
-                ui.painter().text(egui::pos2(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, l.replace('\t', "    "), font.clone(), fg);
+                for (n, right) in [(nums[i].0, num_w), (nums[i].1, 2.0 * num_w)] {
+                    if n > 0 {
+                        ui.painter().text(egui::pos2(rect.left() + right, rect.center().y), egui::Align2::RIGHT_CENTER, n.to_string(), font.clone(), p.fg3);
+                    }
+                }
+                ui.painter().text(egui::pos2(rect.left() + 2.0 * num_w + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, l.replace('\t', "    "), font.clone(), fg);
             }
         });
     }
@@ -5114,9 +5449,10 @@ impl Code {
             let (a, b): (Vec<&str>, Vec<&str>) = (head.split('\n').collect(), new_text.split('\n').collect());
             c.rows = side_by_side(&a, &b);
             c.starts = change_starts(&c.rows, &a, &b);
+            c.wide = a.iter().chain(&b).map(|l| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0);
             // Opening: show the first change.
             if c.key == 0 {
-                c.jump = c.starts.first().copied();
+                c.jump = (!c.starts.is_empty()).then_some(0);
                 c.cur = 0;
             }
             c.key = key;
@@ -5140,21 +5476,41 @@ impl Code {
                 _ => {}
             }
         }
-        let n_changes = c.starts.len();
+        if c.starts.is_empty() {
+            // Two equal columns say nothing: one message, and the way back to the file.
+            let mut back = false;
+            crate::kit::empty_state(ui, p, "check", crate::i18n::t("Không có khác biệt"), crate::i18n::t("Nội dung trong tab giống hệt bản ở HEAD."), |ui| {
+                back = crate::kit::btn(ui, p, "", crate::i18n::t("Mở file")).clicked();
+            });
+            if back {
+                self.focus_group(g);
+                self.active = Some(src_id);
+                self.focus_editor(ctx, src_id);
+            }
+            return;
+        }
         let mut step: i32 = 0;
         let mut open_line: Option<usize> = None;
         let jump = c.jump;
         // Header: the two sides, the counts, previous / next change.
         let full = ui.available_rect_before_wrap();
         let half = (full.width() / 2.0).floor();
+        // Two columns of a narrow pane hold a few words each: one under the other there.
+        let inline = full.width() < 640.0;
         ui.horizontal(|ui| {
             ui.set_height(30.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(14.0);
-            ui.label(RichText::new("HEAD").size(12.0).family(crate::theme::semibold()).color(p.fg2));
-            // Over its own column.
-            ui.add_space((full.left() + half + 14.0 - ui.cursor().left()).max(8.0));
-            ui.label(RichText::new(crate::i18n::t("Working tree")).size(12.0).family(crate::theme::semibold()).color(p.fg2));
+            let work = crate::i18n::t("Working tree");
+            let title = |t: &str| RichText::new(t).size(12.0).family(crate::theme::semibold()).color(p.fg2);
+            if inline {
+                ui.label(title(&format!("HEAD → {work}")));
+            } else {
+                ui.label(title("HEAD"));
+                // Over its own column.
+                ui.add_space((full.left() + half + 14.0 - ui.cursor().left()).max(8.0));
+                ui.label(title(work));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -5165,12 +5521,9 @@ impl Code {
                     step = -1;
                 }
                 ui.add_space(6.0);
-                if n_changes == 0 {
-                    ui.label(RichText::new(crate::i18n::t("Không có khác biệt")).size(12.0).color(p.fg3));
-                } else {
-                    ui.label(RichText::new(format!("−{dels}")).size(12.0).color(crate::kit::bad_text(p)));
-                    ui.label(RichText::new(format!("+{adds}")).size(12.0).color(crate::kit::ok_text(p)));
-                }
+                ui.label(RichText::new(format!("−{dels}")).size(12.0).color(crate::kit::bad_text(p)));
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("+{adds}")).size(12.0).color(crate::kit::ok_text(p)));
             });
         });
         ui.painter().hline(full.x_range(), ui.cursor().top(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
@@ -5185,16 +5538,55 @@ impl Code {
         };
         let digits = a.len().max(b.len()).to_string().len().max(3) as f32;
         let num_w = 14.0 + digits * font.size * 0.56;
+        let (lines, starts) = if inline { inline_rows(&c.rows, &a, &b) } else { (vec![], vec![]) };
+        let (total, starts) = if inline { (lines.len(), &starts) } else { (c.rows.len(), &c.starts) };
+        // Long lines: both sides scroll sideways together (Shift + wheel, or a touchpad).
+        let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
+        let text_x = if inline { 2.0 * num_w + 18.0 } else { num_w + 18.0 };
+        let text_w = if inline { full.width() } else { half } - text_x;
+        let dx = if ui.rect_contains_pointer(full) { ui.input(|i| i.smooth_scroll_delta.x) } else { 0.0 };
+        let x_off = (c.x - dx).clamp(0.0, (c.wide as f32 * cw + 40.0 - text_w).max(0.0));
+        // Rows without gaps: they cut the middle line and the colours into dashes.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if !inline {
+            ui.painter().vline(full.left() + half + 0.5, egui::Rangef::new(ui.cursor().top(), full.bottom()), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+        }
         let mut sa = egui::ScrollArea::vertical().id_salt(("code-changes", id, g)).auto_shrink(false);
-        if let Some(r) = jump {
+        if let Some(r) = jump.and_then(|k| starts.get(k)).copied() {
             sa = sa.vertical_scroll_offset((r as f32 * row_h - full.height() / 3.0).max(0.0));
         }
         let rows = &c.rows;
-        sa.show_rows(ui, row_h, rows.len(), |ui, range| {
-            for r in &rows[range] {
+        sa.show_rows(ui, row_h, total, |ui, range| {
+            for i in range {
+                if inline {
+                    let (k, old, new) = lines[i];
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+                    let (bg, strong, sign) = match k {
+                        b'-' => (del_bg, del_strong, "−"),
+                        b'+' => (add_bg, add_strong, "+"),
+                        _ => (Color32::TRANSPARENT, p.fg3, ""),
+                    };
+                    let (painter, cy) = (ui.painter(), rect.center().y);
+                    painter.rect_filled(rect, 0.0, bg);
+                    for (n, right) in [(old, num_w - 6.0), (new, 2.0 * num_w - 6.0)] {
+                        if let Some(n) = n {
+                            painter.text(egui::pos2(rect.left() + right, cy), egui::Align2::RIGHT_CENTER, (n + 1).to_string(), num_font.clone(), strong);
+                        }
+                    }
+                    painter.text(egui::pos2(rect.left() + 2.0 * num_w + 4.0, cy), egui::Align2::LEFT_CENTER, sign, font.clone(), strong);
+                    let text = new.map(|n| b[n]).or(old.map(|n| a[n])).unwrap_or("");
+                    let clip = egui::Rect::from_min_max(egui::pos2(rect.left() + text_x - 1.0, rect.top()), rect.max).intersect(ui.clip_rect());
+                    painter.with_clip_rect(clip).text(egui::pos2(rect.left() + text_x - x_off, cy), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), if k == b' ' { p.fg2 } else { p.fg });
+                    if resp.double_clicked() {
+                        // A removed line has no line of its own in the file: the next one that has.
+                        open_line = new.or_else(|| lines[i..].iter().find_map(|l| l.2)).map(|n| n + 1);
+                    }
+                    continue;
+                }
+                let r = &rows[i];
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
                 let k = r.kind(&a, &b);
-                let mid = rect.left() + (rect.width() / 2.0).floor();
+                let mid = full.left() + half;
                 let sides = [
                     (egui::Rect::from_min_max(rect.min, egui::pos2(mid, rect.bottom())), r.old.map(|i| (i, a[i])), matches!(k, b'-' | b'~'), del_bg, del_strong, "−"),
                     (egui::Rect::from_min_max(egui::pos2(mid + 1.0, rect.top()), rect.max), r.new.map(|i| (i, b[i])), matches!(k, b'+' | b'~'), add_bg, add_strong, "+"),
@@ -5212,26 +5604,25 @@ impl Code {
                                 painter.text(egui::pos2(sr.left() + num_w + 4.0, sr.center().y), egui::Align2::LEFT_CENTER, sign, font.clone(), strong);
                             }
                             painter.text(egui::pos2(sr.left() + num_w - 6.0, sr.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), num_font.clone(), if marked { strong.gamma_multiply(0.9) } else { p.fg3 });
-                            painter.text(egui::pos2(sr.left() + num_w + 18.0, sr.center().y), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), if marked { p.fg } else { p.fg2 });
+                            let clip = egui::Rect::from_min_max(egui::pos2(sr.left() + text_x - 1.0, sr.top()), sr.max).intersect(ui.clip_rect());
+                            painter.with_clip_rect(clip).text(egui::pos2(sr.left() + text_x - x_off, sr.center().y), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), if marked { p.fg } else { p.fg2 });
                         }
                     }
                 }
-                ui.painter().vline(mid + 0.5, rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
-                if resp.hovered() && r.new.is_some() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
                 if resp.double_clicked() {
-                    open_line = r.new.or(r.old).map(|i| i + 1);
+                    // A removed line has no line of its own in the file: the next one that has.
+                    open_line = r.new.or_else(|| rows[i..].iter().find_map(|l| l.new)).map(|n| n + 1);
                 }
             }
         });
         // Write back: next / previous change, or a double click opens the file there.
         let Body::Changes(c) = &mut self.docs[idx].body else { return };
         c.jump = None;
+        c.x = x_off;
         if step != 0 && !c.starts.is_empty() {
             let n = c.starts.len() as i32;
             c.cur = ((c.cur as i32 + step).rem_euclid(n)) as usize;
-            c.jump = Some(c.starts[c.cur]);
+            c.jump = Some(c.cur);
             ctx.request_repaint();
         }
         if let Some(l) = open_line {
@@ -5288,6 +5679,7 @@ impl Code {
             self.refocus = Some((doc.id, false));
         }
         if ui.memory(|m| m.has_focus(ed_id)) {
+            keyed |= line_clip_keys(ctx, ed_id, doc);
             keyed |= line_keys(ctx, ed_id, doc);
             multi_keys(ctx, ed_id, doc);
             keyed |= pair_keys(ctx, ed_id, doc);
@@ -5307,6 +5699,12 @@ impl Code {
             }
             _ => None,
         };
+        // The find bar floats over the top: the text starts under it, and what is in view stays put
+        // when the bar comes, goes or grows a row.
+        let pad = self.find.as_ref().filter(|_| is_fg).map_or(0.0, |f| find_bar_room(find_bar_sizes(full.width()).3, f.replace, ui.spacing().item_spacing.y));
+        let pad_id = ed_id.with("find-pad");
+        let (old_pad, old_off): (f32, f32) = ctx.data(|d| d.get_temp(pad_id)).unwrap_or((0.0, 0.0));
+        let pad_jump = (pad != old_pad && old_off > 0.5).then(|| (old_off + pad - old_pad).max(0.0));
         let mut sa_out = None;
         // Programmatic selection (open at a line, find, go to line).
         let reveal = if is_fg { doc.reveal.take() } else { None };
@@ -5334,10 +5732,12 @@ impl Code {
         let mut cursor_rect = None;
         ui.scope_builder(egui::UiBuilder::new().max_rect(ed_rect), |ui| {
         let mut sa = egui::ScrollArea::both().id_salt(("code-scroll", ed_id)).auto_shrink(false);
-        if let Some(y) = mm_jump {
+        if let Some(y) = mm_jump.or(pad_jump) {
             sa = sa.vertical_scroll_offset(y);
         }
         let sa_o = sa.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.add_space(pad);
             let bg_slot = ui.painter().add(egui::Shape::Noop);
             let font2 = font.clone();
             // The first layout of a frame is of the text as it came in (version `ver0`); a later one
@@ -5562,13 +5962,19 @@ impl Code {
                 // Scroll vertically to center it; horizontally only when it is out of view.
                 let target = ra.union(rb);
                 let x = if target.left() < clip.left() + gutter_w || target.right() > clip.right() { target.expand2(egui::vec2(60.0, 0.0)).x_range() } else { clip.x_range() };
-                let y = target.expand2(egui::vec2(0.0, row_h * 2.0)).y_range();
+                // In view already (clear of the find bar and the pinned headers): the page stays still.
+                let top = pad.max(if sticky_syms.is_empty() { 0.0 } else { 4.0 * row_h });
+                let seen = target.top() >= clip.top() + top && target.bottom() <= clip.bottom() - row_h;
+                let y = if seen { clip.y_range() } else { target.expand2(egui::vec2(0.0, row_h * 2.0)).y_range() };
                 ui.scroll_to_rect(egui::Rect::from_x_y_ranges(x, y), Some(egui::Align::Center));
             }
         });
         sa_out = Some((sa_o.state.clamped_offset(), sa_o.content_size, sa_o.inner_rect));
         });
         let _ = cursor_rect;
+        if let Some((off, ..)) = &sa_out {
+            ctx.data_mut(|d| d.insert_temp(pad_id, (pad, off.y)));
+        }
         if let (true, Some((off, content, inner))) = (mm_w > 0.0, sa_out) {
             let mm = egui::Rect::from_min_max(egui::pos2(full.right() - mm_w, full.top()), full.max);
             let resp = ui.interact(mm, ed_id.with("minimap"), egui::Sense::click_and_drag());
@@ -5929,6 +6335,9 @@ impl Code {
             // Each item has 8 px of its own on both sides, so neighbours stand 18 px apart.
             ui.spacing_mut().item_spacing.x = 2.0;
             let item = |ui: &mut egui::Ui, text: String, tip: &str| status_item(ui, p, "", &text, tip, p.fg2).clicked();
+            if crate::kit::icon_btn_on(ui, p, "menu", crate::i18n::t("Ẩn/hiện thanh bên (Ctrl+B)"), self.side_shown()).clicked() {
+                self.toggle_side();
+            }
             let left = if !self.branch.is_empty() {
                 self.branch.clone()
             } else if let Some(r) = &self.root {
@@ -5938,7 +6347,8 @@ impl Code {
             };
             // A long branch name leaves room for the caret, encoding and the rest on the right.
             let left_full = left.clone();
-            let left = crate::kit::elide(ui, &left, (bar - 560.0).min(bar * 0.3).max(80.0), 12.0);
+            // In the narrowest panes only its icon (the name on hover).
+            let left = if bar < 380.0 { String::new() } else { crate::kit::elide(ui, &left, (bar - 590.0).min(bar * 0.3).max(80.0), 12.0) };
             let tip = if left == left_full { crate::i18n::t("Mở trong Git").to_string() } else { format!("{left_full}\n{}", crate::i18n::t("Mở trong Git")) };
             if status_item(ui, p, if self.branch.is_empty() { "folder" } else { "git" }, &left, &tip, p.fg2).clicked() {
                 if let Some(r) = &self.root {
@@ -5946,7 +6356,8 @@ impl Code {
                 }
             }
             // A native file dialog waits on the user, not on work: no spinner (it repaints at 60 fps).
-            if self.jobs.iter().any(|(j, _)| !matches!(j, Job::PickFolder | Job::PickFile | Job::SaveAs { .. })) {
+            // What is read quietly after every save (git status, change bars) would make it blink.
+            if self.jobs.iter().any(|(j, _)| !matches!(j, Job::PickFolder | Job::PickFile | Job::SaveAs { .. } | Job::Top | Job::Status | Job::Branch | Job::Gutter { .. })) {
                 crate::kit::spinner(ui, 11.0, p.fg3);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6020,6 +6431,12 @@ impl Code {
     // ---------------------------------------------------------------- overlays
 
     fn quick_ui(&mut self, ctx: &egui::Context, p: &Palette, actions: &mut Vec<Action>) {
+        // Also after a refresh dropped the list while this is open (it stayed on "indexing" then).
+        if self.files.is_none() && self.quick.as_ref().is_some_and(|q| matches!(q.mode, QMode::Files)) && !self.jobs.iter().any(|(j, _)| matches!(j, Job::Files)) {
+            if let Some(root) = &self.root {
+                self.jobs.push((Job::Files, backend::get(ctx, &format!("/fs/files?root={}", enc(&root.to_string_lossy())))));
+            }
+        }
         let Some(q) = self.quick.as_mut() else { return };
         // Items for the current text.
         #[derive(Clone)]
@@ -6118,6 +6535,9 @@ impl Code {
                 }
             }
         }
+        if items.is_empty() {
+            items.push((crate::i18n::t("Không có kết quả").into(), String::new(), String::new(), It::Line(0, 0)));
+        }
         let cur_lang = self.active_doc().map(|d| d.lang);
         let q = self.quick.as_mut().unwrap();
         q.sel = q.sel.min(items.len().saturating_sub(1));
@@ -6164,7 +6584,8 @@ impl Code {
                     }
                     if i.consume_key(Modifiers::NONE, Key::Enter) {
                         chosen = items.get(q.sel).map(|x| x.3.clone());
-                        close = true;
+                        // A message ("indexing", "no results") is nothing to pick.
+                        close = !matches!(chosen, Some(It::Line(0, _)) | None);
                     }
                     if i.consume_key(Modifiers::NONE, Key::Escape) {
                         close = true;
@@ -6175,6 +6596,8 @@ impl Code {
                 }
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink(false).show(ui, |ui| {
+                    // `list_h` counts rows of 26 px without gaps.
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, (label, desc, key, it)) in items.iter().enumerate().take(200) {
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
                         let on = i == q.sel;
@@ -6485,6 +6908,8 @@ impl Code {
                         self.expanded.insert(dir);
                         self.refresh_tree();
                         self.sel = Some(path.clone());
+                        self.tree_show = true;
+                        self.refresh_scm(ctx);
                         if !is_dir {
                             self.open_file(ctx, &path, false, None);
                         }
@@ -6528,6 +6953,7 @@ impl Code {
                         }
                         self.sel = Some(to);
                         self.refresh_tree();
+                        self.refresh_scm(ctx);
                         self.persist();
                     }
                     Err(e) => self.toast(e.to_string(), false),
@@ -6613,6 +7039,8 @@ enum MOp {
     Ins(Vec<String>),
     Back,
     Del,
+    /// Ctrl+X: the selections only (they were copied first).
+    Cut,
     Move(Key),
 }
 
@@ -6678,6 +7106,11 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
                     copy = true;
                     return false;
                 }
+                // Left to the TextEdit it cut the main selection alone, and moved the text under the other cursors.
+                egui::Event::Cut => {
+                    copy = true;
+                    Some(MOp::Cut)
+                }
                 egui::Event::Key { key, pressed: true, modifiers, .. } if modifiers.is_none() || *modifiers == Modifiers::SHIFT => match key {
                     Key::Backspace => Some(MOp::Back),
                     Key::Delete => Some(MOp::Del),
@@ -6704,7 +7137,10 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
     if copy {
         curs.sort_by_key(|c| c.0.min(c.1));
         let parts: Vec<String> = curs.iter().map(|&(a, b, _)| d.text.chars().skip(a.min(b)).take(a.abs_diff(b)).collect()).collect();
-        ctx.copy_text(parts.join("\n"));
+        // Nothing selected anywhere: the clipboard keeps what it has.
+        if parts.iter().any(|x| !x.is_empty()) {
+            ctx.copy_text(parts.join("\n"));
+        }
     }
     if ops.is_empty() {
         return;
@@ -6729,8 +7165,8 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
                     caret = s + tl;
                     edited = true;
                 }
-                MOp::Back | MOp::Del => {
-                    let (ds, de) = if s < e {
+                MOp::Back | MOp::Del | MOp::Cut => {
+                    let (ds, de) = if s < e || matches!(op, MOp::Cut) {
                         (s, e)
                     } else if matches!(op, MOp::Back) {
                         (s.saturating_sub(1), s)
@@ -7729,6 +8165,53 @@ fn take_key(i: &mut egui::InputState, m: Modifiers, k: Key) -> bool {
     i.events.len() != n
 }
 
+/// The caret's whole line with its line break: what Ctrl+C and Ctrl+X take without a selection.
+fn caret_line(text: &str, caret: usize) -> String {
+    let b = byte_of(text, caret);
+    format!("{}\n", text[line_start(text, b)..line_end(text, b)].trim_end_matches('\r'))
+}
+
+/// Pastes a line taken by `caret_line` above the caret's line; the caret stays on its text.
+fn paste_line(text: &str, caret: usize, line: &str) -> (String, (usize, usize)) {
+    let ls = line_start(text, byte_of(text, caret));
+    let c = caret.min(text.chars().count()) + line.chars().count();
+    (format!("{}{line}{}", &text[..ls], &text[ls..]), (c, c))
+}
+
+/// Ctrl+C / Ctrl+X without a selection take the whole line, and pasting it again puts it above
+/// the caret's line, like VS Code. With a selection or several cursors the usual keys act.
+fn line_clip_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
+    let Some((a, h)) = cursor_of(ctx, id) else { return false };
+    if a != h || !d.extra.is_empty() || d.text.is_empty() {
+        return false;
+    }
+    let slot = egui::Id::NULL.with("code-line-clip");
+    let ours: Option<String> = ctx.data(|x| x.get_temp(slot));
+    // The first of these events only: one frame holds one key press of them.
+    let hit = ctx.input_mut(|i| {
+        let k = i.events.iter().position(|e| match e {
+            egui::Event::Copy | egui::Event::Cut => true,
+            egui::Event::Paste(t) => ours.as_ref().is_some_and(|o| *o == t.replace("\r\n", "\n")),
+            _ => false,
+        })?;
+        Some(i.events.remove(k))
+    });
+    match hit {
+        Some(egui::Event::Paste(_)) => {
+            let (text, sel) = paste_line(&d.text, h, ours.as_deref().unwrap_or(""));
+            commit_edit(ctx, id, d, (a, h), text, sel);
+            true
+        }
+        Some(e) => {
+            let line = caret_line(&d.text, h);
+            ctx.data_mut(|x| x.insert_temp(slot, line.clone()));
+            ctx.copy_text(line);
+            e == egui::Event::Cut && line_cmd(ctx, id, d, Cmd::DeleteLine, (a, h))
+        }
+        None => false,
+    }
+}
+
 /// The line commands on their keys. A key is taken even when its command has nothing to do
 /// (Alt+Up on the first line), so it never moves the caret instead.
 fn line_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
@@ -8146,6 +8629,66 @@ fn myers(a: &[&str], b: &[&str], limit: usize) -> Option<Vec<(Option<usize>, Opt
 
 /// Rows for a side-by-side view of `old` → `new`: removed lines next to the added lines that
 /// took their place.
+/// The lines git diff gives for one file, without its header. Only what stands before the first
+/// hunk is header: a removed line "-- note" reads "--- note" there and must stay.
+fn diff_body(out: &str) -> Vec<(u8, String)> {
+    let head = |l: &str| ["diff --git", "index ", "--- ", "+++ ", "new file mode"].iter().any(|h| l.starts_with(h));
+    let mut hunks = false;
+    out.lines()
+        .filter(|l| {
+            hunks |= l.starts_with("@@");
+            hunks || !head(l)
+        })
+        .map(|l| (l.bytes().next().unwrap_or(b' '), l.to_string()))
+        .collect()
+}
+
+/// Line numbers (old, new; 0: none) of the lines of a unified diff, from its "@@ -a,b +c,d @@".
+fn diff_numbers(lines: &[(u8, String)]) -> Vec<(usize, usize)> {
+    let start = |l: &str, sign: char| l.split(' ').find_map(|w| w.strip_prefix(sign)).and_then(|w| w.split(',').next()?.parse::<usize>().ok());
+    // Not in a hunk yet.
+    let mut at: Option<(usize, usize)> = None;
+    lines
+        .iter()
+        .map(|(k, l)| {
+            if *k == b'@' {
+                at = start(l, '-').zip(start(l, '+'));
+                return (0, 0);
+            }
+            let Some((o, n)) = at.as_mut() else { return (0, 0) };
+            let (old, new) = (matches!(k, b' ' | b'-'), matches!(k, b' ' | b'+'));
+            let r = (if old { *o } else { 0 }, if new { *n } else { 0 });
+            *o += old as usize;
+            *n += new as usize;
+            r
+        })
+        .collect()
+}
+
+/// One line of the inline view: b' ' same, b'-' removed, b'+' added; its line on each side.
+type InlineRow = (u8, Option<usize>, Option<usize>);
+
+/// The rows for one column (a narrow pane): the removed lines of each change, then its added
+/// ones; and where each change starts, in the order of `change_starts`.
+fn inline_rows(rows: &[DRow], a: &[&str], b: &[&str]) -> (Vec<InlineRow>, Vec<usize>) {
+    let mut out: Vec<InlineRow> = Vec::with_capacity(rows.len());
+    let mut starts = vec![];
+    let mut i = 0;
+    while i < rows.len() {
+        if rows[i].kind(a, b) == b' ' {
+            out.push((b' ', rows[i].old, rows[i].new));
+            i += 1;
+            continue;
+        }
+        let end = i + rows[i..].iter().take_while(|r| r.kind(a, b) != b' ').count();
+        starts.push(out.len());
+        out.extend(rows[i..end].iter().filter(|r| r.old.is_some()).map(|r| (b'-', r.old, None)));
+        out.extend(rows[i..end].iter().filter(|r| r.new.is_some()).map(|r| (b'+', None, r.new)));
+        i = end;
+    }
+    (out, starts)
+}
+
 fn side_by_side(a: &[&str], b: &[&str]) -> Vec<DRow> {
     let pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
@@ -10267,5 +10810,94 @@ mod pass12_tests {
         assert_eq!(split_dropped(v(&["src", "lib"]), dir), (Some(PathBuf::from("src")), vec![]));
         assert_eq!(split_dropped(v(&["src", "a.rs", "b.rs"]), dir), (None, v(&["a.rs", "b.rs"])));
         assert_eq!(split_dropped(vec![], dir), (None, vec![]));
+    }
+}
+
+#[cfg(test)]
+mod pass13_tests {
+    use super::*;
+
+    #[test]
+    fn diff_keeps_lines_that_look_like_a_header() {
+        let out = "diff --git a/q.sql b/q.sql\nindex 1..2 100644\n--- a/q.sql\n+++ b/q.sql\n@@ -3,3 +3,3 @@ x\n same\n--- old note\n+++ new\n end\n";
+        let body = diff_body(out);
+        assert_eq!(body.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["@@ -3,3 +3,3 @@ x", " same", "--- old note", "+++ new", " end"]);
+        assert_eq!(diff_numbers(&body), [(0, 0), (3, 3), (4, 0), (0, 4), (5, 5)]);
+        // A message has no numbers.
+        assert_eq!(diff_numbers(&[(b' ', "none".into())]), [(0, 0)]);
+    }
+
+    #[test]
+    fn inline_view_lists_removed_then_added() {
+        let (a, b) = (["1", "2", "3", "4"], ["1", "x", "y", "z", "4", "5"]);
+        let rows = side_by_side(&a, &b);
+        let (lines, starts) = inline_rows(&rows, &a, &b);
+        let kinds: String = lines.iter().map(|l| l.0 as char).collect();
+        assert_eq!(kinds, " --+++ +");
+        assert_eq!(starts, [1, 7]);
+        assert_eq!(starts.len(), change_starts(&rows, &a, &b).len());
+        assert_eq!(lines[1], (b'-', Some(1), None));
+        assert_eq!(lines[7], (b'+', None, Some(5)));
+    }
+
+    #[test]
+    fn whole_line_copy_and_paste() {
+        let t = "một\nhai\nba";
+        assert_eq!(caret_line(t, 5), "hai\n");
+        // The last line gets a line break of its own.
+        assert_eq!(caret_line(t, 10), "ba\n");
+        assert_eq!(paste_line(t, 5, "hai\n"), ("một\nhai\nhai\nba".to_string(), (9, 9)));
+        assert_eq!(paste_line("", 0, "a\n"), ("a\n".to_string(), (2, 2)));
+    }
+
+    #[test]
+    fn multi_cursor_cut_takes_every_selection() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("multi-cut");
+        let mut d = Doc::new(1, None, "t".into());
+        d.text = "ab cd ab cd".into();
+        d.extra = vec![(0, 2)];
+        set_sel(&ctx, id, 6, 8);
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Cut], ..Default::default() }, |ui| multi_keys(ui.ctx(), id, &mut d)).textures_delta.clear();
+        assert_eq!(d.text, " cd  cd");
+        assert_eq!(d.extra, [(0, 0)]);
+        assert_eq!(cursor_of(&ctx, id), Some((4, 4)));
+    }
+
+    #[test]
+    fn arrow_keys_walk_the_tree() {
+        // src (open) > net (closed), main.rs; README.
+        let rows = [(0, true, true), (1, true, false), (1, false, false), (0, false, false)];
+        let step = |cur, k| tree_step(rows.len(), |i| rows.get(i).copied(), cur, k);
+        assert_eq!(step(None, Key::ArrowDown), TreeMove::Select(0));
+        assert_eq!(step(Some(3), Key::ArrowDown), TreeMove::Select(3));
+        assert_eq!(step(Some(0), Key::ArrowRight), TreeMove::Select(1));
+        assert_eq!(step(Some(1), Key::ArrowRight), TreeMove::Toggle(1));
+        assert_eq!(step(Some(2), Key::ArrowLeft), TreeMove::Select(0));
+        assert_eq!(step(Some(0), Key::ArrowLeft), TreeMove::Toggle(0));
+        assert_eq!(step(Some(3), Key::ArrowLeft), TreeMove::None);
+        assert_eq!(step(Some(2), Key::Enter), TreeMove::Open(2));
+        assert_eq!(tree_step(0, |_| None, None, Key::Enter), TreeMove::None);
+    }
+
+    #[test]
+    fn git_marks_colour_files_and_their_folders() {
+        let top = Path::new("repo");
+        let item = |x, y, rel: &str| ScmItem { x, y, rel: rel.into(), full: top.join(rel) };
+        let m = git_marks(top, &[item(' ', 'M', "src/net/a.rs"), item('?', '?', "src/New.rs"), item('A', ' ', "b.rs")]);
+        let get = |rel: &str| m.get(&mark_key(&top.join(rel))).copied();
+        assert_eq!(get("src/net/a.rs"), Some('M'));
+        assert_eq!(get("src/new.rs"), Some('U'));
+        assert_eq!(get("b.rs"), Some('A'));
+        assert_eq!((get("src"), get("src/net")), (Some('•'), Some('•')));
+        // Not the repository itself.
+        assert_eq!(m.len(), 5);
+    }
+
+    #[test]
+    fn find_bar_room_by_rows() {
+        assert_eq!(find_bar_room(false, false, 5.0), 48.0);
+        assert_eq!(find_bar_room(false, true, 5.0), 83.0);
+        assert_eq!(find_bar_room(true, true, 5.0), 153.0);
     }
 }
