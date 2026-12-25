@@ -2,7 +2,7 @@
 //! It runs on every edit of the whole file, so it is a single pass over the bytes with no regex
 //! and no allocation per token (a few ms for 10k lines). Colors follow VS Code's Dark+ / Light+.
 
-use eframe::egui::{text::LayoutJob, text::LayoutSection, Color32, FontId, TextFormat};
+use eframe::egui::{text::LayoutJob, text::LayoutSection, Color32, FontId, Stroke, TextFormat};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Lang {
@@ -141,6 +141,9 @@ impl Lang {
             "jenkinsfile" => return Lang::Java,
             "justfile" | ".justfile" => return Lang::Makefile,
             "cmakelists.txt" | ".envrc" | "pkgbuild" | "apkbuild" => return Lang::Shell,
+            "go.mod" | "go.work" => return Lang::Go,
+            "bun.lock" => return Lang::Json,
+            "procfile" => return Lang::Yaml,
             "build.bazel" | "workspace.bazel" | "module.bazel" | "tiltfile" | "sconstruct" | "sconscript" => return Lang::Python,
             _ => {}
         }
@@ -388,20 +391,41 @@ pub struct Colors {
 }
 
 impl Colors {
+    // Dark+ / Light+, a few shades moved so that colors read at 4.5:1 on the grey and warm surfaces
+    // code is shown on too (previews, dialogs). Light+'s two reds are kept as they are (4:1 there).
     pub fn new(dark: bool, fg: Color32) -> Self {
         let h = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
         if dark {
-            Colors { plain: fg, kw: h(0x569cd6), ctl: h(0xc586c0), string: h(0xce9178), comment: h(0x6a9955), number: h(0xb5cea8), typ: h(0x4ec9b0), func: h(0xdcdcaa), key: h(0x9cdcfe), tag: h(0x569cd6), attr: h(0x9cdcfe), punct: h(0xa8acb3), add: h(0x81b88b), del: h(0xf48771), esc: h(0xd7ba7d), regex: h(0xd16969), sel: h(0xd7ba7d), cssval: h(0xce9178) }
+            Colors { plain: fg, kw: h(0x569cd6), ctl: h(0xc586c0), string: h(0xce9178), comment: h(0x74a55e), number: h(0xb5cea8), typ: h(0x4ec9b0), func: h(0xdcdcaa), key: h(0x9cdcfe), tag: h(0x569cd6), attr: h(0x9cdcfe), punct: h(0xa8acb3), add: h(0x81b88b), del: h(0xf48771), esc: h(0xd7ba7d), regex: h(0xdd7c7c), sel: h(0xd7ba7d), cssval: h(0xce9178) }
         } else {
-            Colors { plain: fg, kw: h(0x0000ff), ctl: h(0xaf00db), string: h(0xa31515), comment: h(0x008000), number: h(0x098658), typ: h(0x267f99), func: h(0x795e26), key: h(0x0451a5), tag: h(0x800000), attr: h(0xe50000), punct: h(0x57606a), add: h(0x22863a), del: h(0xcb2431), esc: h(0xee0000), regex: h(0x811f3f), sel: h(0x800000), cssval: h(0x0451a5) }
+            Colors { plain: fg, kw: h(0x0000ff), ctl: h(0xaf00db), string: h(0xa31515), comment: h(0x008000), number: h(0x087a50), typ: h(0x21738b), func: h(0x795e26), key: h(0x0451a5), tag: h(0x800000), attr: h(0xe50000), punct: h(0x57606a), add: h(0x1e7a34), del: h(0xcb2431), esc: h(0xee0000), regex: h(0x811f3f), sel: h(0x800000), cssval: h(0x0451a5) }
         }
     }
 }
 
-const CONTROL: &[&str] = &[
-    "if", "else", "elif", "elsif", "for", "foreach", "while", "do", "loop", "return", "break", "continue", "match", "switch", "case", "default", "try", "catch", "except", "finally", "throw", "throws", "raise",
-    "yield", "await", "import", "from", "export", "use", "goto", "when", "then", "fi", "done", "esac", "end", "unless", "until", "in", "with", "pass", "select",
-];
+// Control words, per language: with one list for all, `String::from`, `let end` (Rust), `done`,
+// `select`, `loop` (JS) and other plain names were colored as keywords.
+const RUST_CTL: &[&str] = &["if", "else", "for", "while", "loop", "match", "return", "break", "continue", "in", "await", "use", "yield"];
+const JS_CTL: &[&str] = &["if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue", "try", "catch", "finally", "throw", "import", "export", "from", "yield", "await", "in", "with", "debugger"];
+const PY_CTL: &[&str] = &["if", "elif", "else", "for", "while", "try", "except", "finally", "raise", "return", "break", "continue", "import", "from", "in", "with", "pass", "yield", "await", "match", "case"];
+const GO_CTL: &[&str] = &["if", "else", "for", "switch", "case", "default", "return", "break", "continue", "goto", "select", "import"];
+const JAVA_CTL: &[&str] = &["if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue", "try", "catch", "finally", "throw", "import", "yield", "when", "in"];
+const KOTLIN_CTL: &[&str] = &["if", "else", "for", "while", "do", "when", "return", "break", "continue", "try", "catch", "finally", "throw", "import", "in"];
+const CS_CTL: &[&str] = &["if", "else", "for", "foreach", "while", "do", "switch", "case", "default", "return", "break", "continue", "goto", "try", "catch", "finally", "throw", "await", "in", "yield", "when", "from", "select"];
+const C_CTL: &[&str] = &["if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue", "goto", "try", "catch", "throw", "co_await", "co_return", "co_yield"];
+const SWIFT_CTL: &[&str] = &["if", "else", "for", "while", "repeat", "do", "switch", "case", "default", "return", "break", "continue", "fallthrough", "try", "catch", "throw", "await", "import", "in"];
+const DART_CTL: &[&str] = &["if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue", "try", "catch", "finally", "throw", "await", "yield", "import", "export", "in", "with", "when"];
+const SCALA_CTL: &[&str] = &["if", "else", "for", "while", "do", "match", "return", "try", "catch", "finally", "throw", "yield", "import", "then", "end", "with"];
+const R_CTL: &[&str] = &["if", "else", "for", "while", "in", "return", "break"];
+const PHP_CTL: &[&str] = &["if", "else", "elseif", "endif", "for", "endfor", "foreach", "endforeach", "while", "endwhile", "do", "switch", "endswitch", "case", "default", "return", "break", "continue", "goto", "try", "catch", "finally", "throw", "use", "yield", "match"];
+const RUBY_CTL: &[&str] = &["if", "elsif", "else", "unless", "case", "when", "then", "while", "until", "for", "in", "do", "end", "return", "break", "yield", "raise", "loop"];
+const LUA_CTL: &[&str] = &["if", "then", "else", "elseif", "end", "for", "while", "do", "until", "in", "return", "break", "goto"];
+const SHELL_CTL: &[&str] = &["if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "select", "return", "break", "continue"];
+const PS_CTL: &[&str] = &["if", "else", "elseif", "for", "foreach", "while", "do", "until", "switch", "return", "break", "continue", "try", "catch", "finally", "throw", "default", "in"];
+const BATCH_CTL: &[&str] = &["if", "else", "for", "in", "do", "goto"];
+const SQL_CTL: &[&str] = &["case", "when", "then", "else", "elsif", "end", "loop", "while", "until", "for", "do", "return", "in", "break", "continue"];
+const HCL_CTL: &[&str] = &["for", "in", "if", "else", "endif"];
+const MERMAID_CTL: &[&str] = &["loop", "else", "end", "par", "and", "break"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hash {
@@ -413,6 +437,12 @@ enum Hash {
 }
 
 struct Spec {
+    lang: Lang,
+    /// Control words (`if`, `return`), in their own color.
+    ctl: &'static [&'static str],
+    /// Keywords that are also common names: only colored when a name, string or block follows
+    /// (`type X`, `get x()`, `from "x"`, but not `type = 1`, `get(x)`).
+    soft: &'static [&'static str],
     line: &'static [&'static str],
     block: Option<(&'static str, &'static str)>,
     quotes: &'static [u8],
@@ -481,8 +511,12 @@ struct Str {
     plain: bool,
 }
 
-const C_KW: &[&str] = &["auto", "char", "const", "double", "enum", "extern", "float", "inline", "int", "long", "register", "short", "signed", "sizeof", "static", "struct", "typedef", "union", "unsigned", "void", "volatile", "bool", "true", "false", "NULL", "nullptr", "class", "namespace", "template", "typename", "public", "private", "protected", "virtual", "override", "new", "delete", "this", "operator", "using", "constexpr", "auto", "include", "define", "ifdef", "ifndef", "endif", "pragma"];
-const JAVA_KW: &[&str] = &["abstract", "boolean", "byte", "char", "class", "const", "double", "enum", "extends", "final", "float", "implements", "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public", "short", "static", "super", "synchronized", "this", "transient", "void", "volatile", "true", "false", "null", "var", "val", "fun", "object", "data", "override", "open", "namespace", "using", "string", "bool", "decimal", "async", "readonly", "virtual", "sealed", "internal", "is", "as", "get", "set", "out", "ref", "params", "base", "record", "struct", "lateinit", "companion", "suspend", "def"];
+const C_KW: &[&str] = &["auto", "char", "const", "double", "enum", "extern", "float", "inline", "int", "long", "register", "restrict", "short", "signed", "sizeof", "static", "struct", "typedef", "union", "unsigned", "void", "volatile", "bool", "true", "false", "NULL", "nullptr", "size_t", "wchar_t", "class", "namespace", "template", "typename", "public", "private", "protected", "virtual", "override", "final", "new", "delete", "this", "operator", "using", "constexpr", "consteval", "constinit", "noexcept", "explicit", "friend", "mutable", "decltype", "typeid", "static_assert", "static_cast", "dynamic_cast", "reinterpret_cast", "const_cast", "concept", "requires", "defined", "ifdef", "ifndef", "endif"];
+const JAVA_KW: &[&str] = &["abstract", "assert", "boolean", "byte", "char", "class", "const", "double", "enum", "extends", "final", "float", "implements", "instanceof", "int", "interface", "long", "native", "new", "package", "permits", "private", "protected", "public", "record", "sealed", "short", "static", "strictfp", "super", "synchronized", "this", "throws", "transient", "void", "volatile", "true", "false", "null", "var", "def"];
+const KOTLIN_KW: &[&str] = &["abstract", "actual", "annotation", "as", "by", "class", "companion", "const", "constructor", "crossinline", "data", "enum", "expect", "external", "false", "final", "fun", "infix", "init", "inline", "inner", "interface", "internal", "is", "lateinit", "noinline", "null", "object", "open", "operator", "out", "override", "package", "private", "protected", "public", "reified", "sealed", "super", "suspend", "tailrec", "this", "true", "typealias", "val", "value", "var", "vararg", "where"];
+const CS_KW: &[&str] = &["abstract", "as", "async", "base", "bool", "byte", "char", "checked", "class", "const", "decimal", "delegate", "double", "dynamic", "enum", "event", "explicit", "extern", "false", "fixed", "float", "get", "global", "implicit", "init", "int", "interface", "internal", "is", "lock", "long", "nameof", "namespace", "new", "null", "object", "operator", "out", "override", "params", "partial", "private", "protected", "public", "readonly", "record", "ref", "required", "sbyte", "sealed", "set", "short", "sizeof", "stackalloc", "static", "string", "struct", "this", "true", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "value", "var", "virtual", "void", "volatile", "where", "and", "or", "not"];
+const JS_KW: &[&str] = &["var", "let", "const", "function", "class", "extends", "new", "this", "super", "typeof", "instanceof", "delete", "void", "async", "of", "true", "false", "null", "undefined", "static", "get", "set", "NaN", "Infinity"];
+const TS_KW: &[&str] = &["var", "let", "const", "function", "class", "extends", "new", "this", "super", "typeof", "instanceof", "delete", "void", "async", "of", "true", "false", "null", "undefined", "static", "get", "set", "NaN", "Infinity", "interface", "type", "enum", "implements", "public", "private", "protected", "readonly", "declare", "namespace", "module", "abstract", "as", "is", "infer", "keyof", "satisfies", "override", "accessor", "asserts", "any", "string", "number", "boolean", "symbol", "bigint", "object", "never", "unknown"];
 const SHELL_KW: &[&str] = &["function", "local", "export", "readonly", "declare", "echo", "cd", "set", "unset", "source", "alias", "exit", "true", "false", "shift", "trap", "eval", "exec", "printf", "test"];
 const DOCKER_KW: &[&str] = &["FROM", "RUN", "CMD", "COPY", "ADD", "ENV", "ARG", "WORKDIR", "EXPOSE", "ENTRYPOINT", "VOLUME", "USER", "LABEL", "AS", "HEALTHCHECK", "SHELL", "ONBUILD", "STOPSIGNAL", "MAINTAINER", "function", "local", "export", "echo", "cd", "set", "true", "false"];
 const MAKE_KW: &[&str] = &["include", "-include", "sinclude", "ifeq", "ifneq", "ifdef", "ifndef", "endif", "define", "endef", "export", "unexport", "override", "private", "vpath", "echo", "cd", "true", "false", "shell", "wildcard", "patsubst", "subst", "foreach", "addprefix", "addsuffix", "filter", "filter-out", "notdir", "basename", "dir", "abspath", "realpath", "strip", "sort", "word", "words", "call", "origin", "error", "warning", "info", "eval"];
@@ -500,9 +534,11 @@ fn spec(lang: Lang) -> Spec {
     const SLASH: &[&str] = &["//"];
     const HASH: &[&str] = &["#"];
     const CBLOCK: Option<(&str, &str)> = Some(("/*", "*/"));
-    let base = Spec { line: SLASH, block: CBLOCK, quotes: b"\"'", kw: &[], ci: false, dollar_vars: false, multiline_strings: false, types: true, triple: false, interp: b"", sigil: b'$', interp_names: false, prefixes: &[], hash: Hash::Off, keys: 0, heredoc: false, dash_words: false, regex: false, nested: false, esc: b'\\', raw: b"", raw_triple: false, raw_prefix: false, cs_strings: false, swift: false, lua_long: false, here_strings: false, percent_vars: false, digit_quote: false };
+    let base = Spec { lang, ctl: &[], soft: &[], line: SLASH, block: CBLOCK, quotes: b"\"'", kw: &[], ci: false, dollar_vars: false, multiline_strings: false, types: true, triple: false, interp: b"", sigil: b'$', interp_names: false, prefixes: &[], hash: Hash::Off, keys: 0, heredoc: false, dash_words: false, regex: false, nested: false, esc: b'\\', raw: b"", raw_triple: false, raw_prefix: false, cs_strings: false, swift: false, lua_long: false, here_strings: false, percent_vars: false, digit_quote: false };
     match lang {
         Lang::Rust => Spec {
+            ctl: RUST_CTL,
+            soft: &["yield"],
             kw: &["as", "async", "const", "crate", "dyn", "enum", "extern", "false", "fn", "impl", "let", "mod", "move", "mut", "pub", "ref", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "where", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "bool", "char", "str"],
             quotes: b"\"",
             multiline_strings: true,
@@ -512,13 +548,17 @@ fn spec(lang: Lang) -> Spec {
             ..base
         },
         Lang::JavaScript | Lang::TypeScript => Spec {
-            kw: &["var", "let", "const", "function", "class", "extends", "new", "this", "super", "typeof", "instanceof", "delete", "void", "async", "of", "true", "false", "null", "undefined", "static", "get", "set", "interface", "type", "enum", "implements", "public", "private", "protected", "readonly", "declare", "namespace", "abstract", "as", "keyof", "any", "string", "number", "boolean", "never", "unknown"],
+            kw: if lang == Lang::TypeScript { TS_KW } else { JS_KW },
+            ctl: JS_CTL,
+            soft: &["from", "of", "static", "get", "set", "async", "type", "declare", "namespace", "module", "abstract", "as", "is", "infer", "satisfies", "override", "accessor", "asserts", "readonly"],
             quotes: b"\"'`",
             interp: b"`",
             regex: true,
             ..base
         },
         Lang::Python => Spec {
+            ctl: PY_CTL,
+            soft: &["match", "case"],
             line: HASH,
             block: None,
             kw: &["and", "as", "assert", "async", "class", "def", "del", "global", "is", "lambda", "nonlocal", "not", "or", "None", "True", "False", "self", "cls"],
@@ -526,25 +566,26 @@ fn spec(lang: Lang) -> Spec {
             prefixes: &["r", "u", "b", "f", "rb", "br", "fr", "rf"],
             ..base
         },
-        Lang::Go => Spec { kw: &["chan", "const", "defer", "func", "go", "interface", "map", "package", "range", "struct", "type", "var", "nil", "true", "false", "string", "int", "int64", "int32", "uint", "byte", "rune", "bool", "error", "float64", "any", "fallthrough"], quotes: b"\"'`", raw: b"`", ..base },
-        Lang::Java => Spec { kw: JAVA_KW, triple: true, ..base },
-        Lang::CSharp => Spec { kw: JAVA_KW, triple: true, raw_triple: true, hash: Hash::Directive, cs_strings: true, ..base },
-        Lang::Kotlin => Spec { kw: JAVA_KW, triple: true, raw_triple: true, interp: b"\"", interp_names: true, nested: true, ..base },
-        Lang::C | Lang::Cpp => Spec { kw: C_KW, hash: Hash::Directive, digit_quote: true, prefixes: &["L", "u", "U", "u8", "R", "LR", "uR", "UR", "u8R"], ..base },
-        Lang::Swift => Spec { kw: SWIFT_KW, quotes: b"\"", triple: true, hash: Hash::Directive, nested: true, swift: true, ..base },
-        Lang::Dart => Spec { kw: DART_KW, triple: true, interp: b"\"'", interp_names: true, prefixes: &["r"], raw_prefix: true, nested: true, ..base },
-        Lang::Scala => Spec { kw: SCALA_KW, triple: true, raw_triple: true, nested: true, ..base },
-        Lang::R => Spec { line: HASH, block: None, kw: R_KW, types: false, ..base },
-        Lang::Php => Spec { line: &["//", "#"], kw: &["abstract", "array", "as", "class", "clone", "const", "declare", "echo", "extends", "final", "function", "global", "implements", "include", "include_once", "instanceof", "interface", "isset", "list", "namespace", "new", "null", "print", "private", "protected", "public", "require", "require_once", "static", "trait", "true", "false", "unset", "var", "fn", "self", "parent", "php"], dollar_vars: true, interp: b"\"", interp_names: true, heredoc: true, ..base },
-        Lang::Ruby => Spec { line: HASH, block: Some(("=begin", "\n=end")), heredoc: true, kw: &["alias", "and", "begin", "class", "def", "defined?", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "self", "super", "true", "false", "undef", "ensure", "require", "attr_accessor", "puts"], interp: b"\"`", sigil: b'#', ..base },
-        Lang::Lua => Spec { line: &["--"], block: None, lua_long: true, kw: &["and", "function", "local", "nil", "not", "or", "repeat", "true", "false", "self", "require"], types: false, ..base },
-        Lang::Shell => Spec { line: HASH, block: None, kw: SHELL_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, raw: b"'", ..base },
-        Lang::Dockerfile => Spec { line: HASH, block: None, kw: DOCKER_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, raw: b"'", ..base },
-        Lang::Makefile => Spec { line: HASH, block: None, kw: MAKE_KW, dollar_vars: true, types: false, ..base },
+        Lang::Go => Spec { ctl: GO_CTL, kw: &["chan", "const", "defer", "func", "go", "interface", "map", "package", "range", "struct", "type", "var", "nil", "true", "false", "iota", "string", "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "byte", "rune", "bool", "error", "float32", "float64", "complex64", "complex128", "any", "fallthrough"], quotes: b"\"'`", raw: b"`", ..base },
+        Lang::Java => Spec { ctl: JAVA_CTL, soft: &["record", "sealed", "permits", "yield", "when", "in", "def"], kw: JAVA_KW, triple: true, ..base },
+        Lang::CSharp => Spec { ctl: CS_CTL, soft: &["async", "record", "partial", "required", "yield", "when", "from", "select", "value", "where", "global", "and", "or", "not", "event"], kw: CS_KW, triple: true, raw_triple: true, hash: Hash::Directive, cs_strings: true, ..base },
+        Lang::Kotlin => Spec { ctl: KOTLIN_CTL, soft: &["actual", "annotation", "by", "data", "enum", "expect", "external", "infix", "init", "inner", "open", "operator", "out", "value", "where"], kw: KOTLIN_KW, triple: true, raw_triple: true, interp: b"\"", interp_names: true, nested: true, ..base },
+        Lang::C | Lang::Cpp => Spec { ctl: C_CTL, kw: C_KW, hash: Hash::Directive, digit_quote: true, prefixes: &["L", "u", "U", "u8", "R", "LR", "uR", "UR", "u8R"], ..base },
+        Lang::Swift => Spec { ctl: SWIFT_CTL, kw: SWIFT_KW, quotes: b"\"", triple: true, hash: Hash::Directive, nested: true, swift: true, ..base },
+        Lang::Dart => Spec { ctl: DART_CTL, soft: &["get", "set", "on", "show", "hide", "part", "when", "base", "sync", "library", "extension"], kw: DART_KW, triple: true, interp: b"\"'", interp_names: true, prefixes: &["r"], raw_prefix: true, nested: true, ..base },
+        Lang::Scala => Spec { ctl: SCALA_CTL, soft: &["end", "then", "using", "extension", "inline", "opaque", "transparent"], kw: SCALA_KW, triple: true, raw_triple: true, nested: true, ..base },
+        Lang::R => Spec { line: HASH, block: None, ctl: R_CTL, kw: R_KW, types: false, ..base },
+        Lang::Php => Spec { ctl: PHP_CTL, line: &["//", "#"], kw: &["abstract", "array", "as", "class", "clone", "const", "declare", "echo", "extends", "final", "function", "global", "implements", "include", "include_once", "instanceof", "interface", "isset", "list", "namespace", "new", "null", "print", "private", "protected", "public", "require", "require_once", "static", "trait", "true", "false", "unset", "var", "fn", "self", "parent", "php"], dollar_vars: true, interp: b"\"", interp_names: true, heredoc: true, ..base },
+        Lang::Ruby => Spec { ctl: RUBY_CTL, regex: true, line: HASH, block: Some(("=begin", "\n=end")), heredoc: true, kw: &["alias", "and", "begin", "class", "def", "defined?", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "self", "super", "true", "false", "undef", "ensure", "require", "attr_accessor", "puts"], interp: b"\"`", sigil: b'#', ..base },
+        Lang::Lua => Spec { ctl: LUA_CTL, line: &["--"], block: None, lua_long: true, kw: &["and", "function", "local", "nil", "not", "or", "repeat", "true", "false", "self", "require"], types: false, ..base },
+        Lang::Shell => Spec { ctl: SHELL_CTL, line: HASH, block: None, kw: SHELL_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, raw: b"'", ..base },
+        Lang::Dockerfile => Spec { ctl: SHELL_CTL, line: HASH, block: None, kw: DOCKER_KW, dollar_vars: true, multiline_strings: true, types: false, interp: b"\"", interp_names: true, keys: b'=', heredoc: true, raw: b"'", ..base },
+        Lang::Makefile => Spec { ctl: SHELL_CTL, line: HASH, block: None, kw: MAKE_KW, dollar_vars: true, types: false, ..base },
         Lang::PowerShell => Spec {
+            ctl: PS_CTL,
             line: HASH,
             block: Some(("<#", "#>")),
-            kw: &["function", "param", "begin", "process", "class", "enum", "filter", "trap", "exit", "$true", "$false", "$null", "-eq", "-ne", "-gt", "-lt", "-ge", "-le", "-and", "-or", "-not", "-like", "-match"],
+            kw: &["function", "param", "begin", "process", "class", "enum", "filter", "trap", "exit", "$true", "$false", "$null", "-eq", "-ne", "-gt", "-lt", "-ge", "-le", "-and", "-or", "-not", "-xor", "-like", "-notlike", "-match", "-notmatch", "-contains", "-notcontains", "-in", "-notin", "-is", "-isnot", "-as", "-replace", "-split", "-join", "-f"],
             ci: true,
             dollar_vars: true,
             multiline_strings: true,
@@ -557,14 +598,14 @@ fn spec(lang: Lang) -> Spec {
             here_strings: true,
             ..base
         },
-        Lang::Batch => Spec { line: &["::", "rem "], block: None, quotes: b"\"", kw: &["echo", "set", "call", "exit", "setlocal", "endlocal", "not", "exist", "defined", "errorlevel", "off", "on", "shift", "pause", "title", "cd", "start"], ci: true, types: false, dash_words: true, esc: 0, percent_vars: true, ..base },
+        Lang::Batch => Spec { ctl: BATCH_CTL, line: &["::", "rem "], block: None, quotes: b"\"", kw: &["echo", "set", "call", "exit", "setlocal", "endlocal", "not", "exist", "defined", "errorlevel", "off", "on", "shift", "pause", "title", "cd", "start"], ci: true, types: false, dash_words: true, esc: 0, percent_vars: true, ..base },
         // `#` is a MySQL comment only before a space: `#temp` is a T-SQL temp table.
-        Lang::Sql => Spec { line: &["--", "# ", "#\t"], kw: SQL_KW, ci: true, types: false, ..base },
+        Lang::Sql => Spec { line: &["--", "# ", "#\t"], ctl: SQL_CTL, kw: SQL_KW, ci: true, multiline_strings: true, types: false, ..base },
         Lang::GraphQl => Spec { line: HASH, block: None, quotes: b"\"", kw: GQL_KW, dollar_vars: true, triple: true, keys: b':', ..base },
         Lang::Proto => Spec { kw: PROTO_KW, ..base },
-        Lang::Hcl => Spec { line: &["#", "//"], quotes: b"\"", kw: HCL_KW, types: false, interp: b"\"", keys: b'=', heredoc: true, ..base },
-        Lang::Nginx => Spec { line: HASH, block: None, kw: NGINX_KW, dollar_vars: true, types: false, ..base },
-        Lang::Mermaid => Spec { line: &["%%"], block: None, quotes: b"\"", kw: &["flowchart", "graph", "sequenceDiagram", "classDiagram", "stateDiagram-v2", "stateDiagram", "erDiagram", "gantt", "pie", "mindmap", "gitGraph", "timeline", "journey", "subgraph", "participant", "actor", "autonumber", "class", "section", "title", "dateFormat", "alt", "opt", "note", "commit", "branch", "checkout", "merge", "LR", "TB", "TD", "RL", "BT"], types: false, ..base },
+        Lang::Hcl => Spec { line: &["#", "//"], quotes: b"\"", ctl: HCL_CTL, kw: HCL_KW, types: false, interp: b"\"", keys: b'=', heredoc: true, ..base },
+        Lang::Nginx => Spec { line: HASH, block: None, ctl: &["return", "break"], kw: NGINX_KW, dollar_vars: true, types: false, ..base },
+        Lang::Mermaid => Spec { ctl: MERMAID_CTL, line: &["%%"], block: None, quotes: b"\"", kw: &["flowchart", "graph", "sequenceDiagram", "classDiagram", "stateDiagram-v2", "stateDiagram", "erDiagram", "gantt", "pie", "mindmap", "gitGraph", "timeline", "journey", "subgraph", "participant", "actor", "autonumber", "class", "section", "title", "dateFormat", "alt", "opt", "note", "commit", "branch", "checkout", "merge", "LR", "TB", "TD", "RL", "BT"], types: false, ..base },
         _ => Spec { line: &[], block: None, quotes: b"", types: false, ..base },
     }
 }
@@ -572,25 +613,42 @@ fn spec(lang: Lang) -> Spec {
 /// Files bigger than this are shown without colors (the editor stays responsive).
 pub const MAX_HIGHLIGHT: usize = 2 * 1024 * 1024;
 
+/// Text style on top of the color (Markdown emphasis).
+#[derive(Clone, Copy, PartialEq)]
+enum Style {
+    None,
+    Italic,
+    Strike,
+}
+
 struct Out<'a> {
     sections: Vec<LayoutSection>,
     font: &'a FontId,
-    run: (usize, Color32),
+    run: (usize, Color32, Style),
 }
 
 impl Out<'_> {
     fn push(&mut self, start: usize, end: usize, color: Color32) {
+        self.styled(start, end, color, Style::None);
+    }
+    fn styled(&mut self, start: usize, end: usize, color: Color32, style: Style) {
         if start >= end {
             return;
         }
-        if color != self.run.1 {
+        if (color, style) != (self.run.1, self.run.2) {
             self.flush(start);
-            self.run = (start, color);
+            self.run = (start, color, style);
         }
     }
     fn flush(&mut self, at: usize) {
         if at > self.run.0 {
-            self.sections.push(LayoutSection { leading_space: 0.0, wrap_indent: 0.0, byte_range: self.run.0.into()..at.into(), format: TextFormat { font_id: self.font.clone(), color: self.run.1, ..Default::default() } });
+            let mut format = TextFormat { font_id: self.font.clone(), color: self.run.1, ..Default::default() };
+            match self.run.2 {
+                Style::None => {}
+                Style::Italic => format.italics = true,
+                Style::Strike => format.strikethrough = Stroke::new(1.0, self.run.1),
+            }
+            self.sections.push(LayoutSection { leading_space: 0.0, wrap_indent: 0.0, byte_range: self.run.0.into()..at.into(), format });
         }
         self.run.0 = at;
     }
@@ -602,7 +660,7 @@ fn ident_byte(c: u8) -> bool {
 
 /// Builds the colored layout for `text` (no wrapping; the caller sets `wrap`).
 pub fn job(text: &str, lang: Lang, c: &Colors, font: &FontId) -> LayoutJob {
-    let mut out = Out { sections: Vec::with_capacity(text.len() / 6 + 1), font, run: (0, c.plain) };
+    let mut out = Out { sections: Vec::with_capacity(text.len() / 6 + 1), font, run: (0, c.plain, Style::None) };
     if text.len() <= MAX_HIGHLIGHT {
         GROUPS.with(|g| *g.borrow_mut() = Some(Groups { base: text.as_ptr() as usize, len: text.len(), walks: Vec::new() }));
         let _clear = GroupsGuard;
@@ -648,6 +706,8 @@ fn lex(lang: Lang, t: &str, start: usize, c: &Colors, o: &mut Out) {
         Lang::Nginx => conf(t, start, c, o),
         Lang::Csv => csv(t, start, None, c, o),
         Lang::Tsv => csv(t, start, Some(b'\t'), c, o),
+        // A template: HTML around `<?php … ?>`. Without a tag (a pasted snippet) it is all code.
+        Lang::Php if t[start..].contains("<?") => markup(t, start, lang, c, o),
         _ => code(t, start, &spec(lang), c, o),
     }
 }
@@ -1212,6 +1272,175 @@ fn regex_end(b: &[u8], i: usize, fails: &mut Option<RegexFails>) -> Option<usize
     None
 }
 
+/// Where `code` is in JSX: `<Tag attr={x}>text {expr}</Tag>`.
+enum JsxAt {
+    /// Between `<Tag` and its `>`.
+    Tag,
+    /// Between `<Tag>` and `</Tag>`: text, where a `'` opens no string.
+    Children,
+    /// In `{…}`, with the count of braces open inside it.
+    Expr(usize),
+}
+
+struct Jsx {
+    /// JavaScript or TypeScript.
+    lang: bool,
+    stack: Vec<JsxAt>,
+    /// Name -> where its last `</name` starts, collected at the first `<` that may be a tag.
+    closers: Option<std::collections::HashMap<String, usize>>,
+}
+
+/// End of a JSX tag or attribute name: `div`, `Menu.Item`, `data-id`, `xlink:href`.
+fn jsx_name_end(b: &[u8], mut j: usize) -> usize {
+    while j < b.len() && (ident_byte(b[j]) || b"-.:$".contains(&b[j])) {
+        j += 1;
+    }
+    j
+}
+
+impl Jsx {
+    /// Whether the `<` at `i` opens an element. TypeScript's `<T>(x)` and `<any>x` look the same:
+    /// they have no `</T` later on and no `/>`.
+    fn opens(&mut self, t: &str, start: usize, i: usize) -> bool {
+        let b = t.as_bytes();
+        if !b.get(i + 1).is_some_and(|&x| x == b'>' || x == b'_' || x == b'$' || x.is_ascii_alphabetic()) {
+            return false;
+        }
+        let prev = b[start..i].iter().rposition(|x| !x.is_ascii_whitespace()).map(|p| start + p);
+        let arrow = prev.is_some_and(|p| p > start && b[p] == b'>' && b[p - 1] == b'=');
+        if !arrow && !regex_start(b, start, i) {
+            return false;
+        }
+        let ne = jsx_name_end(b, i + 1);
+        let closers = self.closers.get_or_insert_with(|| t[start..].match_indices("</").map(|(p, _)| (t[start + p + 2..jsx_name_end(b, start + p + 2)].to_string(), start + p)).collect());
+        if closers.get(&t[i + 1..ne]).is_some_and(|&p| p > i) {
+            return true;
+        }
+        // `<img src={x} />`: looked for nearby only.
+        let mut j = ne;
+        let lim = b.len().min(ne + 1024);
+        while j < lim {
+            match b[j] {
+                b'>' => return b[j - 1] == b'/',
+                b'<' | b';' | b'(' => return false,
+                b'{' => match brace_end(&b[..lim], j + 1, true) {
+                    Some(e) => j = e,
+                    None => return false,
+                },
+                q @ (b'"' | b'\'') => match b[j + 1..lim].iter().position(|&x| x == q) {
+                    Some(k) => j += k + 1,
+                    None => return false,
+                },
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// `<Tag` at `i`: colors it and returns its end. Components are types, as in Dark+.
+    fn open(&mut self, t: &str, i: usize, c: &Colors, o: &mut Out) -> usize {
+        let ne = jsx_name_end(t.as_bytes(), i + 1);
+        o.push(i, i + 1, c.punct);
+        self.name(t, i + 1, ne, c, o);
+        self.stack.push(JsxAt::Tag);
+        ne
+    }
+
+    fn name(&self, t: &str, from: usize, to: usize, c: &Colors, o: &mut Out) {
+        let part = t.as_bytes().get(from).is_some_and(u8::is_ascii_uppercase) || t[from..to].contains('.');
+        o.push(from, to, if part { c.typ } else { c.tag });
+    }
+
+    /// Colors the piece of JSX at `i` and returns its end; None where plain code goes on.
+    fn step(&mut self, t: &str, start: usize, i: usize, c: &Colors, o: &mut Out) -> Option<usize> {
+        let b = t.as_bytes();
+        let n = b.len();
+        let ch = b[i];
+        match self.stack.last_mut() {
+            None | Some(JsxAt::Expr(_)) if ch == b'<' => self.opens(t, start, i).then(|| self.open(t, i, c, o)),
+            None => None,
+            Some(JsxAt::Expr(depth)) => {
+                if ch == b'{' {
+                    *depth += 1;
+                } else if ch == b'}' && *depth > 0 {
+                    *depth -= 1;
+                } else if ch == b'}' {
+                    self.stack.pop();
+                    o.push(i, i + 1, c.kw);
+                    return Some(i + 1);
+                }
+                None
+            }
+            Some(JsxAt::Tag) => match ch {
+                b'>' => {
+                    self.stack.pop();
+                    if b[i - 1] != b'/' {
+                        self.stack.push(JsxAt::Children);
+                    }
+                    o.push(i, i + 1, c.punct);
+                    Some(i + 1)
+                }
+                b'{' => {
+                    self.stack.push(JsxAt::Expr(0));
+                    o.push(i, i + 1, c.kw);
+                    Some(i + 1)
+                }
+                // Attribute strings have no escapes and may span lines.
+                b'"' | b'\'' => {
+                    let e = b[i + 1..].iter().position(|&x| x == ch).map_or(n, |k| i + k + 2);
+                    o.push(i, e, c.string);
+                    Some(e)
+                }
+                _ if ident_byte(ch) || ch == b'$' => {
+                    let e = jsx_name_end(b, i);
+                    o.push(i, e, c.attr);
+                    Some(e)
+                }
+                // `<Menu<Item> …>`: type arguments.
+                b'<' => {
+                    let e = b[i..].iter().take(256).position(|&x| x == b'>' || x == b'\n').map_or(i + 1, |k| i + k + 1);
+                    o.push(i, e, c.typ);
+                    Some(e)
+                }
+                b'/' if matches!(b.get(i + 1), Some(b'/' | b'*')) => None,
+                _ => {
+                    o.push(i, i + 1, c.punct);
+                    Some(i + 1)
+                }
+            },
+            Some(JsxAt::Children) => match ch {
+                b'<' if b.get(i + 1) == Some(&b'/') => {
+                    let ne = jsx_name_end(b, i + 2);
+                    let ws = ne + b[ne..].iter().take_while(|x| x.is_ascii_whitespace()).count();
+                    let e = if b.get(ws) == Some(&b'>') { ws + 1 } else { ne };
+                    o.push(i, i + 2, c.punct);
+                    self.name(t, i + 2, ne, c, o);
+                    o.push(ne, e, c.punct);
+                    self.stack.pop();
+                    Some(e)
+                }
+                b'<' if b.get(i + 1).is_some_and(|&x| x == b'>' || ident_byte(x)) => Some(self.open(t, i, c, o)),
+                b'{' => {
+                    self.stack.push(JsxAt::Expr(0));
+                    o.push(i, i + 1, c.kw);
+                    Some(i + 1)
+                }
+                b'&' if entity_end(b, i).is_some() => {
+                    let e = entity_end(b, i).unwrap_or(i + 1);
+                    o.push(i, e, c.kw);
+                    Some(e)
+                }
+                _ => {
+                    let e = i + 1 + b[i + 1..].iter().position(|x| b"<{&".contains(x)).unwrap_or(n - i - 1);
+                    o.push(i, e, c.plain);
+                    Some(e)
+                }
+            },
+        }
+    }
+}
+
 fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
     let b = t.as_bytes();
     let n = b.len();
@@ -1220,6 +1449,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
     let mut heredoc: Option<(usize, usize)> = None;
     let mut def_next = false;
     let mut regex_fails = None;
+    let mut jsx = Jsx { lang: matches!(s.lang, Lang::JavaScript | Lang::TypeScript), stack: Vec::new(), closers: None };
     while i < n {
         let ch = b[i];
         if ch == b'\n' {
@@ -1233,6 +1463,34 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
         // Whitespace keeps the current color: fewer sections to lay out.
         if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
             i += 1;
+            continue;
+        }
+        if jsx.lang {
+            if let Some(e) = jsx.step(t, start, i, c, o) {
+                i = e;
+                continue;
+            }
+        }
+        // `\"` or `\'` outside quotes (shells, PowerShell `` `" ``) is a character: it opened a string.
+        if s.esc != 0 && ch == s.esc && matches!(s.lang, Lang::Shell | Lang::Dockerfile | Lang::Makefile | Lang::PowerShell | Lang::Nginx) {
+            let e = if matches!(b.get(i + 1), None | Some(b'\n' | b'\r')) { i + 1 } else { (i + 1 + utf8_len(b[i + 1])).min(n) };
+            o.push(i, e, if e == i + 1 { c.punct } else { c.esc });
+            i = e;
+            continue;
+        }
+        // SQL `` `order` `` (MySQL) is a name, whatever word it holds.
+        if ch == b'`' && s.lang == Lang::Sql {
+            if let Some(k) = b[i + 1..].iter().take(130).position(|&x| x == b'`' || x == b'\n').filter(|&k| b[i + 1 + k] == b'`') {
+                o.push(i, i + k + 2, c.plain);
+                i += k + 2;
+                continue;
+            }
+        }
+        // Ruby `:symbol`.
+        if ch == b':' && s.lang == Lang::Ruby && b.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic() || *x == b'_') && (i == start || !(ident_byte(b[i - 1]) || b[i - 1] == b':')) {
+            let e = i + 1 + b[i + 1..].iter().take_while(|&&x| ident_byte(x)).count();
+            o.push(i, e, c.kw);
+            i = e;
             continue;
         }
         let def = std::mem::replace(&mut def_next, false);
@@ -1257,7 +1515,7 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
         }
         // Line comment. In shells `a#b` is a word, and Batch `rem` needs a word start; elsewhere
         // `x = 1# c` (Python, Ruby) and `x=1--c` (Lua, SQL) are comments.
-        if s.line.iter().any(|l| starts_with_ci(&b[i..], l.as_bytes(), s.ci) && (i == 0 || !ident_byte(b[i - 1]) || !((s.dollar_vars && l.starts_with('#')) || l.as_bytes()[0].is_ascii_alphabetic()))) {
+        if !(s.lang == Lang::Php && b[i..].starts_with(b"#[")) && s.line.iter().any(|l| starts_with_ci(&b[i..], l.as_bytes(), s.ci) && (i == 0 || !ident_byte(b[i - 1]) || !((s.dollar_vars && l.starts_with('#')) || l.as_bytes()[0].is_ascii_alphabetic()))) {
             let end = line_end(b, i);
             o.push(i, end, c.comment);
             i = end;
@@ -1384,7 +1642,8 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             i = j;
             continue;
         }
-        if ident_byte(ch) || (ch == b'@' && i + 1 < n && b[i + 1].is_ascii_alphabetic()) {
+        // `@decorator`, but not `git@host` nor make's `@echo` / a shell's `@scope/pkg`.
+        if ident_byte(ch) || (ch == b'@' && i + 1 < n && b[i + 1].is_ascii_alphabetic() && (i == 0 || !ident_byte(b[i - 1])) && !matches!(s.lang, Lang::Shell | Lang::Dockerfile | Lang::Makefile)) {
             let mut j = i + 1;
             while j < n && (ident_byte(b[j]) || (s.dash_words && b[j] == b'-' && j + 1 < n && b[j + 1].is_ascii_alphabetic())) {
                 j += 1;
@@ -1446,14 +1705,24 @@ fn code(t: &str, start: usize, s: &Spec, c: &Colors, o: &mut Out) {
             }
             let next = b.get(k).copied().unwrap_or(0);
             let after = b.get(k + 1).copied().unwrap_or(0);
+            // `map.get(`, `x.type`, `p->next`: a member, never a keyword (but `..end` is a range).
+            let member = i > start && ((b[i - 1] == b'.' && (i < start + 2 || b[i - 2] != b'.')) || (matches!(s.lang, Lang::C | Lang::Cpp | Lang::Php) && b[i - 1] == b'>' && i >= start + 2 && b[i - 2] == b'-')) && !matches!(word, "await" | "class" | "this" | "new" | "super");
+            let spaced = k > j;
+            let soft_off = s.soft.contains(&word) && !(ident_byte(next) || b"\"'`#$@".contains(&next) || (spaced && b"([{*".contains(&next)));
+            // `{ type: 1, in: 2 }`, `(from: 0)`: an object key or argument label.
+            let label = || (next == b':' && after != b':' || next == b'?' && after == b':') && word != "default" && matches!(s.lang, Lang::JavaScript | Lang::TypeScript | Lang::Swift | Lang::Dart | Lang::CSharp | Lang::Ruby) && b[start..i].iter().rev().find(|x| !x.is_ascii_whitespace()).is_some_and(|x| b"{,(;".contains(x));
+            let word_kw = !member && !soft_off;
             let color = if ch == b'@' {
+                c.func
+            } else if def && !s.kw.is_empty() && !s.ci {
+                // `function get()`, `fn default()`: a name, whatever it is called.
                 c.func
             } else if s.keys != 0 && next == s.keys && !matches!(after, b'=' | b'>' | b'~') && !(next == b':' && after == b':') {
                 // Before keywords: HCL `count = 2`.
                 c.key
-            } else if is(s.kw) {
+            } else if word_kw && is(s.kw) && !label() {
                 c.kw
-            } else if is(CONTROL) && !s.kw.is_empty() {
+            } else if word_kw && is(s.ctl) && !label() {
                 c.ctl
             } else if def || next == b'(' || (next == b'!' && matches!(after, b'(' | b'[' | b'{')) {
                 c.func
@@ -1637,12 +1906,20 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
     let mut line_start = true;
     // YAML `key: |` block: lines indented deeper than this are text.
     let mut block: Option<usize> = None;
+    // Brackets open: a line that starts with `[` inside a TOML array is no table, and `,` ends a
+    // YAML scalar only in `[a, b]` / `{a: 1}`.
+    let mut flow = 0usize;
+    // Column a block scalar's text must be deeper than: the key's in `- run: |`, else the `-`'s.
+    let mut col = 0usize;
+    let mut ls = b[..start].iter().rposition(|&x| x == b'\n').map_or(0, |p| p + 1);
     let mut i = start;
     while i < n {
         let ch = b[i];
         if ch == b'\n' {
             line_start = true;
             i += 1;
+            ls = i;
+            col = 0;
             if let Some(ind) = block {
                 let e = line_end(b, i);
                 let indent = b[i..e].iter().take_while(|&&x| x == b' ').count();
@@ -1672,8 +1949,10 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
             i = end;
             continue;
         }
-        if ch == b'[' && at_line_start && kind == Data::Toml {
+        if ch == b'[' && at_line_start && flow == 0 && kind == Data::Toml {
+            // Up to a comment, which may hold a `]` itself.
             let end = line_end(b, i);
+            let end = t[i..end].find(" #").map_or(end, |k| i + k);
             let close = t[i..end].rfind(']').map(|k| i + k + 1).unwrap_or(end);
             o.push(i, close, c.tag);
             i = close;
@@ -1697,6 +1976,9 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
             }
             let is_key = k < n && (b[k] == b':' || (b[k] == b'=' && kind == Data::Toml));
             let base = if is_key { c.key } else { c.string };
+            if is_key && flow == 0 {
+                col = i - ls;
+            }
             // `'…'` has no escapes in YAML and TOML.
             if ch == b'"' {
                 escaped(b, i, j, base, c, o);
@@ -1708,6 +1990,7 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
         }
         if ch == b'-' && at_line_start && (i + 1 >= n || b" \t\r\n-".contains(&b[i + 1])) {
             o.push(i, i + 1, c.punct);
+            col = i - ls;
             i += 1;
             line_start = true;
             continue;
@@ -1725,8 +2008,8 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
                 q += 1;
             }
             if q >= n || matches!(b[q], b'\n' | b'\r' | b'#') {
-                let ls = b[..i].iter().rposition(|&x| x == b'\n').map_or(0, |p| p + 1);
-                block = Some(b[ls..].iter().take_while(|&&x| x == b' ').count());
+                // A sibling key after `- run: |` was taken for the block's text.
+                block = Some(col);
                 o.push(i, k, c.ctl);
                 i = k;
                 continue;
@@ -1734,7 +2017,23 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
         }
         // Bare word; YAML plain scalars keep quotes and `:` not followed by a space.
         let mut j = i;
-        while j < n {
+        // A YAML scalar is all its words: `the 5 best, yes` is one string, `my key: x` one key.
+        // Tags, anchors and aliases are single words.
+        let scalar = yaml && !b"!&*".contains(&ch) && !(flow > 0 && b",[]{}".contains(&ch)) && !b"[{:".contains(&ch);
+        while scalar && j < n {
+            let next = b.get(j + 1).copied().unwrap_or(b'\n');
+            match b[j] {
+                b'\n' => break,
+                b' ' | b'\t' if next == b'#' => break,
+                b':' if b" \t\r\n".contains(&next) || (flow > 0 && b",[]{}".contains(&next)) => break,
+                b',' | b'[' | b']' | b'{' | b'}' if flow > 0 => break,
+                _ => j += 1,
+            }
+        }
+        while j > i && b" \t\r".contains(&b[j - 1]) {
+            j -= 1;
+        }
+        while !scalar && j < n {
             let x = b[j];
             let stop = match x {
                 b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}' => true,
@@ -1748,6 +2047,11 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
             j += 1;
         }
         if j == i {
+            match ch {
+                b'[' | b'{' => flow += 1,
+                b']' | b'}' => flow = flow.saturating_sub(1),
+                _ => {}
+            }
             o.push(i, i + 1, c.punct);
             i += 1;
             continue;
@@ -1758,7 +2062,10 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
             k += 1;
         }
         let w0 = word.as_bytes()[0];
-        let color = if kind != Data::Json && k < n && ((b[k] == b'=' && kind == Data::Toml) || (b[k] == b':' && yaml && (k + 1 >= n || b" \r\n".contains(&b[k + 1])))) {
+        let color = if kind != Data::Json && k < n && ((b[k] == b'=' && kind == Data::Toml) || (b[k] == b':' && yaml && (k + 1 >= n || b" \t\r\n".contains(&b[k + 1])))) {
+            if flow == 0 {
+                col = i - ls;
+            }
             c.key
         } else if kind == Data::Json && k < n && b[k] == b':' {
             c.key
@@ -1770,6 +2077,8 @@ fn data(t: &str, start: usize, c: &Colors, o: &mut Out, kind: Data) {
             c.kw
         } else if matches!(word, "true" | "false" | "null") || (yaml && matches!(word, "True" | "False" | "Null" | "yes" | "no" | "on" | "off" | "~")) {
             c.kw
+        } else if yaml && word.contains(' ') {
+            c.string
         } else if w0.is_ascii_digit() || (word.len() > 1 && (w0 == b'-' || w0 == b'+' || w0 == b'.') && word.as_bytes()[1].is_ascii_digit()) {
             c.number
         } else if kind == Data::Json {
@@ -1809,7 +2118,13 @@ fn ini(t: &str, start: usize, c: &Colors, o: &mut Out) {
                         o.push(ks, e, c.key);
                         o.push(e, e + 1, c.punct);
                         let v = e + 1 + b[e + 1..le].iter().take_while(|&&x| x == b' ' || x == b'\t').count();
-                        let val = t[v..le].trim_end();
+                        // `KEY=x # note`, `key = x ; note`: a trailing comment, outside quotes.
+                        let q = match b.get(v) {
+                            Some(&q @ (b'"' | b'\'')) if v < le => b[v + 1..le].iter().position(|&x| x == q).map_or(v, |p| v + p + 2),
+                            _ => v,
+                        };
+                        let cut = [" #", "\t#", " ; ", "\t; "].iter().filter_map(|m| t[q..le].find(m)).min().map_or(le, |p| q + p + 1);
+                        let val = t[v..cut].trim_end();
                         let color = if ["true", "false", "yes", "no", "on", "off"].iter().any(|w| w.eq_ignore_ascii_case(val)) {
                             c.kw
                         } else if !val.is_empty() && val.bytes().all(|x| x.is_ascii_digit() || x == b'.' || x == b'-') && val.as_bytes()[0] != b'.' {
@@ -1817,7 +2132,8 @@ fn ini(t: &str, start: usize, c: &Colors, o: &mut Out) {
                         } else {
                             c.string
                         };
-                        o.push(v, le, color);
+                        o.push(v, cut, color);
+                        o.push(cut, le, c.comment);
                     }
                     None => o.push(ks, le, c.plain),
                 }
@@ -1848,14 +2164,38 @@ fn entity_end(b: &[u8], i: usize) -> Option<usize> {
     ok.then_some(i + 2 + len)
 }
 
+/// The `<?php … ?>`, `<?= … ?>` or `<? … ?>` at `i`: colors it and returns its end.
+fn php_tag(t: &str, i: usize, s: &Spec, c: &Colors, o: &mut Out) -> usize {
+    let b = t.as_bytes();
+    let k = i + if starts_with_ci(&b[i..], b"<?php", true) { 5 } else { 2 + (b.get(i + 2) == Some(&b'=')) as usize };
+    let close = t[k..].find("?>").map(|p| k + p);
+    let end = close.unwrap_or(t.len());
+    o.push(i, k, c.tag);
+    code(&t[..end], k, s, c, o);
+    let e = close.map_or(end, |p| p + 2);
+    o.push(end, e, c.tag);
+    e
+}
+
 /// HTML / XML / Vue / Svelte: tags, attributes, entities; `<script>` and `<style>` bodies, `{{ }}`,
 /// Svelte `{…}` and Vue directive values in their own language.
 fn markup(t: &str, start: usize, lang: Lang, c: &Colors, o: &mut Out) {
     let b = t.as_bytes();
     let n = b.len();
     let js = spec(Lang::JavaScript);
+    let php = (lang == Lang::Php).then(|| spec(Lang::Php));
     let mut i = start;
     while i < n {
+        if let Some(s) = php.as_ref().filter(|_| b[i..].starts_with(b"<?") && !starts_with_ci(&b[i..], b"<?xml", true)) {
+            i = php_tag(t, i, s, c, o);
+            continue;
+        }
+        // `a < b` in text is no tag: it colored everything up to the next `>` as attributes.
+        if b[i] == b'<' && !b.get(i + 1).is_some_and(|&x| ident_byte(x) || b"/!?".contains(&x)) {
+            o.push(i, i + 1, c.plain);
+            i += 1;
+            continue;
+        }
         if b[i..].starts_with(b"<!--") {
             let end = t[i..].find("-->").map(|k| i + k + 3).unwrap_or(n);
             o.push(i, end, c.comment);
@@ -1886,7 +2226,24 @@ fn markup(t: &str, start: usize, lang: Lang, c: &Colors, o: &mut Out) {
             let mut dir = false;
             while j < n && b[j] != b'>' {
                 let x = b[j];
-                if x == b'"' || x == b'\'' {
+                if let Some(s) = php.as_ref().filter(|_| b[j..].starts_with(b"<?")) {
+                    j = php_tag(t, j, s, c, o);
+                } else if let Some(s) = php.as_ref().filter(|_| x == b'"' || x == b'\'') {
+                    // `href="<?= $url ?>"`: code inside the value, its quotes included.
+                    let mut from = j;
+                    j += 1;
+                    while j < n && b[j] != x {
+                        if b[j..].starts_with(b"<?") {
+                            o.push(from, j, c.string);
+                            j = php_tag(t, j, s, c, o);
+                            from = j;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    j = (j + 1).min(n);
+                    o.push(from, j, c.string);
+                } else if x == b'"' || x == b'\'' {
                     let found = t[j + 1..].find(x as char);
                     let e = found.map(|k| j + 1 + k + 1).unwrap_or(n);
                     // Unclosed, the code runs to the end of the text (cutting off its last byte
@@ -1983,8 +2340,173 @@ fn markup(t: &str, start: usize, lang: Lang, c: &Colors, o: &mut Out) {
     }
 }
 
+/// `---`, `***`, `* * *`: a horizontal rule (or the line under a heading, `===`).
+fn md_rule(line: &str) -> bool {
+    let l = line.trim();
+    let m = l.as_bytes().first().copied().unwrap_or(0);
+    b"-*_=".contains(&m) && l.bytes().all(|x| x == m || x == b' ' || x == b'\t') && l.bytes().filter(|&x| x == m).count() >= 3
+}
+
+/// Inline Markdown of `line` from `i` on: code, links, addresses, tags, `**bold**`, `*italic*`,
+/// `~~strike~~`, `\*` escapes. `start` is the line's offset. Returns true when it ends inside a `<!--`.
+fn md_inline(line: &str, start: usize, mut i: usize, base: Color32, c: &Colors, o: &mut Out) -> bool {
+    let b = line.as_bytes();
+    let n = b.len();
+    let table = line.trim_start().starts_with('|');
+    // The next `]` at or after a position, found once and reused (looking again at every `[`
+    // of a long line took seconds). `[a] [b](u)`: only `[b]` is the link text.
+    let mut link: Option<Option<usize>> = None;
+    // Marks known to have no end further on this line: `*`, `**`, `_`, `__`, `~~`, `<…>`. Whether a
+    // mark can close does not depend on where it opened, so one failed search answers the rest.
+    let mut none = [false; 6];
+    // Same for code spans, by length of the backtick run.
+    let mut no_code: Vec<usize> = Vec::new();
+    while i < n {
+        let x = b[i];
+        if x == b'\\' && b.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+            o.push(start + i, start + i + 2, c.esc);
+            i += 2;
+            continue;
+        }
+        if x == b'`' {
+            // A span closes with a run of the same length: `` ``a`b`` ``.
+            let len = b[i..].iter().take_while(|&&y| y == b'`').count();
+            let mut j = i + len;
+            let mut end = None;
+            while !no_code.contains(&len) && j < n {
+                if b[j] != b'`' {
+                    j += 1;
+                    continue;
+                }
+                let run = b[j..].iter().take_while(|&&y| y == b'`').count();
+                j += run;
+                if run == len {
+                    end = Some(j);
+                    break;
+                }
+            }
+            if end.is_none() && no_code.len() < 64 {
+                no_code.push(len);
+            }
+            let e = end.unwrap_or(i + len);
+            o.push(start + i, start + e, if end.is_some() { c.string } else { base });
+            i = e;
+            continue;
+        }
+        if b[i..].starts_with(b"<!--") {
+            let end = line[i + 4..].find("-->").map(|k| i + 4 + k + 3);
+            o.push(start + i, start + end.unwrap_or(n), c.comment);
+            match end {
+                Some(e) => i = e,
+                None => return true,
+            }
+            continue;
+        }
+        // `<br>`, `</details>`, `<https://x>`.
+        if x == b'<' && !none[5] && b.get(i + 1).is_some_and(|&y| y == b'/' || y.is_ascii_alphabetic()) {
+            match line[i..].find('>') {
+                Some(k) => {
+                    let auto = line[i..i + k].contains("://");
+                    o.push(start + i, start + i + k + 1, if auto && !line[i..i + k].contains(' ') { c.func } else { c.tag });
+                    i += k + 1;
+                    continue;
+                }
+                None => none[5] = true,
+            }
+        }
+        if x == b'[' {
+            if link.is_some_and(|l| l.is_some_and(|p| p < i)) {
+                link = None;
+            }
+            let next = *link.get_or_insert_with(|| line[i..].find(']').map(|k| i + k));
+            if let Some(close) = next.filter(|&k| b.get(k + 1) == Some(&b'(')) {
+                if let Some(end) = line[close..].find(')') {
+                    let end = close + end + 1;
+                    o.push(start + i, start + close + 1, c.key);
+                    o.push(start + close + 1, start + end, c.func);
+                    i = end;
+                    continue;
+                }
+                // No `)` after it: no link anywhere further on this line.
+                link = Some(None);
+            }
+        }
+        // A bare address, so that `_` and `*` in it are no emphasis.
+        if x == b'h' && (b[i..].starts_with(b"https://") || b[i..].starts_with(b"http://")) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
+            let mut e = i + b[i..].iter().take_while(|&&y| !y.is_ascii_whitespace() && !b"<>`|)]\"".contains(&y)).count();
+            while b".,;:!?*_~'".contains(&b[e - 1]) {
+                e -= 1;
+            }
+            o.push(start + i, start + e, c.func);
+            i = e;
+            continue;
+        }
+        if matches!(x, b'*' | b'_' | b'~') {
+            let run = b[i..].iter().take_while(|&&y| y == x).count();
+            let two = run >= 2;
+            // Opens before a non-space; `_` only at a word's edge (`snake_case`).
+            let opens = b.get(i + run).is_some_and(|y| !y.is_ascii_whitespace()) && !(x == b'_' && i > 0 && ident_byte(b[i - 1])) && (two || x != b'~') && run <= 3;
+            let slot = match x {
+                b'*' => two as usize,
+                b'_' => 2 + two as usize,
+                _ => 4,
+            };
+            let w = 1 + two as usize;
+            if opens && !none[slot] {
+                let mut j = i + run;
+                let mut end = None;
+                while j < n {
+                    if b[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if b[j] != x {
+                        j += 1;
+                        continue;
+                    }
+                    let r = b[j..].iter().take_while(|&&y| y == x).count();
+                    let closes = !b[j - 1].is_ascii_whitespace() && !(x == b'_' && b.get(j + r).is_some_and(|&y| ident_byte(y)));
+                    // `*a **b** c*`: a run of two is not the end of a single mark.
+                    if closes && (r == w || r >= 3) {
+                        // `***both***` ends with all three.
+                        end = Some(j + r.min(run));
+                        break;
+                    }
+                    j += r;
+                }
+                match end {
+                    Some(e) => {
+                        match x {
+                            b'~' => o.styled(start + i, start + e, c.punct, Style::Strike),
+                            _ if run == 2 => o.push(start + i, start + e, c.typ),
+                            _ => o.styled(start + i, start + e, c.typ, Style::Italic),
+                        }
+                        i = e;
+                        continue;
+                    }
+                    None => none[slot] = true,
+                }
+            }
+            o.push(start + i, start + i + run, base);
+            i += run;
+            continue;
+        }
+        if table && x == b'|' {
+            o.push(start + i, start + i + 1, c.punct);
+            i += 1;
+            continue;
+        }
+        let w = utf8_len(x);
+        o.push(start + i, (start + i + w).min(start + n), base);
+        i += w;
+    }
+    false
+}
+
 fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
     let mut pos = from;
+    // Inside a `<!-- … -->` that spans lines.
+    let mut comment = false;
     // YAML front matter at the top of the file.
     if from == 0 && (t.starts_with("---\n") || t.starts_with("---\r\n")) {
         if let Some(k) = t[3..].find("\n---") {
@@ -2003,7 +2525,8 @@ fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
         pos += line.len();
         let trimmed = line.trim_start();
         let tb = trimmed.as_bytes();
-        let marker = if trimmed.starts_with("```") { b'`' } else if trimmed.starts_with("~~~") { b'~' } else { 0 };
+        // ``` ```x``` ``` on one line is a code span: as a fence it swallowed the rest of the file.
+        let marker = if trimmed.starts_with("```") && !trimmed.trim_start_matches('`').contains('`') { b'`' } else if trimmed.starts_with("~~~") { b'~' } else { 0 };
         if let Some((m, len, lang, body)) = fence {
             let run = tb.iter().take_while(|&&x| x == m).count();
             if marker == m && run >= len && trimmed[run..].trim().is_empty() {
@@ -2018,13 +2541,23 @@ fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
             }
             continue;
         }
+        if comment {
+            let e = line.find("-->").map(|k| k + 3);
+            o.push(start, start + e.unwrap_or(line.len()), c.comment);
+            if let Some(e) = e {
+                comment = md_inline(line, start, e, c.plain, c, o);
+            }
+            continue;
+        }
         if marker != 0 {
             let len = tb.iter().take_while(|&&x| x == marker).count();
             fence = Some((marker, len, Lang::from_fence(&trimmed[len..]), pos));
             o.push(start, pos, c.string);
             continue;
         }
-        if trimmed.starts_with('#') {
+        // A heading needs its space: `#tag` is text.
+        let hashes = tb.iter().take_while(|&&x| x == b'#').count();
+        if (1..=6).contains(&hashes) && tb.get(hashes).is_none_or(u8::is_ascii_whitespace) {
             o.push(start, pos, c.kw);
             continue;
         }
@@ -2032,59 +2565,29 @@ fn markdown(t: &str, from: usize, c: &Colors, o: &mut Out) {
             o.push(start, pos, c.comment);
             continue;
         }
-        let b = line.as_bytes();
+        if md_rule(line) {
+            o.push(start, pos, c.punct);
+            continue;
+        }
         let mut i = 0;
         let indent = line.len() - trimmed.len();
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-            o.push(start, start + indent + 1, c.ctl);
-            i = indent + 1;
-        } else {
-            let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-            if digits > 0 && trimmed.as_bytes().get(digits) == Some(&b'.') {
-                o.push(start, start + indent + digits + 1, c.ctl);
-                i = indent + digits + 1;
+        let digits = tb.iter().take_while(|x| x.is_ascii_digit()).count();
+        let mark = match tb.first() {
+            Some(b'-' | b'*' | b'+') => 1,
+            Some(_) if (1..=9).contains(&digits) && matches!(tb.get(digits), Some(b'.' | b')')) => digits + 1,
+            _ => 0,
+        };
+        // The space after it tells `1. item` from `3.14`.
+        if mark > 0 && tb.get(mark).is_none_or(u8::is_ascii_whitespace) {
+            i = indent + mark;
+            o.push(start, start + i, c.ctl);
+            // `- [ ] task`, `- [x] done`.
+            if matches!(tb.get(mark..mark + 5), Some([b' ', b'[', b' ' | b'x' | b'X', b']', b' '])) {
+                o.push(start + i + 1, start + i + 4, c.kw);
+                i += 4;
             }
         }
-        // The next `]` at or after a position, found once and reused (looking again at every `[`
-        // of a long line took seconds). `[a] [b](u)`: only `[b]` is the link text.
-        let mut link: Option<Option<usize>> = None;
-        while i < b.len() {
-            if b[i] == b'`' {
-                let end = line[i + 1..].find('`').map(|k| i + 1 + k + 1).unwrap_or(b.len());
-                o.push(start + i, start + end, c.string);
-                i = end;
-                continue;
-            }
-            if b[i] == b'[' {
-                if link.is_some_and(|l| l.is_some_and(|p| p < i)) {
-                    link = None;
-                }
-                let next = *link.get_or_insert_with(|| line[i..].find(']').map(|k| i + k));
-                if let Some(close) = next.filter(|&k| b.get(k + 1) == Some(&b'(')) {
-                    if let Some(end) = line[close..].find(')') {
-                        let end = close + end + 1;
-                        o.push(start + i, start + close + 1, c.key);
-                        o.push(start + close + 1, start + end, c.func);
-                        i = end;
-                        continue;
-                    }
-                    // No `)` after it: no link anywhere further on this line.
-                    link = Some(None);
-                }
-            }
-            if b[i..].starts_with(b"**") || b[i..].starts_with(b"__") {
-                let m = &line[i..i + 2];
-                if let Some(end) = line[i + 2..].find(m) {
-                    let end = i + 2 + end + 2;
-                    o.push(start + i, start + end, c.typ);
-                    i = end;
-                    continue;
-                }
-            }
-            let w = utf8_len(b[i]);
-            o.push(start + i, (start + i + w).min(start + b.len()), c.plain);
-            i += w;
-        }
+        comment = md_inline(line, start, i, c.plain, c, o);
     }
     if let Some((_, _, lang, body)) = fence {
         if lang == Lang::Plain {
@@ -3901,5 +4404,183 @@ mod tests {
         // A theme change rebuilds even at the same version.
         assert_eq!(cache.get_versioned(2, "x y", Lang::Rust, false, FG, &f).sections[0].format.color, FG);
         assert_eq!(cache.get_versioned(3, "let", Lang::Rust, false, FG, &f).sections[0].format.color, Colors::new(false, FG).kw);
+    }
+
+    #[test]
+    fn markdown_emphasis_has_its_own_style() {
+        let c = cs();
+        let l = Lang::Markdown;
+        let fmt = |src: &str, needle: &str| {
+            let at = src.find(needle).unwrap();
+            run(src, l).sections.iter().find(|s| s.byte_range.start.0 <= at && at < s.byte_range.end.0).unwrap().format.clone()
+        };
+        let src = "a *it é* _un_ **bo** ***both*** ~~gone~~ end\n";
+        for w in ["it é", "_un_", "both"] {
+            assert!(fmt(src, w).italics && fmt(src, w).color == c.typ, "{w}");
+        }
+        assert!(!fmt(src, "bo").italics);
+        assert_eq!(fmt(src, "bo").color, c.typ);
+        assert!(fmt(src, "gone").strikethrough.width > 0.0);
+        assert_eq!(fmt(src, "end"), fmt("end", "end"));
+        // Not emphasis: spaces around the mark, inside words, escaped, unclosed, in an address.
+        for plain in ["2 * 3 * 4", "snake_case_name", "\\*a\\* b", "a* b*", "*open", "~~open", "file*.txt"] {
+            assert!(run(plain, l).sections.iter().all(|s| !s.format.italics && s.format.strikethrough.width == 0.0), "{plain}");
+        }
+        assert_eq!(color("see https://a.vn/x_y_z.", l, "_y_"), c.func);
+        assert_eq!(color("see https://a.vn/x_y_z.", l, "z."), c.func);
+        assert_eq!(color_n("see https://a.vn/x_y_z.", l, ".", 1), FG);
+    }
+
+    #[test]
+    fn markdown_blocks_and_code_spans() {
+        let c = cs();
+        let l = Lang::Markdown;
+        // A one-line span of three backticks opens no fence; an unclosed backtick is text.
+        assert_eq!(color("```x```\nafter\n", l, "after"), FG);
+        assert_eq!(color("a `b c\n", l, "b c"), FG);
+        assert_eq!(color("``a`b`` c\n", l, "b``"), c.string);
+        assert_eq!(color("3.14 is pi", l, "3"), FG);
+        assert_eq!(color("2) two", l, "2"), c.ctl);
+        assert_eq!(color("- [x] done", l, "[x]"), c.kw);
+        assert_eq!(color("#tag", l, "#"), FG);
+        assert_eq!(color("***\n", l, "*"), c.punct);
+        let src = "<!-- a\nb --> c <br>\n";
+        assert_eq!(color(src, l, "b"), c.comment);
+        assert_eq!(color(src, l, "c"), FG);
+        assert_eq!(color(src, l, "<br>"), c.tag);
+    }
+
+    /// Names that are control words in another language, members and object keys are plain.
+    #[test]
+    fn names_are_not_keywords() {
+        let c = cs();
+        assert_eq!(color("String::from(x)", Lang::Rust, "from"), c.func);
+        assert_eq!(color("let end = done;", Lang::Rust, "end"), FG);
+        assert_eq!(color("0..end", Lang::Rust, "end"), FG);
+        assert_eq!(color("fut.await", Lang::Rust, "await"), c.ctl);
+        assert_eq!(color("data.get(1)", Lang::Java, "data"), FG);
+        assert_eq!(color("data.get(1)", Lang::Java, "get"), c.func);
+        assert_eq!(color("data class A", Lang::Kotlin, "data"), c.kw);
+        let ts = "type A = { type: string; from?: number };\nconst type = a.type;";
+        assert_eq!(color_n(ts, Lang::TypeScript, "type", 0), c.kw);
+        assert_eq!(color_n(ts, Lang::TypeScript, "type", 1), FG);
+        assert_eq!(color(ts, Lang::TypeScript, "from"), FG);
+        assert_eq!(color_n(ts, Lang::TypeScript, "type", 2), FG);
+        assert_eq!(color_n(ts, Lang::TypeScript, "type", 3), FG);
+        assert_eq!(color("import a from \"b\"", Lang::JavaScript, "from"), c.ctl);
+        assert_eq!(color("switch (x) { default: 1 }", Lang::JavaScript, "default"), c.ctl);
+        assert_eq!(color("match = re.match(a)", Lang::Python, "match"), FG);
+        assert_eq!(color("match x:", Lang::Python, "match"), c.ctl);
+        assert_eq!(color("select u.date, `order`", Lang::Sql, "date"), FG);
+        assert_eq!(color("select u.date, `order`", Lang::Sql, "order"), FG);
+    }
+
+    #[test]
+    fn jsx_tags_text_and_expressions() {
+        let c = cs();
+        let l = Lang::TypeScript;
+        let src = "return <div id=\"a\" on={() => { go(1) }}>Don't {if (x) \"s\"} <Row b /> it's</div>;\nconst z = 'q';";
+        assert_eq!(color(src, l, "div id"), c.tag);
+        assert_eq!(color(src, l, "id="), c.attr);
+        assert_eq!(color(src, l, "go"), c.func);
+        assert_eq!(color(src, l, "Don't"), FG);
+        assert_eq!(color(src, l, "\"s\""), c.string);
+        assert_eq!(color(src, l, "Row"), c.typ);
+        assert_eq!(color(src, l, "it's"), FG);
+        assert_eq!(color(src, l, "const"), c.kw);
+        assert_eq!(color(src, l, "'q'"), c.string);
+        // Not JSX: comparisons, generics, casts.
+        for (src, w) in [("a < b && c > 'd'", "'d'"), ("const f = <T,>(x: T) => 'd'", "'d'"), ("const f = <any>x + 'd'", "'d'"), ("f<T>('d')", "'d'")] {
+            assert_eq!(color(src, l, w), c.string, "{src}");
+        }
+    }
+
+    #[test]
+    fn php_templates_are_html_outside_the_tags() {
+        let c = cs();
+        let src = "<p title=\"<?= $t ?>x\">Don't</p>\n<?php foreach ($a as $b): // c ?>\n<b>y</b>";
+        assert_eq!(color(src, Lang::Php, "p title"), c.tag);
+        assert_eq!(color(src, Lang::Php, "$t"), c.key);
+        assert_eq!(color(src, Lang::Php, "x\""), c.string);
+        assert_eq!(color(src, Lang::Php, "Don't"), FG);
+        assert_eq!(color(src, Lang::Php, "foreach"), c.ctl);
+        assert_eq!(color(src, Lang::Php, "b>y"), c.tag);
+        assert_eq!(color("#[Route]\n# c", Lang::Php, "Route"), c.typ);
+        assert_eq!(color("1 < 2 and <b>", Lang::Html, "2"), FG);
+    }
+
+    #[test]
+    fn yaml_scalars_and_block_siblings() {
+        let c = cs();
+        let l = Lang::Yaml;
+        let src = "- run: |\n    a: b\n  env:\n    my key: the 5 best, yes # n\n- >\n  text\n- [a, 5, {k: true}]\n";
+        assert_eq!(color(src, l, "a: b"), c.string);
+        assert_eq!(color(src, l, "env"), c.key);
+        assert_eq!(color(src, l, "my"), c.key);
+        assert_eq!(color(src, l, "5 best"), c.string);
+        assert_eq!(color(src, l, "yes"), c.string);
+        assert_eq!(color(src, l, "# n"), c.comment);
+        assert_eq!(color(src, l, "text"), c.string);
+        assert_eq!(color(src, l, "5,"), c.number);
+        assert_eq!(color(src, l, "k:"), c.key);
+        assert_eq!(color(src, l, "true"), c.kw);
+        let toml = "a = [\n  [1, 2],\n]\n[t] # [x]\n";
+        assert_eq!(color(toml, Lang::Toml, "1"), c.number);
+        assert_eq!(color(toml, Lang::Toml, "[t]"), c.tag);
+        assert_eq!(color(toml, Lang::Toml, "[x]"), c.comment);
+        assert_eq!(color("A=\"x # y\" # n\nB=#fff", Lang::Ini, "# y"), c.string);
+        assert_eq!(color("A=\"x # y\" # n\nB=#fff", Lang::Ini, "# n"), c.comment);
+        assert_eq!(color("A=\"x # y\" # n\nB=#fff", Lang::Ini, "#fff"), c.string);
+    }
+
+    #[test]
+    fn quotes_escaped_outside_strings_open_none() {
+        let c = cs();
+        assert_eq!(color("echo \\\"hi\\\" x", Lang::Shell, "hi"), FG);
+        assert_eq!(color("echo it\\'s \"q\"", Lang::Shell, "\"q\""), c.string);
+        assert_eq!(color("scp git@host.vn a", Lang::Shell, "host"), FG);
+        assert_eq!(color("x if y =~ /it's/ # c", Lang::Ruby, "# c"), c.comment);
+        assert_eq!(color("a :end", Lang::Ruby, ":end"), c.kw);
+        assert_eq!(color("a = 'x\ny' -- c", Lang::Sql, "y'"), c.string);
+    }
+
+    /// One long line or file of the new constructs, none of them closed.
+    #[test]
+    fn new_constructs_stay_linear() {
+        for (tok, l) in [("*a ", Lang::Markdown), ("a **b _c ~~d ", Lang::Markdown), ("`a``b ", Lang::Markdown), ("<a ", Lang::Markdown), ("<!--", Lang::Markdown), ("=<a ", Lang::TypeScript), ("=<a {", Lang::TypeScript), ("=<b>'", Lang::TypeScript), ("=<b></b", Lang::TypeScript), ("<? \"", Lang::Php), ("<a \"<?", Lang::Php), ("a: ", Lang::Yaml), ("[a #", Lang::Yaml), ("`a ", Lang::Sql), ("{in: ", Lang::JavaScript)] {
+            let src = tok.repeat(200_000 / tok.len());
+            let t = std::time::Instant::now();
+            assert_covers(&src, l);
+            assert!(t.elapsed() < std::time::Duration::from_secs(3), "{l:?} {tok:?}: {:?}", t.elapsed());
+        }
+        for l in Lang::ALL {
+            for src in ["<é", "<a é", "<a é='", "*é*", "~~é~~", "\\é", "`é", "a: é #é", "<?=é", "<a \"<?é", "=<a>é</é>", "=<a b='é", "=<a <é>", "A= \"é", ":é", "=<a>{é"] {
+                assert_covers(src, l);
+            }
+        }
+    }
+
+    #[test]
+    fn colors_read_on_every_surface() {
+        let lum = |c: Color32| {
+            let f = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            let [r, g, b, _] = c.to_array();
+            0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+        };
+        // White, warm paper; the dark editor, its raised surface.
+        for (dark, bgs) in [(false, [[255u8, 255, 255], [0xf6, 0xf1, 0xe7]]), (true, [[0x1e, 0x1f, 0x22], [0x2b, 0x2d, 0x30]])] {
+            let c = Colors::new(dark, FG);
+            for (name, x) in [("kw", c.kw), ("ctl", c.ctl), ("string", c.string), ("comment", c.comment), ("number", c.number), ("typ", c.typ), ("func", c.func), ("key", c.key), ("tag", c.tag), ("attr", c.attr), ("punct", c.punct), ("add", c.add), ("del", c.del), ("esc", c.esc), ("regex", c.regex), ("sel", c.sel), ("cssval", c.cssval)] {
+                for [r, g, b] in bgs {
+                    let (p, q) = (lum(x), lum(Color32::from_rgb(r, g, b)));
+                    let ratio = (p.max(q) + 0.05) / (p.min(q) + 0.05);
+                    let min = if !dark && matches!(name, "attr" | "esc") { 4.0 } else { 4.5 };
+                    assert!(ratio >= min, "{name} dark={dark}: {ratio:.2}");
+                }
+            }
+        }
     }
 }
