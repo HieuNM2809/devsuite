@@ -1569,7 +1569,7 @@ struct Wifi {
     show: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Debug)]
 struct Contact {
     family: String,
     given: String,
@@ -1582,14 +1582,14 @@ struct Contact {
     note: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Debug)]
 struct Email {
     to: String,
     subject: String,
     body: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Debug)]
 struct Phone {
     number: String,
     message: String,
@@ -1725,7 +1725,7 @@ fn phone_payload(p: &Phone) -> String {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, PartialEq, Debug)]
 struct Event {
     title: String,
     location: String,
@@ -1783,6 +1783,225 @@ fn event_payload(e: &Event) -> String {
     }
     v.push_str("END:VEVENT");
     v
+}
+
+// --- Reading codes back into their form ---------------------------------------------------
+
+/// The contents of a contact, e-mail, phone or event code, ready to edit (Wi-Fi has its own
+/// reader, [`wifi_from_payload`]).
+#[derive(Clone, PartialEq, Debug)]
+enum Filled {
+    Contact(Contact),
+    Email(Email),
+    Phone(Phone),
+    Event(Event),
+}
+
+impl Filled {
+    fn payload(&self) -> String {
+        match self {
+            Filled::Contact(c) => vcard_payload(c),
+            Filled::Email(e) => email_payload(e),
+            Filled::Phone(p) => phone_payload(p),
+            Filled::Event(e) => event_payload(e),
+        }
+    }
+}
+
+/// Reads a code's text into the form that makes such codes; None when no form fits or nothing
+/// would be filled in. What the forms have no box for is left out.
+fn filled_from_payload(payload: &str) -> Option<Filled> {
+    let text = payload.trim();
+    let starts = |head: &str| text.get(..head.len()).filter(|h| h.eq_ignore_ascii_case(head)).map(|_| &text[head.len()..]);
+    let f = if starts("BEGIN:VCARD").is_some() {
+        Filled::Contact(contact_from_vcard(text)?)
+    } else if starts("BEGIN:VEVENT").is_some() || starts("BEGIN:VCALENDAR").is_some() {
+        Filled::Event(event_from_ical(text)?)
+    } else if let Some(rest) = starts("mailto:") {
+        Filled::Email(email_from_mailto(rest))
+    } else if let Some(rest) = starts("tel:") {
+        Filled::Phone(Phone { number: unpct(rest.split(';').next().unwrap_or("")), message: String::new() })
+    } else if let Some(rest) = starts("smsto:") {
+        let (number, message) = rest.split_once(':').unwrap_or((rest, ""));
+        Filled::Phone(Phone { number: number.into(), message: message.into() })
+    } else if let Some(rest) = starts("sms:") {
+        let (number, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let message = query.split('&').filter_map(|q| q.split_once('=')).find(|(k, _)| k.eq_ignore_ascii_case("body")).map(|(_, v)| unpct(v)).unwrap_or_default();
+        Filled::Phone(Phone { number: unpct(number), message })
+    } else {
+        return None;
+    };
+    // Several numbers (or a message glued on with "&"): the form keeps only the digits and would
+    // join them into one wrong number.
+    if matches!(&f, Filled::Phone(p) if p.number.contains([',', ';', '&'])) {
+        return None;
+    }
+    (!f.payload().is_empty()).then_some(f)
+}
+
+/// Undoes percent-encoding; a "%" without two hex digits after it stays as it is.
+fn unpct(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], hex(b.get(i + 1)), hex(b.get(i + 2))) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn email_from_mailto(rest: &str) -> Email {
+    let (to, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut e = Email { to: unpct(to), ..Default::default() };
+    for (k, v) in query.split('&').filter_map(|q| q.split_once('=')) {
+        if k.eq_ignore_ascii_case("subject") {
+            e.subject = unpct(v);
+        } else if k.eq_ignore_ascii_case("body") {
+            e.body = unpct(v).replace("\r\n", "\n");
+        }
+    }
+    e
+}
+
+/// The `NAME;PARAMS:value` lines of a vCard or iCalendar text as (name in capitals without a
+/// group, parameters in capitals, value still escaped); folded lines are joined.
+fn card_lines(text: &str) -> Vec<(String, String, String)> {
+    let mut lines: Vec<String> = Vec::new();
+    for l in text.lines() {
+        match (l.strip_prefix([' ', '\t']), lines.last_mut()) {
+            (Some(more), Some(last)) => last.push_str(more),
+            _ => lines.push(l.to_string()),
+        }
+    }
+    lines
+        .iter()
+        .filter_map(|l| {
+            let (key, value) = l.split_once(':')?;
+            let (name, params) = key.split_once(';').unwrap_or((key, ""));
+            let name = name.rsplit('.').next().unwrap_or(name);
+            Some((name.trim().to_ascii_uppercase(), params.to_ascii_uppercase(), value.to_string()))
+        })
+        .collect()
+}
+
+/// The parts of a vCard value between unescaped ";", with the escapes undone.
+fn card_parts(s: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        let last = parts.last_mut().unwrap();
+        match c {
+            '\\' => match chars.next() {
+                Some('n' | 'N') => last.push('\n'),
+                Some(c) => last.push(c),
+                None => {}
+            },
+            ';' => parts.push(String::new()),
+            c => last.push(c),
+        }
+    }
+    parts
+}
+
+/// A vCard value that is one text: a ";" its maker forgot to escape belongs to it.
+fn card_plain(s: &str) -> String {
+    card_parts(s).join(";").trim().to_string()
+}
+
+/// A vCard value made of parts (company, address): those that are not empty, joined by ", ".
+fn card_text(s: &str) -> String {
+    card_parts(s).iter().map(|x| x.trim()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
+}
+
+fn contact_from_vcard(text: &str) -> Option<Contact> {
+    let lines = card_lines(text);
+    // vCard 2.1 writes accents as =C3=A9: better no form than garbled names.
+    if lines.iter().any(|l| l.1.contains("QUOTED-PRINTABLE")) {
+        return None;
+    }
+    // The first line of a kind that is not empty: a card may list several phones.
+    let get = |name: &str| lines.iter().filter(|l| l.0 == name).map(|l| l.2.as_str()).find(|v| !card_text(v).is_empty()).unwrap_or("");
+    let n = card_parts(get("N"));
+    let part = |i: usize| n.get(i).map(|s| s.trim()).unwrap_or("");
+    let mut c = Contact {
+        family: part(0).into(),
+        given: [part(1), part(2)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" "),
+        org: card_text(get("ORG")),
+        title: card_plain(get("TITLE")),
+        phone: card_plain(get("TEL")),
+        email: card_plain(get("EMAIL")),
+        url: card_plain(get("URL")),
+        address: card_text(get("ADR")),
+        note: card_plain(get("NOTE")),
+    };
+    // Some phones write "tel:" links as the number.
+    if let Some(p) = c.phone.strip_prefix("tel:") {
+        c.phone = p.split(';').next().unwrap_or("").to_string();
+    }
+    let full = card_plain(get("FN"));
+    // Our own nameless cards repeat the company, phone or e-mail as FN: that is no name.
+    if c.family.is_empty() && c.given.is_empty() && ![&c.org, &c.phone, &c.email].contains(&&full) {
+        c.given = full;
+    }
+    Some(c)
+}
+
+/// The first event of an iCalendar text. None without a start this can read, or with a named
+/// time zone (its hours would silently mean this machine's zone).
+fn event_from_ical(text: &str) -> Option<Event> {
+    let all = card_lines(text);
+    let from = all.iter().position(|l| l.0 == "BEGIN" && l.2.trim().eq_ignore_ascii_case("VEVENT"))?;
+    // Only the event's own lines: a reminder inside it (VALARM) has a DESCRIPTION too.
+    let mut depth = 0;
+    let mut lines = Vec::new();
+    for l in &all[from + 1..] {
+        match l.0.as_str() {
+            "BEGIN" => depth += 1,
+            "END" if depth == 0 => break,
+            "END" => depth -= 1,
+            _ if depth == 0 => lines.push(l),
+            _ => {}
+        }
+    }
+    let get = |name: &str| lines.iter().find(|l| l.0 == name);
+    let text_of = |name: &str| get(name).map(|l| card_plain(&l.2)).unwrap_or_default();
+    let (_, params, start) = get("DTSTART")?;
+    if params.contains("TZID") {
+        return None;
+    }
+    let start = start.trim();
+    let all_day = !start.contains('T');
+    let shown = |t: chrono::NaiveDateTime| {
+        use chrono::Timelike;
+        t.format(if all_day { "%Y-%m-%d" } else if t.second() != 0 { "%Y-%m-%d %H:%M:%S" } else { "%Y-%m-%d %H:%M" }).to_string()
+    };
+    let start = ical_time(start)?;
+    let mut end = get("DTEND").and_then(|l| ical_time(l.2.trim()));
+    if all_day {
+        // iCalendar's end is the day after the last one.
+        end = end.and_then(|e| e.date().pred_opt()).and_then(|d| d.and_hms_opt(0, 0, 0)).filter(|e| *e > start);
+    }
+    Some(Event { title: text_of("SUMMARY"), location: text_of("LOCATION"), start: shown(start), end: end.map(shown).unwrap_or_default(), all_day, note: text_of("DESCRIPTION") })
+}
+
+/// "20251231", "20251231T090000" or "20251231T020000Z" (UTC, turned into this machine's time).
+fn ical_time(s: &str) -> Option<chrono::NaiveDateTime> {
+    use chrono::{NaiveDate, NaiveDateTime};
+    if !s.contains('T') {
+        return NaiveDate::parse_from_str(s, "%Y%m%d").ok()?.and_hms_opt(0, 0, 0);
+    }
+    let t = NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y%m%dT%H%M%S").ok()?;
+    Some(if s.ends_with('Z') { t.and_utc().with_timezone(&chrono::Local).naive_local() } else { t })
 }
 
 // --- Checking the forms -------------------------------------------------------------------
@@ -1946,7 +2165,9 @@ fn redact_wifi(payload: &str) -> String {
     let Some(body) = payload.strip_prefix("WIFI:") else { return payload.to_string() };
     let mut out = String::from("WIFI:");
     for field in wifi_fields(body) {
-        if !field.starts_with("P:") && !field.is_empty() {
+        // Other makers may write "p:" or a space before it: that is a password all the same.
+        let password = field.trim_start().get(..2).is_some_and(|k| k.eq_ignore_ascii_case("P:"));
+        if !password && !field.is_empty() {
             out.push_str(&field);
             out.push(';');
         }
@@ -2013,8 +2234,6 @@ fn wifi_from_payload(payload: &str) -> Option<Wifi> {
     (!w.ssid.is_empty()).then_some(w)
 }
 
-/// Adds a code to the top of the history: the same content moves up instead of repeating, and
-/// the oldest drop off past HISTORY_MAX.
 /// What of a payload may be written to the history file, whatever form made it: a Wi-Fi code
 /// (also one scanned and used as text) loses its password, and a one-time-password secret
 /// (otpauth://) is never kept. None: do not store it.
@@ -2030,6 +2249,8 @@ fn history_safe(payload: &str) -> Option<String> {
     Some(payload.to_string())
 }
 
+/// Adds a code to the top of the history: the same content moves up instead of repeating, and
+/// the oldest drop off past HISTORY_MAX.
 fn push_history(list: &mut Vec<HistoryItem>, kind: Preset, payload: &str, ecl: Ecl, at: i64) {
     let Some(payload) = history_safe(payload) else { return };
     if payload.is_empty() {
@@ -2337,7 +2558,11 @@ fn slug(s: &str, max: usize) -> String {
 fn batch_stem(i: usize, total: usize, line: &str, named: bool) -> String {
     let width = total.max(1).to_string().len().max(3);
     let n = format!("{:0width$}", i + 1);
-    let s = if named { slug(line, 40) } else { String::new() };
+    // A Wi-Fi password or a one-time-password secret in the list never reaches a file name.
+    // Behind other text (a table row kept whole) it cannot be cut out: the number alone.
+    let low = line.to_ascii_lowercase();
+    let inside = ["wifi:", "otpauth:", "otpauth-migration:"].iter().any(|k| low.rfind(k).is_some_and(|at| at > 0));
+    let s = if named && !inside { history_safe(line).map(|l| slug(&l, 40)).unwrap_or_default() } else { String::new() };
     if s.is_empty() {
         format!("qr-{n}")
     } else {
@@ -2389,8 +2614,15 @@ fn entry_stem(i: usize, total: usize, line: &str, named: bool) -> String {
 /// the text box slow to draw).
 const BATCH_FILE_MAX: u64 = 1 << 20;
 
-/// The lines of a text file for the batch list (a UTF-8 BOM dropped, CRLF kept as lines).
+/// The lines of a text file for the batch list (a UTF-8 BOM dropped, CRLF kept as lines). Excel's
+/// "Unicode Text" is UTF-16: read as UTF-8 it became a list of broken characters.
 fn batch_file_text(bytes: &[u8]) -> String {
+    let wide = |b: &[u8], unit: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect::<Vec<_>>());
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => return wide(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => return wide(rest, u16::from_be_bytes),
+        _ => {}
+    }
     let b = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     String::from_utf8_lossy(b).into_owned()
 }
@@ -2801,11 +3033,16 @@ impl State {
 
     /// Screenshot runs: DEVSUITE_NATIVE_QR_TAB picks the form (Text, Wifi, Contact, …) and
     /// DEVSUITE_NATIVE_QR_TEXT fills its main box, so the page can be seen with a code on it.
-    /// DEVSUITE_NATIVE_QR_SCAN scans a picture file.
+    /// DEVSUITE_NATIVE_QR_SCAN scans a picture file, DEVSUITE_NATIVE_QR_LOGO puts one in the middle
+    /// and DEVSUITE_NATIVE_QR_ASK=1 shows the question before the history is emptied.
     fn shot_content(&mut self, ctx: &egui::Context) {
         if let Some(path) = std::env::var_os("DEVSUITE_NATIVE_QR_SCAN").map(PathBuf::from) {
             self.scan_with(ctx, path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), move || load_scan_picture(&path));
         }
+        if let Some(path) = std::env::var_os("DEVSUITE_NATIVE_QR_LOGO").map(PathBuf::from) {
+            self.open_logo(ctx, path);
+        }
+        self.confirm_clear = std::env::var_os("DEVSUITE_NATIVE_QR_ASK").is_some();
         if let Some(v) = std::env::var("DEVSUITE_NATIVE_QR_TAB").ok().and_then(|s| serde_json::from_value(serde_json::Value::String(s)).ok()) {
             self.s.preset = v;
         }
@@ -2847,6 +3084,7 @@ impl State {
         match answer {
             Some(true) => {
                 self.history.clear();
+                self.history_filter.clear();
                 save_history(&self.history);
                 self.confirm_clear = false;
             }
@@ -3013,7 +3251,7 @@ impl State {
                 image::RgbaImage::from_raw(c.width() as u32, c.height() as u32, buf).map(image::DynamicImage::ImageRgba8).ok_or_else(|| t("Ảnh dán không hợp lệ").to_string())
             });
         }
-        if !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+        if !self.confirm_clear && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.scan_dialog(ctx);
         }
     }
@@ -3053,6 +3291,11 @@ impl State {
             return;
         }
         let Some(path) = rfd::FileDialog::new().set_title(t("Chọn logo")).add_filter(t("Ảnh"), &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico"]).pick_file() else { return };
+        self.open_logo(ctx, path);
+    }
+
+    /// Reads a logo picture on a worker thread; `poll_jobs` puts it on the code.
+    fn open_logo(&mut self, ctx: &egui::Context, path: PathBuf) {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -3204,7 +3447,8 @@ impl State {
                 // Seven words do not fit a narrow window: the switch would run past the right edge.
                 let font = egui::FontId::new(12.5, crate::theme::semibold());
                 let need: f32 = items.iter().map(|i| ui.fonts_mut(|f| f.layout_no_wrap(i.1.to_string(), font.clone(), p.fg).size().x) + 22.0).sum::<f32>() + 6.0;
-                if need > ui.available_width() {
+                let list = need > room;
+                if list {
                     let cur = items.iter().find(|i| i.0 == self.s.preset).map_or("", |i| i.1);
                     egui::ComboBox::from_id_salt("tb-qr-preset").selected_text(cur).width(170.0).show_ui(ui, |ui| {
                         for (v, l) in items {
@@ -3220,7 +3464,10 @@ impl State {
                 let scan_w = btn_w(t("Quét ảnh…")).max(btn_w(t("Đang quét…")));
                 let actions = scan_w + btn_w(t("Sao chép ảnh")) + btn_w(t("Lưu PNG")) + btn_w(t("Lưu SVG")) + btn_w(t("Sao chép nội dung")) + 13.0 + 30.0 + 16.0 + 7.0 * 8.0;
                 let (new_row, short) = toolbar_fit(room, need, actions);
-                if new_row {
+                // Beside the drop-down there is room for the scan button: two rows, not three.
+                let tight = list && short;
+                let rest = btn_w(t("Sao chép ảnh")) + btn_w(t("Lưu PNG")) + btn_w(t("Lưu SVG")) + 2.0 * 30.0 + 16.0 + 5.0 * 5.0;
+                if new_row && !tight {
                     ui.end_row();
                 }
                 if short {
@@ -3233,10 +3480,14 @@ impl State {
                 if r.on_hover_text(t("Đọc mã QR trong một ảnh (Ctrl+O). Có thể kéo thả hoặc dán ảnh (Ctrl+V) vào trang.")).clicked() {
                     self.scan_dialog(ui.ctx());
                 }
-                kit::tb_sep(ui, p);
+                if tight {
+                    ui.end_row();
+                } else {
+                    kit::tb_sep(ui, p);
+                }
                 let mut made = false;
                 let action = |ui: &mut egui::Ui, icon: &'static str, label: &'static str, tip: &'static str| ui.add_enabled(code.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, icon, label)).on_hover_text(tip).on_disabled_hover_text(t("Chưa có mã QR")).clicked();
-                let copy_img = action(ui, "image", t("Sao chép ảnh"), t("Sao chép mã QR vào bộ nhớ tạm dưới dạng ảnh (Ctrl+Shift+C)"));
+                let copy_img = action(ui, "image", if tight && rest > room { "" } else { t("Sao chép ảnh") }, t("Sao chép mã QR vào bộ nhớ tạm dưới dạng ảnh (Ctrl+Shift+C)"));
                 let png = action(ui, "save", t("Lưu PNG"), t("Lưu ảnh PNG (Ctrl+S)"));
                 let svg = action(ui, "file", t("Lưu SVG"), t("Lưu ảnh vectơ SVG (sắc nét ở mọi cỡ)"));
                 let svg_code = action(ui, "code", "", t("Sao chép mã SVG (để dán vào HTML hoặc Figma)"));
@@ -3343,8 +3594,8 @@ impl State {
         save_history(&self.history);
     }
 
-    /// Loads a history entry back into the form: Wi-Fi into the Wi-Fi form (the password is never
-    /// kept, so it must be typed again), anything else as text, which makes the same code.
+    /// Loads a history entry back into the form that made it (a Wi-Fi password is never kept, so
+    /// it must be typed again), or as text when the form would not make the same code.
     fn restore(&mut self, ctx: &egui::Context, h: &HistoryItem) {
         self.s.ecl = h.ecl;
         match (h.kind, wifi_from_payload(&h.payload)) {
@@ -3356,11 +3607,36 @@ impl State {
                     kit::toast(ctx, kit::Kind::Info, t("Mật khẩu Wi-Fi không được lưu: hãy nhập lại"));
                 }
             }
-            _ => {
-                self.text = h.payload.clone();
-                self.s.preset = Preset::Text;
-            }
+            _ => match filled_from_payload(&h.payload).filter(|f| h.kind != Preset::Text && f.payload() == h.payload) {
+                Some(f) => self.fill(f),
+                None => {
+                    self.text = h.payload.clone();
+                    self.s.preset = Preset::Text;
+                }
+            },
         }
+    }
+
+    /// Puts a code's contents into its form and opens it.
+    fn fill(&mut self, f: Filled) {
+        self.s.preset = match f {
+            Filled::Contact(c) => {
+                self.contact = c;
+                Preset::Contact
+            }
+            Filled::Email(e) => {
+                self.email = e;
+                Preset::Email
+            }
+            Filled::Phone(n) => {
+                self.phone = n;
+                Preset::Phone
+            }
+            Filled::Event(e) => {
+                self.event = e;
+                Preset::Event
+            }
+        };
     }
 
     // --- The form -----------------------------------------------------------------------
@@ -3380,7 +3656,7 @@ impl State {
                             .hint_text(t("Nhập văn bản hoặc đường dẫn, ví dụ https://example.com"))
                             .desired_rows(6)
                             .desired_width(f32::INFINITY)
-                            .margin(egui::Margin::symmetric(8, 6)),
+                            .margin(BOX_MARGIN),
                     );
                 });
                 let n = self.text.len();
@@ -3424,26 +3700,26 @@ impl State {
             }
             Preset::Contact => {
                 heading(ui, p, t("Danh thiếp (vCard)"));
-                two(ui, |ui| field(ui, p, t("Họ"), &mut self.contact.family, "Nguyễn"), |ui| field(ui, p, t("Tên"), &mut self.contact.given, t("Văn An")));
+                two(ui, |ui| field(ui, p, t("Họ"), &mut self.contact.family, "Nguyễn"), |ui| field(ui, p, t("Tên đệm và tên"), &mut self.contact.given, t("Văn An")));
                 two(ui, |ui| field(ui, p, t("Công ty"), &mut self.contact.org, ""), |ui| field(ui, p, t("Chức danh"), &mut self.contact.title, ""));
                 two(ui, |ui| field(ui, p, t("Điện thoại"), &mut self.contact.phone, "+84 912 345 678"), |ui| field(ui, p, "Email", &mut self.contact.email, "ten@example.com"));
                 field(ui, p, t("Trang web"), &mut self.contact.url, "https://");
                 field(ui, p, t("Địa chỉ"), &mut self.contact.address, "");
                 label(ui, p, t("Ghi chú"));
-                ui.add(egui::TextEdit::multiline(&mut self.contact.note).desired_rows(2).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)));
+                ui.add(egui::TextEdit::multiline(&mut self.contact.note).desired_rows(2).desired_width(f32::INFINITY).margin(BOX_MARGIN));
             }
             Preset::Email => {
                 heading(ui, p, t("Thư điện tử"));
                 field(ui, p, t("Người nhận"), &mut self.email.to, "ten@example.com");
                 field(ui, p, t("Tiêu đề thư"), &mut self.email.subject, "");
                 label(ui, p, t("Nội dung thư"));
-                ui.add(egui::TextEdit::multiline(&mut self.email.body).desired_rows(4).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)));
+                ui.add(egui::TextEdit::multiline(&mut self.email.body).desired_rows(4).desired_width(f32::INFINITY).margin(BOX_MARGIN));
             }
             Preset::Phone => {
                 heading(ui, p, t("Điện thoại / SMS"));
                 field(ui, p, t("Số điện thoại"), &mut self.phone.number, "+84 912 345 678");
                 label(ui, p, t("Tin nhắn SMS (tuỳ chọn)"));
-                ui.add(egui::TextEdit::multiline(&mut self.phone.message).hint_text(t("Để trống để tạo mã gọi điện")).desired_rows(3).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)));
+                ui.add(egui::TextEdit::multiline(&mut self.phone.message).hint_text(t("Để trống để tạo mã gọi điện")).desired_rows(3).desired_width(f32::INFINITY).margin(BOX_MARGIN));
             }
             Preset::Event => self.event_form(ui, p),
             Preset::Batch => self.batch_form(ui, p),
@@ -3463,7 +3739,7 @@ impl State {
         if self.s.preset != Preset::Text && !payload.is_empty() {
             ui.add_space(6.0);
             label(ui, p, t("Chuỗi được mã hoá"));
-            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let shown: String = if payload.chars().count() > 600 { payload.chars().take(600).chain("…".chars()).collect() } else { payload.to_string() };
                 ui.add(egui::Label::new(RichText::new(shown).monospace().size(11.5).color(p.fg2)).wrap());
@@ -3491,7 +3767,10 @@ impl State {
             ui.add(egui::Slider::new(&mut self.s.module_px, 1..=40).suffix(" px"));
             ui.end_row();
             ui.label(RichText::new(t("Lề")).color(p.fg2));
-            ui.add(egui::Slider::new(&mut self.s.margin, 0..=16).suffix(tf(format!(" {}", t("mô-đun")))));
+            // The unit is cut from the whole text, so English says "1 module", not "1 modules".
+            let whole = tf(format!("{} mô-đun", self.s.margin));
+            let unit = whole.split_once(' ').map_or(String::new(), |x| format!(" {}", x.1));
+            ui.add(egui::Slider::new(&mut self.s.margin, 0..=16).suffix(unit));
             ui.end_row();
         });
 
@@ -3540,8 +3819,10 @@ impl State {
         field(ui, p, t("Tiêu đề"), &mut self.event.title, t("Họp nhóm"));
         field(ui, p, t("Địa điểm"), &mut self.event.location, "");
         ui.checkbox(&mut self.event.all_day, t("Cả ngày"));
-        let example = if self.event.all_day { "2025-12-31" } else { "2025-12-31 09:00" };
-        two(ui, |ui| field(ui, p, t("Bắt đầu"), &mut self.event.start, example), |ui| field(ui, p, t("Kết thúc (tuỳ chọn)"), &mut self.event.end, example));
+        // Tomorrow, as an example: a fixed date is in the past sooner or later.
+        let day = (chrono::Local::now().date_naive() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        let (from, to) = if self.event.all_day { (day.clone(), day) } else { (format!("{day} 09:00"), format!("{day} 10:00")) };
+        two(ui, |ui| field(ui, p, t("Bắt đầu"), &mut self.event.start, &from), |ui| field(ui, p, t("Kết thúc (tuỳ chọn)"), &mut self.event.end, &to));
         ui.horizontal_wrapped(|ui| {
             use chrono::Timelike;
             let now = chrono::Local::now().naive_local();
@@ -3569,7 +3850,7 @@ impl State {
             hint(ui, p, t("Nhập ngày giờ dạng 2025-12-31 09:00 hoặc 31/12/2025 09:00 (giờ trên máy này)."));
         }
         label(ui, p, t("Mô tả"));
-        ui.add(egui::TextEdit::multiline(&mut self.event.note).desired_rows(2).desired_width(f32::INFINITY).margin(egui::Margin::symmetric(8, 6)));
+        ui.add(egui::TextEdit::multiline(&mut self.event.note).desired_rows(2).desired_width(f32::INFINITY).margin(BOX_MARGIN));
     }
 
     /// The codes copied or saved before: search, load back, copy, delete.
@@ -3589,7 +3870,8 @@ impl State {
             hint(ui, p, &tf(format!("Chưa có mã nào. Mã được ghi khi bạn sao chép hoặc lưu (tối đa {HISTORY_MAX}).")));
             return;
         }
-        if self.history.len() > 6 {
+        // Also while a search is typed: the box used to go at six entries and its filter stayed on.
+        if self.history.len() > 6 || !self.history_filter.is_empty() {
             ui.add(egui::TextEdit::singleline(&mut self.history_filter).hint_text(t("Tìm trong lịch sử…")).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
         }
         let needle = self.history_filter.trim().to_lowercase();
@@ -3663,6 +3945,7 @@ impl State {
         let mut close = false;
         let mut use_text = None;
         let mut use_wifi = None;
+        let mut use_form = None;
         egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -3685,17 +3968,22 @@ impl State {
             match &result {
                 Ok(text) => {
                     let shown: String = if text.chars().count() > 800 { text.chars().take(800).chain("…".chars()).collect() } else { text.clone() };
-                    ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.0).color(p.fg)).wrap().selectable(true));
+                    // A long text scrolls here instead of pushing the buttons and the form off the page.
+                    egui::ScrollArea::vertical().id_salt("tb-qr-scan-text").max_height(140.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.0).color(p.fg)).wrap().selectable(true));
+                    });
                     // A Wi-Fi code: its network, its password to copy, and the form to make it again.
                     let mut wifi = wifi_from_payload(text);
                     if let Some(w) = &mut wifi {
                         w.password = wifi_password(text).unwrap_or_default();
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().interact_size.y = 20.0;
                             crate::icons::show(ui, "globe", 14.0, p.fg3);
                             let w2 = ui.available_width() - 4.0;
                             ui.label(RichText::new(kit::elide(ui, &tf(format!("Wi-Fi: {}", w.ssid)), w2, 12.5)).size(12.5).color(p.fg)).on_hover_text(&w.ssid);
                         });
                     }
+                    let link = (text.starts_with("http://") || text.starts_with("https://")) && !text.contains(char::is_whitespace);
                     ui.horizontal_wrapped(|ui| {
                         if let Some(w) = &wifi {
                             if !w.password.is_empty() && kit::btn(ui, p, "key", t("Sao chép mật khẩu")).on_hover_text(t("Sao chép mật khẩu Wi-Fi trong mã")).clicked() {
@@ -3706,20 +3994,26 @@ impl State {
                                 use_wifi = Some(w.clone());
                             }
                         }
+                        if let Some(f) = filled_from_payload(text) {
+                            if kit::btn(ui, p, "edit", t("Mở trong form")).on_hover_text(t("Điền nội dung vào form cùng loại để sửa; phần form không có ô sẽ bị bỏ qua")).clicked() {
+                                use_form = Some(f);
+                            }
+                        }
                         if kit::btn(ui, p, "copy", t("Sao chép")).clicked() {
                             ui.ctx().copy_text(text.clone());
                             kit::toast(ui.ctx(), kit::Kind::Ok, t("Đã sao chép nội dung"));
                         }
-                        if kit::btn(ui, p, "edit", t("Dùng làm nội dung")).on_hover_text(t("Đưa nội dung vào ô Văn bản / URL để tạo lại mã")).clicked() {
+                        if kit::btn(ui, p, "text", t("Dùng làm nội dung")).on_hover_text(t("Đưa nội dung vào ô Văn bản / URL để tạo lại mã")).clicked() {
                             use_text = Some(text.clone());
                         }
-                        if (text.starts_with("http://") || text.starts_with("https://")) && !text.contains(char::is_whitespace) {
-                            if kit::btn(ui, p, "external", t("Mở liên kết")).on_hover_text(text).clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(text));
-                            }
-                            ui.label(RichText::new(t("Đường dẫn — kiểm tra kỹ trước khi mở")).size(11.5).color(p.fg3));
+                        if link && kit::btn(ui, p, "external", t("Mở liên kết")).on_hover_text(text).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(text));
                         }
                     });
+                    if link {
+                        // A line of its own: beside the button it broke under it in a narrow form.
+                        hint(ui, p, t("Đường dẫn — kiểm tra kỹ trước khi mở"));
+                    }
                 }
                 Err(ScanErr::Open(e)) => {
                     ui.add(egui::Label::new(RichText::new(e).size(12.0).color(p.fg2)).wrap());
@@ -3738,6 +4032,10 @@ impl State {
         if let Some(w) = use_wifi {
             self.wifi = w;
             self.s.preset = Preset::Wifi;
+            self.scanned = None;
+        }
+        if let Some(f) = use_form {
+            self.fill(f);
             self.scanned = None;
         }
         if let Some(text) = use_text {
@@ -3765,7 +4063,7 @@ impl State {
                     .font(egui::TextStyle::Monospace)
                     .desired_rows(8)
                     .desired_width(f32::INFINITY)
-                    .margin(egui::Margin::symmetric(8, 6)),
+                    .margin(BOX_MARGIN),
             );
         });
         let text = self.batch_text.clone();
@@ -3903,7 +4201,10 @@ impl State {
             }
             Some(Ok(code)) => {
                 let info_h = 96.0;
-                let side = width.min(height - info_h).clamp(80.0, 640.0);
+                // The size really drawn (whole pixels a module): the code starts at the same height
+                // whatever its version, and the rows under it keep their distance.
+                let total = code.size + 2 * self.s.margin as usize;
+                let side = total as f32 * module_side(width.min(height - info_h).clamp(80.0, 640.0), total, ui.ctx().pixels_per_point());
                 ui.vertical_centered(|ui| {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
                     self.paint_code(ui, p, rect, code);
@@ -3983,8 +4284,7 @@ impl State {
         let margin = self.s.margin as usize;
         let total = (code.size + 2 * margin) as f32;
         let ppp = ui.ctx().pixels_per_point();
-        let raw = rect.width() * ppp / total;
-        let module = if raw >= 2.0 { raw.floor() / ppp } else { rect.width() / total };
+        let module = module_side(rect.width(), code.size + 2 * margin, ppp);
         let side = module * total;
         let o = rect.center() - Vec2::splat(side / 2.0);
         let origin = egui::pos2((o.x * ppp).round() / ppp, (o.y * ppp).round() / ppp);
@@ -4023,6 +4323,13 @@ fn toolbar_fit(room: f32, seg: f32, actions: f32) -> (bool, bool) {
     (seg + 8.0 + actions > room, actions > room)
 }
 
+/// One module's side when `total` of them share `width` points: whole screen pixels from 2 px on.
+fn module_side(width: f32, total: usize, ppp: f32) -> f32 {
+    let raw = width * ppp / total as f32;
+    // The small extra: a width made of whole pixels must not lose one to rounding.
+    if raw >= 1.999 { (raw + 0.001).floor() / ppp } else { width / total as f32 }
+}
+
 /// Splits items `widths` wide into rows no wider than `room`: each row's items and its width.
 fn badge_rows(widths: &[f32], gap: f32, room: f32) -> Vec<(std::ops::Range<usize>, f32)> {
     let mut rows = Vec::new();
@@ -4042,6 +4349,9 @@ fn badge_rows(widths: &[f32], gap: f32, room: f32) -> Vec<(std::ops::Range<usize
     rows
 }
 
+/// The long boxes' inner margin: their text starts where that of the one-line boxes does.
+const BOX_MARGIN: egui::Margin = egui::Margin::symmetric(11, 6);
+
 fn heading(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.label(RichText::new(text).size(13.0).font(egui::FontId::new(13.0, crate::theme::semibold())).color(p.fg));
 }
@@ -4056,6 +4366,8 @@ fn hint(ui: &mut egui::Ui, p: &Palette, text: &str) {
 
 fn warn(ui: &mut egui::Ui, p: &Palette, text: &str) {
     ui.horizontal(|ui| {
+        // The form's 30 px rows would leave a gap of two lines between two warnings.
+        ui.spacing_mut().interact_size.y = 18.0;
         let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
         crate::icons::paint(ui, r, "alert", 14.0, Color32::from_rgb(0xd9, 0x8a, 0x0b));
         ui.add(egui::Label::new(RichText::new(text).size(11.5).color(p.fg2)).wrap());
@@ -4676,5 +4988,96 @@ mod pass10_tests {
         // A line break inside quotes does not make a second code.
         assert_eq!(csv_batch_text("n,\"dong 1\ndong 2\""), "n\tdong 1 dong 2\n");
         assert_eq!(csv_batch_text(""), "");
+    }
+}
+
+#[cfg(test)]
+mod pass14_tests {
+    use super::*;
+
+    fn same(f: Filled) {
+        assert_eq!(filled_from_payload(&f.payload()), Some(f));
+    }
+
+    #[test]
+    fn every_form_reads_its_own_codes_back() {
+        same(Filled::Contact(Contact { family: "Nguyễn".into(), given: "Văn; An".into(), org: "A, B\\C".into(), title: "CTO".into(), phone: "+84 912".into(), email: "a@b.vn".into(), url: "https://a.vn:8080/x".into(), address: "1 Lê Lợi, Q.1".into(), note: "dòng 1\ndòng 2".into() }));
+        same(Filled::Contact(Contact { phone: "0912 345".into(), ..Default::default() }));
+        same(Filled::Email(Email { to: "a+x@b.vn,c@d.vn".into(), subject: "Chào & 100%".into(), body: "một\nhai?".into() }));
+        same(Filled::Phone(Phone { number: "+84912".into(), message: String::new() }));
+        same(Filled::Phone(Phone { number: "0912".into(), message: "a:b\nc".into() }));
+        same(Filled::Event(Event { title: "Họp".into(), location: "P1, tầng 2".into(), start: "2025-12-31 09:00".into(), end: "2025-12-31 10:30".into(), all_day: false, note: "x".into() }));
+        same(Filled::Event(Event { title: "Lễ".into(), start: "2025-12-30".into(), end: "2026-01-01".into(), all_day: true, ..Default::default() }));
+        // One day: the end stays empty.
+        same(Filled::Event(Event { title: "Lễ".into(), start: "2025-12-31".into(), all_day: true, ..Default::default() }));
+    }
+
+    #[test]
+    fn codes_of_other_makers_fill_the_forms() {
+        let card = "begin:vcard\nVERSION:3.0\nitem1.TEL;TYPE=WORK:tel:+84 28\nFN:Trần B\nORG:Acme;Sales\nNOTE:mot \n hai\nEND:VCARD";
+        let want = Contact { given: "Trần B".into(), org: "Acme, Sales".into(), phone: "+84 28".into(), note: "mot hai".into(), ..Default::default() };
+        assert_eq!(filled_from_payload(card), Some(Filled::Contact(want)));
+        assert_eq!(filled_from_payload("sms:+8491?body=xin%20ch%C3%A0o"), Some(Filled::Phone(Phone { number: "+8491".into(), message: "xin chào".into() })));
+        let cal = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART:20251231T090000\r\nSUMMARY:Hop\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        assert_eq!(filled_from_payload(cal), Some(Filled::Event(Event { title: "Hop".into(), start: "2025-12-31 09:00".into(), ..Default::default() })));
+        // Nothing to fill, another kind, a named time zone or a 2.1 encoding: no form.
+        for x in ["", "tel:", "mailto:", "https://a.vn", "Điện", "BEGIN:VCARD\nEND:VCARD", "BEGIN:VEVENT\nEND:VEVENT", "BEGIN:VEVENT\nDTSTART;TZID=Asia/Tokyo:20251231T090000\nEND:VEVENT", "BEGIN:VCARD\nN;ENCODING=QUOTED-PRINTABLE:=C3=A9\nEND:VCARD"] {
+            assert_eq!(filled_from_payload(x), None, "{x}");
+        }
+        assert_eq!(unpct("100% %4 %zz %41é"), "100% %4 %zz Aé");
+    }
+
+    #[test]
+    fn sloppy_codes_are_not_misread() {
+        // Two numbers, or a message after "&", never become one long number.
+        for x in ["smsto:0911,0922:hi", "sms:0911;0922?body=hi", "sms:0911&body=call%20113"] {
+            assert_eq!(filled_from_payload(x), None, "{x}");
+        }
+        // A ";" that should have been escaped stays in a text or a link.
+        let card = "BEGIN:VCARD\nFN:B\nURL:https://a.vn/x;y=1\nNOTE:a; b\nTEL:tel:113;ext=2\nEND:VCARD";
+        let want = Contact { given: "B".into(), url: "https://a.vn/x;y=1".into(), note: "a; b".into(), phone: "113".into(), ..Default::default() };
+        assert_eq!(filled_from_payload(card), Some(Filled::Contact(want)));
+        // The reminder's text is not the event's, and what follows the reminder still counts.
+        let cal = "BEGIN:VEVENT\nDTSTART:20251231T090000\nBEGIN:VALARM\nDESCRIPTION:Reminder\nEND:VALARM\nSUMMARY:Hop\nEND:VEVENT";
+        assert_eq!(filled_from_payload(cal), Some(Filled::Event(Event { title: "Hop".into(), start: "2025-12-31 09:00".into(), ..Default::default() })));
+    }
+
+    #[test]
+    fn modules_are_whole_pixels_and_do_not_shrink_twice() {
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            for total in [29, 33, 45, 185] {
+                let m = module_side(560.0, total, ppp);
+                assert!(m * total as f32 <= 560.01);
+                let again = module_side(m * total as f32, total, ppp);
+                assert!((again - m).abs() < 0.001, "{ppp} {total}: {m} {again}");
+            }
+        }
+        assert_eq!(module_side(560.0, 33, 1.0), 16.0);
+        // Under 2 px a module: the full width, not whole pixels.
+        assert_eq!(module_side(185.0, 185, 1.0), 1.0);
+    }
+
+    #[test]
+    fn history_opens_the_form_that_made_the_code() {
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        let item = |kind, payload: &str| HistoryItem { kind, payload: payload.into(), ecl: Ecl::M, at: 0 };
+        s.restore(&ctx, &item(Preset::Phone, "tel:+84912"));
+        assert_eq!((s.s.preset, s.phone.number.as_str()), (Preset::Phone, "+84912"));
+        // Made as text, or not the same code from the form: stays text.
+        s.restore(&ctx, &item(Preset::Text, "tel:113"));
+        assert_eq!((s.s.preset, s.text.as_str()), (Preset::Text, "tel:113"));
+        s.restore(&ctx, &item(Preset::Email, "mailto:a@b.vn?cc=c@d.vn"));
+        assert_eq!((s.s.preset, s.text.as_str()), (Preset::Text, "mailto:a@b.vn?cc=c@d.vn"));
+    }
+
+    #[test]
+    fn batch_names_hold_no_secrets_and_utf16_lists_are_read() {
+        assert_eq!(batch_stem(0, 2, "WIFI:T:WPA;S:Home;P:hunter2;;", true), "001-wifi-t-wpa-s-home");
+        assert_eq!(batch_stem(1, 2, "otpauth://totp/x?secret=ABC", true), "qr-002");
+        assert_eq!(batch_stem(0, 1, "wifi:S:Home; p:hunter2;;", true), "001-wifi-s-home");
+        assert_eq!(batch_stem(0, 1, "a,b,WIFI:S:Home;P:hunter2;;", true), "qr-001");
+        assert_eq!(batch_file_text(b"\xFF\xFEa\0\t\0\xe9\0"), "a\té");
+        assert_eq!(batch_file_text(b"\xFE\xFF\0a\0\n\0b"), "a\nb");
     }
 }
