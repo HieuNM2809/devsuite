@@ -562,6 +562,23 @@ pub struct Toolbox {
     list_icons: bool,
     /// Scroll the open page's row into view: it was opened from elsewhere than the list.
     reveal: bool,
+    /// The Toolbox was shown in this run. It can be made at the start only for a running timer
+    /// (`timer_running`): the windows of its popped-out pages wait until it is really used.
+    used: bool,
+}
+
+/// Whether the text of the Timer page's file (see tb_timer.rs) holds a countdown or a Pomodoro
+/// phase that was running: only those ring (a stopwatch does not). A file that cannot be read says
+/// no; the page itself reports it when it is opened.
+fn timer_in(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return false };
+    v["pomo"]["end_ms"].is_i64() || v["timers"].as_array().is_some_and(|a| a.iter().any(|x| x["end_ms"].is_i64()))
+}
+
+/// Whether a timer was running when DevSuite last closed: the shell then makes the Toolbox at the
+/// start, so it rings (or says it ended meanwhile) without the Timer page being opened.
+pub fn timer_running() -> bool {
+    std::fs::read_to_string(devsuite_server::default_data_dir().join("native-tb-timer.json")).is_ok_and(|t| timer_in(&t))
 }
 
 impl Toolbox {
@@ -569,7 +586,7 @@ impl Toolbox {
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
     pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
-        if self.popped.is_empty() {
+        if self.popped.is_empty() || !self.used {
             return;
         }
         // Every window that closed this frame: two closing at once must both come back.
@@ -630,6 +647,10 @@ impl Toolbox {
         let env_page = std::env::var("DEVSUITE_TOOLBOX_PAGE").ok().and_then(|s| Page::from_id(&s));
         let mut tb = Self::from_saved(saved, env_page);
         tb.save_ok = save_ok;
+        // `tick` runs only pages already made: a timer still running is made now.
+        if !shot && timer_running() {
+            tb.pages.tb_timer = Some(Box::default());
+        }
         // Screenshot runs can open on a search: DEVSUITE_TOOLBOX_FIND=<query>.
         if let Some(q) = std::env::var("DEVSUITE_TOOLBOX_FIND").ok().filter(|_| shot) {
             tb.filter = q;
@@ -657,6 +678,7 @@ impl Toolbox {
             group: saved.group.as_deref().and_then(Group::from_id),
             list_icons: false,
             reveal: page.is_some(),
+            used: false,
         }
     }
 
@@ -675,7 +697,24 @@ impl Toolbox {
         }
     }
 
-    /// Runs every frame, shown or not: timers must ring while another tool is in front.
+    /// The id of the page on screen (None: the overview, or a page in its own window).
+    pub fn page_id(&self) -> Option<&'static str> {
+        self.page.filter(|p| !self.popped.contains(p)).map(Page::id)
+    }
+
+    /// What closing DevSuite would lose, one line per page. A page answers with its own
+    /// `pub fn unsaved(&self) -> Option<String>` and gets one line here.
+    pub fn unsaved(&self) -> Vec<String> {
+        [
+            (Page::Diff, self.pages.tb_diff.as_ref().and_then(|x| x.unsaved())),
+        ]
+        .into_iter()
+        .filter_map(|(pg, what)| Some(format!("{}: {}", pg.name(), what?)))
+        .collect()
+    }
+
+    /// Runs every frame, shown or not, also while DevSuite is minimised or locked: timers must
+    /// ring while another tool is in front. It asks for a wake-up at the next due time only.
     pub fn tick(&mut self, ctx: &egui::Context) {
         if let Some(t) = self.pages.tb_timer.as_mut() {
             t.tick(ctx);
@@ -745,6 +784,7 @@ impl Toolbox {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        self.used = true;
         // Ctrl+PageUp / Ctrl+PageDown: previous / next page. Ctrl+Shift+F: the search box
         // (Ctrl+K is the app's command palette, Ctrl+F belongs to the pages).
         let (prev, next, find) = ui.input_mut(|i| {
@@ -1819,6 +1859,30 @@ mod tests {
         assert_eq!(Toolbox::from_saved(serde_json::from_str(r#"{"group":"gone"}"#).unwrap(), None).group, None);
         // Older files without the field: every group.
         assert_eq!(Toolbox::from_saved(serde_json::from_str(r#"{"page":"qr"}"#).unwrap(), None).group, None);
+    }
+
+    #[test]
+    fn a_running_timer_is_seen_in_the_saved_file() {
+        assert!(timer_in(r#"{"timers":[{"label":"a","end_ms":null},{"label":"b","end_ms":1700000000000}]}"#));
+        assert!(timer_in(r#"{"timers":[],"pomo":{"phase":"Work","end_ms":1700000000000}}"#));
+        // Paused, ended, only a stopwatch, nothing yet, or a broken file.
+        assert!(!timer_in(r#"{"timers":[{"left_ms":5000,"end_ms":null,"done":true}],"pomo":{"elapsed_ms":9,"end_ms":null}}"#));
+        assert!(!timer_in(r#"{"timers":[],"pomo":null,"sw":{"start_ms":1700000000000}}"#));
+        assert!(!timer_in("{}"));
+        assert!(!timer_in(r#"{"timers":[{"end_ms":17"#));
+    }
+
+    #[test]
+    fn the_page_on_screen_is_named_unless_it_has_its_own_window() {
+        let mut tb = tb();
+        tb.page = Some(Page::Units);
+        assert_eq!(tb.page_id(), Some("units"));
+        tb.popped.push(Page::Units);
+        assert_eq!(tb.page_id(), None);
+        tb.page = None;
+        assert_eq!(tb.page_id(), None);
+        // Pages never opened have nothing to lose.
+        assert!(tb.unsaved().is_empty());
     }
 
     #[test]
