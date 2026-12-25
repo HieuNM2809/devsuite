@@ -431,6 +431,9 @@ struct Cb {
     note: Option<(String, bool, std::time::Duration)>,
     /// The program rang the bell (BEL) and the tab was not looked at since.
     bell: bool,
+    /// The console host asked for win32-input-mode (ESC[?9001h): it reads whole key records.
+    /// Windows 10's does not, and would show one as text at the prompt.
+    win32_input: bool,
 }
 
 /// One command: its prompt, what was typed, its output and how it ended. Lines are absolute.
@@ -654,6 +657,10 @@ impl vt100::Callbacks for Cb {
 
     fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
         let p0 = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        // Modes may come several in one sequence.
+        if i1 == Some(b'?') && matches!(c, 'h' | 'l') && params.iter().any(|p| p.first() == Some(&9001)) {
+            self.win32_input = c == 'h';
+        }
         match (i1, c, p0) {
             (None, 'n', 6) => {
                 let (r, col) = screen.cursor_position();
@@ -1364,6 +1371,9 @@ pub struct Terminal {
     closed: Vec<ClosedTab>,
     /// A saved SSH connection waiting for "Xoá" to be pressed again: its index.
     ssh_del_ask: Option<usize>,
+    /// The tab last scrolled into view in the strip and the strip's room then: another active tab
+    /// or another width scrolls again.
+    strip_seen: (u64, f32),
     /// Tabs popped out into their own windows (drawn by popups, not in the tab strip).
     popped: Vec<PopTab>,
     /// A popped-out tab is being drawn: pane and find_bar work on it (see popup_body).
@@ -1709,7 +1719,7 @@ impl Terminal {
     /// A dialog of the main window is open: its keys are its own, the tab shortcuts (new, close,
     /// next tab, split, find) wait until it is gone.
     fn modal_open(&self) -> bool {
-        self.snips.is_some() || self.ssh_form.is_some() || self.main_paste_ask() || self.prof_ed.is_some() || self.close_ask.is_some()
+        self.snips.is_some() || self.ssh_form.is_some() || self.ssh_del_ask.is_some() || self.main_paste_ask() || self.prof_ed.is_some() || self.close_ask.is_some()
     }
 
     /// Takes the keyboard on the next frame (after moving to another window).
@@ -1765,6 +1775,7 @@ impl Terminal {
             close_ask: None,
             closed: vec![],
             ssh_del_ask: None,
+            strip_seen: (0, 0.0),
             popped: vec![],
             in_popup: false,
             pop_req: None,
@@ -1956,7 +1967,8 @@ impl Terminal {
                 let title = if n > 1 { crate::i18n::tf(format!("Đóng {n} tab?")) } else { crate::i18n::t("Đóng tab?").to_string() };
                 ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
             });
-            ui.label(RichText::new(crate::i18n::t("Những tab này vẫn đang chạy — đóng sẽ dừng lệnh hoặc ngắt phiên:")).size(12.0).color(p.fg3));
+            let why = if busy.len() == 1 { crate::i18n::t("Tab này vẫn đang chạy — đóng sẽ dừng lệnh hoặc ngắt phiên:") } else { crate::i18n::t("Những tab này vẫn đang chạy — đóng sẽ dừng lệnh hoặc ngắt phiên:") };
+            ui.label(RichText::new(why).size(12.0).color(p.fg3));
             ui.add_space(8.0);
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2168,6 +2180,14 @@ impl Terminal {
             match which.as_str() {
                 "paste" => self.paste_ask = Some(PasteAsk { tab, mirror: None, text: "cd D:/work/shop\ngit pull --rebase origin main\necho \"Đang chạy bản dựng thử nghiệm rất dài để xem hộp thoại cuộn ngang khi một dòng lệnh vượt quá bề rộng\"\nnpm ci\n".into(), dont_ask: false }),
                 "close" => self.close_ask = Some(vec![tab]),
+                "ssh-del" => self.ssh_del_ask = Some(0),
+                "tabs" => {
+                    let prof = self.tabs[self.active].profile.clone();
+                    let dir = self.tabs[self.active].cur_dir();
+                    for _ in 0..11 {
+                        self.spawn_profile(&ctx, prof.clone(), dir.clone());
+                    }
+                }
                 "profile" => self.prof_ed = Some(ProfileEditor { form: Some((None, CustomProfile { name: "Nushell".into(), exe: "nu.exe".into(), env: "NODE_ENV=development\nsai dòng".into(), ..Default::default() }, false)), focus: true, ..Default::default() }),
                 "snippet" => self.snips = Some(SnipPalette { form: Some((None, Snippet::default())), focus: true, ..Default::default() }),
                 _ => {}
@@ -2358,7 +2378,9 @@ impl Terminal {
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     // Centred under the main button.
-                    let w: f32 = others.iter().map(|(_, n)| n.chars().count() as f32 * 7.5 + 46.0).sum();
+                    let (pad, gap) = (ui.spacing().button_padding.x * 2.0, ui.spacing().item_spacing.x);
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let w = others.iter().map(|(_, n)| ui.fonts_mut(|f| f.layout_no_wrap(n.clone(), font.clone(), p.fg).size().x) + pad + gap).sum::<f32>() - gap;
                     ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
                     for (id, name) in &others {
                         if ui.add(egui::Button::new(RichText::new(name).color(p.fg)).min_size(egui::vec2(0.0, 30.0))).clicked() {
@@ -2684,13 +2706,16 @@ impl Terminal {
                 None => {}
             }
             // Ctrl+wheel: the font size, like Windows Terminal (saved once the pane is drawn).
-            if resp.hovered() && !modal {
+            // The pane's whole area, also under the scrollbar, the pill and the block buttons:
+            // those are widgets of their own and take the hover.
+            let over = resp.contains_pointer() && !modal;
+            if over {
                 let (acc, step) = wheel_zoom(self.zoom_acc, ui.input(|i| i.zoom_delta()));
                 self.zoom_acc = acc;
                 zoom_step = step;
             }
             // Wheel: scrollback, or arrow keys in full-screen apps (less, vim, htop).
-            if resp.hovered() {
+            if over {
                 let dy = ui.input(|i| i.smooth_scroll_delta.y);
                 if dy != 0.0 {
                     let (acc, lines) = wheel_lines(self.scroll_acc, dy, rh);
@@ -3081,7 +3106,7 @@ impl Terminal {
         let n_closed = self.closed.len();
         let mut new: Option<String> = None;
         let mut launch: Option<(&str, &str)> = None;
-        let (mut ssh_open, mut ssh_edit, mut ssh_del) = (None::<(String, Vec<String>)>, None, None::<usize>);
+        let (mut ssh_open, mut ssh_edit) = (None::<(String, Vec<String>)>, None);
         let mut split: Option<Option<bool>> = None;
         let mut hist_act: Option<BlockAct> = None;
         // A rename that ended: (tab id, the text typed).
@@ -3099,9 +3124,25 @@ impl Terminal {
         // Tab strip like the WebView app's: flat tabs, the active one in the terminal's colour.
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 8, right: 10, top: 6, bottom: STRIP_BOTTOM }).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 30.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let strip_w = ui.available_width();
+                // More tabs than fit even with cut titles: they scroll sideways (the wheel does it
+                // too), so the new-tab buttons and the chips stay in view.
+                let room = (strip_w - self.strip_right_w - 72.0).max(98.0);
+                let act_id = self.tabs.get(self.active).map_or(0, |t| t.id);
+                let to_active = self.strip_seen != (act_id, room);
+                self.strip_seen = (act_id, room);
+                let mut tab_x: Vec<(f32, f32)> = Vec::with_capacity(n_tabs);
+                // A tab being dragged: its index and the pointer.
+                let mut drag: Option<(usize, f32)> = None;
+                let (whole, outer_clip, line) = (ui.max_rect(), ui.clip_rect(), ui.painter().clone());
+                ui.style_mut().always_scroll_the_only_direction = true;
+                let area = egui::ScrollArea::horizontal().id_salt("term-tabs").max_width(room).scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                let out = area.show(ui, |ui| ui.horizontal(|ui| {
+                // Cut at the sides only: the active tab reaches down into the pane.
+                ui.set_clip_rect(egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), outer_clip.y_range()));
                 // Many tabs share the strip: titles are cut so the buttons at its right stay in view.
                 let title_max = tab_title_room(ui.available_width() - self.strip_right_w, n_tabs + self.popped.len());
                 for (i, t) in self.tabs.iter().enumerate() {
@@ -3128,8 +3169,24 @@ impl Terminal {
                     let galley = ui.painter().layout_no_wrap(title, font, tcol);
                     let renaming = self.rename.as_ref().is_some_and(|r| r.0 == t.id);
                     let w = if renaming { galley.size().x.max(150.0) + 62.0 } else { galley.size().x + 62.0 };
-                    let (rect, b) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
+                    // Known by its tab, not its place: a drag goes on after the tab has moved.
+                    let b = ui.interact(rect, egui::Id::NULL.with(("term-tab-btn", t.id)), egui::Sense::click_and_drag());
                     let (h, _) = crate::kit::anim(ui, &b);
+                    tab_x.push((rect.left(), rect.right()));
+                    if b.drag_started_by(egui::PointerButton::Primary) {
+                        self.active = i;
+                    }
+                    if b.dragged_by(egui::PointerButton::Primary) {
+                        drag = b.interact_pointer_pos().map(|at| (i, at.x));
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    if b.drag_stopped() {
+                        self.want_focus = true;
+                    }
+                    if on && to_active {
+                        b.scroll_to_me(None);
+                    }
                     if on {
                         // Attached to the pane: the tab runs down through the strip's bottom margin
                         // and a little past it, where the pane (drawn next) covers its lower edge.
@@ -3137,8 +3194,7 @@ impl Terminal {
                         let bottom = rect.bottom() + STRIP_BOTTOM as f32;
                         if alike {
                             // Terminal and app look alike: a hairline under the strip, open under this tab.
-                            let bar = ui.max_rect();
-                            ui.painter().hline(bar.left() - 8.0..=bar.right() + 10.0, bottom - 0.5, egui::Stroke::new(1.0, p.border));
+                            line.hline(whole.left() - 8.0..=whole.right() + 10.0, bottom - 0.5, egui::Stroke::new(1.0, p.border));
                         }
                         let tab = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), bottom + 2.0));
                         ui.painter().rect(tab, egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 }, tp.bg, egui::Stroke::new(1.0, if alike { p.border } else { tp.bg }), egui::StrokeKind::Inside);
@@ -3325,6 +3381,20 @@ impl Terminal {
                         }
                     });
                 }
+                }));
+                // Tabs hidden past an edge: the strip fades out there.
+                let (view, off) = (out.inner_rect, out.state.offset().x);
+                for (left, hidden) in [(true, off), (false, out.content_size.x - view.width() - off)] {
+                    if hidden > 1.0 {
+                        for k in 0..16 {
+                            let x = if left { view.left() + k as f32 } else { view.right() - 1.0 - k as f32 };
+                            line.vline(x + 0.5, view.y_range(), egui::Stroke::new(1.0, p.panel.gamma_multiply(1.0 - k as f32 / 16.0)));
+                        }
+                    }
+                }
+                if let Some(step) = drag.map(|(i, x)| (i, drag_step(&tab_x, i, x))).filter(|s| s.1 != 0) {
+                    moved = Some(step);
+                }
                 ui.add_space(4.0);
                 if crate::kit::icon_btn(ui, p, "plus", crate::i18n::t("Terminal mới (Ctrl+Shift+T)")).clicked() {
                     new = Some(self.default_profile.clone());
@@ -3350,30 +3420,31 @@ impl Terminal {
                     ui.label(RichText::new("SSH").size(11.5).color(p.fg3));
                     let hosts = ssh_cell().lock().unwrap().clone();
                     for (i, h) in hosts.iter().enumerate() {
-                        let b = ui.button(format!("{}  ·  {}", h.name, h.target));
-                        if b.clicked() {
-                            if ssh_target_problem(&h.target).is_some() {
-                                // A target saved before the check: fix it first, never run it.
-                                ssh_edit = Some((Some(i), h.clone()));
-                            } else {
-                                ssh_open = Some((h.name.clone(), h.args()));
+                        // Edit and delete sit in the row: a right-click menu on a menu item never
+                        // showed (egui keeps one popup open, so it closed the menu under it).
+                        const ROW_W: f32 = 300.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let full = format!("{}  ·  {}", h.name, h.target);
+                            let short = crate::kit::elide(ui, &full, ROW_W - 68.0, 13.0);
+                            let b = ui.allocate_ui_with_layout(egui::vec2(ROW_W - 52.0, 26.0), egui::Layout::top_down_justified(egui::Align::Min), |ui| ui.button(&short)).inner;
+                            let b = if short != full { b.on_hover_text(&full) } else { b };
+                            if b.clicked() {
+                                if ssh_target_problem(&h.target).is_some() {
+                                    // A target saved before the check: fix it first, never run it.
+                                    ssh_edit = Some((Some(i), h.clone()));
+                                } else {
+                                    ssh_open = Some((h.name.clone(), h.args()));
+                                }
+                                ui.close();
                             }
-                            ui.close();
-                        }
-                        b.context_menu(|ui| {
-                            if ui.button(crate::i18n::t("Sửa…")).clicked() {
+                            if crate::kit::icon_btn(ui, p, "edit", crate::i18n::t("Sửa")).clicked() {
                                 ssh_edit = Some((Some(i), h.clone()));
                                 ui.close();
                             }
-                            // Deleting asks once more: the second press removes it.
-                            if self.ssh_del_ask == Some(i) {
-                                if crate::kit::danger_btn(ui, p, "trash", crate::i18n::t("Bấm lần nữa để xoá")).clicked() {
-                                    ssh_del = Some(i);
-                                    self.ssh_del_ask = None;
-                                    ui.close();
-                                }
-                            } else if ui.button(crate::i18n::t("Xoá")).clicked() {
+                            if crate::kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
                                 self.ssh_del_ask = Some(i);
+                                ui.close();
                             }
                         });
                     }
@@ -3438,7 +3509,9 @@ impl Terminal {
                 let compact = !agents_fit(strip_w, n_tabs, self.popped.len(), FULL_CHIPS_W);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.embedded.is_none() && !compact {
-                        chip_btn(ui, p, "info", "").on_hover_text(keys_help());
+                        // Shown on hover; a click keeps it open.
+                        let kb = chip_btn(ui, p, "keyboard", "").on_hover_ui(|ui| keys_ui(ui, p));
+                        egui::Popup::menu(&kb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| keys_ui(ui, p));
                     }
                     let cb = chip_btn_on(ui, p, "palette", crate::i18n::t("Màu Terminal"), self.colors_open);
                     let mut picked: Option<Colors> = None;
@@ -3556,7 +3629,7 @@ impl Terminal {
                             }
                             if self.embedded.is_none() {
                                 ui.separator();
-                                ui.label(RichText::new(crate::i18n::t("Phím tắt")).size(11.5).color(p.fg3)).on_hover_text(keys_help());
+                                ui.menu_button(crate::i18n::t("Phím tắt"), |ui| keys_ui(ui, p));
                             }
                         });
                     }
@@ -3605,8 +3678,7 @@ impl Terminal {
                         let blocks: Vec<(usize, Block)> = t.parser.lock().unwrap().callbacks().blocks.iter().enumerate().filter(|(_, b)| b.start.is_some()).map(|(i, b)| (i, b.clone())).collect();
                         let hb = chip_btn(ui, p, "history", crate::i18n::t("Lệnh đã chạy (Ctrl+Shift+↑ / ↓ để nhảy giữa các lệnh)"));
                         egui::Popup::menu(&hb).show(|ui| {
-                            ui.set_min_width(340.0);
-                            ui.set_max_width(520.0);
+                            ui.set_width(dialog_width(460.0, ui.ctx().content_rect().width()));
                             if blocks.is_empty() {
                                 ui.label(RichText::new(crate::i18n::t("Chưa có lệnh nào. PowerShell và Command Prompt tự đánh dấu từng lệnh.")).color(p.fg3));
                             }
@@ -3616,26 +3688,42 @@ impl Terminal {
                                     ui.horizontal(|ui| {
                                         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
                                         ui.painter().circle_filled(r.center(), 4.0, block_color(b, p));
-                                        let cmd: String = if b.cmd.chars().count() > 60 { b.cmd.chars().take(59).chain(['…']).collect() } else { b.cmd.clone() };
-                                        if ui.add(egui::Button::new(RichText::new(cmd).monospace()).frame(false)).on_hover_text(crate::i18n::t("Cuộn tới lệnh này")).clicked() {
-                                            hist_act = Some(BlockAct::Show(i));
-                                            ui.close();
-                                        }
+                                        // The buttons and the time first (from the right), the command cut
+                                        // to what they leave: a long one never pushes them out.
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            if b.end.is_some() && ui.small_button("↻").on_hover_text(crate::i18n::t("Chạy lại")).clicked() {
-                                                hist_act = Some(BlockAct::Rerun(b.cmd.clone(), b.trusted));
-                                                ui.close();
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            if b.end.is_some() {
+                                                if crate::kit::icon_btn(ui, p, "refresh", crate::i18n::t("Chạy lại")).clicked() {
+                                                    hist_act = Some(BlockAct::Rerun(b.cmd.clone(), b.trusted));
+                                                    ui.close();
+                                                }
+                                            } else {
+                                                // Keeps the column of the buttons beside it.
+                                                ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
                                             }
-                                            if ui.small_button("⧉").on_hover_text(crate::i18n::t("Sao chép output")).clicked() {
+                                            if crate::kit::icon_btn(ui, p, "copy", crate::i18n::t("Sao chép output")).clicked() {
                                                 hist_act = Some(BlockAct::CopyOut(i));
                                                 ui.close();
                                             }
                                             let info = match (b.took, b.exit) {
-                                                (Some(d), Some(c)) if c != 0 => format!("exit {c} · {}", fmt_took(d)),
+                                                (Some(d), Some(c)) if c != 0 => crate::i18n::tf(format!("mã {c} · {}", fmt_took(d))),
                                                 (Some(d), _) => fmt_took(d),
                                                 (None, _) => crate::i18n::t("đang chạy").to_string(),
                                             };
-                                            ui.label(RichText::new(info).size(11.5).color(p.fg3));
+                                            ui.label(RichText::new(info).size(11.5).color(p.fg2));
+                                            ui.add_space(6.0);
+                                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                let mono = egui::FontId::monospace(12.5);
+                                                let one = b.cmd.replace(['\r', '\n'], " ");
+                                                let cmd = crate::kit::elide_with(&one, ui.available_width() - 8.0, |x| ui.fonts_mut(|g| g.layout_no_wrap(x.to_string(), mono.clone(), p.fg).size().x));
+                                                let go = ui.add(egui::Button::new(RichText::new(&cmd).font(mono.clone()).color(p.fg)).frame(false));
+                                                let tip = crate::i18n::t("Cuộn tới lệnh này");
+                                                let go = if cmd != one { go.on_hover_text(format!("{}\n{tip}", b.cmd)) } else { go.on_hover_text(tip) };
+                                                if go.clicked() {
+                                                    hist_act = Some(BlockAct::Show(i));
+                                                    ui.close();
+                                                }
+                                            });
                                         });
                                     });
                                 }
@@ -3802,15 +3890,7 @@ impl Terminal {
         if let Some((title, args)) = ssh_open {
             self.open_ssh(ctx, title, args);
         }
-        if let Some(i) = ssh_del {
-            {
-                let mut ssh = ssh_cell().lock().unwrap();
-                if i < ssh.len() {
-                    ssh.remove(i);
-                }
-            }
-            self.persist(Changed::Ssh);
-        }
+
         if ssh_edit.is_some() {
             self.ssh_form = ssh_edit;
             self.ssh_focus = true;
@@ -3834,7 +3914,55 @@ impl Terminal {
             self.dock(pt);
         }
         self.ssh_form_ui(ctx, p);
+        self.ssh_del_ui(ctx, p);
         self.profiles_ui(ctx, p);
+    }
+
+    /// The confirmation before a saved SSH connection is deleted.
+    fn ssh_del_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(i) = self.ssh_del_ask else { return };
+        let Some(h) = ssh_cell().lock().unwrap().get(i).cloned() else {
+            self.ssh_del_ask = None;
+            return;
+        };
+        let mut act = 0; // 1 delete, 2 cancel
+        let r = egui::Modal::new(egui::Id::NULL.with("term-ssh-del")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(dialog_width(420.0, ctx.content_rect().width()));
+            ui.horizontal(|ui| {
+                crate::icons::show(ui, "alert", 16.0, WARN_AMBER);
+                ui.label(RichText::new(crate::i18n::t("Xoá kết nối SSH?")).family(crate::theme::semibold()).size(16.0).color(p.fg));
+            });
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(&h.name).family(crate::theme::semibold()).color(p.fg)).truncate());
+            ui.add(egui::Label::new(RichText::new(h.args().join(" ")).monospace().size(12.0).color(p.fg2)).truncate());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if crate::kit::danger_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
+                    act = 1;
+                }
+                if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
+                    act = 2;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(crate::i18n::t("Esc huỷ")).size(11.5).color(p.fg3));
+                });
+            });
+        });
+        if act == 0 && !r.should_close() {
+            return;
+        }
+        self.ssh_del_ask = None;
+        self.want_focus = true;
+        if act == 1 {
+            {
+                // Still the one that was shown: Code's panel may have changed the shared list.
+                let mut ssh = ssh_cell().lock().unwrap();
+                if ssh.get(i).is_some_and(|x| x.name == h.name && x.target == h.target) {
+                    ssh.remove(i);
+                }
+            }
+            self.persist(Changed::Ssh);
+        }
     }
 
     /// Add / edit an SSH connection. No password field: ssh asks for it in the terminal.
@@ -3859,7 +3987,13 @@ impl Terminal {
                 ui.add(egui::TextEdit::singleline(&mut h.target).hint_text("user@10.0.0.5").desired_width(fw).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                 ui.end_row();
                 ui.label(crate::i18n::t("Cổng"));
-                ui.add_sized([72.0, 30.0], egui::DragValue::new(&mut h.port).range(1..=65535));
+                ui.scope(|ui| {
+                    // The fill of the fields around it, not a button's grey.
+                    let fill = ui.visuals().text_edit_bg_color();
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = fill;
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = fill;
+                    ui.add_sized([72.0, 30.0], egui::DragValue::new(&mut h.port).range(1..=65535));
+                });
                 ui.end_row();
                 ui.label(crate::i18n::t("File khoá"));
                 if pick_row(ui, p, fw, &mut h.key, crate::i18n::t("tuỳ chọn, vd. ~/.ssh/id_ed25519"), false) {
@@ -3942,7 +4076,7 @@ impl Terminal {
     /// Files dragged onto the Terminal tab: a folder opens a new tab there, a file's path is typed
     /// at the prompt, quoted for the shell (never run: no Enter).
     fn drops(&mut self, ui: &egui::Ui, p: &Palette, ctx: &egui::Context) {
-        if self.embedded.is_some() || self.snips.is_some() || self.ssh_form.is_some() || self.paste_ask.is_some() || self.prof_ed.is_some() || self.close_ask.is_some() {
+        if self.embedded.is_some() || self.modal_open() {
             return;
         }
         let (hover, dropped) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>()));
@@ -3999,6 +4133,9 @@ impl Terminal {
             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::both().max_height(220.0).auto_shrink([false, true]).show(ui, |ui| {
+                    // Lines of code, not rows of controls.
+                    ui.spacing_mut().interact_size.y = 18.0;
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     for (i, l) in lines.iter().enumerate().take(500) {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{:>3}", i + 1)).monospace().size(11.5).color(p.fg3));
@@ -4071,7 +4208,12 @@ impl Terminal {
             let fw = fields_width(ui, w, &["Tên", "Chương trình", "Tham số", "Thư mục bắt đầu", "Biến môi trường"]);
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "terminal", 16.0, p.accent);
-                ui.label(RichText::new(crate::i18n::t("Hồ sơ shell")).family(crate::theme::semibold()).size(16.0).color(p.fg));
+                let title = match &ed.form {
+                    None => crate::i18n::t("Hồ sơ shell"),
+                    Some((None, ..)) => crate::i18n::t("Thêm hồ sơ"),
+                    Some(_) => crate::i18n::t("Sửa hồ sơ"),
+                };
+                ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
             });
             ui.label(RichText::new(crate::i18n::t("Mỗi hồ sơ là một loại tab: chương trình, tham số, thư mục bắt đầu và biến môi trường.")).size(12.0).color(p.fg3));
             ui.add_space(10.0);
@@ -4108,7 +4250,7 @@ impl Terminal {
                     }
                     ui.end_row();
                     ui.label(crate::i18n::t("Biến môi trường"));
-                    ui.add(egui::TextEdit::multiline(&mut c.env).font(egui::TextStyle::Monospace).hint_text("NODE_ENV=development\nRUST_LOG=debug").desired_rows(3).desired_width(fw));
+                    ui.add(egui::TextEdit::multiline(&mut c.env).font(egui::TextStyle::Monospace).hint_text("NODE_ENV=development\nRUST_LOG=debug").desired_rows(3).desired_width(fw).margin(egui::Margin::symmetric(10, 6)));
                     ui.end_row();
                 });
                 ui.add_space(6.0);
@@ -4167,7 +4309,8 @@ impl Terminal {
                     let title = crate::kit::elide(ui, &name, tw, 13.5);
                     ui.painter().text(egui::pos2(rect.left() + 10.0, rect.top() + 12.0), egui::Align2::LEFT_CENTER, title, egui::FontId::new(13.0, crate::theme::semibold()), p.fg);
                     let mono = egui::FontId::monospace(11.0);
-                    let sub = crate::kit::elide_with(line.trim(), tw, |x| ui.fonts_mut(|g| g.layout_no_wrap(x.to_string(), mono.clone(), p.fg).size().x));
+                    // Cut in the middle: the end of the path says which program it is.
+                    let sub = crate::kit::elide_middle_with(line.trim(), tw, |x| ui.fonts_mut(|g| g.layout_no_wrap(x.to_string(), mono.clone(), p.fg).size().x));
                     ui.painter().text(egui::pos2(rect.left() + 10.0, rect.top() + 29.0), egui::Align2::LEFT_CENTER, sub, mono, p.fg3);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(egui::pos2(rect.right() - 224.0, rect.top() + 6.0), rect.max - egui::vec2(4.0, 6.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
                     child.spacing_mut().item_spacing.x = 4.0;
@@ -4179,6 +4322,9 @@ impl Terminal {
                             ed.form = Some((Some(i), custom[i].clone(), is_def));
                             ed.focus = true;
                         }
+                    } else {
+                        // The built-in shells have neither: the other buttons still line up.
+                        child.add_space(2.0 * 28.0);
                     }
                     if crate::kit::icon_btn(&mut child, p, "play", crate::i18n::t("Mở tab mới với hồ sơ này")).clicked() {
                         open = Some(key.clone());
@@ -4298,7 +4444,12 @@ impl Terminal {
             ui.set_width(dialog_width(540.0, ctx.content_rect().width()));
             ui.horizontal(|ui| {
                 crate::icons::show(ui, "snippet", 16.0, p.accent);
-                ui.label(RichText::new(crate::i18n::t("Đoạn lệnh đã lưu")).family(crate::theme::semibold()).size(16.0).color(p.fg));
+                let title = match &sp.form {
+                    None => crate::i18n::t("Đoạn lệnh đã lưu"),
+                    Some((None, _)) => crate::i18n::t("Thêm đoạn lệnh"),
+                    Some(_) => crate::i18n::t("Sửa đoạn lệnh"),
+                };
+                ui.label(RichText::new(title).family(crate::theme::semibold()).size(16.0).color(p.fg));
             });
             ui.label(RichText::new(crate::i18n::t("Dán vào dấu nhắc của tab đang mở dưới dạng một dòng — không tự nhấn Enter, bạn xem lại rồi tự chạy.")).size(12.0).color(p.fg3));
             ui.add_space(8.0);
@@ -4645,15 +4796,20 @@ fn enter_seq(shift: bool, alt: bool, ctrl: bool, profile_id: &str) -> &'static s
     }
 }
 
+/// enter_seq for this console host: without win32-input-mode a key record is a plain Enter.
+fn enter_for_host(seq: &'static str, win32_input: bool) -> &'static str {
+    if !win32_input && seq.ends_with('_') { "\r" } else { seq }
+}
+
 /// Sends keyboard input to the shell; returns what was sent (for broadcast input) and a paste
 /// held back for a yes (`warn`: multi-line pastes are asked about).
 fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> (Vec<Sent>, Option<String>) {
     let mut out = vec![];
     let mut held = None;
     let events = ui.input(|i| i.events.clone());
-    let (app, alt) = {
+    let (app, alt, win32) = {
         let g = t.parser.lock().unwrap();
-        (g.screen().application_cursor(), g.screen().alternate_screen())
+        (g.screen().application_cursor(), g.screen().alternate_screen(), g.callbacks().win32_input)
     };
     let alt_held = ui.input(|i| i.modifiers.alt);
     // The event before was Alt and a key: the text that follows is that key's.
@@ -4736,7 +4892,7 @@ fn keyboard(ui: &egui::Ui, t: &mut Session, ctx: &egui::Context, warn: bool) -> 
                     if n > 1 { format!("\x1b[{k};{n}~") } else { format!("\x1b[{k}~") }
                 };
                 let seq: Option<String> = match key {
-                    K::Enter => Some(enter_seq(m.shift, m.alt, m.ctrl, t.profile.id).into()),
+                    K::Enter => Some(enter_for_host(enter_seq(m.shift, m.alt, m.ctrl, t.profile.id), win32).into()),
                     K::Tab => Some(if m.shift { "\x1b[Z".into() } else { "\t".into() }),
                     K::Backspace => Some(if m.ctrl { "\x08".into() } else if m.alt { "\x1b\x7f".into() } else { "\x7f".into() }),
                     K::Escape => Some("\x1b".into()),
@@ -5013,14 +5169,62 @@ fn tab_title_room(width: f32, n: usize) -> f32 {
     if per.is_nan() { 200.0 } else { per.clamp(36.0, 200.0) }
 }
 
-/// The keyboard and mouse help of the tab strip's info chip.
-fn keys_help() -> String {
-    let first = crate::i18n::t("Ctrl+Shift+T tab mới · Ctrl+Shift+W đóng · Ctrl+Tab / Ctrl+Shift+Tab chuyển tab · Ctrl+= / Ctrl+- / Ctrl+0 cỡ chữ · Ctrl+Shift+F tìm · Ctrl+Shift+P đoạn lệnh · Ctrl+Shift+↑ / ↓ nhảy giữa các lệnh · Alt+Shift+D chia màn hình · Ctrl+Shift+A chọn tất cả · nhấp đúp chọn từ, nhấp ba lần chọn dòng, kéo ra ngoài mép để cuộn · Ctrl+bấm mở link · nhấp đúp tab để đổi tên · chuột phải: menu");
-    let tabs = crate::i18n::t("Ctrl+Alt+1…8 tới tab đó, Ctrl+Alt+9 tab cuối · Ctrl+lăn chuột đổi cỡ chữ");
-    format!("{first}\n{tabs}\n{}", crate::i18n::t("Alt+mũi tên sang khung kia khi chia màn hình · Shift+bấm nối dài vùng chọn · Shift+Enter xuống dòng, không chạy (PowerShell, AI)"))
+/// The keys and mouse presses the shortcut list shows, and what each does.
+const KEYS: &[(&str, &str)] = &[
+    ("Ctrl+Shift+T", "Tab mới"),
+    ("Ctrl+Shift+W", "Đóng tab"),
+    ("Ctrl+Tab · Ctrl+Shift+Tab", "Tab kế · tab trước"),
+    ("Ctrl+Alt+1…8 · 9", "Tới tab đó · tab cuối"),
+    ("Alt+Shift+D", "Chia màn hình"),
+    ("Alt+← → ↑ ↓", "Sang khung kia khi chia"),
+    ("Ctrl+Shift+F", "Tìm trong output"),
+    ("Ctrl+Shift+P", "Đoạn lệnh đã lưu"),
+    ("Ctrl+Shift+↑ · ↓", "Lệnh trước · lệnh sau"),
+    ("Ctrl+Shift+A", "Chọn tất cả"),
+    ("Shift+Enter", "Xuống dòng, không chạy (PowerShell, AI)"),
+    ("Ctrl+= · Ctrl+- · Ctrl+0", "Chữ to hơn · nhỏ hơn · mặc định"),
+];
+const MOUSE_KEYS: &[(&str, &str)] = &[
+    ("Ctrl+bấm", "Mở link hoặc file"),
+    ("Nhấp đúp · nhấp ba lần", "Chọn từ · chọn dòng"),
+    ("Shift+bấm", "Nối dài vùng chọn"),
+    ("Ctrl+lăn chuột", "Đổi cỡ chữ"),
+    ("Kéo tab · nhấp đúp tab", "Đổi thứ tự · đổi tên"),
+];
+
+/// The shortcut list of the tab strip's keyboard chip: keys on the left, what they do beside them.
+fn keys_ui(ui: &mut egui::Ui, p: &Palette) {
+    ui.set_max_width(460.0);
+    for (k, (title, rows)) in [("Phím tắt", KEYS), ("Chuột", MOUSE_KEYS)].into_iter().enumerate() {
+        if k > 0 {
+            ui.add_space(8.0);
+        }
+        ui.label(RichText::new(crate::i18n::t(title)).size(11.5).family(crate::theme::semibold()).color(p.fg2));
+        egui::Grid::new(("term-keys", k)).num_columns(2).min_col_width(168.0).min_row_height(20.0).spacing([14.0, 2.0]).show(ui, |ui| {
+            for (key, what) in rows {
+                ui.label(RichText::new(crate::i18n::t(key)).size(12.5).family(crate::theme::semibold()).color(p.fg));
+                ui.label(RichText::new(crate::i18n::t(what)).size(12.5).color(p.fg));
+                ui.end_row();
+            }
+        });
+    }
 }
 
-/// The chips at the right of the tab strip when none is folded away (info, colours, split,
+/// Where a tab dragged with the pointer at `x` goes: 1 or -1 place, 0 when it stays. `tabs` are the
+/// tabs' (left, right) edges, `i` the dragged one. It changes places only once the pointer is out
+/// of it and would be over it again after the move, so tabs of different widths never flicker.
+fn drag_step(tabs: &[(f32, f32)], i: usize, x: f32) -> i32 {
+    let Some(&(l, r)) = tabs.get(i) else { return 0 };
+    if tabs.get(i + 1).is_some_and(|n| x > r.max(n.1 - (r - l))) {
+        1
+    } else if i > 0 && x < l.min(tabs[i - 1].0 + (r - l)) {
+        -1
+    } else {
+        0
+    }
+}
+
+/// The chips at the right of the tab strip when none is folded away (keys, colours, split,
 /// snippets, clear, find, history: 30 px and a gap each), plus room for the AI chip.
 const FULL_CHIPS_W: f32 = 7.0 * 34.0 + 44.0;
 
@@ -5079,15 +5283,17 @@ fn mouse_report(enc: vt100::MouseProtocolEncoding, button: u8, alt: bool, ctrl: 
     Some(out)
 }
 
-/// What a paste sends: line breaks as Enter (CR) and, inside bracketed-paste markers, no ESC at
-/// all, so pasted text cannot end the paste early ("ESC[201~") and run the rest as typed keys.
+/// What a paste sends: line breaks (the ones paste_preview shows) as Enter (CR), tabs, and no
+/// other control character: copied text can hide an ESC that ends a bracketed paste early
+/// ("ESC[201~") and runs the rest as typed keys, or a Ctrl+C / Ctrl+D that acts at once.
 fn paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
-    let text = text.replace("\r\n", "\r").replace('\n', "\r");
+    let text = text.replace("\r\n", "\r").replace(['\n', '\u{85}', '\u{2028}', '\u{2029}'], "\r");
+    let text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\r' | '\t')).collect();
     if !bracketed {
         return text.into_bytes();
     }
     let mut out = b"\x1b[200~".to_vec();
-    out.extend(text.bytes().filter(|&b| b != 0x1b));
+    out.extend_from_slice(text.as_bytes());
     out.extend_from_slice(b"\x1b[201~");
     out
 }
@@ -5215,20 +5421,21 @@ fn scroll_bar(ui: &egui::Ui, p: &Palette, rect: egui::Rect, s: &vt100::Screen, c
     let (w, alpha) = if down { (7.0, 0.55) } else if resp.hovered() { (7.0, 0.42) } else { (4.0, 0.22) };
     let x1 = rect.right() - 2.0;
     let thumb = egui::Rect::from_min_max(egui::pos2(x1 - w, lane.top() + y), egui::pos2(x1, lane.top() + y + h));
-    ui.painter().rect_filled(thumb, w / 2.0, p.fg.gamma_multiply(alpha));
     let mut last = f32::NAN;
     let mut tick = |line: usize, c: Color32| {
         // One tick for the lines that share a pixel row.
         let ty = (lane.top() + (line as f32 + 0.5) / (rows + back) as f32 * lane.height()).round();
         if ty != last {
             last = ty;
-            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x1 - 7.0, ty - 1.0), egui::pos2(x1, ty + 1.0)), 0.0, c);
+            // Beside the thumb: many matches must not hide where the view is.
+            ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x1 - 9.0, ty - 1.0), egui::pos2(x1 - 5.0, ty + 1.0)), 0.0, c);
         }
     };
     if let Some(f) = find {
         f.hits.iter().filter_map(|l| (l + f.base).checked_sub(cb.dropped)).for_each(|l| tick(l, WARN_AMBER));
     }
     cb.blocks.iter().filter(|b| b.exit.is_some_and(|c| c != 0)).filter_map(|b| b.prompt.checked_sub(cb.dropped)).for_each(|l| tick(l, FAIL_RED));
+    ui.painter().rect_filled(thumb, w / 2.0, p.fg.gamma_multiply(alpha));
     to
 }
 
@@ -5354,7 +5561,6 @@ fn block_color(b: &Block, p: &Palette) -> Color32 {
 /// a thin rule between commands, and on hover the command's time with copy / rerun buttons.
 #[allow(clippy::too_many_arguments)]
 fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: egui::Rect, cw: f32, rh: f32, id: u64) -> Option<BlockAct> {
-    let _ = cw;
     let rows = s.size().0.get() as isize;
     let top = cb.top(s) as isize;
     let cursor = cb.abs_cursor(s) as isize;
@@ -5438,6 +5644,11 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         let h = (rh - 1.0).max(16.0);
         let ytop = if r0 >= 0 { y0 + 0.5 } else { area.top() + 0.5 };
         let pill = egui::Rect::from_min_size(egui::pos2(outer.right() - 10.0 - w, ytop), egui::vec2(w, h));
+        // Shown all the time (failed, running) it must not hide the command in a narrow pane: the
+        // coloured bar still tells, and hovering brings the pill.
+        if !hovered && area.left() + row_end(s, v0 as u16) as f32 * cw > pill.left() - 4.0 {
+            continue;
+        }
         painter.rect(pill, 6.0, p.bg2, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         painter.galley(egui::pos2(pill.left() + 8.0, pill.center().y - cmd_galley.size().y / 2.0), cmd_galley, p.fg2);
         painter.galley(egui::pos2(pill.left() + 8.0 + cmd_w, pill.center().y - galley.size().y / 2.0), galley, col);
@@ -5467,6 +5678,12 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         ui.ctx().request_repaint_after(d);
     }
     act
+}
+
+/// The column after the last visible character of row `r` (0: an empty row).
+fn row_end(s: &vt100::Screen, r: u16) -> u16 {
+    let used = |c: &u16| s.cell(r, *c).is_some_and(|x| x.is_wide_continuation() || !x.contents().trim().is_empty());
+    (0..s.size().1.get()).rev().find(used).map_or(0, |c| c + 1)
 }
 
 /// How soon a running command's timer ("⏵ 12.3 s", "4m 05s", "2h 03m") needs drawing again
@@ -7074,6 +7291,9 @@ mod tests {
         let inner = &out[6..out.len() - 6];
         assert_eq!(inner, b"x[201~rm -rf /\r");
         assert!(!inner.contains(&0x1b));
+        // Hidden control characters never act as keys, bracketed or not; tabs stay.
+        assert_eq!(paste_payload("a\u{3}b\u{8}\tc\u{1b}[A\u{9b}d", false), b"ab\tc[Ad".to_vec());
+        assert_eq!(paste_payload("Đà\u{2028}Nẵng", false), "Đà\rNẵng".as_bytes().to_vec());
     }
 
     #[test]
@@ -7098,6 +7318,26 @@ mod tests {
         assert_eq!(active_after_close(&ids, 0, &[1, 2, 3, 4]), 0);
         // An out-of-range active index never panics.
         assert_eq!(active_after_close(&ids, 9, &[1]), 2);
+    }
+
+    #[test]
+    fn a_dragged_tab_changes_places_without_flicker() {
+        // Tabs of 100, 60 and 100 px with 4 px between them.
+        let tabs = [(0.0, 100.0), (104.0, 164.0), (168.0, 268.0)];
+        assert_eq!(drag_step(&tabs, 0, 50.0), 0);
+        // Out of the tab: over the narrow neighbour it would be under the pointer again.
+        assert_eq!(drag_step(&tabs, 0, 110.0), 1);
+        // The narrow one waits until the wide neighbour's far part, else it would jump back.
+        assert_eq!(drag_step(&tabs, 1, 180.0), 0);
+        assert_eq!(drag_step(&tabs, 1, 220.0), 1);
+        assert_eq!(drag_step(&tabs, 1, 80.0), 0);
+        assert_eq!(drag_step(&tabs, 1, 50.0), -1);
+        // Past the ends, or no such tab.
+        assert_eq!(drag_step(&tabs, 0, -50.0), 0);
+        assert_eq!(drag_step(&tabs, 2, 900.0), 0);
+        assert_eq!(drag_step(&tabs, 9, 0.0), 0);
+        // After the move to the right at 110 the tab is at 64..164: it stays.
+        assert_eq!(drag_step(&[(0.0, 60.0), (64.0, 164.0), (168.0, 268.0)], 1, 110.0), 0);
     }
 
     #[test]
@@ -7352,6 +7592,29 @@ mod tests {
         assert_eq!(enter_seq(true, false, false, "powershell"), "\x1b[13;28;13;1;16;1_");
         assert_eq!(enter_seq(false, false, true, "pwsh"), "\x1b[13;28;10;1;8;1_");
         assert_eq!(enter_seq(false, false, true, "gitbash"), "\r");
+    }
+
+    #[test]
+    fn text_end_of_a_row() {
+        let mut p = parser();
+        p.process("ab c  \r\n\r\n日本".as_bytes());
+        assert_eq!((row_end(p.screen(), 0), row_end(p.screen(), 1), row_end(p.screen(), 2)), (4, 0, 4));
+        assert_eq!(row_end(p.screen(), 999), 0);
+    }
+
+    #[test]
+    fn key_records_only_for_a_host_that_reads_them() {
+        let mut p = parser();
+        assert!(!p.callbacks().win32_input);
+        let shift_enter = enter_seq(true, false, false, "pwsh");
+        assert_eq!(enter_for_host(shift_enter, false), "\r");
+        assert_eq!(enter_for_host(shift_enter, true), shift_enter);
+        assert_eq!(enter_for_host("\x1b\r", false), "\x1b\r");
+        // As a newer console host starts, also with other modes in the same sequence.
+        p.process(b"\x1b[?9001h\x1b[?1004h");
+        assert!(p.callbacks().win32_input);
+        p.process(b"\x1b[?1004;9001l");
+        assert!(!p.callbacks().win32_input);
     }
 
     #[test]
