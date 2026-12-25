@@ -8960,6 +8960,14 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Socket UDP", "UDP sockets"),
             ("Tên tiến trình", "Process"),
             ("Toàn máy", "All users"),
+            ("Đã đưa vào ô soạn thảo (có thể hoàn tác)", "Moved to the editor (can be undone)"),
+            ("Có nhiều giá trị JSON nối nhau: gộp lại thành một mảng để dùng.", "There are several JSON values in a row: join them into one array to use them."),
+            ("Đến chỗ lỗi để tự sửa, hoặc thử sửa tự động.", "Go to the error to fix it yourself, or try the automatic repair."),
+            ("Chỉ giữ phần này", "Keep only this part"),
+            ("Phần này thay cho nội dung ô soạn thảo (có thể hoàn tác)", "This part replaces the editor's content (can be undone)"),
+            ("Đưa vào ô soạn thảo", "Move to the editor"),
+            ("Mảng kết quả thay cho nội dung ô soạn thảo (có thể hoàn tác)", "The array of results replaces the editor's content (can be undone)"),
+            ("Đổi lại nội dung trước đó của ô này", "Swap back this box's previous content"),
         ])
     })
 }
