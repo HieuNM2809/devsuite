@@ -9192,6 +9192,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("File đang được lưu: thử lại sau giây lát", "The file is being saved: try again in a moment"),
             ("Xuống dòng, không chạy (AI; PowerShell chỉ khi Windows hỗ trợ)", "New line without running (AI; PowerShell only where Windows supports it)"),
             ("chưa nhập được lệnh lấy một phần dữ liệu từ tệp hoặc stdin; chỉ nhận một tệp làm cả body (--data-binary @tệp) hoặc tệp trong form (-F tên=@tệp)", "a command that takes part of its data from a file or stdin cannot be imported; only one file as the whole body (--data-binary @file) or files in a form (-F name=@file)"),
+            ("Chưa thấy khác biệt, nhưng có byte không đọc được nên hai tệp có thể vẫn khác nhau.", "No differences found, but some bytes could not be read, so the two files may still differ."),
+            ("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm tiếp để lùi thêm, hết thì quay lại nội dung hiện tại)", "Undo: bring back what was here before clearing, pasting or opening a file (click again to go further back, then round to the present text)"),
         ])
     })
 }
