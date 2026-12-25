@@ -8734,6 +8734,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("lệnh không có URL", "the command has no URL"),
             ("Ẩn danh sách, về lại nội dung", "Hide the list, back to the content"),
             ("Hiện danh sách collection, môi trường và lịch sử", "Show collections, environments and history"),
+            ("Các tham chiếu * làm tài liệu phình quá lớn", "The * aliases make the document grow too large"),
+            ("<< cần một đối tượng hoặc danh sách đối tượng", "<< needs a map or a list of maps"),
+            ("Tự nhận dạng và phím tắt", "Auto-detect and shortcuts"),
+            ("Các tuỳ chọn khác của chế độ này", "More options for this mode"),
+            ("Hỗ trợ: map, list, neo & và *, gộp <<, khối | >, [ ] { }, chú thích; nhiều tài liệu --- thành mảng", "Supports: maps, lists, & and * anchors, << merges, | > blocks, [ ] { }, comments; several --- documents become a list"),
+            ("Không có neo &{name} phía trước tham chiếu này", "No anchor &{name} before this alias"),
+            ("Thiếu '{c}' đóng khối", "Missing '{c}' to close the block"),
         ])
     })
 }
