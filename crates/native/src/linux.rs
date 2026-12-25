@@ -2322,7 +2322,10 @@ impl Linux {
                 ui.label(RichText::new(crate::i18n::t("Đang chạy…")).color(p.fg2));
                 // The spinner repaints, so the time counts up.
                 if let Some(m) = &self.cmd_meta {
-                    ui.label(RichText::new(format!("{} s", m.started.elapsed().as_secs())).size(12.0).color(p.fg3));
+                    let secs = format!("{} s", m.started.elapsed().as_secs());
+                    let text = foreign_host(self.selected.as_deref(), &m.host, &m.host_name).map_or(secs.clone(), |h| format!("{secs} · {h}"));
+                    let short = crate::kit::elide(ui, &text, (ui.available_width() - 120.0).max(40.0), 12.0);
+                    ui.label(RichText::new(short).size(12.0).color(p.fg3)).on_hover_text(&text);
                 }
                 // `tail -f` and the like never end: without this the tab stayed busy to the time limit.
                 stop = crate::kit::btn(ui, p, "stop", crate::i18n::t("Dừng chờ")).on_hover_text(crate::i18n::t("Không chờ kết quả nữa; lệnh có thể vẫn chạy tiếp trên server")).clicked();
@@ -2365,10 +2368,14 @@ impl Linux {
             // Ctrl+S saves the output (the Logs tab has its own).
             let keys_free = self.confirm.is_none() && self.del_ask.is_none() && self.snip_edit.is_none();
             let mut save = keys_free && !text.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+            // The narrow row below has no room for the name, but another server's output needs it.
+            if let Some(h) = self.cmd_meta.as_ref().filter(|_| narrow).and_then(|m| foreign_host(self.selected.as_deref(), &m.host, &m.host_name)) {
+                ui.add(egui::Label::new(RichText::new(h).size(12.0).family(crate::theme::semibold()).color(warn(p))).truncate());
+            }
             row(ui, false, |ui| {
                 ui.label(RichText::new(status).family(crate::theme::semibold()).color(status_c));
                 let n = self.cmd_lines;
-                let lines = if filtered.is_some() { crate::i18n::tf(format!("{} / {n} dòng", text.lines().count())) } else { crate::i18n::tf(format!("{n} dòng kết quả")) };
+                let lines = if filtered.is_some() { crate::i18n::tf(format!("{} / {n} dòng chữ", text.lines().count())) } else { crate::i18n::tf(format!("{n} dòng kết quả")) };
                 ui.label(RichText::new(lines).size(12.0).color(p.fg3));
                 // How long it took and where it ran: the server may have been switched since.
                 // (No room in a narrow pane.)
@@ -2562,7 +2569,13 @@ impl Linux {
             self.log_paused = false;
             self.log_pending = None;
             // The typed target, from now on.
-            if go && log_cmd(self.log_kind, &self.log_targets[self.log_kind as usize], self.log_lines).is_some() {
+            let typed = &self.log_targets[self.log_kind as usize];
+            if go && log_cmd(self.log_kind, typed, self.log_lines).is_some() {
+                // Another log: the old one's lines must not stand (or be saved) under its name.
+                if other_log(self.log_open.as_deref(), typed) {
+                    self.log_text.clear();
+                    self.log_hint.clear();
+                }
                 self.log_open = None;
             }
             self.load_log(ctx);
@@ -2625,7 +2638,7 @@ impl Linux {
                 }
                 if !self.log_text.is_empty() {
                     let (n, total) = (shown.lines().count(), self.log_text.lines().count());
-                    ui.label(RichText::new(crate::i18n::tf(format!("{n} / {total} dòng"))).size(12.0).color(p.fg2));
+                    ui.label(RichText::new(crate::i18n::tf(format!("{n} / {total} dòng chữ"))).size(12.0).color(p.fg2));
                 }
                 if let Some(cmd) = cmd {
                     ui.add_space(4.0);
@@ -2716,6 +2729,10 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
     card(ui, p, |ui| {
         // Inputs shrink with a narrow window instead of running past the card.
         let w = (ui.available_width() - 150.0).clamp(140.0, 320.0);
+        // What is typed after "Lưu" is not in the save, and goes when it closes the form.
+        if busy {
+            ui.disable();
+        }
         ui.spacing_mut().interact_size.y = 30.0;
         egui::Grid::new("linux-form").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
             ui.label(crate::i18n::t("Tên hiển thị"));
@@ -2793,7 +2810,8 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
         }
         let armed = f.leave_armed && f.dirty();
         let label = if armed { crate::i18n::t("Bấm lần nữa để bỏ thay đổi") } else { crate::i18n::t("Huỷ") };
-        if crate::kit::btn(ui, p, "", label).on_hover_text("Esc").clicked() || (esc && !busy) {
+        // Not during a save: its answer would close or mark whatever form is open by then.
+        if ui.add_enabled(!busy, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "", label)).on_hover_text("Esc").on_disabled_hover_text(crate::i18n::t("Đang lưu…")).clicked() || (esc && !busy) {
             // One stray Esc must not lose a filled-in form.
             if f.dirty() && !armed {
                 f.leave_armed = true;
@@ -3863,84 +3881,150 @@ fn ssh_command(h: &Value) -> String {
 /// `|`, … is read from its program name (after sudo, env assignments and the like), so
 /// `grep reboot /var/log/syslog` is not caught. Only a hint: the user can always go on.
 fn risky(cmd: &str) -> Option<String> {
-    const ALWAYS: [&str; 20] = [
-        "rm", "rmdir", "shred", "wipefs", "dd", "fdisk", "sfdisk", "parted", "reboot", "shutdown", "poweroff", "halt", "kill", "pkill", "killall", "userdel", "groupdel", "truncate", "deluser", "umount",
-    ];
-    for seg in cmd.split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`')) {
+    risky_in(&join_lines(cmd), 0, true)
+}
+
+/// Joins lines continued with `\` at their end, as the shell does (`\\` is a backslash, not one).
+fn join_lines(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut it = cmd.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('\n') => {}
+            Some('\r') if it.peek() == Some(&'\n') => {
+                it.next();
+            }
+            Some(n) => out.extend([c, n]),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`risky`] on joined lines. `depth`: how many `sh -c` this is inside; `scan`: see [`risky_words`].
+fn risky_in(cmd: &str, depth: u8, scan: bool) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    cmd.split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`')).find_map(|seg| {
         let seg_t = seg.trim();
         // Writing straight onto a disk (cloud VMs name theirs vda / xvda).
         if seg_t.contains('>') && ["sd", "nvme", "vd", "xvd", "hd", "mmcblk"].iter().any(|d| [">/dev/", "> /dev/"].iter().any(|r| seg_t.contains(&format!("{r}{d}")))) {
             return Some("> /dev/…".into());
         }
-        let words: Vec<&str> = seg_t.split_whitespace().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = words[i];
-            // Shell keywords before a command: `for f in *; do rm "$f"; done`, `if …; then reboot; fi`.
-            if matches!(w, "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{") {
-                i += 1;
-                continue;
-            }
-            let is_assign = w.find('=').is_some_and(|e| e > 0 && !w[..e].contains('/') && !w.starts_with('-'));
-            if matches!(w, "sudo" | "doas" | "nohup" | "time" | "exec" | "command" | "nice" | "ionice" | "xargs" | "env" | "stdbuf" | "timeout") || is_assign {
-                let wrapper = if is_assign { "" } else { w };
-                i += 1;
-                // Their options, and the value of the ones that take one (sudo -u root, but not
-                // sudo -n, which takes none).
-                while i < words.len() && words[i].starts_with('-') {
-                    i += if wrapper_value_opts(wrapper).contains(&words[i]) { 2 } else { 1 };
-                }
-                // timeout's duration comes before the command.
-                if wrapper == "timeout" && i < words.len() {
-                    i += 1;
-                }
-                continue;
-            }
+        risky_words(&seg_t.split_whitespace().collect::<Vec<_>>(), depth, scan)
+    })
+}
+
+/// [`risky`] for the words of one command. `scan`: a command given to `docker exec` and the like is
+/// looked for at every word after it, as their options are too many to know, and one given to
+/// `find` at every `-exec`; off inside such a look, which covers the rest already.
+fn risky_words(words: &[&str], depth: u8, scan: bool) -> Option<String> {
+    const ALWAYS: [&str; 20] = [
+        "rm", "rmdir", "shred", "wipefs", "dd", "fdisk", "sfdisk", "parted", "reboot", "shutdown", "poweroff", "halt", "kill", "pkill", "killall", "userdel", "groupdel", "truncate", "deluser", "umount",
+    ];
+    // `\rm`, `'rm'` and `/bin/rm` run the same program.
+    let unquoted = |w: &str| -> String { w.trim_start_matches('\\').trim_matches(['\'', '"']).to_string() };
+    let base = |w: &str| -> String { unquoted(w).rsplit('/').next().unwrap_or("").to_string() };
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        // Shell keywords before a command: `for f in *; do rm "$f"; done`, `if …; then reboot; fi`.
+        if matches!(w, "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "!" | "{") {
+            i += 1;
+            continue;
+        }
+        if w.find('=').is_some_and(|e| e > 0 && !w[..e].contains('/') && !w.starts_with('-')) {
+            // `A="x y" rm`: the value may be several words. A quote before the name is `eval`'s.
+            i = if w.starts_with(['\'', '"']) { i + 1 } else { word_end(words, i) };
+            continue;
+        }
+        let wrapper = base(w);
+        if !matches!(wrapper.as_str(), "sudo" | "doas" | "nohup" | "time" | "exec" | "command" | "nice" | "ionice" | "xargs" | "env" | "stdbuf" | "timeout" | "setsid" | "watch" | "eval" | "chroot") {
             break;
         }
-        let Some(first) = words.get(i) else { continue };
-        // `\rm` and `'rm'` skip aliases but run the same program.
-        let first = first.trim_start_matches('\\').trim_matches(['\'', '"']);
-        let prog = first.rsplit('/').next().unwrap_or(first);
-        let args: Vec<&str> = words[i + 1..].to_vec();
-        // A command handed to a shell (`bash -c '…'`, `su -c '…'`) or to BusyBox is read too.
-        let inner = match prog {
-            "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh" | "su" => {
-                args.iter().position(|a| *a == "--command" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c'))).map(|k| args[k + 1..].join(" "))
+        i += 1;
+        // Their options, and the value of the ones that take one (sudo -u root, but not
+        // sudo -n, which takes none).
+        while i < words.len() && words[i].starts_with('-') {
+            if takes_value(wrapper_value_opts(&wrapper), words[i]) {
+                i += 1;
             }
-            "busybox" => Some(args.join(" ")),
-            _ => None,
-        };
-        if let Some(hit) = inner.and_then(|s| risky(&s.replace(['\'', '"'], " "))) {
-            return Some(hit);
+            i = word_end(words, i);
         }
-        let has = |set: &[&str]| args.iter().any(|a| set.contains(a));
-        let pos = positionals(&args, value_opts(prog));
-        let sub = |set: &[&str]| pos.iter().take(2).find(|a| set.contains(a)).map(|a| a.to_string());
-        let hit = match prog {
-            p if ALWAYS.contains(&p) => Some(p.to_string()),
-            p if p.starts_with("mkfs") => Some(p.to_string()),
-            "init" | "telinit" if has(&["0", "6"]) => Some(format!("{prog} {}", if has(&["0"]) { "0" } else { "6" })),
-            "chmod" | "chown" | "chgrp" if args.iter().any(|a| *a == "-R" || *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('R'))) => Some(format!("{prog} -R")),
-            "find" if has(&["-delete"]) => Some("find -delete".into()),
-            "find" if has(&["-exec", "-execdir"]) && args.iter().any(|a| *a == "rm") => Some("find -exec rm".into()),
-            "crontab" if has(&["-r"]) => Some("crontab -r".into()),
-            "iptables" | "ip6tables" if has(&["-F", "--flush", "-X", "--delete-chain"]) => Some(format!("{prog} -F")),
-            "systemctl" => sub(&["stop", "restart", "disable", "mask", "kill", "reboot", "poweroff", "halt", "isolate", "rescue", "emergency"]).map(|v| format!("systemctl {v}")),
-            "service" => args.get(1).filter(|v| matches!(**v, "stop" | "restart")).map(|v| format!("service {v}")),
-            "docker" | "podman" => sub(&["rm", "rmi", "stop", "kill", "restart", "prune", "down"]).map(|v| format!("{prog} {v}")),
-            "docker-compose" => sub(&["down", "rm", "stop", "kill", "restart"]).map(|v| format!("docker-compose {v}")),
-            "kubectl" => sub(&["delete", "drain", "restart"]).map(|v| format!("kubectl {v}")),
-            "git" if pos.first() == Some(&"reset") && has(&["--hard"]) => Some("git reset --hard".into()),
-            "git" if pos.first() == Some(&"clean") && args.iter().any(|a| *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))) => Some("git clean -f".into()),
-            "apt" | "apt-get" | "yum" | "dnf" | "zypper" | "apk" | "pacman" => sub(&["remove", "purge", "autoremove", "erase", "del"]).or_else(|| (prog == "pacman" && args.iter().any(|a| a.starts_with("-R") || *a == "--remove")).then(|| "-R".to_string())).map(|v| format!("{prog} {v}")),
-            _ => None,
-        };
-        if hit.is_some() {
-            return hit;
+        // timeout's duration and chroot's folder come before the command.
+        if matches!(wrapper.as_str(), "timeout" | "chroot") {
+            i = word_end(words, i);
         }
     }
-    None
+    let first = unquoted(words.get(i)?);
+    let prog = base(&first);
+    let prog = prog.as_str();
+    let args = &words[i + 1..];
+    // A command handed to a shell (`bash -c '…'`, `su -c '…'`), to BusyBox or to another server
+    // is read too.
+    let inner = match prog {
+        "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh" | "su" => {
+            args.iter().position(|a| *a == "--command" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c'))).map(|k| args[k + 1..].join(" "))
+        }
+        "busybox" => Some(args.join(" ")),
+        "ssh" => {
+            let mut k = 0;
+            let mut host = false;
+            while k < args.len() && (args[k].starts_with('-') || !host) {
+                if !args[k].starts_with('-') {
+                    host = true;
+                } else if takes_value(value_opts(prog), args[k]) {
+                    k += 1;
+                }
+                k = word_end(args, k);
+            }
+            args.get(k..).map(|a| a.join(" "))
+        }
+        _ => None,
+    };
+    if let Some(hit) = inner.and_then(|s| risky_in(&s.replace(['\'', '"'], " "), depth + 1, scan)) {
+        return Some(hit);
+    }
+    let has = |set: &[&str]| args.iter().any(|a| set.contains(a));
+    let pos = || positionals(args, value_opts(prog));
+    let sub = |set: &[&str]| pos().iter().take(2).find(|a| set.contains(a)).map(|a| a.to_string());
+    // `docker exec web rm …`: may ask once too often, never misses.
+    let handed = || {
+        let v = sub(&["exec", "run"]).filter(|_| scan)?;
+        let at = args.iter().position(|a| unquoted(a) == v)?;
+        (at + 1..args.len()).find_map(|k| risky_words(&args[k..], depth, false))
+    };
+    match prog {
+        p if ALWAYS.contains(&p) => Some(p.to_string()),
+        p if p.starts_with("mkfs") => Some(p.to_string()),
+        "init" | "telinit" if has(&["0", "6"]) => Some(format!("{prog} {}", if has(&["0"]) { "0" } else { "6" })),
+        "chmod" | "chown" | "chgrp" if args.iter().any(|a| *a == "-R" || *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('R'))) => Some(format!("{prog} -R")),
+        // A word like `-exec` first: the rest of a find after its `\( … \)`, where it was split.
+        p if p == "find" || p.starts_with('-') => {
+            let rest = &words[i..];
+            if rest.contains(&"-delete") {
+                return Some("find -delete".into());
+            }
+            (0..rest.len()).filter(|&k| scan && matches!(rest[k], "-exec" | "-execdir")).find_map(|k| risky_words(&rest[k + 1..], depth, false)).map(|v| format!("find -exec {v}"))
+        }
+        "crontab" if has(&["-r"]) => Some("crontab -r".into()),
+        "iptables" | "ip6tables" if has(&["-F", "--flush", "-X", "--delete-chain"]) => Some(format!("{prog} -F")),
+        "systemctl" => sub(&["stop", "restart", "disable", "mask", "kill", "reboot", "poweroff", "halt", "isolate", "rescue", "emergency"]).map(|v| format!("systemctl {v}")),
+        "service" => args.get(1).filter(|v| matches!(**v, "stop" | "restart")).map(|v| format!("service {v}")),
+        _ if first.contains("/init.d/") => args.first().filter(|v| matches!(**v, "stop" | "restart")).map(|v| format!("{prog} {v}")),
+        "docker" | "podman" => sub(&["rm", "rmi", "stop", "kill", "restart", "prune", "down"]).map(|v| format!("{prog} {v}")).or_else(handed),
+        "docker-compose" => sub(&["down", "rm", "stop", "kill", "restart"]).map(|v| format!("docker-compose {v}")).or_else(handed),
+        "kubectl" => sub(&["delete", "drain", "restart"]).map(|v| format!("kubectl {v}")).or_else(handed),
+        "git" if pos().first() == Some(&"reset") && has(&["--hard"]) => Some("git reset --hard".into()),
+        "git" if pos().first() == Some(&"clean") && args.iter().any(|a| *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))) => Some("git clean -f".into()),
+        "apt" | "apt-get" | "yum" | "dnf" | "zypper" | "apk" | "pacman" => sub(&["remove", "purge", "autoremove", "erase", "del"]).or_else(|| (prog == "pacman" && args.iter().any(|a| a.starts_with("-R") || *a == "--remove")).then(|| "-R".to_string())).map(|v| format!("{prog} {v}")),
+        _ => None,
+    }
 }
 
 /// Options before a program's subcommand that take the next word as their value. Only those: a flag
@@ -3956,6 +4040,7 @@ fn value_opts(prog: &str) -> &'static [&'static str] {
         "apt" | "apt-get" => &["-o", "--option", "-c", "--config-file", "-t", "--target-release", "--default-release"],
         "yum" | "dnf" => &["-c", "--config", "-d", "--debuglevel", "-e", "--errorlevel", "-x", "--exclude", "--enablerepo", "--disablerepo", "--repo", "--repoid", "--installroot", "--setopt", "--releasever"],
         "zypper" => &["-c", "--config", "-R", "--root", "-D", "--reposd-dir", "-C", "--cache-dir"],
+        "ssh" => &["-b", "-B", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"],
         "apk" => &["-p", "--root", "-X", "--repository", "--arch", "--keys-dir", "--repositories-file"],
         _ => &[],
     }
@@ -3967,24 +4052,38 @@ fn positionals<'a>(args: &[&'a str], opts: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let mut a = args[i];
-        let is_opt = a.starts_with('-');
-        if is_opt && opts.contains(&a) {
+        if !args[i].starts_with('-') {
+            out.push(args[i].trim_matches(['\'', '"']));
+        } else if takes_value(opts, args[i]) {
             i += 1;
-            a = args.get(i).copied().unwrap_or("");
-        } else if !is_opt {
-            out.push(a.trim_matches(['\'', '"']));
         }
-        // An opened quote, or an escaped space, runs on over the next words.
-        let mut quote = open_quote(a, None);
-        while (quote.is_some() || a.ends_with('\\')) && i + 1 < args.len() {
-            i += 1;
-            a = args[i];
-            quote = open_quote(a, quote);
-        }
-        i += 1;
+        i = word_end(args, i);
     }
     out
+}
+
+/// Whether the next word is the value of option `w`: one of `opts`, or short options in one word
+/// whose last letter is one (`-iu root`; in `-uroot` the value is there already).
+fn takes_value(opts: &[&str], w: &str) -> bool {
+    if w.starts_with("--") {
+        return opts.contains(&w);
+    }
+    let Some(letters) = w.strip_prefix('-') else { return false };
+    letters.char_indices().find(|(_, c)| opts.iter().any(|o| o.strip_prefix('-').is_some_and(|x| x.chars().eq([*c])))).is_some_and(|(k, c)| k + c.len_utf8() == letters.len())
+}
+
+/// The index after the shell word that starts at `words[i]`: an opened quote, or an escaped space,
+/// runs on over the next words.
+fn word_end(words: &[&str], mut i: usize) -> usize {
+    let mut quote = None;
+    while let Some(w) = words.get(i) {
+        i += 1;
+        quote = open_quote(w, quote);
+        if quote.is_none() && !w.ends_with('\\') {
+            break;
+        }
+    }
+    i.min(words.len())
 }
 
 /// The quote still open after `word`, which starts inside `quote`. The other kind of quote is
@@ -4009,6 +4108,8 @@ fn wrapper_value_opts(wrapper: &str) -> &'static [&'static str] {
         "env" => &["-u", "-C", "--unset", "--chdir"],
         "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
         "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "watch" => &["-n", "--interval", "-q", "--equexit"],
+        "chroot" => &["--userspec", "--groups"],
         "time" => &["-f", "-o", "--format", "--output"],
         _ => &[],
     }
@@ -4030,6 +4131,12 @@ fn fmt_took(d: std::time::Duration) -> String {
         let s = d.as_secs();
         format!("{}m {:02}s", s / 60, s % 60)
     }
+}
+
+/// The name to put on a command's output when it ran on another server than the one shown (its id
+/// if it has no name).
+fn foreign_host<'a>(selected: Option<&str>, host: &'a str, name: &'a str) -> Option<&'a str> {
+    (selected != Some(host)).then_some(if name.is_empty() { host } else { name })
 }
 
 /// Adds a command run to a server's history: newest last, no repeats, at most `CMD_HISTORY_MAX`.
@@ -4089,6 +4196,11 @@ fn sh_quote(s: &str) -> String {
 /// `systemctl <verb>` for a service listed by the overview (its name without ".service").
 fn service_cmd(verb: &str, name: &str) -> String {
     format!("systemctl {verb} -- {}", sh_quote(&format!("{name}.service")))
+}
+
+/// Whether `typed` names another log than the one open.
+fn other_log(open: Option<&str>, typed: &str) -> bool {
+    open.map(str::trim) != Some(typed.trim())
 }
 
 /// The read-only command printing the last `n` lines of a log; None while a file or container
@@ -4893,6 +5005,60 @@ mod tests {
         for c in ["docker compose -f down.yml ps", "docker compose -p rm logs web", "docker --context stop ps", "systemctl -p restart show nginx", "kubectl -n delete get pods", "git -C clean status", "git clean -n", "git reset file", "docker compose -f", "docker compose -f 'open quote"] {
             assert_eq!(r(c), None, "{c}");
         }
+    }
+
+    #[test]
+    fn risky_commands_in_other_forms() {
+        let r = |c: &str| risky(c);
+        // Continued lines are one command; an escaped backslash ends its line.
+        assert_eq!(r("docker compose \\\n  -f prod.yml \\\n  down -v").as_deref(), Some("docker down"));
+        assert_eq!(r("systemctl \\\r\n stop nginx").as_deref(), Some("systemctl stop"));
+        assert_eq!(r("echo a\\\\\nrm x").as_deref(), Some("rm"));
+        // Options in one word, values with spaces, wrappers by path.
+        assert_eq!(r("sudo -iu postgres rm -rf /x").as_deref(), Some("rm"));
+        assert_eq!(r("sudo -nu app systemctl stop x").as_deref(), Some("systemctl stop"));
+        assert_eq!(r("sudo -uapp rm x").as_deref(), Some("rm"));
+        assert_eq!(r("sudo -p 'your password:' rm x").as_deref(), Some("rm"));
+        assert_eq!(r("A=\"x y\" rm z").as_deref(), Some("rm"));
+        assert_eq!(r("systemctl -qn 5 stop nginx").as_deref(), Some("systemctl stop"));
+        assert_eq!(r("/usr/bin/sudo rm -rf x").as_deref(), Some("rm"));
+        assert_eq!(r("/usr/bin/env rm x").as_deref(), Some("rm"));
+        // Handed to a container, another server or another wrapper.
+        assert_eq!(r("docker exec web rm -rf /data").as_deref(), Some("rm"));
+        assert_eq!(r("docker exec -it -u root web sh -c 'rm -rf /data'").as_deref(), Some("rm"));
+        assert_eq!(r("docker compose -f x.yml exec web /bin/rm x").as_deref(), Some("rm"));
+        assert_eq!(r("docker run --rm -v /srv:/srv alpine rm -r /srv/x").as_deref(), Some("rm"));
+        assert_eq!(r("docker-compose run web rm x").as_deref(), Some("rm"));
+        assert_eq!(r("kubectl -n shop exec -it pod -- rm -rf /data").as_deref(), Some("rm"));
+        assert_eq!(r("ssh -p 2222 -tt me@other rm x").as_deref(), Some("rm"));
+        assert_eq!(r("ssh other 'sudo systemctl stop nginx'").as_deref(), Some("systemctl stop"));
+        assert_eq!(r("chroot /mnt rm x").as_deref(), Some("rm"));
+        assert_eq!(r("setsid -f rm x").as_deref(), Some("rm"));
+        assert_eq!(r("watch -n 5 'docker rm web'").as_deref(), Some("docker rm"));
+        assert_eq!(r("eval 'sudo rm x'").as_deref(), Some("rm"));
+        assert_eq!(r("/etc/init.d/nginx stop").as_deref(), Some("nginx stop"));
+        assert_eq!(r("find . -name a -exec /bin/rm {} +").as_deref(), Some("find -exec rm"));
+        assert_eq!(r("find . -exec sh -c 'rm x' +").as_deref(), Some("find -exec rm"));
+        assert_eq!(r("find . \\( -name a -o -name b \\) -exec rm {} +").as_deref(), Some("find -exec rm"));
+        for c in ["docker exec web ls /data", "docker run --rm -it alpine sh", "docker compose exec db psql -l", "docker --context kill exec web ls", "kubectl exec pod -- cat /etc/hosts", "ssh -i rm other uptime", "ssh other", "ssh -p", "ssh", "sudo -iu", "sudo -iu rm", "chroot", "chroot rm", "watch -n 5 df -h", "eval", "/etc/init.d/nginx status", "find . -exec ls {} +", "find . -exec", "echo \\\n rm", "\\", "docker exec", "'"] {
+            assert_eq!(r(c), None, "{c}");
+        }
+        // Nested without end: answers, quickly.
+        assert_eq!(r(&"docker exec ".repeat(300)), None);
+        assert_eq!(r(&"sh -c ".repeat(300)), None);
+        assert_eq!(r(&"find -exec ".repeat(300)), None);
+    }
+
+    #[test]
+    fn logs_and_output_belong_to_what_is_named() {
+        assert!(other_log(Some("/var/log/syslog"), "/var/log/secure"));
+        assert!(!other_log(Some("/var/log/syslog"), " /var/log/syslog "));
+        // The whole journal ("") is a log of its own.
+        assert!(other_log(Some(""), "nginx") && !other_log(Some(""), "") && other_log(None, ""));
+        assert_eq!(foreign_host(Some("a1"), "a1", "web-01"), None);
+        assert_eq!(foreign_host(Some("b2"), "a1", "web-01"), Some("web-01"));
+        assert_eq!(foreign_host(Some("b2"), "a1", ""), Some("a1"));
+        assert_eq!(foreign_host(None, "a1", "web-01"), Some("web-01"));
     }
 
     #[test]
