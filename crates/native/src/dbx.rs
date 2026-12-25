@@ -1613,7 +1613,11 @@ pub fn default_name(sql: &str) -> String {
 /// Saves a query under a name for a connection, replacing one of the same name. Without a name it
 /// gets an automatic one, which never replaces another query: two long queries that start alike
 /// have the same one, so the second becomes "… (2)".
-pub fn saved_upsert(list: &mut Vec<Value>, conn: &str, name: &str, db: Option<&str>, sql: &str) {
+pub fn saved_upsert(list: &mut Vec<Value>, conn: &str, name: &str, db: Option<&str>, sql: &str) -> bool {
+    // Its password was hidden when the text was kept: saved, it would replace the real one.
+    if sql.contains(crate::database::SECRET_MASK) {
+        return false;
+    }
     let name = name.trim();
     let name = if name.is_empty() {
         let base = default_name(sql);
@@ -1632,6 +1636,7 @@ pub fn saved_upsert(list: &mut Vec<Value>, conn: &str, name: &str, db: Option<&s
         Some(s) => *s = item,
         None => list.push(item),
     }
+    true
 }
 
 pub fn saved_remove(list: &mut Vec<Value>, conn: &str, name: &str) -> bool {
@@ -5748,5 +5753,16 @@ mod tests {
         // Only the case differs and there is no other: the same.
         assert!(diff(&[t("Users", &["Id"])], &[t("users", &["id"])]).is_empty());
         assert_eq!(diff(&[t("users", &["id"])], &[t("Users", &["id"]), t("users", &["id", "ID"])]), vec![Diff::ColumnExtra("users".into(), "ID".into()), Diff::TableExtra("Users".into())]);
+    }
+
+    #[test]
+    fn fix_masked_text_never_replaces_a_saved_query() {
+        let mut l = vec![];
+        assert!(saved_upsert(&mut l, "a", "mkuser", None, "CREATE USER a IDENTIFIED BY 'real'"));
+        let kept = l.clone();
+        for name in ["mkuser", ""] {
+            assert!(!saved_upsert(&mut l, "a", name, None, &crate::database::mask_sql_secrets("CREATE USER a IDENTIFIED BY 'real'")));
+        }
+        assert_eq!(l, kept);
     }
 }

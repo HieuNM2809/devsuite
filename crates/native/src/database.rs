@@ -205,19 +205,95 @@ fn session_stmt(st: &str, engine: &str) -> bool {
     is_mysql(engine) && (0..c.len()).any(|i| c[i] == '@' && c.get(i + 1).is_some_and(|x| word(*x)) && (i == 0 || !(word(c[i - 1]) || matches!(c[i - 1], '\'' | '"' | '`' | '@' | '.' | '-'))))
 }
 
-/// A transaction these statements begin is still open after the last one.
-fn leaves_open(stmts: &[String]) -> bool {
-    let mut open = false;
+/// What these statements leave behind in their connection, which goes back to the pool: (a
+/// transaction that is still open, MySQL's autocommit switched off).
+fn tx_left(stmts: &[String], engine: &str) -> (bool, bool) {
+    static AUTO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let auto = AUTO.get_or_init(|| regex::Regex::new(r"(?i)(?:^|\W)autocommit\s*:?=\s*(0|off|false)?").unwrap());
+    let (mut open, mut off) = (false, false);
+    // SQLite: a SAVEPOINT outside a transaction begins one, until that name is released.
+    let mut outer: Option<String> = None;
     for st in stmts {
         let w = lead_words(st, 4);
         let is = |k: usize, x: &str| w.get(k).is_some_and(|w| w == x);
-        if is(0, "begin") || is(0, "start") && is(1, "transaction") {
-            open = true;
-        } else if is(0, "commit") || is(0, "end") || is(0, "abort") || is(0, "rollback") && !w.iter().any(|x| x == "to") {
+        let has = |x: &str| w.iter().any(|w| w == x);
+        if is(0, "begin") && !is(1, "not") || is(0, "start") && is(1, "transaction") || is(0, "xa") && (is(1, "start") || is(1, "begin")) {
+            (open, outer) = (true, None);
+        } else if (is(0, "commit") || is(0, "end") || is(0, "abort") || is(0, "rollback")) && !has("to") && !has("prepared") {
+            // `COMMIT AND CHAIN` begins the next one at once.
+            (open, outer) = (has("chain") && !has("no"), None);
+        } else if is(0, "xa") && (is(1, "prepare") || is(1, "commit") || is(1, "rollback")) || is(0, "prepare") && is(1, "transaction") {
             open = false;
+        } else if engine == "sqlite" && is(0, "savepoint") && !open {
+            (open, outer) = (true, w.get(1).cloned());
+        } else if engine == "sqlite" && is(0, "release") && outer.is_some() && w.last() == outer.as_ref() {
+            (open, outer) = (false, None);
+        } else if let Some(m) = auto.captures(st).filter(|_| is_mysql(engine) && is(0, "set") && !is(1, "global")) {
+            // Switching it on commits.
+            off = m.get(1).is_some();
+            open &= off;
+        } else if off && crate::dbx::is_write(st, engine) {
+            open = true;
         }
     }
-    open
+    (open, off)
+}
+
+/// A transaction these statements begin is still open after the last one. Such a run is refused: its
+/// connection goes back to the pool as it is, and what uses it next (saving a cell of a table)
+/// commits the transaction.
+fn leaves_open(stmts: &[String], engine: &str) -> bool {
+    tx_left(stmts, engine).0
+}
+
+/// Sends a run. A script sent whole (`block`) that fails halfway may leave a transaction open, and
+/// `SET autocommit = 0` would go on in later runs: the connections are then closed, by the job
+/// itself, so it also happens when the tab is gone. A failure of the script comes back as `_err`
+/// (see `run_result`).
+fn send_run(ctx: &egui::Context, conn: &str, engine: &str, block: Option<&[String]>, path: &str, body: Value) -> Pending {
+    let one = [body["query"].as_str().unwrap_or("").to_string()];
+    let off = is_sql(engine) && tx_left(block.unwrap_or(&one), engine).1;
+    if block.is_none() && !off {
+        return backend::post(ctx, path, body);
+    }
+    let (path, close) = (path.to_string(), format!("strata:/connections/{}/close", enc(conn)));
+    backend::spawn(ctx, async move {
+        let r = backend::call_async("POST", &path, Some(body)).await;
+        if r.is_err() || off {
+            // Before the answer: nothing may run on that connection in between. The pool is taken
+            // away at once, but closing waits for other queries on it: not for long here.
+            let job = backend::spawn_task(async move {
+                let _ = backend::call_async("POST", &close, Some(json!({}))).await;
+            });
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), job).await;
+        }
+        Ok(r.unwrap_or_else(|e| json!({ "_err": e })))
+    })
+}
+
+/// The answer of `send_run`, and whether an error is the script's own (not a missing answer, after
+/// which nobody knows how far it got).
+fn run_result(r: Result<Value, String>) -> (Result<Value, String>, bool) {
+    match r {
+        Ok(v) if v["_err"].is_string() => (Err(v["_err"].as_str().unwrap_or("").to_string()), true),
+        r => (r, false),
+    }
+}
+
+/// What became of a script sent whole that stopped at an error.
+fn block_note(engine: &str, stmts: &[String]) -> &'static str {
+    let tx = stmts.iter().any(|st| {
+        let w = lead_words(st, 2);
+        w.first().is_some_and(|f| matches!(f.as_str(), "begin" | "commit" | "end" | "abort" | "rollback" | "xa" | "savepoint") || f == "start" && w.get(1).is_some_and(|x| x == "transaction"))
+    });
+    if tx || tx_left(stmts, engine).1 {
+        "Script dừng ở lỗi: giao dịch còn mở đã bị huỷ, nhưng phần đã COMMIT hoặc chạy ngoài giao dịch vẫn được ghi"
+    } else if engine.starts_with("postgres") {
+        // Sent as one text without BEGIN, it is one transaction there.
+        "Script dừng ở lỗi: PostgreSQL đã huỷ mọi thay đổi của script"
+    } else {
+        "Script dừng ở lỗi: các câu trước câu lỗi đã chạy và được ghi, đừng chạy lại chúng"
+    }
 }
 
 /// The script `q` (at char `base` of the editor) as one text for one `/execute`: its statements
@@ -426,6 +502,8 @@ struct NavUi {
     /// The clause being typed there, until Apply; `None`: the one applied. Paging and exporting use
     /// the applied one (they took half-typed text).
     draft: Option<String>,
+    /// The clause applied was typed as SQL: `conds` do not hold it.
+    typed: bool,
     conds: Vec<Cond>,
     /// Sort rows being edited (applied with Apply).
     sorts: Vec<(String, bool)>,
@@ -500,6 +578,13 @@ fn like(engine: &str, v: &str, pre: &str, post: &str) -> String {
         lit = lit.replace('\\', "\\\\");
     }
     if esc { format!("'{lit}' ESCAPE '!'") } else { format!("'{lit}'") }
+}
+
+/// The WHERE clause `old` narrowed by `new`.
+fn and_filter(old: &str, new: &str) -> String {
+    // A comment at its end would swallow the bracket.
+    let nl = if old.contains("--") || old.contains('#') { "\n" } else { "" };
+    format!("({}{nl}) AND {new}", old.trim())
 }
 
 /// The WHERE clause for the enabled conditions.
@@ -715,17 +800,27 @@ fn typed_value(text: &str, ty: &str, shown: &Value, loaded: &Value) -> Option<Va
     (text != cell_text(shown)).then(|| parse_val(text, ty, Some(loaded)))
 }
 
-/// Ends the typing in a cell, keeping what was typed as a pending edit.
-fn commit_typing(e: &mut Edit, rs: &Value) {
-    let Some((r, c, text, _)) = e.editing.take() else { return };
+/// Ends the typing in a cell, keeping what was typed as a pending edit. Returns whether it was
+/// dropped instead: binary data typed as text (see `is_bin`), which the user must be told.
+#[must_use]
+fn commit_typing(e: &mut Edit, rs: &Value) -> bool {
+    let Some((r, c, text, _)) = e.editing.take() else { return false };
     let no_rows = vec![];
     let rows = rs["rows"].as_array().unwrap_or(&no_rows);
     let ty = rs["columns"][c]["type_name"].as_str().unwrap_or("");
     let shown = shown_value(rows, Some(e), r, c);
     let loaded = rows.get(r).map_or(Value::Null, |x| x[c].clone());
-    if let Some(v) = typed_value(&text, ty, &shown, &loaded).filter(|v| !is_bin(ty, v)) {
-        put_cell(e, rows, r, c, v);
+    match typed_value(&text, ty, &shown, &loaded) {
+        Some(v) if is_bin(ty, &v) => return true,
+        Some(v) => put_cell(e, rows, r, c, v),
+        None => {}
     }
+    false
+}
+
+/// Says that a typed value was not taken because it is binary data.
+fn bin_toast(ctx: &egui::Context) {
+    kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Không ghi được dữ liệu nhị phân từ bảng: dùng câu lệnh SQL"));
 }
 
 /// Pastes cells copied from a spreadsheet or a grid at the selection (`bounds`: first row, last
@@ -1281,6 +1376,7 @@ impl Database {
                 return;
             }
             t.nav.raw = false;
+            t.nav.typed = false;
             t.nav.draft = None;
             t.nav.show_filter = true;
             t.nav.conds = conds;
@@ -1682,6 +1778,7 @@ impl Database {
                 TabKind::Query { results, req, result_idx, x, .. } => {
                     if let Some(r) = req.as_ref().and_then(Pending::poll) {
                         *req = None;
+                        let (r, known) = run_result(r);
                         match r {
                             Ok(mut v) => {
                                 x.err_at = None;
@@ -1717,12 +1814,9 @@ impl Database {
                                 }
                             }
                             Err(e) => {
-                                // A script sent whole stopped halfway: a transaction it began is still
-                                // open on a connection that went back to the pool, where a later run
-                                // could commit it. Closing the connections rolls it back.
-                                if x.block.take().is_some() {
-                                    let _ = backend::post(ctx, &format!("strata:/connections/{}/close", enc(&t.conn)), json!({}));
-                                    t.note = Some((crate::i18n::t("Script dừng ở lỗi: đã ngắt kết nối để huỷ giao dịch còn mở").to_string(), true));
+                                // A script sent whole stopped halfway (`send_run` closed its connection).
+                                if let Some(stmts) = x.block.take() {
+                                    t.note = known.then(|| (crate::i18n::t(block_note(&t.engine, &stmts)).to_string(), true));
                                 }
                                 // A script stops at the first error; the results so far stay.
                                 if let Some((b, ..)) = x.batch.take() {
@@ -2455,13 +2549,25 @@ impl Database {
             self.close_ask = None;
             return;
         };
-        let (title, n, running) = (t.title.clone(), t.edit.unsaved(), tab_running(t));
+        let (title, n) = (t.title.clone(), t.edit.unsaved());
+        // An export goes on without its tab, unsaved edits do not: those are what to ask about.
+        let doing = tab_running(t).filter(|k| *k != "export" || n == 0);
+        let running = doing.is_some();
         let mut answer = None;
         let m = egui::Modal::new(egui::Id::NULL.with("db-close-tab")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.label(RichText::new(if running { crate::i18n::t("Đóng tab đang chạy lệnh?") } else { crate::i18n::t("Đóng tab còn thay đổi chưa lưu?") }).family(crate::theme::semibold()).size(16.0));
+            ui.label(RichText::new(match doing {
+                Some("save") => crate::i18n::t("Đóng tab đang ghi dữ liệu?"),
+                Some("export") => crate::i18n::t("Đóng tab đang xuất dữ liệu?"),
+                Some(_) => crate::i18n::t("Đóng tab đang chạy lệnh?"),
+                None => crate::i18n::t("Đóng tab còn thay đổi chưa lưu?"),
+            }).family(crate::theme::semibold()).size(16.0));
             ui.add_space(6.0);
-            let text = if running {
+            let text = if doing == Some("save") {
+                crate::i18n::tf(format!("“{title}” đang ghi vào bảng. Lệnh đã gửi vẫn chạy tới hết trên server, và kết quả hay lỗi sẽ không hiện ra."))
+            } else if doing == Some("export") {
+                crate::i18n::tf(format!("“{title}” đang xuất dữ liệu. File vẫn được ghi tiếp, nhưng nếu có lỗi thì sẽ không hiện ra."))
+            } else if running {
                 crate::i18n::tf(format!("“{title}” đang chạy. Câu lệnh đã gửi vẫn chạy tới hết trên server, các câu sau của script sẽ không chạy, và kết quả hay lỗi sẽ không hiện ra."))
             } else {
                 crate::i18n::tf(format!("“{title}” có {n} thay đổi chưa lưu. Đóng tab sẽ bỏ các thay đổi này; bảng không bị đụng tới."))
@@ -3386,7 +3492,9 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             // then dropped by the answer).
             if edit.editing.is_some() && !busy && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
                 if let Some(d) = data.as_ref() {
-                    commit_typing(edit, &d["result"]);
+                    if commit_typing(edit, &d["result"]) {
+                        bin_toast(ctx);
+                    }
                 }
             }
             let pending = edit.count();
@@ -3613,8 +3721,10 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     let typed = nav.draft.take();
                     if sql && !nav.raw {
                         *filter = build_where(&engine, &nav.conds);
+                        nav.typed = false;
                     } else if let Some(w) = typed {
                         *filter = w;
+                        nav.typed = true;
                     }
                     *page = 0;
                     reload = true;
@@ -3758,14 +3868,30 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     }
                     if let Some(cond) = out.filter {
                         let instant = cond.op >= 10 && cond.op <= 13 || !cond.a.is_empty();
-                        nav.raw = false;
-                        nav.draft = None;
                         nav.show_filter = true;
-                        nav.conds.push(cond);
-                        if instant && sql {
-                            *filter = build_where(&engine, &nav.conds);
-                            *page = 0;
-                            reload = true;
+                        if !filter.trim().is_empty() && (nav.typed || nav.conds.is_empty()) {
+                            // The builder cannot hold a clause typed as SQL: the new condition is
+                            // added to its text, never put in its place.
+                            let w = and_filter(filter, &build_where(&engine, &[cond]));
+                            (nav.raw, nav.typed) = (true, true);
+                            if instant {
+                                *filter = w;
+                                nav.draft = None;
+                                *page = 0;
+                                reload = true;
+                            } else {
+                                // Its value is still to be typed.
+                                nav.draft = Some(w);
+                            }
+                        } else {
+                            nav.raw = false;
+                            nav.draft = None;
+                            nav.conds.push(cond);
+                            if instant {
+                                *filter = build_where(&engine, &nav.conds);
+                                *page = 0;
+                                reload = true;
+                            }
                         }
                     }
                 }
@@ -4400,8 +4526,10 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 let r = ui.add(egui::TextEdit::singleline(&mut x.save_name).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tên (để trống: lấy đầu câu lệnh)")).desired_width(250.0));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if ui.add_enabled(!sql.trim().is_empty(), kit::primary(crate::i18n::t("Lưu truy vấn"), p)).on_hover_text(crate::i18n::t("Lưu nội dung editor; trùng tên thì ghi đè")).clicked() || enter && !sql.trim().is_empty() {
-                    match crate::dbx::with_saved(|l| crate::dbx::saved_upsert(l, &conn, &x.save_name, db.as_deref(), sql)) {
-                        Ok(()) => {
+                    let masked = sql.contains(SECRET_MASK);
+                    match if masked { Ok(false) } else { crate::dbx::with_saved(|l| crate::dbx::saved_upsert(l, &conn, &x.save_name, db.as_deref(), sql)) } {
+                        Ok(false) => kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Mật khẩu trong câu lệnh đã được ẩn: nhập lại mật khẩu rồi lưu")),
+                        Ok(true) => {
                             kit::toast(ctx, kit::Kind::Ok, crate::i18n::t("Đã lưu truy vấn"));
                             x.save_name.clear();
                         }
@@ -4621,22 +4749,24 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             Some((a, b)) => (a, slice(a, b)),
             None => (0, sql.clone()),
         };
+        // Several SQL statements run one at a time: a result tab each, stop at the first error.
+        let batch = crate::dbx::Batch::new(base, &q, &engine);
+        let texts: Vec<String> = batch.stmts.iter().map(|s| s.1.clone()).collect();
         if q.contains(SECRET_MASK) {
             // From the history or an earlier session: run as it is, the mask would become the password.
             kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Mật khẩu trong câu lệnh đã được ẩn khi lưu: nhập lại mật khẩu rồi chạy"));
+        } else if is_sql(&engine) && leaves_open(&texts, &engine) {
+            let m = crate::i18n::t("Chưa chạy: giao dịch không kết thúc. Hãy chạy cả giao dịch trong một lần, có COMMIT (ghi) hoặc ROLLBACK (chỉ xem thử) ở cuối");
+            kit::toast(ctx, kit::Kind::Info, m);
+            t.note = Some((m.to_string(), true));
         } else if !q.trim().is_empty() {
             history_push(&conn, db.as_deref(), &q);
             x.hist = Some((q.clone(), ui.input(|i| i.time)));
             let path = format!("strata:/connections/{}/execute", enc(&conn));
-            // Several SQL statements run one at a time: a result tab each, stop at the first error.
-            let batch = crate::dbx::Batch::new(base, &q, &engine);
-            let texts: Vec<String> = batch.stmts.iter().map(|s| s.1.clone()).collect();
             let session = is_sql(&engine) && texts.iter().any(|st| session_stmt(st, &engine));
             let block = session && texts.len() > 1;
             let many = is_sql(&engine) && texts.len() > 1 && !block;
-            t.note = if block && leaves_open(&texts) {
-                Some((crate::i18n::t("Script không kết thúc giao dịch: thêm COMMIT hoặc ROLLBACK vào cuối, lần chạy sau có thể dùng kết nối khác").to_string(), true))
-            } else if block {
+            t.note = if block {
                 Some((crate::i18n::t("Chạy cả script một lần trên một kết nối (có giao dịch, SET, bảng tạm…)").to_string(), false))
             } else if session && !lead_words(&q, 2).iter().any(|w| matches!(w.as_str(), "pragma" | "global" | "persist" | "password")) {
                 Some((crate::i18n::t("Lần chạy sau có thể dùng kết nối khác: hãy chọn và chạy câu này cùng các câu liên quan trong một lần").to_string(), true))
@@ -4660,7 +4790,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             } else if many {
                 *req = batch_start(ctx, x, &engine, results);
             } else {
-                *req = Some(backend::post(ctx, &path, body));
+                *req = Some(send_run(ctx, &conn, &engine, x.block.as_deref(), &path, body));
             }
             t.error = None;
             return;
@@ -4923,16 +5053,21 @@ fn popup_title(title: &str, conn: &str) -> String {
 /// How many closed query tabs Ctrl+Shift+T can bring back.
 const CLOSED_MAX: usize = 20;
 
-/// A script, or a statement that may write, is running in the tab (not one waiting for a
-/// confirmation, which was not sent).
-fn tab_running(t: &Tab) -> bool {
-    matches!(&t.kind, TabKind::Query { req: Some(_), x, .. } if x.batch.is_some() || x.block.is_some() || x.ran_write)
+/// What a tab is doing whose outcome would not be told once it is closed: "run" (a script, or a
+/// statement that may write), "save" (row changes or an import) or "export"; not something waiting
+/// for a confirmation, which was not sent.
+fn tab_running(t: &Tab) -> Option<&'static str> {
+    if let Some((k @ ("save" | "export"), _)) = &t.job {
+        return Some(*k);
+    }
+    let run = matches!(&t.kind, TabKind::Query { req: Some(_), x, .. } if x.batch.is_some() || x.block.is_some() || x.ran_write);
+    run.then_some("run")
 }
 
 /// Closing the tab would lose something: it is asked about first, and left open by the closes of
 /// several tabs.
 fn keeps_open(t: &Tab) -> bool {
-    t.edit.unsaved() > 0 || tab_running(t)
+    t.edit.unsaved() > 0 || tab_running(t).is_some()
 }
 
 /// What a closed tab leaves for Ctrl+Shift+T: a query tab with some text.
@@ -5050,7 +5185,7 @@ fn tab_body(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, tab: &mut Tab, 
                 }
                 match (&mut tab.kind, g.kind) {
                     (TabKind::Query { req, results, x, .. }, "script") => *req = batch_start(ctx, x, &tab.engine, results),
-                    (TabKind::Query { req, .. }, "query") => *req = Some(backend::post(ctx, &g.path, g.body)),
+                    (TabKind::Query { req, x, .. }, "query") => *req = Some(send_run(ctx, &tab.conn, &tab.engine, x.block.as_deref(), &g.path, g.body)),
                     (_, k) => tab.job = Some((k, backend::post(ctx, &g.path, g.body))),
                 }
             }
@@ -5351,8 +5486,8 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     let n_ins = edit.as_ref().map_or(0, |e| e.0.inserts.len());
     let (total, ncols) = (rows.len() + n_ins, cols.len());
     let warn = kit::AMBER;
-    // Server-side filters exist only for a table's data.
-    let filterable = edit.is_some();
+    // Server-side filters exist only for a table's data, and the quick ones are SQL.
+    let filterable = edit.is_some() && is_sql(copy.1);
     let mut commit: Option<(usize, usize, Value)> = None;
     // The cell typed in was left (its value, when changed, is in `commit`), and was drawn at all.
     let mut left = false;
@@ -5478,7 +5613,15 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
             };
             s.stats = None;
             ui.ctx().request_repaint();
-            if n > 0 && added > 0 {
+            if n > 0 && skipped > 0 {
+                // Said even when the rest went in: a new row would be saved without its binary cells.
+                let m = if added > 0 {
+                    crate::i18n::tf(format!("Đã dán vào {n} ô, thêm {added} dòng, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng"))
+                } else {
+                    crate::i18n::tf(format!("Đã dán vào {n} ô, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng"))
+                };
+                kit::toast(ui.ctx(), kit::Kind::Info, m);
+            } else if n > 0 && added > 0 {
                 kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã dán vào {n} ô, thêm {added} dòng; bấm Lưu để ghi vào bảng")));
             } else if n > 0 {
                 kit::toast(ui.ctx(), kit::Kind::Ok, crate::i18n::tf(format!("Đã dán vào {n} ô; bấm Lưu để ghi vào bảng")));
@@ -6039,7 +6182,9 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
     // box is gone, and with it the keyboard).
     if let Some((e, _)) = edit.as_mut() {
         if !edit_drawn && !left && e.editing.as_ref().is_some_and(|x| x.3) {
-            commit_typing(e, rs);
+            if commit_typing(e, rs) {
+                bin_toast(ui.ctx());
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -6193,7 +6338,7 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
         }
         if let Some((i, ci, v)) = commit {
             if is_bin(&types[ci], &v) {
-                kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Không ghi được dữ liệu nhị phân từ bảng: dùng câu lệnh SQL"));
+                bin_toast(ui.ctx());
             } else {
                 put_cell(e, rows, i, ci, v);
             }
@@ -6308,11 +6453,13 @@ pub(crate) const SECRET_MASK: &str = "***hidden***";
 /// `sql` with the quoted passwords of account statements masked, for the files the history and the
 /// open tabs are kept in: `IDENTIFIED [WITH plugin] BY '…'` (also AS, REPLACE), `PASSWORD '…'`,
 /// `PASSWORD = '…'`, `PASSWORD('…')`, `SET PASSWORD FOR 'u'@'h' = '…'`, `MASTER_PASSWORD='…'`.
-/// In comments too. Masking twice changes nothing more.
+/// In comments too. Also what other engines have: MongoDB `pwd: "…"` and `db.auth(…)`, Redis `AUTH`,
+/// `ACL SETUSER` and `CONFIG SET requirepass`, and `password=…` inside a quoted text (a connection
+/// string). Masking twice changes nothing more.
 pub(crate) fn mask_sql_secrets(sql: &str) -> String {
     // Most texts name no password: a quick look, as the open tabs are read every 1.5 s.
     let has = |k: &str| sql.as_bytes().windows(k.len()).any(|w| w.eq_ignore_ascii_case(k.as_bytes()));
-    if !["passw", "identified", "requirepass"].iter().any(|k| has(k)) {
+    if !["passw", "pwd", "identified", "requirepass", "auth", "setuser", "://"].iter().any(|k| has(k)) {
         return sql.to_string();
     }
     let c: Vec<char> = sql.chars().collect();
@@ -6321,6 +6468,7 @@ pub(crate) fn mask_sql_secrets(sql: &str) -> String {
     let mut found = vec![];
     secret_ranges(&c, (0, c.len()), true, 0, &mut found);
     secret_ranges(&c, (0, c.len()), false, 0, &mut found);
+    redis_secrets(sql, &c, &mut found);
     found.sort_unstable();
     let mut out = String::with_capacity(sql.len());
     let (mut at, mut k) = (0, 0);
@@ -6331,18 +6479,96 @@ pub(crate) fn mask_sql_secrets(sql: &str) -> String {
             b = b.max(found[k].1);
             k += 1;
         }
-        out.extend(&c[at..=a]);
+        out.extend(&c[at..a]);
         out.push_str(SECRET_MASK);
-        if c[b - 1] == c[a] {
-            out.push(c[a]);
-        }
         at = b;
     }
     out.extend(&c[at..]);
     out
 }
 
-/// The quoted passwords of `c[from..end]`, with their quotes (see `mask_sql_secrets`). `mysql`: a
+/// The word names a password: the quoted text after it is one.
+fn secret_word(w: &str) -> bool {
+    matches!(w, "password" | "passwd" | "pwd" | "requirepass" | "masterauth") || w.ends_with("_password")
+}
+
+/// The passwords inside a quoted text `c[a..b]`: `password=…` of a connection string, `"password":
+/// "…"` of JSON, and the one of a URL.
+fn inner_secrets(c: &[char], (a, b): (usize, usize), found: &mut Vec<(usize, usize)>) {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)(?:password|passwd|pwd)(?:\\?"\s*:\s*\\?"([^"\\]+)|\s*=\s*(?:''([^']+)|"([^"]+)|([^\s"';,&)]+)))|://[^\s/:@'"]*:([^\s@/'"]+)@"#).unwrap());
+    let s: String = c[a..b].iter().collect();
+    // Where the last match was, as (byte, char): the texts may be long.
+    let (mut byte, mut at) = (0, a);
+    for m in re.captures_iter(&s).filter_map(|m| m.iter().skip(1).flatten().next()) {
+        at += s[byte..m.start()].chars().count();
+        byte = m.start();
+        found.push((at, at + m.as_str().chars().count()));
+    }
+}
+
+/// The passwords of Redis commands, one per line. Not in a text that begins as SQL: a line of it
+/// can start with a column named `auth`.
+fn redis_secrets(sql: &str, c: &[char], found: &mut Vec<(usize, usize)>) {
+    const SQL: [&str; 28] = [
+        "with", "insert", "update", "delete", "create", "alter", "drop", "truncate", "replace", "merge", "grant", "revoke", "explain", "describe", "desc", "show", "use", "begin", "start", "call", "analyze", "comment", "values", "table", "delimiter", "pragma", "declare", "db",
+    ];
+    let first = lead_words(sql, 2);
+    match first.first().map(String::as_str) {
+        // Redis `SELECT 0` picks a database.
+        Some("select") if first.get(1).is_none_or(|n| n.parse::<u32>().is_err()) => return,
+        Some("set") if sql.lines().any(|l| l.trim_end().ends_with(';')) => return,
+        Some(w) if SQL.contains(&w) => return,
+        _ => {}
+    }
+    let mut from = 0;
+    for line in c.split(|x| *x == '\n') {
+        // The arguments, without their quotes.
+        let mut args: Vec<(usize, usize)> = vec![];
+        let mut i = 0;
+        while i < line.len() {
+            if line[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            let st = i;
+            if matches!(line[i], '"' | '\'') {
+                i += 1;
+                while i < line.len() && line[i] != line[st] {
+                    i += if line[i] == '\\' { 2 } else { 1 };
+                }
+                i = i.min(line.len());
+                args.push((from + st + 1, from + i));
+                i += 1;
+            } else {
+                while i < line.len() && !line[i].is_whitespace() {
+                    i += 1;
+                }
+                args.push((from + st, from + i));
+            }
+        }
+        from += line.len() + 1;
+        let word = |k: usize| args.get(k).map_or(String::new(), |&(a, b)| c[a..b].iter().collect::<String>().to_lowercase());
+        let find = |w: &str| (1..args.len()).find(|&k| word(k) == w);
+        let mut hide: Vec<(usize, usize)> = vec![];
+        match (word(0).as_str(), word(1).as_str()) {
+            // `AUTH password` or `AUTH user password`.
+            ("auth", _) if args.len() > 1 => hide.extend(args.last()),
+            ("hello", _) => hide.extend(find("auth").and_then(|k| args.get(k + 2))),
+            ("migrate", _) => {
+                hide.extend(find("auth").and_then(|k| args.get(k + 1)));
+                hide.extend(find("auth2").and_then(|k| args.get(k + 2)));
+            }
+            // `>password` adds one, `<password` takes it away, `#` and `!` do so by its hash.
+            ("acl", "setuser") => hide.extend(args.iter().skip(3).filter(|a| a.0 < a.1 && matches!(c[a.0], '>' | '<' | '#' | '!')).map(|a| (a.0 + 1, a.1))),
+            ("config", "set") => hide.extend((2..args.len()).filter(|&k| matches!(word(k).as_str(), "requirepass" | "masterauth")).filter_map(|k| args.get(k + 1))),
+            _ => {}
+        }
+        found.extend(hide.into_iter().filter(|(a, b)| a < b));
+    }
+}
+
+/// The quoted passwords of `c[from..end]`, without their quotes (see `mask_sql_secrets`). `mysql`: a
 /// backslash is an escape and # starts a comment. `depth`: comments within comments.
 fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8, found: &mut Vec<(usize, usize)>) {
     let c = &c[..end];
@@ -6350,6 +6576,8 @@ fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8
     // The next quoted text is a password; IDENTIFIED was seen in this statement; after SET PASSWORD
     // FOR, the password comes after the account and =.
     let (mut armed, mut identified, mut after_eq) = (false, false, false);
+    // MongoDB `db.auth(user, password)`: the password is this many quoted texts away.
+    let mut nth = 0;
     let mut i = from;
     while i < end {
         let start = i;
@@ -6389,18 +6617,32 @@ fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8
                     i += 1;
                 }
             }
+            let close = i.min(end);
             i = (i + 1).min(end);
-            // '' sets no password: nothing to hide.
-            if std::mem::take(&mut armed) && i > start + 2 {
-                found.push((start, i));
+            let hit = std::mem::take(&mut armed) || nth == 1;
+            nth = if nth > 0 { nth - 1 } else { 0 };
+            if hit {
+                // '' sets no password: nothing to hide.
+                if close > start + 1 {
+                    found.push((start + 1, close));
+                }
+            } else {
+                inner_secrets(c, (start + 1, close), found);
+                // `"password": "…"`: the name is quoted itself.
+                let mut after = c[i..].iter().skip_while(|x| x.is_whitespace());
+                if close - start <= 40 && after.next() == Some(&':') && after.next() != Some(&':') {
+                    armed = secret_word(&c[start + 1..close].iter().collect::<String>().to_lowercase());
+                }
             }
         } else if word(c[i]) {
             while i < end && word(c[i]) {
                 i += 1;
             }
             let w: String = c[start..i].iter().collect::<String>().to_lowercase();
-            if w == "password" || w == "passwd" || w == "requirepass" || w.ends_with("_password") {
+            if secret_word(&w) {
                 armed = true;
+            } else if matches!(w.as_str(), "auth" | "changeuserpassword") && start > 0 && c[start - 1] == '.' && c.get(i) == Some(&'(') {
+                nth = 2;
             } else if w == "identified" {
                 (identified, armed) = (true, false);
             } else if identified && matches!(w.as_str(), "by" | "as" | "replace") {
@@ -6413,7 +6655,8 @@ fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8
             }
         } else {
             match c[i] {
-                ';' => (armed, identified, after_eq) = (false, false, false),
+                ';' => (armed, identified, after_eq, nth) = (false, false, false, 0),
+                ')' => (armed, nth) = (false, 0),
                 '=' if after_eq => (armed, after_eq) = (true, false),
                 '=' | '(' | ':' | '`' => {}
                 x if x.is_whitespace() => {}
@@ -7416,10 +7659,10 @@ mod tests {
             assert!(!session_stmt(q, "mysql"), "{q}");
         }
         let v = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(leaves_open(&v(&["BEGIN", "DELETE FROM t"])));
-        assert!(leaves_open(&v(&["BEGIN", "SAVEPOINT a", "ROLLBACK TO a"])));
-        assert!(!leaves_open(&v(&["BEGIN", "DELETE FROM t", "ROLLBACK"])));
-        assert!(!leaves_open(&v(&["SET x = 1"])));
+        assert!(leaves_open(&v(&["BEGIN", "DELETE FROM t"]), "mysql"));
+        assert!(leaves_open(&v(&["BEGIN", "SAVEPOINT a", "ROLLBACK TO a"]), "mysql"));
+        assert!(!leaves_open(&v(&["BEGIN", "DELETE FROM t", "ROLLBACK"]), "mysql"));
+        assert!(!leaves_open(&v(&["SET x = 1"]), "mysql"));
     }
 
     #[test]
@@ -7590,11 +7833,11 @@ mod tests {
         // Ctrl+S while typing keeps the text.
         let rs = json!({ "columns": [{ "name": "id", "type_name": "INTEGER" }, { "name": "n", "type_name": "TEXT" }], "rows": [[1, null]] });
         let mut e = Edit { editing: Some((0, 1, "Huế".into(), true)), ..Default::default() };
-        commit_typing(&mut e, &rs);
+        assert!(!commit_typing(&mut e, &rs));
         assert!(e.editing.is_none());
         assert_eq!(e.cells.get(&(0, 1)), Some(&json!("Huế")));
         let mut e = Edit { editing: Some((0, 1, String::new(), true)), ..Default::default() };
-        commit_typing(&mut e, &rs);
+        assert!(!commit_typing(&mut e, &rs));
         assert_eq!(e.count(), 0);
     }
 
@@ -7639,5 +7882,107 @@ mod tests {
         // The structure's columns fill the room, down to where they scroll.
         assert!((structure_widths(506.0).iter().sum::<f32>() - 506.0).abs() < 0.01);
         assert!((structure_widths(100.0).iter().sum::<f32>() - 420.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fix_transactions_left_open() {
+        let left = |l: &[&str], engine: &str| tx_left(&l.iter().map(|s| s.to_string()).collect::<Vec<_>>(), engine);
+        for (l, engine) in [
+            (&["BEGIN"][..], "postgres"),
+            (&["-- look first\nstart transaction", "delete from t where a"], "mysql"),
+            (&["begin", "delete from t", "commit and chain", "delete from u"], "mysql"),
+            (&["begin", "rollback work to savepoint a"], "postgres"),
+            (&["begin", "commit prepared 'x'"], "postgres"),
+            (&["savepoint a", "delete from t"], "sqlite"),
+            (&["savepoint a", "savepoint b", "release b"], "sqlite"),
+            (&["xa start 'x'", "delete from t"], "mysql"),
+            (&["set autocommit = 0", "delete from t"], "mysql"),
+        ] {
+            assert!(left(l, engine).0, "{l:?}");
+        }
+        for (l, engine) in [
+            (&["begin", "delete from t", "end"][..], "postgres"),
+            (&["begin", "commit and no chain"], "mysql"),
+            (&["begin", "prepare transaction 'x'"], "postgres"),
+            (&["savepoint a", "delete from t", "release savepoint a"], "sqlite"),
+            (&["savepoint a", "release a"], "mysql"),
+            (&["xa start 'x'", "delete from t", "xa end 'x'", "xa prepare 'x'"], "mysql"),
+            (&["begin not atomic delete from t; end"], "mariadb"),
+            (&["create procedure p() begin delete from t; end"], "mysql"),
+            (&["set names utf8", "delete from t"], "mysql"),
+        ] {
+            assert_eq!(left(l, engine), (false, false), "{l:?}");
+        }
+        // As phpMyAdmin exports: it may run, and its connection is closed after it.
+        assert_eq!(left(&["SET AUTOCOMMIT = 0", "START TRANSACTION", "insert into t values (1)", "COMMIT"], "mysql"), (false, true));
+        assert_eq!(left(&["SET @OLD_AUTOCOMMIT=@@AUTOCOMMIT, AUTOCOMMIT=0", "insert into t values (1)", "SET AUTOCOMMIT=@OLD_AUTOCOMMIT"], "mysql"), (false, false));
+        assert_eq!(left(&["set autocommit = off", "select 1"], "mysql"), (false, true));
+    }
+
+    #[test]
+    fn fix_note_of_a_stopped_script() {
+        let note = |l: &[&str], engine: &str| block_note(engine, &l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(note(&["set @d = 1", "insert into t values (1)", "bad"], "mysql").contains("đã chạy và được ghi"));
+        assert!(note(&["pragma foreign_keys = off", "bad"], "sqlite").contains("đã chạy và được ghi"));
+        assert!(note(&["set x = 1", "insert into t values (1)", "bad"], "postgres").contains("huỷ mọi thay đổi"));
+        for engine in ["mysql", "postgres", "sqlite"] {
+            assert!(note(&["begin", "bad", "rollback"], engine).contains("giao dịch còn mở đã bị huỷ"));
+        }
+        assert_eq!(run_result(Ok(json!({ "_err": "bad" }))), (Err("bad".to_string()), true));
+        assert_eq!(run_result(Err("no answer".into())), (Err("no answer".to_string()), false));
+        assert_eq!(run_result(Ok(json!({ "results": [] }))), (Ok(json!({ "results": [] })), false));
+    }
+
+    #[test]
+    fn fix_passwords_of_other_engines() {
+        let m = |q: &str| mask_sql_secrets(q);
+        for (q, want) in [
+            ("CONFIG SET requirepass hunter2", "CONFIG SET requirepass #"),
+            ("config set maxmemory 1 masterauth \"a b\"", "config set maxmemory 1 masterauth \"#\""),
+            ("SELECT 0\nAUTH hunter2\nGET a", "SELECT 0\nAUTH #\nGET a"),
+            ("auth bob hunter2", "auth bob #"),
+            ("HELLO 3 AUTH bob hunter2 SETNAME x", "HELLO 3 AUTH bob # SETNAME x"),
+            ("ACL SETUSER u on >hunter2 ~* +@all", "ACL SETUSER u on ># ~* +@all"),
+            ("db.createUser({user: \"a\", pwd: \"s3cret\", roles: [\"x\"]})", "db.createUser({user: \"a\", pwd: \"#\", roles: [\"x\"]})"),
+            ("{\"password\": \"x\", \"a\": \"b\"}", "{\"password\": \"#\", \"a\": \"b\"}"),
+            ("db.auth(\"u\", \"s3cret\"); db.t.find({a: \"b\"})", "db.auth(\"u\", \"#\"); db.t.find({a: \"b\"})"),
+            ("CREATE SUBSCRIPTION s CONNECTION 'host=h password=s3cret dbname=d' PUBLICATION p", "CREATE SUBSCRIPTION s CONNECTION 'host=h password=# dbname=d' PUBLICATION p"),
+            ("select * from dblink('é password=''a b'' host=h', 'select 1')", "select * from dblink('é password=''#'' host=h', 'select 1')"),
+            ("select dblink_connect('postgres://u:s3cret@h/db')", "select dblink_connect('postgres://u:#@h/db')"),
+            ("insert into t values ('{\"password\":\"x\"}')", "insert into t values ('{\"password\":\"#\"}')"),
+        ] {
+            let want = want.replacen('#', SECRET_MASK, 1);
+            assert_eq!(m(q), want);
+            assert_eq!(m(&want), want);
+        }
+        for q in ["create table t (\n  auth varchar(20),\n  pwd text)", "select\n  auth x\nfrom t", "select pwd, 'x' from t", "CONFIG GET requirepass", "GET auth", "select 'see http://a.b/c', 'password: none'", "select \"password\"::text, 'x'"] {
+            assert_eq!(m(q), q);
+        }
+    }
+
+    #[test]
+    fn fix_binary_and_filters() {
+        // Binary data typed in a cell is dropped, and that is told.
+        let rs = json!({ "columns": [{ "name": "b", "type_name": "BLOB" }], "rows": [[null]] });
+        let mut e = Edit { editing: Some((0, 0, "0x4142".into(), true)), ..Default::default() };
+        assert!(commit_typing(&mut e, &rs));
+        assert_eq!(e.count(), 0);
+        // A whole row with a binary cell pasted below the last one.
+        let types = vec!["INTEGER".to_string(), "BLOB".to_string()];
+        let mut e = Edit::default();
+        assert_eq!(paste_cells(&mut e, &[], &types, (0, 0, 0, 1), true, "1\t0x4142"), (1, 1, 1));
+        // A typed clause is narrowed, not replaced.
+        assert_eq!(and_filter(" a = 1 OR b = 2 ", "\"c\" = 3"), "(a = 1 OR b = 2) AND \"c\" = 3");
+        assert_eq!(and_filter("a = 1 -- x", "b = 2"), "(a = 1 -- x\n) AND b = 2");
+    }
+
+    #[test]
+    fn fix_a_tab_that_writes_asks_before_closing() {
+        let mut t = query_tab("a", "select 1");
+        assert!(!keeps_open(&t));
+        for (kind, asks) in [("save", true), ("export", true), ("preview", false)] {
+            t.job = Some((kind, backend::spawn(&egui::Context::default(), async { Ok(Value::Null) })));
+            assert_eq!(keeps_open(&t), asks, "{kind}");
+        }
     }
 }
