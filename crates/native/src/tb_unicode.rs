@@ -351,7 +351,14 @@ pub enum Odd {
 pub const ODD_KINDS: [Odd; 9] = [Odd::Invisible, Odd::Joiner, Odd::Bidi, Odd::Space, Odd::LineSep, Odd::Control, Odd::Replacement, Odd::PrivateUse, Odd::Lookalike];
 
 fn is_invisible(c: char) -> bool {
-    matches!(c as u32, 0x200B | 0x200C | 0x2060 | 0xFEFF | 0x00AD | 0x034F | 0x2061..=0x2064 | 0x180E | 0x115F | 0x1160 | 0x3164 | 0xFFA0 | 0x17B4 | 0x17B5)
+    matches!(c as u32, 0x200B | 0x200C | 0x2060 | 0xFEFF | 0x00AD | 0x034F | 0x2061..=0x2064 | 0x180E | 0x115F | 0x1160 | 0x3164 | 0xFFA0 | 0x17B4 | 0x17B5
+        | 0x206A..=0x206F | 0xFFF9..=0xFFFB | 0xE0001)
+}
+
+/// A tag character: an invisible copy of an ASCII one. Only flags like England's use them; anywhere
+/// else they hide text.
+fn is_tag_char(c: char) -> bool {
+    matches!(c as u32, 0xE0020..=0xE007F)
 }
 
 fn is_bidi(c: char) -> bool {
@@ -446,6 +453,22 @@ pub fn odds(chars: &[char]) -> Vec<Option<Odd>> {
         let sides = [start.checked_sub(1).map(|k| chars[k]), chars.get(i).copied()].map(|c| c.and_then(script_of));
         if sides.contains(&Some("Latin")) && !sides.iter().flatten().any(|s| *s != "Latin") {
             v[start..i].fill(Some(Odd::Lookalike));
+        }
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        while i < chars.len() && is_tag_char(chars[i]) {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        // A flag: the black flag, a region code of 3 to 6 tags, the cancel tag.
+        let flag = start > 0 && chars[start - 1] == '\u{1F3F4}' && (4..=7).contains(&(i - start)) && chars[i - 1] == '\u{E007F}';
+        if !flag {
+            v[start..i].fill(Some(Odd::Invisible));
         }
     }
     v
@@ -672,7 +695,7 @@ fn is_regional(c: char) -> bool {
 
 /// Joins the previous char into one visible character (approximately UAX #29).
 fn extends(c: char) -> bool {
-    is_mark(c) || matches!(c as u32, 0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
+    is_mark(c) || matches!(c as u32, 0x200C..=0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
 }
 
 /// An emoji or pictographic symbol (approximately Extended_Pictographic): what a zero-width
@@ -790,8 +813,10 @@ pub fn line_count(s: &str) -> usize {
     n
 }
 
+/// Words between spaces (a zero-width space too, but not the soft hyphens, joiners and marks that
+/// sit inside a word).
 pub fn word_count(s: &str) -> usize {
-    s.split(|c: char| c.is_whitespace() || is_invisible(c) || is_bidi(c)).filter(|w| w.chars().any(|c| c.is_alphanumeric())).count()
+    s.split(|c: char| c.is_whitespace() || c == '\u{200B}').filter(|w| w.chars().any(|c| c.is_alphanumeric())).count()
 }
 
 pub fn stats(s: &str) -> Stats {
@@ -1213,13 +1238,17 @@ fn hex_run(s: &[char], max: usize) -> (u32, usize) {
 /// A list of byte pairs that is valid UTF-8 ("C3 A9") and a list of UTF-16 units with a
 /// surrogate pair ("D83D DE00") read as the characters they encode.
 pub fn parse_lookup(input: &str) -> Result<Vec<char>, String> {
-    let s = input.trim();
-    if s.is_empty() {
-        return Ok(Vec::new());
+    // Only plain spaces are trimmed or skipped: a pasted no-break or ideographic space is the very
+    // character to look up, and used to vanish.
+    let ascii_space = |c: char| c.is_ascii_whitespace();
+    let s = input.trim_matches(ascii_space);
+    // Nothing but separators: those characters themselves.
+    if s.chars().all(|c| c == ',') {
+        return Ok(if s.is_empty() { input } else { s }.chars().collect());
     }
     // Only hex numbers separated by spaces or commas: code points ("1EA1 20AC"). A single hex
     // digit is a character, not a code: "a" used to look up U+000A (a line feed) and "7" BEL.
-    let toks: Vec<&str> = s.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
+    let toks: Vec<&str> = s.split(|c: char| ascii_space(c) || c == ',').filter(|t| !t.is_empty()).collect();
     if toks.iter().all(|t| (2..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit())) {
         let vals: Vec<u32> = toks.iter().map(|t| u32::from_str_radix(t, 16).unwrap_or(u32::MAX)).collect();
         // Byte pairs that read as UTF-8 are UTF-8 ("C3 A9" is é, as the table's UTF-8 column
@@ -1350,7 +1379,7 @@ pub fn parse_lookup(input: &str) -> Result<Vec<char>, String> {
                 out.push(c);
                 i += 1;
             }
-        } else if c.is_whitespace() || c == ',' {
+        } else if ascii_space(c) || c == ',' {
             i += 1;
         } else {
             out.push(c);
@@ -1636,7 +1665,7 @@ pub fn confusable_latin(c: char) -> Option<char> {
 
 /// A hidden char that changes nothing visible (dropped by the skeleton).
 fn is_hidden(c: char) -> bool {
-    is_invisible(c) || is_bidi(c) || c == '\u{200D}' || matches!(c as u32, 0xFE00..=0xFE0F)
+    is_invisible(c) || is_bidi(c) || is_tag_char(c) || c == '\u{200D}' || matches!(c as u32, 0xFE00..=0xFE0F)
 }
 
 /// What a text looks like, for comparing look-alikes (a simplified UTS #39 skeleton): hidden
@@ -1665,17 +1694,21 @@ pub fn script_of(c: char) -> Option<&'static str> {
         return None;
     }
     Some(match c as u32 {
-        0x0000..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xFF21..=0xFF5A | 0x1D400..=0x1D6A3 => "Latin",
+        // Modifier letters ("Hawaiʻi") and letterlike symbols belong to no script.
+        0x02B0..=0x02FF | 0x2100..=0x214F => return None,
+        // With phonetic letters, superscripts ("xⁿ") and the ligatures of PDF text ("ﬁle").
+        0x0000..=0x02AF | 0x1D00..=0x1DBF | 0x1E00..=0x1EFF | 0x2071..=0x209C | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F | 0xFB00..=0xFB06 | 0xFF21..=0xFF5A
+        | 0x1D400..=0x1D6A3 => "Latin",
         0x0370..=0x03FF | 0x1F00..=0x1FFF => "Greek",
         0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => "Cyrillic",
         0x0530..=0x058F => "Armenian",
-        0x0590..=0x05FF => "Hebrew",
-        0x0600..=0x06FF | 0x0750..=0x077F => "Arabic",
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => "Hebrew",
+        0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => "Arabic",
         0x0E00..=0x0E7F => "Thai",
         0x13A0..=0x13FF => "Cherokee",
-        0x3040..=0x30FF => "Kana",
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF => "Han",
-        0x1100..=0x11FF | 0xAC00..=0xD7AF => "Hangul",
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => "Kana",
+        0x3005..=0x3007 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFD => "Han",
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => "Hangul",
         0x2160..=0x2188 => "Number forms",
         _ => "Other",
     })
@@ -1713,7 +1746,9 @@ pub struct WordFlag {
 pub fn confusable_words(s: &str) -> Vec<WordFlag> {
     let chars: Vec<char> = s.chars().collect();
     let latin_ctx = chars.iter().any(|c| c.is_ascii_alphabetic());
-    let in_word = |c: char| c.is_alphanumeric() || is_mark(c) || is_hidden(c) || confusable_latin(c).is_some();
+    // Not fullwidth punctuation: it made a "fake" of every Latin word before a Chinese comma.
+    let fake = |c: char| if c.is_ascii() { None } else { confusable_latin(c).filter(char::is_ascii_alphanumeric) };
+    let in_word = |c: char| c.is_alphanumeric() || is_mark(c) || is_hidden(c) || fake(c).is_some();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -1730,13 +1765,13 @@ pub fn confusable_words(s: &str) -> Vec<WordFlag> {
         let word: String = chars[start..i].iter().collect();
         let sc: Vec<&'static str> = scripts(&word).into_iter().filter(|s| *s != "Number forms").collect();
         let letters: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
-        let fakes: Vec<(char, char)> = word.chars().filter(|c| !c.is_ascii()).filter_map(|c| confusable_latin(c).map(|l| (c, l))).collect();
+        let fakes: Vec<(char, char)> = word.chars().filter_map(|c| fake(c).map(|l| (c, l))).collect();
         // A keycap emoji ("1️⃣") holds a variation selector for its look, not to hide anything.
         let hidden = (start..i).filter(|&k| is_hidden(chars[k]) && !(chars[k] == '\u{FE0F}' && chars[start..k].last().is_some_and(|c| c.is_ascii_digit()))).count();
         // Han, Kana and Hangul mix with each other and with Latin in normal writing (UTS #39
         // "highly restrictive"); any two of the other scripts in one word do not.
         let mixed = sc.iter().filter(|s| !matches!(**s, "Han" | "Kana" | "Hangul")).count() > 1;
-        let fake_latin = !fakes.is_empty() && (sc.contains(&"Latin") || (latin_ctx && letters.len() >= 2 && fakes.len() == letters.len()));
+        let fake_latin = !fakes.is_empty() && (sc.contains(&"Latin") || (latin_ctx && letters.len() >= 2 && letters.iter().all(|&c| fake(c).is_some())));
         if mixed || fake_latin || hidden > 0 {
             out.push(WordFlag { word, at: start, scripts: sc, fakes, hidden });
         }
@@ -2217,7 +2252,11 @@ fn build_rows(a: &Analysis, f: Filter, dedup: bool) -> Vec<Row> {
 fn rows_tsv(rows: &[Row], dedup: bool) -> String {
     let mut s = String::from(if dedup { "Char\tCode\tUTF-8\tUTF-16\tCategory\tName\tCount\n" } else { "#\tChar\tCode\tUTF-8\tUTF-16\tCategory\tName\n" });
     for r in rows {
-        let shown = if r.odd.is_some() || r.c.is_control() { tag(r.c) } else { r.c.to_string() };
+        let shown = match glyph(r.c, r.odd) {
+            // A bare quote opens a quoted cell: a spreadsheet put all the rows after it in one cell.
+            _ if r.c == '"' => "\"\"\"\"".to_string(),
+            Glyph::Tag(s) | Glyph::Text(s) => s,
+        };
         let nm = name(r.c).unwrap_or_else(|| block(r.c).to_string());
         if dedup {
             s.push_str(&format!("{shown}\t{}\t{}\t{}\t{}\t{nm}\t{}\n", ucode(r.c), utf8_hex(r.c), utf16_hex(r.c), category(r.c), r.n));
@@ -2680,7 +2719,10 @@ impl State {
                 ui.add_space(6.0);
                 self.stats_ui(ui, p);
                 ui.add_space(8.0);
+                let pasted_big = self.busy() && self.an.as_ref().is_some_and(|a| a.chars.is_empty());
                 match self.o.tab {
+                    // Not "no text yet" while the first big text is being analysed.
+                    _ if pasted_big => kit::loading(ui, p, t("Đang phân tích…")),
                     Tab::Chars => self.chars_ui(ui, p),
                     Tab::Clean => {
                         egui::ScrollArea::vertical().id_salt("tb-uni-clean").auto_shrink([false, false]).show(ui, |ui| self.clean_ui(ui, p));
@@ -3150,7 +3192,7 @@ impl State {
         }
         let chars = match &self.lookup_res {
             Err(e) => {
-                notice(ui, p, "alert", e, kit::RED);
+                notice(ui, p, "alert", &tf(e.clone()), kit::RED);
                 ui.add_space(8.0);
                 self.name_results_ui(ui, p, f32::INFINITY);
                 return;
@@ -3465,6 +3507,9 @@ impl State {
                 ui.set_width(ui.available_width());
                 ui.add(egui::Label::new(RichText::new(shown).monospace()).wrap().selectable(true));
             });
+            if lens[1] > PREVIEW_CHARS {
+                ui.label(RichText::new(tf(format!("… chỉ hiện {PREVIEW_CHARS} ký tự đầu"))).size(11.5).color(p.fg3));
+            }
         });
         ui.add_space(8.0);
         card(ui, p, &tf(format!("Từng ký tự hiển thị ({})", spans.len())), |ui| {
@@ -3511,7 +3556,13 @@ impl State {
                     let painter = ui.painter();
                     painter.text(at(cols[0]), egui::Align2::LEFT_CENTER, (i + 1).to_string(), egui::FontId::proportional(12.0), p.fg3);
                     let kind = odd(None, cps[0], None);
-                    let shown = if n_cp == 1 { glyph_drawn(ui, cps[0], kind) } else { Glyph::Text(cps.iter().collect()) };
+                    let shown = if n_cp == 1 {
+                        glyph_drawn(ui, cps[0], kind)
+                    } else if g == "\r\n" {
+                        Glyph::Tag("CRLF".into())
+                    } else {
+                        Glyph::Text(cps.iter().collect())
+                    };
                     // Kept in its column: a wide cluster no longer paints over the counts.
                     let glyph_col = egui::Rect::from_x_y_ranges(rect.left() + cols[1]..=rect.left() + cols[2], rect.y_range()).intersect(rect);
                     let clipped = painter.with_clip_rect(glyph_col.intersect(painter.clip_rect()));
@@ -3583,6 +3634,8 @@ impl State {
             card(ui, p, t("Từ đáng ngờ"), |ui| {
                 const MAX: usize = 100;
                 for f in flags.iter().take(MAX) {
+                    // A "word" can be a whole text without spaces: laid out in full every frame, it froze the page.
+                    let (head, long) = head_chars(&f.word, 120);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         // Level with the word: the tags hung above its line.
@@ -3592,7 +3645,7 @@ impl State {
                         let plain = egui::TextFormat { valign: egui::Align::Center, font_id: egui::FontId::monospace(14.0), color: p.fg, ..Default::default() };
                         let bad = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
                         let hid = egui::TextFormat { valign: egui::Align::Center, font_id: egui::FontId::monospace(10.5), color: kit::warn_text(p), background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
-                        for c in f.word.chars() {
+                        for c in head.chars() {
                             if is_hidden(c) {
                                 job.append(&format!(" {} ", tag(c)), 0.0, hid.clone());
                             } else if !c.is_ascii() && confusable_latin(c).is_some() {
@@ -3601,6 +3654,9 @@ impl State {
                                 job.append(&c.to_string(), 0.0, plain.clone());
                             }
                         }
+                        if long {
+                            job.append("…", 0.0, plain);
+                        }
                         ui.add(egui::Label::new(job).selectable(true));
                         if f.scripts.len() > 1 {
                             pill(ui, p, &f.scripts.join(" + "), kit::RED);
@@ -3608,12 +3664,12 @@ impl State {
                         if f.hidden > 0 {
                             pill(ui, p, &tf(format!("{} ký tự ẩn", f.hidden)), AMBER);
                         }
-                        let fakes: Vec<String> = f.fakes.iter().map(|(c, l)| format!("{c} {} → {l}", ucode(*c))).collect();
+                        let fakes: Vec<String> = f.fakes.iter().take(40).map(|(c, l)| format!("{c} {} → {l}", ucode(*c))).collect();
                         if !fakes.is_empty() {
                             let shown = fakes.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
                             ui.label(RichText::new(shown).size(11.5).color(p.fg3)).on_hover_text(fakes.join("\n"));
                         }
-                        let looks = skeleton(&f.word);
+                        let looks = format!("{}{}", skeleton(head), if long { "…" } else { "" });
                         ui.label(RichText::new(tf(format!("đọc thành “{looks}”"))).size(12.0).color(p.fg2));
                     });
                 }
@@ -4360,6 +4416,7 @@ mod tests {
         assert_eq!(line_count("a\n"), 2);
         assert_eq!(line_count("a\rb\nc"), 3);
         assert_eq!(word_count("  — , 1 a\u{200B}b "), 3);
+        assert_eq!(word_count("sửa\u{AD}chữa \u{200E}x\u{2060}y\u{FEFF}"), 2);
         let st = stats("a\u{200B}\u{A0}b");
         assert_eq!(st.odd_total(), 2);
         assert_eq!(st.odd_of(Odd::Space), 1);
@@ -4567,6 +4624,48 @@ mod tests {
         assert!(confusable_words("1\u{FE0F}\u{20E3} step").is_empty());
         assert!(confusable_words("❤\u{FE0F}abc").is_empty());
         assert_eq!(confusable_words("ab\u{FE0F}c").len(), 1);
+    }
+
+    #[test]
+    fn hidden_tag_characters_are_found() {
+        let hide = |s: &str| s.chars().filter_map(|c| char::from_u32(0xE0000 + c as u32)).collect::<String>();
+        let s = format!("hi{}", hide("secret"));
+        assert_eq!(analyze(&s).stats.odd_of(Odd::Invisible), 6);
+        assert_eq!(clean(&s, &CleanOpts::default()), ("hi".to_string(), 6));
+        assert_eq!(confusable_words(&s).len(), 1);
+        // The flag of England is made of them and stays whole; text hidden behind a flag does not.
+        let flag = format!("\u{1F3F4}{}\u{E007F}", hide("gbeng"));
+        assert_eq!(clean(&flag, &CleanOpts::default()), (flag.clone(), 0));
+        assert!(confusable_words(&format!("{flag}abc")).is_empty());
+        let s = format!("\u{1F3F4}{}", hide("a long message"));
+        assert_eq!(clean(&s, &CleanOpts::default()).0, "\u{1F3F4}");
+    }
+
+    #[test]
+    fn ordinary_words_are_not_suspicious() {
+        // Fullwidth punctuation, PDF ligatures, phonetics, modifier letters, superscripts, kana.
+        for s in ["你好，world！很好", "ABC，DEF。", "o\u{FB03}ce \u{FB01}le", "f\u{259}\u{2C8}n\u{25B}t\u{26A}k", "Hawai\u{2BB}i", "x\u{207F}", "PC\u{FF76}\u{FF85}", "人々のPC"] {
+            assert!(confusable_words(s).is_empty(), "{s:?} {:?}", confusable_words(s));
+        }
+        // Fullwidth letters still are.
+        assert_eq!(confusable_words("\u{FF50}aypal").len(), 1);
+    }
+
+    #[test]
+    fn separators_can_be_looked_up() {
+        assert_eq!(parse_lookup(","), Ok(vec![',']));
+        assert_eq!(parse_lookup(" "), Ok(vec![' ']));
+        assert_eq!(parse_lookup("\u{A0}"), Ok(vec!['\u{A0}']));
+        assert_eq!(parse_lookup("a\u{3000}b c"), Ok(vec!['a', '\u{3000}', 'b', 'c']));
+        assert_eq!(parse_lookup("41, 42,"), Ok(vec!['A', 'B']));
+    }
+
+    #[test]
+    fn table_copy_keeps_its_cells() {
+        let a = analyze("\"p\u{430}y");
+        let tsv = rows_tsv(&build_rows(&a, Filter::All, false), false);
+        let cells: Vec<&str> = tsv.lines().skip(1).filter_map(|l| l.split('\t').nth(1)).collect();
+        assert_eq!(cells, vec!["\"\"\"\"", "p", "\u{430}", "y"]);
     }
 
     #[test]
