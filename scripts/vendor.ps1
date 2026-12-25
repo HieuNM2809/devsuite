@@ -1,4 +1,4 @@
-# Downloads Monaco Editor and xterm.js into web/public/vendor (embedded in the binary at build time).
+# Downloads Monaco Editor, xterm.js and Mermaid into web/public/vendor (embedded in the binary at build time).
 # Uses curl with the Windows certificate store, so it also works behind a TLS-inspecting proxy.
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -11,14 +11,24 @@ $pkgs = @(
   @{ name = "addon-fit"; url = "@xterm/addon-fit/-/addon-fit-0.10.0.tgz" },
   @{ name = "mermaid"; url = "mermaid/-/mermaid-12.4.1.tgz" }
 )
+# Windows' own tar: a GNU tar earlier on PATH (Git) reads "C:" as a host name.
+$tar = Join-Path $env:SystemRoot "System32\tar.exe"
 foreach ($p in $pkgs) {
-  $tgz = Join-Path $dl ($p.name + ".tgz")
+  # Named by version, so raising a version above does not reuse the old download.
+  $tgz = Join-Path $dl ($p.url -split "/")[-1]
   $out = Join-Path $dl $p.name
-  if (-not (Test-Path $tgz)) { curl.exe -sS --ssl-no-revoke -fL -o $tgz ("https://registry.npmjs.org/" + $p.url) }
+  if (-not (Test-Path $tgz)) {
+    # Under another name until complete: a broken download must not count as done next time.
+    curl.exe -sS --ssl-no-revoke -fL -o "$tgz.part" ("https://registry.npmjs.org/" + $p.url)
+    if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit code $LASTEXITCODE): $($p.url)" }
+    Move-Item -Force "$tgz.part" $tgz
+  }
+  if (Test-Path $out) { Remove-Item -Recurse -Force $out }
   New-Item -ItemType Directory -Force $out | Out-Null
-  tar -xzf $tgz -C $out
+  & $tar -xzf $tgz -C $out
+  if ($LASTEXITCODE -ne 0) { throw "Cannot unpack $tgz (delete it to download it again)" }
 }
-Remove-Item -Recurse -Force $vendor -ErrorAction SilentlyContinue
+if (Test-Path $vendor) { Remove-Item -Recurse -Force $vendor }
 New-Item -ItemType Directory -Force "$vendor\monaco", "$vendor\xterm", "$vendor\mermaid" | Out-Null
 Copy-Item -Recurse "$dl\monaco-editor\package\min\vs" "$vendor\monaco\vs"
 Copy-Item "$dl\xterm\package\lib\xterm.js", "$dl\xterm\package\css\xterm.css", "$dl\addon-fit\package\lib\addon-fit.js" "$vendor\xterm\"

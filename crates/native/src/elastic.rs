@@ -86,12 +86,14 @@ enum Modal {
     Editor { title: String, method: String, path: String, body: String },
     /// An index mapping as a field tree (the JSON on demand).
     Mapping { index: String, rows: Vec<MapField>, json: String, show_json: bool, filter: String },
-    /// A destructive request that needs a body (delete a document by query).
-    ConfirmBody { text: String, method: String, path: String, body: String },
+    /// A destructive request that needs a body (delete a document by query, take an alias off):
+    /// `label` on its button, `what` in the toast.
+    ConfirmBody { text: String, label: String, what: String, method: String, path: String, body: String },
     /// An index's settings as a tree (its own, and the defaults on demand), the JSON on demand.
     Settings { index: String, rows: Vec<SetRow>, defaults: Vec<SetRow>, json: String, show_json: bool, show_defaults: bool, filter: String, edit: Value },
     /// A document's source in a JSON editor; `confirm` shows the request before it is sent.
-    DocEdit { index: String, id: String, text: String, seq: Option<(u64, u64)>, confirm: bool },
+    /// `rounded_ok`: a number that may have been rounded was seen and accepted.
+    DocEdit { index: String, id: String, text: String, seq: Option<(u64, u64)>, confirm: bool, rounded_ok: bool },
     /// Console requests that delete or rewrite data, run once confirmed.
     ConsoleConfirm { reqs: Vec<ConsoleReq> },
 }
@@ -130,9 +132,10 @@ pub struct EsView {
     health_err: Option<String>,
     nodes_err: Option<String>,
     indices_err: Option<String>,
-    /// The dialog whose request (by group) is on its way: it opens again with what was typed if
-    /// the cluster refuses it, and the reason shown in it.
-    op_back: Option<(u64, Modal)>,
+    /// The dialogs whose requests (by group) are on their way: each opens again with what was typed
+    /// if the cluster refuses it, with the reason, once no other dialog is open.
+    op_back: Vec<(u64, Modal)>,
+    refused: std::collections::VecDeque<(Modal, String)>,
     modal_err: Option<String>,
     /// The text of the open editor when it opened, and whether closing it was held to ask.
     modal_base: Option<String>,
@@ -169,8 +172,10 @@ pub struct EsView {
     s_span: Option<(i64, i64)>,
     /// The bars being dragged over on the histogram (first, last touched).
     s_brush: Option<(usize, usize)>,
-    /// The _id of the open document, to open it again when the same page is searched again.
-    s_keep_doc: Option<String>,
+    /// The search on its way is the page shown, asked again: the open document stays open.
+    s_same: bool,
+    /// …by the live tail: its answer is dropped when a document was opened meanwhile.
+    s_tail: bool,
     /// The filter of the index picker.
     s_pick: String,
     /// Sort: (field, descending).
@@ -232,7 +237,7 @@ pub struct EsView {
     mg_loaded: Option<Mg>,
     mg_filter: String,
     mg_data: Option<Result<Value, String>>,
-    mg_data2: Option<Value>,
+    mg_data2: Option<Result<Value, String>>,
     mg_req: Option<Pending>,
     mg_req2: Option<Pending>,
     snap_repo: String,
@@ -328,7 +333,7 @@ fn health_color(p: &Palette, h: &str) -> Color32 {
 
 /// A one-line text field 30 px high, like the kit buttons beside it.
 fn field(te: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
-    te.margin(egui::Margin::symmetric(8, 6)).align(egui::Align2::LEFT_CENTER)
+    te.margin(egui::Margin::symmetric(8, 6)).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 30.0))
 }
 
 fn size(n: u64) -> String {
@@ -339,6 +344,12 @@ fn size(n: u64) -> String {
 /// under 280).
 fn fit_width(want: f32, screen: f32) -> f32 {
     want.min(screen - 80.0).max(280.0)
+}
+
+/// The height of a dialog's scrolling part: what it wants, less in a short window (`rest` is what
+/// the dialog has around it), so that its buttons stay on screen.
+fn fit_height(want: f32, screen: f32, rest: f32) -> f32 {
+    want.min(screen - rest).max(96.0)
 }
 
 /// Below this width a toolbar wraps and its right-hand group gets a row of its own, instead of
@@ -438,6 +449,7 @@ fn type_chip(ui: &mut egui::Ui, p: &Palette, ty: &str) -> egui::Response {
 /// Combo boxes of this row 30 points high, like the buttons beside them.
 fn tall_combos(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding.y = 6.0;
+    ui.spacing_mut().interact_size.y = 30.0;
 }
 
 /// Text cut with "…" to `w` points in its own font (kit::elide measures the regular one).
@@ -522,17 +534,22 @@ fn row_actions(ui: &mut egui::Ui, p: &Palette, narrow: bool, acts: &[(&str, bool
         ui.add_enabled(can, egui::Button::new(if danger { text.color(red) } else { text })).on_disabled_hover_text(why).clicked()
     };
     if narrow {
-        let b = kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Thao tác"));
-        egui::Popup::menu(&b).show(|ui| {
-            for (i, a) in acts.iter().enumerate() {
-                if one(ui, *a) {
-                    hit = Some(i);
-                    ui.close();
+        ui.horizontal(|ui| {
+            ui.set_min_width(ui.available_width().max(0.0));
+            let b = kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Thao tác"));
+            egui::Popup::menu(&b).show(|ui| {
+                for (i, a) in acts.iter().enumerate() {
+                    if one(ui, *a) {
+                        hit = Some(i);
+                        ui.close();
+                    }
                 }
-            }
+            });
         });
     } else {
         ui.horizontal(|ui| {
+            // The rows reach the edge of the page.
+            ui.set_min_width(ui.available_width().max(0.0));
             for (i, a) in acts.iter().enumerate() {
                 if one(ui, *a) {
                     hit = Some(i);
@@ -928,6 +945,54 @@ struct HistItem {
     at: i64,
 }
 
+/// Whether a JSON text has a key that names a secret (password, api_key, refresh_token…). Read
+/// back from each `:`, so that a body that is not valid JSON is looked at too.
+fn has_secret_key(text: &str) -> bool {
+    text.match_indices(':').any(|(i, _)| {
+        let Some(head) = text[..i].trim_end().strip_suffix('"') else { return false };
+        let key = head.rsplit('"').next().unwrap_or("");
+        let key: String = key.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+        // The end of the key for "token": `tokenizer` and `max_token_length` are not secrets.
+        ["password", "passwd", "passphrase", "secret", "apikey", "accesskey", "privatekey", "credential"].iter().any(|k| key.contains(k)) || key.ends_with("token") || key == "pwd" || key == "authorization"
+    })
+}
+
+/// Whether a console request may carry a secret in its body: that body is never written to disk.
+fn secret_request(path: &str, body: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.split('?').next().unwrap_or("").split('/').any(|s| s == "_security" || s == "_secret") || has_secret_key(body)
+}
+
+/// The console text as it is saved: without the bodies that may carry a secret (a comment says
+/// so), and without the lines outside a request that do.
+fn console_redact(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let reqs = console_requests(text);
+    // Lines above the first request belong to none: a pasted body, its request not typed yet.
+    let head = reqs.first().map_or(lines.len(), |r| r.first);
+    let mut hide: Vec<bool> = lines.iter().enumerate().map(|(i, l)| (i < head || l.trim().starts_with('#') || l.trim().starts_with("//")) && has_secret_key(l)).collect();
+    let mut noted: std::collections::HashSet<usize> = Default::default();
+    for r in reqs.iter().filter(|r| r.last > r.first) {
+        if secret_request(&r.path, &lines[r.first..=r.last].join("\n")) {
+            hide[r.first + 1..=r.last].fill(true);
+            noted.insert(r.first);
+        }
+    }
+    if !hide.contains(&true) {
+        return text.to_string();
+    }
+    let mut out: Vec<&str> = vec![];
+    for (i, l) in lines.iter().enumerate() {
+        if !hide[i] {
+            out.push(l);
+        }
+        if noted.contains(&i) {
+            out.push(crate::i18n::t("# Body không được lưu vì có thể chứa mật khẩu hoặc khoá."));
+        }
+    }
+    out.join("\n")
+}
+
 /// The history list of one connection's JSON entry (an array of `{method, path, body, at}`).
 fn hist_parse(v: &Value) -> Vec<HistItem> {
     let s = |h: &Value, k: &str| h[k].as_str().unwrap_or("").to_string();
@@ -937,7 +1002,7 @@ fn hist_parse(v: &Value) -> Vec<HistItem> {
 }
 
 fn hist_json(hist: &[HistItem]) -> Value {
-    Value::Array(hist.iter().map(|h| json!({ "method": h.method, "path": h.path, "body": h.body, "at": h.at })).collect())
+    Value::Array(hist.iter().map(|h| json!({ "method": h.method, "path": h.path, "body": if secret_request(&h.path, &h.body) { "" } else { h.body.as_str() }, "at": h.at })).collect())
 }
 
 /// Most requests kept per connection.
@@ -1014,7 +1079,7 @@ fn conn_existing(read: std::io::Result<String>, path: &std::path::Path) -> Resul
 }
 
 fn console_save(conn: &str, text: &str) {
-    conn_save(console_path(), conn, json!({ "text": text }));
+    conn_save(console_path(), conn, json!({ "text": console_redact(text) }));
 }
 
 fn history_save(conn: &str, hist: &[HistItem]) {
@@ -1569,6 +1634,11 @@ fn parse_error(e: &str) -> EsError {
     EsError { status: None, kind: String::new(), reason: e.to_string() }
 }
 
+/// Whether an error says that this version of Elasticsearch does not have the endpoint.
+fn not_there(e: &str) -> bool {
+    matches!(parse_error(e).status, Some(400 | 404 | 405))
+}
+
 /// What to check, for the common errors.
 fn error_hint(e: &EsError) -> Option<&'static str> {
     let r = e.reason.to_lowercase();
@@ -1819,6 +1889,77 @@ fn parse_doc(text: &str) -> Result<Value, String> {
     }
 }
 
+/// The first number of a document that saving may change, by its path: one typed with more digits
+/// than a 64-bit number keeps, or one that already looks rounded by the reading (a whole number
+/// past 2^53 kept as a float, 16 digits or more). The answer comes parsed, so this is a doubt, not
+/// a proof: saving asks.
+fn unsure_number(text: &str, v: &Value) -> Option<String> {
+    fn walk(v: &Value, path: &str) -> Option<String> {
+        let sub = |k: &str| if path.is_empty() { k.to_string() } else { format!("{path}.{k}") };
+        match v {
+            Value::Object(o) => o.iter().find_map(|(k, x)| walk(x, &sub(k))),
+            Value::Array(a) => a.iter().enumerate().find_map(|(i, x)| walk(x, &sub(&i.to_string()))),
+            Value::Number(n) if n.is_f64() => (n.as_f64().is_some_and(|f| f.abs() >= 9_007_199_254_740_992.0) || decimal(&n.to_string()).0.len() >= 16).then(|| path.to_string()),
+            _ => None,
+        }
+    }
+    typed_number(text).or_else(|| walk(v, ""))
+}
+
+/// A JSON number as its significant digits and power of ten, so that 1.50 and 15e-1 are the same.
+fn decimal(n: &str) -> (String, i64) {
+    let n = n.trim_start_matches('-');
+    let (m, e) = n.split_once(['e', 'E']).unwrap_or((n, "0"));
+    let (int, frac) = m.split_once('.').unwrap_or((m, ""));
+    let digits = format!("{int}{frac}");
+    let digits = digits.trim_start_matches('0');
+    let kept = digits.trim_end_matches('0');
+    if kept.is_empty() {
+        return (String::new(), 0);
+    }
+    (kept.to_string(), e.parse::<i64>().unwrap_or(0) - frac.len() as i64 + (digits.len() - kept.len()) as i64)
+}
+
+/// The first number of a valid JSON text that parsing changes, by the key it is under.
+fn typed_number(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let (mut i, mut key, mut last) = (0, String::new(), String::new());
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                last = text.get(start + 1..i).unwrap_or("").to_string();
+            }
+            b':' => key = std::mem::take(&mut last),
+            b'-' | b'0'..=b'9' => {
+                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    i += 1;
+                }
+                let tok = &text[start..i];
+                let same = serde_json::from_str::<serde_json::Number>(tok).is_ok_and(|n| decimal(&n.to_string()) == decimal(tok));
+                if !same {
+                    return Some(if key.is_empty() { tok.to_string() } else { key });
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `name` when it is one index of the cluster's list; None for an alias, a pattern, a list of
+/// indices or a data stream, behind which one _id may be in several indices.
+fn index_named(list: Option<&Value>, name: &str) -> Option<String> {
+    let ix = name.trim();
+    list.and_then(Value::as_array).into_iter().flatten().any(|i| i["index"].as_str() == Some(ix)).then(|| ix.to_string()).filter(|i| !i.is_empty())
+}
+
 /// The request that saves a document: the whole source replaced, only if nobody changed it since
 /// it was read (`if_seq_no`), and visible to the next search (`refresh`).
 fn doc_put_path(index: &str, id: &str, seq: Option<(u64, u64)>) -> String {
@@ -2048,7 +2189,7 @@ fn op_problem(v: &Value) -> Option<String> {
 fn dur_text(ms: f64) -> String {
     let s = (ms / 1000.0).max(0.0);
     let n = s.round() as u64;
-    if s < 60.0 {
+    if n < 60 {
         format!("{s:.1} s")
     } else if n < 3600 {
         format!("{}m {:02}s", n / 60, n % 60)
@@ -2078,7 +2219,15 @@ fn data_streams<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// An index's creation date (`creation.date.string`, ISO in UTC) as `YYYY-MM-DD HH:MM`.
+/// A date the cluster gives in UTC, as `YYYY-MM-DD HH:MM` in local time like Discover's dates.
+fn local_text(s: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(s) {
+        Ok(d) => d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string(),
+        Err(_) => created_text(s),
+    }
+}
+
+/// An ISO date cut to `YYYY-MM-DD HH:MM`, as it is written.
 fn created_text(s: &str) -> String {
     s.replacen('T', " ", 1).chars().take(16).collect()
 }
@@ -2121,8 +2270,11 @@ fn search_body(q: &str, time: Option<&str>, since: Option<&str>, sort: Option<(&
         body["sort"] = json!([Value::Object(o)]);
     }
     body["from"] = json!(from);
-    if body.get("size").is_none() {
-        body["size"] = json!(size);
+    match body.get("size").and_then(Value::as_u64) {
+        // The body's own size, cut on the last page: past the result window the cluster refuses it.
+        Some(own) if own > 0 && from > 0 => body["size"] = json!(page_size(from, own)),
+        None if body.get("size").is_none() => body["size"] = json!(size),
+        _ => {}
     }
     if body.get("track_total_hits").is_none() {
         body["track_total_hits"] = json!(true);
@@ -2133,7 +2285,11 @@ fn search_body(q: &str, time: Option<&str>, since: Option<&str>, sort: Option<(&
 /// Limits a search body to an exact span [from, to) of a time field, in epoch milliseconds.
 fn add_span(body: &mut Value, time: &str, span: (i64, i64)) {
     let query = body.get("query").cloned().unwrap_or(json!({ "match_all": {} }));
-    let range = obj1(time, json!({ "gte": span.0, "lt": span.1, "format": "epoch_millis" }));
+    let mut ends = json!({ "gte": span.0, "lt": span.1, "format": "epoch_millis" });
+    if span.1 == OPEN {
+        ends = without(&ends, "lt");
+    }
+    let range = obj1(time, ends);
     body["query"] = json!({ "bool": { "must": [query], "filter": [ { "range": range } ] } });
 }
 
@@ -2157,6 +2313,28 @@ fn brush_span(buckets: &[(i64, u64)], a: usize, b: usize) -> Option<(i64, i64)> 
     }
     let end = if b + 1 < n { buckets[b + 1].0 } else { buckets[b].0 + (buckets[b].0 - buckets[b - 1].0) };
     Some((buckets[a].0, end)).filter(|s| s.1 > s.0)
+}
+
+/// The end of a span without an upper bound.
+const OPEN: i64 = i64::MAX;
+
+/// The span the histogram is zoomed to: the bars a..=b, within the span `now` it already shows.
+/// Nothing says where the very last bar ends (a month is not as long as the one before it), so a
+/// span up to it keeps the end it had, or has none.
+fn zoom_span(buckets: &[(i64, u64)], a: usize, b: usize, now: Option<(i64, i64)>) -> Option<(i64, i64)> {
+    let (from, to) = brush_span(buckets, a, b)?;
+    let end = now.map_or(OPEN, |s| s.1);
+    let to = if a.max(b) + 1 == buckets.len() { end } else { to.min(end) };
+    Some((now.map_or(from, |s| from.max(s.0)), to)).filter(|s| s.1 > s.0)
+}
+
+/// A span as text: its ends, or only its start when it is open.
+fn span_text((a, b): (i64, i64)) -> String {
+    if b == OPEN {
+        return format!("≥ {}", hist_time(a, 86_400_000));
+    }
+    let w = b.saturating_sub(a);
+    format!("{} – {}", hist_time(a, w), hist_time(b, w))
 }
 
 /// Elasticsearch pages through the first 10 000 hits only (`index.max_result_window`).
@@ -2652,6 +2830,8 @@ struct SavedSearch {
     /// The time range as date math (`now-1h`; empty: all time).
     since: String,
     cols: Vec<String>,
+    /// A span picked on the histogram, instead of `since`.
+    span: Option<(i64, i64)>,
     /// The query builder's rows (only those with a field) and its AND / OR choice.
     qb: Vec<QbRow>,
     qb_any: bool,
@@ -2690,6 +2870,8 @@ fn saved_parse(v: &Value) -> Vec<SavedSearch> {
             index: s(x, "index"),
             query: s(x, "query"),
             since: s(x, "since"),
+            // [from, to] in epoch milliseconds; to is null for a span without an end.
+            span: x["span"][0].as_i64().map(|a| (a, x["span"][1].as_i64().unwrap_or(OPEN))).filter(|s| s.1 > s.0),
             cols: x["cols"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
             qb: qb_rows_parse(&x["qb"]),
             qb_any: x["qb_any"].as_bool().unwrap_or(false),
@@ -2703,6 +2885,9 @@ fn saved_json(list: &[SavedSearch]) -> Value {
         list.iter()
             .map(|x| {
                 let mut v = json!({ "name": x.name, "index": x.index, "query": x.query, "since": x.since, "cols": x.cols });
+                if let Some((a, b)) = x.span {
+                    v["span"] = json!([a, Some(b).filter(|b| *b != OPEN)]);
+                }
                 if !x.qb.is_empty() {
                     v["qb"] = qb_rows_json(&x.qb);
                     v["qb_any"] = json!(x.qb_any);
@@ -3118,6 +3303,57 @@ fn json_view(ui: &mut egui::Ui, p: &Palette, id: &str, text: &str, hl: &mut crat
     });
 }
 
+/// An object without one of its keys, the others in their order (`Map::remove` puts the last key
+/// in the place of the removed one: a document's last field was shown first).
+fn without(v: &Value, key: &str) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(o.iter().filter(|(k, _)| *k != key).map(|(k, x)| (k.clone(), x.clone())).collect()),
+        x => x.clone(),
+    }
+}
+
+/// The right-click menu of a cell of Discover's table: filter on its value, copy it, the document.
+fn cell_menu(ui: &mut egui::Ui, d: &Value, field: Option<(&str, &Value)>, filter: &mut Option<(String, Value, bool)>) {
+    let t = crate::i18n::t;
+    if let Some((f, v)) = field {
+        // Lists and objects are not one value a query can match: their items are, in the document.
+        if !matches!(v, Value::Null | Value::Object(_) | Value::Array(_)) {
+            for (label, negate) in [(t("Lọc theo giá trị này"), false), (t("Loại trừ giá trị này"), true)] {
+                if ui.button(label).clicked() {
+                    *filter = Some((f.to_string(), v.clone(), negate));
+                    ui.close();
+                }
+            }
+            ui.separator();
+        }
+        if ui.button(t("Sao chép giá trị")).clicked() {
+            ui.ctx().copy_text(match v {
+                Value::String(s) => s.clone(),
+                x => x.to_string(),
+            });
+            ui.close();
+        }
+    }
+    if ui.button(t("Sao chép _id")).clicked() {
+        ui.ctx().copy_text(val_text(&d["_id"]));
+        ui.close();
+    }
+    if ui.button(t("Sao chép JSON")).clicked() {
+        let src = without(d, "_id");
+        ui.ctx().copy_text(serde_json::to_string_pretty(&src).unwrap_or_default());
+        ui.close();
+    }
+}
+
+/// The columns with `name` moved one place left (-1) or right (1); as they were at either end.
+fn move_col(cols: &mut [String], name: &str, by: isize) {
+    if let Some(i) = cols.iter().position(|c| c == name) {
+        if let Some(j) = doc_step(i, cols.len(), by) {
+            cols.swap(i, j);
+        }
+    }
+}
+
 /// Discover's popover of a field: its frequent values in the page's documents, each with its
 /// share and the buttons that filter on it or leave it out.
 fn values_menu(ui: &mut egui::Ui, p: &Palette, docs: &[Value], name: &str, filter: &mut Option<(String, Value, bool)>) {
@@ -3168,10 +3404,20 @@ impl Drop for EsView {
 impl EsView {
     pub fn new(ctx: &egui::Context, conn: &str) -> Self {
         let (r_text, r_hist, migrated) = console_load(conn);
-        if migrated {
+        // Files of older versions may hold passwords: written again without them.
+        let clean = hist_parse(&hist_json(&r_hist));
+        if migrated || clean != r_hist {
             // History kept in the console file by older versions moves to its own file.
-            history_save(conn, &r_hist);
+            history_save(conn, &clean);
         }
+        let r_hist = clean;
+        let r_text = r_text.map(|t| {
+            let clean = console_redact(&t);
+            if clean != t {
+                console_save(conn, &clean);
+            }
+            clean
+        });
         let prefs = prefs_load(conn);
         let mut v = Self {
             conn: conn.to_string(),
@@ -3202,7 +3448,8 @@ impl EsView {
             health_err: None,
             nodes_err: None,
             indices_err: None,
-            op_back: None,
+            op_back: vec![],
+            refused: Default::default(),
             modal_err: None,
             modal_base: None,
             modal_ask: false,
@@ -3228,7 +3475,8 @@ impl EsView {
             s_range: 0,
             s_span: None,
             s_brush: None,
-            s_keep_doc: None,
+            s_same: false,
+            s_tail: false,
             s_pick: String::new(),
             s_sort: None,
             s_cols: vec![],
@@ -3302,12 +3550,17 @@ impl EsView {
 
     /// Test switch: start on a view (cluster, nodes, indices, search, rest, a section of manage) or
     /// in a state of one: `zoom` (a span picked on the histogram), `editor` (a refused request in its dialog), `doc` (a document open), `builder`, `json`, `run` (the console's requests
-    /// run), `selected` (two indices ticked), `create` (the new index dialog).
+    /// run), `selected` (two indices ticked), `create` (the new index dialog), `mapping`, `settings`,
+    /// `compare`, `delete` (the dialogs of the first indices; nothing is sent but GETs).
     pub fn set_view(&mut self, v: &str) {
         self.demo = match v {
             "doc" => "doc",
             "run" => "run",
             "selected" => "selected",
+            "mapping" => "mapping",
+            "settings" => "settings",
+            "compare" => "compare",
+            "delete" => "delete",
             _ => "",
         };
         self.s_json = v == "json";
@@ -3331,7 +3584,7 @@ impl EsView {
         self.view = match v {
             "doc" | "builder" | "json" | "zoom" => View::Search,
             "run" => View::Rest,
-            "selected" | "create" => View::Indices,
+            "selected" | "create" | "mapping" | "settings" | "compare" | "delete" => View::Indices,
             "nodes" => View::Nodes,
             "indices" => View::Indices,
             "search" => View::Search,
@@ -3443,9 +3696,17 @@ impl EsView {
             self.note_stale = false;
             self.note = None;
         }
-        if let Some(r) = self.s_req.as_ref().and_then(Pending::poll) {
+        let mut found = self.s_req.as_ref().and_then(Pending::poll);
+        if found.is_some() {
             self.s_req = None;
-            self.s_doc = None;
+            // The rows do not move under a document opened while the live tail was asking.
+            if std::mem::take(&mut self.s_tail) && self.s_doc.is_some() {
+                found = None;
+            }
+        }
+        if let Some(r) = found {
+            // The document open now, not the one open when the search was sent.
+            let open = self.s_doc.take().filter(|_| std::mem::take(&mut self.s_same)).and_then(|i| self.s_docs.get(i)).map(|d| val_text(&d["_id"]));
             self.s_pretty = None;
             let mut back: Option<u64> = None;
             match r {
@@ -3453,7 +3714,7 @@ impl EsView {
                     self.s_docs_index = self.s_sent.clone();
                     self.s_docs = hits_docs(&v["results"][0]);
                     // The same page again (F5, a document saved): the open document stays open.
-                    if let Some(id) = self.s_keep_doc.take() {
+                    if let Some(id) = open {
                         self.s_doc = self.s_docs.iter().position(|d| val_text(&d["_id"]) == id);
                     }
                     // The page is past the end (its last documents were deleted): the last page there is.
@@ -3468,7 +3729,6 @@ impl EsView {
                     self.s_res = Some(v);
                 }
                 Err(e) => {
-                    self.s_keep_doc = None;
                     self.s_docs.clear();
                     self.s_aggs = None;
                     self.s_res = None;
@@ -3514,7 +3774,7 @@ impl EsView {
                 self.s_cols.retain(|c| self.s_fields.iter().any(|f| f.path == *c));
             }
             if std::mem::take(&mut self.s_after_map) {
-                self.search(ctx);
+                self.search_send(ctx);
             }
         }
         if let Some((ix, r)) = self.map_req.as_ref().and_then(|(i, p)| p.poll().map(|r| (i.clone(), r))) {
@@ -3557,7 +3817,7 @@ impl EsView {
                 Ok(v) => {
                     let v = raw(&v);
                     let seq = v["_seq_no"].as_u64().zip(v["_primary_term"].as_u64());
-                    self.show_modal(Modal::DocEdit { index: ix, id, text: serde_json::to_string_pretty(&v["_source"]).unwrap_or_default(), seq, confirm: false });
+                    self.show_modal(Modal::DocEdit { index: ix, id, text: serde_json::to_string_pretty(&v["_source"]).unwrap_or_default(), seq, confirm: false, rounded_ok: false });
                 }
                 Err(e) => kit::toast(ctx, kit::Kind::Error, format!("{ix}/{id}: {e}")),
             }
@@ -3585,7 +3845,7 @@ impl EsView {
             let label = step.label;
             // More parts of the same bulk action: the reload waits for the last one.
             let more = self.op_queue.front().is_some_and(|s| s.group == step.group);
-            let back = self.op_back.take_if(|b| b.0 == step.group).map(|b| b.1);
+            let back = self.op_back.iter().position(|b| b.0 == step.group).map(|k| self.op_back.remove(k).1);
             match r {
                 Ok(v) => {
                     // HTTP 200 does not mean it all worked: failed shards, version conflicts…
@@ -3622,15 +3882,13 @@ impl EsView {
                     }
                 }
                 // Refused: what was typed comes back, with the reason in the dialog.
-                Err(e) => match back.filter(|_| self.modal.is_none()) {
-                    Some(m) => {
-                        self.modal = Some(m);
-                        self.modal_err = Some(e);
-                        // Nothing of it is saved anywhere: closing asks.
-                        self.modal_base = Some(String::new());
+                Err(e) => {
+                    // Another dialog is open: this one waits for it, the reason is said now.
+                    if back.is_none() || self.modal.is_some() {
+                        kit::toast(ctx, kit::Kind::Error, format!("{label}: {e}"));
                     }
-                    None => kit::toast(ctx, kit::Kind::Error, format!("{label}: {e}")),
-                },
+                    self.refused.extend(back.map(|m| (m, e)));
+                }
             }
             self.op_next(ctx);
         }
@@ -3719,8 +3977,7 @@ impl EsView {
     /// The index the documents shown came from when it is one concrete index (not a pattern, an
     /// alias or a data stream): documents can be edited there by id.
     fn concrete_index(&self) -> Option<String> {
-        let ix = self.s_docs_index.trim();
-        self.indices.as_ref().and_then(Value::as_array).into_iter().flatten().any(|i| i["index"].as_str() == Some(ix)).then(|| ix.to_string()).filter(|i| !i.is_empty())
+        index_named(self.indices.as_ref(), &self.s_docs_index)
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) -> Option<EsAct> {
@@ -3760,7 +4017,8 @@ impl EsView {
                 let busy = self.s_req.is_some() || self.s_fields_req.is_some() || self.s_hist_req.is_some();
                 if tail_due(self.s_auto_last.elapsed(), self.s_auto, busy, paused) {
                     self.s_hist_want = self.s_hist_on;
-                    self.search(ctx);
+                    (self.s_same, self.s_tail) = (true, true);
+                    self.search_send(ctx);
                 }
                 let left = std::time::Duration::from_secs(self.s_auto).saturating_sub(self.s_auto_last.elapsed());
                 ctx.request_repaint_after(left.max(std::time::Duration::from_millis(250)));
@@ -3773,7 +4031,8 @@ impl EsView {
         // Header: cluster name, health, version, then the views.
         let cluster = self.info.as_ref().and_then(|i| i["cluster_name"].as_str()).or_else(|| self.health.as_ref().and_then(|h| h["cluster_name"].as_str())).unwrap_or("Elasticsearch").to_string();
         let name_font = egui::FontId::new(16.0, crate::theme::bold());
-        let name = elide_font(ui, &cluster, 200.0, &name_font);
+        // In a sliver of a pane (split view) the name gives way: the health was under the buttons.
+        let name = elide_font(ui, &cluster, (ui.available_width() - 150.0).clamp(40.0, 200.0), &name_font);
         let name_w = ui.painter().layout_no_wrap(name.clone(), name_font.clone(), p.fg).size().x;
         // Narrow: the actions stay beside the name and the views get a row of their own (in one
         // row the actions would be drawn over the views). The same on every view, so the header
@@ -3855,7 +4114,9 @@ impl EsView {
         if kit::btn(ui, p, "refresh", "").on_hover_text(tip).clicked() || ui.input(|i| i.key_pressed(egui::Key::F5)) {
             self.reload(ctx);
         }
-        kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt:\nF5 — tải lại\nCtrl+B — bộ dựng truy vấn (Tìm kiếm)\nEnter — tìm (ô index / truy vấn)\nCtrl+Enter — chạy request (Console)\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
+        if ui.available_width() > 60.0 {
+            kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt:\nF5 — tải lại\nCtrl+B — bộ dựng truy vấn (Tìm kiếm)\nEnter — tìm (ô index / truy vấn)\nCtrl+Enter — chạy request (Console)\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
+        }
         if live {
             tall_combos(ui);
             let cur = AUTO_REFRESH.iter().find(|a| a.0 == self.auto_secs).map_or("", |a| a.1);
@@ -3967,8 +4228,8 @@ impl EsView {
             let bytes = num(&s["indices"]["store"]["size_in_bytes"]);
             let cards: [(&str, String, String); 5] = [
                 (t("Node"), hn(num(&h["number_of_nodes"]).to_string()), sub(hh, crate::i18n::tf(format!("{} node dữ liệu", num(&h["number_of_data_nodes"]))))),
-                (t("Index"), sn(num(&s["indices"]["count"]).to_string()), sub(sh, crate::i18n::tf(format!("{} shard", num(&s["indices"]["shards"]["total"]))))),
-                (t("Document"), sn(group(docs)), sub(sh, crate::i18n::tf(format!("{} đã xoá", group(num(&s["indices"]["docs"]["deleted"])))))),
+                (t("Số index"), sn(num(&s["indices"]["count"]).to_string()), sub(sh, crate::i18n::tf(format!("{} shard", num(&s["indices"]["shards"]["total"]))))),
+                (t("Số document"), sn(group(docs)), sub(sh, crate::i18n::tf(format!("{} đã xoá", group(num(&s["indices"]["docs"]["deleted"])))))),
                 (t("Dung lượng"), sn(size(bytes)), sub(sh && docs > 0, crate::i18n::tf(format!("~{} mỗi document", size(bytes / docs.max(1)))))),
                 ("JVM heap", sn(format!("{:.0}%", heap_used as f64 * 100.0 / heap_max as f64)), sub(sh, format!("{} / {}", size(heap_used), size(heap_max)))),
             ];
@@ -3976,6 +4237,8 @@ impl EsView {
             for row in cards.chunks(per) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
+                    // A last row with fewer cards is filled too.
+                    let cw = if row.len() < per { card_grid(page_w, row.len(), 160.0).1 } else { cw };
                     for (title, value, sub) in row {
                         card(ui, p, cw, title, value, sub);
                     }
@@ -4036,8 +4299,8 @@ impl EsView {
                                 if narrow {
                                     ui.label(RichText::new(format!("{} · {kind}", r.shard)).size(12.0));
                                 } else {
-                                    ui.label(RichText::new(r.shard.to_string()).monospace());
-                                    ui.label(kind);
+                                    ui.label(RichText::new(r.shard.to_string()).size(12.0));
+                                    ui.label(RichText::new(kind).size(12.0));
                                 }
                                 pill(ui, &r.state, if r.state == "UNASSIGNED" { if r.primary { red } else { yellow } } else { p.accent });
                                 let readable = unassigned_reason(&r.reason);
@@ -4049,11 +4312,15 @@ impl EsView {
                                 }
                                 let busy = self.explain.as_ref().is_some_and(|(x, _)| x == r) && self.explain_req.is_some();
                                 let tip = t("Hỏi cluster vì sao shard này chưa được gán (GET /_cluster/allocation/explain, chỉ đọc)");
-                                if busy {
-                                    kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
-                                } else if (if narrow { kit::icon_btn(ui, p, "help", tip) } else { kit::btn(ui, p, "", t("Giải thích")).on_hover_text(tip) }).clicked() {
-                                    explain_click = Some(r.clone());
-                                }
+                                ui.horizontal(|ui| {
+                                    // The rows reach the edge of the page, as the cards above.
+                                    ui.set_min_width(ui.available_width().max(0.0));
+                                    if busy {
+                                        kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
+                                    } else if (if narrow { kit::icon_btn(ui, p, "help", tip) } else { kit::btn(ui, p, "", t("Giải thích")).on_hover_text(tip) }).clicked() {
+                                        explain_click = Some(r.clone());
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
@@ -4078,7 +4345,7 @@ impl EsView {
                 if !narrow {
                     heads.push(t("Vai trò"));
                 }
-                heads.extend(["Heap", "CPU", t("Ổ đĩa")]);
+                heads.extend(["Heap", "CPU", t("Đĩa")]);
                 if !narrow {
                     heads.push(t("Phiên bản"));
                 }
@@ -4244,7 +4511,7 @@ impl EsView {
                         "roles" => t("Vai trò"),
                         "heap.percent" => "Heap",
                         "ram.percent" => "RAM",
-                        "disk.used_percent" => t("Ổ đĩa"),
+                        "disk.used_percent" => t("Đĩa"),
                         "cpu" => "CPU",
                         "load_1m" => "Load 1m",
                         _ => t("Phiên bản"),
@@ -4301,6 +4568,15 @@ impl EsView {
             self.demo = "";
             self.selected = list.iter().take(2).filter_map(|i| i["index"].as_str().map(str::to_string)).collect();
         }
+        if let ("mapping" | "settings" | "compare" | "delete", [a, b, ..]) = (self.demo, list.as_slice()) {
+            let (a, b) = (a["index"].as_str().unwrap_or("").to_string(), b["index"].as_str().unwrap_or("").to_string());
+            match std::mem::take(&mut self.demo) {
+                "mapping" => self.map_req = Some((a.clone(), es(ctx, &self.conn, "GET", &format!("/{a}/_mapping"), None))),
+                "settings" => self.set_req = Some((a.clone(), es(ctx, &self.conn, "GET", &format!("/{a}/_settings?include_defaults=true"), None))),
+                "compare" => self.compare_start(ctx, &a, &b),
+                _ => self.modal = Some(confirm_modal(crate::i18n::tf(format!("Xoá index {a} cùng mọi document của nó? Không hoàn tác được.")), crate::i18n::t("Xoá"), "DELETE", format!("/{a}"), Some(a))),
+            }
+        }
         // Narrow: the actions get a row of their own (in one row they would be drawn over the
         // filters). The totals take the room left beside the actions, cut with "…".
         let full = ui.available_width();
@@ -4322,7 +4598,10 @@ impl EsView {
                 this.indices_actions(ui, p, ctx, &all, &list, &aliases);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let tip = format!("{totals}\n{}", crate::i18n::t("Tổng của các index đang hiện (dung lượng gồm cả replica)"));
-                    ui.add(egui::Label::new(RichText::new(totals.as_str()).size(12.0).color(p.fg3)).truncate()).on_hover_text(tip);
+                    // Whole parts only: "44 358 632 d…" says nothing.
+                    let short = crate::i18n::tf(format!("{} / {} index", list.len(), all.len()));
+                    let fits = ui.painter().layout_no_wrap(totals.clone(), egui::FontId::proportional(12.0), p.fg3).size().x <= ui.available_width();
+                    ui.add(egui::Label::new(RichText::new(if fits { totals.as_str() } else { short.as_str() }).size(12.0).color(p.fg3)).truncate()).on_hover_text(tip);
                 });
             });
         };
@@ -4438,6 +4717,7 @@ impl EsView {
                 body.rows(30.0, list.len(), |mut row| {
                     let i = &list[row.index()];
                     let name = i["index"].as_str().unwrap_or("").to_string();
+                    row.set_selected(self.selected.contains(&name));
                     let closed = i["status"].as_str() == Some("close");
                     // A closed index does not say what it holds: "—", not 0.
                     let known = |k: &str, text: String| if i[k].is_null() { "—".to_string() } else { text };
@@ -4471,7 +4751,7 @@ impl EsView {
                         for &(k, _, _) in IDX_COLS.iter().filter(|c| !cols.iter().any(|x| x.0 == c.0)) {
                             let v = match k {
                                 "store.size" => known(k, size(num(&i[k]))),
-                                "creation.date.string" => created_text(created),
+                                "creation.date.string" => local_text(created),
                                 "aliases" => aliases.get(&name).map(|a| a.join(", ")).unwrap_or_default(),
                                 _ => i[k].as_str().unwrap_or("").to_string(),
                             };
@@ -4485,7 +4765,7 @@ impl EsView {
                         ui.label(RichText::new(status).color(if closed { health_color(p, "yellow") } else { p.fg2 }));
                     }
                     "docs.count" => {
-                        ui.with_layout(right, |ui| ui.label(RichText::new(known(k, group(num(&i[k])))).monospace()));
+                        ui.with_layout(right, |ui| ui.label(known(k, group(num(&i[k])))));
                     }
                     "store.size" => {
                         ui.with_layout(right, |ui| ui.label(known(k, size(num(&i[k])))));
@@ -4494,7 +4774,7 @@ impl EsView {
                         ui.with_layout(right, |ui| ui.label(i[k].as_str().unwrap_or("")));
                     }
                     "creation.date.string" => {
-                        let r = ui.add(egui::Label::new(RichText::new(created_text(created)).size(12.0).color(p.fg2)).truncate());
+                        let r = ui.add(egui::Label::new(RichText::new(local_text(created)).size(12.0).color(p.fg2)).truncate());
                         if !created.is_empty() {
                             r.on_hover_text(format!("{created} (UTC)"));
                         }
@@ -4672,6 +4952,11 @@ impl EsView {
     }
 
     fn search(&mut self, ctx: &egui::Context) {
+        (self.s_same, self.s_tail) = (false, false);
+        self.search_send(ctx);
+    }
+
+    fn search_send(&mut self, ctx: &egui::Context) {
         // Any search restarts the live tail's interval.
         self.s_auto_last = std::time::Instant::now();
         let idx = index_target(&self.s_index);
@@ -4698,8 +4983,8 @@ impl EsView {
 
     /// The page shown, searched again (F5, after a change): the open document stays open.
     fn search_same(&mut self, ctx: &egui::Context) {
-        self.s_keep_doc = self.s_doc.and_then(|i| self.s_docs.get(i)).map(|d| val_text(&d["_id"]));
-        self.search(ctx);
+        (self.s_same, self.s_tail) = (true, false);
+        self.search_send(ctx);
     }
 
     /// The hits one page steps by: the size a JSON body asks for, else the size box.
@@ -4804,15 +5089,16 @@ impl EsView {
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("THEO THỜI GIAN")).size(11.0).family(crate::theme::semibold()).color(p.fg3));
-            ui.label(RichText::new(crate::i18n::tf(format!("{} document · {} cột", group(total), h.buckets.len()))).size(11.5).color(p.fg3));
+            let mut about = crate::i18n::tf(format!("{} document · {} cột", group(total), h.buckets.len()));
             let iv = hist_interval(self.since()).map_or(h.interval.as_str(), |x| x.1);
             if !iv.is_empty() {
-                ui.label(RichText::new(format!("· {}", crate::i18n::tf(format!("mỗi cột {iv}")))).size(11.5).color(p.fg3));
+                about.push_str(&format!(" · {}", crate::i18n::tf(format!("mỗi cột {iv}"))));
             }
             // A short window: the ends of the time axis here, not on a row of their own.
             if let (true, Some(a), Some(b)) = (short, h.buckets.first(), h.buckets.last()) {
-                ui.add(egui::Label::new(RichText::new(format!("· {} – {}", hist_time(a.0, span), hist_time(b.0, span))).size(11.5).color(p.fg3)).truncate());
+                about.push_str(&format!(" · {} – {}", hist_time(a.0, span), hist_time(b.0, span)));
             }
+            ui.add(egui::Label::new(RichText::new(about).size(11.5).color(p.fg3)).truncate());
             if self.s_hist_req.is_some() {
                 kit::spinner(ui, 14.0, p.accent).on_hover_text(crate::i18n::t("Đang tải…"));
             }
@@ -4838,9 +5124,9 @@ impl EsView {
             self.s_brush = Some((self.s_brush.map_or(i, |b| b.0), i));
         }
         if resp.drag_stopped() {
-            picked = self.s_brush.take().and_then(|(a, b)| brush_span(&h.buckets, a, b));
+            picked = self.s_brush.take().and_then(|(a, b)| zoom_span(&h.buckets, a, b, self.s_span));
         } else if resp.clicked() {
-            picked = hover_i.and_then(|i| brush_span(&h.buckets, i, i));
+            picked = hover_i.and_then(|i| zoom_span(&h.buckets, i, i, self.s_span));
         } else if !resp.dragged() {
             self.s_brush = None;
         }
@@ -4968,7 +5254,8 @@ impl EsView {
         let find = |ui: &mut egui::Ui| ui.add(kit::primary(crate::i18n::t("Tìm"), p)).clicked();
         // What those take beside the boxes (2 points to spare for rounding).
         let extras_w = 24.0 + 24.0 + text_w(ui, crate::i18n::t("cỡ")) + 52.0 + 3.0 * gap + 2.0;
-        let find_w = text_w(ui, crate::i18n::t("Tìm")) + 2.0 * ui.spacing().button_padding.x + 2.0;
+        // As kit::primary measures itself; in the body font the row was 3 points too wide.
+        let find_w = ui.painter().layout_no_wrap(crate::i18n::t("Tìm").to_string(), egui::FontId::new(13.0, crate::theme::semibold()), p.fg).size().x + 27.0;
         if narrow {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -5071,7 +5358,7 @@ impl EsView {
                 if this.s_time.is_some() {
                     let cur = crate::i18n::t(RANGES.get(this.s_range).map_or("", |r| r.0));
                     // A span picked on the histogram: its ends, until a range is chosen again.
-                    let span = this.s_span.map(|(a, b)| format!("{} – {}", hist_time(a, b - a), hist_time(b, b - a)));
+                    let span = this.s_span.map(span_text);
                     let rr = egui::ComboBox::from_id_salt("es-s-range").width(120.0).truncate().selected_text(span.as_deref().unwrap_or(cur)).show_ui(ui, |ui| {
                         for (i, &(label, _)) in RANGES.iter().enumerate() {
                             if ui.selectable_label(this.s_span.is_none() && this.s_range == i, crate::i18n::t(label)).clicked() {
@@ -5123,11 +5410,16 @@ impl EsView {
         };
         // The pages at the right, the number of hits in the room left of them (cut with "…").
         let mut page_to: Option<u64> = None;
-        let mut hits = |this: &mut Self, ui: &mut egui::Ui| {
+        // Which of the two: on two rows the number goes to the first, beside the pages it was cut
+        // to "50…".
+        let mut hits = |this: &mut Self, ui: &mut egui::Ui, pages: bool, count: bool| {
             let busy = this.s_req.is_some() || this.s_fields_req.is_some();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if total > 0 && paged {
+                if pages && total > 0 && paged {
                     page_to = pager(ui, p, this.s_from, size, total, this.s_req.is_some());
+                }
+                if !count {
+                    return;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     if busy {
@@ -5136,7 +5428,10 @@ impl EsView {
                     match hits_parts(&msg) {
                         Some((n, all, took)) => {
                             let text = crate::i18n::tf(format!("{} / {} kết quả", group(n), group(all)));
-                            ui.add(egui::Label::new(RichText::new(text.as_str()).size(12.0).color(p.fg2)).truncate()).on_hover_text(format!("{text} · {took}"));
+                            // No room for both numbers: the total alone, whole.
+                            let fits = ui.painter().layout_no_wrap(text.clone(), egui::FontId::proportional(12.0), p.fg2).size().x <= ui.available_width();
+                            let shown = if fits { text.clone() } else { group(all) };
+                            ui.add(egui::Label::new(RichText::new(shown).size(12.0).color(p.fg2)).truncate()).on_hover_text(format!("{text} · {took}"));
                         }
                         None => {
                             ui.add(egui::Label::new(RichText::new(&msg).size(12.0).color(p.fg2)).truncate());
@@ -5156,7 +5451,7 @@ impl EsView {
                 kit::tb_sep(ui, p);
                 times(self, ui);
                 tail(self, ui);
-                hits(self, ui);
+                hits(self, ui, true, true);
             });
         } else {
             ui.horizontal(|ui| {
@@ -5164,11 +5459,12 @@ impl EsView {
                 tools(self, ui);
                 kit::tb_sep(ui, p);
                 tail(self, ui);
+                hits(self, ui, false, true);
             });
             ui.horizontal(|ui| {
                 row(ui);
                 times(self, ui);
-                hits(self, ui);
+                hits(self, ui, true, false);
             });
         }
         if let Some(pg) = page_to {
@@ -5188,7 +5484,9 @@ impl EsView {
             error_card(ui, p, &e);
             ui.add_space(6.0);
         }
-        if self.s_hist_on && self.s_time.is_some() && !self.s_json && self.s_err.is_none() {
+        // With the builder open in a short window there is room for the documents only.
+        let room = !self.s_qb_open || ui.available_height() > 200.0;
+        if self.s_hist_on && self.s_time.is_some() && !self.s_json && self.s_err.is_none() && room {
             if let Some(span) = self.hist_ui(ui, p) {
                 self.s_span = Some(span);
                 self.s_range = 0;
@@ -5282,7 +5580,7 @@ impl EsView {
                 if !name.is_empty() && (b.clicked() || enter) {
                     let since = RANGES.get(self.s_range).map_or("", |r| r.1).to_string();
                     let qb = qb_kept(&self.s_qb_rows);
-                    saved_upsert(&mut self.s_saved, SavedSearch { name: name.clone(), index: self.s_index.trim().to_string(), query: self.s_query.clone(), since, cols: self.s_cols.clone(), qb, qb_any: self.s_qb_any });
+                    saved_upsert(&mut self.s_saved, SavedSearch { name: name.clone(), index: self.s_index.trim().to_string(), query: self.s_query.clone(), since, span: self.s_span, cols: self.s_cols.clone(), qb, qb_any: self.s_qb_any });
                     self.s_save_name.clear();
                     changed = true;
                 }
@@ -5342,7 +5640,7 @@ impl EsView {
             self.s_index = s.index;
             self.s_query = s.query;
             self.s_range = range_index(&s.since);
-            self.s_span = None;
+            self.s_span = s.span;
             self.s_cols = s.cols;
             if !s.qb.is_empty() {
                 // The builder comes back with the conditions it had (its query is in the query box).
@@ -5393,7 +5691,8 @@ impl EsView {
             let tags = room > 700.0;
             let fw = (room * 0.25).clamp(110.0, 190.0);
             let vw = (room - fw - 24.0 - 140.0 - 24.0 - 5.0 * 6.0 - if tags { 90.0 } else { 0.0 }).clamp(90.0, 260.0);
-            let vw2 = ((vw - 20.0) / 2.0).min(120.0);
+            // Two boxes and the dash between them are as wide as one box: the bins line up.
+            let vw2 = (vw - text_w(ui, "–") - 12.0) / 2.0;
             for (k, row) in self.s_qb_rows.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -5444,11 +5743,14 @@ impl EsView {
                             }
                         }
                     }
-                    if tags && !ty.is_empty() {
-                        tag(ui, p, ty);
+                    if row.op.arity() == 0 {
+                        ui.add_space(vw + 6.0);
                     }
                     if n > 1 && kit::icon_btn(ui, p, "trash", t("Bỏ điều kiện")).clicked() {
                         remove = Some(k);
+                    }
+                    if tags && !ty.is_empty() {
+                        tag(ui, p, ty);
                     }
                 });
             }
@@ -5745,6 +6047,9 @@ impl EsView {
         }
         let mut sort_click: Option<String> = None;
         let mut open: Option<usize> = None;
+        let mut filter: Option<(String, Value, bool)> = None;
+        // A column moved left / right (-1, 1) or taken off (0).
+        let mut col_act: Option<(String, isize)> = None;
         let mut tb = TableBuilder::new(ui).id_salt(("es-hits", heads.len(), time.is_some())).striped(true).resizable(true).sense(egui::Sense::click()).cell_layout(egui::Layout::left_to_right(egui::Align::Center));
         if let (true, Some(i)) = (std::mem::take(&mut self.s_doc_jump), sel) {
             tb = tb.scroll_to_row(i, None);
@@ -5768,8 +6073,24 @@ impl EsView {
                         _ => "",
                     };
                     let r = ui.add(egui::Label::new(RichText::new(format!("{label}{arrow}")).family(crate::theme::semibold()).color(p.fg2)).truncate().sense(egui::Sense::click()));
-                    if !f.is_empty() && r.on_hover_text(crate::i18n::t("Nhấp: sắp xếp theo cột này")).clicked() {
+                    if f.is_empty() {
+                        return;
+                    }
+                    let own = cols.iter().position(|c| c == f);
+                    let tip = if own.is_some() { crate::i18n::t("Nhấp: sắp xếp theo cột này\nChuột phải: di chuyển hoặc bỏ cột") } else { crate::i18n::t("Nhấp: sắp xếp theo cột này") };
+                    let r = r.on_hover_text(format!("{f}\n{tip}")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if r.clicked() {
                         sort_click = Some(f.clone());
+                    }
+                    if let Some(k) = own {
+                        r.context_menu(|ui| {
+                            for (text, by, can) in [(crate::i18n::t("Chuyển sang trái"), -1, k > 0), (crate::i18n::t("Chuyển sang phải"), 1, k + 1 < cols.len()), (crate::i18n::t("Bỏ cột"), 0, true)] {
+                                if ui.add_enabled(can, egui::Button::new(text)).clicked() {
+                                    col_act = Some((f.clone(), by));
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
                 });
             }
@@ -5780,8 +6101,8 @@ impl EsView {
                 let d = &docs[i];
                 row.set_selected(sel == Some(i));
                 if let Some(t) = &time {
-                    row.col(|ui| {
-                        let raw = doc_get(d, t).unwrap_or(&NULL);
+                    let raw = doc_get(d, t).unwrap_or(&NULL);
+                    let (_, cell) = row.col(|ui| {
                         let shown = time_cell(raw);
                         let r = ui.add(egui::Label::new(RichText::new(shown.as_str()).monospace().size(12.0)).truncate().selectable(false));
                         // Shown in local time: the date as it is stored.
@@ -5789,16 +6110,21 @@ impl EsView {
                             r.on_hover_text(s);
                         }
                     });
+                    cell.context_menu(|ui| cell_menu(ui, d, Some((t, raw)), &mut filter));
                 }
                 if cols.is_empty() {
-                    row.col(|ui| {
+                    let (_, cell) = row.col(|ui| {
                         ui.add(egui::Label::new(doc_job(d, time.as_deref(), p)).truncate().selectable(false));
                     });
+                    cell.context_menu(|ui| cell_menu(ui, d, None, &mut filter));
                 } else {
                     for c in &cols {
-                        row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(val_text(doc_value(d, c).as_deref().unwrap_or(&NULL))).monospace().size(12.0)).truncate().selectable(false));
+                        let v = doc_value(d, c);
+                        let v = v.as_deref().unwrap_or(&NULL);
+                        let (_, cell) = row.col(|ui| {
+                            ui.add(egui::Label::new(RichText::new(val_text(v)).monospace().size(12.0)).truncate().selectable(false));
                         });
+                        cell.context_menu(|ui| cell_menu(ui, d, Some((c, v)), &mut filter));
                     }
                 }
                 if row.response().clicked() {
@@ -5817,6 +6143,14 @@ impl EsView {
             self.s_from = 0;
             self.search(ctx);
         }
+        match col_act {
+            Some((f, 0)) => self.s_cols.retain(|c| *c != f),
+            Some((f, by)) => move_col(&mut self.s_cols, &f, by),
+            None => {}
+        }
+        if let Some((f, v, negate)) = filter {
+            self.filter_on(ctx, &f, &v, negate);
+        }
         if let Some(i) = open {
             self.s_doc = if self.s_doc == Some(i) { None } else { Some(i) };
         }
@@ -5829,13 +6163,9 @@ impl EsView {
             return;
         };
         let id = d["_id"].as_str().map(str::to_string).unwrap_or_else(|| d["_id"].to_string());
-        let mut src = d.clone();
-        if let Some(o) = src.as_object_mut() {
-            o.remove("_id");
-        }
-        let idx = self.s_docs_index.trim().to_string();
-        // Delete by query works on aliases and data streams too, but not across every index.
-        let can_delete = !idx.is_empty() && idx != "_all" && !idx.contains('*') && !idx.contains(',');
+        let src = without(d, "_id");
+        // Editing and deleting go by id: through an alias, a pattern or a data stream the same id may
+        // be in several indices, and a delete took all of them.
         let edit_in = self.concrete_index();
         let mut close = false;
         let n = self.s_docs.len();
@@ -5856,9 +6186,13 @@ impl EsView {
                 if kit::icon_btn(ui, p, "x", crate::i18n::t("Đóng")).clicked() {
                     close = true;
                 }
-                if can_delete && kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá document…")).clicked() {
+                let bin = ui.add_enabled(edit_in.is_some(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "trash", crate::i18n::t("Xoá document…")));
+                let bin = bin.on_disabled_hover_text(crate::i18n::t("Chỉ xoá được khi tìm trong một index cụ thể: qua mẫu, alias hay data stream, cùng một _id có thể nằm ở nhiều index."));
+                if let (true, Some(idx)) = (bin.clicked(), &edit_in) {
                     self.modal = Some(Modal::ConfirmBody {
                         text: crate::i18n::tf(format!("Xoá document {id} khỏi {idx}? Không hoàn tác được.")),
+                        label: crate::i18n::t("Xoá").to_string(),
+                        what: crate::i18n::t("Xoá document").to_string(),
                         method: "POST".into(),
                         path: format!("/{idx}/_delete_by_query?refresh=true"),
                         body: json!({ "query": { "ids": { "values": [id] } } }).to_string(),
@@ -5951,6 +6285,9 @@ impl EsView {
         let mut clear = false;
         // A history entry right-clicked: (its index, 0 run again / 1 copy as cURL / 2 remove).
         let mut hist_act: Option<(usize, u8)> = None;
+        // Narrow: the last tools are icons, so that the toolbar stays on one row and the answer
+        // under the editor keeps its height.
+        let slim = ui.available_width() < 700.0;
         let mut bar = |this: &mut Self, ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let run_label = if chosen.len() > 1 { crate::i18n::tf(format!("Chạy {} request", chosen.len())) } else { crate::i18n::t("Chạy").to_string() };
@@ -5989,7 +6326,8 @@ impl EsView {
                     }
                 }
             });
-            let hb = kit::btn(ui, p, "history", &crate::i18n::tf(format!("Lịch sử ({})", this.r_hist.len())));
+            let hist_label = crate::i18n::tf(format!("Lịch sử ({})", this.r_hist.len()));
+            let hb = kit::btn(ui, p, "history", if slim { "" } else { &hist_label }).on_hover_text(hist_label.as_str());
             egui::Popup::menu(&hb).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                 ui.set_min_width(380.0);
                 if this.r_hist.is_empty() {
@@ -6056,15 +6394,16 @@ impl EsView {
                 this.r_hist_clear = false;
             }
             kit::tb_sep(ui, p);
-            if kit::btn(ui, p, "braces", crate::i18n::t("Định dạng")).on_hover_text(crate::i18n::t("Định dạng body JSON của các request được chọn, giữ thứ tự khoá (Ctrl+I)")).clicked() {
+            if kit::btn(ui, p, "braces", if slim { "" } else { crate::i18n::t("Định dạng") }).on_hover_text(crate::i18n::t("Định dạng body JSON của các request được chọn, giữ thứ tự khoá (Ctrl+I)")).clicked() {
                 fmt = true;
             }
-            if ui.add_enabled(!chosen.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "terminal", "cURL")).on_hover_text(crate::i18n::t("Sao chép các request được chọn dạng lệnh cURL ($ES_URL là địa chỉ cluster)")).clicked() {
+            if ui.add_enabled(!chosen.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "terminal", if slim { "" } else { "cURL" })).on_hover_text(crate::i18n::t("Sao chép các request được chọn dạng lệnh cURL ($ES_URL là địa chỉ cluster)")).clicked() {
                 curl = true;
             }
             kit::icon_btn(ui, p, "keyboard", crate::i18n::t("Phím tắt Console:\nCtrl+Enter — chạy request tại con trỏ / vùng chọn\nCtrl+I — định dạng body JSON\nCtrl+/ — bật / tắt chú thích các dòng\nCtrl+↑ / Ctrl+↓ — request trước / sau\nEnter — xuống dòng giữ thụt lề\nTab / Enter — chèn gợi ý · Esc — đóng gợi ý"));
             match chosen.as_slice() {
                 [] => {}
+                _ if slim => {}
                 [c] => {
                     // A long path is cut at the edge; the whole of it is in the tooltip.
                     let line = format!("{} {}", c.method, c.path);
@@ -6384,7 +6723,8 @@ impl EsView {
                 let rs = &v["results"][0];
                 if rs["columns"].as_array().map_or(0, Vec::len) > 1 || rs["message"].is_string() {
                     if let Some(m) = rs["message"].as_str() {
-                        ui.label(RichText::new(m).size(12.0).color(p.fg2));
+                        let text = hits_parts(m).map_or_else(|| m.to_string(), |(n, all, took)| format!("{} · {took}", crate::i18n::tf(format!("{} / {} kết quả", group(n), group(all)))));
+                        ui.label(RichText::new(text).size(12.0).color(p.fg2));
                     }
                     grid_ui(ui, p, rs, ("es-rest", "r"), &[], &mut GridOut::default(), None);
                 } else if self.r_tree {
@@ -6452,34 +6792,54 @@ impl EsView {
         }
         if let Some(r) = self.mg_req2.as_ref().and_then(Pending::poll) {
             self.mg_req2 = None;
-            self.mg_data2 = r.ok().map(|v| raw(&v));
+            self.mg_data2 = Some(r.map(|v| raw(&v)));
         }
         if let Some(r) = self.snaps_req.as_ref().and_then(Pending::poll) {
             self.snaps_req = None;
             self.snaps = Some(r.map(|v| raw(&v)));
         }
         // Before 7.8 there are only the legacy templates: an error on the new kind hid them.
-        let legacy = self.mg == Mg::Templates && matches!(self.mg_data, Some(Err(_)));
+        // Any other error is shown, above the kind that did load.
+        let tpl = self.mg == Mg::Templates;
+        let mut errs: Vec<String> = vec![];
+        if tpl {
+            errs.extend([&self.mg_data, &self.mg_data2].into_iter().flatten().filter_map(|r| r.as_ref().err()).filter(|e| !not_there(e)).cloned());
+        }
+        let legacy = tpl && matches!(self.mg_data2, Some(Ok(_)));
         let data = match &self.mg_data {
             // Both kinds of templates, or "no template" showed while the second was on its way.
             _ if self.mg == Mg::Templates && self.mg_req2.is_some() => {
                 kit::skeleton(ui, p, 5);
                 return;
             }
-            Some(Err(_)) if legacy && self.mg_data2.is_some() => json!({}),
+            Some(Err(_)) if legacy => json!({}),
             None => {
                 kit::skeleton(ui, p, 5);
                 return;
             }
             Some(Err(e)) => {
-                error_card(ui, p, e);
+                // Neither kind loaded: the real failure, not the "no such endpoint" of the other.
+                let again = self.retry_card(ui, p, errs.first().unwrap_or(e), false);
                 if self.mg == Mg::Ilm {
                     ui.label(RichText::new(crate::i18n::t("ILM có từ Elasticsearch 6.6 (OpenSearch dùng ISM: /_plugins/_ism).")).size(12.0).color(p.fg3));
+                }
+                if again {
+                    self.mg_loaded = None;
                 }
                 return;
             }
             Some(Ok(v)) => v.clone(),
         };
+        for e in &errs {
+            error_card(ui, p, e);
+            ui.add_space(6.0);
+        }
+        if !errs.is_empty() {
+            if kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked() {
+                self.mg_loaded = None;
+            }
+            ui.add_space(8.0);
+        }
         let mut modal = None;
         let mut confirm: Option<(String, String, String, String, Option<String>)> = None;
         let mut search_in: Option<String> = None;
@@ -6545,7 +6905,7 @@ impl EsView {
                             Some(0) => modal = Some(json_modal(format!("{alias} → {index}"), a)),
                             Some(_) => {
                                 let body = json!({ "actions": [ { "remove": { "index": index, "alias": alias } } ] }).to_string();
-                                modal = Some(Modal::Editor { title: format!("{} {alias}", t("Gỡ alias")), method: "POST".into(), path: "/_aliases".into(), body });
+                                modal = Some(Modal::ConfirmBody { text: crate::i18n::tf(format!("Gỡ alias {alias} khỏi {index}? Document không bị xoá, nhưng ứng dụng đọc / ghi qua alias này sẽ không thấy index nữa.")), label: t("Gỡ").to_string(), what: format!("{} {alias}", t("Gỡ alias")), method: "POST".into(), path: "/_aliases".into(), body });
                             }
                             None => {}
                         }
@@ -6560,14 +6920,17 @@ impl EsView {
                     let pats = it["index_patterns"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
                     rows.push((tpl["name"].as_str().unwrap_or("").to_string(), pats, it["priority"].to_string().replace("null", ""), "index", it.clone()));
                 }
-                for (name, it) in self.mg_data2.as_ref().and_then(Value::as_object).into_iter().flatten() {
+                for (name, it) in self.mg_data2.as_ref().and_then(|r| r.as_ref().ok()).and_then(Value::as_object).into_iter().flatten() {
                     let pats = it["index_patterns"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
                     rows.push((name.clone(), pats, it["order"].to_string().replace("null", ""), "legacy", it.clone()));
                 }
                 // System templates (names starting with "." ) last.
                 rows.sort_by_key(|r| (r.0.starts_with('.'), r.0.clone()));
                 if rows.is_empty() {
-                    kit::empty_state(ui, p, "list", t("Chưa có template."), "", |_| {});
+                    // Not read is not "none".
+                    if errs.is_empty() {
+                        kit::empty_state(ui, p, "list", t("Chưa có template."), "", |_| {});
+                    }
                     return;
                 }
                 rows.retain(|r| hit(&[&r.0, &r.1]));
@@ -6586,10 +6949,8 @@ impl EsView {
                         match row_actions(ui, p, narrow, &[("JSON", true, "", false), (t("Sửa"), true, "", false), (t("Xoá"), true, "", true)]) {
                             Some(0) => modal = Some(json_modal(name.clone(), v)),
                             Some(1) => {
-                                let mut body = v.clone();
-                                if let Some(o) = body.as_object_mut() {
-                                    o.remove("composed_of").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).map(|c| o.insert("composed_of".into(), c));
-                                }
+                                let bare = v["composed_of"].as_array().is_none_or(Vec::is_empty);
+                                let body = if bare { without(v, "composed_of") } else { v.clone() };
                                 modal = Some(Modal::Editor { title: format!("Template {name}"), method: "PUT".into(), path: format!("{base}/{name}"), body: serde_json::to_string_pretty(&body).unwrap_or_default() });
                             }
                             Some(_) => confirm = Some((format!("{} {name}?", t("Xoá template")), t("Xoá").into(), "DELETE".into(), format!("{base}/{name}"), None)),
@@ -6718,7 +7079,11 @@ impl EsView {
                 ui.add_space(6.0);
                 match &self.snaps {
                     None => kit::skeleton(ui, p, 3),
-                    Some(Err(e)) => error_card(ui, p, e),
+                    Some(Err(e)) => {
+                        if self.retry_card(ui, p, e, false) {
+                            self.snaps = None;
+                        }
+                    }
                     Some(Ok(v)) => {
                         let mut list: Vec<Value> = v["snapshots"].as_array().cloned().unwrap_or_default();
                         list.reverse();
@@ -6743,7 +7108,11 @@ impl EsView {
                                     _ => health_color(p, "red"),
                                 });
                                 ui.label(s["indices"].as_array().map_or(0, Vec::len).to_string());
-                                ui.label(RichText::new(s["start_time"].as_str().unwrap_or("").replace('T', " ").chars().take(19).collect::<String>()).size(12.0));
+                                let at = s["start_time"].as_str().unwrap_or("");
+                                let r = ui.label(RichText::new(local_text(at)).size(12.0));
+                                if !at.is_empty() {
+                                    r.on_hover_text(format!("{at} (UTC)"));
+                                }
                                 ui.label(if state == "IN_PROGRESS" { "…".to_string() } else { dur_text(s["duration_in_millis"].as_f64().unwrap_or(0.0)) });
                                 match row_actions(ui, p, narrow, &[("JSON", true, "", false), (t("Khôi phục"), state != "IN_PROGRESS", t("Snapshot đang chạy"), false), (t("Xoá"), true, "", true)]) {
                                     Some(0) => modal = Some(json_modal(name.to_string(), s)),
@@ -6812,10 +7181,16 @@ impl EsView {
     }
 
     fn modal_ui(&mut self, ctx: &egui::Context, p: &Palette) {
-        let Some(mut m) = self.modal.take() else {
+        if self.modal.is_none() {
             (self.modal_err, self.modal_base, self.modal_ask) = (None, None, false);
-            return;
-        };
+            if let Some((m, e)) = self.refused.pop_front() {
+                self.modal = Some(m);
+                self.modal_err = Some(e);
+                // Nothing of it is saved anywhere: closing asks.
+                self.modal_base = Some(String::new());
+            }
+        }
+        let Some(mut m) = self.modal.take() else { return };
         // What was typed is compared with what the dialog opened with: a click beside it, or Esc,
         // threw a whole mapping or document away.
         if self.modal_base.is_none() {
@@ -6832,6 +7207,8 @@ impl EsView {
         let mut to_builder: Option<(String, String)> = None;
         // The `_cat/indices` rows a comparison shows.
         let cmp_rows: Vec<Value> = if matches!(m, Modal::Compare { .. }) { self.indices.as_ref().and_then(Value::as_array).cloned().unwrap_or_default() } else { vec![] };
+        // The dialogs' scrolling parts, shorter with an error or a question above them.
+        let screen_h = ctx.content_rect().height() - if err.is_some() { 110.0 } else { 0.0 } - if ask { 38.0 } else { 0.0 };
         let r = egui::Modal::new(egui::Id::NULL.with("es-modal")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             if ask {
                 ui.horizontal(|ui| {
@@ -6880,13 +7257,13 @@ impl EsView {
                     if *tree {
                         egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical().id_salt("es-json-tree").max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("es-json-tree").max_height(fit_height(480.0, screen_h, 190.0)).auto_shrink([false, true]).show(ui, |ui| {
                                 json_root(ui, &TreeOpts { p, open: *open, discover: false }, egui::Id::NULL.with(("es-json-modal", title.as_str(), *gen)), value, &mut None);
                             });
                         });
                         ui.label(RichText::new(crate::i18n::t("Chuột phải một giá trị để sao chép nó hoặc tên trường.")).size(11.5).color(p.fg3));
                     } else {
-                        egui::ScrollArea::both().max_height(480.0).show(ui, |ui| {
+                        egui::ScrollArea::both().max_height(fit_height(480.0, screen_h, 190.0)).show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).code_editor());
                         });
                     }
@@ -6917,7 +7294,11 @@ impl EsView {
                         ui.label(RichText::new(b.as_str()).monospace().strong().color(health_color(p, "green")));
                         ui.end_row();
                         for (key, label) in CMP_STATS {
-                            let (x, y) = (cmp_value(ra, key), cmp_value(rb, key));
+                            let val = |r: Option<&Value>| match r.and_then(|r| r[*key].as_str()) {
+                                Some(at) if *key == "creation.date.string" => local_text(at),
+                                _ => cmp_value(r, key),
+                            };
+                            let (x, y) = (val(ra), val(rb));
                             let c = if x != y { diff_c } else { p.fg };
                             ui.label(RichText::new(crate::i18n::t(label)).color(p.fg2));
                             ui.label(RichText::new(&x).monospace().color(c));
@@ -6954,7 +7335,7 @@ impl EsView {
                                 let msg = if *only_diff && f.is_empty() { crate::i18n::t("Hai mapping giống nhau.") } else { crate::i18n::t("Không có trường nào khớp.") };
                                 ui.label(RichText::new(msg).color(p.fg3));
                             } else {
-                                egui::ScrollArea::vertical().id_salt("es-cmp-diff").max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+                                egui::ScrollArea::vertical().id_salt("es-cmp-diff").max_height(fit_height(340.0, screen_h, 480.0)).auto_shrink([false, true]).show(ui, |ui| {
                                     egui::Grid::new("es-cmp-map").striped(true).num_columns(4).spacing([16.0, 4.0]).show(ui, |ui| {
                                         for r in shown {
                                             let (mark, c) = match (&r.a, &r.b) {
@@ -7044,7 +7425,7 @@ impl EsView {
                     ui.set_width(fit_width(460.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::t("Xác nhận")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(fit_height(260.0, screen_h, 250.0)).show(ui, |ui| {
                         ui.add(egui::Label::new(text.as_str()).wrap());
                     });
                     let mut enter = false;
@@ -7088,7 +7469,7 @@ impl EsView {
                         });
                         ui.add(field(egui::TextEdit::singleline(path).align(egui::Align2::LEFT_CENTER)).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                     });
-                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(fit_height(380.0, screen_h, 240.0)).show(ui, |ui| {
                         ui.add(egui::TextEdit::multiline(body).font(egui::TextStyle::Monospace).desired_rows(16).desired_width(f32::INFINITY).code_editor());
                     });
                     let valid = body.trim().is_empty() || serde_json::from_str::<Value>(body).is_ok();
@@ -7122,7 +7503,9 @@ impl EsView {
                         ui.label(RichText::new(format!("{index} · Mapping")).family(crate::theme::semibold()).size(16.0));
                         ui.label(RichText::new(crate::i18n::tf(format!("{} trường", rows.len()))).size(12.0).color(p.fg3));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.checkbox(show_json, "JSON");
+                            let mut mode = *show_json;
+                            kit::seg(ui, p, &mut mode, &[(false, crate::i18n::t("Cây")), (true, "JSON")]);
+                            *show_json = mode;
                             if !*show_json {
                                 ui.add(field(egui::TextEdit::singleline(filter).align(egui::Align2::LEFT_CENTER)).hint_text(crate::i18n::t("Lọc trường…")).desired_width(180.0));
                             }
@@ -7130,14 +7513,14 @@ impl EsView {
                     });
                     ui.add_space(6.0);
                     if *show_json {
-                        egui::ScrollArea::both().max_height(480.0).show(ui, |ui| {
+                        egui::ScrollArea::both().max_height(fit_height(480.0, screen_h, 190.0)).show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(json).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).code_editor());
                         });
                     } else if rows.is_empty() {
                         ui.label(RichText::new(crate::i18n::t("Index chưa có trường nào.")).color(p.fg3));
                     } else {
                         let f = filter.to_lowercase();
-                        egui::ScrollArea::vertical().max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(fit_height(480.0, screen_h, 190.0)).auto_shrink([false, true]).show(ui, |ui| {
                             egui::Grid::new("es-map").striped(true).num_columns(3).spacing([18.0, 4.0]).show(ui, |ui| {
                                 for r in rows.iter().filter(|r| f.is_empty() || r.path.to_lowercase().contains(&f)) {
                                     // Filtered: full paths; else names indented as a tree.
@@ -7183,15 +7566,15 @@ impl EsView {
                         }
                     });
                 }
-                Modal::ConfirmBody { text, method, path, body } => {
+                Modal::ConfirmBody { text, label, what, method, path, body } => {
                     ui.set_width(fit_width(460.0, ctx.content_rect().width()));
                     ui.label(RichText::new(crate::i18n::t("Xác nhận")).family(crate::theme::semibold()).size(16.0));
                     ui.add_space(6.0);
                     ui.label(text.as_str());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if kit::danger_btn(ui, p, "trash", crate::i18n::t("Xoá")).clicked() {
-                            run = Some((crate::i18n::t("Xoá document").to_string(), method.clone(), path.clone(), Some(body.clone())));
+                        if kit::danger_btn(ui, p, "", label.as_str()).clicked() {
+                            run = Some((what.clone(), method.clone(), path.clone(), Some(body.clone())));
                             close = true;
                         }
                         if kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -7218,13 +7601,13 @@ impl EsView {
                     });
                     ui.add_space(6.0);
                     if *show_json {
-                        egui::ScrollArea::both().max_height(480.0).show(ui, |ui| {
+                        egui::ScrollArea::both().max_height(fit_height(480.0, screen_h, 190.0)).show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(json).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).code_editor());
                         });
                     } else {
                         let own = settings_filter(rows, filter);
                         let defs = if *show_defaults { settings_filter(defaults, filter) } else { vec![] };
-                        egui::ScrollArea::vertical().max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(fit_height(480.0, screen_h, 190.0)).auto_shrink([false, true]).show(ui, |ui| {
                             if own.is_empty() && defs.is_empty() {
                                 ui.label(RichText::new(crate::i18n::t("Không có khoá nào khớp.")).color(p.fg3));
                             }
@@ -7276,7 +7659,7 @@ impl EsView {
                         }
                     });
                 }
-                Modal::DocEdit { index, id, text, seq, confirm } => {
+                Modal::DocEdit { index, id, text, seq, confirm, rounded_ok } => {
                     ui.set_width(fit_width(720.0, ctx.content_rect().width()));
                     let parsed = parse_doc(text);
                     let path = doc_put_path(index, id, *seq);
@@ -7291,16 +7674,24 @@ impl EsView {
                         ui.add_space(4.0);
                         let mut shown = format!("PUT {path}\n{}", parsed.as_ref().map(|v| serde_json::to_string_pretty(v).unwrap_or_default()).unwrap_or_default());
                         egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                            egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(fit_height(380.0, screen_h, 240.0)).show(ui, |ui| {
                                 ui.add(egui::TextEdit::multiline(&mut shown).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).interactive(false).frame(egui::Frame::NONE));
                             });
                         });
                         if seq.is_some() {
                             ui.label(RichText::new(crate::i18n::t("if_seq_no: nếu document đã bị sửa từ lúc mở, cluster từ chối (409) thay vì ghi đè.")).size(11.5).color(p.fg3));
                         }
+                        // The whole source is sent: a number the 64-bit reading rounded would be saved so.
+                        let doubt = parsed.as_ref().ok().and_then(|v| unsure_number(text, v));
+                        if let Some(at) = &doubt {
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(RichText::new(crate::i18n::tf(format!("Số ở trường {at} dài hơn mức giữ được chính xác, có thể đã bị làm tròn: lưu sẽ ghi số như hiện ở trên."))).size(12.0).color(health_color(p, "red"))).wrap());
+                            ui.checkbox(rounded_ok, crate::i18n::t("Tôi đã kiểm tra, vẫn lưu"));
+                        }
+                        let can = doubt.is_none() || *rounded_ok;
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            if ui.add(kit::primary(crate::i18n::t("Gửi"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                            if ui.add_enabled(can, kit::primary(crate::i18n::t("Gửi"), p).min_size(egui::vec2(0.0, 30.0))).on_disabled_hover_text(crate::i18n::t("Xác nhận số có thể đã bị làm tròn trước")).clicked() {
                                 if let Ok(v) = &parsed {
                                     run = Some((crate::i18n::tf(format!("Lưu document {id}")), "PUT".into(), path.clone(), Some(v.to_string())));
                                     close = true;
@@ -7311,7 +7702,7 @@ impl EsView {
                             }
                         });
                     } else {
-                        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(fit_height(420.0, screen_h, 220.0)).show(ui, |ui| {
                             ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace).desired_rows(18).desired_width(f32::INFINITY).code_editor());
                         });
                         ui.add_space(4.0);
@@ -7323,6 +7714,7 @@ impl EsView {
                         ui.horizontal(|ui| {
                             if ui.add_enabled(parsed.is_ok(), kit::primary(crate::i18n::t("Lưu…"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                                 *confirm = true;
+                                *rounded_ok = false;
                             }
                             if kit::btn(ui, p, "", crate::i18n::t("Định dạng")).clicked() {
                                 if let Ok(v) = &parsed {
@@ -7343,7 +7735,7 @@ impl EsView {
                     ui.add_space(6.0);
                     egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(fit_height(240.0, screen_h, 240.0)).show(ui, |ui| {
                             for c in reqs.iter() {
                                 let col = if console_danger(c) { health_color(p, "red") } else { p.fg2 };
                                 ui.label(RichText::new(format!("{} {}", c.method, c.path)).monospace().color(col));
@@ -7426,6 +7818,10 @@ impl EsView {
         if close || next.is_some() {
             (self.modal_err, self.modal_base, self.modal_ask) = (None, None, false);
         }
+        if close && !self.refused.is_empty() {
+            // The refused dialog that waited opens at once, not at the next mouse move.
+            ctx.request_repaint();
+        }
         if let Some(n) = next {
             self.modal = Some(n);
         } else if !close {
@@ -7435,7 +7831,7 @@ impl EsView {
             if let Modal::DocEdit { confirm, .. } = &mut m {
                 *confirm = false;
             }
-            self.op_back = Some((self.op_group, m));
+            self.op_back.push((self.op_group, m));
         }
     }
 }
@@ -8038,7 +8434,7 @@ mod tests {
     #[test]
     fn saved_searches_round_trip() {
         let mut list = vec![];
-        let s = |name: &str, q: &str| SavedSearch { name: name.into(), index: "logs-*".into(), query: q.into(), since: "now-1h".into(), cols: vec!["message".into()], qb: vec![], qb_any: false };
+        let s = |name: &str, q: &str| SavedSearch { name: name.into(), index: "logs-*".into(), query: q.into(), since: "now-1h".into(), span: None, cols: vec!["message".into()], qb: vec![], qb_any: false };
         saved_upsert(&mut list, s(" Errors ", "level:error"));
         saved_upsert(&mut list, s("Slow", "took:>1000"));
         // The same name (case and spaces aside) replaces in place.
@@ -8048,7 +8444,7 @@ mod tests {
         assert_eq!(list[0].query, "level:(error OR fatal)");
         assert_eq!(saved_parse(&saved_json(&list)), list);
         // Entries without a name are dropped, missing keys are empty.
-        assert_eq!(saved_parse(&json!([{ "name": "" }, { "name": "a" }])), vec![SavedSearch { name: "a".into(), index: String::new(), query: String::new(), since: String::new(), cols: vec![], qb: vec![], qb_any: false }]);
+        assert_eq!(saved_parse(&json!([{ "name": "" }, { "name": "a" }])), vec![SavedSearch { name: "a".into(), index: String::new(), query: String::new(), since: String::new(), span: None, cols: vec![], qb: vec![], qb_any: false }]);
         assert!(saved_parse(&Value::Null).is_empty());
         assert_eq!(range_index("now-1h"), 2);
         assert_eq!(range_index(""), 0);
@@ -8083,11 +8479,11 @@ mod tests {
         let rows = vec![row("status", QbOp::OneOf, "a,b", ""), QbRow::default(), row("price", QbOp::Between, "1", "9")];
         let kept = qb_kept(&rows);
         assert_eq!(kept.len(), 2);
-        let s = SavedSearch { name: "with builder".into(), index: "shop".into(), query: String::new(), since: String::new(), cols: vec![], qb: kept.clone(), qb_any: true };
+        let s = SavedSearch { name: "with builder".into(), index: "shop".into(), query: String::new(), since: String::new(), span: None, cols: vec![], qb: kept.clone(), qb_any: true };
         let back = saved_parse(&saved_json(std::slice::from_ref(&s)));
         assert_eq!(back, vec![s]);
         // Searches saved without builder rows stay as they were in the file.
-        let plain = SavedSearch { name: "p".into(), index: String::new(), query: "x".into(), since: String::new(), cols: vec![], qb: vec![], qb_any: false };
+        let plain = SavedSearch { name: "p".into(), index: String::new(), query: "x".into(), since: String::new(), span: None, cols: vec![], qb: vec![], qb_any: false };
         assert!(saved_json(&[plain])[0].get("qb").is_none());
         // Rows with an unknown operator or no field are dropped.
         assert_eq!(qb_rows_parse(&json!([{ "field": "a", "op": "zzz" }, { "field": "", "op": "is" }, { "field": "b", "op": "exists" }])), vec![row("b", QbOp::Exists, "", "")]);
@@ -8557,6 +8953,115 @@ mod tests {
         assert_eq!(own_size(r#"{"term": {"size": 42}}"#), None);
         assert_eq!(own_size("size:5"), None);
         assert_eq!(own_size("{ \"size\": "), None);
+    }
+
+    #[test]
+    fn delete_needs_one_real_index() {
+        let list = json!([{ "index": "logs-1" }, { "index": "logs-2" }, { "index": "" }]);
+        assert_eq!(index_named(Some(&list), " logs-1 ").as_deref(), Some("logs-1"));
+        // An alias, a pattern, a list, everything, nothing.
+        for n in ["logs", "logs-*", "logs-1,logs-2", "_all", ""] {
+            assert_eq!(index_named(Some(&list), n), None, "{n}");
+        }
+        assert_eq!(index_named(None, "logs-1"), None);
+    }
+
+    #[test]
+    fn zoom_to_the_last_bar_is_open() {
+        let b = [(100, 1), (200, 0), (300, 5)];
+        assert_eq!(zoom_span(&b, 0, 1, None), Some((100, 300)));
+        assert_eq!(zoom_span(&b, 2, 1, None), Some((200, OPEN)));
+        // Within a span: its own ends stay.
+        assert_eq!(zoom_span(&b, 0, 2, Some((150, 380))), Some((150, 380)));
+        assert_eq!(zoom_span(&b, 1, 1, Some((150, 380))), Some((200, 300)));
+        assert_eq!(zoom_span(&b[..1], 0, 0, None), None);
+        let mut q = json!({});
+        add_span(&mut q, "ts", (200, OPEN));
+        assert_eq!(q["query"]["bool"]["filter"][0]["range"]["ts"], json!({ "gte": 200, "format": "epoch_millis" }));
+        assert!(span_text((200, OPEN)).starts_with('≥'));
+    }
+
+    #[test]
+    fn own_size_stays_in_the_window() {
+        let size = |q: &str, from: u64| search_body(q, None, None, None, from, 50).unwrap()["size"].as_u64();
+        assert_eq!(size(r#"{"size": 30}"#, 9_990), Some(10));
+        assert_eq!(size(r#"{"size": 30}"#, 60), Some(30));
+        assert_eq!(size(r#"{"size": 0}"#, 0), Some(0));
+        assert_eq!(size(r#"{"query": {"match_all": {}}}"#, 0), Some(50));
+    }
+
+    #[test]
+    fn missing_endpoints_are_not_failures() {
+        assert!(not_there("HTTP 400 invalid_index_name_exception: x"));
+        assert!(not_there("HTTP 405: Incorrect HTTP method"));
+        assert!(!not_there("HTTP 403 security_exception: no"));
+        assert!(!not_there("error sending request"));
+    }
+
+    #[test]
+    fn numbers_that_do_not_round_trip() {
+        let at = |t: &str| unsure_number(t, &parse_doc(t).unwrap());
+        assert_eq!(at(r#"{"a": 1, "b": -2.50, "c": 1e3, "d": 18446744073709551615, "e": 0.0, "f": "1234567890123456789012"}"#), None);
+        assert_eq!(at(r#"{"a": 1, "big": 18446744073709551616}"#).as_deref(), Some("big"));
+        assert_eq!(at(r#"{"x": {"pi": 3.14159265358979323846}}"#).as_deref(), Some("pi"));
+        // Rounded when it was read: only the value is left to look at.
+        assert_eq!(unsure_number("{}", &json!({ "o": { "ids": [1, 1.2345678901234568e22] } })).as_deref(), Some("o.ids.1"));
+        assert_eq!(decimal("-0.0150e2"), decimal("1.5"));
+        assert_ne!(decimal("10"), decimal("1"));
+    }
+
+    #[test]
+    fn secrets_are_not_written() {
+        for b in [r#"{"password": "x"}"#, r#"{"a": {"client_secret" : 1}}"#, r#"{"apiKey":"k"}"#, r#"{"refresh_token":"k""#] {
+            assert!(has_secret_key(b), "{b}");
+        }
+        for b in [r#"{"tokenizer": "icu", "max_token_length": 5}"#, r#"{"q": "password: x"}"#, "::", ""] {
+            assert!(!has_secret_key(b), "{b}");
+        }
+        assert!(secret_request("/_security/user/an?pretty", "{}"));
+        assert!(!secret_request("/logs/_search", r#"{"size": 1}"#));
+        let h = |path: &str, body: &str| HistItem { method: "PUT".into(), path: path.into(), body: body.into(), at: 1 };
+        let v = hist_json(&[h("/_security/user/an", "{\"x\":1}"), h("/a", "{\"x\":1}")]);
+        assert_eq!((v[0]["body"].as_str(), v[1]["body"].as_str()), (Some(""), Some("{\"x\":1}")));
+        let text = "GET /a/_search\n{ \"size\": 1 }\n\nPUT /_security/user/an\n{\n  \"password\": \"hunter2\"\n}\n\n# \"password\": \"old\"\nGET /b\n";
+        let clean = console_redact(text);
+        assert!(!clean.contains("hunter2") && !clean.contains("old"), "{clean}");
+        assert!(clean.starts_with("GET /a/_search\n{ \"size\": 1 }\n\nPUT /_security/user/an\n#") && clean.ends_with("GET /b\n"), "{clean}");
+        assert_eq!(console_redact(&clean), clean);
+        assert_eq!(console_redact("GET /a\n\n"), "GET /a\n\n");
+        assert_eq!(console_redact("{\n\"password\": \"x\"\n}\nGET /a"), "{\n}\nGET /a");
+    }
+
+    #[test]
+    fn saved_search_keeps_its_span() {
+        let s = |span| SavedSearch { name: "n".into(), index: String::new(), query: String::new(), since: String::new(), span, cols: vec![], qb: vec![], qb_any: false };
+        let list = vec![s(None), s(Some((5, 9))), s(Some((5, OPEN)))];
+        assert_eq!(saved_parse(&saved_json(&list)), list);
+        assert!(saved_json(&list)[0].get("span").is_none());
+    }
+
+    #[test]
+    fn fields_keep_their_order() {
+        let v: Value = serde_json::from_str(r#"{"_id": 1, "b": 2, "a": 3}"#).unwrap();
+        assert_eq!(without(&v, "_id"), json!({ "b": 2, "a": 3 }));
+        assert_eq!(without(&json!(3), "x"), json!(3));
+    }
+
+    #[test]
+    fn columns_move_and_dialogs_fit() {
+        let mut c: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        move_col(&mut c, "a", 1);
+        assert_eq!(c, ["b", "a", "c"]);
+        move_col(&mut c, "b", -1);
+        move_col(&mut c, "c", 1);
+        move_col(&mut c, "none", 1);
+        assert_eq!(c, ["b", "a", "c"]);
+        assert_eq!(fit_height(480.0, 900.0, 190.0), 480.0);
+        assert_eq!(fit_height(480.0, 600.0, 190.0), 410.0);
+        assert_eq!(fit_height(480.0, 200.0, 190.0), 96.0);
+        assert_eq!(dur_text(59_970.0), "1m 00s");
+        assert_eq!(local_text("2024-05-06"), "2024-05-06");
+        assert_eq!(local_text("2024-05-06T07:08:09.123Z"), time_cell(&json!("2024-05-06T07:08:09.123Z"))[..16]);
     }
 
     #[test]
