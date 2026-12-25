@@ -555,7 +555,7 @@ impl Lock {
             // "close DevSuite" button must never fall off the bottom.
             // The help shown without Windows Hello makes the content taller: it starts higher, so a
             // small window holds all of it.
-            let content = if avail == Some(false) { 430.0 } else { 340.0 } + if self.err.is_some() { 60.0 } else { 0.0 };
+            let content = if avail == Some(false) { 394.0 } else { 340.0 } + if self.err.is_some() { 60.0 } else { 0.0 };
             let top = ((ui.available_height() - content) * 0.45).max(32.0);
             egui::ScrollArea::vertical().id_salt("lock-screen").auto_shrink([false, false]).show(ui, |ui| {
                 ui.vertical_centered(|ui| {
@@ -609,17 +609,19 @@ impl Lock {
                             ui.add(egui::Label::new(RichText::new(t("Windows Hello không dùng được lúc này (chưa thiết lập, bị chính sách tắt, hoặc đang dùng Remote Desktop). DevSuite vẫn khoá: hãy mở khoá ngay trên máy này khi Windows Hello dùng được, hoặc đóng DevSuite.")).size(12.5).color(p.fg2)).wrap());
                         });
                         ui.add_space(8.0);
-                        let r = kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows"));
-                        on_other |= r.has_focus();
-                        if r.clicked() {
-                            let _ = std::process::Command::new("explorer.exe").arg("ms-settings:signinoptions").spawn();
-                        }
-                        ui.add_space(6.0);
-                        let r = kit::btn(ui, p, "", t("Đóng DevSuite"));
-                        on_other |= r.has_focus();
-                        if r.clicked() {
-                            quit = true;
-                        }
+                        // Side by side: stacked, their two widths looked accidental.
+                        kit::centered_row(ui, |ui| {
+                            let r = kit::btn(ui, p, "settings", t("Mở cài đặt đăng nhập của Windows"));
+                            on_other |= r.has_focus();
+                            if r.clicked() {
+                                let _ = std::process::Command::new("explorer.exe").arg("ms-settings:signinoptions").spawn();
+                            }
+                            let r = kit::btn(ui, p, "", t("Đóng DevSuite"));
+                            on_other |= r.has_focus();
+                            if r.clicked() {
+                                quit = true;
+                            }
+                        });
                     }
                     // Not while Enter does nothing (the prompt is up) or would only fail.
                     if !busy && avail != Some(false) {
@@ -641,9 +643,15 @@ impl Lock {
     }
 }
 
-/// A red-tinted box for an error, readable on light and dark themes.
+/// A red-tinted box for an error, readable on light and dark themes: as wide as its text up to
+/// `max`, or the full width when `max` is infinite.
 fn error_line(ui: &mut egui::Ui, p: &Palette, text: &str, max: f32) {
-    let w = ui.available_width().min(max);
+    let mut w = ui.available_width().min(max);
+    if max.is_finite() {
+        // A short text at the left of a wide box looked off on the centred lock screen.
+        let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(12.5), p.fg).size().x);
+        w = w.min(24.0 + 16.0 + ui.spacing().item_spacing.x + tw.ceil() + 2.0);
+    }
     egui::Frame::new()
         .fill(kit::mix(p.bg, kit::RED, if p.dark { 0.16 } else { 0.08 }))
         .stroke(egui::Stroke::new(1.0, kit::mix(p.border, kit::RED, 0.45)))
@@ -997,7 +1005,7 @@ fn label(name: &str) -> &'static str {
         "native-linux-snippets.json" => t("Lệnh Linux đã lưu"),
         "native-toolbox.json" => t("Tiện ích"),
         "native-tb-notes.json" => t("Ghi chú"),
-        "native-tb-snippets.json" => "Snippets",
+        "native-tb-snippets.json" => t("Đoạn mã"),
         "native-tb-color.json" => t("Màu sắc"),
         "native-tb-time.json" => t("Thời gian & Tạo mã"),
         "native-tb-encode.json" => t("Mã hoá & Hash"),
@@ -1475,11 +1483,15 @@ fn add_missing(name: &str, ours: &mut Value, theirs: &Value, only: Option<&[Stri
     Some(list[old..].iter().filter_map(|c| c["id"].as_str().map(String::from)).collect())
 }
 
-/// Takes the entries `gone` out of `ours`. Returns the ids that were there; None as above.
-fn drop_ids(name: &str, ours: &mut Value, gone: &[String]) -> Option<Vec<String>> {
+/// Takes the entries `gone` out of `ours`. Returns the ids taken out; None as above. A merged
+/// entry goes only while it still holds the value it was added with (`values`, by id): one changed
+/// since is the user's own, and dropping a connection now marked "prod" would switch off its write
+/// guard. Records made before values were kept have none: there a "prod" mark always stays.
+fn drop_ids(name: &str, ours: &mut Value, gone: &[String], values: &Value) -> Option<Vec<String>> {
     if MERGED.contains(&name) {
         let o = ours.as_object_mut()?;
-        return Some(gone.iter().filter(|k| o.remove(k.as_str()).is_some()).cloned().collect());
+        let untouched = |k: &str, now: &Value| values.get(k).map_or(now != "prod", |v| v == now);
+        return Some(gone.iter().filter(|k| o.get(k.as_str()).is_some_and(|now| untouched(k, now)) && o.remove(k.as_str()).is_some()).cloned().collect());
     }
     let mut out = vec![];
     list_of(name, ours)?.retain(|c| match c["id"].as_str() {
@@ -1538,6 +1550,50 @@ fn diff_note(ours: &Value, theirs: &Value) -> String {
         }
     }
     out.join(", ")
+}
+
+/// A `diff_note` in words: the fields people know by their name in the app, the others counted.
+/// A note that is no list of fields ("not on this computer yet", "1 → 0") stays as it is.
+fn plain_note(note: &str) -> String {
+    let mut known: Vec<String> = vec![];
+    let mut others = 0;
+    for part in note.split(", ") {
+        let (key, count) = part.split_once(' ').unwrap_or((part, ""));
+        let field = key.starts_with(|c: char| c.is_ascii_alphabetic()) && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !field || !(count.is_empty() || count.contains(" → ") && count.starts_with(|c: char| c.is_ascii_digit())) {
+            return note.to_string();
+        }
+        let name = match key {
+            "preset" => t("Giao diện"),
+            "lang" => t("Ngôn ngữ"),
+            "sidebar" | "order" | "hidden" => t("Thanh bên"),
+            "accent" => t("Màu nhấn"),
+            "density" => t("Mật độ"),
+            "font" | "ui_scale" => t("Cỡ chữ"),
+            "notes" => t("Ghi chú"),
+            "tasks" => t("Việc cần làm"),
+            "trash" => t("Thùng rác"),
+            "snippets" => t("Đoạn mã"),
+            "recent" => t("Gần đây"),
+            "history" => t("Lịch sử"),
+            "pinned" => t("Đã ghim"),
+            "palettes" => t("Bảng màu"),
+            "macros" => t("Gõ tắt"),
+            "templates" => t("Mẫu"),
+            _ => {
+                others += 1;
+                continue;
+            }
+        };
+        let text = if count.is_empty() { name.to_string() } else { format!("{name} {count}") };
+        if !known.contains(&text) {
+            known.push(text);
+        }
+    }
+    if others > 0 {
+        known.push(tf(format!("{} cài đặt khác", others)));
+    }
+    known.join(", ")
 }
 
 /// Each part of a backup: None when this PC already has it as it is there, or why it cannot be
@@ -1633,7 +1689,8 @@ fn merge_item(path: &Path, file: &str, name: &str, target: &Path) -> Result<Opti
 }
 
 /// Takes back what a restore did to one file. Merged files only lose what it added (and get back
-/// what an undo took out): hosts and connections made since stay.
+/// what an undo took out): hosts and connections made since stay, and so do environment marks and
+/// saved searches changed since.
 fn undo_item(src: &Path, rec: &Record, name: &str, target: &Path) -> Result<Option<Write>, String> {
     let write = |bytes, added, removed, note| Ok(Some(Write { to: target.to_path_buf(), bytes, name: name.to_string(), added, removed, note }));
     if FILES.contains(&name) {
@@ -1650,13 +1707,18 @@ fn undo_item(src: &Path, rec: &Record, name: &str, target: &Path) -> Result<Opti
         if v.is_some() && v == ours {
             return Ok(None);
         }
-        let note = ours.zip(v).map(|(o, v)| diff_note(&o, &v)).unwrap_or_default();
+        // Without both sides to compare the row would say nothing at all.
+        let note = match ours.zip(v) {
+            Some((o, v)) => diff_note(&o, &v),
+            None if target.is_file() => t("file hiện tại không đọc được").to_string(),
+            None => t("máy này chưa có").to_string(),
+        };
         return write(Some(old), vec![], vec![], note);
     }
     let mut ours = read_current(target)?.unwrap_or_else(|| empty_of(name, &Value::Null));
     let mut before = ours.clone();
     let list = |m: &Value| ids(&m[name]);
-    let removed = drop_ids(name, &mut ours, &list(&rec.added)).ok_or_else(|| cannot_merge(target))?;
+    let removed = drop_ids(name, &mut ours, &list(&rec.added), &rec.values[name]).ok_or_else(|| cannot_merge(target))?;
     let back = list(&rec.removed);
     let mut notes = vec![];
     if !removed.is_empty() {
@@ -1697,6 +1759,8 @@ struct Record {
     /// File name → entry ids.
     added: Value,
     removed: Value,
+    /// File name → entry id → the value it was added with, for the files of `MERGED`.
+    values: Value,
 }
 
 impl Record {
@@ -1708,7 +1772,7 @@ impl Record {
 fn read_record(dir: &Path) -> Option<Record> {
     let v: Value = serde_json::from_slice(&std::fs::read(dir.join(RECORD)).ok()?).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    Some(Record { undo: v["undo"].as_bool().unwrap_or(false), at: s("at"), from: s("from"), replaced: ids(&v["replaced"]), created: ids(&v["created"]), added: v["added"].clone(), removed: v["removed"].clone() })
+    Some(Record { undo: v["undo"].as_bool().unwrap_or(false), at: s("at"), from: s("from"), replaced: ids(&v["replaced"]), created: ids(&v["created"]), added: v["added"].clone(), removed: v["removed"].clone(), values: v["values"].clone() })
 }
 
 /// The last restore of this PC, when it can still be undone: its `before-restore` folder shown as
@@ -1736,6 +1800,12 @@ fn put_back(done: &[Write], keep: &Path, had: &[String]) -> bool {
     ok
 }
 
+/// The entries a write adds to a merged file, with their values.
+fn added_values(w: &Write) -> Value {
+    let all: Value = w.bytes.as_deref().and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default();
+    Value::Object(w.added.iter().filter_map(|k| Some((k.clone(), all.get(k)?.clone()))).collect())
+}
+
 /// Writes a plan: every file it changes is copied into a new folder of `keep_root` first, with a
 /// record of the restore, then each new file goes in through a temporary file and a rename.
 /// Returns that folder (None: nothing to write).
@@ -1748,7 +1818,8 @@ fn apply(plan: &Plan, keep_root: &Path, from: &str, undo: bool) -> Result<Option
     let had: Vec<String> = olds.iter().map(|w| w.name.clone()).collect();
     let created: Vec<&str> = news.iter().map(|w| w.name.as_str()).collect();
     let by_file = |f: fn(&Write) -> &Vec<String>| Value::Object(plan.writes.iter().filter(|w| !f(w).is_empty()).map(|w| (w.name.clone(), json!(f(w)))).collect());
-    let rec = json!({ "version": 1, "undo": undo, "at": now.format("%Y-%m-%d %H:%M").to_string(), "from": from, "replaced": had, "created": created, "added": by_file(|w| &w.added), "removed": by_file(|w| &w.removed) });
+    let values: serde_json::Map<String, Value> = plan.writes.iter().filter(|w| MERGED.contains(&w.name.as_str()) && !w.added.is_empty()).map(|w| (w.name.clone(), added_values(w))).collect();
+    let rec = json!({ "version": 1, "values": values, "undo": undo, "at": now.format("%Y-%m-%d %H:%M").to_string(), "from": from, "replaced": had, "created": created, "added": by_file(|w| &w.added), "removed": by_file(|w| &w.removed) });
     let fail = |e: std::io::Error| tf(format!("Không giữ được bản sao của cài đặt hiện tại ({}), nên chưa khôi phục gì.", why(&e)));
     let keep = new_dir(keep_root, &now.format("%Y-%m-%d_%H%M%S").to_string()).map_err(fail)?;
     let copied = olds
@@ -1860,7 +1931,13 @@ fn check(dir: &Path, data: &Path, strata: &Path) -> (Result<String, String>, Vec
         })
         .collect();
     let n = changes.iter().filter(|c| !c.bad).count();
-    let mut text = if n == 0 { t("Không có gì khác với cài đặt đã lưu trên máy này.").to_string() } else { tf(format!("{} mục khác với máy này, {} mục đã giống. Bỏ chọn mục không muốn đổi.", n, same)) };
+    let mut text = if n == 0 {
+        t("Không có gì khác với cài đặt đã lưu trên máy này.").to_string()
+    } else if same == 0 {
+        tf(format!("{} mục khác với máy này. Bỏ chọn mục không muốn đổi.", n))
+    } else {
+        tf(format!("{} mục khác với máy này, {} mục đã giống. Bỏ chọn mục không muốn đổi.", n, same))
+    };
     if n < changes.len() {
         text = format!("{text} {}", t("Mục không đọc được sẽ bị bỏ qua."));
     }
@@ -1951,6 +2028,8 @@ pub struct BackupPanel {
     last: Option<(Backup, bool)>,
     finding: Option<Receiver<Option<(Backup, bool)>>>,
     job: Option<(Job, Receiver<Result<String, String>>)>,
+    /// Only this computer's backups are listed (offered once other computers have some too).
+    mine_only: bool,
     /// The test switch opened its dialog.
     demo_asked: bool,
 }
@@ -2119,7 +2198,7 @@ impl BackupPanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, root: &Path) -> bool {
         let ctx = ui.ctx().clone();
         if self.root != root {
-            *self = Self { confirm: self.confirm.take(), checking: self.checking.take(), comparing: self.comparing.take(), changes: std::mem::take(&mut self.changes), job: self.job.take(), ..Self::default() };
+            *self = Self { confirm: self.confirm.take(), checking: self.checking.take(), comparing: self.comparing.take(), changes: std::mem::take(&mut self.changes), job: self.job.take(), mine_only: self.mine_only, ..Self::default() };
             self.root = root.to_path_buf();
             self.refresh(&ctx);
         } else if self.listed.is_none_or(|t| t.elapsed() > STALE) {
@@ -2147,6 +2226,7 @@ impl BackupPanel {
         });
         let here = machine();
         let today = chrono::Local::now().date_naive();
+        ui.add_space(2.0);
         if !self.list.is_empty() {
             // On its own line: beside the buttons its time was cut off. This computer's own: the
             // newest of another one says nothing about whether this one is safe.
@@ -2157,14 +2237,15 @@ impl BackupPanel {
             ui.label(RichText::new(text).size(12.0).color(p.fg2));
         }
         if let Some((b, undone)) = self.last.clone() {
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 let go = ui.add_enabled(self.job.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, "history", if undone { t("Khôi phục lại…") } else { t("Hoàn tác khôi phục…") }));
-                let full = restored_text(&b, undone, today);
-                let shown = kit::elide(ui, &full, ui.available_width(), 11.5);
-                let r = ui.label(RichText::new(&shown).size(11.5).color(p.fg3));
-                if shown != full {
-                    r.on_hover_text(full);
-                }
+                // Only when: the backup's date and computer never fitted beside the button, and
+                // the dialog says them.
+                let at = nice_at(&b.at, today);
+                let short = if undone { tf(format!("Đã hoàn tác: {at}")) } else { tf(format!("Đã khôi phục: {at}")) };
+                let shown = kit::elide(ui, &short, ui.available_width(), 11.5);
+                ui.label(RichText::new(shown).size(11.5).color(p.fg3)).on_hover_text(restored_text(&b, undone, today));
                 if go.clicked() {
                     self.ask(&ctx, Confirm::Restore(b, None));
                     ui.close();
@@ -2178,10 +2259,18 @@ impl BackupPanel {
             ui.label(RichText::new(t("Chưa có bản sao lưu nào.")).size(12.0).color(p.fg3));
         } else {
             let mut pick = None;
+            let mine = self.list.iter().filter(|b| b.machine == here).count();
+            // Nothing to choose between with the backups of one computer.
+            let several = mine > 0 && mine < self.list.len();
+            if several {
+                kit::seg(ui, p, &mut self.mine_only, &[(false, t("Mọi máy")), (true, t("Chỉ máy này"))]);
+                ui.add_space(2.0);
+            }
+            let mine_only = several && self.mine_only;
             // The minimum too: Settings scrolls itself, and this far down it has no height left to
             // offer, so the list shrank to a row and a half.
             egui::ScrollArea::vertical().id_salt("backup-list").min_scrolled_height(LIST_H).max_height(LIST_H).show(ui, |ui| {
-                for b in &self.list {
+                for b in self.list.iter().filter(|b| !mine_only || b.machine == here) {
                     if let Some(c) = backup_row(ui, p, b, b.machine == here) {
                         pick = Some(c);
                     }
@@ -2218,8 +2307,12 @@ impl BackupPanel {
             Confirm::Restore(b, _) => (b, t("Khôi phục bản sao lưu?"), t("DevSuite sẽ đóng rồi mở lại với cài đặt của bản này. Cài đặt hiện tại được giữ trong thư mục before-restore. Máy Linux và kết nối DB chỉ được thêm nếu máy này chưa có, không kèm mật khẩu."), false),
             Confirm::Delete(b) => (b, t("Xoá bản sao lưu?"), t("Thư mục của bản này bị xoá khỏi OneDrive. OneDrive còn giữ nó trong Thùng rác một thời gian."), true),
         };
-        // Something left to restore (nothing listed: all the same, or a delete).
-        let some = self.changes.is_empty() || self.changes.iter().any(|c| c.on);
+        // Why there is nothing to restore: DevSuite would only close and open again as it was.
+        let nothing = match &c {
+            Confirm::Restore(_, Some(Ok(_))) => nothing_to_do(&self.changes),
+            _ => None,
+        };
+        let some = nothing.is_none();
         let ok = can_confirm(&c, self.job.is_some()) && some;
         let mut act = 0u8;
         let r = egui::Modal::new(egui::Id::NULL.with("backup-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
@@ -2230,7 +2323,7 @@ impl BackupPanel {
             let today = chrono::Local::now().date_naive();
             let what = match undone {
                 Some(u) => restored_text(b, u, today),
-                None => format!("{} · {}", nice_at(&b.at, today), details(b)),
+                None => format!("{} · {}", nice_at(&b.at, today), details(b, b.machine == machine())),
             };
             ui.add(egui::Label::new(RichText::new(what).color(p.fg2)).wrap());
             ui.add_space(6.0);
@@ -2253,8 +2346,9 @@ impl BackupPanel {
                     ui.add(egui::Label::new(RichText::new(s).size(12.5).color(p.fg2)).wrap());
                     if !self.changes.is_empty() {
                         ui.add_space(4.0);
+                        all_row(ui, p, &mut self.changes);
                         // What is left of a short window beside the texts and buttons.
-                        let h = (ui.ctx().content_rect().height() - 350.0).clamp(84.0, 224.0);
+                        let h = (ui.ctx().content_rect().height() - 384.0).clamp(84.0, 392.0);
                         egui::ScrollArea::vertical().id_salt("backup-changes").min_scrolled_height(h).max_height(h).show(ui, |ui| {
                             for c in &mut self.changes {
                                 change_row(ui, p, c);
@@ -2277,8 +2371,8 @@ impl BackupPanel {
                     .inner;
                 if self.job.as_ref().is_some_and(|j| j.0 == Job::Make) {
                     go = go.on_disabled_hover_text(t("Đang sao lưu…"));
-                } else if !some {
-                    go = go.on_disabled_hover_text(t("Chọn ít nhất một mục để khôi phục"));
+                } else if let Some(why) = nothing {
+                    go = go.on_disabled_hover_text(why);
                 }
                 if ok && go.clicked() {
                     act = 1;
@@ -2327,6 +2421,18 @@ fn can_confirm(c: &Confirm, busy: bool) -> bool {
     !busy && !matches!(c, Confirm::Restore(_, None | Some(Err(_))))
 }
 
+/// Why a checked restore would change nothing: all the same (or only unreadable parts differ), or
+/// every part left out.
+fn nothing_to_do(changes: &[Change]) -> Option<&'static str> {
+    if changes.iter().any(|c| c.on) {
+        None
+    } else if changes.iter().any(|c| !c.bad) {
+        Some(t("Chọn ít nhất một mục để khôi phục"))
+    } else {
+        Some(t("Không có gì khác với cài đặt đã lưu trên máy này."))
+    }
+}
+
 /// A backup's "%Y-%m-%d %H:%M" for reading: "Hôm nay 09:30", "Hôm qua 09:30", else as it is (also
 /// what does not parse: the manifest is a file anyone can edit).
 fn nice_at(at: &str, today: chrono::NaiveDate) -> String {
@@ -2348,29 +2454,58 @@ fn restored_text(b: &Backup, undone: bool, today: chrono::NaiveDate) -> String {
     }
 }
 
+/// Ticks or clears every part that can be restored, over a line: taking one part out of twenty
+/// would else need nineteen clicks.
+fn all_row(ui: &mut egui::Ui, p: &Palette, changes: &mut [Change]) {
+    let can = changes.iter().filter(|c| !c.bad).count();
+    if can < 2 {
+        return;
+    }
+    let on = changes.iter().filter(|c| c.on).count();
+    let mut all = on == can;
+    let text = RichText::new(format!("{} ({on}/{can})", t("Chọn tất cả"))).size(12.5).color(p.fg2);
+    if ui.add(egui::Checkbox::new(&mut all, text).indeterminate(on > 0 && on < can)).changed() {
+        // A half-full one ticks the rest first.
+        set_all(changes, on < can);
+    }
+    let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(line, 0.0, p.border);
+}
+
+fn set_all(changes: &mut [Change], on: bool) {
+    changes.iter_mut().filter(|c| !c.bad).for_each(|c| c.on = on);
+}
+
 /// One part of the comparison: tick, name, what differs.
 fn change_row(ui: &mut egui::Ui, p: &Palette, c: &mut Change) {
-    ui.horizontal(|ui| {
+    // Both cells as high as the row: a note centred in a lower one sat above its name.
+    let h = ui.spacing().interact_size.y.max(26.0);
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         // Names in a column of their own, so the notes line up.
-        ui.allocate_ui_with_layout(egui::vec2(196.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_min_width(196.0);
-            ui.add_enabled(!c.bad, egui::Checkbox::new(&mut c.on, RichText::new(label(c.name)).size(12.5)));
-        });
+        let left = ui.cursor().left();
+        ui.add_enabled(!c.bad, egui::Checkbox::new(&mut c.on, RichText::new(label(c.name)).size(12.5)));
+        ui.add_space((left + 196.0 - ui.cursor().left()).max(0.0));
+        // The reason names the file and is a sentence long: in the tooltip.
+        let note = if c.bad { t("không đọc được").to_string() } else { plain_note(&c.note) };
         // Clear of the scroll bar.
-        let shown = kit::elide(ui, &c.note, ui.available_width() - 12.0, 11.5);
-        let r = ui.label(RichText::new(&shown).size(11.5).color(if c.bad { kit::RED } else { p.fg3 }));
+        let shown = kit::elide(ui, &note, ui.available_width() - 12.0, 11.5);
+        let r = ui.label(RichText::new(&shown).size(11.5).color(if c.bad { kit::bad_text(p) } else { p.fg3 }));
         if shown != c.note {
             r.on_hover_text(&c.note);
         }
     });
 }
 
-/// "PC-01 · 7 file · 12.3 KB".
-fn details(b: &Backup) -> String {
-    if b.files == 0 {
-        return format!("{} · {}", b.machine, t("không đọc được"));
+/// "PC-01 (máy này) · 7 file · 12.3 KB".
+fn details(b: &Backup, here: bool) -> String {
+    let mut info = b.machine.clone();
+    if here {
+        info = tf(format!("{info} (máy này)"));
     }
-    format!("{} · {}", b.machine, tf(format!("{} file · {}", b.files, fmt_size(b.bytes))))
+    if b.files == 0 {
+        return format!("{info} · {}", t("không đọc được"));
+    }
+    format!("{info} · {}", tf(format!("{} file · {}", b.files, fmt_size(b.bytes))))
 }
 
 /// One backup: date over computer, files and size; restore and delete on the right. A restore
@@ -2385,15 +2520,12 @@ fn backup_row(ui: &mut egui::Ui, p: &Palette, b: &Backup, here: bool) -> Option<
     let room = w - 88.0;
     let when = kit::elide(ui, &nice_at(&b.at, chrono::Local::now().date_naive()), room, 13.0);
     ui.painter().text(egui::pos2(x, rect.top() + 13.0), egui::Align2::LEFT_CENTER, when, egui::FontId::proportional(13.0), p.fg);
-    let mut info = details(b);
-    if here {
-        info = tf(format!("{info} (máy này)"));
-    }
+    let info = details(b, here);
     let shown = kit::elide(ui, &info, room, 11.5);
     if shown != info {
         row.on_hover_text(&info);
     }
-    ui.painter().text(egui::pos2(x, rect.top() + 29.0), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), if here { p.fg2 } else { p.fg3 });
+    ui.painter().text(egui::pos2(x, rect.top() + 29.0), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), if b.files == 0 { kit::bad_text(p) } else if here { p.fg2 } else { p.fg3 });
     // Clear of the scroll bar, which is 8 px wide under the pointer.
     let del = egui::Rect::from_center_size(egui::pos2(rect.right() - 26.0, rect.center().y), egui::vec2(24.0, 24.0));
     let res = del.translate(egui::vec2(-28.0, 0.0));
@@ -2928,6 +3060,47 @@ mod tests {
     }
 
     #[test]
+    fn undoing_a_restore_keeps_marks_and_searches_changed_since() {
+        let base = base("undo-changed");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
+        let es = MERGED[1];
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(DB_ENV), r#"{"x":"dev","y":"dev","p":"prod"}"#).unwrap();
+        std::fs::write(data.join(es), r#"{"c1":[{"name":"q"}],"c2":[1]}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        let undo = |other: &Path| {
+            let (last, undone) = last_restore(other, chrono::Local::now().naive_local()).unwrap();
+            assert!(!undone);
+            restore(&last.dir, other, &other.join("strata.json")).unwrap();
+        };
+        let change = |other: &Path| {
+            std::fs::write(other.join(DB_ENV), r#"{"x":"prod","y":"dev","p":"prod"}"#).unwrap();
+            std::fs::write(other.join(es), r#"{"c1":[{"name":"q"},{"name":"mine"}],"c2":[1]}"#).unwrap();
+        };
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        restore(&dir, &other, &other.join("strata.json")).unwrap();
+        change(&other);
+        undo(&other);
+        // What was changed stays, what is as the restore added it goes.
+        assert_eq!(json_of(&other.join(DB_ENV)), json!({ "x": "prod" }));
+        assert_eq!(json_of(&other.join(es)), json!({ "c1": [{ "name": "q" }, { "name": "mine" }] }));
+
+        // A record of an older version has no values: no "prod" mark is dropped on its word.
+        let old = base.join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        restore(&dir, &old, &old.join("strata.json")).unwrap();
+        let file = last_restore(&old, chrono::Local::now().naive_local()).unwrap().0.dir.join(RECORD);
+        let mut rec = json_of(&file);
+        assert!(rec.as_object_mut().unwrap().remove("values").is_some());
+        std::fs::write(&file, pretty(&rec)).unwrap();
+        change(&old);
+        undo(&old);
+        assert_eq!(json_of(&old.join(DB_ENV)), json!({ "x": "prod", "p": "prod" }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_restore_compares_first_and_leaves_parts_out() {
         let base = base("parts");
         let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata").join("connections.json"));
@@ -3012,6 +3185,31 @@ mod tests {
         delete_in(&root, &all[0]).unwrap();
         assert!(list(&root).is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn notes_say_what_changes_in_words() {
+        assert_eq!(plain_note("preset"), t("Giao diện"));
+        assert_eq!(plain_note("recent 3 → 1"), format!("{} 3 → 1", t("Gần đây")));
+        // Two fields of one name are said once, unknown ones counted.
+        assert_eq!(plain_note("order, tool, hidden, split"), format!("{}, {}", t("Thanh bên"), tf(format!("{} cài đặt khác", 2))));
+        // No list of fields: as it is.
+        for s in ["", "1 → 0", "+2: db-01, cache-01", "máy này chưa có", "not on this computer yet", "Ổ đĩa 1, x"] {
+            assert_eq!(plain_note(s), s);
+        }
+    }
+
+    #[test]
+    fn a_restore_that_changes_nothing_is_not_offered() {
+        let c = |bad, on| Change { name: "native.json", note: String::new(), bad, on };
+        assert!(nothing_to_do(&[]).is_some());
+        assert_eq!(nothing_to_do(&[c(true, false)]), nothing_to_do(&[]));
+        assert!(nothing_to_do(&[c(false, false)]).is_some_and(|w| Some(w) != nothing_to_do(&[])));
+        assert!(nothing_to_do(&[c(false, false), c(false, true)]).is_none());
+        // "All" never ticks a part that cannot be read.
+        let mut l = [c(false, false), c(true, false)];
+        set_all(&mut l, true);
+        assert_eq!((l[0].on, l[1].on), (true, false));
     }
 
     #[test]
