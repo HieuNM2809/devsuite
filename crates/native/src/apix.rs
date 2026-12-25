@@ -2441,7 +2441,7 @@ fn is_masked_header(name: &str, key_name: &str) -> bool {
     if is_secret_header(&n) || (!key_name.is_empty() && n == key_name.trim().to_ascii_lowercase()) {
         return true;
     }
-    if n.starts_with("access-control-") || matches!(n.as_str(), "www-authenticate" | "proxy-authenticate" | "idempotency-key" | "surrogate-key" | "sec-websocket-key") {
+    if ["access-control-allow-", "access-control-expose-", "access-control-request-"].iter().any(|p| n.starts_with(p)) || matches!(n.as_str(), "www-authenticate" | "proxy-authenticate" | "idempotency-key" | "surrogate-key" | "sec-websocket-key") {
         return false;
     }
     is_secret_key(&n) || n.ends_with("-key")
@@ -2640,6 +2640,10 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
                 *slot = json!(t);
             }
         }
+    }
+    // The message typed for a WebSocket (often a sign-in with a token).
+    if let Some(m) = req["message"].as_str().map(mask_body_text) {
+        req["message"] = json!(m);
     }
     if let Some(hs) = req["headers"].as_array_mut() {
         for h in hs {
@@ -6329,6 +6333,21 @@ mod pass14_tests {
         }
         assert_eq!(r["headers"][1]["value"], "keep");
         assert_eq!(s["headers"][0][1], "Bearer realm=x");
+    }
+
+    #[test]
+    fn tabs_and_history_mask_token_headers_and_messages() {
+        let names = ["PRIVATE-TOKEN", "X-Amz-Security-Token", "X-Secret-Key", "Authorization", "X-Session-Id"];
+        let rows: Vec<Value> = names.iter().map(|n| json!({ "key": n, "value": "LEAK" })).collect();
+        let pairs: Vec<Value> = names.iter().map(|n| json!([n, "LEAK"])).collect();
+        let req = json!({ "url": "wss://h", "headers": rows, "message": "{\"type\":\"auth\",\"token\":\"LEAK\"}" });
+        let (r, s) = redact_entry(&req, Some(&json!({ "headers": pairs, "reqHeaders": pairs })));
+        assert!(!format!("{r} {s}").contains("LEAK"), "{r} {s}");
+        assert!(r["message"].as_str().unwrap().contains("auth"));
+        // Plain messages stay; a request without one does not gain the field.
+        assert_eq!(redact_entry(&json!({ "message": "hello" }), None).0["message"], "hello");
+        assert!(redact_entry(&json!({ "url": "http://h" }), None).0.get("message").is_none());
+        assert_eq!(redact_entry(&json!({ "headers": [{ "key": "X-T", "value": "a" }, { "key": "Api-Token", "value": "{{tok}}" }] }), None).0["headers"][1]["value"], "{{tok}}");
     }
 
     #[test]
