@@ -145,11 +145,18 @@ enum Tk {
     Dot,
     LineCom(String),
     BlockCom(String),
+    /// A line for the client program, verbatim on its own line: MySQL's DELIMITER, psql's \commands,
+    /// and the rows after COPY … FROM stdin.
+    Client(String),
+    /// The statement end chosen by DELIMITER (//, $$).
+    Delim(String),
 }
 
 struct STok {
     k: Tk,
     pos: usize,
+    /// No whitespace before it in the source.
+    glued: bool,
     /// The token is the first on its line.
     own_line: bool,
 }
@@ -185,7 +192,72 @@ fn is_kw(l: &str) -> bool {
     SQL_KEYWORDS.contains(&l)
 }
 
-const SQL_OPS: &[&str] = &["->>", "#>>", "::", "<>", "<=", ">=", "!=", "||", "->", "#>", "@>", "<@", ":=", "=>", "**", "&&", "<<", ">>"];
+const SQL_OPS: &[&str] = &[
+    "->>", "#>>", "<=>", "::", "<>", "<=", ">=", "!=", "||", "->", "#>", "@>", "<@", ":=", "=>", "**", "&&", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "!<", "!>",
+];
+
+/// The length of the PostgreSQL operator at `i`, by its own rule: a run of operator characters that
+/// stops at a comment and ends in + or - only when it holds one of ~!@#%^&|`? (so "=-1" is = and -1,
+/// while !~*, <-> and @? stay whole). A "?" after another operator is a driver's parameter.
+fn pg_op_len(src: &[char], i: usize) -> usize {
+    let mut j = i;
+    while j < src.len() && "+-*/<>=~!@#%^&|`?".contains(src[j]) {
+        if starts_at(src, j, "--") || starts_at(src, j, "/*") || (src[j] == '?' && j > i && src[i..j] != ['@']) {
+            break;
+        }
+        j += 1;
+    }
+    while j > i + 1 && matches!(src[j - 1], '+' | '-') && !src[i..j].iter().any(|c| "~!@#%^&|`?".contains(*c)) {
+        j -= 1;
+    }
+    j - i
+}
+
+/// Keywords that are just as often the name of a table or a column.
+const SQL_NAMES: &[&str] = &[
+    "column", "database", "first", "function", "index", "key", "last", "percent", "procedure", "range", "rank", "row", "rows", "serial", "timestamp", "transaction", "trigger", "uuid", "view",
+];
+
+/// Whether token `i`, a word, is a keyword here and may change case. A name must not: MySQL returns
+/// `select count, last` with those very labels, and its table names are case-sensitive on Linux.
+fn sql_kw(toks: &[STok], i: usize) -> bool {
+    let Tk::Word(w) = &toks[i].k else { return false };
+    let l = w.to_lowercase();
+    let prev = i.checked_sub(1).map(|k| &toks[k].k);
+    let next = toks.get(i + 1).map(|t| &t.k);
+    if matches!(prev, Some(Tk::Dot)) || matches!(next, Some(Tk::Dot)) {
+        return false;
+    }
+    let is = |k: Option<&Tk>, list: &[&str]| matches!(k, Some(Tk::Word(x)) if list.contains(&x.to_lowercase().as_str()));
+    // CURRENT ROW and … ) FILTER (WHERE …): elsewhere both are names.
+    if (l == "current" && is(next, &["row"])) || (l == "filter" && matches!((prev, next), (Some(Tk::Close), Some(Tk::Open)))) {
+        return true;
+    }
+    if !is_kw(&l) {
+        return false;
+    }
+    // Function names count only in a call; those from "left" on are also words of their own.
+    if SQL_FUNCS.iter().take_while(|f| **f != "left").any(|f| *f == l) {
+        return matches!(next, Some(Tk::Open));
+    }
+    if SQL_NAMES.contains(&l.as_str()) && !matches!(next, Some(Tk::Open)) {
+        let table = is(prev, &["from", "join", "into", "update", "table"]);
+        let label = is(prev, &["as"]) && !matches!(next, Some(Tk::Close));
+        let item = (matches!(prev, Some(Tk::Comma | Tk::Open)) || is(prev, &["select", "distinct"])) && (matches!(next, None | Some(Tk::Comma | Tk::Close | Tk::Semi)) || is(next, &["from", "as"]));
+        return !(table || label || item);
+    }
+    true
+}
+
+/// Two strings on different lines are one string in PostgreSQL, but an error on the same line.
+fn sql_string_goes_on(prev: Option<&Tk>, tk: &STok, d: Dialect) -> bool {
+    d == Dialect::Postgres && tk.own_line && matches!((prev, &tk.k), (Some(Tk::Lit(a)), Tk::Lit(b)) if a.ends_with('\'') && b.starts_with('\''))
+}
+
+/// The host part of 'user'@'host', and other "@…" written right after a name: no space may come between.
+fn sql_at_host(prev: Option<&Tk>, tk: &STok) -> bool {
+    tk.glued && matches!(&tk.k, Tk::Param(s) if s.starts_with('@')) && matches!(prev, Some(Tk::Lit(_))) || tk.glued && matches!(&tk.k, Tk::Param(s) if s.starts_with('@')) && matches!(prev, Some(Tk::Word(x)) if !is_kw(&x.to_lowercase()))
+}
 
 /// Index after the closing `close` of a quoted run that starts at `i`; a doubled `close` is an
 /// escaped one, and with `backslash` so is `\x`.
@@ -214,6 +286,8 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut nl = true;
+    // What DELIMITER set, when not ";".
+    let mut delim: Option<String> = None;
     let word_char = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || (c == '#' && d == Dialect::SqlServer);
     while i < n {
         let c = src[i];
@@ -226,6 +300,27 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
         }
         let st = i;
         let next = src.get(i + 1).copied();
+        let glued = i > 0 && !src[i - 1].is_whitespace();
+        let at_delim = |k: usize| delim.as_ref().is_some_and(|x| starts_at(src, k, x));
+        if at_delim(i) {
+            let text = delim.clone().unwrap_or_default();
+            i += text.chars().count();
+            out.push(STok { k: Tk::Delim(text), pos: st, own_line: nl, glued });
+            nl = false;
+            continue;
+        }
+        let delimiter = d == Dialect::MySql && nl && s_of(src, i, i + 9).eq_ignore_ascii_case("delimiter") && src.get(i + 9).is_some_and(|x| matches!(x, ' ' | '\t'));
+        if delimiter || (d == Dialect::Postgres && nl && c == '\\') {
+            while i < n && src[i] != '\n' {
+                i += 1;
+            }
+            let text = s_of(src, st, i).trim_end().to_string();
+            if delimiter {
+                delim = text[9..].split_whitespace().next().filter(|x| *x != ";").map(str::to_string);
+            }
+            out.push(STok { k: Tk::Client(text), pos: st, own_line: true, glued: false });
+            continue;
+        }
         // In MySQL "--" needs a space after it to be a comment, so 5--1 is 6. Most people leave the
         // space out of comments all the same: only "--" inside an expression reads as two signs.
         let signs = d == Dialect::MySql && i > 0 && (word_char(src[i - 1]) || src[i - 1] == ')') && src.get(i + 2).is_some_and(|x| x.is_ascii_digit() || matches!(x, '(' | '@'));
@@ -290,7 +385,7 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
             let close = find_from(src, j + 1, &delim).ok_or_else(|| FmtError::at(src, st, tf(format!("Chuỗi {delim} chưa đóng"))))?;
             i = close + delim.chars().count();
             Tk::Lit(s_of(src, st, i))
-        } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|x| x.is_ascii_digit())) {
+        } else if c.is_ascii_digit() || (c == '.' && next.is_some_and(|x| x.is_ascii_digit()) && !(i > 0 && (word_char(src[i - 1]) || matches!(src[i - 1], '`' | '"' | ']')))) {
             if c == '0' && matches!(next, Some('x' | 'X')) {
                 i += 2;
                 while i < n && src[i].is_ascii_hexdigit() {
@@ -307,16 +402,25 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
                     }
                 }
             }
+            // MySQL names may begin with a digit (2fa_codes), and 1_000 is a number.
+            while i < n && word_char(src[i]) && !at_delim(i) {
+                i += 1;
+            }
             Tk::Num(s_of(src, st, i))
+        } else if c == '@' && d == Dialect::MySql && matches!(next, Some('\'' | '"' | '`')) {
+            // @'host' of an account, @`user variable`.
+            let q = src[i + 1];
+            i = quoted_end(src, i + 1, q, q != '`').ok_or_else(|| FmtError::at(src, st + 1, tf(format!("Chuỗi chưa đóng dấu {q}"))))?;
+            Tk::Param(s_of(src, st, i))
         } else if c == '@' && d != Dialect::Postgres && next.is_some_and(|x| x == '@' || x.is_alphanumeric() || x == '_') {
             i += 1;
-            while i < n && (src[i] == '@' || word_char(src[i])) {
+            while i < n && (src[i] == '@' || word_char(src[i])) && !at_delim(i) {
                 i += 1;
             }
             Tk::Param(s_of(src, st, i))
-        } else if c == ':' && next.is_some_and(|x| x.is_alphabetic() || x == '_') && !(i > 0 && src[i - 1] == ':') {
+        } else if c == ':' && next.is_some_and(|x| x.is_alphabetic() || x == '_') && !(i > 0 && (src[i - 1] == ':' || (d == Dialect::MySql && word_char(src[i - 1])))) {
             i += 1;
-            while i < n && word_char(src[i]) {
+            while i < n && word_char(src[i]) && !at_delim(i) {
                 i += 1;
             }
             Tk::Param(s_of(src, st, i))
@@ -324,7 +428,7 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
             i += 1;
             Tk::Param("?".into())
         } else if c.is_alphabetic() || c == '_' || (c == '#' && d == Dialect::SqlServer) {
-            while i < n && word_char(src[i]) {
+            while i < n && word_char(src[i]) && !at_delim(i) {
                 i += 1;
             }
             let w = s_of(src, st, i);
@@ -332,6 +436,10 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
             if src.get(i) == Some(&'\'') && w.chars().count() == 1 && "nNeExXbB".contains(w.as_str()) {
                 let bs = d == Dialect::MySql || w.eq_ignore_ascii_case("e");
                 i = quoted_end(src, i, '\'', bs).ok_or_else(|| FmtError::at(src, st, t("Chuỗi chưa đóng dấu '")))?;
+                Tk::Lit(s_of(src, st, i))
+            } else if d == Dialect::Postgres && w.eq_ignore_ascii_case("u") && src.get(i) == Some(&'&') && matches!(src.get(i + 1), Some('\'' | '"')) {
+                // U&'…' and U&"…": Unicode escapes.
+                i = quoted_end(src, i + 1, src[i + 1], false).ok_or_else(|| FmtError::at(src, st, t("Chuỗi chưa đóng dấu '")))?;
                 Tk::Lit(s_of(src, st, i))
             } else {
                 Tk::Word(w)
@@ -344,6 +452,10 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
                 ',' => Tk::Comma,
                 ';' => Tk::Semi,
                 '.' => Tk::Dot,
+                _ if d == Dialect::Postgres && pg_op_len(src, st) > 0 => {
+                    i = st + pg_op_len(src, st);
+                    Tk::Op(s_of(src, st, i))
+                }
                 _ => {
                     i -= 1;
                     let op = SQL_OPS.iter().find(|op| starts_at(src, i, op)).map(|s| s.to_string()).unwrap_or_else(|| c.to_string());
@@ -352,8 +464,21 @@ fn sql_tokens(src: &[char], d: Dialect) -> Result<Vec<STok>, FmtError> {
                 }
             }
         };
-        out.push(STok { k, pos: st, own_line: nl });
+        out.push(STok { k, pos: st, own_line: nl, glued });
         nl = false;
+        // COPY t FROM stdin; is followed by rows of data up to "\.": not SQL at all.
+        if d == Dialect::Postgres && matches!(out.last(), Some(STok { k: Tk::Semi, .. })) {
+            let words: Vec<&str> = out[..out.len() - 1].iter().rev().take_while(|t| !matches!(t.k, Tk::Semi | Tk::Client(_))).filter_map(|t| if let Tk::Word(w) = &t.k { Some(w.as_str()) } else { None }).collect();
+            let copy = words.last().is_some_and(|w| w.eq_ignore_ascii_case("copy")) && words.windows(2).any(|p| p[0].eq_ignore_ascii_case("stdin") && p[1].eq_ignore_ascii_case("from"));
+            if copy {
+                if let Some(a) = find_from(src, i, "\n") {
+                    if let Some(e) = find_from(src, a, "\n\\.") {
+                        out.push(STok { k: Tk::Client(s_of(src, a + 1, e + 3)), pos: a + 1, own_line: true, glued: false });
+                        i = e + 3;
+                    }
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -374,6 +499,61 @@ struct Level {
     ret: usize,
     clause: String,
     pos: usize,
+    /// A BETWEEN whose AND has not come yet.
+    between: bool,
+    /// A CASE with several WHENs: one per line.
+    multi: bool,
+}
+
+impl Level {
+    fn new(kind: PKind, base: usize, ret: usize, clause: &str, pos: usize) -> Self {
+        Level { kind, base, ret, clause: clause.into(), pos, between: false, multi: false }
+    }
+}
+
+/// How many WHENs the CASE at token `i` has of its own.
+fn case_whens(toks: &[STok], i: usize) -> usize {
+    let (mut cases, mut brackets, mut whens) = (1usize, 0usize, 0);
+    for tk in &toks[i + 1..] {
+        match &tk.k {
+            Tk::Open => brackets += 1,
+            Tk::Close if brackets == 0 => break,
+            Tk::Close => brackets -= 1,
+            Tk::Semi | Tk::Delim(_) => break,
+            Tk::Word(w) if w.eq_ignore_ascii_case("case") => cases += 1,
+            Tk::Word(w) if w.eq_ignore_ascii_case("end") => {
+                cases -= 1;
+                if cases == 0 {
+                    break;
+                }
+            }
+            Tk::Word(w) if cases == 1 && w.eq_ignore_ascii_case("when") => whens += 1,
+            _ => {}
+        }
+    }
+    whens
+}
+
+/// Words that start a statement in T-SQL, where ";" is optional: at the start of a source line they
+/// start one in the output too.
+const TSQL_START: &[&str] = &[
+    "alter", "begin", "break", "close", "commit", "continue", "create", "deallocate", "declare", "delete", "drop", "else", "exec", "execute", "if", "insert", "merge", "open", "print", "raiserror", "return",
+    "rollback", "save", "set", "throw", "truncate", "update", "waitfor", "while",
+];
+
+/// Whether `l`, first on its line, starts a new T-SQL statement after the word `prev` in a statement
+/// of kind `stmt`.
+fn tsql_starts(l: &str, prev: &str, stmt: &str, clause: &str) -> bool {
+    if !TSQL_START.contains(&l) || matches!(prev, "or" | "then" | "for" | "on" | "after" | "of" | "with" | "table" | "view" | "procedure" | "proc" | "function" | "trigger" | "index" | "database" | "schema" | "user" | "role" | "type" | "sequence") {
+        return false;
+    }
+    match l {
+        "set" => !matches!(clause, "update") && !matches!(stmt, "alter"),
+        // INSERT INTO t EXEC p; WITH x AS (…) INSERT / UPDATE / DELETE.
+        "exec" | "execute" => clause != "insert",
+        "insert" | "update" | "delete" | "merge" => stmt != "with",
+        _ => true,
+    }
 }
 
 struct SqlOut<'a> {
@@ -432,6 +612,13 @@ fn sql_keep_trailing(toks: &[STok], next: usize, w: &mut SqlOut) -> bool {
     }
 }
 
+/// Closes the CASE expressions left open on top of the stack (a missing END is not our error).
+fn pop_cases(st: &mut Vec<Level>) {
+    while st.len() > 1 && st.last().is_some_and(|l| l.clause == "case") {
+        st.pop();
+    }
+}
+
 /// Formats SQL: clauses on their own lines, subqueries indented, keywords in the chosen case.
 /// Strings, quoted names, dollar quotes and comments are copied as they are.
 pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
@@ -447,9 +634,10 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
         _ => String::new(),
     };
     let mut w = SqlOut { out: String::new(), unit: o.indent.unit(), cur: 0, space: false, force_nl: false };
-    let mut st = vec![Level { kind: PKind::Block, base: 0, ret: 0, clause: String::new(), pos: 0 }];
+    let mut st = vec![Level::new(PKind::Block, 0, 0, "", 0)];
     let mut stmt = String::new();
-    let mut between = false;
+    // The open BEGIN / IF / LOOP / CASE blocks of a procedure; their number is the indentation.
+    let mut blocks: Vec<&'static str> = Vec::new();
     let mut prev: Option<Tk> = None;
     // The output's last line ends in a -- comment: a ";" must not be written into it.
     let mut line_com = false;
@@ -460,8 +648,31 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
             let l = st.last().unwrap();
             (l.kind, l.base)
         };
-        let clause = st.last().unwrap().clause.clone();
+        let mut clause = st.last().unwrap().clause.clone();
         match &tk.k {
+            Tk::Client(c) => {
+                pop_cases(&mut st);
+                if st.len() > 1 {
+                    return Err(sql_unclosed(&chars, st.last().unwrap()));
+                }
+                blocks.clear();
+                w.nl(0);
+                if c.ends_with("\\.") {
+                    // COPY's rows begin right under it: a blank line would be a row.
+                    while w.out.ends_with("\n\n") {
+                        w.out.pop();
+                    }
+                }
+                w.out.push_str(c);
+                w.out.push_str(if c.starts_with('\\') && !c.ends_with("\\.") { "\n" } else { "\n\n" });
+                w.space = false;
+                stmt.clear();
+                st[0] = Level::new(PKind::Block, 0, 0, "", 0);
+                line_com = false;
+                prev = Some(Tk::Semi);
+                i += 1;
+                continue;
+            }
             Tk::LineCom(c) => {
                 if tk.own_line && !w.out.is_empty() {
                     let c2 = w.cur;
@@ -494,15 +705,179 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
         match &tk.k {
             Tk::Word(text) => {
                 let l = text.to_lowercase();
-                let kw = !matches!(prev, Some(Tk::Dot)) && !matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Dot)) && is_kw(&l);
+                let mut kw = sql_kw(&toks, i);
+                let mut at_start = matches!(prev, None | Some(Tk::Semi)) && st.len() == 1;
+                let prev_word = match &prev {
+                    Some(Tk::Word(x)) => x.to_lowercase(),
+                    _ => String::new(),
+                };
+                let next = toks.get(i + 1).map(|t| &t.k);
+                let next_word = word(i + 1);
+                let (my, ss) = (o.dialect == Dialect::MySql, o.dialect == Dialect::SqlServer);
+                let named = matches!(&prev, Some(Tk::Dot | Tk::Comma)) || matches!(&prev, Some(Tk::Op(x)) if x != ":") || matches!(next, Some(Tk::Dot | Tk::Comma | Tk::Op(_)));
+                if ss && st.len() == 1 && tk.own_line && !at_start && !named && tsql_starts(&l, &prev_word, &stmt, &clause) {
+                    w.nl(base);
+                    stmt.clear();
+                    clause.clear();
+                    st[0].clause.clear();
+                    at_start = true;
+                }
+                if at_start && matches!(l.as_str(), "while" | "loop" | "repeat" | "call" | "print" | "return" | "elseif" | "elsif" | "until" | "leave" | "iterate" | "open" | "close" | "execute" | "throw" | "raiserror") && !named {
+                    kw = true;
+                }
                 if stmt.is_empty() {
                     stmt = l.clone();
                 }
                 let shown = if kw { case(text) } else { text.clone() };
-                let at_start = matches!(prev, None | Some(Tk::Semi));
+                // CASE … END, one WHEN per line when it has several.
+                let in_case = st.last().is_some_and(|x| x.clause == "case");
+                if kw && l == "case" && !(at_start && my && !blocks.is_empty()) {
+                    w.put(&shown, true);
+                    let mut lv = Level::new(PKind::Inline, base, w.cur, "case", tk.pos);
+                    lv.multi = case_whens(&toks, i) > 1;
+                    st.push(lv);
+                    prev = Some(this);
+                    i += 1;
+                    continue;
+                }
+                if kw && in_case && matches!(l.as_str(), "when" | "else" | "end") {
+                    let (multi, ret) = st.last().map(|x| (x.multi, x.ret)).unwrap_or_default();
+                    if multi {
+                        w.nl(if l == "end" { ret } else { ret + 1 });
+                    }
+                    w.put(&shown, true);
+                    if l == "end" {
+                        st.pop();
+                    }
+                    prev = Some(this);
+                    i += 1;
+                    continue;
+                }
+                // The blocks of procedures, functions and triggers. `opens`: the body that follows is
+                // one level deeper.
+                if st.len() == 1 && !named {
+                    let last = blocks.last().copied().unwrap_or("");
+                    let mut opens: Option<&'static str> = None;
+                    let mut done = true;
+                    match l.as_str() {
+                        "begin"
+                            if next.is_some_and(|k| !matches!(k, Tk::Semi | Tk::Close | Tk::Delim(_)))
+                                && !matches!(next_word.as_str(), "tran" | "transaction" | "work" | "isolation" | "read" | "deferred" | "immediate" | "exclusive" | "dialog" | "distributed")
+                                && match o.dialect {
+                                    Dialect::MySql => clause.is_empty(),
+                                    Dialect::Postgres => next_word == "atomic",
+                                    Dialect::SqlServer => true,
+                                } =>
+                        {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            if matches!(next_word.as_str(), "try" | "catch" | "atomic") {
+                                w.put(&case(&next_word), true);
+                                i += 1;
+                            }
+                            opens = Some("begin");
+                        }
+                        "end" if !blocks.is_empty() && prev_word != "select" && next_word != "from" => {
+                            if last == "when" {
+                                blocks.pop();
+                            }
+                            blocks.pop();
+                            w.nl(blocks.len());
+                            w.put(&shown, true);
+                            if (my && matches!(next_word.as_str(), "if" | "loop" | "while" | "repeat" | "case")) || (ss && matches!(next_word.as_str(), "try" | "catch")) {
+                                w.put(&case(&next_word), true);
+                                i += 1;
+                            }
+                        }
+                        "then" if my && (matches!(stmt.as_str(), "if" | "elseif" | "elsif") || (stmt == "when" && last == "case")) => {
+                            w.put(&case(text), true);
+                            opens = Some(if stmt == "when" { "when" } else { "if" });
+                        }
+                        "elseif" | "elsif" if last == "if" => {
+                            blocks.pop();
+                            w.nl(blocks.len());
+                            w.put(&case(text), true);
+                        }
+                        "else" if matches!(last, "if" | "when" | "case") => {
+                            if last != "case" {
+                                blocks.pop();
+                            }
+                            w.nl(blocks.len());
+                            w.put(&shown, true);
+                            opens = Some(if last == "if" { "if" } else { "when" });
+                        }
+                        "else" if ss => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                            // What follows is a statement of its own.
+                            stmt.clear();
+                            st[0].clause.clear();
+                            prev = Some(Tk::Semi);
+                            i += 1;
+                            continue;
+                        }
+                        "case" if my && at_start && !blocks.is_empty() => {
+                            w.put(&shown, true);
+                            blocks.push("case");
+                        }
+                        "when" if matches!(last, "when" | "case") => {
+                            if last == "when" {
+                                blocks.pop();
+                            }
+                            w.nl(blocks.len());
+                            w.put(&shown, true);
+                        }
+                        "loop" if my && clause.is_empty() && stmt != "end" => {
+                            w.put(&case(text), true);
+                            opens = Some("loop");
+                        }
+                        "repeat" if my && clause.is_empty() && stmt != "end" && !matches!(next, Some(Tk::Open)) => {
+                            w.put(&case(text), true);
+                            opens = Some("loop");
+                        }
+                        "do" if my && stmt == "while" => {
+                            w.put(&shown, true);
+                            opens = Some("loop");
+                        }
+                        "until" if last == "loop" => {
+                            w.nl(blocks.len() - 1);
+                            w.put(&case(text), true);
+                        }
+                        _ => done = false,
+                    }
+                    if done {
+                        st[0].clause.clear();
+                        st[0].between = false;
+                        prev = Some(this);
+                        stmt = if matches!(l.as_str(), "elsif" | "elseif" | "when" | "until" | "case" | "end") { l.clone() } else { String::new() };
+                        if let Some(kind) = opens {
+                            blocks.push(kind);
+                            if sql_keep_trailing(&toks, i + 1, &mut w) {
+                                i += 1;
+                                line_com = true;
+                            }
+                            w.cur = blocks.len();
+                            w.force_nl = true;
+                            prev = Some(Tk::Semi);
+                        }
+                        st[0].base = blocks.len();
+                        i += 1;
+                        continue;
+                    }
+                }
                 let mut handled = true;
                 if kw && kind == PKind::Block {
                     match l.as_str() {
+                        // GRANT SELECT, INSERT ON t: privileges, not statements.
+                        "select" | "insert" | "update" | "delete" | "truncate" | "references" if matches!(stmt.as_str(), "grant" | "revoke" | "deny") => handled = false,
+                        // CREATE TRIGGER … BEFORE INSERT OR UPDATE ON t; ON DELETE CASCADE.
+                        "insert" | "update" | "delete" if matches!(prev_word.as_str(), "before" | "after" | "of" | "on") || (stmt == "create" && (matches!(prev_word.as_str(), "or" | "for") || matches!(prev, Some(Tk::Comma)))) => handled = false,
+                        // a IS DISTINCT FROM b.
+                        "from" if prev_word == "distinct" && matches!(word(i.saturating_sub(2)).as_str(), "is" | "not") => handled = false,
+                        "when" if stmt == "merge" => {
+                            w.nl(base);
+                            w.put(&shown, true);
+                        }
                         "select" => {
                             w.nl(base);
                             w.put(&shown, true);
@@ -547,7 +922,7 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                         }
                         "from" if clause == "delete" => handled = false,
                         "into" if clause != "select" => handled = false,
-                        "set" if stmt != "update" => handled = false,
+                        "set" if stmt != "update" && clause != "update" => handled = false,
                         "update" if matches!(prev, Some(Tk::Word(ref p)) if matches!(p.to_lowercase().as_str(), "do" | "key" | "for")) => handled = false,
                         "from" | "where" | "having" | "limit" | "offset" | "fetch" | "returning" | "window" | "qualify" | "into" | "set" | "values" | "update" | "using" => {
                             if l == "values" && !matches!(clause.as_str(), "insert" | "") && !at_start {
@@ -638,8 +1013,8 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                             w.put(&shown, true);
                             st.last_mut().unwrap().clause = "on".into();
                         }
-                        "and" if between => {
-                            between = false;
+                        "and" if st.last().is_some_and(|x| x.between) => {
+                            st.last_mut().unwrap().between = false;
                             handled = false;
                         }
                         "and" | "or" if matches!(clause.as_str(), "where" | "having" | "join") => {
@@ -649,7 +1024,14 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                         "go" if o.dialect == Dialect::SqlServer && tk.own_line => {
                             w.nl(0);
                             w.put(&shown, false);
+                            // "GO 5" runs the batch five times: the count stays on its line.
+                            if let Some(STok { k: Tk::Num(n), own_line: false, .. }) = toks.get(i + 1) {
+                                w.put(n, true);
+                                i += 1;
+                            }
                             w.out.push_str("\n\n");
+                            blocks.clear();
+                            st[0].base = 0;
                             w.cur = 0;
                             w.space = false;
                             stmt.clear();
@@ -666,25 +1048,34 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 }
                 if !handled {
                     if l == "between" {
-                        between = true;
+                        st.last_mut().unwrap().between = true;
                     }
                     w.put(&shown, true);
                 }
                 i += 1;
             }
             Tk::Lit(s) | Tk::Num(s) | Tk::Param(s) => {
-                w.put(s, true);
+                if sql_string_goes_on(prev.as_ref(), tk, o.dialect) {
+                    let c = w.cur;
+                    w.nl(c);
+                }
+                w.put(s, !sql_at_host(prev.as_ref(), tk));
                 i += 1;
             }
             Tk::Op(op) => {
+                if matches!(&prev, Some(Tk::Op(x)) if !matches!(x.as_str(), "[" | "]" | "::" | ":")) && !w.out.ends_with([' ', '\t', '\n']) {
+                    // "- @x" is a sign and an operator, "-@" would be one.
+                    w.space = true;
+                }
                 if op == "[" {
                     // An array subscript or literal (a[1], ARRAY['x']): no spaces inside, and its
                     // commas never break the line.
                     let tight = matches!(prev, Some(Tk::Word(_) | Tk::Close | Tk::Lit(_) | Tk::Param(_))) || matches!(&prev, Some(Tk::Op(x)) if x == "]");
                     w.put("[", !tight);
                     w.space = false;
-                    st.push(Level { kind: PKind::Inline, base, ret: w.cur, clause: "[".into(), pos: tk.pos });
+                    st.push(Level::new(PKind::Inline, base, w.cur, "[", tk.pos));
                 } else if op == "]" {
+                    pop_cases(&mut st);
                     if st.len() > 1 && st.last().is_some_and(|l| l.clause == "[") {
                         st.pop();
                     }
@@ -693,6 +1084,9 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     // A slice: a[1:2].
                     w.put(":", false);
                     w.space = false;
+                } else if op == ":" && o.dialect == Dialect::MySql && st.len() == 1 {
+                    // A label: read_loop: LOOP.
+                    w.put(":", false);
                 } else if op == "::" {
                     w.put("::", false);
                     w.space = false;
@@ -737,10 +1131,12 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     Some(Tk::Word(x)) => {
                         let lx = x.to_lowercase();
                         if is_kw(&lx) {
-                            !SQL_FUNCS.contains(&lx.as_str()) || lx == "values" && sub
+                            // MySQL's IF(a, b, c) inside an expression is a call.
+                            let call = SQL_FUNCS.contains(&lx.as_str()) || (lx == "if" && o.dialect == Dialect::MySql && !clause.is_empty());
+                            !call || lx == "values" && sub
                         } else {
                             // A function call, or a table name before its column list.
-                            i >= 2 && matches!(word(i - 2).as_str(), "into" | "table" | "exists" | "using")
+                            i >= 2 && (matches!(word(i - 2).as_str(), "into" | "table" | "exists" | "using") || (lx == "filter" && matches!(toks[i - 2].k, Tk::Close)))
                         }
                     }
                     Some(Tk::Lit(_)) => i >= 2 && matches!(word(i - 2).as_str(), "into" | "table"),
@@ -751,26 +1147,29 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 w.put("(", space);
                 w.space = false;
                 if sub {
-                    st.push(Level { kind: PKind::Block, base: ret + 1, ret, clause: String::new(), pos: tk.pos });
+                    st.push(Level::new(PKind::Block, ret + 1, ret, "", tk.pos));
                 } else if stmt == "create"
                     && st.len() == 1
+                    // Not the calls in the body of a view or a function.
+                    && clause.is_empty()
                     && matches!(prev, Some(Tk::Word(_)) | Some(Tk::Lit(_)))
                     && !matches!(&prev, Some(Tk::Word(x)) if SQL_FUNCS.contains(&x.to_lowercase().as_str()))
                     // "CREATE FUNCTION f()": an empty list stays "()".
                     && !matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Close))
                 {
-                    st.push(Level { kind: PKind::List, base: ret + 1, ret, clause: String::new(), pos: tk.pos });
+                    st.push(Level::new(PKind::List, ret + 1, ret, "", tk.pos));
                     if sql_keep_trailing(&toks, i + 1, &mut w) {
                         i += 1;
                         line_com = true;
                     }
                     w.nl(ret + 1);
                 } else {
-                    st.push(Level { kind: PKind::Inline, base, ret, clause: String::new(), pos: tk.pos });
+                    st.push(Level::new(PKind::Inline, base, ret, "", tk.pos));
                 }
                 i += 1;
             }
             Tk::Close => {
+                pop_cases(&mut st);
                 if st.len() == 1 {
                     return Err(FmtError::at(&chars, tk.pos, t("Dấu ) thừa, không có ( tương ứng")));
                 }
@@ -784,7 +1183,8 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 w.put(")", false);
                 i += 1;
             }
-            Tk::Semi => {
+            Tk::Semi | Tk::Delim(_) => {
+                pop_cases(&mut st);
                 if st.len() > 1 {
                     return Err(sql_unclosed(&chars, st.last().unwrap()));
                 }
@@ -795,18 +1195,41 @@ pub fn format_sql(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                 if after_line_com {
                     w.out.push('\n');
                 }
-                w.out.push_str(";\n\n");
-                w.cur = 0;
-                w.space = false;
                 stmt.clear();
                 st[0].clause.clear();
-                between = false;
+                st[0].between = false;
+                if let Tk::Delim(d) = &tk.k {
+                    if !w.out.is_empty() && !w.out.ends_with('\n') {
+                        w.out.push(' ');
+                    }
+                    w.out.push_str(d);
+                    blocks.clear();
+                    st[0].base = 0;
+                    prev = Some(Tk::Semi);
+                } else {
+                    w.out.push(';');
+                    prev = Some(this);
+                }
+                w.space = false;
+                w.cur = blocks.len();
+                if blocks.is_empty() {
+                    w.out.push_str("\n\n");
+                } else {
+                    // Inside a block the statements follow each other without a blank line.
+                    if sql_keep_trailing(&toks, i + 1, &mut w) {
+                        i += 1;
+                        line_com = true;
+                    }
+                    w.force_nl = true;
+                }
                 i += 1;
+                continue;
             }
-            Tk::LineCom(_) | Tk::BlockCom(_) => unreachable!(),
+            Tk::LineCom(_) | Tk::BlockCom(_) | Tk::Client(_) => unreachable!(),
         }
         prev = Some(this);
     }
+    pop_cases(&mut st);
     if st.len() > 1 {
         return Err(sql_unclosed(&chars, st.last().unwrap()));
     }
@@ -851,10 +1274,43 @@ struct El {
 
 const HTML_VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 const HTML_RAW: &[&str] = &["script", "style", "pre", "textarea"];
-const HTML_SELF_ENDING: &[&str] = &["li", "p", "option", "tr", "td", "th", "dt", "dd"];
 const HTML_INLINE: &[&str] = &[
     "a", "abbr", "b", "bdi", "bdo", "br", "cite", "code", "data", "dfn", "em", "i", "img", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var",
+    "acronym", "big", "del", "font", "ins", "rp", "rt", "ruby", "slot", "strike", "tspan", "tt", "wbr",
 ];
+/// Shown in the line like a word, with a box of their own inside: space around them shows, space at
+/// their inner edges does not.
+const HTML_ATOM: &[&str] = &["audio", "button", "canvas", "embed", "iframe", "input", "meter", "object", "picture", "progress", "select", "svg", "textarea", "video"];
+/// Take no place on the page: text on their two sides touches.
+const HTML_HIDDEN: &[&str] = &["link", "meta", "noscript", "script", "style", "template"];
+
+/// Opening `tag` ends an open <p>, <li>, <td>… whose end tag may be left out: how many elements of
+/// the stack stay open. Nesting them instead would move the end tags the output writes.
+fn implied_end(stack: &[(El, usize)], tag: &str) -> usize {
+    let closes: &[&str] = match tag {
+        "li" => &["li"],
+        "dt" | "dd" => &["dt", "dd"],
+        "option" => &["option"],
+        "optgroup" => &["option", "optgroup"],
+        "td" | "th" => &["td", "th"],
+        "tr" => &["tr", "td", "th", "caption", "colgroup"],
+        "thead" | "tbody" | "tfoot" => &["thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup"],
+        "body" => &["head"],
+        "address" | "article" | "aside" | "blockquote" | "details" | "div" | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "main" | "menu"
+        | "nav" | "ol" | "p" | "pre" | "search" | "section" | "table" | "ul" => &["p"],
+        _ => return stack.len(),
+    };
+    let mut keep = stack.len();
+    for (k, (e, _)) in stack.iter().enumerate().rev() {
+        let n = e.name.to_ascii_lowercase();
+        if closes.contains(&n.as_str()) {
+            keep = k;
+        } else if n != "p" {
+            break;
+        }
+    }
+    keep
+}
 
 /// How deep elements (XML/HTML), YAML blocks and query-string keys may nest. The printers and
 /// the tree's drop recurse once per level, so a pasted wall of unclosed tags must stop here rather
@@ -867,9 +1323,15 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
     let mut stack: Vec<(El, usize)> = Vec::new();
     let mut root: Vec<XN> = Vec::new();
     fn add(stack: &mut [(El, usize)], root: &mut Vec<XN>, node: XN) {
-        match stack.last_mut() {
-            Some((e, _)) => e.kids.push(node),
-            None => root.push(node),
+        let kids = match stack.last_mut() {
+            Some((e, _)) => &mut e.kids,
+            None => root,
+        };
+        // A stray end tag or "<" between two texts leaves one text.
+        if let (Some(XN::Text(a)), XN::Text(b)) = (kids.last_mut(), &node) {
+            a.push_str(b);
+        } else {
+            kids.push(node);
         }
     }
     let same = |a: &str, b: &str| if html { a.eq_ignore_ascii_case(b) } else { a == b };
@@ -914,7 +1376,9 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                 if j >= n {
                     return Err(FmtError::at(src, i, t("Thẻ <! chưa đóng")));
                 }
-                add(&mut stack, &mut root, XN::Decl(collapse_ws(&s_of(src, i, j + 1))));
+                // An internal subset holds entity values and comments: copied as it is.
+                let text = s_of(src, i, j + 1);
+                add(&mut stack, &mut root, XN::Decl(if text.contains('[') { text } else { collapse_ws(&text) }));
                 i = j + 1;
                 continue;
             }
@@ -1002,7 +1466,11 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                                 k += 1;
                             }
                             let v = s_of(src, v0, k);
-                            attrs.push(if v.contains('"') { format!("{aname}='{v}'") } else { format!("{aname}=\"{v}\"") });
+                            attrs.push(match (v.contains('"'), v.contains('\'')) {
+                                (false, _) => format!("{aname}=\"{v}\""),
+                                (true, false) => format!("{aname}='{v}'"),
+                                (true, true) => format!("{aname}={v}"),
+                            });
                             j = k;
                         }
                     } else {
@@ -1014,6 +1482,13 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                 }
                 let lname = name.to_lowercase();
                 let void = html && HTML_VOID.contains(&lname.as_str());
+                if html {
+                    let keep = implied_end(&stack, &lname);
+                    while stack.len() > keep {
+                        let (done, _) = stack.pop().unwrap();
+                        add(&mut stack, &mut root, XN::El(done));
+                    }
+                }
                 let mut el = El { name: name.clone(), attrs, kids: Vec::new(), empty_tag, void, raw: None };
                 if empty_tag || void {
                     add(&mut stack, &mut root, XN::El(el));
@@ -1037,11 +1512,6 @@ fn parse_markup(src: &[char], html: bool) -> Result<Vec<XN>, FmtError> {
                     add(&mut stack, &mut root, XN::El(el));
                     i = gt + 1;
                 } else {
-                    // <li>, <p>, <tr>, <td>… end at the next one of their kind.
-                    if html && HTML_SELF_ENDING.contains(&lname.as_str()) && stack.last().is_some_and(|(e, _)| e.name.eq_ignore_ascii_case(&lname)) {
-                        let (prev, _) = stack.pop().unwrap();
-                        add(&mut stack, &mut root, XN::El(prev));
-                    }
                     if stack.len() >= MAX_DEPTH {
                         return Err(FmtError::at(src, start, t("Lồng quá sâu")));
                     }
@@ -1096,41 +1566,208 @@ fn leaf_str(e: &El) -> Option<String> {
     None
 }
 
-/// Marks a space of the text in `inline_run`: a place a long run may break, unlike a space inside
-/// a tag or an attribute value.
+/// Marks a space of the text in a run: a place a long run may break, unlike a space inside a tag or
+/// an attribute value.
 const TEXT_SP: char = '\u{1}';
+/// A line break the source had between two elements of a run: it stays one.
+const TEXT_NL: char = '\u{2}';
 
-/// An element's children as one run, when they are only text (and, in HTML, inline elements);
-/// the text's spaces are `TEXT_SP`.
-fn inline_run(e: &El, html: bool) -> Option<String> {
-    let mut s = String::new();
-    for k in &e.kids {
-        match k {
-            XN::Text(x) => s.push_str(&collapse_ws(x).replace(' ', "\u{1}")),
-            XN::CData(x) | XN::Comment(x) if !x.contains('\n') => s.push_str(x),
-            XN::El(c) if html && HTML_INLINE.contains(&c.name.to_lowercase().as_str()) => {
-                let one = match leaf_str(c) {
-                    Some(l) => l,
-                    None if c.kids.is_empty() => format!("{}></{}>", open_tag(c), c.name),
-                    None => format!("{}>{}</{}>", open_tag(c), inline_run(c, html)?, c.name),
-                };
-                if one.contains('\n') {
-                    return None;
-                }
-                s.push_str(&one);
-            }
-            _ => return None,
-        }
-    }
-    Some(s.trim_matches(TEXT_SP).to_string())
+#[derive(Clone, Copy, PartialEq)]
+enum Flow {
+    Block,
+    /// Part of the text around it: every space at its edges, inside and out, shows.
+    Inline,
+    Atom,
 }
 
-/// An element's children on one line: text and inline elements up to 100 chars. In XML text
-/// always stays on the tag's line, as space added around it would change the value.
-fn compact_inner(e: &El, html: bool) -> Option<String> {
-    let s = inline_run(e, html)?.replace(TEXT_SP, " ");
-    let text_only = !html && e.kids.iter().all(|k| !matches!(k, XN::El(_)));
-    (text_only || s.chars().count() <= 100).then_some(s)
+fn flow_of(e: &El) -> Flow {
+    let n = e.name.to_ascii_lowercase();
+    if HTML_ATOM.contains(&n.as_str()) {
+        Flow::Atom
+    } else if HTML_INLINE.contains(&n.as_str()) || n.contains('-') {
+        // A custom element is inline unless its style says otherwise.
+        Flow::Inline
+    } else {
+        Flow::Block
+    }
+}
+
+fn is_blank(x: &str) -> bool {
+    x.chars().all(|c| c.is_ascii_whitespace())
+}
+
+/// Whether node `k` belongs to a line of text (else it is a block on lines of its own).
+fn in_flow(nodes: &[XN], k: usize) -> bool {
+    let touches = |n: Option<&XN>, before: bool| match n {
+        Some(XN::Text(x)) => !(if before { x.ends_with(|c: char| c.is_ascii_whitespace()) } else { x.starts_with(|c: char| c.is_ascii_whitespace()) }),
+        Some(XN::El(e)) => flow_of(e) != Flow::Block,
+        _ => false,
+    };
+    match &nodes[k] {
+        XN::Text(_) | XN::Comment(_) | XN::CData(_) => true,
+        // <?php … ?> prints text; <!DOCTYPE> does not.
+        XN::Decl(x) => x.starts_with("<?"),
+        XN::El(e) if HTML_HIDDEN.contains(&e.name.to_ascii_lowercase().as_str()) => k > 0 && touches(nodes.get(k - 1), true) && touches(nodes.get(k + 1), false),
+        XN::El(e) => flow_of(e) != Flow::Block,
+    }
+}
+
+/// An inline element with a block inside, such as a link around a card.
+fn has_block(e: &El) -> bool {
+    e.kids.iter().enumerate().any(|(k, n)| !in_flow(&e.kids, k) || matches!(n, XN::El(c) if flow_of(c) == Flow::Inline && has_block(c)))
+}
+
+/// Text and inline elements as one run whose text spaces are `TEXT_SP` / `TEXT_NL`; whatever takes
+/// several lines is indented for `depth`.
+fn run_str(nodes: &[XN], depth: usize, unit: &str) -> String {
+    let mut s = String::new();
+    for (k, node) in nodes.iter().enumerate() {
+        match node {
+            XN::Text(x) if is_blank(x) && x.contains('\n') && k > 0 && k + 1 < nodes.len() => s.push(TEXT_NL),
+            XN::Text(x) => {
+                // A line break next to a control or a comment stays one too.
+                let own = |n: Option<&XN>| matches!(n, Some(XN::Comment(_))) || matches!(n, Some(XN::El(e)) if flow_of(e) == Flow::Atom);
+                let body = x.trim_matches(|c: char| c.is_ascii_whitespace());
+                let at = body.as_ptr() as usize - x.as_ptr() as usize;
+                let (head, tail) = (&x[..at], &x[at + body.len()..]);
+                let gap = |ws: &str, n: Option<&XN>| if ws.is_empty() { "" } else if !body.is_empty() && ws.contains('\n') && own(n) { "\u{2}" } else { "\u{1}" };
+                s.push_str(gap(head, k.checked_sub(1).map(|j| &nodes[j])));
+                s.push_str(&collapse_ws(body).replace(' ', "\u{1}"));
+                s.push_str(gap(tail, nodes.get(k + 1)));
+            }
+            XN::Comment(x) | XN::CData(x) | XN::Decl(x) => s.push_str(x),
+            XN::El(e) => s.push_str(&html_el(e, depth, unit)),
+        }
+    }
+    s
+}
+
+/// The lines of a run, without the spaces at its ends.
+fn run_lines(run: &str) -> Vec<String> {
+    run.split(TEXT_NL).flat_map(|part| wrap_run(part, 100)).collect()
+}
+
+/// One HTML element; its first line starts where the caller is, the others are indented for `depth`.
+fn html_el(e: &El, depth: usize, unit: &str) -> String {
+    if e.name.eq_ignore_ascii_case("style") {
+        if let Some(css) = e.raw.as_deref().filter(|_| plain_css(e)).and_then(|r| css_pretty_unit(r, unit).ok()) {
+            let mut s = format!("{}>", open_tag(e));
+            for l in css.trim_end().lines() {
+                s.push('\n');
+                if !l.is_empty() {
+                    push_indent(&mut s, unit, depth + 1);
+                    s.push_str(l);
+                }
+            }
+            if !css.trim().is_empty() {
+                s.push('\n');
+                push_indent(&mut s, unit, depth);
+            }
+            return s + &format!("</{}>", e.name);
+        }
+    }
+    if let Some(l) = leaf_str(e) {
+        return l;
+    }
+    let (open, close) = (format!("{}>", open_tag(e)), format!("</{}>", e.name));
+    if e.kids.is_empty() {
+        return open + &close;
+    }
+    let block = has_block(e);
+    if flow_of(e) == Flow::Inline && !block {
+        return open + &run_str(&e.kids, depth, unit) + &close;
+    }
+    let mut s = open;
+    if block {
+        html_pp(&e.kids, depth + 1, unit, &mut s);
+    } else {
+        let run = run_str(&e.kids, depth + 1, unit);
+        let run = run.trim_matches([TEXT_SP, TEXT_NL]);
+        if !run.contains(['\n', TEXT_NL]) && run.chars().count() <= 100 {
+            return s + &run.replace(TEXT_SP, " ") + &close;
+        }
+        // Long text with inline tags: wrapped at its spaces, never split at a tag.
+        for l in run_lines(run) {
+            s.push('\n');
+            push_indent(&mut s, unit, depth + 1);
+            s.push_str(&l);
+        }
+    }
+    s.push('\n');
+    push_indent(&mut s, unit, depth);
+    s + &close
+}
+
+/// HTML nodes, each block and each run of text between blocks on lines of its own. Space is only
+/// added or dropped beside a block, where a browser shows none.
+fn html_pp(nodes: &[XN], depth: usize, unit: &str, out: &mut String) {
+    let line = |out: &mut String| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        push_indent(out, unit, depth);
+    };
+    let mut k = 0;
+    while k < nodes.len() {
+        let from = k;
+        while k < nodes.len() && in_flow(nodes, k) {
+            k += 1;
+        }
+        for l in run_lines(&run_str(&nodes[from..k], depth, unit)) {
+            line(out);
+            out.push_str(&l);
+        }
+        match nodes.get(k) {
+            Some(XN::El(e)) => {
+                line(out);
+                out.push_str(&html_el(e, depth, unit));
+            }
+            Some(XN::Decl(x)) => {
+                line(out);
+                out.push_str(x);
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+}
+
+/// Whether a <style> holds plain CSS that can be laid out anew: no other language, no template
+/// tags, no comment or string over several lines (their inner lines would move on every run).
+fn plain_css(e: &El) -> bool {
+    let Some(raw) = &e.raw else { return false };
+    let attrs = e.attrs.iter().all(|a| {
+        let a = a.to_ascii_lowercase();
+        !a.starts_with("lang") && (!a.starts_with("type") || a.contains("text/css"))
+    });
+    let long_comment = raw.split("/*").skip(1).any(|c| c.split("*/").next().is_some_and(|c| c.contains('\n')));
+    attrs && !long_comment && !["{{", "{%", "<%", "<?", "<!--", "\\\n", "\\\r", "//"].iter().any(|x| raw.contains(x))
+}
+
+/// The nodes exactly as they were written.
+fn verbatim(nodes: &[XN], out: &mut String) {
+    for n in nodes {
+        match n {
+            XN::Text(x) | XN::Comment(x) | XN::CData(x) | XN::Decl(x) => out.push_str(x),
+            XN::El(e) => match leaf_str(e) {
+                Some(l) => out.push_str(&l),
+                None => {
+                    out.push_str(&open_tag(e));
+                    out.push('>');
+                    verbatim(&e.kids, out);
+                    out.push_str(&format!("</{}>", e.name));
+                }
+            },
+        }
+    }
+}
+
+/// XML content whose whitespace is part of the data: text, alone or between elements, and anything
+/// under xml:space="preserve".
+fn xml_text(e: &El) -> bool {
+    e.attrs.iter().any(|a| a.starts_with("xml:space=") && a.contains("preserve"))
+        || e.kids.iter().any(|k| matches!(k, XN::CData(_)) || matches!(k, XN::Text(x) if !is_blank(x)))
+        || matches!(e.kids.as_slice(), [XN::Text(x)] if !x.contains('\n'))
 }
 
 /// A long run cut into lines of about `width` chars, only where the text had a space: there a
@@ -1140,7 +1777,8 @@ fn wrap_run(run: &str, width: usize) -> Vec<String> {
     let mut cur = String::new();
     let mut len = 0;
     for word in run.split(TEXT_SP).filter(|w| !w.is_empty()) {
-        let wl = word.chars().count();
+        // An element over several lines counts with its first line before it, its last after it.
+        let wl = word.split('\n').next().unwrap_or("").chars().count();
         if len > 0 && len + 1 + wl > width {
             lines.push(std::mem::take(&mut cur));
             len = 0;
@@ -1150,7 +1788,10 @@ fn wrap_run(run: &str, width: usize) -> Vec<String> {
             len += 1;
         }
         cur.push_str(word);
-        len += wl;
+        len = match word.rsplit_once('\n') {
+            Some((_, last)) => last.chars().count(),
+            None => len + wl,
+        };
     }
     if !cur.is_empty() {
         lines.push(cur);
@@ -1158,102 +1799,115 @@ fn wrap_run(run: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn markup_pp(nodes: &[XN], depth: usize, unit: &str, html: bool, out: &mut String) {
-    let line = |out: &mut String| {
+/// XML nodes, one element per line where only elements are; text is never touched.
+fn xml_pp(nodes: &[XN], depth: usize, unit: &str, out: &mut String) {
+    for node in nodes {
+        if matches!(node, XN::Text(x) if is_blank(x)) {
+            continue;
+        }
         if !out.is_empty() {
             out.push('\n');
         }
         push_indent(out, unit, depth);
-    };
-    for node in nodes {
         match node {
-            XN::Text(x) => {
-                let c = collapse_ws(x);
-                let c = c.trim_matches(' ');
-                if !c.is_empty() {
-                    line(out);
-                    out.push_str(c);
-                }
-            }
-            XN::Comment(x) | XN::CData(x) | XN::Decl(x) => {
-                line(out);
-                out.push_str(x);
-            }
+            XN::Text(x) => out.push_str(x.trim_matches(|c: char| c.is_ascii_whitespace())),
+            XN::Comment(x) | XN::CData(x) | XN::Decl(x) => out.push_str(x),
             XN::El(e) => {
-                line(out);
                 if let Some(l) = leaf_str(e) {
                     out.push_str(&l);
-                } else if e.kids.is_empty() {
-                    out.push_str(&format!("{}></{}>", open_tag(e), e.name));
-                } else if let Some(inner) = compact_inner(e, html) {
-                    out.push_str(&format!("{}>{}</{}>", open_tag(e), inner, e.name));
-                } else if let Some(run) = inline_run(e, html).filter(|_| html) {
-                    // Long text with inline tags: wrapped at its spaces, never split at a tag.
-                    out.push_str(&open_tag(e));
-                    out.push('>');
-                    for l in wrap_run(&run, 100) {
-                        out.push('\n');
-                        push_indent(out, unit, depth + 1);
-                        out.push_str(&l);
-                    }
-                    out.push('\n');
-                    push_indent(out, unit, depth);
-                    out.push_str(&format!("</{}>", e.name));
-                } else {
-                    out.push_str(&open_tag(e));
-                    out.push('>');
-                    markup_pp(&e.kids, depth + 1, unit, html, out);
-                    out.push('\n');
-                    push_indent(out, unit, depth);
-                    out.push_str(&format!("</{}>", e.name));
+                    continue;
                 }
+                out.push_str(&open_tag(e));
+                out.push('>');
+                if xml_text(e) {
+                    verbatim(&e.kids, out);
+                } else if e.kids.iter().any(|k| !matches!(k, XN::Text(_))) {
+                    xml_pp(&e.kids, depth + 1, unit, out);
+                    out.push('\n');
+                    push_indent(out, unit, depth);
+                }
+                out.push_str(&format!("</{}>", e.name));
             }
         }
     }
 }
 
-fn is_inline_node(n: Option<&XN>) -> bool {
-    match n {
-        Some(XN::Text(x)) => !x.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty(),
-        Some(XN::El(e)) => HTML_INLINE.contains(&e.name.to_lowercase().as_str()),
-        _ => false,
+fn xml_min(nodes: &[XN], out: &mut String) {
+    for node in nodes {
+        match node {
+            XN::Text(x) => out.push_str(collapse_ws(x).trim_matches(' ')),
+            XN::Comment(_) => {}
+            XN::CData(x) | XN::Decl(x) => out.push_str(x),
+            XN::El(e) => {
+                if let Some(l) = leaf_str(e) {
+                    out.push_str(&l);
+                    continue;
+                }
+                out.push_str(&open_tag(e));
+                out.push('>');
+                // Text between elements ("a <b>b</b> c") keeps its spaces; text alone is trimmed.
+                let mixed = e.kids.iter().any(|k| matches!(k, XN::El(_))) || matches!(e.kids.as_slice(), [XN::Text(x)] if is_blank(x)) || e.attrs.iter().any(|a| a.starts_with("xml:space="));
+                if mixed && xml_text(e) {
+                    verbatim(&e.kids, out);
+                } else {
+                    xml_min(&e.kids, out);
+                }
+                out.push_str(&format!("</{}>", e.name));
+            }
+        }
     }
 }
 
-fn markup_min(nodes: &[XN], html: bool, out: &mut String) {
+/// HTML with the whitespace that shows nowhere left out. `edges`: the parent is a box, so spaces at
+/// both ends of its content do not show.
+fn html_min(nodes: &[XN], edges: bool, out: &mut String) {
+    // Whether text on that side of node `k` is on the same line; what takes no place is passed over.
+    let beside = |k: usize, back: bool| {
+        let mut j = k;
+        loop {
+            if back && j == 0 || !back && j + 1 >= nodes.len() {
+                return !edges;
+            }
+            j = if back { j - 1 } else { j + 1 };
+            match &nodes[j] {
+                XN::Comment(_) => {}
+                XN::El(e) if HTML_HIDDEN.contains(&e.name.to_ascii_lowercase().as_str()) => {}
+                XN::El(e) => return flow_of(e) != Flow::Block,
+                XN::Decl(x) => return x.starts_with("<?"),
+                XN::Text(x) if is_blank(x) => {}
+                XN::Text(_) | XN::CData(_) => return true,
+            }
+        }
+    };
     for (k, node) in nodes.iter().enumerate() {
         match node {
             XN::Text(x) => {
-                let mut c = collapse_ws(x);
-                if c.trim_matches(' ').is_empty() {
-                    // Whitespace between two inline HTML elements is a visible space.
-                    if html && k > 0 && is_inline_node(nodes.get(k - 1)) && is_inline_node(nodes.get(k + 1)) {
-                        out.push(' ');
-                    }
-                    continue;
+                let c = collapse_ws(x);
+                let mut c = c.as_str();
+                if out.ends_with(' ') || !beside(k, true) {
+                    c = c.trim_start_matches(' ');
                 }
-                if k == 0 {
-                    c = c.trim_start_matches(' ').to_string();
+                if !beside(k, false) {
+                    c = c.trim_end_matches(' ');
                 }
-                if k + 1 == nodes.len() {
-                    c = c.trim_end_matches(' ').to_string();
-                }
-                out.push_str(&c);
+                out.push_str(c);
             }
             // Comments go, except IE conditional comments.
             XN::Comment(x) => {
-                if html && x.starts_with("<!--[if") {
+                if x.starts_with("<!--[if") {
                     out.push_str(x);
                 }
             }
             XN::CData(x) | XN::Decl(x) => out.push_str(x),
             XN::El(e) => {
-                if let Some(l) = leaf_str(e) {
+                if let Some(css) = e.raw.as_deref().filter(|_| e.name.eq_ignore_ascii_case("style") && plain_css(e)).and_then(|r| css_minify(r).ok()) {
+                    out.push_str(&format!("{}>{css}</{}>", open_tag(e), e.name));
+                } else if let Some(l) = leaf_str(e) {
                     out.push_str(&l);
                 } else {
                     out.push_str(&open_tag(e));
                     out.push('>');
-                    markup_min(&e.kids, html, out);
+                    html_min(&e.kids, flow_of(e) != Flow::Inline, out);
                     out.push_str(&format!("</{}>", e.name));
                 }
             }
@@ -1265,7 +1919,11 @@ pub fn markup_pretty(src: &str, html: bool, indent: Indent) -> Result<String, Fm
     let chars: Vec<char> = src.chars().collect();
     let nodes = parse_markup(&chars, html)?;
     let mut out = String::new();
-    markup_pp(&nodes, 0, indent.unit(), html, &mut out);
+    if html {
+        html_pp(&nodes, 0, indent.unit(), &mut out);
+    } else {
+        xml_pp(&nodes, 0, indent.unit(), &mut out);
+    }
     out.push('\n');
     Ok(out)
 }
@@ -1274,7 +1932,11 @@ pub fn markup_minify(src: &str, html: bool) -> Result<String, FmtError> {
     let chars: Vec<char> = src.chars().collect();
     let nodes = parse_markup(&chars, html)?;
     let mut out = String::new();
-    markup_min(&nodes, html, &mut out);
+    if html {
+        html_min(&nodes, true, &mut out);
+    } else {
+        xml_min(&nodes, &mut out);
+    }
     Ok(out)
 }
 
@@ -1282,8 +1944,11 @@ pub fn markup_minify(src: &str, html: bool) -> Result<String, FmtError> {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Ct {
+    /// A string, a url(…) without quotes, an escape (\:) or an SCSS #{…}: copied as written.
     Str(String),
     Com(String),
+    /// An SCSS / Less comment to the end of the line.
+    Line(String),
     Ws,
     Ch(char),
 }
@@ -1292,11 +1957,34 @@ fn css_tokens(src: &[char]) -> Result<Vec<(Ct, usize)>, FmtError> {
     let n = src.len();
     let mut out = Vec::new();
     let mut i = 0;
+    // The open { and (.
     let mut depth: Vec<usize> = Vec::new();
     while i < n {
         let c = src[i];
         let st = i;
-        if c == '/' && src.get(i + 1) == Some(&'*') {
+        let in_paren = depth.last().is_some_and(|&p| src[p] == '(');
+        // url(…) without quotes ends at the first ")", whatever is in it.
+        let url = (matches!(c, 'u' | 'U') && s_of(src, i, i + 4).eq_ignore_ascii_case("url(") && !(i > 0 && (src[i - 1].is_alphanumeric() || matches!(src[i - 1], '-' | '_'))))
+            .then(|| (i + 4..n).find(|&k| src[k] == ')'))
+            .flatten()
+            .filter(|&e| !src[i + 4..e].iter().any(|x| matches!(x, '"' | '\'' | '(' | '{' | '\\' | '\n')));
+        // #{…} of SCSS, on one line.
+        let interp = starts_at(src, i, "#{").then(|| (i..n).take_while(|&k| src[k] != '\n').find(|&k| src[k] == '}')).flatten();
+        if let Some(e) = url {
+            i = e + 1;
+            out.push((Ct::Str(format!("{}({})", s_of(src, st, st + 3), s_of(src, st + 4, e).trim())), st));
+        } else if let Some(e) = interp {
+            i = e + 1;
+            out.push((Ct::Str(s_of(src, st, i)), st));
+        } else if c == '\\' && src.get(i + 1).is_some_and(|x| *x != '\n' && *x != '\r') {
+            i += 2;
+            out.push((Ct::Str(s_of(src, st, i)), st));
+        } else if c == '/' && src.get(i + 1) == Some(&'/') && !in_paren && (i == 0 || src[i - 1].is_ascii_whitespace() || matches!(src[i - 1], ';' | '{' | '}')) {
+            while i < n && src[i] != '\n' {
+                i += 1;
+            }
+            out.push((Ct::Line(s_of(src, st, i).trim_end().to_string()), st));
+        } else if c == '/' && src.get(i + 1) == Some(&'*') {
             let e = find_from(src, i + 2, "*/").ok_or_else(|| FmtError::at(src, st, t("Chú thích /* chưa đóng")))?;
             i = e + 2;
             out.push((Ct::Com(s_of(src, st, i)), st));
@@ -1320,17 +2008,24 @@ fn css_tokens(src: &[char]) -> Result<Vec<(Ct, usize)>, FmtError> {
             }
             out.push((Ct::Ws, st));
         } else {
-            if c == '{' {
+            if c == '{' || c == '(' {
                 depth.push(i);
-            } else if c == '}' && depth.pop().is_none() {
-                return Err(FmtError::at(src, i, t("Dấu } thừa, không có { tương ứng")));
+            } else if c == ')' && in_paren {
+                depth.pop();
+            } else if c == '}' {
+                if in_paren {
+                    return Err(FmtError::at(src, depth[depth.len() - 1], t("Dấu ( chưa đóng")));
+                }
+                if depth.pop().is_none() {
+                    return Err(FmtError::at(src, i, t("Dấu } thừa, không có { tương ứng")));
+                }
             }
             out.push((Ct::Ch(c), st));
             i += 1;
         }
     }
     if let Some(p) = depth.last() {
-        return Err(FmtError::at(src, *p, t("Dấu { chưa đóng")));
+        return Err(FmtError::at(src, *p, if src[*p] == '(' { t("Dấu ( chưa đóng") } else { t("Dấu { chưa đóng") }));
     }
     Ok(out)
 }
@@ -1341,7 +2036,14 @@ fn split_top(s: &str, sep: char) -> Vec<String> {
     let mut cur = String::new();
     let mut depth = 0i32;
     let mut q: Option<char> = None;
-    for c in s.chars() {
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            // An escaped character (.a\,b, "\"") separates nothing.
+            cur.push(c);
+            cur.extend(it.next());
+            continue;
+        }
         match q {
             Some(x) => {
                 if c == x {
@@ -1379,9 +2081,16 @@ fn css_decl(d: &str) -> String {
 }
 
 pub fn css_pretty(src: &str, indent: Indent) -> Result<String, FmtError> {
+    css_pretty_unit(src, indent.unit())
+}
+
+fn css_pretty_unit(src: &str, unit: &str) -> Result<String, FmtError> {
     let chars: Vec<char> = src.chars().collect();
     let toks = css_tokens(&chars)?;
-    let unit = indent.unit();
+    // A comment on the line of the declaration before it.
+    let trails = |pos: usize, out: &str| out.ends_with(';') && !chars[..pos].iter().rev().take_while(|c| c.is_ascii_whitespace()).any(|c| *c == '\n');
+    // Braces open in a custom property's value (--x: { … }), which is not a rule.
+    let mut value = 0usize;
     let mut out = String::new();
     let mut depth = 0usize;
     let mut buf = String::new();
@@ -1392,12 +2101,20 @@ pub fn css_pretty(src: &str, indent: Indent) -> Result<String, FmtError> {
         }
         push_indent(out, unit, depth);
     };
-    for (tk, _) in toks {
+    for (tk, pos) in toks {
         match tk {
-            Ct::Com(c) => {
+            Ct::Line(c) if !buf.trim().is_empty() => {
+                // In the middle of a statement it would swallow what follows on the joined line.
+                buf.push_str(&format!("/*{} */", c[2..].replace("*/", "* /")));
+            }
+            Ct::Com(c) | Ct::Line(c) => {
                 if buf.trim().is_empty() {
                     buf.clear();
-                    line(&mut out, depth);
+                    if trails(pos, &out) {
+                        out.push(' ');
+                    } else {
+                        line(&mut out, depth);
+                    }
                     out.push_str(&c);
                 } else {
                     buf.push_str(&c);
@@ -1417,6 +2134,14 @@ pub fn css_pretty(src: &str, indent: Indent) -> Result<String, FmtError> {
                 paren = paren.saturating_sub(1);
                 buf.push(')');
             }
+            Ct::Ch('{') if value > 0 || (paren == 0 && buf.trim_start().starts_with("--") && buf.contains(':')) => {
+                value += 1;
+                buf.push('{');
+            }
+            Ct::Ch('}') if value > 0 => {
+                value -= 1;
+                buf.push('}');
+            }
             Ct::Ch('{') if paren == 0 => {
                 let pre = buf.trim().to_string();
                 buf.clear();
@@ -1431,7 +2156,7 @@ pub fn css_pretty(src: &str, indent: Indent) -> Result<String, FmtError> {
                 out.push_str(if pre.is_empty() { "{" } else { " {" });
                 depth += 1;
             }
-            Ct::Ch(';') if paren == 0 => {
+            Ct::Ch(';') if paren == 0 && value == 0 => {
                 let d = buf.trim().to_string();
                 buf.clear();
                 if !d.is_empty() {
@@ -1483,8 +2208,12 @@ pub fn css_minify(src: &str) -> Result<String, FmtError> {
             Ct::Com(c) => {
                 if c.starts_with("/*!") {
                     out.push_str(&c);
+                } else if !pending && !tight_after(out.chars().last()) && toks.get(k + 1).is_some_and(|(n, _)| !matches!(n, Ct::Ws) && !matches!(n, Ct::Ch(x) if "{};,>~)".contains(*x))) {
+                    // "1px/**/2px" are two values, "a/**/.b" is one selector: an empty comment is right in both.
+                    out.push_str("/**/");
                 }
             }
+            Ct::Line(_) => pending = true,
             Ct::Ws => pending = true,
             Ct::Str(s) => {
                 if pending && !tight_after(out.chars().last()) {
@@ -1825,6 +2554,48 @@ struct Yp {
     starts: Vec<usize>,
     /// How many node() calls are open (see MAX_DEPTH).
     depth: usize,
+    /// Also read anchors, aliases, << and values over several lines.
+    full: bool,
+    /// The least indentation of the lines that go on with the next node, when not its own column.
+    lo: Option<usize>,
+    /// The values of the anchors read so far, with their sizes.
+    anchors: std::cell::RefCell<std::collections::HashMap<String, (J, usize)>>,
+    /// How much the aliases added.
+    spent: std::cell::Cell<usize>,
+}
+
+/// The aliases of one document may add this many bytes: "a billion laughs" stops here.
+const ALIAS_MAX: usize = 64 * 1024 * 1024;
+
+/// About how much memory a value takes.
+fn weight(v: &J) -> usize {
+    32 + match v {
+        J::Null | J::Bool(_) => 0,
+        J::Num(s) | J::Str(s) => s.len(),
+        J::Arr(a) => a.iter().map(weight).sum(),
+        J::Obj(m) => m.iter().map(|(k, v)| k.len() + weight(v)).sum(),
+    }
+}
+
+/// "&name rest" → the name and the rest.
+fn split_anchor(s: &str) -> Option<(&str, &str)> {
+    let s = s.strip_prefix('&')?;
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    (end > 0).then(|| (&s[..end], s[end..].trim_start()))
+}
+
+/// Puts the keys of `v` (a map, or a list of maps) in `m` at `at`, as "<<" does: keys `m` has win,
+/// then earlier maps. False when `v` is something else.
+fn yaml_merge(m: &mut Vec<(String, J)>, at: usize, v: J) -> bool {
+    let maps = match v {
+        J::Obj(o) => vec![o],
+        J::Arr(a) if a.iter().all(|x| matches!(x, J::Obj(_))) => a.into_iter().filter_map(|x| if let J::Obj(o) = x { Some(o) } else { None }).collect(),
+        _ => return false,
+    };
+    let mut seen: std::collections::HashSet<String> = m.iter().map(|x| x.0.clone()).collect();
+    let new: Vec<(String, J)> = maps.into_iter().flatten().filter(|(k, _)| seen.insert(k.clone())).collect();
+    m.splice(at..at, new);
+    true
 }
 
 fn insignificant(text: &str) -> bool {
@@ -2032,7 +2803,7 @@ fn yaml_dq(s: &str) -> Result<(String, usize), String> {
             c => out.push(c),
         }
     }
-    Err(t("Chuỗi trong ngoặc kép chưa đóng (chuỗi nhiều dòng chưa hỗ trợ)").to_string())
+    Err(t("Chuỗi chưa đóng dấu \"").to_string())
 }
 
 fn yaml_sq(s: &str) -> Result<(String, usize), String> {
@@ -2049,7 +2820,7 @@ fn yaml_sq(s: &str) -> Result<(String, usize), String> {
         }
         out.push(c);
     }
-    Err(t("Chuỗi trong ngoặc đơn chưa đóng (chuỗi nhiều dòng chưa hỗ trợ)").to_string())
+    Err(t("Chuỗi chưa đóng dấu '").to_string())
 }
 
 /// Why a value may not start with `c` here, if it may not.
@@ -2067,6 +2838,171 @@ fn yaml_unsupported(s: &str) -> Option<String> {
 }
 
 impl Yp {
+    fn new(ls: Vec<YLine>, starts: Vec<usize>, full: bool) -> Self {
+        Yp { ls, i: 0, starts, depth: 0, full, lo: None, anchors: Default::default(), spent: Default::default() }
+    }
+
+    fn set_anchor(&self, name: &str, v: &J) {
+        self.anchors.borrow_mut().insert(name.to_string(), (v.clone(), weight(v)));
+    }
+
+    fn alias(&self, name: &str, no: usize, col: usize) -> Result<J, FmtError> {
+        let anchors = self.anchors.borrow();
+        let Some((v, size)) = anchors.get(name) else {
+            return Err(self.err(no, col, tf(format!("Không có neo &{name} phía trước tham chiếu này"))));
+        };
+        self.spent.set(self.spent.get() + size);
+        if self.spent.get() > ALIAS_MAX {
+            return Err(self.err(no, col, t("Các tham chiếu * làm tài liệu phình quá lớn")));
+        }
+        Ok(v.clone())
+    }
+
+    /// The value that starts with `rest` on the current line and may go on over the next lines
+    /// (indented `lo` or more). Leaves `i` at its last line.
+    fn value(&mut self, rest: &str, lo: usize, no: usize, col: usize) -> Result<J, FmtError> {
+        if !self.full {
+            return self.scalar(rest, no, col);
+        }
+        if rest.starts_with(['[', '{', '"', '\'']) {
+            // Where each joined line starts: char offset, line, column.
+            let mut parts = vec![(0, no, col)];
+            let text = self.join_lines(rest, lo, &mut parts).unwrap_or_else(|| rest.to_string());
+            return self.scalar(&text, no, col).map_err(|e| {
+                let off = e.col.saturating_sub(col);
+                let (a, l, c) = parts.iter().rev().find(|p| p.0 <= off).copied().unwrap_or((0, no, col));
+                self.err(l, c + off - a, e.msg)
+            });
+        }
+        // A plain value: the next deeper lines belong to it, joined by spaces.
+        let mut text = rest.to_string();
+        // A comment ends it.
+        if self.ls[self.i].text.trim_end().ends_with(rest) && yaml_unsupported(rest).is_none() {
+            let mut k = self.i + 1;
+            let mut blank = 0;
+            while let Some(l) = self.ls.get(k) {
+                let tt = l.text.trim();
+                if tt.is_empty() {
+                    blank += 1;
+                    k += 1;
+                    continue;
+                }
+                let part = strip_comment(tt).trim_end();
+                if l.ind < lo || l.text.starts_with('\t') || part.is_empty() || map_colon(part).is_some() {
+                    break;
+                }
+                text.push_str(&if blank > 0 { "\n".repeat(blank) } else { " ".into() });
+                text.push_str(part);
+                self.i = k;
+                if part.len() < tt.len() {
+                    break;
+                }
+                blank = 0;
+                k += 1;
+            }
+        }
+        self.scalar(&text, no, col)
+    }
+
+    /// The text of a [ ], { } or quoted value that ends on a later line, on one line. None when it
+    /// ends on this one, or nowhere.
+    fn join_lines(&mut self, rest: &str, lo: usize, parts: &mut Vec<(usize, usize, usize)>) -> Option<String> {
+        let quoted = rest.starts_with(['"', '\'']);
+        let (mut depth, mut q, mut esc) = (0usize, None::<char>, false);
+        // Reads on; true once the value is complete.
+        let mut scan = |s: &str| -> (bool, Option<char>) {
+            let mut prev = ' ';
+            for c in s.chars() {
+                match q {
+                    Some('"') if esc => esc = false,
+                    Some('"') if c == '\\' => esc = true,
+                    // '' inside '…' closes and opens again: the same in the end.
+                    Some(x) if c == x => {
+                        q = None;
+                        if quoted && x == '"' {
+                            return (true, q);
+                        }
+                    }
+                    Some(_) => {}
+                    None if quoted && prev == '\'' && c != '\'' => return (true, q),
+                    None if (c == '"' || c == '\'') && (quoted || prev.is_whitespace() || "[{,:'".contains(prev)) => q = Some(c),
+                    None if c == '[' || c == '{' => depth += 1,
+                    None if c == ']' || c == '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return (true, q);
+                        }
+                    }
+                    None => {}
+                }
+                prev = c;
+            }
+            esc = false;
+            (quoted && q.is_none(), q)
+        };
+        if scan(rest).0 {
+            return None;
+        }
+        let mut text = rest.to_string();
+        let mut n = rest.chars().count();
+        let mut blank = 0;
+        let mut k = self.i + 1;
+        while k < self.ls.len() {
+            let l = &self.ls[k];
+            let tt = l.text.trim();
+            if tt.is_empty() {
+                blank += 1;
+                k += 1;
+                continue;
+            }
+            if !quoted {
+                // A closing bracket often stands under its key; a new entry there means it is missing.
+                let part = strip_comment(tt).trim_end();
+                if l.ind < lo && (is_dash(part) || map_colon(part).is_some()) {
+                    return None;
+                }
+                if part.is_empty() {
+                    k += 1;
+                    continue;
+                }
+                text.push(' ');
+                n += 1;
+                parts.push((n, l.no, l.ind + 1));
+                text.push_str(part);
+                n += part.chars().count();
+                match scan(part) {
+                    (true, _) => {
+                        self.i = k;
+                        return Some(text);
+                    }
+                    // A string over several lines inside brackets is left to the error message.
+                    (_, Some(_)) => return None,
+                    _ => {}
+                }
+            } else {
+                let odd = rest.starts_with('"') && text.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
+                if odd {
+                    // "\" at the end of the line: joined with nothing between.
+                    text.pop();
+                    n -= 1;
+                }
+                let gap = if blank > 0 { "\n".repeat(blank) } else if odd { String::new() } else { " ".to_string() };
+                n += gap.chars().count();
+                text.push_str(&gap);
+                parts.push((n, l.no, l.ind + 1 + l.text.chars().take_while(|c| c.is_whitespace()).count()));
+                text.push_str(tt);
+                n += tt.chars().count();
+                if scan(tt).0 {
+                    self.i = k;
+                    return Some(strip_comment(&text).trim_end().to_string());
+                }
+            }
+            blank = 0;
+            k += 1;
+        }
+        None
+    }
+
     fn err(&self, no: usize, col: usize, msg: impl Into<String>) -> FmtError {
         let index = self.starts.get(no.saturating_sub(1)).copied().unwrap_or(0) + col.saturating_sub(1);
         FmtError { line: no, col, index, msg: msg.into() }
@@ -2145,8 +3081,29 @@ impl Yp {
     }
 
     fn node_at(&mut self, ind: usize) -> Result<J, FmtError> {
+        let lo = self.lo.take().unwrap_or(ind);
         self.no_tab()?;
         let body = self.body();
+        // "&name value"; before a "key: value" it names the key, which is not supported.
+        if let Some((name, rest)) = split_anchor(&body).filter(|(_, rest)| self.full && map_colon(rest).is_none() && !is_dash(rest)) {
+            let v = if rest.is_empty() {
+                self.i += 1;
+                self.skip();
+                match self.ls.get(self.i).map(|l| l.ind) {
+                    Some(d) if d >= lo => self.node(d)?,
+                    _ => J::Null,
+                }
+            } else {
+                let d = ind + body[..body.len() - rest.len()].chars().count();
+                let l = &mut self.ls[self.i];
+                l.ind = d;
+                l.text = l.text[body.len() - rest.len()..].to_string();
+                self.lo = Some(lo);
+                self.node(d)?
+            };
+            self.set_anchor(name, &v);
+            return Ok(v);
+        }
         if is_dash(&body) {
             return self.seq(ind);
         }
@@ -2155,12 +3112,12 @@ impl Yp {
         }
         let no = self.ls[self.i].no;
         if body.starts_with('|') || body.starts_with('>') {
-            return self.block_scalar(&body, ind.saturating_sub(1), no, ind + 1);
+            return self.block_scalar(&body, lo.saturating_sub(1), no, ind + 1);
         }
-        let v = self.scalar(&body, no, ind + 1)?;
+        let v = self.value(&body, lo, no, ind + 1)?;
         self.i += 1;
         self.skip();
-        if self.i < self.ls.len() && self.ls[self.i].ind > ind {
+        if self.i < self.ls.len() && (self.ls[self.i].ind > ind || (self.full && self.ls[self.i].ind >= lo)) {
             let l = &self.ls[self.i];
             return Err(self.err(l.no, l.ind + 1, t("Giá trị nhiều dòng không có ngoặc chưa hỗ trợ — hãy đặt trong ngoặc kép hoặc dùng |")));
         }
@@ -2203,6 +3160,7 @@ impl Yp {
                 let d = ind + 1 + sp;
                 self.ls[self.i].ind = d;
                 self.ls[self.i].text = rest;
+                self.lo = Some(ind + 1);
                 items.push(self.node(d)?);
             }
         }
@@ -2234,6 +3192,8 @@ impl Yp {
     fn map(&mut self, ind: usize) -> Result<J, FmtError> {
         let mut m: Vec<(String, J)> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // "<<": where it stood, its value and its place for an error.
+        let mut merge: Option<(usize, J, usize, usize)> = None;
         loop {
             self.skip();
             if self.i >= self.ls.len() {
@@ -2259,8 +3219,14 @@ impl Yp {
                 return Err(self.err(no, ind + 1, tf(format!("Khóa trùng: {key}"))));
             }
             let after = &body[c + 1..];
-            let rest = after.trim();
-            let vcol = ind + 1 + body[..c + 1].chars().count() + after.chars().take_while(|x| x.is_whitespace()).count();
+            let mut rest = after.trim();
+            let mut vcol = ind + 1 + body[..c + 1].chars().count() + after.chars().take_while(|x| x.is_whitespace()).count();
+            let mut anchor = None;
+            if let Some((name, r)) = split_anchor(rest).filter(|_| self.full) {
+                vcol += rest[..rest.len() - r.len()].chars().count();
+                anchor = Some(name);
+                rest = r;
+            }
             let v = if rest.is_empty() {
                 self.i += 1;
                 self.skip();
@@ -2277,7 +3243,7 @@ impl Yp {
                 let rest = rest.to_string();
                 self.block_scalar(&rest, ind, no, vcol)?
             } else {
-                let v = self.scalar(rest, no, vcol)?;
+                let v = self.value(rest, ind + 1, no, vcol)?;
                 self.i += 1;
                 self.skip();
                 if self.i < self.ls.len() && self.ls[self.i].ind > ind {
@@ -2286,7 +3252,19 @@ impl Yp {
                 }
                 v
             };
-            m.push((key, v));
+            if let Some(name) = anchor {
+                self.set_anchor(name, &v);
+            }
+            if self.full && body[..c].trim() == "<<" {
+                merge = Some((m.len(), v, no, vcol));
+            } else {
+                m.push((key, v));
+            }
+        }
+        if let Some((at, v, no, col)) = merge {
+            if !yaml_merge(&mut m, at, v) {
+                return Err(self.err(no, col, t("<< cần một đối tượng hoặc danh sách đối tượng")));
+            }
         }
         Ok(J::Obj(m))
     }
@@ -2322,6 +3300,9 @@ impl Yp {
             }
             return Ok(v);
         }
+        if let Some(name) = text.strip_prefix('*').filter(|n| self.full && !n.is_empty() && !n.contains(char::is_whitespace)) {
+            return self.alias(name, no, col);
+        }
         if let Some(m) = yaml_unsupported(text) {
             return Err(self.err(no, col, m));
         }
@@ -2339,7 +3320,17 @@ impl Yp {
             return Err(self.err(no, col + *k, t("Lồng quá sâu")));
         }
         skip(k);
-        let unclosed = |k: usize, c: char| self.err(no, col + k, tf(format!("Thiếu '{c}' (khối [ ] hoặc ngoặc nhọn trải nhiều dòng chưa hỗ trợ)")));
+        let unclosed = |k: usize, c: char| self.err(no, col + k, tf(format!("Thiếu '{c}' đóng khối")));
+        if self.full && s.get(*k) == Some(&'&') {
+            let name: String = s[*k + 1..].iter().take_while(|c| !c.is_whitespace() && !",[]{}".contains(**c)).collect();
+            if !name.is_empty() {
+                *k += 1 + name.chars().count();
+                skip(k);
+                let v = if matches!(s.get(*k), Some(',' | ']' | '}')) { J::Null } else { self.flow(s, k, no, col, depth + 1)? };
+                self.set_anchor(&name, &v);
+                return Ok(v);
+            }
+        }
         match s.get(*k) {
             Some('[') => {
                 *k += 1;
@@ -2370,13 +3361,22 @@ impl Yp {
             Some('{') => {
                 *k += 1;
                 let mut m: Vec<(String, J)> = Vec::new();
+                let mut merge: Option<(usize, J, usize)> = None;
+                let done = |mut m: Vec<(String, J)>, merge: Option<(usize, J, usize)>| {
+                    if let Some((at, v, k)) = merge {
+                        if !yaml_merge(&mut m, at, v) {
+                            return Err(self.err(no, col + k, t("<< cần một đối tượng hoặc danh sách đối tượng")));
+                        }
+                    }
+                    Ok(J::Obj(m))
+                };
                 loop {
                     skip(k);
                     match s.get(*k) {
                         None => return Err(unclosed(*k, '}')),
                         Some('}') => {
                             *k += 1;
-                            return Ok(J::Obj(m));
+                            return done(m, merge);
                         }
                         _ => {}
                     }
@@ -2399,13 +3399,17 @@ impl Yp {
                     if m.iter().any(|(x, _)| *x == key) {
                         return Err(self.err(no, col + kcol, tf(format!("Khóa trùng: {key}"))));
                     }
-                    m.push((key, v));
+                    if self.full && key == "<<" && s[kcol] == '<' {
+                        merge = Some((m.len(), v, kcol));
+                    } else {
+                        m.push((key, v));
+                    }
                     skip(k);
                     match s.get(*k) {
                         Some(',') => *k += 1,
                         Some('}') => {
                             *k += 1;
-                            return Ok(J::Obj(m));
+                            return done(m, merge);
                         }
                         None => return Err(unclosed(*k, '}')),
                         _ => return Err(self.err(no, col + *k, t("Cần ',' hoặc '}'"))),
@@ -2435,6 +3439,9 @@ impl Yp {
         if text.starts_with('[') || text.starts_with('{') {
             return Err(self.err(no, col + a, t("Chưa hỗ trợ khóa là danh sách / đối tượng")));
         }
+        if let Some(name) = text.strip_prefix('*').filter(|n| self.full && !key && !n.is_empty() && !n.contains(char::is_whitespace)) {
+            return self.alias(name, no, col + a);
+        }
         if let Some(m) = yaml_unsupported(&text) {
             return Err(self.err(no, col + a, m));
         }
@@ -2446,17 +3453,18 @@ impl Yp {
         let style = header.chars().next().unwrap();
         let mut keep = false;
         let mut strip = false;
+        let mut cind: Option<usize> = None;
         for c in header[1..].trim().chars() {
             match c {
                 '-' => strip = true,
                 '+' => keep = true,
-                '0'..='9' => return Err(self.err(no, col, t("Chưa hỗ trợ chỉ số thụt lề trong khối | >"))),
+                // The indentation in digits, for text that itself starts with spaces.
+                '1'..='9' => cind = Some(parent + (c as usize - '0' as usize)),
                 _ => return Err(self.err(no, col, t("Tiêu đề khối | > không hợp lệ"))),
             }
         }
         self.i += 1;
         let mut lines: Vec<String> = Vec::new();
-        let mut cind: Option<usize> = None;
         while self.i < self.ls.len() {
             let l = &self.ls[self.i];
             if l.text.trim().is_empty() {
@@ -2480,18 +3488,24 @@ impl Yp {
             body.join("\n")
         } else {
             let mut o = String::new();
-            let mut sep = false;
+            let mut blank = 0;
+            // Whether the line before was indented further: such lines keep their line breaks.
+            let mut prev: Option<bool> = None;
             for l in body {
                 if l.is_empty() {
-                    o.push('\n');
-                    sep = false;
-                } else {
-                    if sep {
-                        o.push(' ');
-                    }
-                    o.push_str(l);
-                    sep = true;
+                    blank += 1;
+                    continue;
                 }
+                let more = l.starts_with([' ', '\t']);
+                let breaks = blank + usize::from(prev.is_some_and(|p| p || more));
+                if breaks > 0 {
+                    o.push_str(&"\n".repeat(breaks));
+                } else if prev.is_some() {
+                    o.push(' ');
+                }
+                o.push_str(l);
+                prev = Some(more);
+                blank = 0;
             }
             o
         };
@@ -2512,7 +3526,7 @@ impl Yp {
 /// and multi-line plain scalars are reported as not supported.
 pub fn parse_yaml(src: &str) -> Result<J, FmtError> {
     let (ls, starts) = yaml_lines(src);
-    Yp { ls, i: 0, starts, depth: 0 }.document()
+    Yp::new(ls, starts, false).document()
 }
 
 /// The lines of a YAML text and the char offset each starts at.
@@ -2554,7 +3568,9 @@ impl Yp {
 }
 
 /// Like `parse_yaml`, but a stream of several documents ("---" between them, as in Kubernetes
-/// manifests) becomes a JSON list with one item per document. One document reads as itself.
+/// manifests) becomes a JSON list with one item per document. One document reads as itself. It also
+/// reads what `parse_yaml` refuses: anchors, aliases, "<<" merges, and [ ], { }, quoted and plain
+/// values that go over several lines.
 pub fn parse_yaml_stream(src: &str) -> Result<J, FmtError> {
     let (ls, starts) = yaml_lines(src);
     // Split at "---" and "..." in column 1; the marker lines stay with their document, where
@@ -2577,9 +3593,9 @@ pub fn parse_yaml_stream(src: &str) -> Result<J, FmtError> {
     docs.retain(|(explicit, ls)| *explicit || ls.iter().any(|l| !insignificant(&l.text) && !(l.ind == 0 && l.text.trim_end() == "...")));
     if docs.len() <= 1 {
         let ls = docs.pop().map(|d| d.1).unwrap_or_default();
-        return Yp { ls, i: 0, starts, depth: 0 }.document();
+        return Yp::new(ls, starts, true).document();
     }
-    docs.into_iter().map(|(_, ls)| Yp { ls, i: 0, starts: starts.clone(), depth: 0 }.document()).collect::<Result<Vec<_>, _>>().map(J::Arr)
+    docs.into_iter().map(|(_, ls)| Yp::new(ls, starts.clone(), true).document()).collect::<Result<Vec<_>, _>>().map(J::Arr)
 }
 
 fn yaml_needs_quote(s: &str) -> bool {
@@ -2588,7 +3604,7 @@ fn yaml_needs_quote(s: &str) -> bool {
         Some(c) => c,
     };
     s.trim() != s
-        || matches!(s.to_lowercase().as_str(), "null" | "~" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n")
+        || matches!(s.to_lowercase().as_str(), "<<" | "=" | "null" | "~" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n")
         || first.is_ascii_digit()
         || yaml_num(s).is_some()
         || "-?:,[]{}#&*!|>'\"%@`.+".contains(first)
@@ -3071,6 +4087,7 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
     let toks = sql_tokens(&chars, o.dialect)?;
     let mut out = String::new();
     let mut prev: Option<&Tk> = None;
+    let mut go_count = false;
     let cast = |k: &Tk| matches!(k, Tk::Op(s) if s == "::");
     for (i, tk) in toks.iter().enumerate() {
         // SQL Server's GO is a batch separator read by the client: it must stay alone on its line.
@@ -3085,18 +4102,36 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
                     out.push('\n');
                 }
                 out.push_str(&shown);
-                out.push('\n');
+                match toks.get(i + 1) {
+                    // "GO 5": the count comes next and ends the line.
+                    Some(STok { k: Tk::Num(_), own_line: false, .. }) => {
+                        out.push(' ');
+                        go_count = true;
+                    }
+                    _ => out.push('\n'),
+                }
                 prev = None;
                 continue;
             }
+        }
+        if let Tk::Client(c) | Tk::Delim(c) = &tk.k {
+            // Lines the client reads: alone on theirs (a delimiter ends one).
+            if matches!(tk.k, Tk::Client(_)) && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            } else if matches!(tk.k, Tk::Delim(_)) && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(c);
+            out.push('\n');
+            prev = None;
+            continue;
         }
         let text = match &tk.k {
             Tk::LineCom(_) => continue,
             Tk::BlockCom(c) if !(c.starts_with("/*!") || c.starts_with("/*+")) => continue,
             Tk::BlockCom(c) => c.clone(),
             Tk::Word(w) => {
-                let kw = !matches!(prev, Some(Tk::Dot)) && !matches!(toks.get(i + 1).map(|t| &t.k), Some(Tk::Dot)) && is_kw(&w.to_lowercase());
-                match (kw, o.case) {
+                match (sql_kw(&toks, i), o.case) {
                     (true, KwCase::Upper) => w.to_uppercase(),
                     (true, KwCase::Lower) => w.to_lowercase(),
                     _ => w.clone(),
@@ -3108,13 +4143,17 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
             Tk::Comma => ",".into(),
             Tk::Semi => ";".into(),
             Tk::Dot => ".".into(),
+            Tk::Client(_) | Tk::Delim(_) => continue,
         };
-        if let Some(p) = prev {
+        if sql_string_goes_on(prev, tk, o.dialect) {
+            out.push('\n');
+        } else if let Some(p) = prev {
             let tight = matches!(p, Tk::Open | Tk::Dot | Tk::Comma | Tk::Semi)
                 || matches!(tk.k, Tk::Close | Tk::Comma | Tk::Semi | Tk::Dot)
                 || (matches!(tk.k, Tk::Open) && matches!(p, Tk::Word(_) | Tk::Lit(_)))
                 || cast(p)
                 || cast(&tk.k)
+                || sql_at_host(prev, tk)
                 // Array brackets: a[1], ARRAY['x'].
                 || matches!(p, Tk::Op(s) if s == "[")
                 || matches!(&tk.k, Tk::Op(s) if s == "]")
@@ -3125,6 +4164,10 @@ pub fn sql_minify(src: &str, o: &SqlOpts) -> Result<String, FmtError> {
         }
         out.push_str(&text);
         prev = Some(&tk.k);
+        if std::mem::take(&mut go_count) {
+            out.push('\n');
+            prev = None;
+        }
     }
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
@@ -4111,21 +5154,6 @@ fn step_change(cur: Option<usize>, n: usize, forward: bool) -> Option<usize> {
     })
 }
 
-/// How the toolbar's buttons fit a row `avail` wide, after the mode switch (`seg` wide): whether
-/// they keep their labels, and whether they share the row with the switch. `full` and `compact`
-/// are the buttons' width with and without labels.
-fn tools_fit(avail: f32, seg: f32, full: f32, compact: f32) -> (bool, bool) {
-    // The divider (13) and the spacing on both sides of it.
-    let seg = seg + 29.0;
-    if seg + full <= avail {
-        (true, true)
-    } else if seg + compact <= avail {
-        (false, true)
-    } else {
-        (full <= avail, false)
-    }
-}
-
 /// The name of a mode as the toolbar shows it.
 fn fmt_name(o: &Opts) -> &'static str {
     match o.fmt {
@@ -4241,6 +5269,8 @@ pub struct State {
     out_rev: u64,
     in_counts: Counts,
     out_counts: Counts,
+    /// Screenshots only: the options menu is open.
+    demo_menu: bool,
 }
 
 /// What an open / save dialog thread reports. An empty error means the dialog was cancelled.
@@ -4315,14 +5345,16 @@ fn save_opts(o: &Opts) {
 impl Default for State {
     fn default() -> Self {
         let opts = load_opts();
-        // Test switch DEVSUITE_NATIVE_FORMAT_DEMO=sample|diff|error: starts with the mode's sample
-        // (screenshots only).
+        // Test switches (screenshots only): DEVSUITE_NATIVE_FORMAT_DEMO=sample|diff|error|menu starts
+        // with the mode's sample, DEVSUITE_NATIVE_FORMAT_FILE=<path> with a file.
         let demo = std::env::var("DEVSUITE_NATIVE_FORMAT_DEMO").unwrap_or_default();
         let input = match demo.as_str() {
-            "sample" | "diff" => sample(&opts).to_string(),
+            "sample" | "diff" | "menu" => sample(&opts).to_string(),
             "error" => format!("{}\n'((<a{{\"", sample(&opts)),
             _ => String::new(),
         };
+        let file = std::env::var_os("DEVSUITE_NATIVE_FORMAT_FILE").filter(|_| std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some());
+        let input = file.and_then(|f| read_text(std::path::Path::new(&f)).ok()).unwrap_or(input);
         State {
             opts,
             saved: opts,
@@ -4355,6 +5387,7 @@ impl Default for State {
             out_rev: 0,
             in_counts: Counts::default(),
             out_counts: Counts::default(),
+            demo_menu: demo == "menu",
         }
     }
 }
@@ -4388,21 +5421,36 @@ fn named_seg<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, name: &str, ti
 }
 
 /// A hint at the end of an options row: whole when it fits what is left of the line, else an
-/// info icon with the text on hover (wrapped, it took a line of its own in a small window).
-fn hint(ui: &mut egui::Ui, p: &Palette, text: &str) {
-    if text_w(ui, text, 12.0) <= ui.available_size_before_wrap().x {
+/// info icon with the text on hover (wrapped, it took a line of its own in a small window). In the
+/// options menu it is wrapped text.
+fn hint(ui: &mut egui::Ui, p: &Palette, text: &str, menu: bool) {
+    if menu || text_w(ui, text, 12.0) <= ui.available_size_before_wrap().x {
         ui.label(RichText::new(text).size(12.0).color(p.fg2));
     } else {
         kit::icon_btn(ui, p, "info", text);
     }
 }
 
-/// A toolbar button, icon only when `label` is off; `off` is why it is disabled. Added with
-/// `add_enabled`, not inside `add_enabled_ui`: a child ui does not wrap, so a button near the edge
-/// of a wrapping row ran out of the window and made the whole page wider than it.
-fn tool_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, name: &str, label: bool, tip: &str, off: Option<&str>) -> bool {
-    let r = ui.add_enabled(off.is_none(), |ui: &mut egui::Ui| kit::btn(ui, p, icon, if label { name } else { "" }));
-    r.on_hover_text(tip).on_disabled_hover_text(format!("{name}: {}", off.unwrap_or_default())).clicked()
+/// A button of a pane header; `off` is why it is disabled.
+fn head_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, tip: &str, off: Option<&str>) -> bool {
+    let r = ui.add_enabled(off.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, icon, tip));
+    match off {
+        Some(why) => r.on_disabled_hover_text(why).clicked(),
+        None => r.clicked(),
+    }
+}
+
+/// What a button of a pane header asks for; done once both panes are drawn.
+#[derive(Clone, Copy)]
+enum Act {
+    Open,
+    Sample,
+    Detect,
+    Undo,
+    Clear,
+    Swap,
+    Save,
+    Copy,
 }
 
 /// Whether a job begun at `since` has run long enough for a loading card: quick ones would only
@@ -4751,170 +5799,183 @@ impl State {
         }
     }
 
+    /// The mode, then its options. The buttons that act on a text are in the headers of the panes:
+    /// all of it up here took four rows of a small window.
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let ctx = ui.ctx().clone();
         egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 30.0;
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             ui.horizontal_wrapped(|ui| {
                 const MODES: [(Fmt, &str); 6] = [(Fmt::Sql, "SQL"), (Fmt::Markup, "XML / HTML"), (Fmt::Css, "CSS"), (Fmt::Yaml, "YAML ↔ JSON"), (Fmt::Toml, "TOML ↔ JSON"), (Fmt::Query, "Query ↔ JSON")];
-                let names = [t("Nhận dạng"), t("Ví dụ"), t("Đảo"), t("Xoá đầu vào"), t("Hoàn tác"), t("Mở tệp…"), t("Lưu kết quả…")];
-                let auto = t("Tự nhận dạng khi dán");
-                // 7 buttons, the check box, a divider (13) and 2 icons (24), with 10 gaps of 8; a
-                // labelled button is its text + 46 px, an icon-only one 30.
-                let check_w = ui.spacing().icon_width + ui.spacing().icon_spacing + text_w(ui, auto, egui::TextStyle::Button.resolve(ui.style()).size) + 4.0;
-                let fixed = check_w + 13.0 + 48.0 + 80.0;
-                let full = fixed + names.iter().map(|n| text_w(ui, n, 13.0) + 46.0).sum::<f32>();
-                let (labels, same_row) = tools_fit(ui.max_rect().width(), seg_w(ui, &MODES.map(|m| m.1)), full, fixed + names.len() as f32 * 30.0);
-
                 let mut f = self.opts.fmt;
                 if kit::seg(ui, p, &mut f, &MODES) {
                     self.opts.fmt = f;
-                }
-                if same_row {
-                    kit::tb_sep(ui, p);
-                } else {
-                    ui.end_row();
-                }
-                let has_out = self.has_output();
-                let empty = t("Đầu vào đang trống");
-                if tool_btn(ui, p, "search", names[0], labels, t("Chọn chế độ theo nội dung đầu vào (Ctrl+Shift+F)"), self.input.trim().is_empty().then_some(empty)) {
-                    self.detect_mode(&ctx);
-                }
-                ui.checkbox(&mut self.opts.auto_detect, auto).on_hover_text(t("Dán vào ô đầu vào trống sẽ tự chọn chế độ theo nội dung"));
-                if tool_btn(ui, p, "snippet", names[1], labels, t("Nạp một đoạn mẫu cho chế độ này"), None) {
-                    self.load_sample();
-                }
-                let swap_tip = match self.opts.fmt {
-                    Fmt::Yaml | Fmt::Query | Fmt::Toml => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
-                    Fmt::Markup | Fmt::Css | Fmt::Sql => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
-                };
-                if tool_btn(ui, p, "swap", names[2], labels, swap_tip, (!has_out).then_some(t("Chưa có kết quả để đảo"))) {
-                    self.swap();
-                }
-                if tool_btn(ui, p, "x", names[3], labels, t("Xoá ô đầu vào (Ctrl+Z để hoàn tác)"), self.input.is_empty().then_some(empty)) {
-                    self.replace_input(String::new());
-                    self.file_name = None;
-                    self.crlf = false;
-                }
-                // Always there, so the buttons after it do not jump when it becomes possible.
-                if tool_btn(ui, p, "history", names[4], labels, t("Khôi phục đầu vào trước lần thay gần nhất (Ctrl+Z)"), self.undo_input.is_none().then_some(t("Không có gì để hoàn tác"))) {
-                    self.undo_input(&ctx);
-                }
-                kit::tb_sep(ui, p);
-                let busy = self.files.is_some().then_some(t("Đang mở hoặc lưu một tệp"));
-                if tool_btn(ui, p, "folder", names[5], labels, t("Mở tệp vào ô đầu vào, hoặc kéo thả tệp vào cửa sổ; chế độ theo đuôi tệp (Ctrl+O)"), busy) {
-                    self.open_file(&ctx, None);
-                }
-                if tool_btn(ui, p, "save", names[6], labels, t("Lưu kết quả ra tệp (Ctrl+S)"), busy.or((!has_out).then_some(t("Chưa có kết quả để lưu")))) {
-                    self.save_file(&ctx);
                 }
                 let wrap_tip = if self.opts.wrap { t("Bỏ ngắt dòng (Alt+Z)") } else { t("Ngắt dòng dài theo bề rộng khung (Alt+Z)") };
                 if kit::icon_btn_on(ui, p, "wrap", wrap_tip, self.opts.wrap).clicked() {
                     self.opts.wrap = !self.opts.wrap;
                 }
-                kit::icon_btn(ui, p, "keyboard", "").on_hover_ui(|ui| {
+                let more = kit::icon_btn(ui, p, "more", t("Tự nhận dạng và phím tắt"));
+                egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.checkbox(&mut self.opts.auto_detect, t("Tự nhận dạng khi dán")).on_hover_text(t("Dán vào ô đầu vào trống sẽ tự chọn chế độ theo nội dung"));
+                    ui.separator();
                     ui.label(RichText::new(t("Phím tắt")).strong());
-                    for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("F7 / Shift+F7", t("Thay đổi kế tiếp / trước")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay")), ("Alt+Z", t("Ngắt dòng"))] {
-                        ui.horizontal(|ui| {
+                    egui::Grid::new("tb-format-keys").num_columns(2).spacing(egui::vec2(16.0, 6.0)).show(ui, |ui| {
+                        for (k, what) in [("Ctrl+O", t("Mở tệp")), ("Ctrl+S", t("Lưu kết quả")), ("Ctrl+Shift+C", t("Sao chép kết quả")), ("Ctrl+D", t("Bật / tắt xem khác biệt")), ("F7 / Shift+F7", t("Thay đổi kế tiếp / trước")), ("Ctrl+Shift+F", t("Nhận dạng chế độ")), ("Ctrl+Z", t("Khôi phục đầu vào vừa thay")), ("Alt+Z", t("Ngắt dòng"))] {
                             ui.label(RichText::new(k).monospace().color(p.accent));
                             ui.label(what);
-                        });
-                    }
+                            ui.end_row();
+                        }
+                    });
                 });
             });
-            ui.horizontal_wrapped(|ui| self.options(ui, p));
+            ui.horizontal_wrapped(|ui| {
+                let room = ui.max_rect().width();
+                let main = self.main_options(ui, p);
+                let more = self.more_width(ui);
+                if more == 0.0 || main + more <= room {
+                    self.more_options(ui, p, false);
+                } else {
+                    // Not enough room for all: the rest goes in a menu instead of another row.
+                    let b = kit::btn(ui, p, "sliders", t("Tuỳ chọn")).on_hover_text(t("Các tuỳ chọn khác của chế độ này"));
+                    let mut menu = egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    if self.demo_menu {
+                        menu = menu.open(true);
+                    }
+                    menu.show(|ui| {
+                        ui.set_width(320.0);
+                        ui.spacing_mut().interact_size.y = 30.0;
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                        self.more_options(ui, p, true);
+                    });
+                }
+            });
         });
         ui.painter().hline(ui.min_rect().x_range(), ui.min_rect().bottom() - 0.5, Stroke::new(1.0, p.border));
     }
 
-    fn indent_seg(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        named_seg(ui, p, t("Thụt lề"), t("Mỗi chế độ nhớ độ thụt lề riêng"), self.opts.indent_mut(), &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
-    }
-
-    /// "Pretty / minified" for the JSON a converter makes, then the indentation when pretty.
-    fn json_out_opts(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        named_seg(ui, p, "JSON", "", &mut self.opts.json_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
-        if !self.opts.json_min {
-            self.indent_seg(ui, p);
+    /// The options every mode shows in the row: what comes in, and pretty or minified. Returns their
+    /// width with the gap after each.
+    fn main_options(&mut self, ui: &mut egui::Ui, p: &Palette) -> f32 {
+        let gap = ui.spacing().item_spacing.x;
+        let mut w = 0.0;
+        fn one<T: PartialEq + Copy>(ui: &mut egui::Ui, p: &Palette, w: &mut f32, gap: f32, v: &mut T, items: &[(T, &str)]) {
+            *w += seg_w(ui, &items.iter().map(|i| i.1).collect::<Vec<_>>()) + gap;
+            kit::seg(ui, p, v, items);
         }
-    }
-
-    fn options(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let pretty = [(false, t("Định dạng đẹp")), (true, t("Rút gọn"))];
         let o = &mut self.opts;
         match o.fmt {
             Fmt::Sql => {
-                kit::seg(ui, p, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::SqlServer, "SQL Server")]);
-                named_seg(ui, p, t("Từ khóa"), "", &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
-                kit::seg(ui, p, &mut o.sql_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
-                if !self.opts.sql_min {
-                    self.indent_seg(ui, p);
-                    ui.checkbox(&mut self.opts.one_col, t("Mỗi cột một dòng"));
-                } else {
-                    hint(ui, p, t("Một dòng, bỏ chú thích (giữ gợi ý /*! */ và /*+ */)"));
-                }
+                one(ui, p, &mut w, gap, &mut o.dialect, &[(Dialect::MySql, "MySQL"), (Dialect::Postgres, "PostgreSQL"), (Dialect::SqlServer, "SQL Server")]);
+                one(ui, p, &mut w, gap, &mut o.sql_min, &pretty);
             }
             Fmt::Markup => {
-                kit::seg(ui, p, &mut o.markup, &[(Markup::Xml, "XML"), (Markup::Html, "HTML")]);
-                kit::seg(ui, p, &mut o.markup_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
-                if !self.opts.markup_min {
-                    self.indent_seg(ui, p);
-                }
+                one(ui, p, &mut w, gap, &mut o.markup, &[(Markup::Xml, "XML"), (Markup::Html, "HTML")]);
+                one(ui, p, &mut w, gap, &mut o.markup_min, &pretty);
             }
-            Fmt::Css => {
-                kit::seg(ui, p, &mut o.css_min, &[(false, t("Định dạng đẹp")), (true, t("Rút gọn"))]);
-                if !self.opts.css_min {
-                    self.indent_seg(ui, p);
-                }
+            Fmt::Css => one(ui, p, &mut w, gap, &mut o.css_min, &pretty),
+            Fmt::Yaml => one(ui, p, &mut w, gap, &mut o.yaml_dir, &[(Dir::A2B, "YAML → JSON"), (Dir::B2A, "JSON → YAML")]),
+            Fmt::Toml => one(ui, p, &mut w, gap, &mut o.toml_dir, &[(Dir::A2B, "TOML → JSON"), (Dir::B2A, "JSON → TOML")]),
+            Fmt::Query => one(ui, p, &mut w, gap, &mut o.qs_dir, &[(Dir::A2B, "Query → JSON"), (Dir::B2A, "JSON → Query")]),
+        }
+        if o.json_out() {
+            one(ui, p, &mut w, gap, &mut o.json_min, &pretty);
+        }
+        w
+    }
+
+    /// The width `more_options` takes in the row, without its hint (which can shrink to an icon).
+    fn more_width(&self, ui: &egui::Ui) -> f32 {
+        let gap = ui.spacing().item_spacing.x;
+        let named = |name: &str, labels: &[&str]| text_w(ui, name, 12.0) + gap + seg_w(ui, labels) + gap;
+        let check = |label: &str| ui.spacing().icon_width + ui.spacing().icon_spacing + text_w(ui, label, egui::TextStyle::Button.resolve(ui.style()).size) + 4.0 + gap;
+        let indent = || named(t("Thụt lề"), &["2", "4", "Tab"]);
+        let info = 24.0 + gap;
+        let o = &self.opts;
+        let w = match o.fmt {
+            Fmt::Sql => named(t("Từ khóa"), &["SELECT", "select", t("Giữ nguyên")]) + if o.sql_min { info } else { indent() + check(t("Mỗi cột một dòng")) },
+            Fmt::Markup | Fmt::Css => if o.minified() { 0.0 } else { indent() },
+            Fmt::Yaml if o.yaml_dir == Dir::B2A => named(t("Thụt lề"), &["2", "4"]) + check(t("Sắp xếp khóa")) + check(t("Mảng → nhiều tài liệu (---)")),
+            Fmt::Toml if o.toml_dir == Dir::B2A => check(t("Sắp xếp khóa")) + info,
+            Fmt::Query if o.qs_dir == Dir::B2A => check(t("Khoảng trắng thành +")) + check(t("Sắp xếp khóa")),
+            Fmt::Yaml | Fmt::Toml | Fmt::Query => check(t("Sắp xếp khóa")) + info + if o.json_min { 0.0 } else { indent() },
+        };
+        // The last gap is not used.
+        (w - gap).max(0.0)
+    }
+
+    /// The other options of the mode, in the row or (`menu`) one under the other.
+    fn more_options(&mut self, ui: &mut egui::Ui, p: &Palette, menu: bool) {
+        fn row(ui: &mut egui::Ui, menu: bool, add: impl FnOnce(&mut egui::Ui)) {
+            if menu {
+                ui.horizontal(add);
+            } else {
+                add(ui);
             }
-            Fmt::Yaml => {
-                kit::seg(ui, p, &mut o.yaml_dir, &[(Dir::A2B, "YAML → JSON"), (Dir::B2A, "JSON → YAML")]);
-                if self.opts.yaml_dir == Dir::A2B {
-                    self.json_out_opts(ui, p);
-                } else {
-                    // YAML has no tabs: 2 or 4 spaces (a tab chosen for JSON reads as 2).
-                    let ind = self.opts.indent_mut();
-                    let mut spaces = if *ind == Indent::Four { Indent::Four } else { Indent::Two };
-                    if named_seg(ui, p, t("Thụt lề"), t("YAML chỉ thụt lề bằng dấu cách"), &mut spaces, &[(Indent::Two, "2"), (Indent::Four, "4")]) {
-                        *ind = spaces;
+        }
+        let o = &mut self.opts;
+        if o.fmt == Fmt::Sql {
+            row(ui, menu, |ui| {
+                named_seg(ui, p, t("Từ khóa"), "", &mut o.case, &[(KwCase::Upper, "SELECT"), (KwCase::Lower, "select"), (KwCase::Keep, t("Giữ nguyên"))]);
+            });
+        }
+        if o.fmt == Fmt::Yaml && o.yaml_dir == Dir::B2A {
+            // YAML has no tabs: 2 or 4 spaces (a tab chosen for JSON reads as 2).
+            let ind = o.indent_mut();
+            let mut spaces = if *ind == Indent::Four { Indent::Four } else { Indent::Two };
+            row(ui, menu, |ui| {
+                if named_seg(ui, p, t("Thụt lề"), t("YAML chỉ thụt lề bằng dấu cách"), &mut spaces, &[(Indent::Two, "2"), (Indent::Four, "4")]) {
+                    *ind = spaces;
+                }
+            });
+        } else if !o.minified() && (o.json_out() || matches!(o.fmt, Fmt::Sql | Fmt::Markup | Fmt::Css)) {
+            row(ui, menu, |ui| {
+                named_seg(ui, p, t("Thụt lề"), t("Mỗi chế độ nhớ độ thụt lề riêng"), o.indent_mut(), &[(Indent::Two, "2"), (Indent::Four, "4"), (Indent::Tab, "Tab")]);
+            });
+        }
+        match o.fmt {
+            Fmt::Sql if o.sql_min => hint(ui, p, t("Một dòng, bỏ chú thích (giữ gợi ý /*! */ và /*+ */)"), menu),
+            Fmt::Sql => {
+                ui.checkbox(&mut o.one_col, t("Mỗi cột một dòng"));
+            }
+            Fmt::Markup | Fmt::Css => {}
+            Fmt::Yaml | Fmt::Toml | Fmt::Query => {
+                if o.fmt == Fmt::Query && o.qs_dir == Dir::B2A {
+                    ui.checkbox(&mut o.qs_plus, t("Khoảng trắng thành +"));
+                }
+                ui.checkbox(&mut o.sort_keys, t("Sắp xếp khóa")).on_hover_text(t("Xếp khóa của mọi đối tượng theo thứ tự chữ cái (danh sách giữ nguyên thứ tự)"));
+                match (o.fmt, o.json_out()) {
+                    (Fmt::Yaml, true) => hint(ui, p, t("Hỗ trợ: map, list, neo & và *, gộp <<, khối | >, [ ] { }, chú thích; nhiều tài liệu --- thành mảng"), menu),
+                    (Fmt::Yaml, false) => {
+                        ui.checkbox(&mut o.yaml_docs, t("Mảng → nhiều tài liệu (---)")).on_hover_text(t("Mỗi phần tử của mảng gốc thành một tài liệu YAML, ngăn bằng ---, như tệp manifest Kubernetes"));
                     }
-                }
-                self.sort_check(ui);
-                if self.opts.yaml_dir == Dir::B2A {
-                    ui.checkbox(&mut self.opts.yaml_docs, t("Mảng → nhiều tài liệu (---)")).on_hover_text(t("Mỗi phần tử của mảng gốc thành một tài liệu YAML, ngăn bằng ---, như tệp manifest Kubernetes"));
-                } else {
-                    hint(ui, p, t("Hỗ trợ: map, list, chuỗi, số, | >, [ ] { } một dòng, chú thích; nhiều tài liệu --- thành mảng"));
-                }
-            }
-            Fmt::Toml => {
-                kit::seg(ui, p, &mut o.toml_dir, &[(Dir::A2B, "TOML → JSON"), (Dir::B2A, "JSON → TOML")]);
-                if self.opts.toml_dir == Dir::A2B {
-                    self.json_out_opts(ui, p);
-                    self.sort_check(ui);
-                    hint(ui, p, t("Ngày giờ, inf và nan thành chuỗi"));
-                } else {
-                    self.sort_check(ui);
-                    hint(ui, p, t("JSON phải là đối tượng; TOML không có null"));
-                }
-            }
-            Fmt::Query => {
-                kit::seg(ui, p, &mut o.qs_dir, &[(Dir::A2B, "Query → JSON"), (Dir::B2A, "JSON → Query")]);
-                if self.opts.qs_dir == Dir::A2B {
-                    self.json_out_opts(ui, p);
-                    self.sort_check(ui);
-                    hint(ui, p, t("Nhận URL, query string, mỗi tham số một dòng hoặc multipart/form-data"));
-                } else {
-                    ui.checkbox(&mut self.opts.qs_plus, t("Khoảng trắng thành +"));
-                    self.sort_check(ui);
+                    (Fmt::Toml, true) => hint(ui, p, t("Ngày giờ, inf và nan thành chuỗi"), menu),
+                    (Fmt::Toml, false) => hint(ui, p, t("JSON phải là đối tượng; TOML không có null"), menu),
+                    (Fmt::Query, true) => hint(ui, p, t("Nhận URL, query string, mỗi tham số một dòng hoặc multipart/form-data"), menu),
+                    _ => {}
                 }
             }
         }
     }
 
-    /// "Sort keys" for the converters.
-    fn sort_check(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.opts.sort_keys, t("Sắp xếp khóa")).on_hover_text(t("Xếp khóa của mọi đối tượng theo thứ tự chữ cái (danh sách giữ nguyên thứ tự)"));
+    /// Does what a pane header's button asked for.
+    fn act(&mut self, ctx: &egui::Context, act: Act) {
+        match act {
+            Act::Open => self.open_file(ctx, None),
+            Act::Sample => self.load_sample(),
+            Act::Detect => self.detect_mode(ctx),
+            Act::Undo => self.undo_input(ctx),
+            Act::Clear => {
+                self.replace_input(String::new());
+                self.file_name = None;
+                self.crlf = false;
+            }
+            Act::Swap => self.swap(),
+            Act::Save => self.save_file(ctx),
+            Act::Copy => self.copy_output(ctx),
+        }
     }
 
     fn panes(&mut self, ui: &mut egui::Ui, p: &Palette, page: egui::Rect) {
@@ -4928,14 +5989,18 @@ impl State {
             let w = (area.width() - gap) / 2.0;
             (egui::Rect::from_min_size(area.min, egui::vec2(w, area.height())), egui::Rect::from_min_max(egui::pos2(area.min.x + w + gap, area.min.y), area.max))
         } else {
-            let h = (area.height() - gap) / 2.0;
+            // Stacked, the result gets the larger part: it has more lines than what was pasted.
+            let h = ((area.height() - gap) * 0.42).round();
             (egui::Rect::from_min_size(area.min, egui::vec2(area.width(), h)), egui::Rect::from_min_max(egui::pos2(area.min.x, area.min.y + h + gap), area.max))
         };
         let (lin, lout) = langs(&self.opts);
         let mut left = ui.new_child(egui::UiBuilder::new().max_rect(a).layout(egui::Layout::top_down(egui::Align::Min)));
-        self.input_pane(&mut left, p, a, lin);
+        let mut act = self.input_pane(&mut left, p, a, lin);
         let mut right = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::top_down(egui::Align::Min)));
-        self.output_pane(&mut right, p, b, lout);
+        act = self.output_pane(&mut right, p, b, lout).or(act);
+        if let Some(act) = act {
+            self.act(&ui.ctx().clone(), act);
+        }
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
             let painter = ui.painter().clone().with_layer_id(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("tb-format-drop")));
             painter.rect(area, 8.0, p.bg.gamma_multiply(0.9), Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
@@ -4951,6 +6016,7 @@ impl State {
         ui.painter().hline(head.x_range().shrink(1.0), head.bottom(), Stroke::new(1.0, p.border));
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(egui::vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         row.set_clip_rect(head.intersect(ui.clip_rect()));
+        row.spacing_mut().item_spacing.x = 6.0;
         row.label(RichText::new(title).size(12.5).strong().color(p.fg));
         // Painted here at its own height: `kit::badge` is a frame, and a frame in a centred row
         // stretches to the row's full 34 px.
@@ -4962,11 +6028,29 @@ impl State {
         egui::Rect::from_min_max(egui::pos2(rect.min.x + 1.0, head.bottom() + 1.0), rect.max - egui::vec2(1.0, 1.0))
     }
 
-    fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
+    fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) -> Option<Act> {
         let (lines, chars) = self.in_counts.get(self.in_rev, &self.input);
         let file = self.file_name.clone();
+        let mut act = None;
+        let blank = self.input.trim().is_empty().then_some(t("Đầu vào đang trống"));
+        let no_undo = self.undo_input.is_none().then_some(t("Không có gì để hoàn tác"));
+        let busy = self.files.is_some().then_some(t("Đang mở hoặc lưu một tệp"));
         let body = Self::pane_frame(ui, p, rect, t("Đầu vào"), lang, |ui| {
-            head_text(ui, &tf(format!("{lines} dòng · {chars} ký tự")), "", p.fg3);
+            // From the right edge.
+            for (icon, tip, off, what) in [
+                ("x", t("Xoá ô đầu vào (Ctrl+Z để hoàn tác)"), self.input.is_empty().then_some(t("Đầu vào đang trống")), Act::Clear),
+                ("history", t("Khôi phục đầu vào trước lần thay gần nhất (Ctrl+Z)"), no_undo, Act::Undo),
+                ("search", t("Chọn chế độ theo nội dung đầu vào (Ctrl+Shift+F)"), blank, Act::Detect),
+                ("snippet", t("Nạp một đoạn mẫu cho chế độ này"), None, Act::Sample),
+                ("folder", t("Mở tệp vào ô đầu vào, hoặc kéo thả tệp vào cửa sổ; chế độ theo đuôi tệp (Ctrl+O)"), busy, Act::Open),
+            ] {
+                if head_btn(ui, p, icon, tip, off) {
+                    act = Some(what);
+                }
+            }
+            if chars > 0 {
+                head_text(ui, &tf(format!("{lines} dòng · {chars} ký tự")), "", p.fg3);
+            }
             if let Some(name) = file {
                 head_text(ui, &name, &name, p.fg2);
             }
@@ -5021,20 +6105,31 @@ impl State {
         if was_blank && resp.inner.changed() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
             self.pasted = true;
         }
+        act
     }
 
-    fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) {
-        let ctx = ui.ctx().clone();
+    fn output_pane(&mut self, ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, lang: syntax::Lang) -> Option<Act> {
         let ok = self.has_output();
         let (lines, chars) = self.out_counts.get(self.out_rev, &self.output);
         let (pending, ms) = (self.pending, self.ms);
         let (in_bytes, out_bytes) = (self.input.len(), self.output.len());
-        let mut copy = false;
+        let mut act = None;
+        let busy = self.files.is_some().then_some(t("Đang mở hoặc lưu một tệp"));
+        let swap_tip = match self.opts.fmt {
+            Fmt::Yaml | Fmt::Query | Fmt::Toml => t("Dùng kết quả làm đầu vào và đổi chiều chuyển đổi"),
+            Fmt::Markup | Fmt::Css | Fmt::Sql => t("Dùng kết quả làm đầu vào và đổi giữa định dạng đẹp / thu gọn"),
+        };
         let mut show_diff = self.show_diff;
         let title = if show_diff { t("Khác biệt") } else { t("Kết quả") };
         let body = Self::pane_frame(ui, p, rect, title, if show_diff { syntax::Lang::Diff } else { lang }, |ui| {
-            if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", "")).on_hover_text(t("Sao chép kết quả (Ctrl+Shift+C)")).on_disabled_hover_text(t("Chưa có kết quả để sao chép")).clicked() {
-                copy = true;
+            for (icon, tip, off, what) in [
+                ("copy", t("Sao chép kết quả (Ctrl+Shift+C)"), (!ok).then_some(t("Chưa có kết quả để sao chép")), Act::Copy),
+                ("save", t("Lưu kết quả ra tệp (Ctrl+S)"), busy.or((!ok).then_some(t("Chưa có kết quả để lưu"))), Act::Save),
+                ("swap", swap_tip, (!ok).then_some(t("Chưa có kết quả để đảo")), Act::Swap),
+            ] {
+                if head_btn(ui, p, icon, tip, off) {
+                    act = Some(what);
+                }
             }
             if kit::icon_btn_on(ui, p, "diff", t("Xem khác biệt giữa đầu vào và kết quả (Ctrl+D)"), show_diff).clicked() {
                 show_diff = !show_diff;
@@ -5052,9 +6147,6 @@ impl State {
             }
         });
         self.show_diff = show_diff;
-        if copy {
-            self.copy_output(&ctx);
-        }
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink(6.0)).layout(egui::Layout::top_down(egui::Align::Min)));
         if self.input.trim().is_empty() {
             let mut load = false;
@@ -5078,7 +6170,7 @@ impl State {
             if load {
                 self.load_sample();
             }
-            return;
+            return act;
         }
         if let Some(e) = self.error.clone() {
             let mut go = false;
@@ -5110,7 +6202,7 @@ impl State {
             }
             inner.add_space(6.0);
             if self.output.is_empty() {
-                return;
+                return act;
             }
             inner.label(RichText::new(t("Kết quả lần trước:")).size(11.5).color(p.fg3));
         }
@@ -5118,12 +6210,12 @@ impl State {
             if is_slow(&inner, self.pending_since) {
                 kit::loading(&mut inner, p, t("Đang định dạng…"));
             }
-            return;
+            return act;
         }
         let stale = self.error.is_some();
         if self.show_diff && !stale {
             self.diff_view(&mut inner, p);
-            return;
+            return act;
         }
         let font = egui::FontId::monospace(12.5);
         let (dark, fg, dim) = (p.dark, p.fg, p.fg3);
@@ -5140,6 +6232,7 @@ impl State {
         egui::ScrollArea::new([!wrap, true]).id_salt("tb-format-out").auto_shrink(false).show(&mut inner, |ui| {
             ui.add(egui::TextEdit::multiline(&mut text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(size - egui::vec2(12.0, 12.0)).layouter(&mut lay));
         });
+        act
     }
 
     /// Takes in a finished comparison and starts one when the texts changed since the last: on a
@@ -6138,14 +7231,6 @@ a: 1"), Some("YAML → JSON"));
     }
 
     #[test]
-    fn toolbar_drops_labels_before_it_takes_a_second_row() {
-        assert_eq!(tools_fit(1600.0, 500.0, 900.0, 500.0), (true, true));
-        assert_eq!(tools_fit(1076.0, 500.0, 900.0, 500.0), (false, true));
-        assert_eq!(tools_fit(1000.0, 500.0, 900.0, 500.0), (true, false));
-        assert_eq!(tools_fit(560.0, 500.0, 900.0, 500.0), (false, false));
-    }
-
-    #[test]
     fn undo_brings_back_the_mode_but_keeps_the_settings() {
         let old = Opts { fmt: Fmt::Yaml, ..Opts::default() };
         let mut now = Opts { yaml_dir: Dir::B2A, sort_keys: true, ..old };
@@ -6154,6 +7239,168 @@ a: 1"), Some("YAML → JSON"));
         assert_eq!((back.fmt, back.yaml_dir), (Fmt::Yaml, Dir::A2B));
         assert!(back.sort_keys);
         assert_eq!(back.indent(), Indent::Four);
+    }
+
+    /// Random texts made of `atoms`.
+    fn soups(atoms: &[&str], n: usize, len: usize, mut each: impl FnMut(&str)) {
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..n {
+            let k = 1 + rnd(len);
+            each(&(0..k).map(|_| atoms[rnd(atoms.len())]).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn sql_formatting_keeps_every_token_and_is_stable() {
+        let atoms = [
+            "select ", "from ", "where ", "and ", "or ", "between ", "case ", "when ", "then ", "else ", "end ", "begin ", "if ", "loop ", "while ", "do ", "end if;", "repeat ", "until ", "declare ", "set ", "update ", "insert ", "into ",
+            "values ", "delete ", "with ", "as ", "join ", "on ", "union ", "all ", "create ", "table ", "order ", "by ", "go\n", "last ", "count", "merge ", "try ", "catch ", "distinct ", "is ", "grant ", "a", " b ", "t.x ", "1", " 2.5 ", "'s'",
+            "\"q\"", "@v", ":p", "?", "(", ")", "(", ")", ",", ",", ";", ";", "[1]", "=", "-", "+", "*", "<", ">", "!", "~", "|", "::", "-- c\n", "/* d */", "\n", "\n", " ",
+        ];
+        let kinds = |src: &str, d: Dialect| -> Vec<Tk> {
+            let chars: Vec<char> = src.chars().collect();
+            sql_tokens(&chars, d).unwrap().into_iter().map(|t| if let Tk::Word(w) = t.k { Tk::Word(w.to_lowercase()) } else { t.k }).collect()
+        };
+        let mut done = 0;
+        soups(&atoms, 6000, 40, |src| {
+            for d in [Dialect::MySql, Dialect::Postgres, Dialect::SqlServer] {
+                let Ok(out) = sql_d(src, d) else { continue };
+                done += 1;
+                assert_eq!(kinds(&out, d), kinds(src, d), "{d:?} {src:?}\n{out}");
+            }
+        });
+        assert!(done > 1000, "{done}");
+        // Real statements with their spaces turned into line breaks and comments at random.
+        let real = [
+            (Dialect::MySql, "create procedure p(in a int, out b int) begin declare n int default 0; l1: loop if a = 1 and b < 2 then leave l1; elseif a > 2 then set n = n + 1; else update t set x = case when a then 1 when b then 2 else 3 end, y = 2 where i = -1; end if; end loop; case n when 1 then select 1; else select 2; end case; while n > 0 do set n = n - 1; end while; repeat set n = 2; until n > 1 end repeat; end"),
+            (Dialect::MySql, "insert into t (a, b) values (1, 'x'), (2, 'y') on duplicate key update a = values(a), b = if(a > 1, 2, 3); delete from t where a between 1 and 2 and b = 3 limit 5; grant select, insert on x.* to 'u'@'h'"),
+            (Dialect::Postgres, "with a as (select x, sum(y) over (partition by x order by z rows between 1 preceding and current row) from t where y is distinct from 1), b as (select 1) select a.x, case when a.x !~* 'k' then 1 when a.x is null then (select max(q) from u) end as last, y::int from a left join lateral (select 2) l on true and l.a <-> 3 where a.x in (1, 2) or a.y = -1 order by 1 desc limit 5; update t set a = 1, b = 2 returning *"),
+            (Dialect::SqlServer, "declare @a int = 1; if @a > 0 begin set @a = 2; select top (5) a, b from t where a = 1 and b between 1 and 2; end else begin update t set a += 1 where b = 2; end; begin try begin transaction; exec p @a; commit; end try begin catch rollback; end catch; merge into t using s on t.i = s.i when matched then update set t.a = s.a when not matched then insert (a) values (s.a);"),
+        ];
+        let mut seed = 7usize;
+        for (d, src) in real {
+            for _ in 0..400 {
+                let src: String = src
+                    .split_inclusive(' ')
+                    .map(|w| {
+                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) % (1 << 31);
+                        match (seed >> 8) % 12 {
+                            0 | 1 => format!("{}\n", w.trim_end()),
+                            2 if (seed >> 16) % 3 == 0 => format!("{w}-- c\n"),
+                            3 if (seed >> 16) % 3 == 0 => format!("{w}/* d */ "),
+                            4 if (seed >> 16) % 3 == 0 => format!("{w}\n-- own\n"),
+                            _ => w.to_string(),
+                        }
+                    })
+                    .collect();
+                let out = sql_d(&src, d).unwrap();
+                assert_eq!(kinds(&out, d), kinds(&src, d), "{src}\n{out}");
+                assert_eq!(sql_d(&out, d).unwrap(), out, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn css_and_markup_formatting_change_no_meaning_and_are_stable() {
+        let css = ["a", ".b", " ", "\n", "{", "}", "{", "}", ";", ":", ",", ">", "~", "&", "(", ")", "@media ", "--x:", "url(//a;b)", "\"s;}\"", "\\,", "/* c */", "1px", "+", "#{$i}"];
+        soups(&css, 6000, 24, |src| {
+            let Ok(out) = css_pretty(src, Indent::Two) else { return };
+            assert_eq!(css_pretty(&out, Indent::Two).unwrap(), out, "{src:?}");
+        });
+        let html = ["<p>", "</p>", "<div>", "</div>", "<b>", "</b>", "<b>", "</b>", "<br>", "<li>", "<td>", "<tr>", "<table>", "</table>", "<button>", "</button>", "<pre> x\n y</pre>", "<!-- c -->", "<script>s</script>", "<x-y>", "</x-y>", "word", "word", " ", " ", "\n", "\n", "<input>", "<?php e ?>"];
+        soups(&html, 6000, 24, |src| {
+            let out = markup_pretty(src, true, Indent::Two).unwrap();
+            assert_eq!(markup_pretty(&out, true, Indent::Two).unwrap(), out, "{src:?}");
+        });
+        let xml = ["<a>", "</a>", "<b k=\"1\">", "</b>", "<c/>", "text", " ", "\n", "<!-- c -->", "<![CDATA[ x ]]>"];
+        soups(&xml, 6000, 12, |src| {
+            let src = format!("<r>{src}</r>");
+            let Ok(out) = markup_pretty(&src, false, Indent::Two) else { return };
+            assert_eq!(markup_pretty(&out, false, Indent::Two).unwrap(), out, "{src:?}");
+            assert_eq!(markup_minify(&out, false).unwrap(), markup_minify(&src, false).unwrap(), "{src:?}");
+        });
+    }
+
+    #[test]
+    fn sql_names_operators_and_client_lines_survive() {
+        // Column and table names keep their case: MySQL gives them back as written.
+        assert_eq!(sql("select count, last, max(rank) from Transaction as First"), "SELECT\n  count,\n  last,\n  MAX(rank)\nFROM Transaction AS First\n");
+        assert_eq!(sql("select a<=>b, @`x y`, 2fa.code from t"), "SELECT\n  a <=> b,\n  @`x y`,\n  2fa.code\nFROM t\n");
+        assert_eq!(sql("grant select, insert on x.* to 'u'@'%'"), "GRANT SELECT, INSERT ON x.* TO 'u'@'%'\n");
+        let pg = |s: &str| sql_d(s, Dialect::Postgres).unwrap();
+        assert_eq!(pg("select a!~*'x', b <-> c, d=-1"), "SELECT\n  a !~* 'x',\n  b <-> c,\n  d = -1\n");
+        assert_eq!(pg("select 'a'\n'b'"), "SELECT\n  'a'\n  'b'\n");
+        assert_eq!(pg("copy t from stdin;\n1\tit's\n\\.\nselect 1"), "copy t\nFROM stdin;\n1\tit's\n\\.\n\nSELECT\n  1\n");
+        assert_eq!(sql_d("select 1\ngo 5\nselect 2", Dialect::SqlServer).unwrap(), "SELECT\n  1\nGO 5\n\nSELECT\n  2\n");
+        assert_eq!(sql_d("set @a += 1", Dialect::SqlServer).unwrap(), "SET @a += 1\n");
+    }
+
+    #[test]
+    fn sql_blocks_and_cases_are_indented() {
+        let src = "delimiter //\ncreate procedure p() begin l: loop if a then leave l; else set x = 1; end if; end loop; end//\ndelimiter ;";
+        assert_eq!(
+            sql(src),
+            "delimiter //\n\nCREATE PROCEDURE p()\nBEGIN\n  l: LOOP\n    IF a THEN\n      LEAVE l;\n    ELSE\n      SET x = 1;\n    END IF;\n  END LOOP;\nEND //\n\ndelimiter ;\n"
+        );
+        assert_eq!(sql("select case when a then 1 end, case when a then 1 when b then 2 end from t"), "SELECT\n  CASE WHEN a THEN 1 END,\n  CASE\n    WHEN a THEN 1\n    WHEN b THEN 2\n  END\nFROM t\n");
+        // BEGIN alone starts a transaction, not a block.
+        assert_eq!(sql("begin; select 1; end"), "BEGIN;\n\nSELECT\n  1;\n\nEND\n");
+        // A BETWEEN inside brackets does not swallow the next AND of the WHERE.
+        assert_eq!(sql("select 1 from t where f(a between 1 and 2) and b and c"), "SELECT\n  1\nFROM t\nWHERE f(a BETWEEN 1 AND 2)\n  AND b\n  AND c\n");
+    }
+
+    #[test]
+    fn html_and_xml_keep_the_space_that_shows() {
+        let h = |s: &str| markup_pretty(s, true, Indent::Two).unwrap();
+        // No space appears between glued words, none is lost inside an inline tag.
+        assert_eq!(h("<div>a<b> b </b>c<div>d</div>e</div>"), "<div>\n  a<b> b </b>c\n  <div>d</div>\n  e\n</div>\n");
+        assert_eq!(markup_minify("<p>a<b> b</b> <button> x </button></p>", true).unwrap(), "<p>a<b> b</b> <button>x</button></p>");
+        // End tags that may be left out come where a browser puts them.
+        assert_eq!(markup_minify("<table><tr><td>1<td>2<tr><td>3</table><p>a<div>b</div>", true).unwrap(), "<table><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></table><p>a</p><div>b</div>");
+        // <style> is laid out as CSS; a template language in it leaves it alone.
+        assert_eq!(h("<style>a{b:c}</style>"), "<style>\n  a {\n    b: c;\n  }\n</style>\n");
+        assert_eq!(h("<style>a{b:{{c}}}</style>"), "<style>a{b:{{c}}}</style>\n");
+        let x = |s: &str| markup_pretty(s, false, Indent::Two).unwrap();
+        assert_eq!(x("<a><p>x <b>y</b> z</p><c> </c><d><![CDATA[1\n2]]></d></a>"), "<a>\n  <p>x <b>y</b> z</p>\n  <c> </c>\n  <d><![CDATA[1\n2]]></d>\n</a>\n");
+    }
+
+    #[test]
+    fn css_escapes_comments_and_urls_are_copied() {
+        let c = |s: &str| css_pretty(s, Indent::Two).unwrap();
+        assert_eq!(c(".w-\\(1\\,2\\){a:b;/* why */c:url(//x/;y)}"), ".w-\\(1\\,2\\) {\n  a: b; /* why */\n  c: url(//x/;y);\n}\n");
+        assert_eq!(c("a{// it's\nb:c}"), "a {\n  // it's\n  b: c;\n}\n");
+        assert_eq!(c("a{--x:{b:c;d:e};f:g}"), "a {\n  --x: {b:c;d:e};\n  f: g;\n}\n");
+        assert_eq!(css_minify("a{margin:1px/**/2px/* x */;}").unwrap(), "a{margin:1px/**/2px}");
+        let e = css_pretty("a { width: calc(1px;\n}", Indent::Two).unwrap_err();
+        assert_eq!((e.line, e.col), (1, 16));
+    }
+
+    #[test]
+    fn yaml_anchors_merges_and_long_values() {
+        let j = |s: &str| parse_yaml_stream(s).map(|v| to_json_min(&v).trim_end().to_string());
+        assert_eq!(j("b: &b\n  x: 1\n  y: 2\nc:\n  <<: *b\n  y: 3\n").unwrap(), r#"{"b":{"x":1,"y":2},"c":{"x":1,"y":3}}"#);
+        assert_eq!(j("- &a one\n- *a\n- &m\n  k: v\n- {<<: *m, z: [*a]}\n").unwrap(), r#"["one","one",{"k":"v"},{"k":"v","z":["one"]}]"#);
+        assert_eq!(j("a: [\n  1, # c\n  'x'\n]\nb: 2\n").unwrap(), r#"{"a":[1,"x"],"b":2}"#);
+        assert_eq!(j("a: one\n  two\n\n  three\nb: \"p\n  q\"\n").unwrap(), r#"{"a":"one two\nthree","b":"p q"}"#);
+        assert_eq!(j("a: >\n  x\n    y\n  z\nb: |1\n  p\n").unwrap(), r#"{"a":"x\n  y\nz\n","b":" p\n"}"#);
+        // Errors point at the line they are on.
+        let e = parse_yaml_stream("a: [\n  1,\n  2 3: 4\n]\n").unwrap_err();
+        assert_eq!(e.line, 3);
+        assert_eq!((parse_yaml_stream("a: 1\nb: *no\n").unwrap_err().line, parse_yaml_stream("a: &x 1\nb:\n  <<: *x\n").unwrap_err().line), (2, 3));
+        // Aliases of aliases that would fill the memory are refused.
+        let mut bomb = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
+        for k in 1..12 {
+            bomb.push_str(&format!("a{k}: &a{k} [{}]\n", vec![format!("*a{}", k - 1); 10].join(", ")));
+        }
+        assert!(parse_yaml_stream(&bomb).is_err());
+        // A key "<<" from JSON stays a key.
+        assert_eq!(to_yaml(&parse_json(r#"{"<<":1}"#).unwrap()), "\"<<\": 1\n");
     }
 
     #[test]
