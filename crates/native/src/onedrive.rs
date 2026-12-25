@@ -2716,7 +2716,7 @@ fn modal_w(ctx: &egui::Context, want: f32) -> f32 {
 fn pill(ui: &mut egui::Ui, p: &Palette, state: &str, full: bool) -> egui::Response {
     let (txt, fg, bg) = badge(state, p.dark);
     let g = full.then(|| ui.painter().layout_no_wrap(state_name(txt).to_string(), egui::FontId::proportional(12.0), fg));
-    let w = g.as_ref().map_or(28.0, |g| g.size().x + 34.0);
+    let w = g.as_ref().map_or(28.0, |g| g.size().x + 36.0);
     let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 20.0), Sense::hover());
     // On the card's colour first: the tint alone faded into a selected row.
     ui.painter().rect_filled(r, 10.0, surfaces(p).1);
@@ -2725,7 +2725,7 @@ fn pill(ui: &mut egui::Ui, p: &Palette, state: &str, full: bool) -> egui::Respon
     crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(ix, r.center().y), egui::Vec2::splat(13.0)), state_icon(state), 13.0, fg);
     match g {
         Some(g) => {
-            ui.painter().galley(egui::pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0), g, fg);
+            ui.painter().galley(egui::pos2(r.left() + 26.0, r.center().y - g.size().y / 2.0), g, fg);
             resp
         }
         None => resp.on_hover_text(state_name(txt)),
@@ -4667,6 +4667,10 @@ fn plan_paste(srcs: &[PathBuf], dest: &Path, cut: bool, probe: &dyn Fn(&Path) ->
         let conflict = !same && taken(&dst, &out);
         out.push(PasteItem { src: s.clone(), dst, conflict });
     }
+    // `X\a\a` pasted into `X`: replacing `X\a` would write over the item while it is read.
+    if let Some(s) = srcs.iter().find(|s| out.iter().any(|i| i.conflict && inside(s, &i.dst))) {
+        return Err(format!("{}: {}", name_of(s), in_the_way()));
+    }
     Ok(out)
 }
 
@@ -4878,14 +4882,37 @@ fn same_or_inside(src: &Path, dst: &Path) -> bool {
     }
 }
 
+/// Why an item inside the very folder it would be merged into is refused.
+fn in_the_way() -> &'static str {
+    crate::i18n::t("đang nằm trong thư mục cùng tên sẽ bị ghi đè; hãy đổi tên một trong hai trước")
+}
+
+/// Puts `from` at `to`. Without `replace` nothing there is ever replaced, not even a file that
+/// came in a moment ago: an AlreadyExists error, decided by Windows in one step.
+fn put(from: &Path, to: &Path, replace: bool) -> std::io::Result<()> {
+    if replace {
+        return std::fs::rename(from, to);
+    }
+    rename_new(from, to).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { taken_err(to) } else { e })
+}
+
+fn taken_err(p: &Path) -> std::io::Error {
+    let name = name_of(p);
+    std::io::Error::new(std::io::ErrorKind::AlreadyExists, crate::i18n::tf(format!("{name} đã tồn tại")))
+}
+
 fn stopped_err() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Interrupted, crate::i18n::t("đã dừng"))
 }
 
 /// Copies file `src` to `dst` through `<dst>.devsuite-part` (renamed over `dst` once whole, so
 /// a stopped copy never leaves half a file in place of the old one), keeping its modified time.
-fn copy_file(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
+/// A file at `dst` is replaced only with `replace` (see `put`).
+fn copy_file(src: &Path, dst: &Path, replace: bool, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
     use std::io::{Read, Write};
+    if !replace && dst.symlink_metadata().is_ok() {
+        return Err(taken_err(dst));
+    }
     let mut r = std::fs::File::open(src)?;
     let (part, mut w) = create_part(dst)?;
     let res = (|| {
@@ -4913,7 +4940,7 @@ fn copy_file(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBoo
             w.sync_all()?;
         }
         drop(w);
-        std::fs::rename(&part, dst)
+        put(&part, dst, replace)
     })();
     if res.is_err() {
         // Only the part file this copy created (never one that was there).
@@ -4923,8 +4950,8 @@ fn copy_file(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBoo
 }
 
 /// Copies `src` (a file, or a folder and everything in it) to `dst`, merging into a folder that
-/// is there and replacing files. Links are not copied.
-fn copy_tree(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
+/// is there; files there are replaced only with `replace`. Links are not copied.
+fn copy_tree(src: &Path, dst: &Path, replace: bool, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
     if cancel.load(Ordering::Relaxed) {
         return Err(stopped_err());
     }
@@ -4939,31 +4966,41 @@ fn copy_tree(src: &Path, dst: &Path, prog: &Mutex<PasteProg>, cancel: &AtomicBoo
         std::fs::create_dir_all(dst)?;
         for c in std::fs::read_dir(src)? {
             let c = c?;
-            copy_tree(&c.path(), &dst.join(c.file_name()), prog, cancel)?;
+            copy_tree(&c.path(), &dst.join(c.file_name()), replace, prog, cancel)?;
         }
         Ok(())
     } else {
         if dst.is_dir() {
             return Err(std::io::Error::other(crate::i18n::tf(format!("đã có thư mục tên {}", name_of(dst)))));
         }
-        copy_file(src, dst, prog, cancel)
+        copy_file(src, dst, replace, prog, cancel)
     }
 }
 
 /// Moves `it`: a rename when nothing is in the way (or a file replaces a file); otherwise (a
 /// folder merged, another drive) a copy, then the original goes to the Recycle Bin (never
-/// deleted for good).
-fn move_item(it: &PasteItem, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
+/// deleted for good). Without `replace` nothing at the target is replaced or merged into.
+fn move_item(it: &PasteItem, replace: bool, prog: &Mutex<PasteProg>, cancel: &AtomicBool) -> std::io::Result<()> {
     let bytes = tree_bytes(&it.src);
     let src_dir = it.src.is_dir();
     let dst_meta = it.dst.symlink_metadata().ok();
-    if dst_meta.as_ref().is_none_or(|m| !src_dir && m.is_file()) && std::fs::rename(&it.src, &it.dst).is_ok() {
-        if let Ok(mut g) = prog.lock() {
-            g.done += bytes;
+    if dst_meta.as_ref().is_none_or(|m| !src_dir && m.is_file()) {
+        match put(&it.src, &it.dst, replace) {
+            Ok(()) => {
+                if let Ok(mut g) = prog.lock() {
+                    g.done += bytes;
+                }
+                return Ok(());
+            }
+            Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            // Another drive, most often: copied below.
+            Err(_) => {}
         }
-        return Ok(());
     }
-    copy_tree(&it.src, &it.dst, prog, cancel)?;
+    if !replace && it.dst.symlink_metadata().is_ok() {
+        return Err(taken_err(&it.dst));
+    }
+    copy_tree(&it.src, &it.dst, replace, prog, cancel)?;
     recycle(std::slice::from_ref(&it.src)).map_err(std::io::Error::other)
 }
 
@@ -4985,8 +5022,9 @@ fn run_paste(items: &[PasteItem], cut: bool, overwrite: bool, prog: &Mutex<Paste
             g.current = name_of(&it.src);
         }
         // Something of that name came in since the paste was planned (OneDrive synced it): left
-        // alone, nobody agreed to replace it.
-        if !overwrite && it.dst.symlink_metadata().is_ok() {
+        // alone. "Replace" was agreed to only for the items the question named.
+        let replace = overwrite && it.conflict;
+        if !replace && it.dst.symlink_metadata().is_ok() {
             if let Ok(mut g) = prog.lock() {
                 g.skipped += 1;
             }
@@ -4994,15 +5032,20 @@ fn run_paste(items: &[PasteItem], cut: bool, overwrite: bool, prog: &Mutex<Paste
         }
         let r = if same_or_inside(&it.src, &it.dst) {
             Err(std::io::Error::other(crate::i18n::t("không dán được vào chính nó")))
+        } else if it.src.is_dir() && same_or_inside(&it.dst, &it.src) {
+            // As in `plan_paste`, for another spelling of the path (a junction, a short name).
+            Err(std::io::Error::other(in_the_way()))
         } else if cut {
-            move_item(it, prog, cancel)
+            move_item(it, replace, prog, cancel)
         } else {
-            copy_tree(&it.src, &it.dst, prog, cancel)
+            copy_tree(&it.src, &it.dst, replace, prog, cancel)
         };
         if let Ok(mut g) = prog.lock() {
             match r {
                 Ok(()) => g.items_done += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                // The file came in while this one was being copied: skipped, as above.
+                Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists && it.src.is_file() => g.skipped += 1,
                 Err(e) => g.errors.push(format!("{}: {e}", name_of(&it.src))),
             }
         }
@@ -5699,6 +5742,78 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_never_pasted_over_the_folder_it_lies_in() {
+        let d = temp_dir("nested");
+        let (outer, src) = (d.join("X").join("a"), d.join("X").join("a").join("a"));
+        std::fs::create_dir_all(src.join("a")).unwrap();
+        std::fs::write(src.join("f.txt"), "one").unwrap();
+        std::fs::write(src.join("a").join("f.txt"), "two").unwrap();
+        let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
+        for cut in [false, true] {
+            assert!(plan_paste(&[src.clone()], &d.join("X"), cut, &probe).is_err());
+            // Past the plan (another spelling of the path): refused on disk too.
+            let it = PasteItem { src: src.clone(), dst: outer.clone(), conflict: true };
+            let prog = Mutex::new(PasteProg::default());
+            run_paste(&[it], cut, true, &prog, &AtomicBool::new(false));
+            let g = prog.lock().unwrap().clone();
+            assert_eq!((g.items_done, g.skipped, g.errors.len(), g.finished), (0, 0, 1, true));
+            assert_eq!(std::fs::read_to_string(src.join("f.txt")).unwrap(), "one");
+            assert_eq!(std::fs::read_to_string(src.join("a").join("f.txt")).unwrap(), "two");
+            assert!(!outer.join("f.txt").exists());
+        }
+        // Without a folder of that name in the way it is an ordinary paste.
+        assert_eq!(plan_paste(&[src.join("f.txt")], &d.join("X"), false, &probe).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn replace_covers_only_the_items_the_question_named() {
+        let d = temp_dir("named");
+        let (from, dst) = (d.join("from"), d.join("dst"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let probe = |p: &Path| p.symlink_metadata().ok().map(|m| m.is_dir());
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        for cut in [false, true] {
+            std::fs::write(from.join("a.txt"), "new a").unwrap();
+            std::fs::write(from.join("b.txt"), "new b").unwrap();
+            std::fs::write(dst.join("a.txt"), "old a").unwrap();
+            let _ = std::fs::remove_file(dst.join("b.txt"));
+            let items = plan_paste(&[from.join("a.txt"), from.join("b.txt")], &dst, cut, &probe).unwrap();
+            assert_eq!(items.iter().map(|i| i.conflict).collect::<Vec<_>>(), [true, false]);
+            // b.txt is synced in while the question about a.txt is open.
+            std::fs::write(dst.join("b.txt"), "synced").unwrap();
+            let prog = Mutex::new(PasteProg::default());
+            run_paste(&items, cut, true, &prog, &AtomicBool::new(false));
+            let g = prog.lock().unwrap().clone();
+            assert_eq!((g.items_done, g.skipped, g.errors.len()), (1, 1, 0));
+            assert_eq!((read(dst.join("a.txt")), read(dst.join("b.txt"))), ("new a".to_string(), "synced".to_string()));
+            assert_eq!(read(from.join("b.txt")), "new b");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_file_that_comes_in_during_the_copy_is_not_replaced() {
+        let d = temp_dir("during");
+        let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+        std::fs::write(&a, "mine").unwrap();
+        std::fs::write(&b, "synced").unwrap();
+        let no = AtomicBool::new(false);
+        let exists = std::io::ErrorKind::AlreadyExists;
+        // The closing step, with the file already there.
+        assert_eq!(put(&a, &b, false).unwrap_err().kind(), exists);
+        assert_eq!(copy_file(&a, &b, false, &Mutex::new(PasteProg::default()), &no).unwrap_err().kind(), exists);
+        let it = PasteItem { src: a.clone(), dst: b.clone(), conflict: false };
+        assert_eq!(move_item(&it, false, &Mutex::new(PasteProg::default()), &no).unwrap_err().kind(), exists);
+        assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("mine".to_string(), "synced".to_string()));
+        assert!(!part_path(&b).exists());
+        put(&a, &b, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn paste_leaves_a_file_that_came_in_after_the_question() {
         let d = temp_dir("late");
         std::fs::create_dir_all(d.join("dst")).unwrap();
@@ -6289,16 +6404,16 @@ mod tests {
         assert!(g.stopped && g.finished && g.items_done == 0);
         assert!(!d.join("sub").exists());
         // A stopped file copy leaves the old file whole and no part file.
-        let r = copy_file(&src.join("sub").join("b.txt"), &dst.join("a.txt"), &Mutex::new(PasteProg::default()), &AtomicBool::new(true));
+        let r = copy_file(&src.join("sub").join("b.txt"), &dst.join("a.txt"), true, &Mutex::new(PasteProg::default()), &AtomicBool::new(true));
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "new a");
         assert!(!part_path(&dst.join("a.txt")).exists());
         // A part file of that name that was there already is kept, not truncated or removed.
         std::fs::write(part_path(&dst.join("c.txt")), "mine").unwrap();
-        copy_file(&src.join("sub").join("b.txt"), &dst.join("c.txt"), &Mutex::new(PasteProg::default()), &AtomicBool::new(false)).unwrap();
+        copy_file(&src.join("sub").join("b.txt"), &dst.join("c.txt"), true, &Mutex::new(PasteProg::default()), &AtomicBool::new(false)).unwrap();
         assert_eq!(std::fs::read_to_string(dst.join("c.txt")).unwrap(), "bbb");
         assert_eq!(std::fs::read_to_string(part_path(&dst.join("c.txt"))).unwrap(), "mine");
-        let r = copy_file(&src.join("sub").join("b.txt"), &dst.join("c.txt"), &Mutex::new(PasteProg::default()), &AtomicBool::new(true));
+        let r = copy_file(&src.join("sub").join("b.txt"), &dst.join("c.txt"), true, &Mutex::new(PasteProg::default()), &AtomicBool::new(true));
         assert!(r.is_err());
         assert_eq!(std::fs::read_to_string(part_path(&dst.join("c.txt"))).unwrap(), "mine");
         // Into itself under another spelling (resolved on disk): refused, the source kept.
@@ -6310,7 +6425,7 @@ mod tests {
         assert_eq!(prog.lock().unwrap().errors.len(), 1);
         assert!(dst.join("sub").join("b.txt").exists());
         // A file never replaces a folder.
-        assert!(copy_tree(&dst.join("a.txt"), &dst.join("sub"), &Mutex::new(PasteProg::default()), &AtomicBool::new(false)).is_err());
+        assert!(copy_tree(&dst.join("a.txt"), &dst.join("sub"), true, &Mutex::new(PasteProg::default()), &AtomicBool::new(false)).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

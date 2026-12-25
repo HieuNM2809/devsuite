@@ -5,7 +5,7 @@
 //! editor with a rendered view whose checkboxes can be ticked and whose `[[title]]` links open (or
 //! create) another note (renaming a note updates the links to it), backlinks, a word count, a sort menu (latest edit / newest / title), duplicate (Ctrl+D), the matching line shown
 //! (highlighted) in the list while searching, and export of a note to a .md file. Todo: tasks with a due date and a priority, a done toggle, filters (all / today /
-//! overdue / done) and reordering by drag or the up/down buttons. Deleting moves notes and tasks
+//! overdue / done), a search (Ctrl+F) and reordering by drag or the up/down buttons. A task can repeat (every day / working day / week / month): ticking it moves its due date to the next one. Deleting moves notes and tasks
 //! to "Thùng rác", where they can be restored, deleted one by one or emptied for good (each
 //! after a confirmation); right after a delete a "Hoàn tác" bar (or Ctrl+Z) puts it back. Markdown
 //! files import as notes, and every note exports to a folder as .md files (never over a file
@@ -100,11 +100,127 @@ pub struct Task {
     pub prio: Prio,
     pub done: bool,
     pub created: i64,
+    /// Only with a due date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Repeat>,
+    /// The day a monthly task is meant for while its due date is an earlier one: 31 on 28/02, so
+    /// the next one is 31/03. 0: the due date's own day.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub month_day: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Task {
     fn due_date(&self) -> Option<NaiveDate> {
         self.due.as_deref().and_then(parse_iso)
+    }
+
+    /// Sets the due date; without one a task cannot repeat.
+    fn set_due(&mut self, due: Option<String>) {
+        if self.due != due {
+            self.due = due;
+            self.month_day = 0;
+        }
+        if self.due.is_none() {
+            self.repeat = None;
+        }
+    }
+
+    /// Sets how the task repeats. One without a due date starts today (a working-day one on the
+    /// next working day), one already done is open again.
+    fn set_repeat(&mut self, every: Option<Repeat>, today: NaiveDate) {
+        if self.repeat == every {
+            return;
+        }
+        self.repeat = every;
+        self.month_day = 0;
+        if let Some(every) = every {
+            self.done = false;
+            if self.due_date().is_none() {
+                self.due = if every == Repeat::Workday { workday_from(today) } else { Some(today) }.map(iso);
+            }
+        }
+    }
+
+    /// The done box was clicked. An open repeating task stays open and moves to its next day,
+    /// which is returned.
+    fn tick(&mut self, today: NaiveDate) -> Option<NaiveDate> {
+        if let (false, Some(every), Some(due)) = (self.done, self.repeat, self.due_date()) {
+            let day = self.month_day.max(due.day());
+            if let Some(next) = next_due(due, every, day, today) {
+                self.due = Some(iso(next));
+                self.month_day = if every == Repeat::Month && next.day() < day { day } else { 0 };
+                return Some(next);
+            }
+        }
+        self.done ^= true;
+        None
+    }
+}
+
+/// How often a task comes back.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Repeat {
+    Day,
+    /// Monday to Friday.
+    Workday,
+    Week,
+    Month,
+}
+
+impl Repeat {
+    const ALL: [Repeat; 4] = [Repeat::Day, Repeat::Workday, Repeat::Week, Repeat::Month];
+
+    fn label(self) -> &'static str {
+        match self {
+            Repeat::Day => t("Mỗi ngày"),
+            Repeat::Workday => t("Mỗi ngày làm việc"),
+            Repeat::Week => t("Mỗi tuần"),
+            Repeat::Month => t("Mỗi tháng"),
+        }
+    }
+
+    /// As typed after "@" in the quick-add line, folded.
+    fn read(s: &str) -> Option<Repeat> {
+        Some(match s {
+            "moi ngay" | "hang ngay" | "every day" | "daily" => Repeat::Day,
+            "moi ngay lam viec" | "ngay lam viec" | "every workday" | "every weekday" | "workdays" | "weekdays" => Repeat::Workday,
+            "moi tuan" | "hang tuan" | "every week" | "weekly" => Repeat::Week,
+            "moi thang" | "hang thang" | "every month" | "monthly" => Repeat::Month,
+            _ => return None,
+        })
+    }
+}
+
+/// `d`, or the Monday after when it is a weekend day.
+fn workday_from(mut d: NaiveDate) -> Option<NaiveDate> {
+    while d.weekday().num_days_from_monday() >= 5 {
+        d = d.succ_opt()?;
+    }
+    Some(d)
+}
+
+/// The next day of a task due on `due`: after that day and after today, so a late tick never gives
+/// a day already past. `day`: the day of the month a monthly one is meant for (the last day of a
+/// shorter month).
+pub fn next_due(due: NaiveDate, every: Repeat, day: u32, today: NaiveDate) -> Option<NaiveDate> {
+    let after = due.max(today);
+    match every {
+        Repeat::Day => after.succ_opt(),
+        Repeat::Workday => workday_from(after.succ_opt()?),
+        Repeat::Week => due.checked_add_signed(chrono::Duration::days(((after - due).num_days() / 7 + 1) * 7)),
+        Repeat::Month => {
+            let month = |d: NaiveDate| d.year() * 12 + d.month0() as i32;
+            let from = month(after).max(month(due) + 1);
+            (from..from + 2).find_map(|k| {
+                let (y, m) = (k.div_euclid(12), k.rem_euclid(12) as u32 + 1);
+                (28..=day.clamp(28, 31)).rev().find_map(|last| NaiveDate::from_ymd_opt(y, m, day.min(last))).filter(|d| *d > after)
+            })
+        }
     }
 }
 
@@ -972,6 +1088,39 @@ pub fn quick_task(line: &str, today: NaiveDate) -> (String, Option<NaiveDate>, P
     (words.join(" "), due, prio)
 }
 
+/// Takes "@mỗi tuần", "@hằng ngày", "@every month"… out of a quick-add line: the rest, and how
+/// often the task repeats.
+pub fn take_repeat(line: &str) -> (String, Option<Repeat>) {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    for (i, _) in toks.iter().enumerate().filter(|(_, w)| w.starts_with('@')) {
+        // The longest reading first: "@mỗi ngày làm việc" is not "@mỗi ngày".
+        for n in (1..=(toks.len() - i).min(4)).rev() {
+            if let Some(every) = Repeat::read(&fold(&toks[i..i + n].join(" ")[1..])) {
+                return ([&toks[..i], &toks[i + n..]].concat().join(" "), Some(every));
+            }
+        }
+    }
+    (line.to_string(), None)
+}
+
+/// The open tasks due today and those overdue, read from the file: for a reminder without the
+/// page. `None` when there is no file or it cannot be read. Writes nothing.
+#[allow(dead_code)]
+pub fn due_today() -> Option<(usize, usize)> {
+    due_counts(&std::fs::read_to_string(data_path()).ok()?, today())
+}
+
+fn due_counts(json: &str, today: NaiveDate) -> Option<(usize, usize)> {
+    /// The notes are skipped unread.
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct OnlyTasks {
+        tasks: Vec<Task>,
+    }
+    let d: OnlyTasks = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
+    Some((visible(&d.tasks, Filter::Today, today).len(), visible(&d.tasks, Filter::Overdue, today).len()))
+}
+
 /// The days the due date menu offers: today, tomorrow, next Monday.
 fn due_choices(today: NaiveDate) -> Vec<(&'static str, NaiveDate)> {
     let to_monday = 7 - i64::from(today.weekday().num_days_from_monday());
@@ -1016,6 +1165,15 @@ pub fn task_visible(t: &Task, f: Filter, today: NaiveDate) -> bool {
 /// Indexes of the tasks the filter shows, in list order.
 pub fn visible(tasks: &[Task], f: Filter, today: NaiveDate) -> Vec<usize> {
     tasks.iter().enumerate().filter(|(_, t)| task_visible(t, f, today)).map(|(i, _)| i).collect()
+}
+
+/// True when every word of `query` is in the task's text, marks and case ignored.
+pub fn task_matches(t: &Task, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    let hay = fold(&t.text);
+    fold(query).split_whitespace().all(|w| hay.contains(w))
 }
 
 /// Moves task `id` just before (or after, with `after`) task `target`.
@@ -1743,18 +1901,25 @@ fn chip_width(ui: &egui::Ui, text: &str) -> f32 {
 
 /// A small rounded chip (priority, due date). Returns its response.
 fn chip(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str) -> egui::Response {
-    chip_min(ui, p, text, fg, tip, 0.0)
+    chip_min(ui, p, text, fg, tip, 0.0, "")
 }
 
-/// A `chip` at least `min` wide, for chips under each other in a column.
-fn chip_min(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str, min: f32) -> egui::Response {
+/// A `chip` at least `min` wide, for chips under each other in a column, with an icon before the
+/// text unless `icon` is empty.
+fn chip_min(ui: &mut egui::Ui, p: &Palette, text: &str, fg: Color32, tip: &str, min: f32, icon: &str) -> egui::Response {
     let font = egui::FontId::proportional(11.5);
-    let w = chip_width(ui, text).max(min);
+    let icon_w = if icon.is_empty() { 0.0 } else { 15.0 };
+    let full = chip_width(ui, text) + icon_w;
+    let w = full.max(min);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::click());
     let (h, _) = kit::anim(ui, &resp);
     let fill = kit::mix(fg.gamma_multiply(if p.dark { 0.18 } else { 0.11 }), fg.gamma_multiply(0.26), h);
     ui.painter().rect_filled(rect, 11.0, fill);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+    ui.painter().text(rect.center() + egui::vec2(icon_w / 2.0, 0.0), egui::Align2::CENTER_CENTER, text, font, fg);
+    if !icon.is_empty() {
+        let c = egui::pos2(rect.center().x - full / 2.0 + 13.5, rect.center().y);
+        icons::paint(ui, egui::Rect::from_center_size(c, Vec2::splat(11.0)), icon, 11.0, fg);
+    }
     resp.on_hover_text(tip)
 }
 
@@ -1824,6 +1989,8 @@ pub struct State {
     filter: Filter,
     new_task: String,
     focus_new_task: bool,
+    task_search: String,
+    focus_task_search: bool,
     /// Task whose text is being edited, and the text.
     edit_task: Option<(u64, String)>,
     /// Task whose due date is being edited, and the typed text.
@@ -1846,6 +2013,8 @@ pub struct State {
     /// The last delete, for the "Hoàn tác" bar: its message, the trashed ids with each task's
     /// index before the delete, and until when (egui time) the bar shows.
     undo: Option<(String, Vec<(u64, usize)>, f64)>,
+    /// The bar undoes the tick of this repeating task (as it was before) instead of a delete.
+    undo_tick: Option<Task>,
     /// Changed since the last snapshot went to the writer thread.
     dirty: bool,
     saver: Option<AutoSave>,
@@ -1875,6 +2044,8 @@ impl Default for State {
             filter: Filter::All,
             new_task: String::new(),
             focus_new_task: false,
+            task_search: String::new(),
+            focus_task_search: false,
             edit_task: None,
             edit_due: None,
             drag: None,
@@ -1886,6 +2057,7 @@ impl Default for State {
             facts: None,
             save_failed: false,
             undo: None,
+            undo_tick: None,
             dirty: false,
             saver: None,
         }
@@ -2003,7 +2175,7 @@ impl State {
             if let (Some(d), Some(x)) = (parse_due(&text, today()), self.data.tasks.iter_mut().find(|x| x.id == id)) {
                 let d = d.map(iso);
                 if x.due != d {
-                    x.due = d;
+                    x.set_due(d);
                     self.dirty = true;
                 }
             }
@@ -2139,11 +2311,28 @@ impl State {
     fn set_undo(&mut self, ctx: &egui::Context, msg: String, items: Vec<(u64, usize)>) {
         let now = ctx.input(|i| i.time);
         self.undo = Some((msg, items, now + UNDO_SECS));
+        self.undo_tick = None;
     }
 
-    /// Puts back what the last delete moved to the trash.
+    /// The done box of task number `i` was clicked. A repeating one moves on, which can be undone.
+    fn tick_task(&mut self, ctx: &egui::Context, i: usize, today: NaiveDate) {
+        let before = self.data.tasks[i].clone();
+        if let Some(next) = self.data.tasks[i].tick(today) {
+            self.set_undo(ctx, tf(format!("Đã xong · lần tới: {}", due_label(next, today))), vec![]);
+            self.undo_tick = Some(before);
+        }
+    }
+
+    /// Puts back what the last delete moved to the trash, or the day of a task ticked last.
     fn undo_delete(&mut self, ctx: &egui::Context) {
         let Some((_, items, _)) = self.undo.take() else { return };
+        if let Some(old) = self.undo_tick.take() {
+            if let Some(x) = self.data.tasks.iter_mut().find(|x| x.id == old.id) {
+                (x.due, x.month_day, x.repeat) = (old.due, old.month_day, old.repeat);
+                self.touch(ctx);
+            }
+            return;
+        }
         let n = self.data.untrash(&items);
         if n == 0 {
             return;
@@ -2352,9 +2541,13 @@ impl State {
             self.new_note(&ctx);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))) {
-            self.view = View::Notes;
-            self.narrow_editor = false;
-            self.focus_search = true;
+            if self.view == View::Todo {
+                self.focus_task_search = !self.data.tasks.is_empty();
+            } else {
+                self.view = View::Notes;
+                self.narrow_editor = false;
+                self.focus_search = true;
+            }
         }
         if self.view == View::Notes && self.sel.is_some() && ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::E))) {
             self.rendered = !self.rendered;
@@ -3056,15 +3249,45 @@ impl State {
     // ---------------------------------------------------------------- todo
 
     fn add_task(&mut self, ctx: &egui::Context) {
-        let (text, due, prio) = quick_task(&self.new_task, today());
+        let today = today();
+        let (line, every) = take_repeat(&self.new_task);
+        let (text, due, prio) = quick_task(&line, today);
         if text.trim().is_empty() {
             return;
         }
         let id = self.data.new_id();
-        self.data.tasks.insert(0, Task { id, text, due: due.map(iso), prio, done: false, created: now_ms() });
+        let mut x = Task { id, text, due: due.map(iso), prio, created: now_ms(), ..Default::default() };
+        x.set_repeat(every, today);
+        // A new task is never hidden by the filter or the search.
+        if !task_visible(&x, self.filter, today) {
+            self.filter = Filter::All;
+        }
+        if !task_matches(&x, &self.task_search) {
+            self.task_search.clear();
+        }
+        self.data.tasks.insert(0, x);
         self.new_task.clear();
         self.focus_new_task = true;
         self.touch(ctx);
+    }
+
+    /// The search field of the task list.
+    fn task_search_ui(&mut self, ui: &mut egui::Ui, width: f32) {
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.task_search)
+                .id(egui::Id::NULL.with("tb-notes-tasksearch"))
+                .hint_text(t("Tìm việc… (Ctrl+F)"))
+                .desired_width(width)
+                .min_size(egui::vec2(0.0, 30.0))
+                .align(egui::Align2::LEFT_CENTER),
+        );
+        if std::mem::take(&mut self.focus_task_search) {
+            r.request_focus();
+        }
+        // egui takes the focus away on Escape before the field is drawn.
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.task_search.clear();
+        }
     }
 
     fn todo_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -3080,7 +3303,7 @@ impl State {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.new_task).align(egui::Align2::LEFT_CENTER)
                         .id(egui::Id::NULL.with("tb-notes-newtask"))
-                        .hint_text(t("Thêm việc… (Enter) — @mai, @25/12, @+3 đặt hạn; ! ưu tiên cao"))
+                        .hint_text(t("Thêm việc… (Enter) — @mai, @25/12, @mỗi tuần; ! ưu tiên cao"))
                         .desired_width((ui.available_width() - bw - ui.spacing().item_spacing.x - 1.0).max(80.0))
                         .min_size(egui::vec2(0.0, 30.0))
                         .align(egui::Align2::LEFT_CENTER),
@@ -3095,7 +3318,7 @@ impl State {
                 }
             });
             ui.add_space(6.0);
-            let count = |f: Filter| self.data.tasks.iter().filter(|x| task_visible(x, f, today)).count();
+            let count = |f: Filter| self.data.tasks.iter().filter(|x| task_visible(x, f, today) && task_matches(x, &self.task_search)).count();
             let labels = [
                 (Filter::All, tf(format!("Tất cả ({})", count(Filter::All)))),
                 (Filter::Today, tf(format!("Hôm nay ({})", count(Filter::Today)))),
@@ -3103,16 +3326,44 @@ impl State {
                 (Filter::Done, tf(format!("Đã xong ({})", count(Filter::Done)))),
             ];
             let items: Vec<(Filter, &str)> = labels.iter().map(|(f, s)| (*f, s.as_str())).collect();
-            ui.horizontal_wrapped(|ui| {
-                let mut f = self.filter;
-                if kit::seg(ui, p, &mut f, &items) {
-                    self.filter = f;
-                    self.commit_edits();
+            let names: Vec<&str> = labels.iter().map(|(_, s)| s.as_str()).collect();
+            // The search goes beside the filters, or under them in a small pane.
+            let beside = (ui.available_width() - seg_width(ui, &names) - 16.0).min(280.0);
+            let searchable = !self.data.tasks.is_empty();
+            let mut f = self.filter;
+            let picked = if searchable && beside >= 160.0 {
+                ui.horizontal(|ui| {
+                    let picked = kit::seg(ui, p, &mut f, &items);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.task_search_ui(ui, beside));
+                    picked
+                })
+                .inner
+            } else {
+                let picked = ui.horizontal_wrapped(|ui| kit::seg(ui, p, &mut f, &items)).inner;
+                if searchable {
+                    self.task_search_ui(ui, ui.available_width());
                 }
-            });
+                picked
+            };
+            if picked {
+                self.filter = f;
+                self.commit_edits();
+            }
         });
 
-        let vis = visible(&self.data.tasks, self.filter, today);
+        let mut vis = visible(&self.data.tasks, self.filter, today);
+        vis.retain(|i| task_matches(&self.data.tasks[*i], &self.task_search));
+        if vis.is_empty() && !self.data.tasks.is_empty() && !self.task_search.trim().is_empty() {
+            let mut clear = false;
+            kit::empty_state(ui, p, "search", t("Không tìm thấy"), t("Không có việc nào khớp."), |ui| {
+                clear = kit::btn(ui, p, "close", t("Bỏ lọc")).clicked();
+            });
+            if clear {
+                self.task_search.clear();
+                self.filter = Filter::All;
+            }
+            return;
+        }
         if vis.is_empty() {
             let (title, help) = match self.filter {
                 _ if self.data.tasks.is_empty() => (t("Chưa có việc nào"), t("Gõ việc cần làm vào ô phía trên rồi nhấn Enter.")),
@@ -3125,6 +3376,7 @@ impl State {
             return;
         }
         let ids: Vec<u64> = vis.iter().map(|i| self.data.tasks[*i].id).collect();
+        let repeats = vis.iter().any(|i| self.data.tasks[*i].repeat.is_some());
         let mut rects: Vec<egui::Rect> = vec![];
         let mut changed = false;
         let mut trash: Option<u64> = None;
@@ -3176,7 +3428,7 @@ impl State {
                     let (cr, cresp) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::click());
                     check_box(ui, p, egui::Rect::from_center_size(cr.center(), Vec2::splat(16.0)), task.done, cresp.hovered());
                     if cresp.on_hover_text(if task.done { t("Đánh dấu chưa xong") } else { t("Đánh dấu đã xong") }).clicked() {
-                        self.data.tasks[ti].done ^= true;
+                        self.tick_task(&ctx, ti, today);
                         changed = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3194,7 +3446,7 @@ impl State {
                             }
                         }
                         // With room, the chips of every row form two columns.
-                        let (prio_w, due_w) = if row_w >= 420.0 { (62.0, 84.0) } else { (0.0, 0.0) };
+                        let (prio_w, due_w) = if row_w >= 420.0 { (62.0, if repeats { 98.0 } else { 84.0 }) } else { (0.0, 0.0) };
                         // Due date: a chip, or a small field while editing.
                         let editing_due = self.edit_due.as_ref().is_some_and(|e| e.0 == id);
                         if editing_due {
@@ -3220,7 +3472,7 @@ impl State {
                                 let text = self.edit_due.take().map(|e| e.1).unwrap_or_default();
                                 match parse_due(&text, today) {
                                     Some(d) => {
-                                        self.data.tasks[ti].due = d.map(iso);
+                                        self.data.tasks[ti].set_due(d.map(iso));
                                         changed = true;
                                     }
                                     None => kit::toast(&ctx, kit::Kind::Error, tf(format!("Không hiểu ngày \"{}\"", text.trim()))),
@@ -3243,8 +3495,9 @@ impl State {
                                 None => (t("+ Hạn").to_string(), p.fg3),
                             };
                             // The usual days are one click away; any other is typed.
-                            let r = chip_min(ui, p, &label, color, t("Đặt hạn"), due_w);
-                            let (mut set, mut typed) = (None, false);
+                            let tip = task.repeat.map_or(t("Đặt hạn").to_string(), |e| format!("{} · {}", t("Đặt hạn"), e.label()));
+                            let r = chip_min(ui, p, &label, color, &tip, due_w, if task.repeat.is_some() { "refresh" } else { "" });
+                            let (mut set, mut typed, mut every) = (None, false, task.repeat);
                             egui::Popup::menu(&r).show(|ui| {
                                 ui.set_min_width(170.0);
                                 for (name, d) in due_choices(today) {
@@ -3263,10 +3516,22 @@ impl State {
                                     set = Some(None);
                                     ui.close();
                                 }
+                                ui.separator();
+                                ui.menu_button(t("Lặp lại"), |ui| {
+                                    for e in std::iter::once(None).chain(Repeat::ALL.map(Some)) {
+                                        if ui.selectable_label(task.repeat == e, e.map_or(t("Không lặp"), Repeat::label)).clicked() {
+                                            every = e;
+                                            ui.close();
+                                        }
+                                    }
+                                });
                             });
                             if let Some(due) = set {
                                 changed |= task.due != due;
-                                self.data.tasks[ti].due = due;
+                                self.data.tasks[ti].set_due(due);
+                            } else if every != task.repeat {
+                                self.data.tasks[ti].set_repeat(every, today);
+                                changed = true;
                             }
                             if typed {
                                 let cur = task.due_date().map(|d| d.format("%d/%m/%Y").to_string()).unwrap_or_default();
@@ -3279,7 +3544,7 @@ impl State {
                             Prio::Normal => p.accent,
                             Prio::Low => p.fg3,
                         };
-                        if chip_min(ui, p, task.prio.label(), if task.done { p.fg3 } else { pc }, t("Mức ưu tiên (nhấn để đổi)"), prio_w).clicked() {
+                        if chip_min(ui, p, task.prio.label(), if task.done { p.fg3 } else { pc }, t("Mức ưu tiên (nhấn để đổi)"), prio_w, "").clicked() {
                             self.data.tasks[ti].prio = task.prio.next();
                             changed = true;
                         }
@@ -3525,7 +3790,7 @@ mod tests {
         let a = data.new_id();
         data.notes.push(Note { id: a, title: "Tiếng Việt có dấu".into(), body: "- [x] xong\n`code`".into(), pinned: true, created: 1, updated: 2, tags: vec!["việc".into()] });
         let b = data.new_id();
-        data.tasks.push(Task { id: b, text: "Việc".into(), due: Some("2026-12-24".into()), prio: Prio::High, done: false, created: 3 });
+        data.tasks.push(Task { id: b, text: "Việc".into(), due: Some("2026-12-24".into()), prio: Prio::High, done: false, created: 3, ..Default::default() });
         let c = data.new_id();
         data.tasks.push(Task { id: c, text: "Xóa".into(), ..Default::default() });
         data.trash_task(c, 99);
@@ -3885,6 +4150,113 @@ mod tests {
         d.trash_task(id, 3);
         assert_eq!(d.untrash(&[(id, 99)]), 1);
         assert_eq!(d.tasks.last().map(|t| t.id), Some(id));
+    }
+
+    #[test]
+    fn repeating_tasks_move_to_a_day_ahead() {
+        let next = |due: NaiveDate, every, today| next_due(due, every, due.day(), today).unwrap();
+        // 12/12/2026 is a Saturday.
+        let sat = d(2026, 12, 12);
+        assert_eq!(next(sat, Repeat::Day, sat), d(2026, 12, 13));
+        assert_eq!(next(d(2026, 12, 1), Repeat::Day, sat), d(2026, 12, 13), "a late tick");
+        assert_eq!(next(d(2026, 12, 20), Repeat::Day, sat), d(2026, 12, 21), "an early tick");
+        assert_eq!(next(d(2026, 12, 11), Repeat::Workday, d(2026, 12, 11)), d(2026, 12, 14));
+        assert_eq!(next(d(2026, 12, 9), Repeat::Workday, d(2026, 12, 9)), d(2026, 12, 10));
+        // Weekly keeps its weekday: Tuesday 01/12, ticked on the 12th or on the 15th itself.
+        assert_eq!(next(d(2026, 12, 1), Repeat::Week, sat), d(2026, 12, 15));
+        assert_eq!(next(d(2026, 12, 1), Repeat::Week, d(2026, 12, 15)), d(2026, 12, 22));
+        assert_eq!(next(d(2026, 12, 5), Repeat::Month, sat), d(2027, 1, 5));
+        assert_eq!(next(d(2026, 9, 20), Repeat::Month, sat), d(2026, 12, 20));
+        assert_eq!(next(d(2027, 1, 31), Repeat::Month, sat), d(2027, 2, 28));
+        assert_eq!(next(d(2028, 1, 31), Repeat::Month, sat), d(2028, 2, 29));
+        assert!(next_due(NaiveDate::MAX, Repeat::Day, 31, sat).is_none());
+    }
+
+    #[test]
+    fn ticking_a_monthly_task_keeps_its_day_and_can_be_undone() {
+        let today = d(2027, 1, 31);
+        let mut x = Task { repeat: Some(Repeat::Month), ..task(1, Some("2027-01-31"), false) };
+        for want in ["2027-02-28", "2027-03-31", "2027-04-30", "2027-05-31"] {
+            assert!(x.tick(today).is_some());
+            assert_eq!((x.due.as_deref(), x.done), (Some(want), false));
+        }
+        // A day set by hand counts from then on.
+        x.tick(today);
+        x.set_due(Some("2027-06-15".into()));
+        x.tick(today);
+        assert_eq!(x.due.as_deref(), Some("2027-07-15"));
+        // No due date, no repeat: an ordinary tick.
+        x.set_due(None);
+        assert_eq!((x.repeat, x.tick(today), x.done), (None, None, true));
+        // Made repeating again: open, from today (a Sunday, so a working-day one on Monday).
+        x.set_repeat(Some(Repeat::Workday), today);
+        assert_eq!((x.due.as_deref(), x.done), (Some("2027-02-01"), false));
+
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        s.data.tasks = vec![Task { repeat: Some(Repeat::Month), ..task(1, Some("2027-01-31"), false) }, task(2, None, false)];
+        let before = s.data.tasks.clone();
+        s.tick_task(&ctx, 0, today);
+        assert_eq!(s.data.tasks[0].due.as_deref(), Some("2027-02-28"));
+        s.undo_delete(&ctx);
+        assert_eq!(s.data.tasks, before);
+        assert!(s.undo.is_none() && s.undo_tick.is_none());
+        s.tick_task(&ctx, 1, today);
+        assert!(s.data.tasks[1].done && s.undo.is_none(), "a plain tick needs no undo bar");
+        // Not loaded, so closing this state writes nothing.
+        assert!(!s.loaded);
+    }
+
+    #[test]
+    fn quick_add_reads_how_a_task_repeats() {
+        let r = |s: &str| take_repeat(s);
+        assert_eq!(r("Nộp báo cáo @mỗi tuần !"), ("Nộp báo cáo !".into(), Some(Repeat::Week)));
+        assert_eq!(r("@hằng ngày họp"), ("họp".into(), Some(Repeat::Day)));
+        assert_eq!(r("Chấm công @mỗi ngày làm việc @mai"), ("Chấm công @mai".into(), Some(Repeat::Workday)));
+        assert_eq!(r("Rent @every month @31/12"), ("Rent @31/12".into(), Some(Repeat::Month)));
+        assert_eq!(r("Hỏi @team mỗi tuần"), ("Hỏi @team mỗi tuần".into(), None));
+        assert_eq!(r("@"), ("@".into(), None));
+    }
+
+    #[test]
+    fn repeats_are_saved_and_older_files_still_load() {
+        let old: Task = serde_json::from_str(r#"{"id":1,"text":"a","due":"2026-12-24","prio":"high","done":false,"created":3}"#).unwrap();
+        assert_eq!((old.repeat, old.month_day), (None, 0));
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("repeat") && !text.contains("month_day"));
+        let x = Task { repeat: Some(Repeat::Month), month_day: 31, ..old };
+        assert_eq!(serde_json::from_str::<Task>(&serde_json::to_string(&x).unwrap()).unwrap(), x);
+    }
+
+    #[test]
+    fn task_search_ignores_marks_and_needs_every_word() {
+        let x = Task { text: "Gửi báo giá cho khách".into(), ..Default::default() };
+        assert!(task_matches(&x, "") && task_matches(&x, "  ") && task_matches(&x, "BAO khach"));
+        assert!(!task_matches(&x, "bao cao"));
+    }
+
+    #[test]
+    fn a_new_task_is_never_hidden() {
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        s.filter = Filter::Overdue;
+        s.task_search = "xyz".into();
+        s.new_task = "Mua sữa @mỗi ngày".into();
+        s.add_task(&ctx);
+        assert_eq!((s.filter, s.task_search.as_str()), (Filter::All, ""));
+        let x = &s.data.tasks[0];
+        assert_eq!((x.text.as_str(), x.repeat, x.due_date().is_some()), ("Mua sữa", Some(Repeat::Day), true));
+        assert!(!s.loaded);
+    }
+
+    #[test]
+    fn due_tasks_are_counted_from_the_file_text() {
+        let today = d(2026, 12, 12);
+        let tasks = vec![task(1, Some("2026-12-12"), false), task(2, Some("2026-12-01"), false), task(3, Some("2026-12-02"), false), task(4, Some("2026-12-12"), true), task(5, None, false)];
+        let json = serde_json::to_string(&Data { tasks, notes: vec![note("a", "b")], ..Default::default() }).unwrap();
+        assert_eq!(due_counts(&json, today), Some((1, 2)));
+        assert_eq!(due_counts("{}", today), Some((0, 0)));
+        assert_eq!(due_counts("{", today), None);
     }
 
     #[test]
