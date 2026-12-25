@@ -75,18 +75,20 @@ const fn u(sym: &'static str, name: &'static str, factor: f64, aliases: &'static
 const KI: f64 = 1024.0;
 
 // Base: byte.
-static DATA: [Unit; 16] = [
+static DATA: [Unit; 18] = [
     u("B", "Byte", 1.0, &["byte", "bytes"]),
     u("kB", "Kilobyte", 1e3, &["KB", "kilobyte", "kilobytes"]),
     u("MB", "Megabyte", 1e6, &["megabyte", "megabytes"]),
     u("GB", "Gigabyte", 1e9, &["gigabyte", "gigabytes"]),
     u("TB", "Terabyte", 1e12, &["terabyte", "terabytes"]),
     u("PB", "Petabyte", 1e15, &["petabyte", "petabytes"]),
+    u("EB", "Exabyte", 1e18, &["exabyte", "exabytes"]),
     u("KiB", "Kibibyte", KI, &["kibibyte", "kibibytes"]),
     u("MiB", "Mebibyte", KI * KI, &["mebibyte", "mebibytes"]),
     u("GiB", "Gibibyte", KI * KI * KI, &["gibibyte", "gibibytes"]),
     u("TiB", "Tebibyte", KI * KI * KI * KI, &["tebibyte", "tebibytes"]),
     u("PiB", "Pebibyte", KI * KI * KI * KI * KI, &["pebibyte", "pebibytes"]),
+    u("EiB", "Exbibyte", KI * KI * KI * KI * KI * KI, &["exbibyte", "exbibytes"]),
     u("bit", "Bit", 0.125, &["b", "bits"]),
     u("kbit", "Kilobit", 125.0, &["Kb", "kilobit", "kilobits"]),
     u("Mbit", "Megabit", 125e3, &["Mb", "megabit", "megabits"]),
@@ -140,15 +142,19 @@ static LENGTH: [Unit; 11] = [
 ];
 
 // Base: kilogram.
-static MASS: [Unit; 8] = [
+static MASS: [Unit; 12] = [
+    u("µg", "Micrôgam", 1e-9, &["μg", "ug", "mcg", "microgram", "micrograms"]),
     u("mg", "Miligam", 1e-6, &["milligram", "milligrams"]),
     u("g", "Gam", 1e-3, &["gram", "grams", "gr"]),
     u("lạng", "Lạng (100 g)", 0.1, &["lang"]),
     u("kg", "Kilôgam", 1.0, &["kilo", "kilos", "kilogram", "kilograms", "ký", "cân"]),
-    u("t", "Tấn", 1000.0, &["tonne", "tonnes", "tấn"]),
+    u("t", "Tấn", 1000.0, &["ton", "tons", "tonne", "tonnes", "tấn"]),
     u("oz", "Ounce", 0.028_349_523_125, &["ounce", "ounces"]),
     u("lb", "Pound", 0.453_592_37, &["lbs", "pound", "pounds"]),
     u("st", "Stone", 6.350_293_18, &["stone", "stones"]),
+    u("ct", "Cara (0,2 g)", 0.000_2, &["carat", "carats", "cara"]),
+    u("chỉ", "Chỉ vàng (3,75 g)", 0.003_75, &["chi"]),
+    u("lượng", "Lượng vàng (37,5 g)", 0.037_5, &["cây", "luong"]),
 ];
 
 // Base: kelvin (see `to_base`).
@@ -233,7 +239,7 @@ static PRESSURE: [Unit; 10] = [
     u("atm", "Atmosphere", 101_325.0, &["atmosphere"]),
     u("psi", "Psi", 6894.757_293_168, &["PSI"]),
     u("mmHg", "Milimét thuỷ ngân", 133.322_387_415, &["torr", "Torr"]),
-    u("inHg", "Inch thuỷ ngân", 3386.388_666, &[]),
+    u("inHg", "Inch thuỷ ngân", 25.4 * 133.322_387_415, &[]),
 ];
 
 // Base: joule.
@@ -705,6 +711,14 @@ pub fn lookup(name: &str) -> Vec<(Cat, usize)> {
     out
 }
 
+/// The byte length of a space that groups thousands at the start of `s`: one followed by exactly
+/// three digits.
+fn thousands_space(s: &str) -> Option<usize> {
+    let c = s.chars().next().filter(|c| matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}'))?;
+    let rest = s[c.len_utf8()..].as_bytes();
+    (rest.iter().take_while(|b| b.is_ascii_digit()).count() == 3).then_some(c.len_utf8())
+}
+
 /// Splits "1.5h" or "5 GiB" into the number and the rest.
 fn split_quantity(s: &str) -> Option<(f64, &str)> {
     let s = s.trim();
@@ -713,13 +727,24 @@ fn split_quantity(s: &str) -> Option<(f64, &str)> {
     if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
         i += 1;
     }
+    if s.starts_with('−') {
+        i = '−'.len_utf8();
+    }
     let mut digits = false;
+    // The digits since the last separator, 9 once a decimal mark may have been passed.
+    let mut run = 0;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_digit() {
             digits = true;
+            run += 1;
             i += 1;
+        } else if let Some(n) = thousands_space(&s[i..]).filter(|_| (1..=3).contains(&run)) {
+            // "1 234 567 MB", also with the narrow space the app groups with.
+            i += n;
+            run = 0;
         } else if matches!(c, b'.' | b',' | b'_') && i + 1 < b.len() && b[i + 1].is_ascii_digit() {
+            run = 9;
             i += 1;
         } else if (c == b'e' || c == b'E') && digits {
             // An exponent only when digits follow ("5e3"), not "5 eV".
@@ -728,6 +753,7 @@ fn split_quantity(s: &str) -> Option<(f64, &str)> {
                 j += 1;
             }
             if j < b.len() && b[j].is_ascii_digit() {
+                run = 9;
                 i = j;
             } else {
                 break;
@@ -1243,7 +1269,7 @@ fn copy(ctx: &egui::Context, text: String) {
 fn field(ui: &mut egui::Ui, p: &Palette, id: impl std::hash::Hash + std::fmt::Debug, text: &mut String, w: f32, hint: &str, bad: bool, on: bool) -> egui::Response {
     let r = ui.add(
         egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
-            .id_salt(id)
+            .id(egui::Id::NULL.with(id))
             .font(egui::TextStyle::Monospace)
             .hint_text(hint)
             .desired_width(w)
@@ -1731,11 +1757,16 @@ impl State {
             ui.set_width(ui.available_width());
             for (i, un) in units.iter().enumerate() {
                 let is_src = i == src.unit;
+                let id = ("tbu-row", cat.key(), i);
+                let editing = ui.memory(|m| m.has_focus(egui::Id::NULL.with(id)));
                 let value = base.map(|b| if is_src { src_value.unwrap_or(0.0) } else { from_base(cat, i, b, &self.css) });
                 let mut text = if is_src {
                     src.text.clone()
                 } else {
                     match value {
+                        // Ungrouped while being edited: "1,234" with a digit typed after it is
+                        // "1,2345", which reads as 1.2345.
+                        Some(v) if editing => self.raw(v),
                         Some(v) => self.fmt(v),
                         None => String::new(),
                     }
@@ -1756,7 +1787,7 @@ impl State {
                         ui.interact(nr, ui.scope_id().with(("tbu-name", i)), Sense::hover()).on_hover_text(name);
                     }
                     let hint = if base.is_none() && !bad { "0" } else { "" };
-                    let r = field(ui, p, ("tbu-row", cat.key(), i), &mut text, field_w, hint, is_src && bad, is_src);
+                    let r = field(ui, p, id, &mut text, field_w, hint, is_src && bad, is_src);
                     if focus_row == Some(i) {
                         r.request_focus();
                     }
@@ -1843,7 +1874,8 @@ impl State {
                         if kit::icon_btn(ui, p, "close", t("Bỏ ghim")).clicked() {
                             act = Some(Act::Unpin(k));
                         }
-                        if kit::icon_btn(ui, p, "copy", t("Sao chép số (Shift: kèm đơn vị)")).clicked() {
+                        let tip = t("Sao chép số (Shift: kèm đơn vị)");
+                        if ui.add_enabled(res.is_some(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", tip)).clicked() {
                             if let Some(x) = res {
                                 let s = fmt_num(x, dp, Group::None);
                                 copy(ui.ctx(), if ui.input(|i| i.modifiers.shift) { format!("{s} {to_sym}") } else { s });
@@ -1872,8 +1904,13 @@ impl State {
                 };
                 let room = ui
                     .horizontal(|ui| {
-                        let r = field(ui, p, ("tbu-pin", k), &mut pin.text, 110.0, "0", bad, false);
+                        // Room for 15 digits (5.91666666666667) where there is some to spare.
+                        let w = if ui.available_width() >= 520.0 { 150.0 } else { 110.0 };
+                        let r = field(ui, p, ("tbu-pin", k), &mut pin.text, w, "0", bad, false);
                         changed |= r.changed();
+                        if bad {
+                            r.on_hover_text(t("Không đọc được số hay biểu thức. Ví dụ: 1234.5, 1,234.5, 1 234,5, 2e-3, 1920 / 3"));
+                        }
                         ui.label(RichText::new(units[pin.from].sym).monospace().size(12.5).color(p.fg3));
                         ui.label(RichText::new("=").color(p.fg3));
                         let shown = res.map(|x| fmt_num(x, dp, group)).unwrap_or_else(|| "—".into());
@@ -2004,6 +2041,32 @@ mod tests {
         }
         assert_eq!(c, Cat::Data);
         assert_eq!(seen, CATS.to_vec());
+    }
+
+    #[test]
+    fn grouped_and_minus_quantities() {
+        assert_eq!(split_quantity("1 234 567 MB"), Some((1_234_567.0, "MB")));
+        assert_eq!(split_quantity("1\u{202f}234.5 km"), Some((1234.5, "km")));
+        assert_eq!(split_quantity("−5 C"), Some((-5.0, "C")));
+        assert_eq!(split_quantity("1234 567 m"), Some((1234.0, "567 m")));
+        assert_eq!(split_quantity("1.5 234 m"), Some((1.5, "234 m")));
+        assert_eq!(split_quantity("5 12 m"), Some((5.0, "12 m")));
+        assert!(close(qconv("−40 C in F").4, -40.0));
+    }
+
+    #[test]
+    fn known_factors() {
+        assert!(close(conv(Cat::Pressure, 1.0, "inHg", "mmHg"), 25.4));
+        assert!(close(conv(Cat::Data, 1.0, "EiB", "PiB"), 1024.0));
+        assert!(close(conv(Cat::Data, 1.0, "EB", "PB"), 1000.0));
+        assert!(close(conv(Cat::Mass, 1.0, "lượng", "chỉ"), 10.0));
+        assert!(close(conv(Cat::Mass, 5.0, "ct", "g"), 1.0));
+        assert!(close(conv(Cat::Mass, 1.0, "mg", "µg"), 1000.0));
+        assert!(close(conv(Cat::Mass, 14.0, "lb", "st"), 1.0));
+        assert!(close(conv(Cat::Volume, 1.0, "imp gal", "L"), 4.54609));
+        assert!(close(conv(Cat::Area, 1.0, "yd²", "ft²"), 9.0));
+        assert!(close(conv(Cat::Energy, 1.0, "BTU", "J"), 1055.05585262));
+        assert_eq!(qconv("2 tons in kg").4, 2000.0);
     }
 
     #[test]
