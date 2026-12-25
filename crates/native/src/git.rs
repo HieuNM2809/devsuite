@@ -489,8 +489,9 @@ struct Stuck {
     rest: Vec<Step>,
     /// HEAD when it stopped.
     head: String,
-    /// The failed step left files in conflict.
-    conflicted: bool,
+    /// The failed pick had begun (conflicts, or git remembers it as under way), rather than being
+    /// refused before it changed anything.
+    started: bool,
     expect: Option<(String, usize)>,
 }
 
@@ -515,19 +516,20 @@ enum Resume {
 }
 
 /// `picking`: CHERRY_PICK_HEAD is the failed step's commit; `clean`: no tracked file differs
-/// from HEAD; `conflicted`: the step left conflicts; `moved`: HEAD is one commit further since.
-fn resume_how(failed: &[String], picking: bool, clean: bool, conflicted: bool, moved: bool) -> Resume {
+/// from HEAD; `started`: see `Stuck`; `moved`: HEAD is one commit further since.
+fn resume_how(failed: &[String], picking: bool, clean: bool, started: bool, moved: bool) -> Resume {
     if failed.first().map(String::as_str) != Some("cherry-pick") {
         return Resume::Retry;
     }
     if failed.iter().any(|a| a == "-n") {
         // It leaves no CHERRY_PICK_HEAD; resolved, its changes wait in the index for the amend.
-        return if conflicted { Resume::Next } else { Resume::Retry };
+        return if started { Resume::Next } else { Resume::Retry };
     }
-    match (picking, moved) {
+    match (picking, started && moved) {
         (true, _) if clean => Resume::Empty,
         (true, _) => Resume::Continue,
-        // Continued by hand in a terminal.
+        // Continued by hand in a terminal. A commit made after a pick that never began is
+        // another one: the pick still has to run.
         (false, true) => Resume::Next,
         (false, false) => Resume::Retry,
     }
@@ -2531,16 +2533,16 @@ impl Repo {
         let moved = now != s.head && self.run(&["rev-parse", "HEAD^"]).is_ok_and(|x| x.trim() == s.head);
         let on_branch = self.run(&["symbolic-ref", "-q", "HEAD"]).is_ok();
         // Another branch or commit checked out meanwhile: the steps would rewrite that one.
-        if now.is_empty() || (!last && on_branch) || (args[0] == "cherry-pick" && now != s.head && !moved) {
+        if now.is_empty() || (on_branch && (!last || now != s.head)) || (args[0] == "cherry-pick" && now != s.head && !moved) {
             let why = crate::i18n::tf(format!("HEAD đã chuyển đi nơi khác từ lúc dừng nên không tiếp tục được. Huỷ để quay về {}.", s.branch));
             kit::toast(ctx, kit::Kind::Error, why.clone());
             self.output = Some((why, true));
             self.stuck = Some(s);
             return;
         }
-        let picking = std::fs::read_to_string(self.git_dir.join("CHERRY_PICK_HEAD")).is_ok_and(|h| Some(h.trim()) == args.last().map(String::as_str));
+        let picking = self.picking(args);
         let clean = self.run(&["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|o| o.trim().is_empty());
-        let how = resume_how(args, picking, clean, s.conflicted, moved);
+        let how = resume_how(args, picking, clean, s.started, moved);
         let mut steps = s.rest;
         if how != Resume::Next {
             steps.insert(0, s.failed);
@@ -2566,8 +2568,13 @@ impl Repo {
             return;
         }
         let head = self.run(&["rev-parse", "HEAD"]).unwrap_or_default().trim().to_string();
-        let conflicted = self.run(&["ls-files", "-u"]).is_ok_and(|o| !o.trim().is_empty());
-        self.stuck = Some(Stuck { branch, orig, failed, rest, head, conflicted, expect });
+        let started = self.picking(&failed.1) || self.run(&["ls-files", "-u"]).is_ok_and(|o| !o.trim().is_empty());
+        self.stuck = Some(Stuck { branch, orig, failed, rest, head, started, expect });
+    }
+
+    /// git is in the middle of the pick `args` runs.
+    fn picking(&self, args: &[String]) -> bool {
+        std::fs::read_to_string(self.git_dir.join("CHERRY_PICK_HEAD")).is_ok_and(|h| Some(h.trim()) == args.last().map(String::as_str))
     }
 
     /// Before the branch moves to what the rewrite built: all of its commits are there, and the
@@ -2802,12 +2809,14 @@ impl Repo {
             return;
         }
         let Some(oid) = self.snap.as_ref().and_then(|s| s["status"]["oid"].as_str()).filter(|o| is_oid(o)).map(str::to_string) else { return };
+        // Those show a diff of their own in the same pane: the commit is read again after them.
+        let other = self.review.is_some() || self.compare.is_some() || self.view.is_some();
         self.review = None;
         self.compare = None;
         self.view = None;
         self.refs_open = false;
         self.filter.clear();
-        if self.selected.as_deref() != Some(oid.as_str()) {
+        if other || self.selected.as_deref() != Some(oid.as_str()) {
             self.select(ctx, &oid);
         }
         self.reveal(&oid);
@@ -8041,12 +8050,13 @@ mod tests {
     fn a_stopped_rewrite_never_skips_its_step() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (pick, fold, amend) = (v(&["cherry-pick", "--allow-empty", "abc"]), v(&["cherry-pick", "-n", "abc"]), v(&["commit", "--amend", "-F", "-"]));
-        // (picking, clean, conflicted, moved)
+        // (picking, clean, started, moved)
         assert_eq!(resume_how(&amend, false, false, false, false), Resume::Retry, "a hook refused the amend");
         assert_eq!(resume_how(&pick, false, true, false, false), Resume::Retry, "the pick never started");
         assert_eq!(resume_how(&pick, true, false, true, false), Resume::Continue);
         assert_eq!(resume_how(&pick, true, true, true, false), Resume::Empty);
         assert_eq!(resume_how(&pick, false, true, true, true), Resume::Next, "continued by hand");
+        assert_eq!(resume_how(&pick, false, true, false, true), Resume::Retry, "refused, then an unrelated commit");
         assert_eq!(resume_how(&fold, false, false, true, false), Resume::Next);
         assert_eq!(resume_how(&fold, false, true, false, false), Resume::Retry);
         assert_eq!(resume_how(&v(&["checkout", "-B", "main"]), false, true, false, false), Resume::Retry);
@@ -8744,8 +8754,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A plan carried out by real git on a throwaway repository with a throwaway "remote":
-    /// reorder, reword, squash and drop, then the branch keeps its upstream.
     /// Real git: a rewrite stopped by a lock, a file in the way or a conflict goes on with every
     /// commit in it, the same way `stop_steps` and `resume_rewrite` do.
     #[test]
@@ -8797,12 +8805,13 @@ mod tests {
                 }
                 assert!(how.len() < 5, "stopped again and again at {args:?}");
                 let head = git(&["rev-parse", "HEAD"]).stdout;
-                let conflicted = !git(&["ls-files", "-u"]).stdout.trim().is_empty();
+                let in_pick = || std::fs::read_to_string(root.join(".git/CHERRY_PICK_HEAD")).is_ok_and(|h| Some(h.trim()) == args.last().map(String::as_str));
+                let started = in_pick() || !git(&["ls-files", "-u"]).stdout.trim().is_empty();
                 after();
-                let picking = std::fs::read_to_string(root.join(".git/CHERRY_PICK_HEAD")).is_ok_and(|h| Some(h.trim()) == args.last().map(String::as_str));
+                let picking = in_pick();
                 let clean = git(&["status", "--porcelain", "--untracked-files=no"]).stdout.trim().is_empty();
                 let moved = git(&["rev-parse", "HEAD"]).stdout != head;
-                let r = resume_how(args, picking, clean, conflicted, moved);
+                let r = resume_how(args, picking, clean, started, moved);
                 how.push(r);
                 swap = resume_args(r);
                 if r == Resume::Next {
@@ -8841,6 +8850,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A plan carried out by real git on a throwaway repository with a throwaway "remote":
+    /// reorder, reword, squash and drop, then the branch keeps its upstream.
     #[test]
     fn plan_runs_in_a_temp_repo() {
         let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
