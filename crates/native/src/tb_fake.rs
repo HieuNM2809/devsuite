@@ -1359,7 +1359,12 @@ pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &Ato
                     if i > 0 {
                         out.push(delim);
                     }
-                    csv_field(&v.text().unwrap_or_default(), delim, &mut out);
+                    let v = v.text().unwrap_or_default();
+                    // The only cell of its row: an empty line would be skipped by most readers.
+                    if v.is_empty() && vals.len() == 1 {
+                        out.push_str("\"\"");
+                    }
+                    csv_field(&v, delim, &mut out);
                 }
                 out.push_str("\r\n");
             }
@@ -1450,6 +1455,11 @@ impl Default for Config {
 pub struct NamedSet {
     pub name: String,
     pub columns: Vec<Column>,
+    /// The SQL table and the data region the set was saved with (sets from before have none).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<Locale>,
 }
 
 /// native-tb-fake.json.
@@ -1575,7 +1585,9 @@ pub fn parse_templates(text: &str) -> Result<Vec<NamedSet>, String> {
 /// Adds imported sets (a set with the same name is replaced); returns how many.
 pub fn merge_sets(sets: &mut Vec<NamedSet>, imported: &[NamedSet]) -> usize {
     for s in imported {
-        upsert_set(sets, &s.name, &s.columns);
+        let i = upsert_set(sets, &s.name, &s.columns);
+        sets[i].table = s.table.clone();
+        sets[i].locale = s.locale;
     }
     imported.len()
 }
@@ -1589,6 +1601,334 @@ pub fn free_name(cols: &[Column], base: &str) -> String {
     (2..).map(|i| format!("{base}_{i}")).find(|n| !taken(n)).unwrap_or_default()
 }
 
+// ======================================================================================
+// Columns from a CREATE TABLE, JSON or a CSV header
+// ======================================================================================
+
+/// The words of a column name, folded: "createdAt", "created_at" and "Created At" are all
+/// ["created", "at"].
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut low = false;
+    for c in name.chars() {
+        if !c.is_alphanumeric() || (c.is_uppercase() && low) {
+            words.push(String::new());
+        }
+        low = c.is_lowercase() || c.is_numeric();
+        if let Some(w) = words.last_mut() {
+            w.push_str(&ascii_fold(c.encode_utf8(&mut [0; 4])));
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// The type a column name asks for, and its option.
+fn kind_of_name(name: &str, loc: Locale) -> Option<(Kind, u8)> {
+    let w = name_words(name);
+    let has = |xs: &[&str]| w.iter().any(|x| xs.contains(&x.as_str()));
+    let all = w.concat();
+    let is = |xs: &[&str]| xs.contains(&all.as_str());
+    let first = w.first().map_or("", |s| s.as_str());
+    let last = w.last().map_or("", |s| s.as_str());
+    let vi = loc == Locale::Vi;
+    let person = if vi { Kind::NameVi } else { Kind::NameEn };
+    Some(match () {
+        _ if w.len() > 1 && matches!(first, "is" | "has" | "can") => (Kind::Bool, 50),
+        _ if w.len() > 1 && last == "at" || has(&["datetime", "timestamp"]) => (Kind::DateTime, 0),
+        _ if has(&["birthday", "birthdate", "dob", "date"]) || is(&["ngaysinh"]) || first == "ngay" => (Kind::Date, 0),
+        _ if has(&["email", "mail"]) => (Kind::Email, 0),
+        _ if has(&["phone", "mobile", "tel", "sdt"]) || is(&["sodienthoai", "dienthoai"]) => (Kind::PhoneVn, 0),
+        _ if has(&["username", "login"]) || is(&["tendangnhap"]) => (Kind::Username, 0),
+        _ if has(&["gender", "sex"]) || is(&["gioitinh"]) => (Kind::Gender, 0),
+        _ if has(&["url", "link", "website", "avatar", "image"]) => (Kind::Url, 0),
+        _ if has(&["ip"]) => (Kind::Ip, 0),
+        _ if has(&["uuid", "guid"]) => (Kind::Uuid, 0),
+        _ if has(&["color", "colour"]) => (Kind::Color, 0),
+        _ if has(&["company", "supplier", "vendor", "employer"]) || is(&["congty"]) => (Kind::Company, 0),
+        _ if has(&["address"]) || is(&["diachi"]) => (Kind::AddressVn, 0),
+        _ if has(&["street"]) => (Kind::AddressVn, 1),
+        _ if vi && has(&["ward"]) => (Kind::AddressVn, 2),
+        _ if vi && has(&["district"]) => (Kind::AddressVn, 3),
+        _ if has(&["city", "province"]) => (Kind::AddressVn, if vi { 4 } else { 2 }),
+        _ if !vi && has(&["state"]) => (Kind::AddressVn, 3),
+        _ if !vi && has(&["zip", "zipcode", "postcode"]) => (Kind::AddressVn, 4),
+        _ if is(&["firstname", "givenname"]) => (person, 1),
+        _ if is(&["lastname", "surname", "familyname"]) => (person, 2),
+        _ if is(&["name", "fullname", "hoten", "hovaten"]) || (last == "name" && has(&["full", "customer", "user", "contact", "person", "employee", "author", "owner", "student"])) => (person, 0),
+        _ if has(&["status", "state"]) || is(&["trangthai"]) => (Kind::Enum, 0),
+        _ if has(&["code", "sku"]) => (Kind::Pattern, 0),
+        _ if has(MONEY) => (Kind::Decimal, 0),
+        _ if has(&["age", "quantity", "qty", "count", "stock", "year"]) || is(&["soluong"]) => (Kind::Int, 0),
+        _ if has(&["active", "enabled", "deleted", "verified"]) => (Kind::Bool, 50),
+        _ if has(&["note", "description", "comment", "content"]) || is(&["ghichu", "mota"]) => (if vi { Kind::LoremVi } else { Kind::Lorem }, 1),
+        _ => return None,
+    })
+}
+
+const MONEY: &[&str] = &["price", "amount", "total", "cost", "salary", "balance", "gia"];
+
+/// A column of the type that fits its name and SQL type best ("" when the type is not known).
+/// The SQL type decides between numbers, dates and text; the name decides what kind of text.
+pub fn guess_column(name: &str, ty: &str, loc: Locale) -> Column {
+    let ty = ty.trim();
+    let low = ty.to_lowercase();
+    let base: String = low.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+    let w = name_words(name);
+    let has = |xs: &[&str]| w.iter().any(|x| xs.contains(&x.as_str()));
+    let is_id = w.len() == 1 && w[0] == "id";
+    let named = kind_of_name(name, loc);
+    let (kind, option) = match base.as_str() {
+        "bool" | "boolean" | "bit" => (Kind::Bool, 50),
+        "tinyint" if low.starts_with("tinyint(1)") => (Kind::Bool, 50),
+        "int" | "integer" | "bigint" | "smallint" | "mediumint" | "tinyint" | "int2" | "int4" | "int8" | "serial" | "bigserial" | "smallserial" => {
+            if is_id || base.contains("serial") || low.contains("auto_increment") || low.contains("autoincrement") || low.contains("identity") {
+                (Kind::Seq, 0)
+            } else {
+                (Kind::Int, 0)
+            }
+        }
+        "decimal" | "numeric" | "number" | "float" | "float4" | "float8" | "double" | "real" | "money" => (Kind::Decimal, 0),
+        "date" => (Kind::Date, 0),
+        "datetime" | "datetime2" | "smalldatetime" | "timestamp" | "timestamptz" => (Kind::DateTime, 0),
+        "uuid" | "uniqueidentifier" => (Kind::Uuid, 0),
+        "inet" => (Kind::Ip, 0),
+        "enum" | "set" => (Kind::Enum, 0),
+        "" if is_id => (Kind::Seq, 0),
+        "" if w.last().is_some_and(|x| x == "id") => (Kind::Int, 0),
+        _ if w.last().is_some_and(|x| x == "id") => (Kind::Uuid, 0),
+        _ => named.unwrap_or((Kind::Lorem, 1)),
+    };
+    let mut c = Column::new(name, kind);
+    c.option = option;
+    // The numbers in the type's brackets: DECIMAL(10,2).
+    let size: Vec<u32> = low.split_once('(').and_then(|(_, r)| r.split_once(')')).map(|(a, _)| a.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
+    match kind {
+        Kind::Email | Kind::Username => c.unique = true,
+        Kind::Int => {
+            let (lo, hi) = if has(&["age"]) { ("18", "80") } else if has(&["year"]) { ("2000", "2025") } else if base == "tinyint" { ("1", "100") } else { ("1", "1000") };
+            c.min = lo.into();
+            c.max = hi.into();
+        }
+        Kind::Decimal => {
+            // Digits before the point: values must fit the column.
+            let scale = size.get(1).copied().unwrap_or(0);
+            let whole = size.first().map_or(18, |p| p.saturating_sub(scale));
+            let dong = loc == Locale::Vi && has(MONEY) && whole >= 7;
+            c.decimals = if size.is_empty() { if dong { 0 } else { 2 } } else { scale.min(6) as u8 };
+            if dong {
+                c.min = "10000".into();
+                c.max = "2000000".into();
+            } else if whole < 4 {
+                c.max = (10u32.pow(whole) - 1).to_string();
+            }
+        }
+        Kind::Date if has(&["birthday", "birthdate", "birth", "dob", "sinh"]) => {
+            c.min = "1970-01-01".into();
+            c.max = "2005-12-31".into();
+        }
+        Kind::Enum if base == "enum" || base == "set" => {
+            // Every second piece between quotes is a value; a comma would split it in our list.
+            let ty = ty.replace("''", "’");
+            // What follows the bracket (DEFAULT 'x') repeats a value: it is not one more.
+            let list: Vec<String> = ty.split('\'').skip(1).step_by(2).take(enum_len(&ty)).map(|s| s.replace(',', " ")).filter(|s| !s.trim().is_empty()).collect();
+            if !list.is_empty() {
+                c.list = list.join(", ");
+            }
+        }
+        _ => {}
+    }
+    c
+}
+
+/// How many quoted values an ENUM('a','b') type has inside its brackets.
+fn enum_len(ty: &str) -> usize {
+    let (mut quotes, mut inside) = (0usize, false);
+    for c in ty.chars() {
+        match c {
+            '\'' => {
+                inside = !inside;
+                quotes += 1;
+            }
+            ')' if !inside => break,
+            _ => {}
+        }
+    }
+    quotes / 2
+}
+
+/// SQL without its comments; quoted text is kept as it is.
+fn strip_sql_comments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = it.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '-' if it.peek() == Some(&'-') => {
+                for d in it.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '/' if it.peek() == Some(&'*') => {
+                it.next();
+                let mut star = false;
+                for d in it.by_ref() {
+                    if star && d == '/' {
+                        break;
+                    }
+                    star = d == '*';
+                }
+                out.push(' ');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// An SQL name at the start of `s` without its quotes, and what follows it.
+fn sql_name(s: &str) -> (String, &str) {
+    let s = s.trim_start();
+    let close = match s.chars().next() {
+        Some('`') => '`',
+        Some('"') => '"',
+        Some('[') => ']',
+        _ => {
+            let end = s.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(s.len());
+            return (s[..end].to_string(), &s[end..]);
+        }
+    };
+    // All three opening quotes are one byte long.
+    let body = &s[1..];
+    match body.find(close) {
+        Some(e) => (body[..e].to_string(), &body[e + 1..]),
+        None => (body.to_string(), ""),
+    }
+}
+
+/// The (name, type) pairs and the table name of the first CREATE TABLE in `s`.
+fn parse_create_table(s: &str) -> Option<(String, Vec<(String, String)>)> {
+    let sql = strip_sql_comments(s);
+    // ASCII lower case keeps every byte offset.
+    let low = sql.to_ascii_lowercase();
+    let create = low.find("create")?;
+    let table = create + low[create..].find("table")? + "table".len();
+    let open = table + low[table..].find('(')?;
+    let mut name = sql[table..open].trim();
+    if let Some(rest) = low[table..open].trim().strip_prefix("if not exists") {
+        name = name[name.len() - rest.len()..].trim();
+    }
+    let name = name.split('.').map(|x| x.trim().trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'))).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(".");
+    let mut defs = vec![String::new()];
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for c in sql[open + 1..].chars() {
+        match (quote, c) {
+            (Some(q), _) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => break,
+            (None, ')') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                defs.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(d) = defs.last_mut() {
+            d.push(c);
+        }
+    }
+    const NOT_COLUMNS: &[&str] = &["primary", "unique", "key", "index", "constraint", "foreign", "check", "fulltext", "spatial", "exclude", "like"];
+    let cols = defs
+        .iter()
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .filter_map(|d| {
+            let (n, rest) = sql_name(d);
+            let quoted = d.starts_with(['`', '"', '[']);
+            (!n.is_empty() && (quoted || !NOT_COLUMNS.contains(&n.to_ascii_lowercase().as_str()))).then(|| (n, rest.trim().to_string()))
+        })
+        .collect();
+    Some((name, cols))
+}
+
+/// The SQL type a JSON value would have, for `guess_column`.
+fn json_type(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(n) if n.is_f64() => "double",
+        serde_json::Value::Number(_) => "bigint",
+        serde_json::Value::String(s) if s.len() == 10 && parse_date(s).is_some() => "date",
+        serde_json::Value::String(s) if s.get(..19).is_some_and(|h| parse_datetime(h, false).is_some()) => "timestamp",
+        serde_json::Value::String(s) if s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }) => "uuid",
+        serde_json::Value::String(_) => "text",
+        _ => "",
+    }
+}
+
+/// More columns than this are left out of a pasted table.
+const PASTE_MAX: usize = 300;
+
+/// Columns guessed from pasted text: a CREATE TABLE statement (its table name comes first), a JSON
+/// object or list of objects, or a CSV header / one name a line. The error is for the user.
+pub fn columns_from_text(text: &str, loc: Locale) -> Result<(Option<String>, Vec<Column>), String> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let low = text.to_ascii_lowercase();
+    let (table, defs): (Option<String>, Vec<(String, String)>) = if low.contains("create") && low.contains("table") && text.contains('(') {
+        let (name, defs) = parse_create_table(text).unwrap_or_default();
+        ((!name.is_empty()).then_some(name), defs)
+    } else if text.starts_with(['{', '[']) {
+        // The first value only, so NDJSON works too.
+        let v = match serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>().next() {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return Err(tf(format!("JSON không hợp lệ: {}", e))),
+            None => serde_json::Value::Null,
+        };
+        let v = match v {
+            serde_json::Value::Array(items) => items.into_iter().find(|x| x.is_object()).unwrap_or_default(),
+            v => v,
+        };
+        (None, v.as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), json_type(v).to_string())).collect()).unwrap_or_default())
+    } else {
+        let head = text.lines().next().unwrap_or("");
+        let delim = ['\t', ';', ','].into_iter().find(|d| head.contains(*d));
+        let names: Vec<&str> = match delim {
+            Some(d) => head.split(d).collect(),
+            None => text.lines().collect(),
+        };
+        (None, names.into_iter().map(|n| (n.trim().trim_matches('"').to_string(), String::new())).collect())
+    };
+    let mut cols: Vec<Column> = Vec::new();
+    for (name, ty) in defs.iter().filter(|d| !d.0.trim().is_empty()).take(PASTE_MAX) {
+        let mut c = guess_column(name.trim(), ty, loc);
+        c.name = free_name(&cols, &c.name);
+        cols.push(c);
+    }
+    if cols.is_empty() {
+        return Err(t("Không tìm thấy cột nào trong đoạn này").to_string());
+    }
+    Ok((table, cols))
+}
+
 /// Adds or replaces (same name, any case) a saved set; returns its index.
 pub fn upsert_set(sets: &mut Vec<NamedSet>, name: &str, columns: &[Column]) -> usize {
     let name = name.trim();
@@ -1596,7 +1936,7 @@ pub fn upsert_set(sets: &mut Vec<NamedSet>, name: &str, columns: &[Column]) -> u
         sets[i].columns = columns.to_vec();
         return i;
     }
-    sets.push(NamedSet { name: name.to_string(), columns: columns.to_vec() });
+    sets.push(NamedSet { name: name.to_string(), columns: columns.to_vec(), ..NamedSet::default() });
     sets.len() - 1
 }
 
@@ -1710,6 +2050,8 @@ struct Job {
     cancel: Arc<AtomicBool>,
     total: usize,
     key: String,
+    /// The key without the output options (see `State::data_key`).
+    data: String,
 }
 
 pub struct State {
@@ -1723,6 +2065,9 @@ pub struct State {
     out: Option<Arc<Generated>>,
     /// The config and seed `out` was made from.
     out_key: String,
+    out_data: String,
+    /// The key of the run the user cancelled: it is not started again by itself.
+    stopped_key: String,
     /// The last key seen, and since when (egui time): automatic runs wait for edits to settle.
     seen_key: String,
     seen_at: f64,
@@ -1737,9 +2082,18 @@ pub struct State {
     confirm_set: Option<usize>,
     /// When "remove all columns" was pressed once (egui time); a second press within 4 s clears.
     confirm_clear: Option<f64>,
-    /// The columns (and table name) before the last preset / set load, column delete or clear:
+    /// The "columns from text" dialog: open or not (its text stays when it is closed by mistake),
+    /// the text and what was read from it.
+    paste_open: bool,
+    paste_text: String,
+    paste: Option<Result<(Option<String>, Vec<Column>), String>>,
+    /// Which of the wrong columns "go to" shows next.
+    err_at: usize,
+    /// Test switch (screenshots only): the column-set menu is held open.
+    test_sets: bool,
+    /// The columns (table name and region) before the last preset / set load, column delete or clear:
     /// "Hoàn tác" (Ctrl+Z) puts them back.
-    undo: Option<(Vec<Column>, String)>,
+    undo: Option<(Vec<Column>, String, Locale)>,
     /// The settings file exists but could not be read or parsed: it is never written in this run.
     keep: bool,
     /// The preview's cut texts and column widths, for the result and pixel scale they were measured at.
@@ -1758,9 +2112,23 @@ const CONFIRM_SECS: f64 = 4.0;
 impl Default for State {
     fn default() -> Self {
         let seed = if shot() { 20_261_212 } else { fresh_seed() };
-        // Test switch: "table" / "text" opens that view of the result (screenshots).
+        // Test switch: "table" / "text" opens that view of the result, "paste" the dialog with a
+        // sample and "sets" the column-set menu (screenshots).
         let test_view = std::env::var("DEVSUITE_NATIVE_FAKE_VIEW").ok().filter(|v| !v.is_empty());
+        let test = |s: &str| shot() && test_view.as_deref() == Some(s);
+        let paste_text = if test("paste") {
+            "CREATE TABLE shop.customers (\n  id BIGINT PRIMARY KEY,\n  full_name VARCHAR(120) NOT NULL,\n  email VARCHAR(255) UNIQUE,\n  level ENUM('new','silver','gold') DEFAULT 'new',\n  balance DECIMAL(12,2),\n  created_at TIMESTAMP\n);".to_string()
+        } else {
+            String::new()
+        };
         State {
+            paste_open: test("paste"),
+            paste: test("paste").then(|| columns_from_text(&paste_text, Locale::Vi)),
+            paste_text,
+            err_at: 0,
+            test_sets: test("sets"),
+            out_data: String::new(),
+            stopped_key: String::new(),
             loaded: false,
             saved: Saved::default(),
             last_saved: None,
@@ -1773,7 +2141,7 @@ impl Default for State {
             seen_key: String::new(),
             seen_at: 0.0,
             view: if test_view.as_deref() == Some("text") { View::Text } else { View::Table },
-            pane: if test_view.is_some() { Pane::Output } else { Pane::Columns },
+            pane: if matches!(test_view.as_deref(), Some("table" | "text")) { Pane::Output } else { Pane::Columns },
             set_name: String::new(),
             save_rx: None,
             focus_col: None,
@@ -1862,13 +2230,34 @@ impl State {
         format!("{}#{}", serde_json::to_string(&self.saved.current).unwrap_or_default(), self.seed)
     }
 
+    /// The key without the output options: the same data in another format has the same one.
+    fn data_key(&self) -> String {
+        let c = &self.saved.current;
+        format!("{}#{}#{:?}#{}", serde_json::to_string(&c.columns).unwrap_or_default(), c.rows, c.locale, self.seed)
+    }
+
+    /// Shows column `i`: its card scrolls into view with the cursor in its name.
+    fn go_to(&mut self, ctx: &egui::Context, i: usize) {
+        self.focus_col = Some(i);
+        self.pane = Pane::Columns;
+        ctx.request_repaint();
+    }
+
     /// Starts a run with the current columns and seed (a running one is cancelled).
     fn start(&mut self, ctx: &egui::Context) {
         let spec = match compile_in(&self.saved.current.columns, self.saved.current.locale) {
             Ok(s) => s,
-            Err(_) => {
-                // Ctrl+Enter or a new seed with a column in error: say why nothing happens.
+            Err(errs) => {
+                // Ctrl+Enter or a new seed with a column in error: say why nothing happens, and
+                // show the first one.
+                if self.saved.current.columns.is_empty() {
+                    kit::toast(ctx, kit::Kind::Error, t("Chưa có cột nào"));
+                    return;
+                }
                 kit::toast(ctx, kit::Kind::Error, t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu."));
+                if let Some((i, _)) = errs.first() {
+                    self.go_to(ctx, *i);
+                }
                 return;
             }
         };
@@ -1891,7 +2280,8 @@ impl State {
             kit::toast(ctx, kit::Kind::Error, t("Không khởi chạy được luồng tạo dữ liệu"));
             return;
         }
-        self.job = Some(Job { rx, progress, cancel, total: rows, key: self.key() });
+        self.job = Some(Job { rx, progress, cancel, total: rows, key: self.key(), data: self.data_key() });
+        self.stopped_key.clear();
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1899,10 +2289,14 @@ impl State {
             match j.rx.try_recv() {
                 Ok(Some(g)) => {
                     self.out_key = j.key.clone();
+                    self.out_data = j.data.clone();
                     self.out = Some(Arc::new(g));
                     self.job = None;
                 }
-                Ok(None) => self.job = None,
+                Ok(None) => {
+                    self.stopped_key = j.key.clone();
+                    self.job = None;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // The run died: keep its key, or the automatic run would start it again forever.
                     self.out_key = j.key.clone();
@@ -1940,7 +2334,13 @@ impl State {
             self.seen_at = now;
         }
         let pending = self.job.as_ref().map(|j| &j.key).unwrap_or(&self.out_key);
-        if *pending == key || self.saved.current.rows > AUTO_ROWS || compile_in(&self.saved.current.columns, self.saved.current.locale).is_err() {
+        if *pending == key || self.stopped_key == key {
+            return;
+        }
+        // A big result still follows a change of format, table name or delimiter: the data stays
+        // the same, and until then Copy and Save would give the old format.
+        let follow = self.saved.current.rows <= AUTO_ROWS || *self.job.as_ref().map_or(&self.out_data, |j| &j.data) == self.data_key();
+        if !follow || compile_in(&self.saved.current.columns, self.saved.current.locale).is_err() {
             return;
         }
         if now - self.seen_at >= 0.3 {
@@ -1975,11 +2375,16 @@ impl State {
         if let Some(o) = &self.out {
             ctx.copy_text(o.text.clone());
             kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {} dòng ({})", o.rows, human_size(o.text.len()))));
+        } else {
+            kit::toast(ctx, kit::Kind::Info, t("Chưa có dữ liệu"));
         }
     }
 
     fn save_file(&mut self, ctx: &egui::Context) {
-        let Some(o) = self.out.clone() else { return };
+        let Some(o) = self.out.clone() else {
+            kit::toast(ctx, kit::Kind::Info, t("Chưa có dữ liệu"));
+            return;
+        };
         if self.save_rx.is_some() {
             return;
         }
@@ -2034,7 +2439,8 @@ impl State {
             return;
         }
         let sets = if self.saved.sets.is_empty() {
-            vec![NamedSet { name: self.saved.current.out.table_name().to_string(), columns: self.saved.current.columns.clone() }]
+            let c = &self.saved.current;
+            vec![NamedSet { name: c.out.table_name().to_string(), columns: c.columns.clone(), table: Some(c.out.table.clone()), locale: Some(c.locale) }]
         } else {
             self.saved.sets.clone()
         };
@@ -2081,24 +2487,29 @@ impl State {
 
     /// Remembers the columns before a change that replaces or removes them.
     fn snapshot(&mut self) {
-        self.undo = Some((self.saved.current.columns.clone(), self.saved.current.out.table.clone()));
+        self.undo = Some((self.saved.current.columns.clone(), self.saved.current.out.table.clone(), self.saved.current.locale));
     }
 
     /// Puts back the columns from before the last replace / remove (and keeps the current ones,
     /// so a second undo redoes).
     fn undo(&mut self, ctx: &egui::Context) {
-        let Some((cols, table)) = self.undo.take() else { return };
+        let Some((cols, table, locale)) = self.undo.take() else { return };
         self.snapshot();
         self.saved.current.columns = cols;
         self.saved.current.out.table = table;
+        self.saved.current.locale = locale;
         self.confirm_clear = None;
         self.focus_col = None;
         kit::toast(ctx, kit::Kind::Info, t("Đã khôi phục các cột"));
     }
 
-    fn load_columns(&mut self, cols: Vec<Column>, table: Option<&str>) {
+    /// Replaces the columns, and the table name and region that come with them.
+    fn load_columns(&mut self, cols: Vec<Column>, table: Option<&str>, locale: Option<Locale>) {
         if self.saved.current.columns != cols {
             self.snapshot();
+        }
+        if let Some(l) = locale {
+            self.saved.current.locale = l;
         }
         self.saved.current.columns = cols;
         if let Some(tb) = table {
@@ -2122,7 +2533,10 @@ impl State {
         }
         let now = ctx.input(|i| i.time);
         self.poll(&ctx);
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+        self.paste_ui(&ctx, p);
+        // The dialog has the keys while it is open.
+        let keys = !self.paste_open;
+        if keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
             self.start(&ctx);
         }
         let (save, copy) = ctx.input_mut(|i| {
@@ -2131,14 +2545,14 @@ impl State {
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::C)),
             )
         });
-        if save {
+        if save && keys {
             self.save_file(&ctx);
         }
-        if copy {
+        if copy && keys {
             self.copy(&ctx);
         }
         // Ctrl+Z while no text field has the keys (a field keeps its own undo).
-        if self.undo.is_some() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) {
+        if keys && self.undo.is_some() && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z))) {
             self.undo(&ctx);
         }
         self.poll_templates(&ctx);
@@ -2146,28 +2560,34 @@ impl State {
             self.confirm_clear = None;
         }
         ui.spacing_mut().interact_size.y = 30.0;
-        let y = self.toolbar(ui, p);
+        // One pane at a time below this width.
+        let narrow = ui.available_width() < 820.0;
+        let y = self.toolbar(ui, p, narrow);
         ui.painter().hline(ui.max_rect().x_range(), y + 0.5, Stroke::new(1.0, p.border));
         let mut full = ui.available_rect_before_wrap();
         full.min.y = (y + 1.0).min(full.max.y);
-        if full.width() >= 820.0 {
+        if !narrow {
             let lw = (full.width() * 0.44).clamp(380.0, 560.0);
             let left = egui::Rect::from_min_size(full.min, egui::vec2(lw, full.height()));
             let right = egui::Rect::from_min_max(egui::pos2(left.right() + 1.0, full.top()), full.max);
             ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| self.columns_ui(ui, p));
             ui.painter().vline(left.right() + 0.5, full.y_range(), Stroke::new(1.0, p.border));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| self.output_ui(ui, p));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| self.output_ui(ui, p, false));
         } else {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
-                egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 0 }).show(ui, |ui| {
-                    let n = self.saved.current.columns.len();
-                    let cols = tf(format!("Cột ({})", n));
-                    kit::seg(ui, p, &mut self.pane, &[(Pane::Columns, cols.as_str()), (Pane::Output, t("Kết quả"))]);
-                });
-                match self.pane {
-                    Pane::Columns => self.columns_ui(ui, p),
-                    Pane::Output => self.output_ui(ui, p),
+            ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| match self.pane {
+                Pane::Columns => {
+                    egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 0 }).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            self.pane_seg(ui, p);
+                            ui.add_space(8.0);
+                            self.region_seg(ui, p);
+                        });
+                    });
+                    self.columns_ui(ui, p);
                 }
+                // The result has the same switch in its own first row, next to its other buttons.
+                Pane::Output => self.output_ui(ui, p, true),
             });
         }
         ui.advance_cursor_after_rect(full);
@@ -2175,26 +2595,153 @@ impl State {
         self.persist(&ctx, now);
     }
 
+    /// Columns or result, in a narrow window.
+    fn pane_seg(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let cols = tf(format!("Cột ({})", self.saved.current.columns.len()));
+        kit::seg(ui, p, &mut self.pane, &[(Pane::Columns, cols.as_str()), (Pane::Output, t("Kết quả"))]);
+    }
+
+    /// Where the people, phones and addresses are from.
+    fn region_seg(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let w = seg_w(ui, &[t("Việt Nam"), t("Mỹ")]);
+        cap_for(ui, p, t("Vùng"), w);
+        kit::seg(ui, p, &mut self.saved.current.locale, &[(Locale::Vi, t("Việt Nam")), (Locale::En, t("Mỹ"))]);
+    }
+
+    /// The dialog that makes columns from a CREATE TABLE, JSON or a CSV header.
+    fn paste_ui(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.paste_open {
+            return;
+        }
+        let loc = self.saved.current.locale;
+        let some = !self.saved.current.columns.is_empty();
+        // Some(true): replace the columns, Some(false): add to them.
+        let mut done: Option<bool> = None;
+        let mut close = false;
+        let frame = egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18);
+        let resp = egui::Modal::new(egui::Id::NULL.with("tb-fake-paste")).frame(frame).show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            ui.set_width(560.0_f32.min(screen.width() - 80.0).max(240.0));
+            ui.label(RichText::new(t("Tạo cột từ bảng có sẵn")).size(16.0).family(crate::theme::semibold()));
+            ui.add_space(2.0);
+            ui.label(RichText::new(t("Dán câu lệnh CREATE TABLE, một đối tượng JSON hoặc dòng tiêu đề CSV. Kiểu dữ liệu được đoán theo tên và kiểu của cột.")).size(12.0).color(p.fg2));
+            ui.add_space(8.0);
+            let h = (screen.height() - 330.0).clamp(80.0, 260.0);
+            egui::ScrollArea::vertical().id_salt("tb-fake-paste-text").max_height(h).show(ui, |ui| {
+                let r = ui.add(egui::TextEdit::multiline(&mut self.paste_text).code_editor().desired_width(f32::INFINITY).desired_rows(10).hint_text("CREATE TABLE users (id INT, email VARCHAR(255), …)"));
+                if r.changed() {
+                    self.paste = (!self.paste_text.trim().is_empty()).then(|| columns_from_text(&self.paste_text, loc));
+                }
+                if self.paste_text.is_empty() && ctx.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+            });
+            ui.add_space(6.0);
+            let (line, color) = match &self.paste {
+                None => (String::new(), p.fg2),
+                Some(Err(e)) => (e.clone(), err_color(p)),
+                Some(Ok((_, cols))) => (format!("{}: {}", tf(format!("{} cột", cols.len())), cols.iter().map(|c| format!("{} ({})", c.name, c.kind.label_in(loc))).collect::<Vec<_>>().join(", ")), p.fg2),
+            };
+            // One line always, so the buttons do not move while typing.
+            let short = kit::elide(ui, &line, ui.available_width() - 2.0, 12.0);
+            let r = ui.add_sized([ui.available_width(), 18.0], |ui: &mut egui::Ui| ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.label(RichText::new(&short).size(12.0).color(color))).inner);
+            if short != line {
+                r.on_hover_text(line);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok = matches!(self.paste, Some(Ok(_)));
+                    let main = if some { t("Thay các cột") } else { t("Thêm cột") };
+                    if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", main)).clicked() {
+                        done = Some(true);
+                    }
+                    if some && ui.add_enabled(ok, |ui: &mut egui::Ui| kit::btn(ui, p, "", t("Thêm vào cuối"))).clicked() {
+                        done = Some(false);
+                    }
+                    if kit::btn(ui, p, "", t("Huỷ")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        if let Some(replace) = done {
+            if let Some(Ok((table, cols))) = self.paste.take() {
+                let n = cols.len();
+                if replace {
+                    self.load_columns(cols, table.as_deref(), None);
+                } else {
+                    self.snapshot();
+                    let mine = &mut self.saved.current.columns;
+                    let at = mine.len();
+                    for mut c in cols {
+                        c.name = free_name(mine, &c.name);
+                        mine.push(c);
+                    }
+                    self.focus_col = Some(at);
+                }
+                self.pane = Pane::Columns;
+                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã tạo {} cột", n)));
+            }
+            self.paste_text.clear();
+            close = true;
+        }
+        if close || resp.should_close() {
+            self.paste_open = false;
+        }
+    }
+
+    /// Opens the dialog, reading its kept text again (the region may have changed).
+    fn open_paste(&mut self) {
+        self.paste_open = true;
+        self.paste = (!self.paste_text.trim().is_empty()).then(|| columns_from_text(&self.paste_text, self.saved.current.locale));
+    }
+
     /// The toolbar; returns its bottom edge.
-    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette) -> f32 {
+    fn toolbar(&mut self, ui: &mut egui::Ui, p: &Palette, narrow: bool) -> f32 {
         let ctx = ui.ctx().clone();
         let bar = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 6 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                let ok = compile_in(&self.saved.current.columns, self.saved.current.locale).is_ok();
+                let label = if self.out.is_some() && self.out_key == self.key() { t("Tạo lại") } else { t("Tạo dữ liệu") };
+                // Rows, seed and the run button stay on one row: all of them go to the next when
+                // they do not fit. Captions 12 px, the button's semibold 13 px text in 13 px
+                // padding, then the fields (86, 96), the new-seed button (30), the keyboard icon
+                // (24) and six 8 px gaps.
+                let small = egui::FontId::proportional(12.0);
+                let run_w = text_w(ui, t("Số dòng"), small.clone()) + text_w(ui, t("Hạt"), small) + text_w(ui, label, egui::FontId::new(13.0, crate::theme::semibold())) + 26.0 + 86.0 + 96.0 + 30.0 + 24.0 + 6.0 * 8.0;
+                // In a narrow window the menus lose their labels when that keeps one row (46 px:
+                // a button's icon and padding).
+                let names = [Some(t("Mẫu")), Some(t("Bộ cột")), self.keep.then(|| t("Chưa lưu cài đặt")), self.undo.is_some().then(|| t("Hoàn tác"))];
+                let menus: f32 = names.iter().flatten().map(|s| text_w(ui, s, egui::FontId::proportional(13.0)) + 46.0 + 8.0).sum();
+                let short = narrow && ui.available_width() < menus + run_w;
+                let lab = |s: &'static str| if short { "" } else { s };
+                let tip = |r: egui::Response, s: &str| if short { r.on_hover_text(s) } else { r };
                 // Presets.
-                let b = kit::btn(ui, p, "table", t("Mẫu"));
+                let b = kit::btn(ui, p, "table", lab(t("Mẫu")));
+                let b = tip(b, t("Mẫu"));
                 egui::Popup::menu(&b).show(|ui| {
                     ui.set_min_width(200.0);
                     for i in 0..PRESETS {
                         let (label, cols, table) = preset(i);
                         if ui.button(format!("{}  ·  {}", label, tf(format!("{} cột", cols.len())))).clicked() {
-                            self.load_columns(cols, Some(table));
+                            self.load_columns(cols, Some(table), None);
                         }
                     }
+                    ui.separator();
+                    if ui.button(t("Từ CREATE TABLE, JSON, CSV…")).clicked() {
+                        self.open_paste();
+                    }
                 });
-                // Saved sets.
-                let b = kit::btn(ui, p, "save", t("Bộ cột"));
+                // Saved sets. The list icon alone: a disk would read as "save the file".
+                let b = kit::btn(ui, p, if short { "list" } else { "save" }, lab(t("Bộ cột")));
+                let b = tip(b, t("Bộ cột"));
+                if self.test_sets {
+                    egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&b));
+                }
                 let open = egui::Popup::menu(&b).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     ui.set_min_width(260.0);
                     if self.saved.sets.is_empty() {
@@ -2231,8 +2778,10 @@ impl State {
                         });
                     }
                     if let Some(i) = load {
-                        let cols = self.saved.sets[i].columns.clone();
-                        self.load_columns(cols, None);
+                        let s = self.saved.sets[i].clone();
+                        self.load_columns(s.columns, s.table.as_deref(), s.locale);
+                        // Saving again updates this set.
+                        self.set_name = s.name;
                         ui.close();
                     }
                     if arm.is_some() {
@@ -2249,10 +2798,19 @@ impl State {
                         let r = field(ui, &mut self.set_name, 170.0, t("Tên bộ cột"));
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let ok = !self.set_name.trim().is_empty() && !self.saved.current.columns.is_empty();
-                        if (ui.add_enabled(ok, kit::primary(t("Lưu"), p).min_size(egui::vec2(0.0, 30.0))).clicked() || enter) && ok {
+                        // A set of this name is replaced: the button says so.
+                        let old = self.saved.sets.iter().any(|s| same_name(&s.name, &self.set_name));
+                        let mut save = ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", if old { t("Ghi đè") } else { t("Lưu") }));
+                        if old {
+                            save = save.on_hover_text(t("Đã có bộ cột tên này; các cột hiện tại sẽ thay nó"));
+                        }
+                        // Enter never replaces a set unseen: that takes the button.
+                        if ok && (save.clicked() || (enter && !old)) {
                             let name = self.set_name.trim().to_string();
                             let cols = self.saved.current.columns.clone();
-                            upsert_set(&mut self.saved.sets, &name, &cols);
+                            let i = upsert_set(&mut self.saved.sets, &name, &cols);
+                            self.saved.sets[i].table = Some(self.saved.current.out.table.clone());
+                            self.saved.sets[i].locale = Some(self.saved.current.locale);
                             kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã lưu bộ cột \"{}\"", name)));
                             self.set_name.clear();
                         }
@@ -2275,28 +2833,21 @@ impl State {
                     self.confirm_set = None;
                 }
                 if self.keep
-                    && kit::btn(ui, p, "alert", t("Chưa lưu cài đặt"))
+                    && kit::btn(ui, p, "alert", lab(t("Chưa lưu cài đặt")))
                         .on_hover_text(t("Tệp cài đặt native-tb-fake.json bị hỏng hoặc không đọc được nên được giữ nguyên, thay đổi lúc này không được lưu. Bấm để ghi đè tệp bằng cài đặt hiện tại."))
                         .clicked()
                 {
                     self.keep = false;
                     self.last_saved = None;
                 }
-                if self.undo.is_some() && kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Khôi phục các cột trước lần thay / xoá gần nhất (Ctrl+Z)")).clicked() {
+                if self.undo.is_some() && kit::btn(ui, p, "history", lab(t("Hoàn tác"))).on_hover_text(t("Khôi phục các cột trước lần thay / xoá gần nhất (Ctrl+Z)")).clicked() {
                     self.undo(&ctx);
                 }
-                kit::tb_sep(ui, p);
-                let region_w = seg_w(ui, &[t("Việt Nam"), t("Mỹ")]);
-                cap_for(ui, p, t("Vùng"), region_w);
-                kit::seg(ui, p, &mut self.saved.current.locale, &[(Locale::Vi, t("Việt Nam")), (Locale::En, t("Mỹ"))]);
-                let ok = compile_in(&self.saved.current.columns, self.saved.current.locale).is_ok();
-                let label = if self.out.is_some() && self.out_key == self.key() { t("Tạo lại") } else { t("Tạo dữ liệu") };
-                // Rows, seed and the run button stay on one row: all of them go to the next when
-                // they do not fit. Captions 12 px, the button's text 13 px in 11 px padding, then
-                // the fields (86, 96), the new-seed button (30), the keyboard icon (24) and six
-                // 8 px gaps.
-                let small = egui::FontId::proportional(12.0);
-                let run_w = text_w(ui, t("Số dòng"), small.clone()) + text_w(ui, t("Hạt"), small) + text_w(ui, label, egui::FontId::proportional(13.0)) + 24.0 + 86.0 + 96.0 + 30.0 + 24.0 + 6.0 * 8.0;
+                // In a narrow window the region is next to the columns it is about.
+                if !narrow {
+                    kit::tb_sep(ui, p);
+                    self.region_seg(ui, p);
+                }
                 if ui.available_size_before_wrap().x >= 13.0 + 8.0 + run_w {
                     kit::tb_sep(ui, p);
                 }
@@ -2315,9 +2866,10 @@ impl State {
                 if kit::btn(ui, p, "refresh", "").on_hover_text(t("Hạt ngẫu nhiên mới rồi tạo lại")).clicked() {
                     self.new_seed(&ctx);
                 }
-                if ui.add_enabled(ok, kit::primary(label, p).min_size(egui::vec2(0.0, 30.0)))
+                let why = if self.saved.current.columns.is_empty() { t("Chưa có cột nào") } else { t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu.") };
+                if ui.add_enabled(ok, |ui: &mut egui::Ui| kit::primary_btn(ui, p, "", label))
                     .on_hover_text(t("Tạo với hạt hiện tại (Ctrl+Enter); cùng hạt cho ra cùng dữ liệu"))
-                    .on_disabled_hover_text(t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu."))
+                    .on_disabled_hover_text(why)
                     .clicked() {
                     self.start(&ctx);
                 }
@@ -2371,10 +2923,14 @@ impl State {
                     for i in 0..PRESETS {
                         let (label, cols, table) = preset(i);
                         if kit::btn(ui, p, "", label).clicked() {
-                            self.load_columns(cols, Some(table));
+                            self.load_columns(cols, Some(table), None);
                         }
                     }
                 });
+                ui.add_space(6.0);
+                if kit::btn(ui, p, "import", t("Từ CREATE TABLE, JSON, CSV…")).clicked() {
+                    self.open_paste();
+                }
             });
             return;
         }
@@ -2427,6 +2983,9 @@ impl State {
                         let name = free_name(cols, "column");
                         cols.push(Column::new(&name, Kind::NameVi));
                         self.focus_col = Some(cols.len() - 1);
+                    }
+                    if kit::btn(ui, p, "import", t("Từ CREATE TABLE, JSON, CSV…")).clicked() {
+                        self.open_paste();
                     }
                     let now = ui.input(|i| i.time);
                     let armed = self.confirm_clear.is_some();
@@ -2551,59 +3110,120 @@ impl State {
 
     // ---------- output ----------
 
-    fn output_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// The wrong columns, one entry each: its index, name (or "column 3") and first problem.
+    fn problems(&self) -> Vec<(usize, String, String)> {
+        let cols = &self.saved.current.columns;
+        let mut list: Vec<(usize, String, String)> = Vec::new();
+        for (i, e) in compile_in(cols, self.saved.current.locale).err().unwrap_or_default() {
+            // No columns at all is one error without a column.
+            let Some(c) = cols.get(i) else { continue };
+            if list.last().is_none_or(|l| l.0 != i) {
+                let name = c.name.trim();
+                list.push((i, if name.is_empty() { tf(format!("cột {}", i + 1)) } else { name.to_string() }, e));
+            }
+        }
+        list
+    }
+
+    /// Copy and save, in a right-to-left row; `icons`: without their labels.
+    fn out_buttons(&mut self, ui: &mut egui::Ui, p: &Palette, stale: bool, icons: bool) {
+        let ctx = ui.ctx().clone();
+        let has = self.out.is_some();
+        let saving = self.save_rx.is_some();
+        // A big run does not follow edits by itself: say the output is the old one.
+        let old = if stale { t("Kết quả này làm từ các cột trước khi đổi; bấm Tạo dữ liệu để cập nhật") } else { "" };
+        let tip = |s: &str| if old.is_empty() { s.to_string() } else { format!("{s}\n{old}") };
+        let label = |s: &'static str| if icons { "" } else { s };
+        let mut save = ui.add_enabled(has && !saving, |ui: &mut egui::Ui| kit::btn(ui, p, "save", label(t("Lưu tệp…")))).on_hover_text(tip(&format!("{} (Ctrl+S)", t("Lưu toàn bộ kết quả ra tệp"))));
+        if !has {
+            save = save.on_disabled_hover_text(t("Chưa có dữ liệu"));
+        }
+        if save.clicked() {
+            self.save_file(&ctx);
+        }
+        let copy = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "copy", label(t("Sao chép"))));
+        if copy.on_hover_text(tip(&format!("{} (Ctrl+Shift+C)", t("Chép toàn bộ kết quả vào bộ nhớ tạm")))).on_disabled_hover_text(t("Chưa có dữ liệu")).clicked() {
+            self.copy(&ctx);
+        }
+    }
+
+    fn view_seg(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        kit::seg(ui, p, &mut self.view, &[(View::Table, t("Xem trước")), (View::Text, t("Văn bản"))]);
+    }
+
+    /// The size of the result and whether it is behind the columns, in what is left of a row.
+    fn out_info(&self, ui: &mut egui::Ui, p: &Palette, stale: bool) {
+        if stale {
+            kit::badge(ui, p, t("Cột đã đổi")).on_hover_text(t("Bấm Tạo dữ liệu (Ctrl+Enter) để tạo lại"));
+        }
+        if let Some(o) = &self.out {
+            let info = tf(format!("{} dòng · {} · {} ms · hạt {}", o.rows, human_size(o.text.len()), o.millis, o.seed));
+            let short = kit::elide(ui, &info, ui.available_width() - 2.0, 12.0);
+            let r = ui.add(egui::Label::new(RichText::new(&short).size(12.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
+            if short != info {
+                r.on_hover_text(info);
+            }
+        }
+    }
+
+    /// `narrow`: this pane has the window to itself, and the columns / result switch is in it.
+    fn output_ui(&mut self, ui: &mut egui::Ui, p: &Palette, narrow: bool) {
         let ctx = ui.ctx().clone();
         let stale = self.out.is_some() && self.out_key != self.key() && self.job.is_none();
+        let problems = self.problems();
         let head = egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
-            // The format on the left, copy and save on the right (icons alone in a narrow pane).
+            let formats = [(Format::Json, "JSON"), (Format::Ndjson, "NDJSON"), (Format::Csv, "CSV"), (Format::Sql, "SQL"), (Format::Markdown, "Markdown")];
+            let avail = ui.available_width();
+            let body = egui::FontId::proportional(13.0);
+            let full_w = text_w(ui, t("Sao chép"), body.clone()) + text_w(ui, t("Lưu tệp…"), body) + 2.0 * 46.0 + 8.0;
+            // A narrow window saves two rows: both switches and the buttons share the first one,
+            // the format and the result's size the second. When even icons leave no room for the
+            // view switch, it keeps a row of its own with the size.
+            let cols = tf(format!("Cột ({})", self.saved.current.columns.len()));
+            let pane_w = seg_w(ui, &[cols.as_str(), t("Kết quả")]);
+            let view_w = seg_w(ui, &[t("Xem trước"), t("Văn bản")]);
+            let view_up = narrow && avail >= pane_w + 8.0 + view_w + 16.0 + 68.0;
+            let first_w = if !narrow { seg_w(ui, &formats.map(|f| f.1)) } else if view_up { pane_w + 8.0 + view_w } else { pane_w };
+            // Copy and save on the right, icons alone when their labels do not fit.
+            let icons = avail < first_w + 16.0 + full_w;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let formats = [(Format::Json, "JSON"), (Format::Ndjson, "NDJSON"), (Format::Csv, "CSV"), (Format::Sql, "SQL"), (Format::Markdown, "Markdown")];
-                let body = egui::FontId::proportional(13.0);
-                let full_w = text_w(ui, t("Sao chép"), body.clone()) + text_w(ui, t("Lưu tệp…"), body) + 2.0 * 46.0 + 8.0;
-                let icons = ui.available_width() < seg_w(ui, &formats.map(|f| f.1)) + 16.0 + full_w;
                 let left = ui.available_width() - 16.0 - if icons { 68.0 } else { full_w };
                 ui.allocate_ui_with_layout(egui::vec2(left.max(60.0), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if narrow {
+                        self.pane_seg(ui, p);
+                        if view_up {
+                            self.view_seg(ui, p);
+                        }
+                    } else {
+                        kit::seg(ui, p, &mut self.saved.current.out.format, &formats);
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.out_buttons(ui, p, stale, icons));
+            });
+            if narrow {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     kit::seg(ui, p, &mut self.saved.current.out.format, &formats);
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let has = self.out.is_some();
-                    let saving = self.save_rx.is_some();
-                    // A big run does not follow edits by itself: say the output is the old one.
-                    let old = if stale { t("Kết quả này làm từ các cột trước khi đổi; bấm Tạo dữ liệu để cập nhật") } else { "" };
-                    let tip = |s: &str| if old.is_empty() { s.to_string() } else { format!("{s}\n{old}") };
-                    let label = |s: &'static str| if icons { "" } else { s };
-                    let mut save = ui.add_enabled(has && !saving, |ui: &mut egui::Ui| kit::btn(ui, p, "save", label(t("Lưu tệp…")))).on_hover_text(tip(&format!("{} (Ctrl+S)", t("Lưu toàn bộ kết quả ra tệp"))));
-                    if !has {
-                        save = save.on_disabled_hover_text(t("Chưa có dữ liệu"));
-                    }
-                    if save.clicked() {
-                        self.save_file(&ctx);
-                    }
-                    let copy = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "copy", label(t("Sao chép"))));
-                    if copy.on_hover_text(tip(&format!("{} (Ctrl+Shift+C)", t("Chép toàn bộ kết quả vào bộ nhớ tạm")))).on_disabled_hover_text(t("Chưa có dữ liệu")).clicked() {
-                        self.copy(&ctx);
+                    if view_up {
+                        self.out_info(ui, p, stale && problems.is_empty());
                     }
                 });
-            });
+            }
             self.format_options(ui, p);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                kit::seg(ui, p, &mut self.view, &[(View::Table, t("Xem trước")), (View::Text, t("Văn bản"))]);
-                if stale {
-                    kit::badge(ui, p, t("Cột đã đổi")).on_hover_text(t("Bấm Tạo dữ liệu (Ctrl+Enter) để tạo lại"));
-                }
-                if let Some(o) = &self.out {
-                    let info = tf(format!("{} dòng · {} · {} ms · hạt {}", o.rows, human_size(o.text.len()), o.millis, o.seed));
-                    let short = kit::elide(ui, &info, ui.available_width() - 2.0, 12.0);
-                    let r = ui.add(egui::Label::new(RichText::new(&short).size(12.0).color(p.fg2)).wrap_mode(egui::TextWrapMode::Extend));
-                    if short != info {
-                        r.on_hover_text(info);
-                    }
-                }
-            });
+            if !view_up {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    self.view_seg(ui, p);
+                    self.out_info(ui, p, stale && problems.is_empty());
+                });
+            }
+            // The result below is from before a column went wrong: say which, and go there.
+            if self.out.is_some() && !problems.is_empty() {
+                self.problem_row(ui, p, &problems);
+            }
             if let Some(j) = &self.job {
                 if j.total as u32 >= SHOW_PROGRESS {
                     let done = j.progress.load(Ordering::Relaxed);
@@ -2626,9 +3246,16 @@ impl State {
         let Some(o) = self.out.clone() else {
             if self.job.is_some() {
                 kit::loading(ui, p, t("Đang tạo dữ liệu…"));
+            } else if !problems.is_empty() {
+                self.problem_list(ui, p, &problems);
+            } else if self.saved.current.columns.is_empty() {
+                kit::empty_state(ui, p, "table", RichText::new(t("Chưa có dữ liệu")).size(15.0).color(p.fg), t("Thêm cột rồi chọn kiểu, hoặc bắt đầu từ một mẫu có sẵn."), |_| {});
             } else {
-                let help = if compile_in(&self.saved.current.columns, self.saved.current.locale).is_err() { t("Sửa các cột báo lỗi rồi bấm Tạo dữ liệu.") } else { t("Bấm Tạo dữ liệu (Ctrl+Enter) để xem kết quả.") };
-                kit::empty_state(ui, p, "table", RichText::new(t("Chưa có dữ liệu")).size(15.0).color(p.fg), help, |_| {});
+                kit::empty_state(ui, p, "table", RichText::new(t("Chưa có dữ liệu")).size(15.0).color(p.fg), t("Bấm Tạo dữ liệu (Ctrl+Enter) để xem kết quả."), |ui| {
+                    if kit::primary_btn(ui, p, "", t("Tạo dữ liệu")).clicked() {
+                        self.start(&ctx);
+                    }
+                });
             }
             return;
         };
@@ -2642,9 +3269,7 @@ impl State {
                 if let Some(h) = picked {
                     // To the column's card (the result may be older than the columns).
                     if let Some(i) = self.saved.current.columns.iter().position(|c| c.name.trim() == h) {
-                        self.focus_col = Some(i);
-                        self.pane = Pane::Columns;
-                        ctx.request_repaint();
+                        self.go_to(&ctx, i);
                     } else {
                         kit::toast(&ctx, kit::Kind::Info, t("Cột này không còn trong danh sách"));
                     }
@@ -2654,7 +3279,7 @@ impl State {
                 egui::ScrollArea::both().id_salt("tb-fake-text").auto_shrink([false, false]).show(ui, |ui| {
                     egui::Frame::new().inner_margin(egui::Margin::same(12)).show(ui, |ui| {
                         if o.lines > TEXT_LINES {
-                            ui.label(RichText::new(tf(format!("Đang hiện {} / {} dòng. Sao chép hoặc Lưu tệp để lấy đủ.", TEXT_LINES, o.lines))).size(12.0).color(p.fg3));
+                            ui.label(RichText::new(tf(format!("Đang hiện {} / {} dòng văn bản. Sao chép hoặc Lưu tệp để lấy đủ.", TEXT_LINES, o.lines))).size(12.0).color(p.fg3));
                             ui.add_space(4.0);
                         }
                         let mut s = o.head.as_str();
@@ -2668,6 +3293,60 @@ impl State {
                 });
             }
         }
+    }
+}
+
+impl State {
+    /// One line over an old result: how many columns are wrong, one of them, and a button that
+    /// goes to it (the next one at each press).
+    fn problem_row(&mut self, ui: &mut egui::Ui, p: &Palette, problems: &[(usize, String, String)]) {
+        let at = self.err_at % problems.len().max(1);
+        let Some((i, name, why)) = problems.get(at) else { return };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::btn(ui, p, "", t("Tới cột lỗi")).clicked() {
+                    self.err_at = at + 1;
+                    self.go_to(ui.ctx(), *i);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+                    crate::icons::paint(ui, r, "alert", 16.0, err_color(p));
+                    let text = format!("{} · {}: {}", tf(format!("{} cột cần sửa", problems.len())), name, why);
+                    let short = kit::elide(ui, &text, ui.available_width() - 2.0, 12.0);
+                    let r = ui.add(egui::Label::new(RichText::new(&short).size(12.0).color(err_color(p))).wrap_mode(egui::TextWrapMode::Extend));
+                    if short != text {
+                        r.on_hover_text(text);
+                    }
+                });
+            });
+        });
+    }
+
+    /// In place of a result: the wrong columns, each a button that goes to it.
+    fn problem_list(&mut self, ui: &mut egui::Ui, p: &Palette, problems: &[(usize, String, String)]) {
+        // `empty_state` starts 28 % down and takes about 140 px to its text; a button is 36 px.
+        let fit = ((ui.available_height() * 0.72 - 150.0) / 36.0).max(1.0) as usize;
+        // The last line is for "and n more" when they do not all fit.
+        let show = if problems.len() <= fit { problems.len() } else { fit.saturating_sub(1).max(1) };
+        let title = tf(format!("{} cột cần sửa", problems.len()));
+        kit::empty_state(ui, p, "alert", RichText::new(title).size(15.0).color(p.fg), t("Bấm vào một cột để tới chỗ cần sửa."), |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            // 24 px of padding in the button, 12 px free on both sides.
+            let room = (ui.available_width() - 48.0).clamp(60.0, 420.0);
+            for (i, name, why) in &problems[..show] {
+                let text = format!("{}. {}: {}", i + 1, name, why);
+                let short = kit::elide(ui, &text, room, 13.0);
+                let r = kit::btn(ui, p, "", &short);
+                let r = if short != text { r.on_hover_text(text) } else { r };
+                if r.clicked() {
+                    self.go_to(ui.ctx(), *i);
+                }
+            }
+            if show < problems.len() {
+                ui.label(RichText::new(tf(format!("và {} cột khác", problems.len() - show))).size(12.0).color(p.fg3));
+            }
+        });
     }
 }
 
@@ -3500,7 +4179,7 @@ mod tests {
     #[test]
     fn saved_file_round_trip_and_repair() {
         let mut s = Saved::default();
-        s.sets.push(NamedSet { name: "A".into(), columns: preset(2).1 });
+        s.sets.push(NamedSet { name: "A".into(), columns: preset(2).1, ..NamedSet::default() });
         s.current.out.format = Format::Sql;
         s.current.out.dialect = Dialect::Sqlite;
         let text = serde_json::to_string(&s).unwrap();
@@ -3706,7 +4385,7 @@ mod tests {
 
     #[test]
     fn column_set_files_round_trip_and_merge() {
-        let sets = vec![NamedSet { name: "users".into(), columns: preset(0).1 }, NamedSet { name: "orders".into(), columns: preset(1).1 }];
+        let sets = vec![NamedSet { name: "users".into(), columns: preset(0).1, table: Some("app.users".into()), locale: Some(Locale::En) }, NamedSet { name: "orders".into(), columns: preset(1).1, ..NamedSet::default() }];
         let text = templates_json(&sets);
         assert_eq!(parse_templates(&text).unwrap(), sets);
         // One set, a list of sets, a settings file.
@@ -3724,11 +4403,70 @@ mod tests {
         assert!(parse_templates("42").is_err());
         assert!(parse_templates("{oops").is_err());
         // Merging replaces a set of the same name (any case) and adds the others.
-        let mut mine = vec![NamedSet { name: "USERS".into(), columns: vec![Column::new("id", Kind::Seq)] }, NamedSet { name: "keep".into(), columns: vec![Column::new("k", Kind::Int)] }];
+        let mut mine = vec![NamedSet { name: "USERS".into(), columns: vec![Column::new("id", Kind::Seq)], ..NamedSet::default() }, NamedSet { name: "keep".into(), columns: vec![Column::new("k", Kind::Int)], ..NamedSet::default() }];
         assert_eq!(merge_sets(&mut mine, &sets), 2);
         assert_eq!(mine.len(), 3);
         assert_eq!(mine[0].columns, sets[0].columns);
+        assert_eq!((mine[0].table.as_deref(), mine[0].locale), (Some("app.users"), Some(Locale::En)));
         assert_eq!(mine[1].name, "keep");
         assert_eq!(mine[2].name, "orders");
+    }
+
+    #[test]
+    fn a_lone_empty_csv_cell_keeps_its_row() {
+        let mut c = Column::new("x", Kind::Int);
+        c.nulls = 100;
+        assert_eq!(run(&[c], 2, 1, &opts(Format::Csv)).text, "x\r\n\"\"\r\n\"\"\r\n");
+    }
+
+    fn kinds(cols: &[Column]) -> Vec<(&str, Kind)> {
+        cols.iter().map(|c| (c.name.as_str(), c.kind)).collect()
+    }
+
+    #[test]
+    fn columns_from_create_table() {
+        let sql = "-- customers, all\nCREATE TABLE IF NOT EXISTS `shop`.`customers` (\n  `id` BIGINT NOT NULL AUTO_INCREMENT, /* a, b */\n  full_name VARCHAR(120),\n  \"Email\" varchar(255) UNIQUE,\n  level ENUM('new','it''s, ok','gold') DEFAULT 'new' COMMENT 'x (y)',\n  price DECIMAL(5,2),\n  total DECIMAL(12,2),\n  is_vip tinyint(1),\n  ref_id CHAR(36),\n  created_at TIMESTAMP DEFAULT now(),\n  PRIMARY KEY (`id`, full_name),\n  KEY idx (level)\n) ENGINE=InnoDB;";
+        let (table, cols) = columns_from_text(sql, Locale::Vi).unwrap();
+        assert_eq!(table.as_deref(), Some("shop.customers"));
+        assert_eq!(
+            kinds(&cols),
+            [("id", Kind::Seq), ("full_name", Kind::NameVi), ("Email", Kind::Email), ("level", Kind::Enum), ("price", Kind::Decimal), ("total", Kind::Decimal), ("is_vip", Kind::Bool), ("ref_id", Kind::Uuid), ("created_at", Kind::DateTime)]
+        );
+        assert_eq!(cols[3].list, "new, it’s  ok, gold");
+        assert_eq!((cols[4].max.as_str(), cols[4].decimals), ("999", 2));
+        assert_eq!((cols[5].max.as_str(), cols[5].decimals), ("2000000", 2));
+        assert!(compile(&cols).is_ok());
+        // Cut short, or nothing in it: no panic.
+        assert_eq!(columns_from_text("create table t (a int, `tên", Locale::Vi).unwrap().1.len(), 2);
+        assert!(columns_from_text("create table t (", Locale::Vi).is_err());
+        assert!(columns_from_text("create table t ()", Locale::Vi).is_err());
+    }
+
+    #[test]
+    fn columns_from_json_and_csv() {
+        let (_, cols) = columns_from_text("[{\"id\": 1, \"firstName\": \"An\", \"score\": 1.5, \"day\": \"2024-05-01\", \"seen\": \"2024-05-01T10:00:00Z\", \"ok\": true, \"x\": null}]", Locale::En).unwrap();
+        let mut got = kinds(&cols);
+        got.sort_by_key(|k| k.0);
+        assert_eq!(got, [("day", Kind::Date), ("firstName", Kind::NameEn), ("id", Kind::Seq), ("ok", Kind::Bool), ("score", Kind::Decimal), ("seen", Kind::DateTime), ("x", Kind::Lorem)]);
+        assert_eq!(columns_from_text("{\"a\":1}\n{\"a\":2}", Locale::Vi).unwrap().1.len(), 1);
+        assert!(columns_from_text("{oops", Locale::Vi).is_err());
+        assert!(columns_from_text("  ", Locale::Vi).is_err());
+        let (_, cols) = columns_from_text("id;\"Họ tên\";Số điện thoại;id\n1;An;09;2", Locale::Vi).unwrap();
+        assert_eq!(kinds(&cols), [("id", Kind::Seq), ("Họ tên", Kind::NameVi), ("Số điện thoại", Kind::PhoneVn), ("id_2", Kind::Seq)]);
+        assert_eq!(columns_from_text("email\r\nip_address\r\n", Locale::Vi).unwrap().1.iter().map(|c| c.kind).collect::<Vec<_>>(), [Kind::Email, Kind::Ip]);
+    }
+
+    #[test]
+    fn guesses_follow_name_and_type() {
+        let k = |n: &str, ty: &str| guess_column(n, ty, Locale::Vi).kind;
+        assert_eq!(k("email_verified_at", ""), Kind::DateTime);
+        assert_eq!(k("company_name", "text"), Kind::Company);
+        assert_eq!(k("customerName", "text"), Kind::NameVi);
+        assert_eq!(k("product_name", "text"), Kind::Lorem);
+        assert_eq!(k("customer_id", "int"), Kind::Int);
+        assert_eq!(k("total", "bigint"), Kind::Int);
+        assert_eq!(name_words("createdAt"), ["created", "at"]);
+        assert_eq!(name_words("  "), Vec::<String>::new());
+        assert_eq!(guess_column("rate", "decimal(2,2)", Locale::Vi).max, "0");
     }
 }
