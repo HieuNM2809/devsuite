@@ -9421,6 +9421,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tìm việc… (Ctrl+F)", "Search tasks… (Ctrl+F)"),
             ("Không có việc nào khớp.", "No task matches."),
             ("Thêm việc… (Enter) — @mai, @25/12, @mỗi tuần; ! ưu tiên cao", "Add a task… (Enter) — @tomorrow, @25/12, @every week; ! high priority"),
+            ("Phím tắt: Shift+Alt+F định dạng · Shift+Alt+M rút gọn · Ctrl+O mở tệp · Ctrl+S lưu · Ctrl+Shift+S lưu thành tệp khác · Ctrl+F tìm trong cây · Enter / Shift+Enter kết quả tiếp / trước · trong cây: mũi tên di chuyển, ← → đóng mở, Ctrl+C sao chép giá trị", "Shortcuts: Shift+Alt+F format · Shift+Alt+M minify · Ctrl+O open file · Ctrl+S save · Ctrl+Shift+S save as another file · Ctrl+F search the tree · Enter / Shift+Enter next / previous result · in the tree: arrows move, ← → collapse/expand, Ctrl+C copies the value"),
+            ("Đã dán nội dung mới: Ctrl+S sẽ hỏi nơi lưu, không ghi vào {}", "New content pasted: Ctrl+S will ask where to save instead of writing to {}"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())
