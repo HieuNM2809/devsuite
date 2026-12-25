@@ -618,7 +618,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 
 enum SortKey {
-    Num(f64),
+    /// The value, and the digits themselves of a whole number too long for a float to hold.
+    Num(f64, Option<String>),
+    /// A date as its `date_key`.
+    Date(String),
     Text(String),
     Empty,
 }
@@ -627,26 +630,58 @@ fn sort_key(s: &str) -> SortKey {
     let s = s.trim();
     if s.is_empty() {
         SortKey::Empty
-    } else if is_long_digits(s) {
-        // As floats, long ids would tie; digit runs compare exactly as text.
-        SortKey::Text(s.to_string())
     } else if let Some(n) = parse_num(s) {
-        SortKey::Num(n)
+        SortKey::Num(n, whole(s).filter(|w| w.1.len() >= EXACT_DIGITS).map(|_| s.to_string()))
+    } else if let Some(d) = date_key(s) {
+        SortKey::Date(d)
     } else {
         SortKey::Text(s.to_lowercase())
     }
 }
 
-/// Numbers before text; empty cells always last, in both directions.
+/// From this many digits on, two whole numbers can share one float.
+const EXACT_DIGITS: usize = 16;
+
+/// A whole number as its sign (negative or not) and digits; None for anything else.
+fn whole(s: &str) -> Option<(bool, &str)> {
+    let d = s.strip_prefix(['-', '+']).unwrap_or(s);
+    (!d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())).then_some((s.starts_with('-'), d))
+}
+
+/// Compares two whole numbers digit by digit, exact at any length. Long ones that differ only in
+/// leading zeros are different ids, not equal.
+fn cmp_whole(a: (bool, &str), b: (bool, &str)) -> Ordering {
+    let (x, y) = (a.1.trim_start_matches('0'), b.1.trim_start_matches('0'));
+    let (nx, ny) = (a.0 && !x.is_empty(), b.0 && !y.is_empty());
+    let o = match (nx, ny) {
+        (false, true) => Ordering::Greater,
+        (true, false) => Ordering::Less,
+        _ => {
+            let m = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
+            if nx { m.reverse() } else { m }
+        }
+    };
+    if o == Ordering::Equal && a.1.len().max(b.1.len()) >= EXACT_DIGITS { a.1.len().cmp(&b.1.len()) } else { o }
+}
+
+/// Numbers before dates before text; empty cells always last, in both directions.
 fn cmp_keys(a: &SortKey, b: &SortKey, desc: bool) -> Ordering {
     use SortKey::*;
     let o = match (a, b) {
         (Empty, Empty) => return Ordering::Equal,
         (Empty, _) => return Ordering::Greater,
         (_, Empty) => return Ordering::Less,
-        (Num(x), Num(y)) => x.total_cmp(y),
-        (Num(_), Text(_)) => Ordering::Less,
-        (Text(_), Num(_)) => Ordering::Greater,
+        // The digits decide between numbers with the same float; a long whole number goes before
+        // a decimal there, so the order stays a total one.
+        (Num(x, dx), Num(y, dy)) => x.total_cmp(y).then_with(|| match (dx.as_deref().and_then(whole), dy.as_deref().and_then(whole)) {
+            (Some(p), Some(q)) => cmp_whole(p, q),
+            (p, q) => q.is_some().cmp(&p.is_some()),
+        }),
+        (Num(..), _) => Ordering::Less,
+        (_, Num(..)) => Ordering::Greater,
+        (Date(x), Date(y)) => x.cmp(y),
+        (Date(_), _) => Ordering::Less,
+        (_, Date(_)) => Ordering::Greater,
         (Text(x), Text(y)) => natural_cmp(x, y),
     };
     if desc { o.reverse() } else { o }
@@ -690,10 +725,9 @@ pub fn parse_cond(q: &str) -> Option<(CmpOp, String)> {
 /// otherwise as text ignoring case (digit runs as numbers).
 fn cmp_value(cell: &str, v: &str) -> Ordering {
     let a = cell.trim();
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    if (is_long_digits(a) || is_long_digits(v)) && digits(a) && digits(v) {
-        // As floats, ids past 18 digits would compare equal to their neighbours.
-        return natural_cmp(a, v);
+    if let (Some(x), Some(y)) = (whole(a), whole(v)) {
+        // As floats, ids of 16 digits and more would compare equal to their neighbours.
+        return cmp_whole(x, y);
     }
     if let (Some(x), Some(y)) = (parse_num(a), parse_num(v)) {
         return x.total_cmp(&y);
@@ -835,7 +869,9 @@ pub fn date_key(s: &str) -> Option<String> {
     if rb.len() < 4 || !rb[0].is_ascii_digit() || !rest.contains(':') || !rest.bytes().all(|c| c.is_ascii_digit() || b":.+-Z ".contains(&c)) {
         return None;
     }
-    Some(format!("{y:04}-{m:02}-{d:02} {rest}"))
+    // 9:00 as 09:00, or it would come after 10:00.
+    let zero = if rb[1] == b':' { "0" } else { "" };
+    Some(format!("{y:04}-{m:02}-{d:02} {zero}{rest}"))
 }
 
 /// A run of digits too long for a 64-bit integer (card, order or tax numbers): kept as text, since
@@ -1655,6 +1691,57 @@ fn short_line(s: &str, n: usize) -> String {
     short(&cell_text(s), n)
 }
 
+/// A menu label "Name  (Key)" as its name and its shortcut ("" without one).
+fn split_key(label: &str) -> (&str, &str) {
+    label.rsplit_once("  (").and_then(|(n, k)| Some((n, k.strip_suffix(')')?))).unwrap_or((label, ""))
+}
+
+/// `s` on one line at most `w` wide, ending in "…" when cut (a value cut without it, say 19999 of
+/// 199990, reads as another value); and whether it was.
+fn fit_line(painter: &egui::Painter, s: &str, font: &FontId, color: Color32, w: f32) -> (Arc<egui::Galley>, bool) {
+    let g = painter.layout_no_wrap(s.to_string(), font.clone(), color);
+    if g.size().x <= w + 0.5 {
+        return (g, false);
+    }
+    let mut job = egui::text::LayoutJob::simple(s.to_string(), font.clone(), color, w.max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    (painter.layout_job(job), true)
+}
+
+/// Whether some line of `text` is so long that it is better wrapped: one endless row of glyphs is
+/// slow to draw.
+fn has_huge_line(text: &str) -> bool {
+    text.split('\n').any(|l| l.len() > 20_000)
+}
+
+/// The text box of the source and convert tabs, filling what is left of the pane. Its lines are
+/// not wrapped: rows of a table folded over two or three lines cannot be read.
+fn code_box(ui: &mut egui::Ui, p: &Palette, id: &str, text: &mut dyn egui::TextBuffer, hint: &str) {
+    let size = ui.available_size();
+    let (wrap_it, fg) = (has_huge_line(text.as_str()), p.fg);
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
+        let job = egui::text::LayoutJob::simple(buf.as_str().to_string(), FontId::monospace(12.5), fg, if wrap_it { wrap } else { f32::INFINITY });
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
+    egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).show(ui, |ui| {
+        let sa = if wrap_it { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
+        sa.id_salt(id).auto_shrink(false).max_height(size.y - 2.0).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .font(FontId::monospace(12.5))
+                    .code_editor()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)))
+                    .desired_width(f32::INFINITY)
+                    .min_size(Vec2::new(size.x - 4.0, size.y - 6.0))
+                    .hint_text(hint)
+                    .layouter(&mut layouter),
+            );
+        });
+    });
+}
+
 /// The width of `s` in the 13 px UI font, and of a `kit::btn` with an icon and that label.
 fn text_w(ui: &egui::Ui, s: &str) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), FontId::proportional(13.0), Color32::WHITE).size().x)
@@ -1739,13 +1826,16 @@ fn stamp(path: &Path) -> Option<Stamp> {
     std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
 }
 
-/// Column widths guessed from the header and the first 300 rows.
+/// Column widths guessed from the header and some 900 rows: the first and last ones and an even
+/// sample (names numbered 1 to 200000 are longest at the end).
 fn auto_widths(t: &Table) -> Vec<f32> {
+    let n = t.rows.len();
+    let rows: Vec<usize> = if n <= 900 { (0..n).collect() } else { (0..300).chain((300..n - 300).step_by(n / 300)).chain(n - 300..n).collect() };
     (0..t.cols())
         .map(|c| {
             let mut m = t.headers[c].chars().count() as f32 * 7.8 + 36.0;
-            for row in t.rows.iter().take(300) {
-                if let Some(s) = row.get(c) {
+            for &r in &rows {
+                if let Some(s) = t.rows[r].get(c) {
                     m = m.max(s.chars().take(60).count() as f32 * 7.2 + 18.0);
                 }
             }
@@ -1922,14 +2012,13 @@ enum Pending {
     Overwrite,
 }
 
-/// A table written to a file: where, the text, its delimiter, and the data revision and undo
-/// depth it was taken at.
+/// A table written to a file: where, the text, its delimiter, and the data revision it was
+/// taken at.
 struct SaveDone {
     path: PathBuf,
     text: Arc<String>,
     delim: u8,
     rev: u64,
-    undo_len: usize,
     stamp: Option<Stamp>,
 }
 
@@ -1974,6 +2063,7 @@ enum Act {
     /// Column, value, and whether to keep the rows without it.
     FilterBy(usize, String, bool),
     InsRow(bool),
+    DupRow,
     DelRow,
     InsCol(usize),
     DelCol(usize),
@@ -1983,6 +2073,7 @@ enum Act {
     Goto,
     ClearCell,
     CopySel,
+    CopyHead,
     Paste,
     FillDown,
 }
@@ -2555,11 +2646,10 @@ impl State {
         }
         self.raw = Some(d.text);
         self.enc = if self.src_bom { "UTF-8 BOM" } else { "UTF-8" };
-        self.clean_len = d.undo_len;
-        self.dirty = d.rev != self.rev && self.undo.len() != self.clean_len;
-        if !self.dirty {
-            self.clean_len = self.undo.len();
-        }
+        // Edited while it was being written: what the file holds is no longer at a known undo depth
+        // (an undo and a new edit end at the same depth with other data).
+        self.dirty = d.rev != self.rev;
+        self.clean_len = if self.dirty { usize::MAX } else { self.undo.len() };
     }
 
     /// Writes the whole table (every row, in its own order, whatever the filter) as CSV / TSV on a
@@ -2597,14 +2687,14 @@ impl State {
         let delim = save_delim(&path, self.delim);
         let header = writes_header(self.header, &self.table.headers);
         let (tbl, crlf, bom) = (self.table.clone(), self.src_crlf, self.src_bom);
-        let (rev, undo_len) = (self.rev, self.undo.len());
+        let rev = self.rev;
         let rx = spawn(ctx, "csv-save", move || {
             let rows: Vec<u32> = (0..tbl.rows.len() as u32).collect();
             let text = to_csv(&tbl, &rows, delim, header, crlf);
             let data: Cow<str> = if bom { Cow::Owned(format!("\u{feff}{text}")) } else { Cow::Borrowed(text.as_str()) };
             crate::theme::write_atomic(&path, &data)?;
             let stamp = stamp(&path);
-            Ok(SaveDone { path, text: Arc::new(text), delim, rev, undo_len, stamp })
+            Ok(SaveDone { path, text: Arc::new(text), delim, rev, stamp })
         });
         self.save_job = Some(SaveJob { gen: self.gen, rx });
     }
@@ -2810,6 +2900,7 @@ impl State {
     }
 
     fn shift_cols(&mut self, at: usize, insert: bool) {
+        let had = (self.spec.sort.is_some(), self.spec.col.is_some());
         let fix = |c: &mut usize| -> bool {
             if insert {
                 if *c >= at {
@@ -2837,6 +2928,11 @@ impl State {
                     spec.query.clear();
                 }
             }
+        }
+        if had != (self.spec.sort.is_some(), self.spec.col.is_some()) {
+            // The filtered (or sorted) column is gone: make the view again, or its rows would stay
+            // hidden with an empty filter box.
+            self.applied = None;
         }
         if let Some((_, c)) = &mut self.sel {
             if !fix(c) {
@@ -3007,6 +3103,13 @@ impl State {
             Op::DelRows(items) => {
                 let c = self.sel.map_or(0, |s| s.1);
                 let ats = self.insert_rows_raw(items);
+                // The rows go back where they were in the view of that time. The filter or sort may
+                // be another one by now (or none, and rows it hid then would stay hidden): make the
+                // view again unless it plainly is right.
+                let plain = self.spec == Spec::default() && self.view.len() == self.table.rows.len() && self.view.iter().enumerate().all(|(i, &x)| i == x as usize);
+                if !plain {
+                    self.applied = None;
+                }
                 if let Some(&r) = ats.first() {
                     self.select(r, c);
                 }
@@ -3105,6 +3208,23 @@ impl State {
         self.reveal = true;
     }
 
+    /// Copies the selected row (or the rows of the selected block) to right below it.
+    fn duplicate_rows(&mut self) {
+        self.commit_edit();
+        let Some((v0, v1, c0, c1)) = self.sel_range() else { return };
+        let block = v0 != v1 || c0 != c1;
+        let src: Vec<usize> = self.view[v0..=v1].iter().map(|&x| x as usize).collect();
+        let at = src.iter().max().map_or(0, |r| r + 1);
+        let items = src.iter().enumerate().map(|(i, &r)| (at + i, Some(v1 + 1 + i), self.table.rows[r].clone())).collect();
+        let ats = self.insert_rows_raw(items);
+        if let (Some(&a), Some(&b)) = (ats.first(), ats.last()) {
+            self.sel = Some((a, c0));
+            self.anchor = block.then_some((b, c1));
+        }
+        self.push(Op::InsRows(ats));
+        self.reveal = true;
+    }
+
     /// Deletes the selected row, or every row of the selected block.
     fn delete_row(&mut self, ctx: &egui::Context) {
         self.commit_edit();
@@ -3186,6 +3306,11 @@ impl State {
         let mut ops = Vec::new();
         // Rows that run past the end of the view go in as new rows at the end of the table.
         let extra = (v0 + recs.len()).saturating_sub(self.view.len());
+        let cells = (self.table.rows.len() + extra).saturating_mul(cols);
+        if extra > 0 && cells > MAX_CELLS {
+            kit::toast(ctx, kit::Kind::Error, tf(format!("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", fmt_count(cells), fmt_count(MAX_CELLS))));
+            return;
+        }
         if extra > 0 {
             let (n, vn) = (self.table.rows.len(), self.view.len());
             let ats = self.insert_rows_raw((0..extra).map(|i| (n + i, Some(vn + i), Vec::new())).collect());
@@ -3305,6 +3430,24 @@ impl State {
         let msg = if self.has_block() { tf(format!("Đã sao chép {} ô (TSV)", fmt_count(self.sel_cells()))) } else { t("Đã sao chép ô").to_string() };
         ctx.copy_text(text);
         kit::toast(ctx, kit::Kind::Ok, msg);
+    }
+
+    /// The selected block (or cell) as TSV under its column names.
+    fn sel_text_headed(&self) -> Option<String> {
+        let (v0, v1, c0, c1) = self.sel_range()?;
+        let mut out = String::new();
+        csv_line(self.table.headers[c0..=c1].iter().map(String::as_str), c1 - c0 + 1, b'\t', "\n", &mut out);
+        for &r in &self.view[v0..=v1] {
+            csv_line((c0..=c1).map(|c| self.table.cell(r as usize, c)), c1 - c0 + 1, b'\t', "\n", &mut out);
+        }
+        Some(out)
+    }
+
+    fn copy_with_headers(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.sel_text_headed() else { return };
+        self.copied = None;
+        ctx.copy_text(text);
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {} ô kèm tiêu đề", fmt_count(self.sel_cells()))));
     }
 
     /// Remembers a single copied cell whose text would read as several cells when pasted.
@@ -3553,6 +3696,7 @@ impl State {
                     self.spec_at = -1.0;
                 }
                 Act::InsRow(below) => self.insert_row(below),
+                Act::DupRow => self.duplicate_rows(),
                 Act::DelRow => self.delete_row(&ctx),
                 Act::InsCol(at) => self.insert_col(at),
                 Act::DelCol(c) => self.delete_col(&ctx, c),
@@ -3567,6 +3711,7 @@ impl State {
                 Act::Goto => self.open_goto(),
                 Act::ClearCell => self.clear_sel(),
                 Act::CopySel => self.copy_sel(&ctx),
+                Act::CopyHead => self.copy_with_headers(&ctx),
                 Act::FillDown => self.fill_down_toast(&ctx),
                 Act::Paste => {
                     self.paste_wait = Some((ctx.input(|i| i.time), true));
@@ -3687,6 +3832,10 @@ impl State {
         let (mut edit, mut clear, mut copy, mut cut, mut all, mut fill) = (false, false, false, false, false, false);
         let mut typed: Option<String> = None;
         let mut lines: Option<bool> = None;
+        // Before anything that a plain Ctrl pattern could take.
+        if ctx.input_mut(|i| i.consume_key(cmd | shift, Key::C)) {
+            self.copy_with_headers(ctx);
+        }
         ctx.input_mut(|i| {
             if i.consume_key(cmd, Key::Space) {
                 lines = Some(true);
@@ -3807,6 +3956,9 @@ impl State {
     }
 
     fn copy_output(&mut self, ctx: &egui::Context) {
+        if !self.has_data() {
+            return;
+        }
         let key = self.out_key_now();
         match self.out.as_ref().filter(|o| o.key == key) {
             Some(o) => {
@@ -3818,6 +3970,9 @@ impl State {
     }
 
     fn save_output(&mut self, ctx: &egui::Context) {
+        if !self.has_data() {
+            return;
+        }
         let key = self.out_key_now();
         let Some(text) = self.out.as_ref().filter(|o| o.key == key).map(|o| o.text.clone()) else {
             kit::toast(ctx, kit::Kind::Info, t("Kết quả đang được tạo, thử lại sau giây lát"));
@@ -4044,7 +4199,7 @@ impl State {
                 Some(FileCmd::Close) => self.guard(ctx, Pending::Clear),
                 None => {}
             }
-            let _ = kit::icon_btn(ui, p, "help", t(KEYS_HELP));
+            let _ = kit::icon_btn(ui, p, "help", &format!("{}\n{}", t(KEYS_HELP), t("Ctrl+Shift+C (tab Bảng)   Sao chép vùng chọn kèm tiêu đề")));
         });
     }
 
@@ -4075,16 +4230,29 @@ impl State {
     fn grid_bar(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, now: f64) {
         const FCOL_W: f32 = 130.0;
         let mut filter_w = 260.0;
+        // The edit buttons: on the filter's line when there is room, else on a line of their own under
+        // the replace box, which belongs with the filter. Where even that is too narrow the icons
+        // stay beside the check box.
+        let (mut inline, mut tools_up) = (true, false);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // The box takes what the rest of its line leaves (icon, column, separator, check box).
             let header_w = text_w(ui, t("Dòng đầu là tiêu đề")) + 32.0;
             let menus = [t("Chèn"), t("Xoá"), t("Dọn dữ liệu")].map(|l| format!("{l} ▾"));
-            let edit_w = row_w(&[btn_w(ui, &menus[0]), btn_w(ui, &menus[1]), btn_w(ui, &menus[2]), CTRL_H, CTRL_H, CTRL_H], 6.0);
-            let left = ui.available_width() - row_w(&[24.0, FCOL_W + 16.0, 13.0, header_w], 6.0) - 6.0;
+            let tools_w = row_w(&[CTRL_H; 3], 6.0);
+            let edit_w = row_w(&[btn_w(ui, &menus[0]), btn_w(ui, &menus[1]), btn_w(ui, &menus[2]), tools_w], 6.0);
+            let line_w = ui.available_width();
+            let left = line_w - row_w(&[24.0, FCOL_W + 16.0, 13.0, header_w], 6.0) - 6.0;
             // Narrower when that keeps the edit buttons (and their separator) on the same line.
             let with_edit = left - edit_w - 27.0;
-            let w = if with_edit >= 160.0 { with_edit.min(260.0) } else { left.clamp(140.0, 260.0) };
+            let w = if with_edit >= 160.0 {
+                with_edit.min(260.0)
+            } else if left >= 140.0 {
+                left.min(260.0)
+            } else {
+                // The check box goes to the next line: the box can have its room.
+                (line_w - row_w(&[24.0, FCOL_W], 6.0) - 8.0).clamp(140.0, 260.0)
+            };
             filter_w = w;
             let cond = parse_cond(&self.spec.query).is_some();
             let cond_w = if cond { text_w(ui, t("Điều kiện")) + 12.0 } else { 0.0 };
@@ -4141,68 +4309,97 @@ impl State {
                 self.spec.col = col;
                 self.spec_at = -1.0;
             }
-            kit::tb_sep(ui, p);
+            sep_or_line(ui, p, header_w);
             let mut hdr = self.header;
             if ui.checkbox(&mut hdr, t("Dòng đầu là tiêu đề")).on_hover_text(t("Dùng dòng đầu tiên làm tên cột")).changed() {
                 self.toggle_header();
             }
-            // The edit buttons form one group: after the filter when there is room, else on a line of
-            // their own. Rows and columns share a menu each for adding and deleting: two "Row"
-            // buttons told apart only by their icon were easy to mix up.
-            sep_or_line(ui, p, edit_w);
-            let has_sel = self.sel.is_some();
-            let mut acts: Vec<Act> = Vec::new();
-            let mut item = |ui: &mut egui::Ui, on: bool, label: &str, act: Act| {
-                if ui.add_enabled(on, egui::Button::new(label)).clicked() {
-                    acts.push(act);
-                    ui.close();
-                }
-            };
-            let ins = kit::btn(ui, p, "plus", &menus[0]).on_hover_text(t("Chèn dòng hoặc cột cạnh ô đang chọn"));
-            egui::Popup::menu(&ins).show(|ui| {
-                let (l, r) = self.sel.map_or((0, self.table.cols()), |(_, c)| (c, c + 1));
-                item(ui, true, t("Chèn dòng phía trên"), Act::InsRow(false));
-                item(ui, true, t("Chèn dòng phía dưới"), Act::InsRow(true));
-                ui.separator();
-                item(ui, true, t("Chèn cột bên trái"), Act::InsCol(l));
-                item(ui, true, t("Chèn cột bên phải"), Act::InsCol(r));
-            });
-            let del = ui.add_enabled(has_sel, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", &menus[1]));
-            let del = del.on_hover_text(t("Xoá dòng hoặc cột đang chọn")).on_disabled_hover_text(t("Chọn một ô trước"));
-            egui::Popup::menu(&del).show(|ui| {
-                item(ui, true, &self.del_rows_label(), Act::DelRow);
-                if let Some((_, c)) = self.sel {
-                    item(ui, self.table.cols() > 1, t("Xoá cột"), Act::DelCol(c));
-                }
-            });
-            let cb = kit::btn(ui, p, "sliders", &menus[2]).on_hover_text(t("Cắt khoảng trắng, xoá dòng trống hoặc dòng trùng lặp trong cả bảng (Ctrl+Z để hoàn tác)"));
-            let mut clean: Option<Clean> = None;
-            egui::Popup::menu(&cb).show(|ui| {
-                for (what, label) in [(Clean::Trim, t("Cắt khoảng trắng đầu / cuối ô")), (Clean::Blank, t("Xoá dòng trống")), (Clean::Dupes, t("Xoá dòng trùng lặp (giữ dòng đầu)"))] {
-                    if ui.button(label).clicked() {
-                        clean = Some(what);
-                        ui.close();
-                    }
-                }
-            });
-            if kit::btn(ui, p, "hash", "").on_hover_text(t("Tới dòng theo số  (Ctrl+G)")).clicked() {
-                acts.push(Act::Goto);
+            let room = ui.available_size_before_wrap().x - 13.0 - 6.0;
+            inline = room >= edit_w;
+            tools_up = !inline && line_w < edit_w && room >= tools_w;
+            if inline || tools_up {
+                kit::tb_sep(ui, p);
             }
-            self.apply_acts(ui, acts);
-            if let Some(what) = clean {
-                self.clean(ctx, what);
+            if inline {
+                self.edit_menus(ui, p, ctx);
             }
-            let undo = ui.add_enabled(!self.undo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "history", ""));
-            if undo.on_hover_text(t("Hoàn tác thay đổi gần nhất  (Ctrl+Z)")).on_disabled_hover_text(t("Không còn gì để hoàn tác")).clicked() {
-                self.undo_last(ctx);
-            }
-            let redo = ui.add_enabled(!self.redo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", ""));
-            if redo.on_hover_text(t("Làm lại thay đổi vừa hoàn tác  (Ctrl+Y)")).on_disabled_hover_text(t("Không còn gì để làm lại")).clicked() {
-                self.redo_last(ctx);
+            if inline || tools_up {
+                self.edit_tools(ui, p, ctx);
             }
         });
         if self.show_replace {
             self.replace_bar(ui, p, ctx, filter_w);
+        }
+        if !inline {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                self.edit_menus(ui, p, ctx);
+                if !tools_up {
+                    self.edit_tools(ui, p, ctx);
+                }
+            });
+        }
+    }
+
+    /// Insert, Delete and Clean up. Rows and columns share a menu each for adding and deleting: two
+    /// "Row" buttons told apart only by their icon were easy to mix up.
+    fn edit_menus(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        let menus = [t("Chèn"), t("Xoá"), t("Dọn dữ liệu")].map(|l| format!("{l} ▾"));
+        // A cell of a row the filter hides is not there to delete.
+        let has_sel = self.sel_vpos().is_some();
+        let mut acts: Vec<Act> = Vec::new();
+        let mut item = |ui: &mut egui::Ui, on: bool, label: &str, act: Act| {
+            if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                acts.push(act);
+                ui.close();
+            }
+        };
+        let ins = kit::btn(ui, p, "plus", &menus[0]).on_hover_text(t("Chèn dòng hoặc cột cạnh ô đang chọn"));
+        egui::Popup::menu(&ins).show(|ui| {
+            let (l, r) = self.sel.map_or((0, self.table.cols()), |(_, c)| (c, c + 1));
+            item(ui, true, t("Chèn dòng phía trên"), Act::InsRow(false));
+            item(ui, true, t("Chèn dòng phía dưới"), Act::InsRow(true));
+            item(ui, has_sel, &self.dup_rows_label(), Act::DupRow);
+            ui.separator();
+            item(ui, true, t("Chèn cột bên trái"), Act::InsCol(l));
+            item(ui, true, t("Chèn cột bên phải"), Act::InsCol(r));
+        });
+        let del = ui.add_enabled(has_sel, |ui: &mut egui::Ui| kit::btn(ui, p, "trash", &menus[1]));
+        let del = del.on_hover_text(t("Xoá dòng hoặc cột đang chọn")).on_disabled_hover_text(t("Chọn một ô trước"));
+        egui::Popup::menu(&del).show(|ui| {
+            item(ui, true, &self.del_rows_label(), Act::DelRow);
+            if let Some((_, c)) = self.sel {
+                item(ui, self.table.cols() > 1, t("Xoá cột"), Act::DelCol(c));
+            }
+        });
+        let cb = kit::btn(ui, p, "sliders", &menus[2]).on_hover_text(t("Cắt khoảng trắng, xoá dòng trống hoặc dòng trùng lặp trong cả bảng (Ctrl+Z để hoàn tác)"));
+        let mut clean: Option<Clean> = None;
+        egui::Popup::menu(&cb).show(|ui| {
+            for (what, label) in [(Clean::Trim, t("Cắt khoảng trắng đầu / cuối ô")), (Clean::Blank, t("Xoá dòng trống")), (Clean::Dupes, t("Xoá dòng trùng lặp (giữ dòng đầu)"))] {
+                if ui.button(label).clicked() {
+                    clean = Some(what);
+                    ui.close();
+                }
+            }
+        });
+        self.apply_acts(ui, acts);
+        if let Some(what) = clean {
+            self.clean(ctx, what);
+        }
+    }
+
+    /// Go to row, undo and redo.
+    fn edit_tools(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) {
+        if kit::btn(ui, p, "hash", "").on_hover_text(t("Tới dòng theo số  (Ctrl+G)")).clicked() {
+            self.open_goto();
+        }
+        let undo = ui.add_enabled(!self.undo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "history", ""));
+        if undo.on_hover_text(t("Hoàn tác thay đổi gần nhất  (Ctrl+Z)")).on_disabled_hover_text(t("Không còn gì để hoàn tác")).clicked() {
+            self.undo_last(ctx);
+        }
+        let redo = ui.add_enabled(!self.redo.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "refresh", ""));
+        if redo.on_hover_text(t("Làm lại thay đổi vừa hoàn tác  (Ctrl+Y)")).on_disabled_hover_text(t("Không còn gì để làm lại")).clicked() {
+            self.redo_last(ctx);
         }
     }
 
@@ -4429,20 +4626,7 @@ impl State {
                 }
             }
         }
-        let size = ui.available_size();
-        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).show(ui, |ui| {
-            egui::ScrollArea::both().id_salt("tbt-src").auto_shrink(false).max_height(size.y - 2.0).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.src)
-                        .font(FontId::monospace(12.5))
-                        .code_editor()
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)))
-                        .desired_width(f32::INFINITY)
-                        .min_size(Vec2::new(size.x - 4.0, size.y - 6.0))
-                        .hint_text(t("Dán CSV hoặc TSV vào đây rồi bấm “Nạp vào bảng” (Ctrl+Enter)…")),
-                );
-            });
-        });
+        code_box(ui, p, "tbt-src", &mut self.src, t("Dán CSV hoặc TSV vào đây rồi bấm “Nạp vào bảng” (Ctrl+Enter)…"));
     }
 
     fn grid(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -4644,16 +4828,14 @@ impl State {
                     let cell = cell_rect(vi, c);
                     if let Some(s) = row.and_then(|row| row.get(c)).filter(|s| !s.is_empty()) {
                         let inner = cell.shrink2(Vec2::new(7.0, 0.0));
-                        let cp = painter.with_clip_rect(inner.intersect(clip));
                         let shown = cell_text(s);
                         let altered = matches!(shown, Cow::Owned(_));
-                        let tr = if rights[c] {
-                            cp.text(egui::pos2(inner.right(), inner.center().y), egui::Align2::RIGHT_CENTER, shown, font.clone(), p.fg)
-                        } else {
-                            cp.text(egui::pos2(inner.left(), inner.center().y), egui::Align2::LEFT_CENTER, shown, font.clone(), p.fg)
-                        };
+                        let (g, cut) = fit_line(&painter, &shown, &font, p.fg, inner.width());
+                        let x = if rights[c] { inner.right() - g.size().x } else { inner.left() };
+                        let at = egui::pos2(x, inner.center().y - g.size().y / 2.0);
+                        painter.with_clip_rect(inner.intersect(clip)).galley(at, g, p.fg);
                         let under = hover.is_some_and(|h| cell.contains(h) && h.y >= scr.top() + HEAD_H && h.x >= scr.left() + gut);
-                        if under && (altered || tr.width() > inner.width() + 0.5) {
+                        if under && (altered || cut) {
                             tip = Some(short(s, 2000));
                         }
                     }
@@ -4692,10 +4874,14 @@ impl State {
                     let te = egui::TextEdit::singleline(&mut self.edit_buf).align(egui::Align2::LEFT_CENTER)
                         .id(eid)
                         .font(font.clone())
-                        .margin(egui::Margin::symmetric(6, 4))
-                        .background_color(p.bg)
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(7, 4)))
+                        .min_size(cell.size())
                         .desired_width(cell.width());
+                    // The box is the cell itself with the cursor's outline: a field of its own on top
+                    // left only the corners of that outline showing.
+                    painter.rect_filled(cell, 0.0, p.bg);
                     let r = ui.put(cell, te);
+                    painter.rect_stroke(cell, 2.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
                     if std::mem::take(&mut self.edit_focus) {
                         r.request_focus();
                         caret_to_end(ui.ctx(), r.id, &self.edit_buf);
@@ -4723,9 +4909,10 @@ impl State {
                 // On one line like the cells, and over its numbers when the column is right-aligned.
                 let head = cell_text(&self.table.headers[c]);
                 let altered = matches!(head, Cow::Owned(_));
-                let (hx, al) = if rights[c] { (room.right(), egui::Align2::RIGHT_CENTER) } else { (room.left(), egui::Align2::LEFT_CENTER) };
-                let tr = painter.with_clip_rect(room.intersect(clip)).text(egui::pos2(hx, hr.center().y), al, head, hfont.clone(), p.fg);
-                if (altered || tr.width() > room.width() + 0.5) && hover.is_some_and(|h| hr.contains(h) && h.x >= scr.left() + gut) {
+                let (g, cut) = fit_line(&painter, &head, &hfont, p.fg, room.width());
+                let hx = if rights[c] { room.right() - g.size().x } else { room.left() };
+                painter.with_clip_rect(room.intersect(clip)).galley(egui::pos2(hx, hr.center().y - g.size().y / 2.0), g, p.fg);
+                if (altered || cut) && hover.is_some_and(|h| hr.contains(h) && h.x >= scr.left() + gut) {
                     tip = Some(short(&self.table.headers[c], 2000));
                 }
                 if let Some((_, desc)) = sorted {
@@ -4831,9 +5018,19 @@ impl State {
         }
     }
 
+    fn dup_rows_label(&self) -> String {
+        match self.sel_range().map_or(1, |(v0, v1, _, _)| v1 - v0 + 1) {
+            1 => t("Nhân đôi dòng đang chọn").to_string(),
+            n => tf(format!("Nhân đôi {} dòng đã chọn", fmt_count(n))),
+        }
+    }
+
     fn menu_ui(&self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         let mut item = |ui: &mut egui::Ui, label: &str, act: Act| {
-            if ui.button(label).clicked() {
+            // The shortcut at the right edge, as in every menu, not after the words.
+            let (name, key) = split_key(label);
+            let b = egui::Button::new(name);
+            if ui.add(if key.is_empty() { b } else { b.shortcut_text(key) }).clicked() {
                 acts.push(act);
                 ui.close();
             }
@@ -4849,6 +5046,7 @@ impl State {
                 } else {
                     item(ui, t("Sao chép ô  (Ctrl+C)"), Act::CopyCell(r, c));
                 }
+                item(ui, &format!("{}  (Ctrl+Shift+C)", t("Sao chép kèm tiêu đề")), Act::CopyHead);
                 item(ui, t("Sao chép dòng (TSV)"), Act::CopyRow(r));
                 item(ui, t("Dán vào đây  (Ctrl+V)"), Act::Paste);
                 item(ui, t("Điền xuống  (Ctrl+D)"), Act::FillDown);
@@ -4860,6 +5058,7 @@ impl State {
                 ui.separator();
                 item(ui, t("Chèn dòng phía trên"), Act::InsRow(false));
                 item(ui, t("Chèn dòng phía dưới"), Act::InsRow(true));
+                item(ui, &self.dup_rows_label(), Act::DupRow);
                 item(ui, &self.del_rows_label(), Act::DelRow);
                 item(ui, t("Tới dòng…  (Ctrl+G)"), Act::Goto);
                 ui.separator();
@@ -4930,22 +5129,32 @@ impl State {
             resp
         };
         let font = FontId::proportional(13.0);
-        egui::ScrollArea::both().id_salt("tbt-stats").auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("tbt-stats-grid").striped(true).spacing([18.0, 8.0]).min_row_height(24.0).show(ui, |ui| {
+        // Drawn like the table tab: a framed box, a header band, and bands as wide as the box.
+        let area = ui.available_rect_before_wrap();
+        let out = egui::ScrollArea::both().id_salt("tbt-stats").auto_shrink(false).show(ui, |ui| {
+            let bands = ui.painter().add(egui::Shape::Noop);
+            let mut mids: Vec<f32> = Vec::with_capacity(self.stats.len() + 1);
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+            egui::Grid::new("tbt-stats-grid").spacing([18.0, 8.0]).min_row_height(24.0).show(ui, |ui| {
                 for (i, h) in heads.iter().enumerate() {
                     match NUM.iter().position(|&n| n == i) {
                         Some(k) => {
                             right(ui, ws[k], h, hfont.clone(), p.fg2, Sense::hover());
                         }
                         None => {
-                            ui.label(RichText::new(*h).color(p.fg2).size(13.0).family(crate::theme::semibold()));
+                            let r = ui.label(RichText::new(*h).color(p.fg2).size(13.0).family(crate::theme::semibold()));
+                            if i == 0 {
+                                mids.push(r.rect.center().y);
+                            }
                         }
                     }
                 }
                 ui.end_row();
                 for (c, (s, n)) in self.stats.iter().zip(&cells).enumerate() {
                     let name = self.table.headers.get(c).map_or("", |h| h.as_str());
-                    if ui.link(short_line(name, 32)).on_hover_text(t("Tới cột này trong bảng")).clicked() {
+                    let r = ui.link(short_line(name, 32));
+                    mids.push(r.rect.center().y);
+                    if r.on_hover_text(t("Tới cột này trong bảng")).clicked() {
                         goto = Some(c);
                     }
                     kit::badge(ui, p, kind_label(s.kind));
@@ -4986,7 +5195,19 @@ impl State {
                     ui.end_row();
                 }
             });
+            });
+            let (zebra, line) = (kit::mix(p.bg, p.bg2, 0.5), kit::mix(p.border, p.bg, 0.45));
+            let mut shapes = Vec::with_capacity(mids.len() * 2);
+            for (i, y) in mids.iter().enumerate() {
+                let band = egui::Rect::from_x_y_ranges(area.x_range(), y - 16.0..=y + 16.0);
+                if i == 0 || i % 2 == 0 {
+                    shapes.push(egui::Shape::rect_filled(band, 0.0, if i == 0 { p.panel } else { zebra }));
+                }
+                shapes.push(egui::Shape::hline(band.x_range(), band.bottom() - 0.5, Stroke::new(1.0, if i == 0 { p.border } else { line })));
+            }
+            ui.painter().set(bands, egui::Shape::Vec(shapes));
         });
+        ui.painter().rect_stroke(out.inner_rect, 0.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         if let Some((c, v)) = filter {
             self.commit_edit();
             self.spec.query = value_filter(&v, false);
@@ -5017,19 +5238,7 @@ impl State {
             ui.label(RichText::new(tf(format!("Chỉ xem trước {} đầu; Sao chép và Lưu dùng toàn bộ {}.", fmt_size(cut as u64), fmt_size(text.len() as u64)))).size(12.0).color(p.fg3));
         }
         let mut shown: &str = &text[..cut];
-        let size = ui.available_size();
-        egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).show(ui, |ui| {
-            egui::ScrollArea::both().id_salt("tbt-out").auto_shrink(false).max_height(size.y - 2.0).show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut shown)
-                        .font(FontId::monospace(12.5))
-                        .code_editor()
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)))
-                        .desired_width(f32::INFINITY)
-                        .min_size(Vec2::new(size.x - 4.0, size.y - 6.0)),
-                );
-            });
-        });
+        code_box(ui, p, "tbt-out", &mut shown, "");
     }
 
     /// Count / sum / mean of the selected block, cached until the data or the selection changes;
@@ -5074,7 +5283,7 @@ impl State {
             if self.view.len() != rows {
                 left.push((1, tf(format!("{} dòng khớp bộ lọc", fmt_count(self.view.len())))));
             }
-            if let Some((r, c)) = self.sel {
+            if let Some((r, c)) = self.sel.filter(|_| self.sel_vpos().is_some()) {
                 if let Some(h) = self.table.headers.get(c) {
                     left.push((6, tf(format!("Ô: dòng {}, cột {}", r + 1, short_line(h, 24)))));
                 }
@@ -5102,7 +5311,7 @@ impl State {
                     right.push(self.enc.to_string());
                 }
                 if w >= 640.0 || !self.has_block() {
-                    right.push(tf(format!("Phân cách: {}", delim_label(self.delim))));
+                    right.push(tf(format!("Phân cách: {}", if self.delim == b'\t' { "Tab".to_string() } else { format!("“{}”", delim_label(self.delim)) })));
                 }
                 if w >= 900.0 {
                     right.push(tf(format!("Phân tích {} ms", self.parse_ms)));
@@ -5253,17 +5462,23 @@ pub fn estimate_cells(text: &str, d: u8) -> usize {
     (cells as f64 * (b.len() as f64 / n as f64)) as usize
 }
 
+/// How many cells `recs` make once every row is padded to the widest: one stray line with 30,000
+/// commas in a file of 100,000 short ones makes billions.
+pub fn padded_cells(recs: &[Vec<String>]) -> usize {
+    recs.len().saturating_mul(recs.iter().map(Vec::len).max().unwrap_or(0))
+}
+
 /// Decodes and parses on a worker: the delimiter is the forced one or guessed. A text that would
 /// split into more than `MAX_CELLS` cells is refused before parsing (each cell costs memory
 /// besides its text; running out would close the whole app).
 fn build(raw: Arc<String>, forced: Option<u8>, header: bool, name: String, path: Option<PathBuf>, t0: Instant) -> Result<Loaded, String> {
     let text = strip_bom(&raw);
     let delim = forced.unwrap_or_else(|| detect_delimiter(text));
-    let est = estimate_cells(text, delim);
-    if est > MAX_CELLS {
-        return Err(tf(format!("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", fmt_count(est), fmt_count(MAX_CELLS))));
-    }
-    let table = Table::from_records(parse_records(text, delim), header);
+    let fits = |n: usize| if n > MAX_CELLS { Err(tf(format!("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", fmt_count(n), fmt_count(MAX_CELLS)))) } else { Ok(()) };
+    fits(estimate_cells(text, delim))?;
+    let recs = parse_records(text, delim);
+    fits(padded_cells(&recs))?;
+    let table = Table::from_records(recs, header);
     let crlf = uses_crlf(text);
     Ok(Loaded { table, delim, raw: raw.clone(), name, path, ms: t0.elapsed().as_millis(), bom: false, crlf, enc: "", stamp: None })
 }
@@ -5977,6 +6192,131 @@ mod tests {
     }
 
     #[test]
+    fn duplicates_rows_below_the_block_and_copies_with_headers() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a,b\n1,x\n2,y\n3,z\n");
+        s.sel = Some((0, 0));
+        s.anchor = Some((1, 1));
+        assert_eq!(s.sel_text_headed().unwrap(), "a\tb\n1\tx\n2\ty\n");
+        s.duplicate_rows();
+        assert_eq!(col0(&s), vec!["1", "2", "1", "2", "3"]);
+        assert_eq!(*s.view, vec![0, 1, 2, 3, 4]);
+        assert_eq!(s.sel_range(), Some((2, 3, 0, 1)), "the copies are selected");
+        s.undo_last(&ctx);
+        assert_eq!(col0(&s), vec!["1", "2", "3"]);
+        s.redo_last(&ctx);
+        assert_eq!(col0(&s), vec!["1", "2", "1", "2", "3"]);
+        assert_eq!(split_key("Sửa ô  (F2)"), ("Sửa ô", "F2"));
+        assert_eq!(split_key("Sao chép dòng (TSV)"), ("Sao chép dòng (TSV)", ""));
+    }
+
+    #[test]
+    fn refuses_a_table_one_wide_line_would_blow_up() {
+        let mut text = "a,b\n".repeat(10_000);
+        text.push_str(&",".repeat(9_999));
+        let recs = parse_records(&text, b',');
+        assert_eq!(padded_cells(&recs), 10_001 * 10_000);
+        assert!(build(Arc::new(text), Some(b','), true, "t".into(), None, Instant::now()).is_err());
+        assert_eq!(padded_cells(&[]), 0);
+        assert!(build(Arc::new("a,b\n1,2\n".into()), Some(b','), true, "t".into(), None, Instant::now()).is_ok());
+    }
+
+    #[test]
+    fn undo_under_another_filter_makes_the_view_again() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a\nx\n\"\"\ny\n");
+        s.applied = Some(s.spec.clone());
+        s.select(1, 0);
+        s.delete_row(&ctx);
+        s.undo_last(&ctx);
+        assert!(s.applied.is_some(), "every row shown in order: nothing to redo");
+        // The blank row is removed while the filter hides it, then the filter goes.
+        s.spec.query = "x".into();
+        s.applied = Some(s.spec.clone());
+        s.view = Arc::new(vec![0]);
+        s.clean(&ctx, Clean::Blank);
+        assert_eq!(col0(&s), vec!["x", "y"]);
+        s.spec = Spec::default();
+        s.applied = Some(Spec::default());
+        s.view = Arc::new(vec![0, 1]);
+        s.undo_last(&ctx);
+        assert_eq!(col0(&s), vec!["x", "", "y"]);
+        assert!(s.applied.is_none(), "or the blank row stays hidden without a filter");
+        assert_eq!(compute_view(&s.table, &s.spec), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn compares_long_ids_digit_by_digit() {
+        // One float for both of each pair.
+        assert!(!cell_meets("12345678901234567", CmpOp::Eq, "12345678901234568"));
+        assert!(!cell_meets("9007199254740993", CmpOp::Eq, "9007199254740992"));
+        assert!(cell_meets("9007199254740993", CmpOp::Gt, "9007199254740992"));
+        assert!(cell_meets("-9007199254740993", CmpOp::Lt, "-9007199254740992"));
+        assert!(!cell_meets("0012345678901234567", CmpOp::Eq, "12345678901234567"));
+        assert!(cell_meets("007", CmpOp::Eq, "7") && cell_meets("-0", CmpOp::Eq, "0") && cell_meets("5.0", CmpOp::Eq, "5"));
+        let t = tbl("id\n12345678901234568\n12345678901234567\n5\n12345678901234567890\n-9007199254740993\n-9007199254740992\n");
+        assert_eq!(compute_view(&t, &Spec { sort: Some((0, false)), ..Default::default() }), vec![4, 5, 2, 1, 0, 3]);
+        assert_eq!(compute_view(&t, &Spec { query: "=12345678901234568".into(), col: Some(0), sort: None }), vec![0]);
+    }
+
+    #[test]
+    fn an_edit_while_saving_stays_unsaved() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a\n1\n");
+        s.select(0, 0);
+        s.begin_edit(Some("x".into()));
+        s.commit_edit();
+        let done = |rev: u64| SaveDone { path: PathBuf::from("t.csv"), text: Arc::new("a\nx\n".into()), delim: b',', rev, stamp: None };
+        let (gen, rev) = (s.gen, s.rev);
+        // Undone and edited again while "x" is written: the same undo depth, other data.
+        s.undo_last(&ctx);
+        s.begin_edit(Some("y".into()));
+        s.commit_edit();
+        assert_eq!(s.undo.len(), 1);
+        s.saved_table(&ctx, gen, done(rev));
+        assert!(s.dirty);
+        s.undo_last(&ctx);
+        s.redo_last(&ctx);
+        assert!(s.dirty, "no undo depth is the saved one");
+        let rev = s.rev;
+        s.saved_table(&ctx, gen, done(rev));
+        assert!(!s.dirty);
+    }
+
+    #[test]
+    fn sorts_dates_by_date() {
+        assert_eq!(date_key("01/01/2021 9:00"), Some("2021-01-01 09:00".into()));
+        let t = tbl("d\n05/03/2021\n10/12/2020\n01/01/2021 10:00\n01/01/2021 9:00\nn/a\n");
+        assert_eq!(compute_view(&t, &Spec { sort: Some((0, false)), ..Default::default() }), vec![1, 3, 2, 0, 4]);
+        assert_eq!(compute_view(&t, &Spec { sort: Some((0, true)), ..Default::default() }), vec![4, 0, 2, 3, 1]);
+    }
+
+    #[test]
+    fn widths_see_the_last_rows_and_huge_lines_wrap() {
+        let mut t = Table::blank(1, 2000);
+        let short = auto_widths(&t)[0];
+        t.rows[1999][0] = "a much longer value at the end".into();
+        assert!(auto_widths(&t)[0] > short);
+        assert_eq!(auto_widths(&Table::blank(2, 0)).len(), 2);
+        assert!(!has_huge_line("a,b\n1,2\n"));
+        assert!(has_huge_line(&"x".repeat(20_001)));
+    }
+
+    #[test]
+    fn deleting_the_filtered_column_shows_its_rows_again() {
+        let ctx = egui::Context::default();
+        let mut s = state_with("a,b\n1,x\n2,y\n");
+        s.spec = Spec { query: "x".into(), col: Some(1), sort: None };
+        s.applied = Some(s.spec.clone());
+        s.view = Arc::new(vec![0]);
+        s.delete_col_now(&ctx, 0);
+        assert!(s.applied.as_ref() == Some(&s.spec), "another column: the view stays");
+        s.undo_last(&ctx);
+        s.delete_col_now(&ctx, 1);
+        assert!(s.spec == Spec::default() && s.applied.is_none());
+    }
+
+    #[test]
     fn moves_a_column_with_its_sort_filter_and_cursor() {
         let ctx = egui::Context::default();
         assert_eq!((0..4).map(|c| moved_col(c, 0, 2)).collect::<Vec<_>>(), vec![2, 0, 1, 3]);
@@ -6017,7 +6357,7 @@ mod tests {
     #[test]
     fn saving_keeps_source_text_not_loaded_yet() {
         let ctx = egui::Context::default();
-        let done = |s: &State| SaveDone { path: PathBuf::from("x.csv"), text: Arc::new("a\n2\n".to_string()), delim: b',', rev: s.rev, undo_len: s.undo.len(), stamp: None };
+        let done = |s: &State| SaveDone { path: PathBuf::from("x.csv"), text: Arc::new("a\n2\n".to_string()), delim: b',', rev: s.rev, stamp: None };
         let mut s = State::with_saved(Saved::default());
         s.set_table(tbl("a\n1\n"), "t".into(), None, Some(Arc::new("a\n1\n".to_string())), b',', 0);
         let (g, d) = (s.gen, done(&s));
