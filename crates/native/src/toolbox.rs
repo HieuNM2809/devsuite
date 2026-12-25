@@ -707,6 +707,7 @@ impl Toolbox {
     pub fn unsaved(&self) -> Vec<String> {
         [
             (Page::Diff, self.pages.tb_diff.as_ref().and_then(|x| x.unsaved())),
+            (Page::Table, self.pages.tb_table.as_ref().and_then(|x| x.unsaved())),
         ]
         .into_iter()
         .filter_map(|(pg, what)| Some(format!("{}: {}", pg.name(), what?)))
