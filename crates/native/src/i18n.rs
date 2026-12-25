@@ -8917,6 +8917,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Sao chép ô", "Copy cell"),
             ("Bấm để sắp xếp: tăng dần, giảm dần, thứ tự gốc", "Click to sort: ascending, descending, original order"),
             ("File lớn: chỉ hiện phần đầu", "Large file: only the beginning is shown"),
+            ("Giá trị không hợp với thẻ {tag}", "The value does not fit the tag {tag}"),
+            ("Hỗ trợ: map, list, neo & và *, gộp <<, thẻ !Ref !!str, khối | >, [ ] { }, chú thích; nhiều tài liệu --- thành mảng", "Supports: maps, lists, & and * anchors, << merges, !Ref !!str tags, | > blocks, [ ] { }, comments; several --- documents become a list"),
         ])
     })
 }
