@@ -8822,6 +8822,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Cập nhật", "Update"),
             ("Khác nội dung", "Different text"),
             ("Tới dòng lỗi", "Go to the problem row"),
+            ("Chọn nhanh", "Presets"),
+            ("Số cần đổi", "Number"),
+            ("Cạnh huyền: căn của a² + b²", "Hypotenuse: square root of a² + b²"),
+            ("Sin (radian)", "Sine (radians)"),
+            ("Cos (radian)", "Cosine (radians)"),
+            ("Tan (radian)", "Tangent (radians)"),
         ])
     })
 }
