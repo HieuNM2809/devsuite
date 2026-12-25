@@ -14,7 +14,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl+K", "Bảng lệnh: công cụ, kết nối, request, thư mục, lệnh"),
             ("Ctrl+1 … Ctrl+0", "Chuyển công cụ (theo thứ tự trên thanh bên)"),
             ("Ctrl+\\", "Bật/tắt xem hai công cụ cạnh nhau"),
-            ("Ctrl+Alt+P", "Mở tool đang xem trong cửa sổ riêng; trong cửa sổ riêng: đưa về cửa sổ chính"),
+            ("Ctrl+Alt+P", "Mở tool trong cửa sổ riêng / đưa về cửa sổ chính"),
             ("F1", "Bảng phím tắt này"),
             ("Ctrl+,", "Mở cài đặt"),
             ("Ctrl+Shift+N", "Trung tâm thông báo"),
@@ -119,8 +119,26 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Esc", "Thoát toàn màn"),
         ],
     ),
+    ("Tiện ích", &[("Ctrl+Shift+F", "Tìm tiện ích"), ("Ctrl+PageUp / Ctrl+PageDown", "Tiện ích trước / sau")]),
     ("Gõ Việt", &[("Ctrl+Shift / Alt+Z", "Chuyển Việt/Anh trong mọi ứng dụng (theo cài đặt)")]),
 ];
+
+/// The groups of the sheet, those of the tool on screen (its label) right after the general one:
+/// its keys are what F1 is most often pressed for.
+fn sheet_groups(tool: &str) -> Vec<&'static (&'static str, &'static [(&'static str, &'static str)])> {
+    let name = match tool {
+        "Calendar" => "Lịch",
+        "Vietkey" => "Gõ Việt",
+        "Toolbox" => "Tiện ích",
+        t => t,
+    };
+    // "Database: Elasticsearch" belongs to Database.
+    let mine = |g: &str| !name.is_empty() && g.split(':').next() == Some(name);
+    let mut out: Vec<_> = SHORTCUTS.iter().collect();
+    // Stable: the rest keep their order.
+    out.sort_by_key(|(g, _)| if *g == "Chung" { 0 } else if mine(g) { 1 } else { 2 });
+    out
+}
 
 /// Whether a shortcut row matches the filter (already folded by `fold_text`): by its keys,
 /// its text or its group, in either language, with or without Vietnamese marks.
@@ -188,7 +206,9 @@ pub fn shortcuts_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, q: &mut S
             ui.spacing_mut().item_spacing = egui::vec2(36.0, 0.0);
             ui.columns(n, |cols| {
                 let mut used = [0.0f32; 2];
-                for (g, list) in SHORTCUTS {
+                // The tool on screen, as the shell tags notes with it.
+                let tool = ctx.data(|d| d.get_temp::<String>(egui::Id::NULL.with("kit-note-src"))).unwrap_or_default();
+                for (g, list) in sheet_groups(&tool) {
                     let rows: Vec<&(&str, &str)> = list.iter().filter(|(k, w)| row_matches(&ql, g, k, w)).collect();
                     if rows.is_empty() {
                         continue;
@@ -360,6 +380,21 @@ fn collapse_runs<'a>(list: &[&'a kit::Note]) -> Vec<(&'a kit::Note, usize)> {
     out
 }
 
+/// Test switch: with DEVSUITE_NATIVE_NOTES set, a screenshot run fills the panel with long,
+/// repeated and unbroken messages.
+fn sample_notes(ctx: &egui::Context) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() || std::env::var_os("DEVSUITE_NATIVE_NOTES").is_none() {
+        return;
+    }
+    DONE.call_once(|| {
+        kit::log(ctx, kit::Kind::Info, "Opened D:/work/shop-api");
+        kit::log(ctx, kit::Kind::Error, format!("ERROR: relation \"orders\" does not exist\n{}", "LINE 1: select * from orders where created_at > now()\n".repeat(9)));
+        kit::log(ctx, kit::Kind::Ok, format!("Saved C:/Users/dev/{}/report.csv", "very-long-folder-name-".repeat(6)));
+        kit::log(ctx, kit::Kind::Error, "x".repeat(300));
+    });
+}
+
 /// The notification centre: a panel next to the sidebar listing every message of this session,
 /// filterable by kind and text.
 pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
@@ -381,6 +416,7 @@ pub fn notes_ui(ctx: &egui::Context, p: &Palette, open: &mut bool, left: f32) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64((COPIED_SECS - (now_t - at)).max(0.05)));
     }
     let is_copied = |key: u64| copied.is_some_and(|(k, _)| k == key);
+    sample_notes(ctx);
     kit::notes_read(ctx);
     let (list, _) = kit::notes(ctx);
     let ql = fold_text(view.q.trim());
@@ -863,6 +899,17 @@ mod tests {
     fn the_palette_keys_are_in_the_sheet() {
         assert!(SHORTCUTS.iter().any(|(g, l)| *g == "Bảng lệnh" && l.iter().any(|(k, _)| *k == "Ctrl+Shift+C")));
         assert!(row_matches(&fold_text("lenh"), "Bảng lệnh", ">", "Chỉ tìm lệnh và cài đặt"));
+    }
+
+    #[test]
+    fn the_tool_on_screen_comes_second_in_the_sheet() {
+        let names = |tool: &str| sheet_groups(tool).iter().map(|(g, _)| *g).collect::<Vec<_>>();
+        assert_eq!(names("Database")[..3], ["Chung", "Database", "Database: Elasticsearch"]);
+        assert_eq!(names("Toolbox")[..3], ["Chung", "Tiện ích", "Bảng lệnh"]);
+        assert_eq!(names("Calendar")[1], "Lịch");
+        // A tool without keys of its own, or none: the usual order, nothing lost.
+        assert_eq!(names("Arke"), SHORTCUTS.iter().map(|(g, _)| *g).collect::<Vec<_>>());
+        assert_eq!(names("Code").len(), SHORTCUTS.len());
     }
 
     #[test]

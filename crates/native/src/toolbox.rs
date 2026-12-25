@@ -151,6 +151,37 @@ impl Page {
     fn desc(self) -> &'static str {
         t(self.keys().1)
     }
+    /// More words that find the page, shown nowhere: what people type for it in English or
+    /// Vietnamese when neither the name nor the description says it (the Vietnamese UI has no
+    /// English texts to search).
+    fn kw(self) -> &'static str {
+        match self {
+            Page::Json => "format beautify pretty minify validate jsonpath jq convert types typescript",
+            Page::Calc => "programmer calculator hex binary decimal octal bitwise tính toán",
+            Page::Format => "code formatter beautify pretty minify làm đẹp",
+            Page::Fake => "fake data mock sample generate faker seed",
+            Page::Encode => "encode decode encrypt decrypt giải mã sha256 sha1 md5 token",
+            Page::Units => "unit converter convert px rem byte celsius",
+            Page::Time => "unix epoch date uuid guid ulid password generator random ngẫu nhiên",
+            Page::Text => "text tools uppercase lowercase slug camelcase sort lines remove accents trim",
+            Page::Unicode => "characters emoji codepoint utf invisible normalize",
+            Page::Regex => "regular expression tester pattern",
+            Page::Diff => "compare difference text files khác nhau",
+            Page::Markdown => "md preview editor",
+            Page::Table => "excel spreadsheet tsv table editor",
+            Page::Sysmon => "system monitor process kill task manager memory ram port",
+            Page::Logview => "log viewer tail",
+            Page::Env => "environment variables",
+            Page::Net => "network subnet ping lookup port scan",
+            Page::Color => "colour picker palette contrast rgb hsl hex",
+            Page::Image => "picture photo resize crop convert png jpg webp icon",
+            Page::Qr => "qrcode barcode",
+            Page::Timer => "stopwatch countdown alarm báo thức",
+            Page::Cheat => "cheat sheet reference commands lệnh",
+            Page::Notes => "todo tasks memo checklist",
+            Page::Snippets => "code snippets commands",
+        }
+    }
     fn from_id(s: &str) -> Option<Page> {
         Page::ALL.iter().copied().find(|p| p.id() == s)
     }
@@ -164,11 +195,12 @@ impl Page {
     /// How well the page matches the search `q`, higher is better; `None` unless every word of
     /// `q` is found in the name, id or description (either language, case and marks ignored).
     /// A whole name word beats a name word's start, which beats a name substring, which beats
-    /// the description; typing the marks the name has ("hoá") adds a little.
+    /// the description, then the hidden search words (`kw`); typing the marks the name has ("hoá") adds a little.
     fn score(self, q: &str) -> Option<u32> {
         let (kn, kd) = self.keys();
         let names = [fold(kn), fold(self.name()), self.id().to_string()];
         let descs = [fold(kd), fold(self.desc())];
+        let kws = fold(self.kw());
         let raw = format!("{kn} {} {kd} {}", self.name(), self.desc()).to_lowercase();
         let mut total = 0;
         for w in q.split_whitespace() {
@@ -201,6 +233,9 @@ impl Page {
                     0
                 };
                 best = best.max(s);
+            }
+            if best < 25 && words(&kws).any(|x| x.starts_with(&wf)) {
+                best = 25;
             }
             if best == 0 {
                 return None;
@@ -287,6 +322,13 @@ fn title_case(s: &str) -> String {
         Some(f) => f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect(),
         None => String::new(),
     }
+}
+
+/// A section heading of the list (its rows are 2 px apart).
+fn list_head(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(text).size(10.5).strong().color(p.fg3));
+    ui.add_space(2.0);
 }
 
 /// A filter chip of the overview: a label and a count, accent-filled when on.
@@ -533,6 +575,11 @@ impl Toolbox {
         let env_page = std::env::var("DEVSUITE_TOOLBOX_PAGE").ok().and_then(|s| Page::from_id(&s));
         let mut tb = Self::from_saved(saved, env_page);
         tb.save_ok = save_ok;
+        // Screenshot runs can open on a search: DEVSUITE_TOOLBOX_FIND=<query>.
+        if let Some(q) = std::env::var("DEVSUITE_TOOLBOX_FIND").ok().filter(|_| shot) {
+            tb.filter = q;
+            tb.focus_filter = true;
+        }
         tb
     }
 
@@ -580,13 +627,13 @@ impl Toolbox {
         }
     }
 
-    /// The pages for the command palette: id, icon, name, description and search words (the other
-    /// language's name and description, and the id).
+    /// The pages for the command palette: id, icon, name, description and search words (the
+    /// Vietnamese name and description, the id and the page's hidden search words).
     pub fn palette_pages() -> Vec<(&'static str, &'static str, &'static str, &'static str, String)> {
         list_order()
             .map(|pg| {
                 let (kn, kd) = pg.keys();
-                (pg.id(), pg.icon(), pg.name(), pg.desc(), format!("{} {kn} {kd}", pg.id()))
+                (pg.id(), pg.icon(), pg.name(), pg.desc(), format!("{} {kn} {kd} {}", pg.id(), pg.kw()))
             })
             .collect()
     }
@@ -595,6 +642,8 @@ impl Toolbox {
     pub fn palette_open(&mut self, id: &str) {
         if let Some(pg) = Page::from_id(id) {
             self.filter.clear();
+            self.cursor = 0;
+            self.reveal = true;
             self.select(pg);
         }
     }
@@ -878,6 +927,8 @@ impl Toolbox {
 
         let searching = !self.filter.trim().is_empty();
         egui::ScrollArea::vertical().id_salt("toolbox-list-rows").auto_shrink([false, false]).show(ui, |ui| {
+            // Close rows: every page fits a window of the usual height, or nearly.
+            ui.spacing_mut().item_spacing.y = 2.0;
             if shown.is_empty() {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
@@ -893,36 +944,26 @@ impl Toolbox {
             }
             if !searching {
                 if !self.pinned.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(t("GHIM")).size(10.5).strong().color(p.fg3));
-                    ui.add_space(2.0);
+                    list_head(ui, p, t("GHIM"));
                     for pg in self.pinned.clone() {
-                        self.list_row(ui, p, pg, false);
+                        self.list_row(ui, p, pg, false, false);
                     }
                 }
                 let recent = recent_extra(&self.recent, &self.pinned);
                 if !recent.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(t("GẦN ĐÂY")).size(10.5).strong().color(p.fg3));
-                    ui.add_space(2.0);
+                    list_head(ui, p, t("GẦN ĐÂY"));
                     for pg in recent {
-                        let resp = self.compact_row(ui, p, pg);
-                        if resp.clicked() {
-                            self.select(pg);
-                        }
-                        self.pin_menu(&resp, pg);
+                        self.list_row(ui, p, pg, false, false);
                     }
                 }
             }
             let hi = if self.search_focus { shown.get(self.cursor.min(shown.len() - 1)).copied() } else { None };
             if searching {
                 // Best match first, one flat list: Enter opens the top row.
-                ui.add_space(6.0);
                 let n = shown.len();
-                ui.label(RichText::new(crate::i18n::tf(format!("TÌM THẤY {n}"))).size(10.5).strong().color(p.fg3));
-                ui.add_space(2.0);
+                list_head(ui, p, &crate::i18n::tf(format!("TÌM THẤY {n}")));
                 for pg in shown.iter().copied() {
-                    let resp = self.list_row(ui, p, pg, hi == Some(pg));
+                    let resp = self.list_row(ui, p, pg, hi == Some(pg), true);
                     self.reveal_row(&resp, pg);
                 }
             }
@@ -931,11 +972,9 @@ impl Toolbox {
                 if pages.is_empty() {
                     continue;
                 }
-                ui.add_space(6.0);
-                ui.label(RichText::new(g.name()).size(10.5).strong().color(p.fg3));
-                ui.add_space(2.0);
+                list_head(ui, p, g.name());
                 for pg in pages {
-                    let resp = self.list_row(ui, p, pg, hi == Some(pg));
+                    let resp = self.list_row(ui, p, pg, hi == Some(pg), false);
                     self.reveal_row(&resp, pg);
                 }
             }
@@ -946,8 +985,8 @@ impl Toolbox {
     }
 
     /// A full row with its pin star; opens the page or toggles the pin.
-    fn list_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool) -> egui::Response {
-        let (resp, star) = self.row(ui, p, pg, hi);
+    fn list_row(&mut self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool, with_desc: bool) -> egui::Response {
+        let (resp, star) = self.row(ui, p, pg, hi, with_desc);
         if hi && self.scroll_cursor {
             resp.scroll_to_me(None);
             self.scroll_cursor = false;
@@ -1030,12 +1069,25 @@ impl Toolbox {
         resp
     }
 
-    /// A page row: icon, name and one line of description; the open page has an accent bar, the
-    /// search highlight an outline. A star on the right (shown on hover, always when pinned) pins
+    /// A page row: icon and name, and while searching (`with_desc`) the description on up to two
+    /// lines, which often tells why the page was found (the plain list shows it as a tooltip: cut
+    /// to one line it never fitted). The open page has an accent bar, the search highlight an
+    /// outline. A star on the right (shown on hover, always when pinned) pins
     /// the page; the second value is whether it was clicked.
-    fn row(&self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool) -> (egui::Response, bool) {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::click());
-        let star_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, rect.center().y), Vec2::splat(22.0));
+    fn row(&self, ui: &mut egui::Ui, p: &Palette, pg: Page, hi: bool, with_desc: bool) -> (egui::Response, bool) {
+        let w = ui.available_width();
+        let desc = with_desc.then(|| {
+            // The icon's room on the left, 8 px on the right: the star sits above, by the name.
+            let mut job = egui::text::LayoutJob::simple(pg.desc().to_string(), egui::FontId::proportional(11.5), p.fg3, (w - 46.0).max(10.0));
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('…');
+            ui.painter().layout_job(job)
+        });
+        let height = desc.as_ref().map_or(30.0, |g| 24.0 + g.size().y + 6.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+        // The middle of the name's line.
+        let name_y = if desc.is_some() { rect.top() + 14.0 } else { rect.center().y };
+        let star_rect = egui::Rect::from_center_size(egui::pos2(rect.right() - 14.0, name_y), Vec2::splat(20.0));
         let star = ui.interact(star_rect, resp.id.with("pin"), Sense::click());
         let on = Some(pg) == self.page;
         let over = resp.contains_pointer() || star.hovered();
@@ -1049,19 +1101,24 @@ impl Toolbox {
             ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.0, kit::mix(p.border, ACCENT, 0.7)), egui::StrokeKind::Inside);
         }
         if on {
-            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 9.0), Vec2::new(3.0, rect.height() - 18.0)), 2.0, accent(p));
+            ui.painter().rect_filled(egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 7.0), Vec2::new(3.0, rect.height() - 14.0)), 2.0, accent(p));
         }
         kit::focus_ring(ui, p, &resp, rect, 7.0);
         let icon_c = if on { accent(p) } else { kit::mix(p.fg2, p.fg, h) };
         crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(18.0)), pg.icon(), 18.0, icon_c);
         let pinned = self.pinned.contains(&pg);
         let x = rect.left() + 38.0;
+        let popped = self.popped.contains(&pg);
         // Room for the star is kept whether it shows or not, so names do not jump on hover.
-        let tw = rect.right() - x - 28.0;
+        let tw = rect.right() - x - if popped { 48.0 } else { 28.0 };
         let name = kit::elide(ui, pg.name(), tw, 13.0);
-        let desc = kit::elide(ui, pg.desc(), tw, 11.5);
-        ui.painter().text(egui::pos2(x, rect.top() + 14.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), p.fg);
-        ui.painter().text(egui::pos2(x, rect.top() + 31.0), egui::Align2::LEFT_CENTER, desc, egui::FontId::proportional(11.5), p.fg3);
+        ui.painter().text(egui::pos2(x, name_y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), p.fg);
+        if let Some(g) = desc {
+            ui.painter().galley(egui::pos2(x, rect.top() + 24.0), g, p.fg3);
+        }
+        if popped {
+            crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.right() - 34.0, name_y), Vec2::splat(14.0)), "external", 12.0, p.fg3);
+        }
         if pinned || over {
             let sh = ui.ctx().animate_bool_with_time(star.id.with("fx-h"), star.hovered(), 0.12);
             if sh > 0.0 {
@@ -1074,23 +1131,8 @@ impl Toolbox {
             }
         }
         let star_clicked = star.on_hover_text(if pinned { t("Bỏ ghim") } else { t("Ghim lên đầu") }).clicked();
-        (resp.on_hover_text(pg.desc()), star_clicked)
-    }
-
-    /// A short row for the recent pages: icon and name.
-    fn compact_row(&self, ui: &mut egui::Ui, p: &Palette, pg: Page) -> egui::Response {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-        let on = Some(pg) == self.page;
-        let (h, _) = kit::anim(ui, &resp);
-        let fill = if on { kit::mix(p.bg2, ACCENT, if p.dark { 0.22 } else { 0.12 }) } else { kit::mix(p.panel, p.bg3, h) };
-        ui.painter().rect_filled(rect, 7.0, fill);
-        let icon_c = if on { accent(p) } else { kit::mix(p.fg2, p.fg, h) };
-        crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(16.0)), pg.icon(), 16.0, icon_c);
-        let x = rect.left() + 38.0;
-        let name = kit::elide(ui, pg.name(), rect.right() - x - 6.0, 12.5);
-        ui.painter().text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.5), p.fg2);
-        kit::focus_ring(ui, p, &resp, rect, 7.0);
-        resp.on_hover_text(pg.desc())
+        let tip = if popped { format!("{}\n{}", pg.desc(), t("Đang mở trong cửa sổ riêng")) } else { pg.desc().to_string() };
+        (resp.on_hover_text(tip), star_clicked)
     }
 
     /// Picks the overview's group chip (`None`: every group), remembered across starts.
@@ -1423,6 +1465,26 @@ mod tests {
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a));
         }
+    }
+
+    #[test]
+    fn search_words_find_pages_the_texts_do_not_name() {
+        for (q, pg) in [("password", Page::Time), ("compare", Page::Diff), ("network", Page::Net), ("stopwatch", Page::Timer), ("decode", Page::Encode), ("sha256", Page::Encode), ("giai ma", Page::Encode), ("todo", Page::Notes), ("process", Page::Sysmon), ("crop", Page::Image)] {
+            assert_eq!(search(q, &[]).first(), Some(&pg), "{q}");
+        }
+        // Only from a word's start, and below a description that says it.
+        assert!(!Page::Time.matches("assword"));
+        assert!(Page::Encode.score("jwt") > Page::Encode.score("md5"));
+    }
+
+    #[test]
+    fn the_palette_opens_a_page_with_its_row_in_view() {
+        let mut tb = tb();
+        tb.reveal = false;
+        tb.filter = "csv".into();
+        tb.palette_open("snippets");
+        assert_eq!(tb.page, Some(Page::Snippets));
+        assert!(tb.reveal && tb.filter.is_empty());
     }
 
     #[test]
