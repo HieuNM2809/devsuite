@@ -9137,6 +9137,14 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Xuất HTML…", "Export HTML…"),
             ("Trang web một tệp, có nền sáng và tối; ảnh trên máy và sơ đồ Mermaid nằm luôn trong tệp", "A one-file web page, light and dark; local images and Mermaid diagrams are inside the file"),
             ("Cấp tiêu đề", "Heading"),
+            ("Bấm để đổi server", "Click to switch server"),
+            ("Đã dừng chờ", "Stopped waiting"),
+            ("{n} dòng kết quả", "{n} lines of output"),
+            ("Bỏ tạm dừng", "Unpause"),
+            ("Bỏ tạm dừng container {name}?", "Unpause container {name}?"),
+            ("{ncpu} lõi", "{ncpu} cores"),
+            ("{} (1 / 5 / 15 phút)", "{} (1 / 5 / 15 min)"),
+            ("Container Docker", "Docker containers"),
         ])
     })
 }
