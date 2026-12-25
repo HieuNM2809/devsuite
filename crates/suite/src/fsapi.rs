@@ -78,6 +78,10 @@ fn windows_problem(p: &str) -> Option<&'static str> {
         if comp.contains(['<', '>', '"', '|', '?', '*']) || comp.chars().any(|c| (c as u32) < 32) {
             return Some("invalid character in path");
         }
+        // Windows drops these, so "foo." (made by WSL or an archive tool) would reach "foo".
+        if comp.ends_with(['.', ' ']) && comp != "." && comp != ".." {
+            return Some("names ending in a dot or a space are not supported");
+        }
         // "CON", "con.txt", "NUL .log" all open the device, whatever the folder.
         let stem = comp.split('.').next().unwrap_or("").trim_end_matches(' ');
         if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
@@ -103,6 +107,12 @@ pub(crate) fn safe_path(p: &str) -> Result<PathBuf, String> {
         return Err("path must be absolute".into());
     }
     Ok(PathBuf::from(p))
+}
+
+/// Can a file found by walking a folder be sent back by the client? A name [`safe_path`] refuses
+/// ("foo." next to "foo") would be read from another file, so it is not listed.
+fn reachable(p: &Path) -> bool {
+    safe_path(&p.to_string_lossy()).is_ok()
 }
 
 /// Runs file system work on the blocking pool so a slow disk or network drive never stalls the
@@ -354,10 +364,14 @@ fn decode(bytes: &[u8]) -> Option<(String, &'static str)> {
 
 /// `decode` for a file the client may save back. A UTF-8 file with a BOM but broken bytes is read
 /// as Windows-1252, like one without a BOM: decoded lossily, saving it would destroy those bytes.
+/// UTF-16 with a lone surrogate or an odd last byte is shown as binary for the same reason.
 fn decode_for_edit(bytes: &[u8]) -> Option<(String, &'static str)> {
     let (text, enc) = decode(bytes)?;
     if enc == "utf-8-bom" && std::str::from_utf8(bytes).is_err() {
         return Some((encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0.into_owned(), "windows-1252"));
+    }
+    if enc.starts_with("utf-16") && encode(&text, enc) != bytes {
+        return None;
     }
     Some((text, enc))
 }
@@ -713,7 +727,7 @@ async fn files(Query(q): Query<FilesQ>) -> Response {
     blocking(move || {
         let mut out = vec![];
         for e in walker(&root).flatten() {
-            if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            if e.file_type().map(|t| t.is_file()).unwrap_or(false) && reachable(e.path()) {
                 if let Ok(rel) = e.path().strip_prefix(&root) {
                     out.push(rel.to_string_lossy().replace('\\', "/"));
                 }
@@ -884,7 +898,7 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
         let mut out = vec![];
         let mut total = 0usize;
         'outer: for e in walker(&root).flatten() {
-            if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            if !e.file_type().map(|t| t.is_file()).unwrap_or(false) || !reachable(e.path()) {
                 continue;
             }
             if e.metadata().map(|m| m.len() > MAX_SEARCH_FILE).unwrap_or(true) {
@@ -946,6 +960,11 @@ mod tests {
             r"C:\x\a*b",
             r"C:\x\a?b",
             "C:\\x\\a\u{1}b",
+            r"C:\x\foo.",
+            r"C:\x\foo ",
+            r"C:\x\dir.\a.txt",
+            r"C:\x\...\a.txt",
+            r"C:\x\.. \a.txt",
         ] {
             assert!(windows_problem(bad).is_some(), "{bad}");
         }
@@ -953,7 +972,7 @@ mod tests {
 
     #[test]
     fn windows_paths_allowed() {
-        for ok in [r"C:\Users\me\project\main.rs", "D:/src/app/index.ts", r"C:\", r"C:\x\console.log", r"C:\x\..\y\a.txt", r"C:\x\com10", r"C:\x\nulled.rs", r"C:\Users\me\Tài liệu\ghi chú.md"] {
+        for ok in [r"C:\Users\me\project\main.rs", "D:/src/app/index.ts", r"C:\", r"C:\x\console.log", r"C:\x\..\y\a.txt", r"C:\x\.\a.txt", r"C:\x\..", r"C:\x\.gitignore", r"C:\x\a b\", r"C:\x\com10", r"C:\x\nulled.rs", r"C:\Users\me\Tài liệu\ghi chú.md"] {
             assert_eq!(windows_problem(ok), None, "{ok}");
         }
     }
@@ -1275,6 +1294,52 @@ mod tests {
         let (text, enc) = decode_for_edit(&bad).unwrap();
         assert_eq!(encode_for_write(&text, enc), (bad.to_vec(), "windows-1252"));
         assert_eq!(decode_for_edit(&encode("ơ", "utf-8-bom")), Some(("ơ".to_string(), "utf-8-bom")));
+    }
+
+    #[test]
+    fn broken_utf16_is_not_editable() {
+        // A lone surrogate and an odd last byte; then each alone, in both byte orders.
+        assert_eq!(decode_for_edit(&[0xFF, 0xFE, 0x41, 0x00, 0x00, 0xD8, 0x42, 0x00, 0x7A]), None);
+        assert_eq!(decode_for_edit(&[0xFF, 0xFE, 0x00, 0xD8, 0x42, 0x00]), None);
+        assert_eq!(decode_for_edit(&[0xFE, 0xFF, 0x00, 0x41, 0x7A]), None);
+        // Whole files stay editable, a U+FFFD of their own and a surrogate pair included.
+        for enc in ["utf-16le", "utf-16be"] {
+            for text in ["", "xin chào\r\n", "a\u{FFFD}b", "😀"] {
+                assert_eq!(decode_for_edit(&encode(text, enc)), Some((text.to_string(), enc)));
+            }
+        }
+    }
+
+    /// "foo." next to "foo": Windows would open "foo" for both.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_name_ending_in_a_dot_never_reaches_its_neighbour() {
+        let dir = temp_dir("dot-name");
+        let foo = dir.join("foo");
+        // Only a verbatim path can name it.
+        let dotted = PathBuf::from(format!(r"\\?\{}\foo.", dir.display()));
+        std::fs::write(&foo, "a").unwrap();
+        std::fs::write(&dotted, "a").unwrap();
+        assert_eq!(others(&dir, &["foo"]), ["foo."], "two files");
+        let body = |res: Response| async move {
+            assert!(res.status().is_success());
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        let root = dir.to_string_lossy().into_owned();
+        let listed = body(files(Query(FilesQ { root: root.clone(), limit: None })).await).await;
+        assert_eq!(listed["files"], json!(["foo"]));
+        let found = body(search(Query(SearchQ { root, q: "a".into(), regex: false, case: true, word: false })).await).await;
+        assert_eq!(found["total"], 1);
+        let path = foo.to_string_lossy().into_owned();
+        let bad = format!("{path}.");
+        let done = body(replace(Json(ReplaceReq { q: "a".into(), replacement: "aa".into(), paths: vec![path, bad.clone()], regex: false, case: true, word: false })).await).await;
+        assert_eq!((&done["files"], &done["errors"]), (&json!(1), &json!([bad.clone()])));
+        assert_eq!(std::fs::read(&foo).unwrap(), b"aa", "changed once");
+        assert_eq!(delete(Json(PathQ { path: bad })).await.status(), StatusCode::BAD_REQUEST);
+        assert!(foo.is_file());
+        assert_eq!(std::fs::read(&dotted).unwrap(), b"a");
+        let _ = std::fs::remove_file(&dotted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

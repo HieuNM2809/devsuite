@@ -41,6 +41,8 @@ enum Ask {
     Back,
     /// Save over a file that changed on disk since it was opened.
     Disk,
+    /// Save a hand-edited result with "=======" or "|||||||" lines that may be git's.
+    Marks,
     /// Take the line-by-line merge for every open conflict that has one, over a hand-edited result.
     Simple,
     /// Take the side that deleted the file, so it goes from the disk: ours (true) or theirs.
@@ -233,10 +235,6 @@ fn split(text: &str) -> Vec<Seg> {
     segs
 }
 
-fn ensure_nl(s: &str) -> String {
-    end_with(s, "\n")
-}
-
 /// `s` with the line end `nl` when its last line has none.
 fn end_with(s: &str, nl: &str) -> String {
     if s.is_empty() || s.ends_with('\n') {
@@ -336,24 +334,29 @@ fn markers_beyond(text: &str, known: &[usize; 4]) -> usize {
     marker_kinds(text).iter().zip(known).map(|(n, k)| n.saturating_sub(*k)).max().unwrap_or(0)
 }
 
-/// Marker-like lines that are the file's own content: in the common text and inside the sides.
+/// Marker-like lines that are the file's own content ("|||||||" and "=======" only): in the common
+/// text and inside the sides. A text with an opening or closing marker is what is left of a block,
+/// so its "=======" may be git's and is not counted.
 fn own_marks(segs: &[Seg]) -> [usize; 4] {
-    let mut all = String::new();
+    let own = |t: &str| if edge_marks(t) > 0 { [0; 4] } else { marker_kinds(t) };
+    let mut all = [0; 4];
     for s in segs {
-        match s {
-            Seg::Same(t) => all.push_str(&ensure_nl(t)),
-            Seg::Conflict { ours, base, theirs, .. } => {
-                all.push_str(&ensure_nl(ours));
-                all.push_str(&ensure_nl(base.as_deref().unwrap_or("")));
-                all.push_str(&ensure_nl(theirs));
+        let k = match s {
+            Seg::Same(t) => own(t),
+            // The same heading is usually on both sides (and in the base): once in the result.
+            Seg::Conflict { ours, theirs, .. } => {
+                let (o, mut t) = (own(ours), own(theirs));
+                // The split is at the first "=======", so with a heading also in ours or the base
+                // theirs holds that one or git's as well as its own.
+                t[2] = t[2].div_ceil(2);
+                std::array::from_fn(|i| o[i].max(t[i]))
             }
+        };
+        for (a, n) in all.iter_mut().zip(k) {
+            *a += n;
         }
     }
-    let mut k = marker_kinds(&all);
-    // An opening or closing marker is what is left of a block, not the file's own line.
-    k[0] = 0;
-    k[3] = 0;
-    k
+    all
 }
 
 /// Blocks opened or closed in `text`, whichever is more.
@@ -894,8 +897,17 @@ impl Merge {
         Ok(())
     }
 
-    /// Save, asking first when the file changed on disk meanwhile.
+    /// Save, asking first when lines that may be markers are left or the file changed on disk
+    /// meanwhile.
     fn save(&mut self) -> Option<Out> {
+        if self.remaining() > 0 {
+            self.ask = Some(Ask::Marks);
+            return None;
+        }
+        self.save_checked()
+    }
+
+    fn save_checked(&mut self) -> Option<Out> {
         if self.changed_on_disk() {
             self.ask = Some(Ask::Disk);
             None
@@ -921,6 +933,12 @@ impl Merge {
         } else {
             self.picks().iter().filter(|p| **p == Pick::None).count() + self.stray + nested_marks(&self.segs)
         }
+    }
+
+    /// Saving is refused: conflicts are open, or a hand-edited result has "<<<<<<<" or ">>>>>>>"
+    /// left. With only "=======" or "|||||||" lines left, which may be the file's own, `save` asks.
+    fn blocked(&self) -> bool {
+        if self.manual { edge_marks(&self.result) > 0 } else { self.remaining() > 0 }
     }
 
     /// Something would be lost by leaving: a pick made or the result edited by hand.
@@ -986,6 +1004,7 @@ impl Merge {
             Ask::One(i, p) => self.set_one(i, p),
             Ask::Back => return Some(Out::Close),
             Ask::Disk => return Some(Out::Save(self.final_text())),
+            Ask::Marks => return self.save_checked(),
             Ask::Simple => {
                 self.set_simple();
             }
@@ -1352,6 +1371,11 @@ fn ask_ui(ctx: &egui::Context, p: &Palette, m: &Merge, a: Ask) -> Option<Answer>
         Ask::All(_) | Ask::One(..) | Ask::Simple => (crate::i18n::t("Ghi đè kết quả đã sửa tay?"), crate::i18n::t("Bạn đã sửa tay tab Kết quả. Chọn lại ở đây sẽ dựng lại kết quả từ các lựa chọn và mất các chỉnh sửa đó.").to_string(), crate::i18n::t("Ghi đè")),
         Ask::Back => (crate::i18n::t("Bỏ thay đổi chưa lưu?"), crate::i18n::tf(format!("Các lựa chọn và chỉnh sửa cho {} chưa được lưu. File trên đĩa giữ nguyên.", m.path)), crate::i18n::t("Bỏ và quay lại")),
         Ask::Drop(_) => (crate::i18n::t("Xoá file này?"), crate::i18n::tf(format!("{} sẽ bị xoá khỏi thư mục làm việc và đánh dấu đã giải quyết. Các bản đã commit vẫn còn trong lịch sử git.", m.path)), crate::i18n::t("Xoá file")),
+        Ask::Marks => (
+            crate::i18n::t("Vẫn còn dòng giống dấu xung đột"),
+            crate::i18n::t("Kết quả còn dòng ======= hoặc ||||||| có thể là dấu xung đột của git sót lại (F8 ở tab Kết quả để tìm). Chỉ lưu nếu các dòng đó là nội dung của file.").to_string(),
+            crate::i18n::t("Vẫn lưu"),
+        ),
         Ask::Disk => (crate::i18n::t("File đã đổi trên đĩa"), crate::i18n::tf(format!("{} đã bị sửa (hoặc xoá) bên ngoài từ lúc mở trình gộp. Lưu sẽ ghi đè các thay đổi đó.", m.path)), crate::i18n::t("Vẫn lưu")),
     };
     let r = egui::Modal::new(egui::Id::NULL.with("git-merge-ask")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
@@ -1616,7 +1640,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     if let Some(a) = m.ask {
         match ask_ui(ui.ctx(), p, m, a) {
             // The save (or the deletion) would be refused half way: the question stays.
-            Some(Answer::Go) if busy && matches!(a, Ask::Disk | Ask::Drop(_)) => kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Đang chạy…")),
+            Some(Answer::Go) if busy && matches!(a, Ask::Disk | Ask::Marks | Ask::Drop(_)) => kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Đang chạy…")),
             Some(Answer::Go) => {
                 m.ask = None;
                 // Confirmed: no second question.
@@ -1638,7 +1662,7 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     let (done, total) = m.counts();
     let remaining = m.remaining();
     // Marker lines that are the file's own (a Markdown "=======" underline) do not count.
-    let unresolved_markers = remaining > 0;
+    let unresolved_markers = m.blocked();
     // Keyboard: F7 / Shift+F7 and Alt+↓ / Alt+↑ move between conflicts, F8 to the next open one.
     // (F8 also for a file with nothing but an unclosed block.)
     if m.ask.is_none() && (total > 0 || m.stray > 0) {
@@ -2659,6 +2683,37 @@ mod tests {
         assert_eq!(m.remaining(), 1);
         // The opening line removed by hand before the file was opened here.
         assert_eq!(Merge::from_text("f.txt", "o\n=======\nt\n>>>>>>> b\n").remaining(), 1);
+    }
+
+    #[test]
+    fn a_middle_marker_left_by_hand_is_asked_about() {
+        let by_hand = |file: &str, result: &str| {
+            let mut m = Merge::from_text("f.txt", file);
+            m.result = result.into();
+            m.manual = true;
+            m
+        };
+        // A block that never closes, or lost its opening line: its "=======" is git's.
+        for (file, result) in [("a\n<<<<<<< HEAD\nours\n=======\ntheirs\n", "a\nours\n=======\ntheirs\n"), ("o\n=======\nt\n>>>>>>> b\n", "o\n=======\nt\n")] {
+            let mut m = by_hand(file, result);
+            assert_eq!((m.remaining(), m.blocked()), (1, false));
+            assert!(m.save().is_none());
+            assert_eq!(m.ask, Some(Ask::Marks));
+            // Confirmed: it is the file's own line.
+            m.ask = None;
+            assert!(matches!(m.apply(Ask::Marks), Some(Out::Save(t)) if t == result));
+        }
+        // A heading in ours, base and theirs is one line of the result, not three.
+        let block = "<<<<<<< a\nT\n=======\no\n||||||| b\nT\n=======\nb\n=======\nT\n=======\nt\n>>>>>>> c\n";
+        assert_eq!(own_marks(&parse("<<<<<<< a\nT\n=======\no\n||||||| b\nb\n=======\nT\n=======\nt\n>>>>>>> c\n")), [0, 0, 1, 0]);
+        assert_eq!(own_marks(&parse(block)), [0, 0, 1, 0]);
+        assert_eq!(by_hand(block, "T\n=======\no\n=======\nt\n").remaining(), 1);
+        assert_eq!(by_hand(block, "T\n=======\no\nt\n").remaining(), 0);
+        // An opening or closing marker still refuses, without a question.
+        let m = by_hand(TWO, "a\no1\n=======\nt1\n>>>>>>> feat\n");
+        assert!(m.blocked());
+        // Nothing left: saved at once.
+        assert!(matches!(by_hand(TWO, "a\nb\n").save(), Some(Out::Save(_))));
     }
 
     #[test]
