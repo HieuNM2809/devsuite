@@ -480,12 +480,67 @@ fn plan_summary(items: &[PlanItem]) -> String {
         .join("\n")
 }
 
-/// A rewrite that stopped half way (a conflict, an empty commit): where it came from and the
-/// steps still to run.
+/// A rewrite that stopped half way (a conflict, an empty commit, a hook): where it came from,
+/// the step that failed and the steps after it.
 struct Stuck {
     branch: String,
     orig: String,
+    failed: Step,
     rest: Vec<Step>,
+    /// HEAD when it stopped.
+    head: String,
+    /// The failed step left files in conflict.
+    conflicted: bool,
+    expect: Option<(String, usize)>,
+}
+
+/// What a rewrite must have built before its branch moves: the commit it starts on, and how
+/// many commits stand on it (one per `cherry-pick` that commits).
+fn rewrite_expect(steps: &[Step]) -> Option<(String, usize)> {
+    let base = steps.first().filter(|s| s.1.len() == 3 && s.1[0] == "checkout" && s.1[1] == "--detach")?.1[2].clone();
+    Some((base, steps.iter().filter(|s| s.1[0] == "cherry-pick" && s.1[1] != "-n").count()))
+}
+
+/// How a stopped rewrite goes on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Resume {
+    /// The pick stopped on conflicts, now resolved: `cherry-pick --continue`.
+    Continue,
+    /// The pick has nothing left to change: committed empty, as `--continue` refuses that.
+    Empty,
+    /// The failed step is done: on with the ones after it.
+    Next,
+    /// It changed nothing: run it again.
+    Retry,
+}
+
+/// `picking`: CHERRY_PICK_HEAD is the failed step's commit; `clean`: no tracked file differs
+/// from HEAD; `conflicted`: the step left conflicts; `moved`: HEAD is one commit further since.
+fn resume_how(failed: &[String], picking: bool, clean: bool, conflicted: bool, moved: bool) -> Resume {
+    if failed.first().map(String::as_str) != Some("cherry-pick") {
+        return Resume::Retry;
+    }
+    if failed.iter().any(|a| a == "-n") {
+        // It leaves no CHERRY_PICK_HEAD; resolved, its changes wait in the index for the amend.
+        return if conflicted { Resume::Next } else { Resume::Retry };
+    }
+    match (picking, moved) {
+        (true, _) if clean => Resume::Empty,
+        (true, _) => Resume::Continue,
+        // Continued by hand in a terminal.
+        (false, true) => Resume::Next,
+        (false, false) => Resume::Retry,
+    }
+}
+
+/// The arguments to run instead of the failed step's own, if any.
+fn resume_args(how: Resume) -> Option<Vec<String>> {
+    let a: &[&str] = match how {
+        Resume::Continue => &["-c", "core.editor=true", "cherry-pick", "--continue"],
+        Resume::Empty => &["commit", "--allow-empty", "--no-edit", "--cleanup=strip"],
+        _ => return None,
+    };
+    Some(a.iter().map(|s| s.to_string()).collect())
 }
 
 // ------------------------------------------------------------------ commit message helpers
@@ -1424,6 +1479,43 @@ fn list_max(ui: &egui::Ui) -> f32 {
     (ui.available_width() - 300.0).max(220.0)
 }
 
+/// Below this width a list and its diff take turns instead of standing side by side (split view).
+const TWO_PANES_MIN: f32 = 480.0;
+/// Below this width the sidebar opens over the page, from a button, instead of beside it.
+const SIDEBAR_MIN: f32 = 640.0;
+
+fn diff_side_id(id: &str) -> egui::Id {
+    egui::Id::NULL.with(("git-diff-side", id))
+}
+
+/// In a pane too narrow for a list beside its diff: the switch between the two, and whether the
+/// diff is the one shown. None when both fit.
+fn list_or_diff(ui: &mut egui::Ui, p: &Palette, id: &str) -> Option<bool> {
+    if ui.available_width() >= TWO_PANES_MIN {
+        return None;
+    }
+    let mut diff = ui.data(|d| d.get_temp::<bool>(diff_side_id(id))).unwrap_or(false);
+    egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 0 }).show(ui, |ui| {
+        row30(ui, |ui| kit::seg(ui, p, &mut diff, &[(false, crate::i18n::t("Danh sách")), (true, crate::i18n::t("Khác biệt"))]));
+    });
+    show_side(ui.ctx(), id, diff);
+    Some(diff)
+}
+
+/// Shows the diff (or the list) of a narrow pane.
+fn show_side(ctx: &egui::Context, id: &str, diff: bool) {
+    ctx.data_mut(|d| d.insert_temp(diff_side_id(id), diff));
+}
+
+/// The panel of a list with a diff to its right, or as wide as the pane when it is `alone`.
+fn list_panel(ui: &egui::Ui, id: &str, width: f32, alone: bool) -> egui::Panel {
+    if alone {
+        egui::Panel::left((id.to_string(), "alone")).resizable(false).exact_size(ui.available_width())
+    } else {
+        egui::Panel::left(id.to_string()).resizable(true).default_size(width).max_size(list_max(ui))
+    }
+}
+
 /// How far down to move text of `font`, centred on a row, so its digits stand on the same line as
 /// centred text of `with`: fonts sit at different heights in their rows.
 fn level(painter: &egui::Painter, font: &egui::FontId, with: &egui::FontId) -> f32 {
@@ -1488,6 +1580,39 @@ fn file_row(ui: &mut egui::Ui, p: &Palette, st: &str, path: &str, sel: bool) -> 
     }
     kit::focus_ring(ui, p, &r, rect, 5.0);
     r
+}
+
+/// A remote branch's remote and branch name. A remote's own name may hold a "/": the longest
+/// configured one that fits wins, else the part before the first "/".
+fn split_remote<'a>(name: &'a str, remotes: &[String]) -> Option<(&'a str, &'a str)> {
+    let known = remotes.iter().filter(|r| name.strip_prefix(r.as_str()).is_some_and(|x| x.len() > 1 && x.starts_with('/'))).map(String::len).max();
+    match known {
+        Some(n) => Some((&name[..n], &name[n + 1..])),
+        None => name.split_once('/'),
+    }
+}
+
+/// The checkout of a remote branch: the local branch of that name when there is one (`--track`
+/// would fail: it already exists), else a new local branch that tracks it.
+fn remote_checkout(name: &str, local: &str, locals: &[String]) -> Vec<String> {
+    if locals.iter().any(|l| l == local) {
+        vec!["checkout".into(), local.into(), "--".into()]
+    } else {
+        vec!["checkout".into(), "--track".into(), name.into()]
+    }
+}
+
+/// What to blame to see a file as it was before the commit `sha`, from the file's history: the
+/// commit's first parent and the file's name there. None when the commit created the file (or
+/// is not in the history).
+fn blame_before(history: &Value, sha: &str) -> Option<(String, String)> {
+    let c = history["commits"].as_array()?.iter().find(|c| c["sha"] == sha)?;
+    if c["st"] == "A" {
+        return None;
+    }
+    let parent = c["parents"][0].as_str()?;
+    let path = c["orig"].as_str().or_else(|| c["path"].as_str())?;
+    Some((parent.to_string(), path.to_string()))
 }
 
 /// What the diff pane shows.
@@ -1704,11 +1829,13 @@ struct Review {
     sel: Option<String>,
     viewed: std::collections::HashSet<String>,
     focus_line: Option<u64>,
+    /// Bring the picked file's row into view (it was picked with a key or a button).
+    reveal: bool,
 }
 
 impl Review {
     fn new(base: String, head: String) -> Self {
-        Self { base, head, req: None, data: None, tab: 0, sel: None, viewed: Default::default(), focus_line: None }
+        Self { base, head, req: None, data: None, tab: 0, sel: None, viewed: Default::default(), focus_line: None, reveal: false }
     }
 }
 
@@ -1727,6 +1854,8 @@ struct Compare {
     commits: Option<Vec<CmpCommit>>,
     error: Option<String>,
     sel: Option<String>,
+    /// Bring the picked file's row into view (it was picked with a key or a button).
+    reveal: bool,
     /// 0 files, 1 commits
     tab: u8,
     /// Text boxes for typing a SHA / ref not in the pickers.
@@ -1757,6 +1886,8 @@ struct Repo {
     pics: Pics,
     /// The sidebar's filter for branches, remotes and tags.
     ref_filter: String,
+    /// In a narrow pane: the sidebar is open over the page.
+    refs_open: bool,
     /// Diff options: context lines (3 = git's default, 0 = the whole file) and ignoring
     /// whitespace (read-only diffs only: a patch built from it would not apply).
     diff_ctx: u32,
@@ -1811,6 +1942,11 @@ struct Repo {
     /// The history rewrite running now: (branch, tip before).
     rewrite: Option<(String, String)>,
     stuck: Option<Stuck>,
+    /// The step running now, and what to run in its place when it is being continued.
+    step: Option<Step>,
+    step_args: Option<Vec<String>>,
+    /// See `rewrite_expect`.
+    expect: Option<(String, usize)>,
     /// Linked worktrees and submodules (read-only lists in the sidebar).
     worktrees: Vec<Worktree>,
     submodules: Vec<Submodule>,
@@ -1887,8 +2023,13 @@ enum ViewKind {
 struct FileView {
     kind: ViewKind,
     path: String,
+    /// The file's name now: `path` may be the one it had at `rev`, before a rename.
+    now: String,
     /// Blame at this commit instead of the working tree.
     rev: Option<String>,
+    /// "Blame before this commit": its SHA, and the file's history being read to find the
+    /// parent and the name the file had there.
+    before: Option<(String, Pending)>,
     req: Option<Pending>,
     data: Option<Arc<Value>>,
     /// Why it could not be read (shown in the pane instead of an empty one).
@@ -2208,6 +2349,7 @@ impl Repo {
             diff_stale: false,
             pics: Pics::default(),
             ref_filter: String::new(),
+            refs_open: false,
             diff_ctx: 3,
             diff_ws: false,
             message: String::new(),
@@ -2243,6 +2385,9 @@ impl Repo {
             plan: None,
             steps: Default::default(),
             steps_total: 0,
+            step: None,
+            step_args: None,
+            expect: None,
             rewrite: None,
             stuck: None,
             worktrees: Vec::new(),
@@ -2266,7 +2411,7 @@ impl Repo {
     fn close_risk(&self) -> Option<String> {
         if let Some((label, _)) = &self.op_req {
             Some(crate::i18n::tf(format!("{label} vẫn đang chạy. Đóng tab sẽ không dừng lệnh, nhưng kết quả và các bước còn lại sẽ không được xử lý.")))
-        } else if !self.steps.is_empty() {
+        } else if !self.steps.is_empty() || self.stuck.is_some() {
             Some(crate::i18n::t("Một chuỗi lệnh git đang chạy dở; đóng tab sẽ bỏ các bước còn lại.").to_string())
         } else if self.merge.as_ref().is_some_and(crate::gitmerge::Merge::dirty) {
             Some(crate::i18n::t("Trình gộp 3 bên còn lựa chọn hoặc chỉnh sửa chưa lưu; chúng sẽ mất.").to_string())
@@ -2321,20 +2466,23 @@ impl Repo {
         }
     }
 
+    /// Runs a quick git command and waits for its output.
+    fn run(&self, args: &[&str]) -> Result<String, String> {
+        let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        match devsuite_server::git::run_git(&self.path, &a, None) {
+            Ok(o) if o.code == 0 => Ok(o.stdout),
+            Ok(o) => Err(o.stderr.trim().to_string()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Checked again right before a planned rewrite starts, straight from git rather than the
     /// last snapshot: the branch may have moved, or files been edited, while the plan was open.
     fn rewrite_guard(&self, branch: &str, orig: &str) -> Result<(), String> {
         if let Some(why) = self.plan_blocker() {
             return Err(why.to_string());
         }
-        let run = |args: &[&str]| -> Result<String, String> {
-            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            match devsuite_server::git::run_git(&self.path, &a, None) {
-                Ok(o) if o.code == 0 => Ok(o.stdout),
-                Ok(o) => Err(o.stderr.trim().to_string()),
-                Err(e) => Err(e.to_string()),
-            }
-        };
+        let run = |args: &[&str]| self.run(args);
         let head = run(&["rev-parse", "HEAD"])?;
         let at = run(&["symbolic-ref", "-q", "--short", "HEAD"]).unwrap_or_default();
         let status = run(&["status", "--porcelain", "--untracked-files=no"])?;
@@ -2363,13 +2511,100 @@ impl Repo {
         self.plan = None;
         self.stuck = None;
         self.steps_total = steps.len();
+        self.expect = rewrite.as_ref().and_then(|_| rewrite_expect(&steps));
+        self.step_args = None;
         self.steps = steps.into();
         self.rewrite = rewrite;
         self.next_step(ctx);
     }
 
+    /// Goes on with a stopped rewrite: the failed step is finished or run again, never skipped.
+    fn resume_rewrite(&mut self, ctx: &egui::Context) {
+        if self.op_req.is_some() {
+            kit::toast(ctx, kit::Kind::Error, crate::i18n::t("Đang chạy…"));
+            return;
+        }
+        let Some(s) = self.stuck.take() else { return };
+        let args = &s.failed.1;
+        let last = args.iter().any(|a| a == "-B");
+        let now = self.run(&["rev-parse", "HEAD"]).unwrap_or_default().trim().to_string();
+        let moved = now != s.head && self.run(&["rev-parse", "HEAD^"]).is_ok_and(|x| x.trim() == s.head);
+        let on_branch = self.run(&["symbolic-ref", "-q", "HEAD"]).is_ok();
+        // Another branch or commit checked out meanwhile: the steps would rewrite that one.
+        if now.is_empty() || (!last && on_branch) || (args[0] == "cherry-pick" && now != s.head && !moved) {
+            let why = crate::i18n::tf(format!("HEAD đã chuyển đi nơi khác từ lúc dừng nên không tiếp tục được. Huỷ để quay về {}.", s.branch));
+            kit::toast(ctx, kit::Kind::Error, why.clone());
+            self.output = Some((why, true));
+            self.stuck = Some(s);
+            return;
+        }
+        let picking = std::fs::read_to_string(self.git_dir.join("CHERRY_PICK_HEAD")).is_ok_and(|h| Some(h.trim()) == args.last().map(String::as_str));
+        let clean = self.run(&["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|o| o.trim().is_empty());
+        let how = resume_how(args, picking, clean, s.conflicted, moved);
+        let mut steps = s.rest;
+        if how != Resume::Next {
+            steps.insert(0, s.failed);
+        }
+        self.plan = None;
+        self.steps_total = steps.len();
+        self.steps = steps.into();
+        self.rewrite = Some((s.branch, s.orig));
+        self.expect = s.expect;
+        self.step_args = resume_args(how);
+        self.next_step(ctx);
+    }
+
+    /// A step failed: what is left is kept for "continue". Nothing is, when not even the first
+    /// checkout happened.
+    fn stop_steps(&mut self) {
+        let rest: Vec<Step> = self.steps.drain(..).collect();
+        self.steps_total = 0;
+        self.step_args = None;
+        let (rewrite, step, expect) = (self.rewrite.take(), self.step.take(), self.expect.take());
+        let (Some((branch, orig)), Some(failed)) = (rewrite, step) else { return };
+        if failed.1.iter().any(|a| a == "--detach") && self.run(&["symbolic-ref", "-q", "HEAD"]).is_ok() {
+            return;
+        }
+        let head = self.run(&["rev-parse", "HEAD"]).unwrap_or_default().trim().to_string();
+        let conflicted = self.run(&["ls-files", "-u"]).is_ok_and(|o| !o.trim().is_empty());
+        self.stuck = Some(Stuck { branch, orig, failed, rest, head, conflicted, expect });
+    }
+
+    /// Before the branch moves to what the rewrite built: all of its commits are there, and the
+    /// branch is still where the rewrite found it.
+    fn check_built(&self) -> Result<(), String> {
+        let (Some((branch, orig)), Some((base, want))) = (&self.rewrite, &self.expect) else { return Ok(()) };
+        let got = self.run(&["rev-list", "--count", &format!("{base}..HEAD")])?;
+        let got = got.trim();
+        if got != want.to_string() {
+            return Err(crate::i18n::tf(format!("Bản viết lại có {got} commit thay vì {want} như kế hoạch nên {branch} chưa bị đổi. Huỷ để quay về {branch}.")));
+        }
+        let tip = self.run(&["rev-parse", &format!("refs/heads/{branch}")])?;
+        let head = self.run(&["rev-parse", "HEAD"])?;
+        // Already at HEAD: the last step ran, only a hook after it failed.
+        if tip.trim() != orig && tip.trim() != head.trim() {
+            return Err(crate::i18n::tf(format!("{branch} đã đổi từ lúc bắt đầu viết lại nên không bị ghi đè. Huỷ để quay về {branch}.")));
+        }
+        Ok(())
+    }
+
     fn next_step(&mut self, ctx: &egui::Context) {
-        let Some((label, args, input)) = self.steps.pop_front() else { return };
+        let Some(step) = self.steps.pop_front() else { return };
+        self.step = Some(step.clone());
+        let (label, args, input) = step;
+        if args.iter().any(|a| a == "-B") {
+            if let Err(why) = self.check_built() {
+                self.stop_steps();
+                kit::toast(ctx, kit::Kind::Error, why.clone());
+                self.output = Some((why, true));
+                self.refresh(ctx);
+                return;
+            }
+        }
+        let (args, input) = match self.step_args.take() {
+            Some(a) => (a, None),
+            None => (args, input),
+        };
         let n = self.steps_total - self.steps.len();
         let label = if self.steps_total > 1 { format!("{label} {n}/{}", self.steps_total) } else { label };
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2406,9 +2641,11 @@ impl Repo {
         self.selected = Some(sha.to_string());
         self.diff_sel = None;
         self.diff = None;
+        self.diff_req = None;
         self.picked.clear();
         self.anchor = None;
         self.detail = None;
+        self.detail_req = None;
         if sha != "WIP" {
             let stash = self.snap.as_ref().and_then(|s| s["refs"]["stashes"].as_array()).is_some_and(|a| a.iter().any(|x| x["sha"] == sha));
             self.detail_req = Some(backend::post(ctx, "/git/commit", json!({ "repo": self.path, "sha": sha, "stash": stash })));
@@ -2514,13 +2751,17 @@ impl Repo {
 
     /// Opens the comparison of `a` with `b` (empty = the working tree).
     fn start_compare(&mut self, ctx: &egui::Context, a: String, b: String, three_dot: bool) {
+        if !self.leave_merge(ctx) {
+            return;
+        }
+        self.refs_open = false;
         self.view = None;
         self.review = None;
-        self.merge = None;
         self.diff_sel = None;
         self.diff = None;
+        self.diff_req = None;
         let (edit_a, edit_b) = (a.clone(), b.clone());
-        let mut c = Compare { a, b, three_dot, files_req: None, num_req: None, log_req: None, files: None, stats: Default::default(), commits: None, error: None, sel: None, tab: 0, edit_a, edit_b };
+        let mut c = Compare { a, b, three_dot, files_req: None, num_req: None, log_req: None, files: None, stats: Default::default(), commits: None, error: None, sel: None, reveal: false, tab: 0, edit_a, edit_b };
         if !rev_ok(&c.a) || !(c.b.is_empty() || rev_ok(&c.b)) {
             c.error = Some(crate::i18n::t("Revision không hợp lệ.").to_string());
             self.compare = Some(c);
@@ -2564,6 +2805,7 @@ impl Repo {
         self.review = None;
         self.compare = None;
         self.view = None;
+        self.refs_open = false;
         self.filter.clear();
         if self.selected.as_deref() != Some(oid.as_str()) {
             self.select(ctx, &oid);
@@ -2622,17 +2864,43 @@ impl Repo {
         };
         self.review = None;
         self.compare = None;
-        self.view = Some(FileView { kind, path, rev, req: Some(req), data: None, error: None, sel: None });
+        self.view = Some(FileView { kind, now: path.clone(), path, rev, before: None, req: Some(req), data: None, error: None, sel: None });
         self.diff_sel = None;
         self.diff = None;
+        self.diff_req = None;
+    }
+
+    /// `open_view_at` from an open view: `path` may be an older name of the same file.
+    fn reopen_view(&mut self, ctx: &egui::Context, kind: ViewKind, path: String, rev: Option<String>) {
+        let now = self.view.as_ref().map(|v| v.now.clone());
+        self.open_view_at(ctx, kind, path, rev);
+        if let (Some(v), Some(now)) = (self.view.as_mut(), now) {
+            v.now = now;
+        }
+    }
+
+    /// Before something else takes the place of the three-way merge editor: closes it, or says
+    /// why not (false) when it holds choices or edits not saved yet.
+    fn leave_merge(&mut self, ctx: &egui::Context) -> bool {
+        if self.merge.as_ref().is_some_and(crate::gitmerge::Merge::dirty) {
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Trình gộp 3 bên còn thay đổi chưa lưu: lưu hoặc quay lại trước."));
+            return false;
+        }
+        self.merge = None;
+        true
     }
 
     /// Opens the review view comparing `head` (empty = working tree) with `base`.
     fn start_review(&mut self, ctx: &egui::Context, base: String, head: String) {
+        if !self.leave_merge(ctx) {
+            return;
+        }
+        self.refs_open = false;
         self.view = None;
         self.compare = None;
         self.diff_sel = None;
         self.diff = None;
+        self.diff_req = None;
         let mut r = Review::new(base, head);
         r.req = Some(backend::post(ctx, "/git/review", json!({ "repo": self.path, "base": r.base, "head": r.head })));
         self.review = Some(r);
@@ -2965,6 +3233,7 @@ impl Repo {
                             } else {
                                 self.diff_sel = None;
                                 self.diff = None;
+                                self.diff_req = None;
                                 self.picked.clear();
                                 self.anchor = None;
                             }
@@ -2982,6 +3251,19 @@ impl Repo {
                     Err(e) => v.error = Some(e),
                 }
             }
+        }
+        let found = self.view.as_mut().and_then(|v| {
+            let (sha, r) = v.before.as_ref().and_then(|(s, p)| p.poll().map(|r| (s.clone(), r)))?;
+            v.before = None;
+            Some((sha, r))
+        });
+        match found {
+            Some((sha, Ok(h))) => match blame_before(&h, &sha) {
+                Some((parent, path)) => self.reopen_view(ctx, ViewKind::Blame, path, Some(parent)),
+                None => kit::toast(ctx, kit::Kind::Info, crate::i18n::tf(format!("Không có bản cũ hơn: file được tạo ở commit {}.", short(&sha)))),
+            },
+            Some((_, Err(e))) => kit::toast(ctx, kit::Kind::Error, e),
+            None => {}
         }
         if let Some(rv) = self.review.as_mut() {
             if let Some(r) = rv.req.as_ref().and_then(Pending::poll) {
@@ -3114,12 +3396,7 @@ impl Repo {
                         return;
                     }
                     if code != 0 && self.steps_total > 0 {
-                        // Stopped half way: keep what is left for "continue".
-                        if let Some((branch, orig)) = self.rewrite.take() {
-                            self.stuck = Some(Stuck { branch, orig, rest: self.steps.drain(..).collect() });
-                        }
-                        self.steps.clear();
-                        self.steps_total = 0;
+                        self.stop_steps();
                     }
                     if code == 0 {
                         self.steps_total = 0;
@@ -3142,11 +3419,7 @@ impl Repo {
                     }
                 }
                 Err(e) => {
-                    if let Some((branch, orig)) = self.rewrite.take() {
-                        self.stuck = Some(Stuck { branch, orig, rest: self.steps.drain(..).collect() });
-                    }
-                    self.steps.clear();
-                    self.steps_total = 0;
+                    self.stop_steps();
                     kit::toast(ctx, kit::Kind::Error, crate::i18n::tf(format!("{label} lỗi: {e}")));
                     self.output = Some((crate::i18n::tf(format!("{label} lỗi: {e}")), true));
                 }
@@ -3279,7 +3552,10 @@ impl Git {
                 }
                 Some(("merge", f)) => r.open_merge(f),
                 // refs=<filter of the sidebar>, file=<path of a changed file>
-                Some(("refs", f)) => r.ref_filter = f.into(),
+                Some(("refs", f)) => {
+                    r.ref_filter = f.into();
+                    r.refs_open = true;
+                }
                 Some(("file", f)) => {
                     r.selected = Some("WIP".into());
                     r.show_diff(ctx, DiffSel::Unstaged { path: f.into(), untracked: false });
@@ -3900,7 +4176,8 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                         if btn_if(ui, p, !busy, crate::i18n::t("Huỷ bỏ")).clicked() {
                             repo.prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Huỷ {} và quay về trạng thái trước?", name.to_lowercase())), crate::i18n::t("Huỷ bỏ"), &[cmd, "--abort"]));
                         }
-                        if conflicts > 0 && btn_if(ui, p, !busy, crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
+                        // Already open: opening it again would drop its choices.
+                        if conflicts > 0 && repo.merge.is_none() && btn_if(ui, p, !busy, crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
                             if let Some(f) = repo.first_conflict() {
                                 repo.open_merge(&f);
                             }
@@ -3947,9 +4224,28 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
     shortcuts(ctx, repo);
 
     // Branches
-    egui::Panel::left("git-refs").resizable(true).default_size(250.0).max_size((ui.available_width() * 0.45).max(250.0)).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 })).show(ui, |ui| {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| refs_ui(ui, p, repo, &snap, ctx));
-    });
+    let narrow = ui.available_width() < SIDEBAR_MIN;
+    if narrow {
+        flush(ui, p, egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 5)), true, |ui| {
+            row30(ui, |ui| {
+                let label = if repo.refs_open { crate::i18n::t("Đóng danh sách") } else { crate::i18n::t("Thay đổi, branch, tag, stash") };
+                if kit::btn(ui, p, if repo.refs_open { "x" } else { "menu" }, label).clicked() {
+                    repo.refs_open = !repo.refs_open;
+                }
+            });
+        });
+        if repo.refs_open {
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.panel).inner_margin(6)).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("git-refs-over").auto_shrink(false).show(ui, |ui| refs_ui(ui, p, repo, &snap, ctx));
+            });
+            return;
+        }
+    }
+    if !narrow {
+        egui::Panel::left("git-refs").resizable(true).default_size(250.0).max_size((ui.available_width() * 0.45).max(250.0)).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 })).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| refs_ui(ui, p, repo, &snap, ctx));
+        });
+    }
     if repo.merge.is_some() {
         let busy = repo.op_req.is_some();
         let mut out = None;
@@ -3994,13 +4290,28 @@ fn repo_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             view_ui(ui, p, repo, ctx, actions);
             return;
         }
-        egui::Panel::left("git-detail-files").resizable(true).default_size(340.0).max_size(list_max(ui)).frame(egui::Frame::new().fill(p.bg).inner_margin(10)).show(ui, |ui| {
+        // Nothing picked yet: the list picks the first file, so it comes first.
+        if repo.diff_sel.is_none() {
+            show_side(ctx, "detail", false);
+        }
+        let side = list_or_diff(ui, p, "detail");
+        let before = repo.diff_sel.clone();
+        if side != Some(true) {
+            list_panel(ui, "git-detail-files", 340.0, side.is_some()).frame(egui::Frame::new().fill(p.bg).inner_margin(10)).show(ui, |ui| {
             if repo.selected.as_deref() == Some("WIP") {
                 wip_pane(ui, p, repo, &snap, ctx, actions, prefs);
             } else {
                 egui::ScrollArea::vertical().id_salt("git-detail-scroll").auto_shrink(false).show(ui, |ui| detail_ui(ui, p, repo, ctx, actions));
             }
-        });
+            });
+        }
+        if side == Some(false) {
+            // A click on another file goes on to its diff.
+            if before.is_some() && repo.diff_sel.is_some() && repo.diff_sel != before && ui.input(|i| i.pointer.any_click()) {
+                show_side(ctx, "detail", true);
+            }
+            return;
+        }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 4 })).show(ui, |ui| {
             if repo.selected.is_none() {
                 ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("Chọn một commit để xem thay đổi")).color(p.fg3)));
@@ -4089,6 +4400,7 @@ fn shortcuts(ctx: &egui::Context, repo: &mut Repo) {
             repo.review = None;
             repo.compare = None;
             repo.view = None;
+            repo.refs_open = false;
             repo.select(ctx, "WIP");
             repo.reveal("WIP");
         }
@@ -4184,7 +4496,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
         let (b, h) = repo.default_review();
         repo.start_review(ctx, b, h);
     }
-    if kit::tree_row(ui, p, "merge", crate::i18n::t("So sánh"), "", false, on_compare).on_hover_text(crate::i18n::t("So sánh hai branch hoặc commit: file khác nhau, diff từng file và commit mỗi bên. Ctrl+nhấp một commit trong đồ thị để so sánh với commit đang chọn.")).clicked() && !on_compare && !repo.refuse(ctx, HeadOp::Compare) {
+    if kit::tree_row(ui, p, "compare", crate::i18n::t("So sánh"), "", false, on_compare).on_hover_text(crate::i18n::t("So sánh hai branch hoặc commit: file khác nhau, diff từng file và commit mỗi bên. Ctrl+nhấp một commit trong đồ thị để so sánh với commit đang chọn.")).clicked() && !on_compare && !repo.refuse(ctx, HeadOp::Compare) {
         let head = repo.head_name();
         let other = repo.default_base();
         let other = if other == head { repo.ref_names().into_iter().find(|n| *n != head).unwrap_or_else(|| "HEAD".into()) } else { other };
@@ -4208,8 +4520,16 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     let filter = repo.ref_filter.trim().to_string();
     let filtering = !filter.is_empty();
     let shown = |k: &str| -> Vec<&Value> { refs[k].as_array().into_iter().flatten().filter(|b| !filtering || name_match(b["name"].as_str().unwrap_or(""), &filter)).collect() };
-    let (locals, remotes_shown, tags_shown) = (shown("locals"), shown("remotes"), shown("tags"));
-    let (open, add) = kit::section(ui, p, "branches", "Branches", locals.len(), true, Some(crate::i18n::t("Branch mới tại HEAD")));
+    let (mut locals, remotes_shown, tags_shown) = (shown("locals"), shown("remotes"), shown("tags"));
+    // The current branch first, whatever its name: it may be far down a long list.
+    locals.sort_by_key(|b| !b["head"].as_bool().unwrap_or(false));
+    // While filtering, a section with no match is left out.
+    let hidden = |n: usize| filtering && n == 0;
+    if hidden(locals.len() + remotes_shown.len() + tags_shown.len()) {
+        ui.label(RichText::new(crate::i18n::t("Không có branch, remote hay tag nào khớp.")).size(12.0).color(p.fg3));
+        ui.add_space(4.0);
+    }
+    let (open, add) = if hidden(locals.len()) { (false, false) } else { kit::section(ui, p, "branches", "Branches", locals.len(), true, Some(crate::i18n::t("Branch mới tại HEAD"))) };
     if add && !repo.refuse(ctx, HeadOp::NewRef) {
         prompt = Some(Prompt::new(PKind::Branch { from: "HEAD".into() }));
     }
@@ -4304,27 +4624,49 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
             });
         }
     }
-    let (open, add) = kit::section(ui, p, "remotes", "Remotes", remotes_shown.len(), true, Some(crate::i18n::t("Thêm remote")));
+    let (open, add) = if hidden(remotes_shown.len()) { (false, false) } else { kit::section(ui, p, "remotes", "Remotes", remotes_shown.len(), true, Some(crate::i18n::t("Thêm remote"))) };
     if add {
         prompt = Some(Prompt::new(PKind::Remote));
     }
     if open || filtering {
+        let local_names: Vec<String> = refs["locals"].as_array().into_iter().flatten().filter_map(|b| b["name"].as_str()).map(str::to_string).collect();
+        let remote_names = repo.remote_names();
         for b in remotes_shown {
             let name = b["name"].as_str().unwrap_or("").to_string();
             let vs = repo.ahead_behind.get(&name).map(|(a, bh)| ahead_behind_text(&head_name, *a, *bh));
             let r = ref_row(ui, p, "remote", &name, "", false, false, vs);
+            let parts = split_remote(&name, &remote_names).map(|x| (x.0.to_string(), x.1.to_string()));
+            let checkout = parts.as_ref().filter(|x| x.1 != "HEAD").map(|x| remote_checkout(&name, &x.1, &local_names));
             if r.clicked() {
                 jump = b["sha"].as_str().map(str::to_string);
             }
+            if let Some(args) = checkout.as_ref().filter(|_| r.double_clicked()) {
+                action = Some(("Checkout".into(), args.clone()));
+            }
             r.context_menu(|ui| {
-                if let Some((rem, local)) = name.split_once('/').map(|x| (x.0.to_string(), x.1.to_string())) {
-                    if ui.button(crate::i18n::tf(format!("Checkout thành {local}"))).clicked() {
-                        action = Some(("Checkout".into(), vec!["checkout".into(), "--track".into(), name.clone()]));
-                        ui.close();
+                if let Some((rem, local)) = parts {
+                    if let Some(args) = checkout {
+                        if ui.button(crate::i18n::tf(format!("Checkout thành {local}"))).clicked() {
+                            action = Some(("Checkout".into(), args));
+                            ui.close();
+                        }
                     }
                     if ui.button(crate::i18n::tf(format!("Merge {name} vào branch hiện tại"))).clicked() {
                         // Asks first, like the drag-and-drop merge: a misclick would rewrite the working tree.
                         prompt = Some(Prompt::confirm(crate::i18n::tf(format!("Merge {} vào {}?", name, head_name)), "Merge", &["merge", "--no-edit", &name]));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::tf(format!("So sánh {name} với branch hiện tại"))).clicked() {
+                        cmp = Some((repo.head_name(), name.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(crate::i18n::t("Branch mới từ đây…")).clicked() {
+                        prompt = Some(Prompt::new(PKind::Branch { from: name.clone() }));
+                        ui.close();
+                    }
+                    if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
+                        ui.ctx().copy_text(name.clone());
                         ui.close();
                     }
                     if ui.button(format!("Fetch {rem}")).clicked() {
@@ -4344,7 +4686,7 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
             });
         }
     }
-    let (open, add) = kit::section(ui, p, "tags", "Tags", tags_shown.len(), false, Some(crate::i18n::t("Tag mới tại HEAD")));
+    let (open, add) = if hidden(tags_shown.len()) { (false, false) } else { kit::section(ui, p, "tags", "Tags", tags_shown.len(), false, Some(crate::i18n::t("Tag mới tại HEAD"))) };
     if add && !repo.refuse(ctx, HeadOp::NewRef) {
         prompt = Some(Prompt::new(PKind::Tag { at: "HEAD".into() }));
     }
@@ -4365,6 +4707,14 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
                 }
                 if ui.button("Checkout").clicked() {
                     action = Some(("Checkout".into(), vec!["checkout".into(), name.clone()]));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::tf(format!("So sánh {name} với branch hiện tại"))).clicked() {
+                    cmp = Some((name.clone(), repo.head_name()));
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Branch mới từ đây…")).clicked() {
+                    prompt = Some(Prompt::new(PKind::Branch { from: name.clone() }));
                     ui.close();
                 }
                 if ui.button(crate::i18n::t("Sao chép tên")).clicked() {
@@ -4436,8 +4786,9 @@ fn refs_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: &
     if prompt.is_some() {
         repo.prompt = prompt;
     }
-    if let Some(sha) = jump {
-        // Back to the graph from review, compare or a file view.
+    if let Some(sha) = jump.filter(|_| repo.leave_merge(ctx)) {
+        // Back to the graph from review, compare, a file view or the merge editor.
+        repo.refs_open = false;
         repo.review = None;
         repo.compare = None;
         repo.view = None;
@@ -4579,7 +4930,8 @@ fn graph_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ctx: 
     let [_, col_sha, col_date, col_author] = GRAPH_LEADS;
     // A narrow graph drops the author, then the date, then the SHA (they show on hover) rather
     // than drawing them over the lanes and the message.
-    let cols = graph_cols(ui.available_width(), graph_w);
+    // Ref badges stand before the message: room for one of them too.
+    let cols = graph_cols(ui.available_width(), graph_w + 120.0);
     let lead = GRAPH_LEADS[cols];
     {
         let (hr, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
@@ -4969,14 +5321,18 @@ fn drop_menu_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo, rows: &[Value
     let mut close = false;
     let r = egui::Area::new(egui::Id::NULL.with("git-drop-menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_max_width(420.0);
-            ui.label(RichText::new(format!("{} → {}", short(&src), dst_label)).family(crate::theme::semibold()));
-            ui.label(RichText::new(subj(&src)).size(12.0).color(p.fg2));
+            ui.set_width(340.0);
+            ui.add(egui::Label::new(RichText::new(format!("{} → {}", short(&src), dst_label)).family(crate::theme::semibold())).truncate());
+            ui.add(egui::Label::new(RichText::new(subj(&src)).size(12.0).color(p.fg2)).truncate());
             ui.separator();
+            // Rows as in every other menu, not buttons each as wide as its text.
+            egui::containers::menu::menu_style(ui.style_mut());
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
             if ui.button(crate::i18n::tf(format!("Cherry-pick {} vào {head}", short(&src)))).clicked() {
                 pick = Some(repo.pick_prompt("cherry-pick", &src, &subj(&src)));
             }
-            if ui.button(crate::i18n::tf(format!("Rebase {head} lên {dst_label}"))).clicked() {
+            // Dropped on the current branch itself: nothing to rebase it onto.
+            if dst_branch.as_ref() != Some(&head) && ui.button(crate::i18n::tf(format!("Rebase {head} lên {dst_label}"))).clicked() {
                 pick = Some(Prompt::confirm(crate::i18n::tf(format!("Rebase {head} lên {dst_label}? Các commit của {head} sẽ được viết lại.")), "Rebase", &["rebase", &dst]));
             }
             if let Some(b) = src_branch.as_ref().filter(|b| **b != head) {
@@ -4993,6 +5349,7 @@ fn drop_menu_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo, rows: &[Value
             if ui.button(crate::i18n::t("Huỷ")).clicked() {
                 close = true;
             }
+            });
         });
     });
     if pick.is_some() {
@@ -5870,8 +6227,8 @@ fn plan_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
 fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
     let Some(s) = repo.stuck.as_ref() else { return };
     let conflicts = repo.snap.as_ref().and_then(|s| s["status"]["conflicts"].as_u64()).unwrap_or(0);
-    let picking = repo.git_dir.join("CHERRY_PICK_HEAD").exists();
-    let (branch, rest) = (s.branch.clone(), s.rest.clone());
+    // The failed step runs again too.
+    let (branch, left) = (s.branch.clone(), s.rest.len() + 1);
     let mut cont = false;
     let mut back = false;
     egui::Frame::new().fill(Color32::from_rgb(0xd2, 0x99, 0x22).gamma_multiply(0.18)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -5880,11 +6237,12 @@ fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
             let text = if conflicts > 0 {
                 crate::i18n::tf(format!("Viết lại {branch} dừng giữa chừng — {conflicts} file xung đột. Giải quyết, stage rồi tiếp tục; {branch} chưa bị đổi."))
             } else {
-                crate::i18n::tf(format!("Viết lại {branch} dừng giữa chừng ({} lệnh còn lại); {branch} chưa bị đổi.", rest.len()))
+                crate::i18n::tf(format!("Viết lại {branch} dừng giữa chừng ({} lệnh còn lại); {branch} chưa bị đổi.", left))
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 back = btn_if(ui, p, !busy, &crate::i18n::tf(format!("Huỷ, quay về {branch}…"))).clicked();
-                if conflicts > 0 && btn_if(ui, p, !busy, crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
+                // Already open: opening it again would drop its choices.
+                if conflicts > 0 && repo.merge.is_none() && btn_if(ui, p, !busy, crate::i18n::t("Mở trình gộp 3 bên")).clicked() {
                     if let Some(f) = repo.first_conflict() {
                         repo.open_merge(&f);
                     }
@@ -5897,18 +6255,7 @@ fn stuck_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, busy: bool) {
     });
     let ctx = ui.ctx().clone();
     if cont {
-        let Some(s) = repo.stuck.take() else { return };
-        let mut steps = Vec::new();
-        if picking {
-            steps.push((crate::i18n::t("Viết lại lịch sử").to_string(), vec!["-c".into(), "core.editor=true".into(), "cherry-pick".into(), "--continue".into()], None));
-        }
-        steps.extend(s.rest);
-        let rewrite = Some((s.branch, s.orig));
-        if steps.is_empty() {
-            repo.stuck = None;
-        } else {
-            repo.start_steps(&ctx, steps, rewrite);
-        }
+        repo.resume_rewrite(&ctx);
     } else if back {
         let label = crate::i18n::t("Huỷ viết lại").to_string();
         // Only the detached work in progress is thrown away: the branch never moved. `reset
@@ -5963,7 +6310,7 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
         let focus = !pr.focused;
         pr.focused = true;
         let field = |ui: &mut egui::Ui, v: &mut String, hint: &str, first: bool| {
-            let r = ui.add(egui::TextEdit::singleline(v).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width(f32::INFINITY));
+            let r = ui.add(egui::TextEdit::singleline(v).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, 30.0)));
             if first && focus {
                 r.request_focus();
             }
@@ -6134,10 +6481,12 @@ fn prompt_ui(ctx: &egui::Context, p: &Palette, repo: &mut Repo) {
 
 fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let Some(v) = repo.view.as_ref() else { return };
-    let (kind, path, rev, data, loading, vsel, error) = (v.kind, v.path.clone(), v.rev.clone(), v.data.clone(), v.req.is_some(), v.sel.clone(), v.error.clone());
+    let (kind, path, now, rev, data, loading, vsel, error) = (v.kind, v.path.clone(), v.now.clone(), v.rev.clone(), v.data.clone(), v.req.is_some(), v.sel.clone(), v.error.clone());
+    let searching = v.before.is_some();
     let mut close = false;
     let mut select: Option<String> = None;
-    let mut reopen: Option<(ViewKind, Option<String>)> = None;
+    let mut reopen: Option<(ViewKind, String, Option<String>)> = None;
+    let mut before: Option<String> = None;
     // Header: back, the view's name and file, switch to the other view, open in Code.
     flush(ui, p, egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(8, 5)), true, |ui| {
         row30(ui, |ui| {
@@ -6153,15 +6502,19 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             };
             ui.label(RichText::new(title).family(crate::theme::semibold()).size(14.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The other two buttons are about the file as it is now, whatever its name was here.
                 if kit::btn(ui, p, "brackets", crate::i18n::t("Mở trong Code")).clicked() {
-                    actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
+                    actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(now.replace('/', "\\"))));
                 }
                 let other = if kind == ViewKind::History { ViewKind::Blame } else { ViewKind::History };
                 if kit::btn(ui, p, "", if other == ViewKind::Blame { "Blame" } else { crate::i18n::t("Lịch sử file") }).clicked() {
-                    reopen = Some((other, None));
+                    reopen = Some((other, now.clone(), None));
                 }
                 if kind == ViewKind::Blame && rev.is_some() && kit::btn(ui, p, "", crate::i18n::t("Blame bản hiện tại")).clicked() {
-                    reopen = Some((ViewKind::Blame, None));
+                    reopen = Some((ViewKind::Blame, now.clone(), None));
+                }
+                if searching {
+                    ui.spinner();
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let shown = path_tail(ui, &path, ui.available_width() - 4.0, false);
@@ -6173,8 +6526,8 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             });
         });
     });
-    if let Some((k, r)) = reopen {
-        repo.open_view_at(ctx, k, path, r);
+    if let Some((k, f, r)) = reopen {
+        repo.reopen_view(ctx, k, f, r);
         return;
     }
     if close {
@@ -6191,7 +6544,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
             let mut retry = false;
             kit::empty_state(ui, p, "alert", RichText::new(crate::i18n::t("Không đọc được")).family(crate::theme::semibold()).size(15.0), &e, |ui| retry = kit::btn(ui, p, "refresh", crate::i18n::t("Thử lại")).clicked());
             if retry {
-                repo.open_view_at(ctx, kind, path, rev);
+                repo.reopen_view(ctx, kind, path, rev);
             }
         }
         return;
@@ -6214,7 +6567,9 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     scroll_to = Some(k);
                 }
             }
-            egui::Panel::left("git-file-history").resizable(true).default_size(340.0).max_size(list_max(ui)).frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 })).show(ui, |ui| {
+            let side = list_or_diff(ui, p, "history");
+            if side != Some(true) {
+                list_panel(ui, "git-file-history", 340.0, side.is_some()).frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 6 })).show(ui, |ui| {
                 ui.label(RichText::new(crate::i18n::tf(format!("{} — ↑↓ để duyệt, nhấp đúp để mở commit", count_word(commits.len(), "commit")))).size(11.5).color(p.fg3));
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().id_salt("file-history").auto_shrink(false).show(ui, |ui| {
@@ -6263,7 +6618,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                                 ui.close();
                             }
                             if ui.button(crate::i18n::t("Blame tại commit này")).clicked() {
-                                reopen = Some((ViewKind::Blame, Some(sha.to_string())));
+                                reopen = Some((ViewKind::Blame, c["path"].as_str().unwrap_or(&path).to_string(), Some(sha.to_string())));
                                 ui.close();
                             }
                             if ui.button(crate::i18n::t("Sao chép SHA")).clicked() {
@@ -6273,7 +6628,11 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                         });
                     }
                 });
-            });
+                });
+            }
+            if side == Some(false) && pick.is_some() && cur.is_some() && ui.input(|i| i.pointer.any_click()) {
+                show_side(ctx, "history", true);
+            }
             if let Some(k) = pick.filter(|k| Some(*k) != cur) {
                 let c = &commits[k];
                 let sha = c["sha"].as_str().unwrap_or("").to_string();
@@ -6289,7 +6648,8 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     None => repo.show_diff(ctx, DiffSel::Commit { sha, base: None, path: fpath }),
                 }
             }
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
+            if side != Some(false) {
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
                 if let Some(c) = cur.map(|k| &commits[k]) {
                     let sha = c["sha"].as_str().unwrap_or("");
                     // Narrow: the list's own menu has Blame too, the commit's subject needs the room.
@@ -6302,7 +6662,7 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                                 select = Some(sha.to_string());
                             }
                             if wide && kit::btn(ui, p, "", crate::i18n::t("Blame tại đây")).clicked() {
-                                reopen = Some((ViewKind::Blame, Some(sha.to_string())));
+                                reopen = Some((ViewKind::Blame, c["path"].as_str().unwrap_or(&path).to_string(), Some(sha.to_string())));
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let s = c["subject"].as_str().unwrap_or("");
@@ -6317,12 +6677,19 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
                     ui.add_space(4.0);
                 }
                 diff_ui(ui, p, repo);
-            });
+                });
+            }
         }
-        ViewKind::Blame => blame_ui(ui, p, &d, &mut select),
+        ViewKind::Blame => blame_ui(ui, p, &d, &mut select, &mut before),
     }
-    if let Some((k, r)) = reopen {
-        repo.open_view_at(ctx, k, path, r);
+    if let Some((k, f, r)) = reopen {
+        repo.reopen_view(ctx, k, f, r);
+    } else if let Some(sha) = before {
+        // The history follows renames: it knows the parent and the file's name there.
+        let req = backend::post(ctx, "/git/history", json!({ "repo": repo.path, "path": now }));
+        if let Some(v) = repo.view.as_mut() {
+            v.before = Some((sha, req));
+        }
     } else if let Some(sha) = select {
         repo.view = None;
         repo.select(ctx, &sha);
@@ -6333,8 +6700,8 @@ fn view_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context,
 
 /// Blame: a gutter per block of lines from one commit (an age bar — the newer, the stronger the
 /// accent — then the SHA, author and date, the summary under them), the line numbers and the
-/// text. Clicking a block's gutter opens its commit.
-fn blame_ui(ui: &mut egui::Ui, p: &Palette, d: &Value, select: &mut Option<String>) {
+/// text. Clicking a block's gutter opens its commit; its menu blames the file `before` that commit.
+fn blame_ui(ui: &mut egui::Ui, p: &Palette, d: &Value, select: &mut Option<String>, before: &mut Option<String>) {
     let commits: &[Value] = d["commits"].as_array().map_or(&[][..], Vec::as_slice);
     let lines: &[Value] = d["lines"].as_array().map_or(&[][..], Vec::as_slice);
     if lines.is_empty() || commits.is_empty() {
@@ -6418,6 +6785,20 @@ fn blame_ui(ui: &mut egui::Ui, p: &Palette, d: &Value, select: &mut Option<Strin
             if gr.clicked() {
                 *select = c["sha"].as_str().map(str::to_string);
             }
+            gr.context_menu(|ui| {
+                if ui.button(crate::i18n::t("Mở commit trong đồ thị")).clicked() {
+                    *select = c["sha"].as_str().map(str::to_string);
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Blame trước commit này")).on_hover_text(crate::i18n::t("Ai viết dòng này trước lần sửa đó: blame file ở commit cha, theo cả tên cũ của file")).clicked() {
+                    *before = c["sha"].as_str().map(str::to_string);
+                    ui.close();
+                }
+                if ui.button(crate::i18n::t("Sao chép SHA")).clicked() {
+                    ui.ctx().copy_text(c["sha"].as_str().unwrap_or("").to_string());
+                    ui.close();
+                }
+            });
         }
     });
     ui.ctx().memory_mut(|m| match hovered {
@@ -6874,6 +7255,7 @@ fn sev_label(sev: &str) -> &'static str {
 fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Context, actions: &mut Vec<Action>) {
     let names = repo.ref_names();
     let head_name = repo.head_name();
+    let prompt_open = repo.prompt.is_some();
     let mut rerun = false;
     // Run again as it is (not other sides): the viewed ticks stay.
     let mut again = false;
@@ -6884,7 +7266,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         let rv = repo.review.as_mut().unwrap();
         flush(ui, p, egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 8)), true, |ui| {
             let room = bar_right(ui, |ui| {
-                if kit::btn(ui, p, "x", crate::i18n::t("Đóng")).clicked() {
+                if kit::btn(ui, p, "x", crate::i18n::t("Đóng")).on_hover_text("Esc").clicked() || (ctx.memory(|m| m.focused().is_none()) && !prompt_open && !egui::Popup::is_any_open(ctx) && !modal_open(ctx) && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                     close = true;
                 }
                 if let Some(d) = rv.data.as_ref().filter(|d| d["error"].is_null()) {
@@ -6898,7 +7280,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
             let cw = ((room.width() - 260.0) / 2.0).clamp(100.0, 210.0);
             bar_left(ui, room, |ui| {
                 icons::show(ui, "review", 16.0, p.accent);
-                ui.label(RichText::new(if rv.head.is_empty() { "Review" } else { crate::i18n::t("So sánh") }).family(crate::theme::bold()).size(14.0));
+                ui.label(RichText::new("Review").family(crate::theme::bold()).size(14.0));
                 let wt = crate::i18n::tf(format!("Working tree ({head_name} + chưa commit)"));
                 let before = (rv.base.clone(), rv.head.clone());
                 egui::ComboBox::from_id_salt("rv-head").width(cw).truncate().selected_text(if rv.head.is_empty() { wt.clone() } else { rv.head.clone() }).show_ui(ui, |ui| {
@@ -6916,7 +7298,7 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                 if before != (rv.base.clone(), rv.head.clone()) {
                     rerun = true;
                 }
-                if kit::btn(ui, p, "swap", "").on_hover_text(crate::i18n::t("Đổi chiều so sánh")).clicked() && !rv.head.is_empty() {
+                if ui.add_enabled(!rv.head.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "swap", "")).on_hover_text(crate::i18n::t("Đổi chiều so sánh")).on_disabled_hover_text(crate::i18n::t("Working tree chỉ có thể là bên được so sánh, không phải bản gốc")).clicked() {
                     std::mem::swap(&mut rv.base, &mut rv.head);
                     rerun = true;
                 }
@@ -6937,6 +7319,10 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         repo.review = None;
         repo.diff_sel = None;
         repo.diff = None;
+        repo.diff_req = None;
+        if let Some(s) = repo.selected.clone() {
+            repo.select(ctx, &s);
+        }
         return;
     }
     if rerun || again {
@@ -6955,9 +7341,19 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
     let files = d["files"].as_array().cloned().unwrap_or_default();
     let findings = d["findings"].as_array().cloned().unwrap_or_default();
     let commits = d["commits"].as_array().cloned().unwrap_or_default();
-    egui::Panel::left("rv-list").resizable(true).default_size(360.0).max_size(list_max(ui)).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(6, 6))).show(ui, |ui| {
+    // ↑ / ↓ move through the files.
+    if rv.tab == 0 && ctx.memory(|m| m.focused().is_none()) && !prompt_open && !modal_open(ctx) {
+        let delta = ui.input_mut(|i| if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) { 1 } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) { -1 } else { 0 });
+        let cur = rv.sel.as_deref().and_then(|s| files.iter().position(|f| f["path"].as_str() == Some(s)));
+        if let Some(f) = (delta != 0).then(|| step_row(files.len(), cur, delta)).flatten().map(|k| &files[k]) {
+            open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
+        }
+    }
+    let side = list_or_diff(ui, p, "review");
+    if side != Some(true) {
+        list_panel(ui, "rv-list", 360.0, side.is_some()).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(6, 6))).show(ui, |ui| {
         let mut tab = rv.tab;
-        kit::tabs(ui, p, &mut tab, &[(0u8, &format!("File ({})", files.len())), (1u8, &crate::i18n::tf(format!("Vấn đề ({})", findings.len()))), (2u8, &format!("Commit ({})", commits.len()))]);
+        kit::tabs(ui, p, &mut tab, &[(0u8, &crate::i18n::tf(format!("File ({})", files.len()))), (1u8, &crate::i18n::tf(format!("Vấn đề ({})", findings.len()))), (2u8, &crate::i18n::tf(format!("Commit ({})", commits.len())))]);
         rv.tab = tab;
         ui.add_space(4.0);
         egui::ScrollArea::vertical().id_salt("rv-scroll").auto_shrink(false).show(ui, |ui| match rv.tab {
@@ -6965,13 +7361,22 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                 if files.is_empty() {
                     ui.label(RichText::new(crate::i18n::tf(format!("Không có khác biệt giữa {} và {}.", if rv.head.is_empty() { "working tree" } else { &rv.head }, rv.base))).color(p.fg3));
                 }
+                // Rows as close as in the commit details' list.
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for f in &files {
                     let path = f["path"].as_str().unwrap_or("").to_string();
                     let st = f["st"].as_str().unwrap_or("M");
-                    let n_find = findings.iter().filter(|x| x["path"].as_str() == Some(path.as_str())).count();
                     let sel = rv.sel.as_deref() == Some(path.as_str());
                     let viewed = rv.viewed.contains(&path);
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                    if sel && std::mem::take(&mut rv.reveal) {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                    // Rows out of view cost nothing more: a review can hold thousands of files.
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let n_find = findings.iter().filter(|x| x["path"].as_str() == Some(path.as_str())).count();
                     let (h, _) = kit::anim(ui, &resp);
                     if sel {
                         ui.painter().rect_filled(rect, 5.0, p.sel);
@@ -7086,10 +7491,12 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                 }
             }
         });
-    });
+        });
+    }
     // Diff of the selected file
     let sel_path = rv.sel.clone();
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
+    if side != Some(false) {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
         if let Some(path) = &sel_path {
             let idx = files.iter().position(|f| f["path"].as_str() == Some(path.as_str()));
             let wide = ui.available_width() >= 460.0;
@@ -7100,13 +7507,13 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
                         actions.push(Action::OpenInCode(PathBuf::from(&repo.path).join(path.replace('/', "\\"))));
                     }
                     let next = idx.and_then(|i| files.get(i + 1));
-                    if ui.add_enabled(next.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-right", "")).on_hover_text(crate::i18n::t("File sau")).clicked() {
+                    if ui.add_enabled(next.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-right", "")).on_hover_text(crate::i18n::t("File sau (↓)")).clicked() {
                         if let Some(f) = next {
                             open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
                         }
                     }
                     let prev = idx.and_then(|i| i.checked_sub(1)).and_then(|i| files.get(i));
-                    if ui.add_enabled(prev.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-left", "")).on_hover_text(crate::i18n::t("File trước")).clicked() {
+                    if ui.add_enabled(prev.is_some(), |ui: &mut egui::Ui| kit::btn(ui, p, "chevron-left", "")).on_hover_text(crate::i18n::t("File trước (↑)")).clicked() {
                         if let Some(f) = prev {
                             open_file = Some((f["path"].as_str().unwrap_or("").to_string(), f["orig"].as_str().map(str::to_string), None));
                         }
@@ -7138,7 +7545,8 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         } else {
             ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("Không có gì để review.")).color(p.fg3)));
         }
-    });
+        });
+    }
     // The finding's line is scrolled to once its diff is on screen, not while it is loading.
     if repo.diff_req.is_none() && repo.diff.is_some() {
         if let Some(rv) = repo.review.as_mut() {
@@ -7149,12 +7557,16 @@ fn review_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Contex
         let spec: Vec<String> = d["spec"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         if let Some(rv) = repo.review.as_mut() {
             rv.sel = Some(path.clone());
+            rv.reveal = true;
             rv.focus_line = line;
             if line.is_some() {
                 rv.tab = 1;
             }
         }
         repo.show_diff(ctx, DiffSel::Range { spec, path, orig });
+        if ui.input(|i| i.pointer.any_click()) {
+            show_side(ctx, "review", true);
+        }
     }
     if let Some(sha) = jump {
         repo.review = None;
@@ -7227,7 +7639,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                 rerun |= rev_picker(ui, "cmp-a", &mut c.a, &mut c.edit_a, &names, None, cw);
                 ui.label(RichText::new(if c.three_dot { "…" } else { "→" }).color(p.fg2));
                 rerun |= rev_picker(ui, "cmp-b", &mut c.b, &mut c.edit_b, &names, Some(&wt), cw);
-                if kit::btn(ui, p, "swap", "").on_hover_text(crate::i18n::t("Đổi chiều so sánh")).clicked() && !c.b.is_empty() {
+                if ui.add_enabled(!c.b.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "swap", "")).on_hover_text(crate::i18n::t("Đổi chiều so sánh")).on_disabled_hover_text(crate::i18n::t("Working tree chỉ có thể là bên được so sánh, không phải bản gốc")).clicked() {
                     std::mem::swap(&mut c.a, &mut c.b);
                     rerun = true;
                 }
@@ -7255,6 +7667,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
         repo.compare = None;
         repo.diff_sel = None;
         repo.diff = None;
+        repo.diff_req = None;
         if let Some(s) = repo.selected.clone() {
             repo.select(ctx, &s);
         }
@@ -7266,7 +7679,7 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
     }
     let c = repo.compare.as_mut().unwrap();
     if let Some(e) = c.error.clone() {
-        kit::empty_state(ui, p, "merge", RichText::new(crate::i18n::t("Không so sánh được")).family(crate::theme::semibold()).size(15.0), &e, |_| {});
+        kit::empty_state(ui, p, "compare", RichText::new(crate::i18n::t("Không so sánh được")).family(crate::theme::semibold()).size(15.0), &e, |_| {});
         return;
     }
     let Some(files) = c.files.clone() else {
@@ -7283,9 +7696,11 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
         }
     }
     let (a_label, b_label) = (if is_oid(&c.a) { short(&c.a).to_string() } else { c.a.clone() }, if c.b.is_empty() { "working tree".to_string() } else if is_oid(&c.b) { short(&c.b).to_string() } else { c.b.clone() });
-    egui::Panel::left("cmp-list").resizable(true).default_size(360.0).max_size(list_max(ui)).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(6, 6))).show(ui, |ui| {
+    let side = list_or_diff(ui, p, "compare");
+    if side != Some(true) {
+        list_panel(ui, "cmp-list", 360.0, side.is_some()).frame(egui::Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.border)).inner_margin(egui::Margin::symmetric(6, 6))).show(ui, |ui| {
         let mut tab = c.tab;
-        let (fl, cl) = (format!("File ({})", files.len()), format!("Commit ({})", commits.len()));
+        let (fl, cl) = (crate::i18n::tf(format!("File ({})", files.len())), crate::i18n::tf(format!("Commit ({})", commits.len())));
         kit::tabs(ui, p, &mut tab, &[(0u8, fl.as_str()), (1u8, cl.as_str())]);
         c.tab = tab;
         ui.add_space(4.0);
@@ -7294,9 +7709,16 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                 if files.is_empty() {
                     ui.label(RichText::new(crate::i18n::tf(format!("Không có khác biệt giữa {a_label} và {b_label}."))).color(p.fg3));
                 }
+                ui.spacing_mut().item_spacing.y = 1.0;
                 for f in &files {
                     let on = c.sel.as_deref() == Some(f.path.as_str());
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+                    if on && std::mem::take(&mut c.reveal) {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
                     let (h, _) = kit::anim(ui, &resp);
                     if on {
                         ui.painter().rect_filled(rect, 5.0, p.sel);
@@ -7380,9 +7802,11 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
                 }
             }
         });
-    });
+        });
+    }
     let sel_path = c.sel.clone();
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
+    if side != Some(false) {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin { left: 8, right: 8, top: 6, bottom: 4 })).show(ui, |ui| {
         let Some(path) = &sel_path else {
             ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("Chọn một file để xem diff")).color(p.fg3)));
             return;
@@ -7418,13 +7842,20 @@ fn compare_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, ctx: &egui::Conte
         });
         ui.add_space(4.0);
         diff_ui(ui, p, repo);
-    });
+        });
+    }
     if let Some((k, path)) = view {
         repo.open_view(ctx, k, path);
         return;
     }
     if let Some((path, orig)) = open_file {
         repo.compare_file(ctx, path, orig);
+        if let Some(c) = repo.compare.as_mut() {
+            c.reveal = true;
+        }
+        if ui.input(|i| i.pointer.any_click()) {
+            show_side(ctx, "compare", true);
+        }
     }
     if let Some(sha) = jump {
         repo.compare = None;
@@ -7604,6 +8035,51 @@ mod tests {
         assert!(args.contains(&"--grep=fix: \\[login\\]".to_string()));
         assert!(args.contains(&"--extended-regexp".to_string()) && args.contains(&"--regexp-ignore-case".to_string()) && args.contains(&"--all".to_string()));
         assert_eq!(args.last().unwrap(), "--max-count=100");
+    }
+
+    #[test]
+    fn a_stopped_rewrite_never_skips_its_step() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (pick, fold, amend) = (v(&["cherry-pick", "--allow-empty", "abc"]), v(&["cherry-pick", "-n", "abc"]), v(&["commit", "--amend", "-F", "-"]));
+        // (picking, clean, conflicted, moved)
+        assert_eq!(resume_how(&amend, false, false, false, false), Resume::Retry, "a hook refused the amend");
+        assert_eq!(resume_how(&pick, false, true, false, false), Resume::Retry, "the pick never started");
+        assert_eq!(resume_how(&pick, true, false, true, false), Resume::Continue);
+        assert_eq!(resume_how(&pick, true, true, true, false), Resume::Empty);
+        assert_eq!(resume_how(&pick, false, true, true, true), Resume::Next, "continued by hand");
+        assert_eq!(resume_how(&fold, false, false, true, false), Resume::Next);
+        assert_eq!(resume_how(&fold, false, true, false, false), Resume::Retry);
+        assert_eq!(resume_how(&v(&["checkout", "-B", "main"]), false, true, false, false), Resume::Retry);
+        assert!(resume_args(Resume::Retry).is_none() && resume_args(Resume::Next).is_none());
+        let s = |a: &[&str]| -> Step { (String::new(), v(a), None) };
+        let steps = [s(&["checkout", "--detach", "base"]), s(&["cherry-pick", "--allow-empty", "a"]), s(&["cherry-pick", "-n", "b"]), s(&["commit", "--amend"]), s(&["cherry-pick", "--allow-empty", "c"]), s(&["checkout", "-B", "main"])];
+        assert_eq!(rewrite_expect(&steps), Some(("base".to_string(), 2)));
+        assert_eq!(rewrite_expect(&steps[1..]), None);
+    }
+
+    #[test]
+    fn remote_branch_checkout() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(split_remote("origin/feature/x", &v(&["origin"])), Some(("origin", "feature/x")));
+        assert_eq!(split_remote("team/fork/main", &v(&["team", "team/fork"])), Some(("team/fork", "main")));
+        assert_eq!(split_remote("up/main", &v(&["origin"])), Some(("up", "main")));
+        assert_eq!(split_remote("origin2/main", &v(&["origin"])), Some(("origin2", "main")));
+        assert_eq!(split_remote("main", &v(&["origin"])), None);
+        assert_eq!(remote_checkout("origin/main", "main", &v(&["main"])), v(&["checkout", "main", "--"]));
+        assert_eq!(remote_checkout("origin/new", "new", &v(&["main"])), v(&["checkout", "--track", "origin/new"]));
+    }
+
+    #[test]
+    fn blame_before_follows_renames() {
+        let h = json!({ "commits": [
+            { "sha": "c3", "parents": ["c2"], "st": "R", "path": "new.rs", "orig": "old.rs" },
+            { "sha": "c2", "parents": ["c1", "x"], "st": "M", "path": "old.rs", "orig": null },
+            { "sha": "c1", "parents": ["c0"], "st": "A", "path": "old.rs", "orig": null },
+        ] });
+        assert_eq!(blame_before(&h, "c3"), Some(("c2".to_string(), "old.rs".to_string())));
+        assert_eq!(blame_before(&h, "c2"), Some(("c1".to_string(), "old.rs".to_string())));
+        assert_eq!(blame_before(&h, "c1"), None);
+        assert_eq!(blame_before(&h, "zz"), None);
     }
 
     #[test]
@@ -8270,6 +8746,101 @@ mod tests {
 
     /// A plan carried out by real git on a throwaway repository with a throwaway "remote":
     /// reorder, reword, squash and drop, then the branch keeps its upstream.
+    /// Real git: a rewrite stopped by a lock, a file in the way or a conflict goes on with every
+    /// commit in it, the same way `stop_steps` and `resume_rewrite` do.
+    #[test]
+    fn a_stopped_rewrite_goes_on_in_a_temp_repo() {
+        let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |a: &[String], input: Option<&str>| devsuite_server::git::run_git(&root.to_string_lossy(), a, input).unwrap();
+        let git = |a: &[&str]| run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None);
+        if git(&["init", "-q", "-b", "main"]).code != 0 {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // No git on this machine.
+        }
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
+            git(&["config", k, v]);
+        }
+        let write = |file: &str, text: &str| std::fs::write(root.join(file), text).unwrap();
+        for (file, text, msg) in [("base", "0\n", "base"), ("one", "1\n", "one"), ("two", "2\n", "two"), ("base", "3\n", "three"), ("base", "4\n", "four")] {
+            write(file, text);
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", msg]);
+        }
+        let tip = git(&["rev-parse", "HEAD"]).stdout.trim().to_string();
+        let log = git(&["log", PLAN_LOG_FORMAT, "HEAD", "--"]);
+        let (base, commits) = plan_from_log(parse_plan_log(&log.stdout)).unwrap();
+        let order: Vec<String> = commits.iter().map(|c| c.sha.clone()).collect();
+        let items = |acts: [(usize, PlanAct); 4]| -> Vec<PlanItem> { acts.iter().map(|(i, act)| PlanItem { c: commits[*i].clone(), act: *act, msg: commits[*i].msg.clone() }).collect() };
+        // Runs a plan; `before` spoils a step, `after` clears the way once it has stopped.
+        let play = |plan: &[PlanItem], before: &dyn Fn(usize), after: &dyn Fn()| -> (Vec<Resume>, usize, String) {
+            git(&["checkout", "-q", "-f", "-B", "main", &tip]);
+            let steps = plan_steps("main", &base, plan, &order).unwrap();
+            let want = rewrite_expect(&steps).unwrap().1;
+            let (mut k, mut swap, mut how) = (0, None, Vec::new());
+            while k < steps.len() {
+                if how.is_empty() {
+                    before(k);
+                }
+                let args = &steps[k].1;
+                if args.contains(&"-B".to_string()) {
+                    assert_eq!(git(&["rev-list", "--count", &format!("{base}..HEAD")]).stdout.trim(), want.to_string());
+                }
+                let (a, input) = match swap.take() {
+                    Some(a) => (a, None),
+                    None => (args.clone(), steps[k].2.clone()),
+                };
+                if run(&a, input.as_deref()).code == 0 {
+                    k += 1;
+                    continue;
+                }
+                assert!(how.len() < 5, "stopped again and again at {args:?}");
+                let head = git(&["rev-parse", "HEAD"]).stdout;
+                let conflicted = !git(&["ls-files", "-u"]).stdout.trim().is_empty();
+                after();
+                let picking = std::fs::read_to_string(root.join(".git/CHERRY_PICK_HEAD")).is_ok_and(|h| Some(h.trim()) == args.last().map(String::as_str));
+                let clean = git(&["status", "--porcelain", "--untracked-files=no"]).stdout.trim().is_empty();
+                let moved = git(&["rev-parse", "HEAD"]).stdout != head;
+                let r = resume_how(args, picking, clean, conflicted, moved);
+                how.push(r);
+                swap = resume_args(r);
+                if r == Resume::Next {
+                    k += 1;
+                }
+            }
+            (how, want, git(&["log", "--reverse", "--format=%s", "main"]).stdout.replace('\n', " ").trim().to_string())
+        };
+        use PlanAct::{Drop, Fixup, Pick, Squash};
+        // The amend of a squash cannot take the index lock: run again, "two" is not lost.
+        let lock = root.join(".git/index.lock");
+        let r = play(&items([(0, Pick), (1, Squash), (2, Pick), (3, Pick)]), &|k| if k == 3 { std::fs::write(&lock, "").unwrap() }, &|| std::fs::remove_file(&lock).unwrap());
+        assert_eq!(r, (vec![Resume::Retry], 3, "base one three four".to_string()));
+        assert!(root.join("two").exists());
+        assert!(git(&["log", "--format=%B", "-1", "main~2"]).stdout.contains("two"));
+        // An untracked file in the way of a pick: it runs again, "two" is not dropped.
+        let r = play(&items([(0, Pick), (1, Pick), (3, Drop), (2, Pick)]), &|k| if k == 2 { write("two", "mine") }, &|| std::fs::remove_file(root.join("two")).unwrap());
+        assert_eq!(r, (vec![Resume::Retry], 3, "base one two three".to_string()));
+        // Swapped edits of one line: both picks conflict and are resolved.
+        let resolve = |text: &'static str| {
+            let (write, git) = (&write, &git);
+            move || {
+                write("base", text);
+                git(&["add", "base"]);
+            }
+        };
+        let r = play(&items([(0, Pick), (1, Pick), (3, Pick), (2, Drop)]), &|_| {}, &resolve("4\n"));
+        assert_eq!(r, (vec![Resume::Continue], 3, "base one two four".to_string()));
+        // Resolved to what was there already: kept as an empty commit.
+        let r = play(&items([(0, Pick), (1, Pick), (3, Pick), (2, Drop)]), &|_| {}, &resolve("0\n"));
+        assert_eq!(r, (vec![Resume::Empty], 3, "base one two four".to_string()));
+        // A fixup's conflict leaves no CHERRY_PICK_HEAD: once resolved the amend takes it.
+        let r = play(&items([(0, Pick), (3, Fixup), (1, Pick), (2, Drop)]), &|_| {}, &resolve("4\n"));
+        assert_eq!(r, (vec![Resume::Next], 2, "base one two".to_string()));
+        assert_eq!(std::fs::read_to_string(root.join("base")).unwrap(), "4\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn plan_runs_in_a_temp_repo() {
         let root = std::env::temp_dir().join(format!("devsuite-git-test-{}-{}", std::process::id(), line!()));
