@@ -54,6 +54,12 @@ const BASE_CONFIG: &[&str] = &[
     "diff.relative=false",
     "diff.suppressBlankEmpty=false",
     "log.showSignature=false",
+    // With `-U0`, merged hunks would carry context lines and wrong line ranges.
+    "diff.interHunkContext=0",
+    "diff.submodule=short",
+    "column.ui=never",
+    // Output is read as UTF-8, whatever encoding the user's log is set to.
+    "i18n.logOutputEncoding=UTF-8",
     // `ext::<command>` remote URLs run a program; never allow them (also for submodules).
     "protocol.ext.allow=never",
 ];
@@ -515,7 +521,12 @@ fn target_dir_ok(dir: &str) -> Result<(), String> {
 /// Folders git must never create a repository in, whatever the caller asks: Windows, Program
 /// Files, ProgramData and every Startup folder (files there run at sign-in).
 pub fn forbidden_repo_dir(repo: &str) -> bool {
-    let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    // Compared component by component: "C:\\.\Windows." is the Windows folder too.
+    let norm = |s: &str| {
+        let s = s.replace('/', "\\").to_lowercase();
+        let s = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+        s.split('\\').map(|c| c.trim_end_matches(['.', ' '])).filter(|c| !c.is_empty()).collect::<Vec<_>>().join("\\")
+    };
     let r = norm(repo);
     if r.contains("\\start menu\\programs\\startup") {
         return true;
@@ -528,6 +539,13 @@ pub fn forbidden_repo_dir(repo: &str) -> bool {
         .iter()
         .filter_map(|v| std::env::var(v).ok())
         .any(|b| under(&b))
+}
+
+/// Whether `clone` / `init` run in `repo` would create a repository in a forbidden folder:
+/// the folder itself (links and ".." resolved) or a target below it (`init Windows/x` in C:\).
+fn forbidden_target(repo: &str, rest: &[String]) -> bool {
+    let real = std::fs::canonicalize(repo).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| repo.to_string());
+    forbidden_repo_dir(repo) || forbidden_repo_dir(&real) || positionals(rest).iter().any(|d| forbidden_repo_dir(&format!("{real}\\{d}")))
 }
 
 fn check_sub_args(sub: &str, rest: &[String], extra_deny: &[&str]) -> Result<(), String> {
@@ -570,12 +588,14 @@ fn check_sub_args(sub: &str, rest: &[String], extra_deny: &[&str]) -> Result<(),
     }
     match sub {
         "clone" => {
-            if let Some(dir) = positionals(rest).get(1) {
+            // Every word after the first: the value of an abbreviated or clustered option
+            // (`--dep 1 url dir`, `-qb dev url dir`) is counted as a word and shifts the target.
+            for dir in positionals(rest).iter().skip(1) {
                 target_dir_ok(dir)?;
             }
         }
         "init" => {
-            if let Some(dir) = positionals(rest).first() {
+            for dir in positionals(rest) {
                 target_dir_ok(dir)?;
             }
         }
@@ -644,7 +664,7 @@ async fn exec(Json(r): Json<ExecReq>) -> Response {
         return err(StatusCode::BAD_REQUEST, e);
     }
     if let Ok(i) = subcommand_index(&r.args) {
-        if matches!(r.args[i].as_str(), "clone" | "init") && forbidden_repo_dir(&r.repo) {
+        if matches!(r.args[i].as_str(), "clone" | "init") && forbidden_target(&r.repo, &r.args[i + 1..]) {
             return err(StatusCode::BAD_REQUEST, "git: cannot create a repository in a system or Startup folder");
         }
     }
@@ -869,6 +889,10 @@ mod tests {
             &["init", "C:/Windows/x"],
             &["init", "../x"],
             &["init", "--", "/x"],
+            // The value of an abbreviated / clustered option must not hide the target.
+            &["clone", "--dep", "1", "repo", "C:/evil"],
+            &["clone", "-qb", "dev", "repo", "../x"],
+            &["init", "-qb", "main", "../x"],
         ] {
             assert!(!ok(a), "target outside the folder should be refused: {a:?}");
         }
@@ -882,6 +906,11 @@ mod tests {
             assert!(forbidden_repo_dir(&w));
             assert!(forbidden_repo_dir(&format!("{w}\\System32")));
             assert!(!forbidden_repo_dir(&format!("{w}-not")));
+            assert!(forbidden_repo_dir(&format!("\\\\?\\{w}\\.\\x")));
+            assert!(forbidden_repo_dir(&format!("{w}.\\x")));
+            if let Some((root, name)) = w.rsplit_once('\\') {
+                assert!(forbidden_target(&format!("{root}\\"), &v(&[&format!("{name}/x")])));
+            }
         }
         assert!(!forbidden_repo_dir("D:\\src\\project"));
         assert_eq!(positionals(&v(&["-b", "dev", "--depth", "1", "u", "d"])), vec!["u", "d"]);
