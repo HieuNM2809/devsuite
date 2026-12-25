@@ -32,6 +32,54 @@ pub fn tf(s: String) -> String {
     english_of(s)
 }
 
+/// Nouns that follow a count in the English texts.
+const COUNTED: &[&str] = &[
+    "abbreviation", "address", "app", "argument", "array", "backup", "bar", "batch", "bit", "block", "bookmark", "branch", "byte", "capture", "case", "cell", "change", "char", "character", "code", "collection", "colour", "column", "command", "commit", "conflict", "connection", "container", "copy", "core", "database", "day", "difference", "digit", "document", "duplicate", "entry", "error", "event", "field", "file", "folder", "group", "header", "highlight", "hit", "holiday", "host", "hour", "image", "index", "insert", "item", "key", "letter", "level", "line", "link", "lookup", "mark", "match", "message", "minute", "module", "month", "name", "network", "node", "note", "notification", "occurrence", "option", "pair", "paragraph", "parent", "part", "path", "pattern", "place", "point", "port", "process", "processor", "property", "rebuild", "record", "repeat", "request", "result", "round", "row", "rule", "run", "sample", "scan", "schema", "second", "secret", "sentence", "service", "session", "set", "setting", "shard", "snippet", "space", "step", "stop", "string", "subnet", "tab", "table", "task", "test", "theme", "thread", "time", "timer", "tool", "value", "variable", "version", "warning", "week", "word", "year",
+];
+
+/// The singular of a counted noun: "files" -> "file", "entries" -> "entry", "indices" -> "index".
+fn singular_noun(w: &str) -> Option<String> {
+    let one = if w == "indices" {
+        "index".to_string()
+    } else if let Some(x) = w.strip_suffix("ies") {
+        format!("{x}y")
+    } else if let Some(x) = w.strip_suffix("es").filter(|x| ["ch", "sh", "ss", "x"].iter().any(|e| x.ends_with(e))) {
+        x.to_string()
+    } else {
+        w.strip_suffix('s')?.to_string()
+    };
+    COUNTED.contains(&one.to_lowercase().as_str()).then_some(one)
+}
+
+/// The template text `text` that follows `before`: when `before` ends with the count 1, its noun
+/// becomes singular ("1 blank rows are" -> "1 blank row is"). Up to two words may stand between.
+fn singular(before: &str, text: &str) -> String {
+    let one = before.strip_suffix('1').is_some_and(|x| !x.ends_with(|c: char| c.is_alphanumeric() || ".,:/-–#".contains(c)));
+    if !one || !text.starts_with(' ') {
+        return text.to_string();
+    }
+    let mut at = 1;
+    for _ in 0..3 {
+        let len = text[at..].find(|c: char| !(c.is_alphabetic() || c == '-')).unwrap_or(text.len() - at);
+        let w = &text[at..at + len];
+        if w.is_empty() || ["and", "of", "in", "is", "has", "to", "for", "from", "with", "was"].contains(&w) {
+            break;
+        }
+        let end = at + len;
+        if let Some(n) = singular_noun(w) {
+            let tail = &text[end..];
+            let verb = [(" are ", " is "), (" were ", " was "), (" have ", " has ")].iter().find(|v| tail.starts_with(v.0));
+            let tail = verb.map_or(tail.to_string(), |v| format!("{}{}", v.1, &tail[v.0.len()..]));
+            return format!("{}{n}{tail}", &text[..at]);
+        }
+        if !text[end..].starts_with(' ') {
+            break;
+        }
+        at = end + 1;
+    }
+    text.to_string()
+}
+
 /// The English of a text built at run time: its own entry, else the first template that matches.
 fn english_of(s: String) -> String {
     if let Some(e) = dict().get(s.as_str()) {
@@ -49,7 +97,8 @@ fn english_of(s: String) -> String {
             let mut pos = 0usize;
             let mut rest = *en;
             while let Some(i) = rest.find('{') {
-                r.push_str(&rest[..i]);
+                let text = singular(&r, &rest[..i]);
+                r.push_str(&text);
                 let Some(j) = rest[i..].find('}') else { break };
                 let name = &rest[i + 1..i + j];
                 let name = name.split(':').next().unwrap_or("");
@@ -65,7 +114,7 @@ fn english_of(s: String) -> String {
                 }
                 rest = &rest[i + j + 1..];
             }
-            r.push_str(rest);
+            r.push_str(&singular(&r, rest));
             out = r;
             break;
         }
@@ -8770,6 +8819,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chú thích cuối trang", "Footnote"),
             ("Khối ghi chú", "Callout"),
             ("Dán ảnh chụp màn hình: lưu vào thư mục images cạnh tệp rồi chèn", "Paste a screenshot: saved in the images folder next to the file, then inserted"),
+            ("Cập nhật", "Update"),
         ])
     })
 }
@@ -9011,6 +9061,24 @@ mod tests {
         }
         assert!(seen.len() == dict().len(), "read {} keys from the source, the table has {}", seen.len(), dict().len());
         assert!(twice.is_empty(), "keys more than once in the i18n table:\n{}", twice.join("\n"));
+    }
+
+    #[test]
+    fn a_count_of_one_is_singular() {
+        assert_eq!(singular("Deleted 1", " blank rows (Ctrl+Z to undo)"), " blank row (Ctrl+Z to undo)");
+        assert_eq!(singular("1", " CIDR blocks are needed"), " CIDR block is needed");
+        assert_eq!(singular("1", " entries"), " entry");
+        assert_eq!(singular("1", " matches · "), " match · ");
+        assert_eq!(singular("1", " indices"), " index");
+        assert_eq!(singular("1", " processes"), " process");
+        assert_eq!(singular("1", " more columns"), " more column");
+        // Not a count of one, not a noun, or a name that happens to be "1".
+        assert_eq!(singular("11", " files"), " files");
+        assert_eq!(singular("0.1", " seconds"), " seconds");
+        assert_eq!(singular("2", " files"), " files");
+        assert_eq!(singular("1", " and all its documents"), " and all its documents");
+        assert_eq!(singular("1", " already exists"), " already exists");
+        assert_eq!(singular("1", ""), "");
     }
 
     #[test]
