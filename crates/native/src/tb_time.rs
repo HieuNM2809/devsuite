@@ -244,6 +244,10 @@ fn copy(ctx: &egui::Context, text: &str) {
     kit::toast(ctx, kit::Kind::Ok, t("Đã chép vào bộ nhớ tạm"));
 }
 
+/// Room for a copy button at the end of a row, with the gap before it: the buttons of every row
+/// then end exactly at the card's edge, under the button of its title.
+const COPY_W: f32 = 24.0 + 6.0;
+
 fn copy_btn(ui: &mut egui::Ui, p: &Palette, text: &str) {
     if kit::icon_btn(ui, p, "copy", t("Chép")).clicked() {
         copy(ui.ctx(), text);
@@ -360,10 +364,10 @@ fn hours_row(ui: &mut egui::Ui, p: &Palette, lead: &str, color: Color32, text: &
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, p.fg).size().x);
     let gap = ui.spacing().item_spacing.x;
-    let fits = tw + 1.0 <= ui.available_width() - LEAD_W - gap - 32.0;
+    let fits = tw + 1.0 <= ui.available_width() - LEAD_W - gap - COPY_W;
     row(ui, p, 28.0, |ui| {
         cell(ui, LEAD_W, RichText::new(lead).family(crate::theme::semibold()).color(color));
-        let w = (ui.available_width() - 32.0).max(40.0);
+        let w = (ui.available_width() - COPY_W).max(40.0);
         cell(ui, w, RichText::new(if fits { text } else { "" }).monospace().color(p.fg));
         copy_btn(ui, p, &format!("{day}: {text}"));
     });
@@ -392,7 +396,7 @@ fn kv(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
         if !narrow {
             cell(ui, 196.0, RichText::new(label).color(p.fg2));
         }
-        let w = (ui.available_width() - 32.0).max(40.0);
+        let w = (ui.available_width() - COPY_W).max(40.0);
         cell(ui, w, RichText::new(value).monospace().color(p.fg));
         copy_btn(ui, p, value);
     });
@@ -408,10 +412,17 @@ fn clock_tick(ctx: &egui::Context, after: std::time::Duration) {
 
 /// A status line: a coloured icon and a text.
 fn status(ui: &mut egui::Ui, icon: &str, color: Color32, text: &str) {
-    ui.horizontal_wrapped(|ui| {
-        crate::icons::show(ui, icon, 14.0, color);
-        ui.label(RichText::new(text).size(12.5).color(color));
+    // Wrapped lines start under the text, not under the icon.
+    ui.add_space(6.0);
+    let old = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 0.0);
+    ui.horizontal_top(|ui| {
+        let line = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(12.5)));
+        let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, line), egui::Sense::hover());
+        crate::icons::paint(ui, egui::Rect::from_center_size(r.center(), Vec2::splat(14.0)), icon, 14.0, color);
+        ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap());
     });
+    ui.spacing_mut().interact_size.y = old;
+    ui.add_space(6.0);
 }
 
 /// A scrolling list of generated values, each with its own copy button.
@@ -426,7 +437,7 @@ fn out_list(ui: &mut egui::Ui, p: &Palette, id: &str, items: &[String], max_h: f
                     if items.len() > 1 {
                         cell(ui, 10.0 + digits * 8.0, RichText::new(format!("{}", i + 1)).size(11.5).color(p.fg3));
                     }
-                    let w = (ui.available_width() - 32.0).max(40.0);
+                    let w = (ui.available_width() - COPY_W).max(40.0);
                     cell(ui, w, RichText::new(&items[i]).monospace().size(13.5).color(p.fg));
                     copy_btn(ui, p, &items[i]);
                 });
@@ -522,6 +533,20 @@ fn city_picker(ui: &mut egui::Ui, p: &Palette, id: &str, filter: &mut String, ta
 /// A whole-number field that is 30 px tall.
 fn number<N: egui::emath::Numeric>(ui: &mut egui::Ui, v: &mut N, range: std::ops::RangeInclusive<N>, width: f32) -> egui::Response {
     ui.add_sized([width, 30.0], egui::DragValue::new(v).range(range).speed(0.3))
+}
+
+/// The label of a further field in a wrapping row. It goes to the next line together with its field
+/// (`field_w` wide) and is as tall as it: alone at the start of a line it sat above its middle.
+fn field_label(ui: &mut egui::Ui, p: &Palette, text: &str, field_w: f32) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), p.fg2).size().x);
+    if ui.available_size_before_wrap().x < 8.0 + w + ui.spacing().item_spacing.x + field_w {
+        ui.end_row();
+    } else {
+        ui.add_space(8.0);
+    }
+    let (r, _) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::hover());
+    ui.painter().text(r.left_center(), egui::Align2::LEFT_CENTER, text, font, p.fg2);
 }
 
 fn labeled(ui: &mut egui::Ui, p: &Palette, text: &str) {
@@ -669,6 +694,9 @@ impl State {
     /// The converter's field and, under it, the moment in every notation.
     fn convert_ui(&mut self, ui: &mut egui::Ui, p: &Palette, en: bool, now: DateTime<Utc>) {
         let zone = self.s.zone;
+        // A pasted column of timestamps: the one-line field joins its lines with spaces.
+        let text = self.input.clone();
+        let list = instant_list(&text, now, zone);
         card(ui, p, |ui| {
             head(ui, p, t("Chuyển đổi"), |_| {});
             if input_row(ui, p, &mut self.input, t("Số Unix, ISO 8601, RFC 2822 hoặc 2024-05-01 10:00")) {
@@ -688,6 +716,15 @@ impl State {
                         }
                     }
                 });
+                return;
+            }
+            if !list.is_empty() {
+                // The units are detected per line; one picked for an earlier number must not stay hidden.
+                self.unit = None;
+                status(ui, "ok", kit::ok_text(p), &tf(format!("Đã nhận dạng: {} thời điểm", list.len())));
+                if list.len() == LIST_MAX {
+                    ui.label(RichText::new(tf(format!("Chỉ đọc {LIST_MAX} thời điểm đầu tiên"))).size(12.0).color(p.fg3));
+                }
                 return;
             }
             match parse_instant_as(&self.input, now, zone, self.unit) {
@@ -729,6 +766,10 @@ impl State {
             }
         });
 
+        if !list.is_empty() {
+            self.list_card(ui, p, en, &list);
+            return;
+        }
         let Ok((dt, _)) = parse_instant_as(&self.input, now, zone, self.unit) else { return };
         card(ui, p, |ui| {
             head(ui, p, t("Kết quả"), |ui| {
@@ -738,6 +779,42 @@ impl State {
                 }
             });
             kv_rows(ui, p, &stamp_rows(dt, now, zone, en));
+        });
+    }
+
+    /// Several pasted timestamps: each one, its time in the chosen zone and the time since the one
+    /// before it (what a log's column of Unix times is pasted for).
+    fn list_card(&self, ui: &mut egui::Ui, p: &Palette, en: bool, list: &[(&str, DateTime<Utc>)]) {
+        let zone = self.s.zone;
+        card(ui, p, |ui| {
+            head(ui, p, t("Kết quả"), |ui| {
+                if kit::btn(ui, p, "copy", t("Chép tất cả")).clicked() {
+                    // Tab-separated, so it pastes into a spreadsheet as two columns.
+                    let all = list.iter().map(|(src, d)| format!("{src}\t{}", in_zone(*d, zone).to_rfc3339_opts(SecondsFormat::AutoSi, false))).collect::<Vec<_>>().join("\n");
+                    copy(ui.ctx(), &all);
+                }
+            });
+            ui.label(RichText::new(tf(format!("Theo {}", zone_label(zone)))).size(11.5).color(p.fg3));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("tb-time-list").max_height(420.0).auto_shrink([false, true]).show_rows(ui, 26.0, list.len(), |ui, range| {
+                for i in range {
+                    let (src, d) = list[i];
+                    let z = in_zone(d, zone);
+                    row(ui, p, 26.0, |ui| {
+                        let w = ui.available_width() - 40.0;
+                        let narrow = w < 560.0;
+                        cell(ui, if narrow { w * 0.38 } else { (w * 0.3).min(300.0) }, RichText::new(src).monospace().color(p.fg2));
+                        let rest = ui.available_width() - COPY_W;
+                        cell(ui, if narrow { rest } else { (rest - 150.0).min(340.0) }.max(40.0), RichText::new(human(&z, en)).monospace().color(p.fg));
+                        if !narrow {
+                            let gap = if i > 0 { signed_span((d - list[i - 1].1).num_milliseconds()) } else { String::new() };
+                            let rest = (ui.available_width() - COPY_W).max(40.0);
+                            cell(ui, rest, RichText::new(gap).monospace().size(12.0).color(p.fg3));
+                        }
+                        copy_btn(ui, p, &z.to_rfc3339_opts(SecondsFormat::AutoSi, false));
+                    });
+                }
+            });
         });
     }
 
@@ -788,12 +865,15 @@ impl State {
                 row(ui, p, 28.0, |ui| {
                     let w = ui.available_width();
                     let gap = ui.spacing().item_spacing.x;
-                    let name_w = if narrow { (w - CLOCK_W - 2.0 * 24.0 - 4.0 * gap).max(60.0) } else { (w * 0.28).clamp(110.0, 240.0) };
+                    let name_w = if narrow { (w - CLOCK_W - 2.0 * 24.0 - 3.0 * gap).max(60.0) } else { (w * 0.28).clamp(110.0, 240.0) };
                     cell(ui, name_w, RichText::new(if en { c.en } else { c.vi }).color(p.fg));
                     cell(ui, CLOCK_W, RichText::new(local.format("%H:%M:%S").to_string()).monospace().size(16.0).color(p.fg));
-                    let rest = (ui.available_width() - 72.0).max(60.0);
+                    // The buttons at the end: close, and "up" when there are several cities.
+                    let btns = 24.0 + if n > 1 { 24.0 + gap } else { 0.0 };
+                    let rest = (ui.available_width() - btns - gap).max(60.0);
                     let wide = rest > 260.0;
-                    let date_w = if wide { rest - 130.0 } else { rest };
+                    // Not across a wide card: the offset stands near its date.
+                    let date_w = if wide { (rest - 126.0 - gap).min(280.0) } else { rest };
                     if !narrow {
                         // No room for the offset column: the offset follows the date.
                         let off_text = if wide { String::new() } else { format!(" · {}", offset_label(off)) };
@@ -809,6 +889,7 @@ impl State {
                             }
                         });
                     }
+                    ui.add_space((ui.available_width() - btns).max(0.0));
                     if i > 0 {
                         if kit::icon_btn(ui, p, "chevron-up", t("Đưa lên")).clicked() {
                             up = Some(i);
@@ -936,7 +1017,7 @@ impl State {
                             let days = if self.add_sub { -days } else { days };
                             let wall = in_zone(b, zone).naive_local();
                             if let Some(d) = add_working_days(wall.date(), days, vn).and_then(|d| from_naive(d.and_time(wall.time()), zone)) {
-                                let label = if vn { tf(format!("{} ngày làm việc (trừ lễ Việt Nam)", days.abs())) } else { tf(format!("{} ngày làm việc (thứ Hai–Sáu)", days.abs())) };
+                                let label = if vn { tf(format!("{} ngày làm việc (trừ lễ)", days.abs())) } else { tf(format!("{} ngày làm việc (thứ Hai–Sáu)", days.abs())) };
                                 rows.push((label, human(&in_zone(d, zone), en)));
                             }
                         }
@@ -952,7 +1033,13 @@ impl State {
             }
             DiffMode::Format => self.format_ui(ui, p, en),
         }
-        if [&self.diff_a, &self.diff_b, &self.add_base].iter().any(|s| s.trim().eq_ignore_ascii_case("now")) {
+        // Only the fields on screen: the hidden "now" of the other mode woke the page every second.
+        let shown: &[&String] = match self.diff_mode {
+            DiffMode::Between => &[&self.diff_a, &self.diff_b],
+            DiffMode::Add => &[&self.add_base],
+            DiffMode::Format => &[],
+        };
+        if shown.iter().any(|s| s.trim().eq_ignore_ascii_case("now")) {
             clock_tick(ui.ctx(), std::time::Duration::from_secs(1));
         }
     }
@@ -1062,8 +1149,7 @@ impl State {
                 if ui.add_enabled(self.meet_day != 0, |ui: &mut egui::Ui| kit::btn(ui, p, "calendar", t("Hôm nay"))).clicked() {
                     self.meet_day = 0;
                 }
-                ui.add_space(10.0);
-                labeled(ui, p, t("Giờ làm việc"));
+                field_label(ui, p, t("Giờ làm việc"), 48.0 + 6.0 + 10.0 + 6.0 + 48.0);
                 number(ui, &mut self.s.work_from, 0..=23, 48.0);
                 labeled(ui, p, "–");
                 number(ui, &mut self.s.work_to, 1..=24, 48.0);
@@ -1083,11 +1169,15 @@ impl State {
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                for (fill, text) in [(kit::GREEN, t("Giờ chung")), (kit::mix(p.bg3, kit::GREEN, 0.45), t("Giờ làm việc")), (p.bg3, t("Ngoài giờ")), (kit::RED, t("Bây giờ"))] {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 3.0, fill);
-                    ui.label(RichText::new(text).size(11.5).color(p.fg3));
-                    ui.add_space(6.0);
+                // Each swatch and its name are one piece, and the gap is between them only: a space
+                // after the last one made the card wider than a narrow pane.
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let font = egui::FontId::proportional(11.5);
+                for (fill, text) in [(kit::GREEN, t("Giờ chung")), (kit::mix(p.bg3, kit::GREEN, 0.45), t("Giờ làm việc")), (off_hours(p), t("Ngoài giờ")), (kit::RED, t("Bây giờ"))] {
+                    let w = ui.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font.clone(), p.fg3).size().x);
+                    let (r, _) = ui.allocate_exact_size(egui::vec2(12.0 + 6.0 + w, 18.0), egui::Sense::hover());
+                    ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(r.left() + 6.0, r.center().y), Vec2::splat(12.0)), 3.0, fill);
+                    ui.painter().text(egui::pos2(r.left() + 18.0, r.center().y), egui::Align2::LEFT_CENTER, text, font.clone(), p.fg3);
                 }
             });
         });
@@ -1166,7 +1256,7 @@ impl State {
             Ok(c) => c,
             Err(e) => {
                 card(ui, p, |ui| status(ui, "alert", kit::bad_text(p), &e.text(en)));
-                cron_help(ui, p);
+                cron_help(ui, p, true);
                 return;
             }
         };
@@ -1176,7 +1266,7 @@ impl State {
             ui.add_space(4.0);
             let words = c.describe(en);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 32.0).max(40.0);
+                let w = (ui.available_width() - COPY_W).max(40.0);
                 ui.allocate_ui_with_layout(egui::vec2(w, 26.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.set_min_width(w);
                     ui.add(egui::Label::new(RichText::new(&words).size(16.0).family(crate::theme::semibold()).color(p.fg)).wrap());
@@ -1213,11 +1303,11 @@ impl State {
                     let narrow = ui.available_width() < 420.0;
                     let rel = relative_fine((r.with_timezone(&Utc) - now).num_seconds(), en);
                     // The relative time stands right after the date, not across a wide card from it.
-                    let w = if narrow { ui.available_width() - 32.0 } else { (ui.available_width() - 32.0 - 160.0).min(320.0) }.max(40.0);
+                    let w = if narrow { ui.available_width() - COPY_W } else { (ui.available_width() - COPY_W - 160.0).min(320.0) }.max(40.0);
                     let text = if mixed { format!("{} ({})", human(r, en), offset_label(r.offset().local_minus_utc() / 60)) } else { human(r, en) };
                     cell(ui, w, RichText::new(text).monospace().color(p.fg));
                     if !narrow {
-                        let rest = (ui.available_width() - 32.0).max(40.0);
+                        let rest = (ui.available_width() - COPY_W).max(40.0);
                         cell(ui, rest, RichText::new(rel).size(12.0).color(p.fg3));
                     }
                     copy_btn(ui, p, &lines[i]);
@@ -1243,7 +1333,7 @@ impl State {
             }
         });
         self.s.cron_n = new_count;
-        cron_help(ui, p);
+        cron_help(ui, p, false);
         // The relative times and the first run move with the clock: every second while one of
         // them counts seconds, else at the next whole minute.
         let first = runs.first().map(|r| r.with_timezone(&Utc));
@@ -1271,8 +1361,7 @@ impl State {
         card(ui, p, |ui| {
             ui.horizontal_wrapped(|ui| {
                 kit::seg(ui, p, &mut self.s.uuid_v7, &[(false, t("v4 · ngẫu nhiên")), (true, t("v7 · theo thời gian"))]);
-                ui.add_space(8.0);
-                labeled(ui, p, t("Số lượng"));
+                field_label(ui, p, t("Số lượng"), 64.0);
                 number(ui, &mut self.s.uuid_n, 1..=1000, 64.0);
             });
             ui.add_space(4.0);
@@ -1322,8 +1411,7 @@ impl State {
                 ui.add(egui::Slider::new(&mut self.s.pw.len, 4..=128).show_value(false).trailing_fill(true));
                 ui.set_style(old);
                 number(ui, &mut self.s.pw.len, 4..=128, 56.0);
-                ui.add_space(8.0);
-                labeled(ui, p, t("Số lượng"));
+                field_label(ui, p, t("Số lượng"), 56.0);
                 number(ui, &mut self.s.pw_n, 1..=50, 56.0);
             });
             ui.add_space(4.0);
@@ -1389,8 +1477,7 @@ impl State {
                         ui.checkbox(&mut self.s.rand_upper, t("Chữ hoa"));
                     }
                 }
-                ui.add_space(8.0);
-                labeled(ui, p, t("Số lượng"));
+                field_label(ui, p, t("Số lượng"), 64.0);
                 number(ui, &mut self.s.rand_n, 1..=1000, 64.0);
             });
             if self.s.rand_kind == RandKind::Custom {
@@ -1442,10 +1529,11 @@ impl State {
     }
 }
 
-/// The syntax help of the cron page; also under an error, when it is needed most.
-fn cron_help(ui: &mut egui::Ui, p: &Palette) {
+/// The syntax help of the cron page: closed under a good expression, open under an error, when it
+/// is needed most (each remembers its own state).
+fn cron_help(ui: &mut egui::Ui, p: &Palette, error: bool) {
     card(ui, p, |ui| {
-        let (open, _) = kit::section(ui, p, "tb-time-cron-help", t("Cú pháp"), 0, false, None);
+        let (open, _) = kit::section(ui, p, if error { "tb-time-cron-help-error" } else { "tb-time-cron-help" }, t("Cú pháp"), 8, error, None);
         if open {
             let rows: [(&str, &str); 8] = [
                 ("*", t("mọi giá trị")),
@@ -1572,6 +1660,23 @@ fn runs_in(c: &Cron, now: DateTime<Utc>, zone: Zone, n: usize) -> Vec<DateTime<F
     }
 }
 
+/// The label of a moment's time in `zone`, with the offset of that moment: the zone list's own
+/// label has today's, wrong for a summer date in winter, and was too long for the column.
+fn zone_time_label(z: &DateTime<FixedOffset>, zone: Zone, en: bool) -> String {
+    let off = offset_label(z.offset().local_minus_utc() / 60);
+    match zone {
+        Zone::Local => tf(format!("Giờ máy ({off})")),
+        Zone::Utc => t("Giờ UTC").to_string(),
+        Zone::Fixed(_) => tf(format!("Giờ theo {off}")),
+        Zone::City(id) => tf(format!("Giờ theo {}", city_by_id(id).map_or("UTC", |c| short_name(c, en)))),
+    }
+}
+
+/// ISO 8601 with the offset of the moment itself; None in UTC, which has its own row.
+fn iso_local_row(z: &DateTime<FixedOffset>, zone: Zone) -> Option<(String, String)> {
+    (zone != Zone::Utc).then(|| (format!("ISO 8601 ({})", offset_label(z.offset().local_minus_utc() / 60)), z.to_rfc3339_opts(SecondsFormat::AutoSi, false)))
+}
+
 /// The converter's rows (label, value).
 fn stamp_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> Vec<(String, String)> {
     let z = in_zone(dt, zone);
@@ -1581,12 +1686,14 @@ fn stamp_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> Ve
         (t("Unix (micro giây)").to_string(), dt.timestamp_micros().to_string()),
         (t("Unix (nano giây)").to_string(), to_nanos(dt).to_string()),
         ("ISO 8601 (UTC)".to_string(), dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
-        (format!("ISO 8601 ({})", zone_label(zone)), z.to_rfc3339_opts(SecondsFormat::AutoSi, false)),
         ("RFC 2822".to_string(), rfc2822(&z).unwrap_or_else(|| t("— (chỉ cho năm 0–9999)").to_string())),
         ("HTTP (RFC 7231)".to_string(), http_date(dt).unwrap_or_else(|| t("— (chỉ cho năm 0–9999)").to_string())),
         ("Discord".to_string(), format!("<t:{}:F>", dt.timestamp())),
-        (tf(format!("Giờ theo {}", zone_label(zone))), human(&z, en)),
+        (zone_time_label(&z, zone, en), human(&z, en)),
     ];
+    if let Some(iso) = iso_local_row(&z, zone) {
+        rows.insert(5, iso);
+    }
     if zone != Zone::Utc {
         rows.push((t("Giờ UTC").to_string(), human(&dt.fixed_offset(), en)));
     }
@@ -1620,14 +1727,17 @@ pub fn clock_lines(ids: &[String], when: DateTime<Utc>, en: bool) -> Vec<String>
 /// The rows for a moment that was worked out (an addition).
 fn result_rows(dt: DateTime<Utc>, now: DateTime<Utc>, zone: Zone, en: bool) -> Vec<(String, String)> {
     let z = in_zone(dt, zone);
-    vec![
-        (tf(format!("Giờ theo {}", zone_label(zone))), human(&z, en)),
-        (format!("ISO 8601 ({})", zone_label(zone)), z.to_rfc3339_opts(SecondsFormat::AutoSi, false)),
+    let mut rows = vec![
+        (zone_time_label(&z, zone, en), human(&z, en)),
         ("ISO 8601 (UTC)".to_string(), dt.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
         (t("Unix (giây)").to_string(), dt.timestamp().to_string()),
         (t("Unix (mili giây)").to_string(), dt.timestamp_millis().to_string()),
         (t("Tương đối").to_string(), relative_fine((dt - now).num_seconds(), en)),
-    ]
+    ];
+    if let Some(iso) = iso_local_row(&z, zone) {
+        rows.insert(1, iso);
+    }
+    rows
 }
 
 /// The Vietnamese public holidays between two dates (all of the later date's year when the span
@@ -1683,7 +1793,7 @@ fn diff_rows(a: DateTime<Utc>, b: DateTime<Utc>, zone: Zone, en: bool, vn: bool,
     ];
     if vn {
         if let Some((n, skipped)) = vn_business_days(from, to) {
-            rows.push((t("Ngày làm việc (trừ lễ Việt Nam)").to_string(), tf(format!("{n} (bỏ {skipped} ngày lễ rơi vào thứ Hai–Sáu)"))));
+            rows.push((t("Ngày làm việc (trừ lễ)").to_string(), tf(format!("{n} (bỏ {skipped} ngày lễ rơi vào thứ Hai–Sáu)"))));
         }
     }
     rows
@@ -1705,6 +1815,17 @@ fn span_rows(ms: i64, en: bool) -> Vec<(String, String)> {
     ]
 }
 
+/// The planner's cells outside working hours: p.bg3 alone was hard to tell from the card.
+fn off_hours(p: &Palette) -> Color32 {
+    kit::mix(p.bg3, p.fg3, if p.dark { 0.16 } else { 0.08 })
+}
+
+/// The first of a city's names: "Hà Nội" of "Hà Nội / TP.HCM", where there is no room for both.
+fn short_name(c: &City, en: bool) -> &'static str {
+    let name = if en { c.en } else { c.vi };
+    name.split(" / ").next().unwrap_or(name)
+}
+
 /// The meeting planner's 24-hour strip: one row per city, one column per hour of the first city's
 /// day; shared hours in green, the hovered column with every city's time in a tooltip. A click on
 /// a column gives that hour in every city as text (to copy).
@@ -1721,7 +1842,8 @@ fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots:
     let small = egui::FontId::monospace(10.5);
     for (r, c) in cities.iter().enumerate() {
         let y = rect.top() + r as f32 * (row_h + gap);
-        let name = kit::elide(ui, if en { c.en } else { c.vi }, name_w - 8.0, 12.5);
+        let full = if en { c.en } else { c.vi };
+        let name = if kit::elide(ui, full, name_w - 8.0, 12.5) == full { full.to_string() } else { kit::elide(ui, short_name(c, en), name_w - 8.0, 12.5).to_string() };
         painter.text(egui::pos2(rect.left(), y + row_h / 2.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(12.5), p.fg);
         for (h, s) in slots.iter().enumerate() {
             let cell = &s.cells[r];
@@ -1731,11 +1853,11 @@ fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots:
             } else if cell.work {
                 kit::mix(p.bg3, kit::GREEN, 0.45)
             } else {
-                p.bg3
+                off_hours(p)
             };
             painter.rect_filled(cr, 3.0, fill);
             if cw >= 17.0 {
-                let fg = if s.all { Color32::WHITE } else if cell.work { p.fg } else { p.fg3 };
+                let fg = if s.all { Color32::from_rgb(12, 40, 18) } else if cell.work { p.fg } else { p.fg3 };
                 let txt = if cell.local.minute() == 0 || cw < 34.0 { cell.local.hour().to_string() } else { cell.local.format("%H:%M").to_string() };
                 painter.text(cr.center(), egui::Align2::CENTER_CENTER, txt, small.clone(), fg);
             }
@@ -1750,7 +1872,7 @@ fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots:
     painter.text(egui::pos2(rect.left(), y + row_h / 2.0), egui::Align2::LEFT_CENTER, t("Giờ chung"), egui::FontId::new(12.5, crate::theme::semibold()), p.fg2);
     for (h, s) in slots.iter().enumerate() {
         let cr = egui::Rect::from_min_size(egui::pos2(col_x(h) + 1.0, y + row_h / 2.0 - 4.0), Vec2::new(cw - 2.0, 8.0));
-        painter.rect_filled(cr, 4.0, if s.all { kit::GREEN } else { p.bg3 });
+        painter.rect_filled(cr, 4.0, if s.all { kit::GREEN } else { off_hours(p) });
     }
     if let Some(h) = hovered {
         let col = egui::Rect::from_min_max(egui::pos2(col_x(h), rect.top() - 1.0), egui::pos2(col_x(h + 1), rect.bottom() - gap + 1.0));
@@ -1764,7 +1886,14 @@ fn meet_strip(ui: &mut egui::Ui, p: &Palette, en: bool, cities: &[&City], slots:
             painter.vline(x, egui::Rangef::new(rect.top() - 2.0, rect.bottom() - gap), Stroke::new(2.0, kit::RED));
         }
     }
-    let h = hovered?;
+    let Some(h) = hovered else {
+        // Over the names: the full one, which may be shortened.
+        let row = resp.hover_pos().map(|pos| ((pos.y - rect.top()) / (row_h + gap)).max(0.0) as usize);
+        if let Some(c) = row.and_then(|r| cities.get(r)) {
+            resp.on_hover_text(if en { c.en } else { c.vi });
+        }
+        return None;
+    };
     let s = slots.get(h)?;
     let lines: Vec<String> = cities
         .iter()
@@ -2150,7 +2279,7 @@ pub fn unit_readings(s: &str) -> Vec<(Unit, Option<DateTime<Utc>>)> {
 
 const NAIVE_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S%.f", "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M:%S%.f", "%d/%m/%Y %H:%M"];
 const DATE_FORMATS: [&str; 4] = ["%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%Y%m%d"];
-const OFFSET_FORMATS: [&str; 8] = ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M%:z", "%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f %:z", "%Y-%m-%dT%H:%M%:z", "%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f %z", "%d/%b/%Y:%H:%M:%S %z"];
+const OFFSET_FORMATS: [&str; 10] = ["%Y-%m-%dT%H:%M:%S%.f%:z", "%Y-%m-%d %H:%M%:z", "%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%.f %:z", "%Y-%m-%dT%H:%M%:z", "%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%d %H:%M:%S%.f %z", "%d/%b/%Y:%H:%M:%S %z", "%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M:%S%.f%#z"];
 
 /// The text without the quotes or brackets around it, as pasted from JSON, code or a log:
 /// `"2024-05-01T10:00:00Z",`, `'…'`, `[01/May/2024:10:00:00 +0700]`.
@@ -2212,7 +2341,7 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
         return Ok((d.with_timezone(&Utc), Source::Iso));
     }
-    // "…Z" without seconds, "…+0700", "… +07:00", "… UTC" / "… GMT".
+    // "…Z" without seconds, "…+0700", "… +07:00", "… UTC" / "… GMT", PostgreSQL's "…+00".
     let zfix = if s.ends_with('Z') || s.ends_with('z') {
         format!("{}+00:00", &s[..s.len() - 1])
     } else if let Some(b) = s.strip_suffix(" UTC").or_else(|| s.strip_suffix(" GMT")) {
@@ -2272,6 +2401,40 @@ fn parse_instant_any(input: &str, now: DateTime<Utc>, zone: Zone, unit: Option<U
         }
     }
     Err("format")
+}
+
+/// The most timestamps read from one pasted list.
+const LIST_MAX: usize = 1000;
+
+/// Several timestamps in one input, separated by spaces, commas or semicolons: Unix numbers, ISO
+/// 8601 with a "T" and ids, which hold no space themselves. Empty unless there are two or more
+/// (at most [`LIST_MAX`] are read) and every one is readable.
+pub fn instant_list(s: &str, now: DateTime<Utc>, zone: Zone) -> Vec<(&str, DateTime<Utc>)> {
+    // Cheap and sure first: one timestamp with spaces in it is not a list.
+    if !s.trim().contains([' ', '\t', '\n', ',', ';']) || parse_instant(s, now, zone).is_ok() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']')).map(unquote).filter(|x| !x.is_empty()).take(LIST_MAX) {
+        // An id (24 characters or more) may hold few digits; else a short number is a piece of a date ("1 May 2024"), not a moment.
+        let digits = tok.bytes().filter(u8::is_ascii_digit).count();
+        let whole = tok.len() >= 24 || digits >= 8 && (is_bare_number(tok) || tok.contains('T'));
+        match parse_instant(tok, now, zone) {
+            Ok((d, _)) if whole => out.push((tok, d)),
+            _ => return Vec::new(),
+        }
+    }
+    if out.len() < 2 { Vec::new() } else { out }
+}
+
+/// "+5m 3s", "−2h", "0s": the time since the line before.
+fn signed_span(ms: i64) -> String {
+    let s = compact_span(ms);
+    if ms > 0 {
+        format!("+{s}")
+    } else {
+        s.replacen('-', "−", 1)
+    }
 }
 
 /// The creation time inside an id: UUID v1 / v6 / v7 (with or without dashes, braces or
@@ -2459,7 +2622,9 @@ pub fn calendar_words(a: NaiveDateTime, b: NaiveDateTime, en: bool) -> String {
             out.push(if en { plural(n, one, many) } else { format!("{n} {vi}") });
         }
     }
-    out.push(format!("{:02}:{:02}:{:02}", s % 86_400 / 3600, s % 3600 / 60, s % 60));
+    let ms = rest.subsec_millis();
+    let frac = if ms > 0 { format!(".{ms:03}") } else { String::new() };
+    out.push(format!("{:02}:{:02}:{:02}{frac}", s % 86_400 / 3600, s % 3600 / 60, s % 60));
     out.join(" ")
 }
 
@@ -3906,14 +4071,18 @@ pub fn iso_duration(y: i64, m: i64, rest: TimeDelta) -> String {
             out.push_str(&format!("{n}{u}"));
         }
     }
-    if h != 0 || mi != 0 || sec != 0 || out.len() == 1 {
+    let ms = rest.subsec_millis();
+    if h != 0 || mi != 0 || sec != 0 || ms != 0 || out.len() == 1 {
         out.push('T');
         for (n, u) in [(h, 'H'), (mi, 'M')] {
             if n != 0 {
                 out.push_str(&format!("{n}{u}"));
             }
         }
-        if sec != 0 || out.ends_with('T') {
+        if ms != 0 {
+            out.push_str(format!("{sec}.{ms:03}").trim_end_matches('0'));
+            out.push('S');
+        } else if sec != 0 || out.ends_with('T') {
             out.push_str(&format!("{sec}S"));
         }
     }
@@ -5109,6 +5278,41 @@ mod tests {
         assert_eq!((count(d(14), d(18), false), count(d(14), d(18), true)), (4, 5));
         assert_eq!(count(d(18), d(14), true), 5);
         assert_eq!((count(d(14), d(14), true), count(d(12), d(12), true)), (1, 0));
+    }
+
+    #[test]
+    fn a_pasted_column_is_a_list() {
+        let list = |s: &str| instant_list(s, now(), Zone::Utc).iter().map(|x| x.1.timestamp()).collect::<Vec<_>>();
+        assert_eq!(list("1700000000 1700000060"), [1_700_000_000, 1_700_000_060]);
+        assert_eq!(list("[1700000000, 1700000060]"), [1_700_000_000, 1_700_000_060]);
+        assert_eq!(list("\"2024-05-01T10:00:00Z\", 1700000000123,"), [1_714_557_600, 1_700_000_000]);
+        // ULIDs with only two digits in them.
+        assert_eq!(list("01HXABCDEFGHJKMNPQRSTVWXYZ 01HXABCDEFGHJKMNPQRSTVWXYZ").len(), 2);
+        assert_eq!(list(&"1700000000 ".repeat(LIST_MAX + 5)).len(), LIST_MAX);
+        // One moment, or anything unreadable among them, is not a list.
+        assert!(list("1700000000").is_empty() && list("1700000000,").is_empty());
+        assert!(list("1 May 2024").is_empty() && list("2024-05-01 10:00").is_empty());
+        assert!(list("1700000000 xin chào").is_empty() && list("12 34").is_empty());
+        assert_eq!(signed_span(303_000), "+5m 3s");
+        assert_eq!(signed_span(-7_200_000), "−2h");
+        assert_eq!(signed_span(0), "0s");
+    }
+
+    #[test]
+    fn postgres_offsets_without_minutes() {
+        let get = |s: &str| parse_instant(s, now(), Zone::Utc).map(|x| x.0);
+        assert_eq!(get("2024-05-01 10:00:00+07"), Ok(utc(2024, 5, 1, 3, 0, 0)));
+        assert_eq!(get("2024-05-01 10:00:00.5-05").map(|d| d.timestamp_millis()), Ok(utc(2024, 5, 1, 15, 0, 0).timestamp_millis() + 500));
+        assert_eq!(get("2024-05-01T10:00:00+00"), Ok(utc(2024, 5, 1, 10, 0, 0)));
+    }
+
+    #[test]
+    fn calendar_differences_keep_milliseconds() {
+        let a = naive(2024, 5, 1, 10, 0);
+        let b = a + TimeDelta::milliseconds(1500);
+        assert_eq!(calendar_words(a, b, true), "00:00:01.500");
+        assert_eq!(iso_duration(0, 0, b - a), "PT1.5S");
+        assert_eq!(iso_duration(0, 1, TimeDelta::milliseconds(20)), "P1MT0.02S");
     }
 
     #[test]

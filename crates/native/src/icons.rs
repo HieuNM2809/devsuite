@@ -93,7 +93,8 @@ fn path(name: &str) -> &'static str {
         "split" => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>"#,
         "swap" => r#"<path d="M4 8h14M14 4l4 4-4 4M20 16H6M10 12l-4 4 4 4"/>"#,
         "info" => r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>"#,
-        "alert" => r#"<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>"#,
+        // The base at 20.25 falls inside one pixel row at 16 px: at 21 it was smeared pale over two.
+        "alert" => r#"<path d="M12 3.25l9.75 17H2.25z"/><path d="M12 9.5v4.75M12 17.25h.01"/>"#,
         "ok" => r#"<circle cx="12" cy="12" r="9"/><path d="M8 12.5l3 3 5-6"/>"#,
         // arrows and chevrons
         "arrow-up" => r#"<path d="M12 19V5M6 11l6-6 6 6"/>"#,

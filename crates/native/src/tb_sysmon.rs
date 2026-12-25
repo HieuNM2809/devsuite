@@ -16,6 +16,7 @@
 
 use crate::i18n::{t, tf};
 use crate::kit;
+use crate::tb_env::{search_box, seg_w};
 use crate::tb_net::{bar_row, btn_w, trailing};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, RichText};
@@ -1840,11 +1841,39 @@ fn rate_chart(ui: &mut egui::Ui, p: &Palette, r: &Rates, ca: Color32, cb: Color3
     if pb.len() >= 2 {
         ui.painter().line(pb, egui::Stroke::new(1.2, cb));
     }
-    ui.painter().text(inner.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, fmt_rate(max), egui::FontId::proportional(10.0), p.fg3);
     if !r.a.is_empty() {
         let peak = |v: &[f32]| v.iter().copied().fold(0.0f32, f32::max);
         resp.on_hover_text(tf(format!("{} lần đo gần nhất · cao nhất: {la} {}, {lb} {}", r.a.len(), fmt_rate(peak(&r.a)), fmt_rate(peak(&r.b)))));
     }
+    // The legend, with the height of the chart at its right end.
+    ui.horizontal(|ui| {
+        for (label, c) in [(la, ca), (lb, cb)] {
+            let (k, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+            ui.painter().rect_filled(egui::Rect::from_center_size(k.center(), egui::vec2(10.0, 3.0)), 1.5, c);
+            ui.label(RichText::new(label).size(12.0).color(p.fg2));
+        }
+        right_label(ui, RichText::new(tf(format!("đỉnh {}", fmt_rate(max)))).size(12.0).color(p.fg3));
+    });
+}
+
+/// The width a table needs, scrolled sideways when the pane is narrower: in a split view the last
+/// columns (the process name) were drawn past the right edge, out of reach.
+fn table_min(ui: &mut egui::Ui, id: &str, min: f32, add: impl FnOnce(&mut egui::Ui)) {
+    if ui.available_width() >= min {
+        add(ui);
+        return;
+    }
+    egui::ScrollArea::horizontal().id_salt(("sysmon-table", id)).auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_width(min);
+        add(ui);
+    });
+}
+
+/// The width of a search box that shares its line with `rest` px of controls: what they leave, at
+/// most `max`, or the whole line when that is too little.
+fn search_w(line: f32, rest: f32, max: f32) -> f32 {
+    let left = line - rest - 1.0;
+    if left < 200.0 { line } else { left.min(max) }
 }
 
 /// One small vertical bar per logical processor, wrapped into rows.
@@ -2018,24 +2047,27 @@ impl State {
         let np = s.map_or(0, |s| s.procs.len());
         let nl = s.map_or(0, |s| s.ports.iter().filter(|x| x.listening()).count());
         let (l0, l1, l2) = (t("Tổng quan").to_string(), tf(format!("Tiến trình ({np})")), tf(format!("Cổng ({nl})")));
-        let l3 = match &self.startup {
-            Some(s) => tf(format!("Khởi động ({})", s.items.len())),
-            None => t("Khởi động").to_string(),
-        };
+        // No count: it is only known once the tab was opened, and the tab grew at that moment.
+        let l3 = t("Mục khởi động").to_string();
         // In a narrow pane the Auto / Paused switch becomes one button, so the tabs keep their room.
         let narrow = ui.available_width() < 640.0;
         kit::toolbar_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.set_min_height(34.0);
-                kit::tabs(ui, p, &mut self.tab, &[(Tab::Overview, l0.as_str()), (Tab::Procs, l1.as_str()), (Tab::Ports, l2.as_str()), (Tab::Startup, l3.as_str())]);
+                ui.set_min_height(32.0);
+                // The tabs shrink to what the two buttons leave: in a split view they ran under them.
+                let right = if narrow { 2.0 * 30.0 + 18.0 } else { 0.0 };
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - right).max(120.0));
+                    kit::tabs(ui, p, &mut self.tab, &[(Tab::Overview, l0.as_str()), (Tab::Procs, l1.as_str()), (Tab::Ports, l2.as_str()), (Tab::Startup, l3.as_str())]);
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Làm mới (F5)")).clicked() {
                         sh.force.store(true, Ordering::Relaxed);
                     }
                     if narrow {
                         let (icon, tip) = if self.paused { ("play", t("Tự động")) } else { ("pause", t("Tạm dừng")) };
-                        if kit::icon_btn_on(ui, p, icon, tip, self.paused).clicked() {
+                        if kit::btn(ui, p, icon, "").on_hover_text(tip).clicked() {
                             self.paused = !self.paused;
                         }
                     } else {
@@ -2051,16 +2083,15 @@ impl State {
                             } else if sh.focused.load(Ordering::Relaxed) {
                                 tf(format!("Mỗi 2 giây · {} ms", s.took_ms))
                             } else {
-                                tf(format!("Mỗi 5 giây khi cửa sổ không được chọn · {} ms", s.took_ms))
+                                tf(format!("Mỗi 5 giây · {} ms", s.took_ms))
                             };
-                            // Truncated: the unfocused text is long and must not run under the tabs.
-                            ui.add(egui::Label::new(RichText::new(txt).size(11.5).color(p.fg3)).truncate()).on_hover_text(t("Thời gian của lần đo gần nhất. Chỉ đo khi trang này đang mở."));
+                            ui.add(egui::Label::new(RichText::new(txt).size(11.5).color(p.fg3)).truncate()).on_hover_text(t("Thời gian của lần đo gần nhất. Chỉ đo khi trang này đang mở; mỗi 5 giây khi cửa sổ khác được chọn."));
                         }
                     }
                 });
             });
         });
-        let y = ui.cursor().top();
+        let y = ui.min_rect().bottom();
         ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.border));
     }
 
@@ -2098,15 +2129,11 @@ impl State {
                     ui.label(RichText::new(t("HỆ THỐNG")).size(11.5).color(p.fg3));
                     ui.add_space(2.0);
                     let threads: u64 = s.procs.iter().map(|x| x.threads as u64).sum();
-                    let listen = s.ports.iter().filter(|x| x.proto == Proto::Tcp && x.state == TCP_LISTEN).count();
-                    let conns = s.ports.iter().filter(|x| x.proto == Proto::Tcp && x.state == 5).count();
                     egui::Grid::new("sysmon-sys").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
                         for (k, v) in [
-                            (t("Đã chạy"), fmt_uptime(s.uptime_ms)),
+                            (t("Thời gian hoạt động"), fmt_uptime(s.uptime_ms)),
                             (t("Tiến trình"), s.procs.len().to_string()),
                             (t("Luồng"), threads.to_string()),
-                            (t("Cổng TCP đang nghe"), listen.to_string()),
-                            (t("Kết nối TCP"), conns.to_string()),
                         ] {
                             ui.label(RichText::new(k).color(p.fg2));
                             ui.label(RichText::new(v).family(crate::theme::semibold()));
@@ -2114,7 +2141,7 @@ impl State {
                         }
                     });
                 }));
-                let (rx_l, tx_l, rd_l, wr_l) = (t("Nhận"), t("Gửi"), t("Đọc"), t("Ghi"));
+                let (rx_l, tx_l, rd_l, wr_l) = (t("Tải xuống"), t("Tải lên"), t("Đọc"), t("Ghi"));
                 for (title, rates, la, lb, empty) in [
                     (t("MẠNG"), s.net.as_ref(), rx_l, tx_l, t("Không đọc được bộ đếm mạng.")),
                     (t("Ổ ĐĨA ĐỌC / GHI"), s.disk_io.as_ref(), rd_l, wr_l, t("Không đọc được bộ đếm ổ đĩa.")),
@@ -2125,17 +2152,13 @@ impl State {
                             Some(r) => {
                                 let (a, b) = r.last();
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("↓").color(p.accent));
+                                    ui.label(RichText::new("↓").size(16.0).color(p.accent));
                                     ui.label(RichText::new(fmt_rate(a)).size(17.0).family(crate::theme::semibold()));
                                     ui.add_space(8.0);
-                                    ui.label(RichText::new("↑").color(PURPLE));
+                                    ui.label(RichText::new("↑").size(16.0).color(PURPLE));
                                     ui.label(RichText::new(fmt_rate(b)).size(17.0).family(crate::theme::semibold()));
                                 });
                                 rate_chart(ui, p, r, p.accent, PURPLE, la, lb);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("━ {la}")).size(12.0).color(p.accent));
-                                    ui.label(RichText::new(format!("━ {lb}")).size(12.0).color(PURPLE));
-                                });
                             }
                             None if s.cpu_hist.len() < 2 => {
                                 ui.label(RichText::new(t("Đang đo…")).color(p.fg3));
@@ -2146,6 +2169,20 @@ impl State {
                         }
                     }));
                 }
+                // The sixth card fills the grid at three and at two a row.
+                list.push(Box::new(|ui: &mut egui::Ui| {
+                    ui.label(RichText::new(t("CỔNG VÀ KẾT NỐI")).size(11.5).color(p.fg3));
+                    ui.add_space(2.0);
+                    let tcp = |state: u32| s.ports.iter().filter(|x| x.proto == Proto::Tcp && x.state == state).count();
+                    let udp = s.ports.iter().filter(|x| x.proto == Proto::Udp).count();
+                    egui::Grid::new("sysmon-net-counts").num_columns(2).spacing([14.0, 5.0]).show(ui, |ui| {
+                        for (k, v) in [(t("Cổng TCP đang nghe"), tcp(TCP_LISTEN)), (t("Kết nối TCP"), tcp(5)), (t("Socket UDP"), udp)] {
+                            ui.label(RichText::new(k).color(p.fg2));
+                            ui.label(RichText::new(v.to_string()).family(crate::theme::semibold()));
+                            ui.end_row();
+                        }
+                    });
+                }));
                 cards(ui, p, "top", grid, list);
             }
 
@@ -2282,31 +2319,27 @@ impl State {
         let now_ft = filetime_now();
         bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            let w = (ui.available_width() - 330.0).clamp(140.0, 340.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.pfilter).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
-            if std::mem::take(&mut self.focus_search) {
-                r.request_focus();
-            }
-            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.pfilter.clear();
-            }
+            let gap = ui.spacing().item_spacing.x;
+            let count = tf(format!("{} / {} tiến trình", rows.len(), s.procs.len()));
+            let need = btn_w(ui, t("Dừng tiến trình")) + 24.0 + gap;
+            // About 7 px a letter for the count.
+            let rest = seg_w(ui, &[t("Danh sách"), t("Cây")]) + count.chars().count() as f32 * 7.0 + 14.0 + need + 4.0 * gap;
+            let w = search_w(ui.available_width(), rest, 360.0);
+            let focus = std::mem::take(&mut self.focus_search);
+            let r = search_box(ui, p, Some(search_id), &mut self.pfilter, t("Lọc theo tên, đường dẫn hoặc PID… (Ctrl+F)"), w, focus);
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && rows.len() == 1 {
                 self.sel = Some(rows[0].pid);
-            }
-            if !self.pfilter.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá bộ lọc")).clicked() {
-                self.pfilter.clear();
             }
             if kit::seg(ui, p, &mut self.tree, &[(false, t("Danh sách")), (true, t("Cây"))]) {
                 self.scroll_sel = true;
             }
-            ui.label(RichText::new(tf(format!("{} / {} tiến trình", rows.len(), s.procs.len()))).size(12.0).color(p.fg3));
+            ui.label(RichText::new(count).size(12.0).color(p.fg3));
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t(
                 "Phím tắt:\nCtrl+F  tìm tiến trình (tên, đường dẫn, PID hoặc pid:1234) · Esc  xoá ô tìm\n↑ / ↓  chọn dòng trên / dưới\n← / →  thu gọn / mở nhánh (dạng cây)\nDelete  dừng tiến trình đang chọn (có hỏi lại)\nBấm tiêu đề cột để sắp xếp (được ghi nhớ)",
             ));
-            let need = btn_w(ui, t("Dừng tiến trình")) + 24.0 + ui.spacing().item_spacing.x;
             trailing(ui, need, |ui| {
                 let has = self.sel.is_some_and(|pid| rows.iter().any(|x| x.pid == pid));
-                let r = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "x", t("Dừng tiến trình")));
+                let r = ui.add_enabled(has, |ui: &mut egui::Ui| kit::btn(ui, p, "stop", t("Dừng tiến trình")));
                 let r = if has { r.on_hover_text(t("Dừng tiến trình đang chọn (Delete)")) } else { r.on_disabled_hover_text(t("Chọn một tiến trình trong danh sách trước")) };
                 if r.clicked() {
                     end = self.sel;
@@ -2375,6 +2408,8 @@ impl State {
             let sel_idx = if std::mem::take(&mut self.scroll_sel) { self.sel.and_then(|pid| rows.iter().position(|x| x.pid == pid)) } else { None };
             let max_cpu_col = p.fg;
             let collapsed = &self.collapsed;
+            let sel = self.sel;
+            table_min(ui, "procs", 440.0, |ui| {
             let mut tb = TableBuilder::new(ui)
                 .id_salt("sysmon-procs")
                 .striped(true)
@@ -2407,6 +2442,8 @@ impl State {
                 }
                 h.col(|ui| {
                     if wide {
+                        // Clear of the right-aligned title before it, as its cells are.
+                        ui.add_space(8.0);
                         ui.label(RichText::new(t("Đường dẫn")).size(12.5).family(crate::theme::semibold()).color(p.fg2));
                     }
                 });
@@ -2414,7 +2451,7 @@ impl State {
             .body(|body| {
                 body.rows(28.0, rows.len(), |mut row| {
                     let x = rows[row.index()];
-                    row.set_selected(self.sel == Some(x.pid));
+                    row.set_selected(sel == Some(x.pid));
                     let tree_at = shape.get(row.index()).copied();
                     row.col(|ui| {
                         if let Some((depth, kids)) = tree_at {
@@ -2458,6 +2495,7 @@ impl State {
                         }
                     });
                 });
+            });
             });
             if let Some(pid) = fold {
                 if !self.collapsed.remove(&pid) {
@@ -2514,17 +2552,12 @@ impl State {
         sort_ports(&mut rows, by, self.port_desc);
         let search_id = egui::Id::NULL.with("sysmon-port-search");
         bar_row(ui, true, |ui| {
-            let w = (ui.available_width() - 420.0).clamp(160.0, 300.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.qport).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Cổng, tiến trình hoặc pid:1234… vd: 3000 (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
-            if std::mem::take(&mut self.focus_search) {
-                r.request_focus();
-            }
-            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.qport.clear();
-            }
-            if !self.qport.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
-                self.qport.clear();
-            }
+            ui.spacing_mut().item_spacing.y = 6.0;
+            // The two switches, the count (up to 70 px), the two icons and the gaps.
+            let rest = seg_w(ui, &[t("Đang nghe"), t("Mọi kết nối")]) + seg_w(ui, &[t("Tất cả"), "TCP", "UDP"]) + 70.0 + 38.0 + 5.0 * ui.spacing().item_spacing.x;
+            let w = search_w(ui.available_width(), rest, 380.0);
+            let focus = std::mem::take(&mut self.focus_search);
+            search_box(ui, p, Some(search_id), &mut self.qport, t("Cổng, tiến trình hoặc pid:1234… vd: 3000 (Ctrl+F)"), w, focus);
             kit::seg(ui, p, &mut self.port_view, &[(PortView::Listen, t("Đang nghe")), (PortView::All, t("Mọi kết nối"))]);
             kit::seg(ui, p, &mut self.proto, &[(ProtoFilter::Any, t("Tất cả")), (ProtoFilter::Tcp, "TCP"), (ProtoFilter::Udp, "UDP")]);
             ui.label(RichText::new(tf(format!("{} hàng", rows.len()))).size(12.0).color(p.fg3));
@@ -2532,7 +2565,7 @@ impl State {
                 "Tìm kiếm:\n3000 hoặc :3000  ai đang dùng cổng 3000\npid:1234  mọi socket của tiến trình 1234\nnode, 127.0.0.1, udp, established  theo tên, địa chỉ, giao thức, trạng thái\nCtrl+F  tới ô tìm · Esc  xoá ô tìm\nChuột phải một dòng để sao chép hoặc dừng tiến trình",
             ));
             if !rows.is_empty() && kit::icon_btn(ui, p, "copy", t("Sao chép dạng TSV để dán vào bảng tính")).clicked() {
-                let text = ports_tsv(&rows, &[t("Giao thức"), t("Địa chỉ"), t("Cổng"), t("Đầu xa"), t("Trạng thái"), "PID", t("Tiến trình")]);
+                let text = ports_tsv(&rows, &[t("Giao thức"), t("Địa chỉ"), t("Cổng"), t("Đầu xa"), t("Trạng thái"), "PID", t("Tên tiến trình")]);
                 ui.ctx().copy_text(text);
                 kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã sao chép {} dòng", rows.len())));
             }
@@ -2579,7 +2612,7 @@ impl State {
                                 });
                             }
                             trailing(ui, need, |ui| {
-                                if kit::btn(ui, p, "x", t("Dừng…")).clicked() {
+                                if kit::btn(ui, p, "stop", t("Dừng…")).clicked() {
                                     end = Some(x.pid);
                                 }
                                 if kit::btn(ui, p, "copy", "").on_hover_text(t("Sao chép PID")).clicked() {
@@ -2615,6 +2648,10 @@ impl State {
             // With every connection listed, seven columns are wider than the smallest window: the
             // protocol one goes (a UDP row says so in its state column, which is empty otherwise).
             let show_proto = wide || !all;
+            // Room for "127.0.0.1 this machine only" when the other columns leave it.
+            let addr_w = if !wide { 104.0 } else if all && ui.available_width() < 900.0 { 150.0 } else { 200.0 };
+            let show_scope = addr_w >= 200.0;
+            table_min(ui, "ports", if all { 570.0 } else { 420.0 }, |ui| {
             let mut tb = TableBuilder::new(ui)
                 .id_salt(("sysmon-ports", wide, all))
                 .striped(true)
@@ -2624,10 +2661,10 @@ impl State {
                 tb = tb.column(Column::exact(62.0));
             }
             tb = tb
-                .column(Column::initial(if wide { 150.0 } else { 104.0 }).at_least(80.0).resizable(true).clip(true))
+                .column(Column::initial(addr_w).at_least(80.0).resizable(true).clip(true))
                 .column(Column::exact(64.0));
             if all {
-                tb = tb.column(Column::initial(if wide { 170.0 } else { 120.0 }).at_least(80.0).resizable(true).clip(true)).column(Column::exact(if wide { 104.0 } else { 92.0 }));
+                tb = tb.column(Column::initial(if wide { 170.0 } else { 120.0 }).at_least(80.0).resizable(true).clip(true)).column(Column::exact(if wide { 104.0 } else { 80.0 }));
             }
             tb = tb.column(Column::exact(70.0)).column(Column::remainder().at_least(80.0).clip(true));
             tb.header(28.0, |mut h| {
@@ -2640,9 +2677,13 @@ impl State {
                     cols.push((t("Trạng thái"), PortSort::State, false));
                 }
                 cols.push(("PID", PortSort::Pid, true));
-                cols.push((t("Tiến trình"), PortSort::Name, false));
+                cols.push((t("Tên tiến trình"), PortSort::Name, false));
                 for (label, key, right) in cols {
                     h.col(|ui| {
+                        // Clear of the right-aligned column before it, as the cells are.
+                        if matches!(key, PortSort::Remote | PortSort::Name) {
+                            ui.add_space(8.0);
+                        }
                         if head(ui, p, label, by == key, desc, right) {
                             sort_click = Some(key);
                         }
@@ -2665,7 +2706,7 @@ impl State {
                             Scope::Specific => "",
                         };
                         // The narrow column has no room for it: it was cut in the middle of a word.
-                        if wide && !scope.is_empty() {
+                        if show_scope && !scope.is_empty() {
                             ui.label(RichText::new(scope).size(11.0).color(p.fg3));
                         } else if !scope.is_empty() {
                             r.on_hover_text(format!("{} · {scope}", x.addr));
@@ -2675,6 +2716,7 @@ impl State {
                     if all {
                         row.col(|ui| {
                             let r = x.remote.as_ref().map_or_else(String::new, |r| endpoint(&r.0, x.v6, r.1));
+                            ui.add_space(8.0);
                             ui.add(egui::Label::new(RichText::new(r).monospace().size(12.5).color(p.fg2)).truncate().selectable(false));
                         });
                         row.col(|ui| {
@@ -2719,6 +2761,7 @@ impl State {
                         }
                     });
                 });
+            });
             });
             if let Some(c) = copy {
                 ui.ctx().copy_text(c);
@@ -2807,24 +2850,19 @@ impl State {
             .unwrap_or_default();
         let shown_by = (self.qstart.clone(), self.start_scope);
         bar_row(ui, true, |ui| {
-            let w = (ui.available_width() - 460.0).clamp(160.0, 300.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.qstart).align(egui::Align2::LEFT_CENTER).id(search_id).hint_text(t("Tên, lệnh hoặc nơi đăng ký… (Ctrl+F)")).desired_width(w).min_size(egui::vec2(0.0, 30.0)));
-            if std::mem::take(&mut self.focus_search) {
-                r.request_focus();
-            }
-            if (r.has_focus() || r.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.qstart.clear();
-            }
-            if !self.qstart.is_empty() && kit::icon_btn(ui, p, "x", t("Xoá tìm kiếm")).clicked() {
-                self.qstart.clear();
-            }
-            kit::seg(ui, p, &mut self.start_scope, &[(ScopeFilter::All, t("Tất cả")), (ScopeFilter::User, t("Người dùng")), (ScopeFilter::Machine, t("Máy"))]);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let gap = ui.spacing().item_spacing.x;
+            let need = btn_w(ui, t("Cài đặt khởi động")) + 30.0 + 14.0 + 2.0 * gap;
+            let rest = seg_w(ui, &[t("Tất cả"), t("Người dùng"), t("Toàn máy")]) + 240.0 + 14.0 + need + 4.0 * gap;
+            let w = search_w(ui.available_width(), rest, 340.0);
+            let focus = std::mem::take(&mut self.focus_search);
+            search_box(ui, p, Some(search_id), &mut self.qstart, t("Tên, lệnh hoặc nơi đăng ký… (Ctrl+F)"), w, focus);
+            kit::seg(ui, p, &mut self.start_scope, &[(ScopeFilter::All, t("Tất cả")), (ScopeFilter::User, t("Người dùng")), (ScopeFilter::Machine, t("Toàn máy"))]);
             if let Some(sn) = &snap {
                 let off = sn.items.iter().filter(|x| !x.enabled).count();
                 ui.label(RichText::new(tf(format!("{} / {} mục · {off} đang tắt · đọc lúc {}", rows.len(), sn.items.len(), sn.at))).size(12.0).color(p.fg3));
             }
             crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt:\nCtrl+F  tìm\n↑ / ↓  chọn dòng\nCtrl+C  sao chép lệnh của dòng đang chọn\nF5  đọc lại\nChuột phải một dòng để sao chép hoặc mở thư mục"));
-            let need = btn_w(ui, t("Cài đặt khởi động")) + 30.0 + 14.0 + 2.0 * ui.spacing().item_spacing.x;
             trailing(ui, need, |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đọc lại (F5)")).clicked() {
@@ -2896,6 +2934,8 @@ impl State {
         let mut click = None;
         let mut copy: Option<(String, &'static str)> = None;
         let mut reveal: Option<String> = None;
+        let start_sel = self.start_sel;
+        table_min(ui, "startup", 470.0, |ui| {
         let mut tb = TableBuilder::new(ui)
             .id_salt("sysmon-startup")
             .striped(true)
@@ -2927,7 +2967,7 @@ impl State {
             body.rows(28.0, rows.len(), |mut row| {
                 let i = row.index();
                 let x = rows[i];
-                row.set_selected(self.start_sel == Some(i));
+                row.set_selected(start_sel == Some(i));
                 row.col(|ui| {
                     ui.add(egui::Label::new(RichText::new(&x.name)).truncate().selectable(false));
                     if x.once {
@@ -2950,7 +2990,7 @@ impl State {
                     row.col(|ui| {
                         let sc = match x.scope {
                             StartScope::User => t("Người dùng"),
-                            StartScope::Machine => t("Máy"),
+                            StartScope::Machine => t("Toàn máy"),
                         };
                         ui.add(egui::Label::new(RichText::new(format!("{sc} · {}", x.location)).size(12.0).color(p.fg2)).truncate().selectable(false));
                     });
@@ -2989,6 +3029,7 @@ impl State {
                     }
                 });
             });
+        });
         });
         if let Some(i) = click {
             self.start_sel = Some(i);

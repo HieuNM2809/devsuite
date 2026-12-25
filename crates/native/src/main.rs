@@ -184,6 +184,12 @@ struct Settings {
     /// Where each popped-out window was last: tool label -> [x, y, width, height] in points.
     #[serde(default)]
     popout_rects: std::collections::BTreeMap<String, [f32; 4]>,
+    /// Where the main window was last: [left, top] in physical pixels (exact on any mix of monitor
+    /// scales), then [width, height] of its outer frame.
+    #[serde(default)]
+    main_rect: Option<[i32; 4]>,
+    #[serde(default)]
+    main_max: bool,
     /// "compact", "normal" or "comfy".
     #[serde(default = "default_normal")]
     density: String,
@@ -440,6 +446,29 @@ fn nav_fit(n: usize, room: f32, row: f32) -> (usize, bool) {
     }
 }
 
+/// The buttons at the foot of the sidebar, from the bottom corner on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Foot {
+    Settings,
+    Bell,
+    Keys,
+    PopOut,
+    Viet,
+    Split,
+}
+
+/// The foot buttons to show: Gõ Việt's while it runs, split view's while it is on.
+fn foot_buttons(viet: bool, split: bool) -> Vec<Foot> {
+    let mut v = vec![Foot::Settings, Foot::Bell, Foot::Keys, Foot::PopOut];
+    if viet {
+        v.push(Foot::Viet);
+    }
+    if split {
+        v.push(Foot::Split);
+    }
+    v
+}
+
 /// Whether the `foot` buttons under the icon-over-label rail go two to a row: when, stacked, they
 /// leave too little of `room` for every tool.
 fn foot_paired(tools: usize, room: f32, row: f32, foot: usize) -> bool {
@@ -562,6 +591,27 @@ fn dock_live(phase: u8, action: &str) -> bool {
     phase == ARKE_DOCKED && !matches!(action, "hide" | "release" | "close")
 }
 
+/// Adds `next` to the requests the dock thread has not started. Only the latest place matters, so a
+/// request replaces the one before it, except a "show" with a folder to open and a "release" or
+/// "close": dropping those lost the folder (a menu still closing over Arke sends "hide" right after)
+/// or left Arke docked.
+fn queue_dock(queue: &mut Vec<devsuite_server::arke_dock::DockReq>, next: devsuite_server::arke_dock::DockReq) {
+    let is_show = |r: &devsuite_server::arke_dock::DockReq| r.action == "show";
+    if queue.last().is_some_and(|l| l.path.is_none() && !matches!(l.action.as_str(), "release" | "close") && !(is_show(l) && next.action == "bounds")) {
+        queue.pop();
+    }
+    match queue.last_mut() {
+        // One "show", at the newest place and with the newest folder.
+        Some(l) if is_show(l) && matches!(next.action.as_str(), "show" | "bounds") => {
+            (l.x, l.y, l.w, l.h) = (next.x, next.y, next.w, next.h);
+            if next.path.is_some() {
+                l.path = next.path;
+            }
+        }
+        _ => queue.push(next),
+    }
+}
+
 /// Arke docking runs on its own thread: starting Arke can take seconds and must not block drawing.
 struct ArkeDock {
     exe: Option<PathBuf>,
@@ -614,49 +664,44 @@ impl ArkeDock {
                         Err(_) => break,
                     }
                 };
-                let Some(mut req) = next else {
+                let Some(first) = next else {
                     devsuite_server::arke_dock::tick();
                     continue;
                 };
-                // Only the latest position matters.
+                let mut queue = vec![first];
                 while let Ok(next) = rx.try_recv() {
-                    if req.action == "show" && next.action == "bounds" {
-                        req.x = next.x;
-                        req.y = next.y;
-                        req.w = next.w;
-                        req.h = next.h;
-                    } else {
-                        req = next;
-                    }
+                    queue_dock(&mut queue, next);
                 }
                 let Some(exe) = exe2.as_ref() else { continue };
-                let before = ph.load(SeqCst);
-                if req.action == "show" {
-                    ph.store(ARKE_STARTING, SeqCst);
-                    ctx.request_repaint();
-                }
-                let failed = match devsuite_server::arke_dock::dock(exe, &req) {
-                    Ok(v) => {
-                        if req.action == "show" {
-                            ph.store(ARKE_DOCKED, SeqCst);
-                            er.lock().unwrap().clear();
-                        } else if v.get("docked") == Some(&serde_json::Value::Bool(false)) {
-                            ph.store(ARKE_CLOSED, SeqCst);
-                        } else if req.action == "close" || req.action == "release" {
-                            ph.store(ARKE_IDLE, SeqCst);
+                for req in queue {
+                    let before = ph.load(SeqCst);
+                    if req.action == "show" {
+                        ph.store(ARKE_STARTING, SeqCst);
+                        ctx.request_repaint();
+                    }
+                    let failed = match devsuite_server::arke_dock::dock(exe, &req) {
+                        Ok(v) => {
+                            if req.action == "show" {
+                                ph.store(ARKE_DOCKED, SeqCst);
+                                er.lock().unwrap().clear();
+                            } else if v.get("docked") == Some(&serde_json::Value::Bool(false)) {
+                                ph.store(ARKE_CLOSED, SeqCst);
+                            } else if req.action == "close" || req.action == "release" {
+                                ph.store(ARKE_IDLE, SeqCst);
+                            }
+                            false
                         }
-                        false
+                        Err(e) => {
+                            *er.lock().unwrap() = e;
+                            ph.store(ARKE_FAILED, SeqCst);
+                            true
+                        }
+                    };
+                    let now = ph.load(SeqCst);
+                    live = dock_live(now, &req.action);
+                    if failed || now != before {
+                        ctx.request_repaint();
                     }
-                    Err(e) => {
-                        *er.lock().unwrap() = e;
-                        ph.store(ARKE_FAILED, SeqCst);
-                        true
-                    }
-                };
-                let now = ph.load(SeqCst);
-                live = dock_live(now, &req.action);
-                if failed || now != before {
-                    ctx.request_repaint();
                 }
             }
         });
@@ -844,12 +889,15 @@ struct App {
     restart: bool,
     /// Settings → Backup: the list and its confirmation dialog.
     backups: secure::BackupPanel,
-    /// A key or the palette asked for the settings popup: opened (or closed) by the sidebar.
-    open_settings: bool,
+    /// The settings popup was asked for, done by the sidebar: Some(false) opens it (palette),
+    /// Some(true) closes it again when it is open (Ctrl+,).
+    open_settings: Option<bool>,
     /// The settings tab shown, kept while DevSuite runs.
     settings_tab: SettingsTab,
     /// The colour picker open in the settings: false for the background, true for the accent.
     settings_pick: Option<bool>,
+    /// The hex code being typed in the colour picker.
+    settings_hex: String,
     /// Settings changed in the popup and not written yet (a colour being dragged).
     settings_unsaved: bool,
     /// Popups and dialogs on screen in split view and the tool that had the keyboard when each
@@ -946,9 +994,10 @@ impl App {
             lock: secure::Lock::new(locked),
             restart: false,
             backups: secure::BackupPanel::default(),
-            open_settings: panel.starts_with("settings"),
+            open_settings: panel.starts_with("settings").then_some(false),
             settings_tab: panel.strip_prefix("settings-").and_then(SettingsTab::by_id).unwrap_or(SettingsTab::Look),
             settings_pick: (panel == "settings-color").then_some(false),
+            settings_hex: String::new(),
             settings_unsaved: false,
             overlay_owner: vec![],
             theme_editor_open: false,
@@ -974,6 +1023,16 @@ impl App {
             kit::toast(&cc.egui_ctx, kit::Kind::Error, crate::i18n::t("Không kết nối được tới localhost:9200"));
         }
         app.reapply(&cc.egui_ctx);
+        // The window comes back where it was (it is still hidden here). Not in a screenshot run,
+        // which has a set size and stays off the desktop.
+        if app.shot.is_none() {
+            if let Some(r) = app.settings.main_rect.and_then(|r| main_place(r, desktop_rect())) {
+                move_main_window(r);
+            }
+            if app.settings.main_max {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
         app
     }
 
@@ -984,6 +1043,19 @@ impl App {
         theme::set_density(ctx, &self.settings.density);
         ctx.set_zoom_factor(self.settings.ui_scale.clamp(0.75, 1.5));
         ctx.request_repaint();
+    }
+
+    /// Remembers where the main window is; written with the next save, at the latest on exit.
+    fn note_main_window(&mut self, ctx: &egui::Context) {
+        let (min, max, outer, ppp) = ctx.input(|i| (i.viewport().minimized.unwrap_or(false), i.viewport().maximized.unwrap_or(false), i.viewport().outer_rect, i.pixels_per_point));
+        if min || self.shot.is_some() {
+            return;
+        }
+        self.settings.main_max = max;
+        // Maximized: the place to restore down to is kept.
+        if let Some(r) = outer.filter(|r| !max && r.is_finite() && r.width() > 100.0 && r.height() > 100.0) {
+            self.settings.main_rect = Some([r.min.x, r.min.y, r.width(), r.height()].map(|v| (v * ppp).round() as i32));
+        }
     }
 
     fn save_settings(&mut self) {
@@ -1266,7 +1338,8 @@ impl App {
                 _ => 48.0,
             };
             let pitch = row_h + NAV_GAP;
-            let foot_n = 4 + vietkey::running() as usize + split.is_some() as usize;
+            let foot_list = foot_buttons(vietkey::running(), split.is_some());
+            let foot_n = foot_list.len();
             // In a short window the foot buttons go two to a row, which shows two or three more tools.
             let paired = mode == "normal" && foot_paired(tools.len(), ui.available_height() - 6.0, row_h, foot_n);
             let (fit, more) = nav_fit(tools.len(), ui.available_height() - self.foot_h - 6.0, row_h);
@@ -1338,20 +1411,24 @@ impl App {
                         "wide" => {
                             icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y + press), egui::vec2(19.0, 19.0)), t.icon(), 19.0, fg);
                             let font = egui::FontId::new(13.0, if on { theme::semibold() } else { egui::FontFamily::Proportional });
-                            let text = kit::elide_with(label, rect.width() - 38.0 - 30.0, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), fg).size().x));
-                            ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
-                            if split == Some(t) || (split.is_some() && t == self.settings.tool) {
+                            let in_split = split == Some(t) || (split.is_some() && t == self.settings.tool);
+                            // Room for the mark at the right only where there is one.
+                            let mark = if in_split || popped { 26.0 } else { 6.0 };
+                            let text = kit::elide_with(label, rect.width() - 38.0 - mark, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), fg).size().x));
+                            let end = ui.painter().text(egui::pos2(rect.left() + 38.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, fg).right();
+                            if in_split {
                                 let side = if split == Some(t) { "R" } else { "L" };
                                 ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, side, egui::FontId::new(10.5, theme::semibold()), p.accent);
-                            } else if hover > 0.5 && i < 10 && !popped {
+                            } else if hover > 0.5 && i < 10 && !popped && end + 50.0 < rect.right() {
                                 ui.painter().text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("Ctrl+{}", (i + 1) % 10), egui::FontId::proportional(10.5), p.fg3);
                             }
                         }
                         _ => {
                             let ic = egui::Rect::from_center_size(rect.center() - egui::vec2(0.0, 7.0 - press), egui::vec2(22.0, 22.0));
                             icons::paint(ui, ic, t.icon(), 22.0, fg);
-                            // Long names ("Vietnamese") shrink a little, then are cut, to stay inside the rail.
-                            let (size, text) = fit_label(label, rect.width() - 4.0, |t, s| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(s), fg).size().x));
+                            // Long names shrink a little, then give way to the tool's own short name
+                            // ("Vietkey" for "Vietnamese typing"), to stay inside the rail.
+                            let (size, text) = rail_label(label, t.label(), rect.width() - 4.0, |t, s| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::FontId::proportional(s), fg).size().x));
                             ui.painter().text(rect.center() + egui::vec2(0.0, 13.5), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), fg);
                         }
                     }
@@ -1508,16 +1585,18 @@ impl App {
             }
             let settings_id = egui::Id::NULL.with("settings-popup");
             let side_x = egui::Rangef::new(ui.max_rect().left() - 4.0, ui.max_rect().left() - 4.0 + side_w);
-            let vk = vietkey::running();
             // The wide sidebar has room for the foot buttons in one row, which leaves the height to
             // the tools; the rails stack them.
             let bw = if mode == "wide" { ((side_w - 8.0) / foot_n as f32).floor().min(40.0) } else if paired { ((side_w - 8.0) / 2.0).floor() - 0.5 } else { 40.0 };
-            let mut foot_items = |ui: &mut egui::Ui| {
+            let mut foot_item = |ui: &mut egui::Ui, item: Foot| match item {
+                Foot::Settings => {
                 let tip = format!("{} (Ctrl+,)", crate::i18n::t("Cài đặt: ngôn ngữ, giao diện, thanh bên, hiển thị"));
                 let btn = rail_btn(ui, &p, "settings", &tip, bw, egui::Popup::is_id_open(ui.ctx(), settings_id));
-                // Asked for by the command palette.
-                if std::mem::take(&mut self.open_settings) {
-                    egui::Popup::toggle_id(ui.ctx(), settings_id);
+                // Asked for by Ctrl+, or the command palette.
+                match self.open_settings.take() {
+                    Some(true) => egui::Popup::toggle_id(ui.ctx(), settings_id),
+                    Some(false) => egui::Popup::open_id(ui.ctx(), settings_id),
+                    None => {}
                 }
                 // Beside the sidebar, so a change of its order or style is seen at once, and up
                 // from the window's foot wherever the button is. Plain widgets, not menu rows:
@@ -1526,6 +1605,8 @@ impl App {
                 let anchor = egui::Rect::from_x_y_ranges(side_x, egui::Rangef::new(foot_y - 30.0, foot_y));
                 let frame = egui::Frame::popup(ui.style()).inner_margin(SETTINGS_PAD);
                 egui::Popup::menu(&btn).id(settings_id).anchor(anchor).align(egui::RectAlign::RIGHT_END).gap(6.0).layout(egui::Layout::top_down(egui::Align::Min)).style(|_: &mut egui::Style| {}).frame(frame).width(SETTINGS_W + 2.0 * SETTINGS_PAD + 2.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.settings_menu(ui));
+                }
+                Foot::Bell => {
                 // Notification centre, with the unread count.
                 let (_, unread) = kit::notes(ui.ctx());
                 let bell = rail_btn(ui, &p, "bell", crate::i18n::t("Thông báo (Ctrl+Shift+N)"), bw, self.notes);
@@ -1538,11 +1619,14 @@ impl App {
                 if bell.clicked() {
                     self.notes = !self.notes;
                 }
+                }
+                Foot::Keys => {
                 if rail_btn(ui, &p, "keyboard", crate::i18n::t("Phím tắt (F1)"), bw, self.shortcuts).clicked() {
                     self.shortcuts = true;
                 }
+                }
                 // The tool on screen in its own window (same as Ctrl+Alt+P).
-                match popout_target(active_tool) {
+                Foot::PopOut => match popout_target(active_tool) {
                     Some(t) => {
                         if rail_btn(ui, &p, "external", crate::i18n::t("Mở tool đang xem trong cửa sổ riêng (Ctrl+Alt+P)"), bw, false).clicked() {
                             self.pop_out(t);
@@ -1552,11 +1636,13 @@ impl App {
                         let tip = crate::i18n::tf(format!("{} không mở được trong cửa sổ riêng", active_tool.display()));
                         ui.add_enabled(false, |ui: &mut egui::Ui| rail_btn(ui, &p, "external", &tip, bw, false)).on_disabled_hover_text(tip.as_str());
                     }
-                }
+                },
                 // Gõ Việt: V / E, click to switch (right-click opens its tab).
-                if vk {
+                Foot::Viet => {
                     let on = vietkey::is_on();
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(bw.min(32.0), 24.0), egui::Sense::click());
+                    // As large as the buttons beside it, so rows and columns line up.
+                    let (cell, resp) = ui.allocate_exact_size(egui::vec2(bw, 34.0), egui::Sense::click());
+                    let r = egui::Rect::from_center_size(cell.center(), egui::vec2(bw.min(32.0) - 2.0, 24.0));
                     let (h, _) = kit::anim(ui, &resp);
                     let fill = if on { p.accent } else { kit::mix(p.bg3, theme::bg4(&p), h) };
                     ui.painter().rect_filled(r.shrink(1.0 - h), 6.0, fill);
@@ -1569,8 +1655,10 @@ impl App {
                         self.select(Tool::Vietkey);
                     }
                 }
-                if split.is_some() && rail_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)"), bw, true).clicked() {
-                    self.close_split();
+                Foot::Split => {
+                    if rail_btn(ui, &p, "split", crate::i18n::t("Đóng chia đôi (Ctrl+\\)"), bw, true).clicked() {
+                        self.close_split();
+                    }
                 }
             };
             let foot = ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
@@ -1578,16 +1666,24 @@ impl App {
                 if mode == "wide" {
                     ui.allocate_ui_with_layout(egui::vec2(side_w - 8.0, 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        foot_items(ui);
+                        for f in foot_list {
+                            foot_item(ui, f);
+                        }
                     });
                 } else if paired {
-                    let rows = foot_n.div_ceil(2) as f32;
-                    ui.allocate_ui_with_layout(egui::vec2(side_w - 8.0, rows * 36.0 - 2.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        foot_items(ui);
-                    });
+                    // Row by row, not a wrapping layout: its later rows fell out of the window.
+                    for row in foot_list.chunks(2) {
+                        ui.allocate_ui_with_layout(egui::vec2(side_w - 8.0, 34.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for f in row {
+                                foot_item(ui, *f);
+                            }
+                        });
+                    }
                 } else {
-                    foot_items(ui);
+                    for f in foot_list {
+                        foot_item(ui, f);
+                    }
                 }
             });
             let h = foot.response.rect.height();
@@ -1635,7 +1731,7 @@ impl App {
     fn settings_look(&mut self, ui: &mut egui::Ui) -> bool {
         let p = self.palette;
         let mut changed = false;
-        settings_head(ui, &p, crate::i18n::t("Giao diện"));
+        // No heading: the tab above says the same.
         // The presets, then the user's own themes (marked ★), two to a row.
         let gap = 8.0;
         let w = ((ui.available_width() - gap) / 2.0).floor();
@@ -1685,6 +1781,28 @@ impl App {
             // popup open at a time, so opening it closed these settings (and itself with them).
             let block = ui.indent(("settings-pick", accent), |ui| {
                 ui.spacing_mut().slider_width = 200.0;
+                // A code typed or pasted; follows the picker while not being edited.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Hex").size(12.5).color(p.fg2));
+                    let id = egui::Id::NULL.with(("settings-hex", accent));
+                    if !ui.memory(|m| m.has_focus(id)) {
+                        self.settings_hex = theme::to_hex(Color32::from_rgb(c[0], c[1], c[2]));
+                    }
+                    let typed = theme::parse_hex(self.settings_hex.trim());
+                    let fg = if typed.is_some() { p.fg } else { kit::bad_text(&p) };
+                    let edit = egui::TextEdit::singleline(&mut self.settings_hex).id(id).font(egui::FontId::monospace(12.5)).text_color(fg).desired_width(90.0).align(egui::Align2::LEFT_CENTER);
+                    if ui.add_sized([106.0, 30.0], edit).changed() {
+                        if let Some(col) = theme::parse_hex(self.settings_hex.trim()) {
+                            c = rgb(col);
+                            if accent {
+                                self.settings.accent = Some(c);
+                            } else {
+                                self.settings.bg = Some(c);
+                            }
+                            changed = true;
+                        }
+                    }
+                });
                 let mut col = Color32::from_rgb(c[0], c[1], c[2]);
                 if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
                     c = rgb(col);
@@ -1695,7 +1813,13 @@ impl App {
                     }
                     changed = true;
                 }
+                // egui's strip of the picked colour has no edge: the background's own colour on this
+                // popup read as a hole. It lies above the square and the hue bar.
+                let (w, row, gap) = (ui.spacing().slider_width, ui.spacing().interact_size.y, ui.spacing().item_spacing.y);
+                let strip = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), ui.min_rect().bottom() - w - 2.0 * (row + gap)), egui::vec2(w, row));
+                ui.painter().rect_stroke(strip, ui.visuals().widgets.noninteractive.corner_radius, egui::Stroke::new(1.0, theme::border2(&p)), egui::StrokeKind::Inside);
             });
+            ui.add_space(4.0);
             // Just opened: the whole picker comes into view.
             let seen = egui::Id::NULL.with("settings-pick-seen");
             if ui.data(|d| d.get_temp::<bool>(seen)) != Some(accent) && !toggled {
@@ -1774,7 +1898,7 @@ impl App {
         if sb == "wide" && self.side_mode() != "wide" {
             ui.add(egui::Label::new(RichText::new(crate::i18n::t("Cửa sổ đang hẹp: thanh bên tạm hiện kiểu Icon + chữ.")).size(11.5).color(p.fg3)).wrap());
         }
-        ui.add(egui::Label::new(RichText::new(crate::i18n::t("Công cụ trên thanh bên (kéo hoặc dùng mũi tên để đổi thứ tự):")).size(11.5).color(p.fg3)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::t("Kéo trên thanh bên hoặc dùng mũi tên để đổi thứ tự:")).size(11.5).color(p.fg3)).wrap());
         let order = self.settings.order.clone();
         let mut moved: Option<(usize, usize)> = None;
         ui.scope(|ui| {
@@ -1838,7 +1962,8 @@ impl App {
         ui.add_enabled_ui(hello == Some(true), |ui| {
             changed |= ui.checkbox(&mut self.settings.lock_on_start, crate::i18n::t("Khoá khi mở DevSuite")).changed();
             // Under its label: five choices beside it would be cut.
-            ui.label(crate::i18n::t("Tự khoá sau"));
+            ui.add_space(4.0);
+            settings_head(ui, &p, crate::i18n::t("Tự khoá sau"));
             changed |= kit::seg(ui, &p, &mut self.settings.lock_idle, &[(0u32, crate::i18n::t("Tắt")), (5, crate::i18n::t("5 phút")), (15, crate::i18n::t("15 phút")), (30, crate::i18n::t("30 phút")), (60, crate::i18n::t("1 giờ"))]);
             ui.add_space(4.0);
             if kit::btn(ui, &p, "lock", crate::i18n::t("Khoá ngay (Ctrl+Alt+L)")).clicked() {
@@ -1869,7 +1994,7 @@ impl App {
                     self.backup_now(ui.ctx());
                 }
                 changed |= ui.checkbox(&mut self.settings.backup_auto, crate::i18n::t("Tự sao lưu khi thoát (mỗi ngày một lần)")).changed();
-                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gồm cài đặt các tool, máy Linux và kết nối DB (không kèm mật khẩu).")).size(11.5).color(p.fg3)).wrap());
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Gồm cài đặt các tool, ngày đã lưu trong Lịch, máy Linux và kết nối DB (không kèm mật khẩu).")).size(11.5).color(p.fg3)).wrap());
             }
         }
         changed
@@ -2255,7 +2380,7 @@ impl App {
                 let key = if i < vis.len().min(10) { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() };
                 // Found by either name, whatever the language.
                 let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", Tool::Toolbox => "Tiện ích tools utilities", _ => "" };
-                Item::new(tl.icon(), crate::i18n::tf(format!("Mở {}", tl.display())), if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other} {}", tl.label(), if *tl == Tool::Database { "db sql" } else { "" }).trim_end()).current(on_screen.contains(&Some(*tl)))
+                Item::new(tl.icon(), if *tl == Tool::Arke && crate::i18n::english() { "Open Arke".to_string() } else { crate::i18n::tf(format!("Mở {}", tl.display())) }, if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other} {}", tl.label(), if *tl == Tool::Database { "db sql" } else { "" }).trim_end()).current(on_screen.contains(&Some(*tl)))
             })
             .collect();
         // Every page of the toolbox by name: "json" goes straight to the JSON page.
@@ -2377,7 +2502,7 @@ impl App {
             self.select(Tool::Toolbox);
         } else if let Some(tab) = id.strip_prefix("set:tab:").and_then(SettingsTab::by_id) {
             self.settings_tab = tab;
-            self.open_settings = true;
+            self.open_settings = Some(false);
         } else if id == "split:swap" {
             self.swap_split();
         } else if id == "split:close" {
@@ -2429,7 +2554,7 @@ impl App {
                     crate::i18n::set_english(self.settings.lang == "en");
                 }
                 "app:shortcuts" => self.shortcuts = true,
-                "app:settings" => self.open_settings = true,
+                "app:settings" => self.open_settings = Some(false),
                 "app:notes" => self.notes = true,
                 "app:lock" => self.lock.lock(),
                 "app:popout" => {
@@ -2501,6 +2626,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.win_w = ctx.content_rect().width();
         self.take_shot(&ctx);
+        self.note_main_window(&ctx);
         // Ctrl+= / Ctrl+- / Ctrl+0 zoom the whole app (egui's own keys, where the tool on screen does
         // not use them): kept as the text size, which the next change of any setting undid before.
         if let Some(z) = zoomed(ctx.zoom_factor(), self.settings.ui_scale) {
@@ -2547,7 +2673,7 @@ impl eframe::App for App {
             }
             // Ctrl+, settings, as in most editors (opened by the sidebar).
             if ctx.input_mut(|i| !i.modifiers.alt && !i.modifiers.shift && i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma)) {
-                self.open_settings = true;
+                self.open_settings = Some(true);
             }
         }
         // The palette and the shortcut sheet sit over the tools, which draw first: the keys are
@@ -2865,9 +2991,22 @@ fn fit_label(label: &str, room: f32, measure: impl Fn(&str, f32) -> f32) -> (f32
     (9.0, kit::elide_with(label, room, |t| measure(t, 9.0)))
 }
 
+/// `fit_label`, with `short` in place of a name that would be cut.
+fn rail_label(label: &str, short: &str, room: f32, measure: impl Fn(&str, f32) -> f32) -> (f32, String) {
+    let full = fit_label(label, room, &measure);
+    if full.1 == label { full } else { fit_label(short, room, &measure) }
+}
+
 #[cfg(test)]
 mod shell_tests {
     use super::*;
+
+    #[test]
+    fn a_rail_label_that_does_not_fit_uses_the_short_name() {
+        let measure = |t: &str, s: f32| t.chars().count() as f32 * s * 0.52;
+        assert_eq!(rail_label("Vietnamese typing", "Vietkey", 52.0, measure), (10.5, "Vietkey".to_string()));
+        assert_eq!(rail_label("Calendar", "Calendar", 52.0, measure), (10.5, "Calendar".to_string()));
+    }
 
     #[test]
     fn ctrl_alt_p_pops_out_only_tools_that_can_leave_the_window() {
@@ -2891,6 +3030,28 @@ mod shell_tests {
         // "No window to dock into yet" is not an error the user can act on.
         assert_eq!(arke_view(true, ARKE_FAILED, false, "DevSuite window not found"), ArkeView::NotRunning { closed: false, detail: None });
         assert_eq!(arke_view(true, ARKE_FAILED, false, "Could not start Arke: denied"), ArkeView::NotRunning { closed: false, detail: Some("Could not start Arke: denied".into()) });
+    }
+
+    #[test]
+    fn a_folder_for_arke_survives_a_hide_right_after_it() {
+        let req = |action: &str, path: Option<&str>, x: f64| devsuite_server::arke_dock::DockReq { action: action.into(), path: path.map(Into::into), x, y: 0.0, w: 10.0, h: 10.0 };
+        let run = |list: Vec<devsuite_server::arke_dock::DockReq>| {
+            let mut q = vec![];
+            for r in list {
+                queue_dock(&mut q, r);
+            }
+            q.into_iter().map(|r| (r.action, r.path, r.x)).collect::<Vec<_>>()
+        };
+        let got = |a: &str, p: Option<&str>, x: f64| (a.to_string(), p.map(String::from), x);
+        assert_eq!(run(vec![req("show", Some("a"), 1.0), req("hide", None, 0.0)]), [got("show", Some("a"), 1.0), got("hide", None, 0.0)]);
+        // Shown again before the thread got to it: one show, at the new place.
+        assert_eq!(run(vec![req("show", Some("a"), 1.0), req("hide", None, 0.0), req("bounds", None, 2.0)]), [got("show", Some("a"), 2.0)]);
+        assert_eq!(run(vec![req("show", Some("a"), 1.0), req("show", Some("b"), 1.0)]), [got("show", Some("b"), 1.0)]);
+        // Undock and dock again: both happen.
+        assert_eq!(run(vec![req("release", None, 0.0), req("show", None, 1.0)]), [got("release", None, 0.0), got("show", None, 1.0)]);
+        assert_eq!(run(vec![req("bounds", None, 1.0), req("bounds", None, 2.0)]), [got("bounds", None, 2.0)]);
+        assert_eq!(run(vec![req("show", None, 1.0), req("bounds", None, 2.0)]), [got("show", None, 2.0)]);
+        assert_eq!(run(vec![req("show", None, 1.0), req("hide", None, 0.0)]), [got("hide", None, 0.0)]);
     }
 
     #[test]
@@ -3017,6 +3178,13 @@ mod shell_tests {
     }
 
     #[test]
+    fn the_foot_shows_optional_buttons_last() {
+        assert_eq!(foot_buttons(false, false), [Foot::Settings, Foot::Bell, Foot::Keys, Foot::PopOut]);
+        assert_eq!(foot_buttons(true, true)[4..], [Foot::Viet, Foot::Split]);
+        assert_eq!(foot_buttons(false, true).last(), Some(&Foot::Split));
+    }
+
+    #[test]
     fn foot_buttons_pair_up_only_when_tools_do_not_fit() {
         // 12 tools take 598 points, four stacked buttons 150.
         assert!(!foot_paired(12, 748.0, 48.0, 4));
@@ -3068,6 +3236,48 @@ fn on_desktop(x: f32, y: f32, w: f32, d: [f32; 4]) -> bool {
     visible >= 120.0f32.min(w) && y >= t - 4.0 && y <= b - 40.0
 }
 
+/// Where to put the main window back: its last place, no larger than the desktop; None when its
+/// title bar would be off the desktop as it is now (a monitor unplugged).
+fn main_place(r: [i32; 4], desktop: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let [x, y, w, h] = r;
+    if w < 200 || h < 150 {
+        return None;
+    }
+    let Some(d) = desktop else { return Some(r) };
+    let (w, h) = (w.min(d[2].saturating_sub(d[0])), h.min(d[3].saturating_sub(d[1])));
+    on_desktop(x as f32, y as f32, w as f32, d.map(|v| v as f32)).then_some([x, y, w, h])
+}
+
+/// Moves this thread's main window (physical pixels, outer frame) without showing or focusing it.
+#[cfg(windows)]
+fn move_main_window(r: [i32; 4]) {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetWindowTextW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows_core::BOOL {
+        let mut buf = [0u16; 16];
+        let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+        if String::from_utf16_lossy(&buf[..n]) != "DevSuite" {
+            return true.into();
+        }
+        unsafe { *(lp.0 as *mut isize) = hwnd.0 as isize };
+        false.into()
+    }
+    let mut found = 0isize;
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(&mut found as *mut isize as isize));
+        if found != 0 {
+            // Twice: arriving on a monitor with another scale resizes the window by itself.
+            for _ in 0..2 {
+                let _ = SetWindowPos(HWND(found as *mut core::ffi::c_void), None, r[0], r[1], r[2], r[3], SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn move_main_window(_r: [i32; 4]) {}
+
 /// The virtual desktop (every monitor) in physical pixels.
 #[cfg(windows)]
 fn desktop_rect() -> Option<[i32; 4]> {
@@ -3087,7 +3297,18 @@ fn desktop_rect() -> Option<[i32; 4]> {
 
 #[cfg(test)]
 mod popout_place_tests {
-    use super::on_desktop;
+    use super::{main_place, on_desktop};
+
+    #[test]
+    fn the_main_window_comes_back_only_where_it_can_be_reached() {
+        let d = Some([0, 0, 1920, 1080]);
+        assert_eq!(main_place([80, 40, 1400, 900], d), Some([80, 40, 1400, 900]));
+        assert_eq!(main_place([0, 0, 2560, 1400], d), Some([0, 0, 1920, 1080]), "from a larger screen");
+        assert_eq!(main_place([2000, 40, 1400, 900], d), None, "on a monitor that is gone");
+        assert_eq!(main_place([-1900, 40, 1400, 900], Some([-1920, 0, 1920, 1080])), Some([-1900, 40, 1400, 900]), "a monitor on the left");
+        assert_eq!(main_place([80, 40, 10, 10], d), None);
+        assert_eq!(main_place([80, 40, 1400, 900], None), Some([80, 40, 1400, 900]));
+    }
 
     #[test]
     fn windows_off_the_desktop_are_not_restored() {

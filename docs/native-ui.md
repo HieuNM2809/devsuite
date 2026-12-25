@@ -3,7 +3,8 @@
 `crates/native` is DevSuite drawn by Rust on the GPU with egui, and no WebView. Tools call the
 Rust backend (`devsuite_server`) in the same process: either as plain functions, or through its
 routes called by `backend.rs` (a tower oneshot call, no socket). There is no HTTP and no
-JavaScript between the UI and the backend.
+JavaScript between the UI and the backend. The one exception is the API tool, which reads and saves
+its workspace over HTTP on 127.0.0.1, in the `relay-server.exe` the backend starts.
 
 ## Why
 
@@ -145,7 +146,7 @@ drawn with `show_viewport_immediate`, so it shares the tool's state with the mai
 | Linux | done | Servers (add/edit/delete; passwords encrypted with DPAPI), overview, processes (kill), services (start/stop/restart/status/log), network, Docker (start/stop/restart/remove, logs, a shell in a container), ports, logs (a file, journalctl or Docker; follow, filter), run command (asks first for risky commands such as `rm`, `systemctl stop`, `docker rm`; saved commands, history per server), duplicate a server, alerts that open the page explaining them, pinned servers, copy `user@host` / ssh command / PID / process command line, F5 and Ctrl+F, SSH in the Terminal tool or in Windows Terminal |
 | Git | done (core) | Repo tabs, branches/remotes/tags/stashes with a filter, commit graph, commit details with colored diff, pictures before / after, stage/unstage/discard of files, hunks and picked lines, commit (templates, amend), reorder / reword / squash / drop commits not pushed yet, code review of a branch or the working tree (files, findings, commits; tick files as seen), compare two refs, blame, file history, stash apply/pop/drop, fetch/pull (incl. --ff-only)/push, checkout/merge/cherry-pick/revert, delete branch, copy SHA |
 | Calendar | done | Google Calendar, Tasks and Keep in a WebView2 child window, created when the tab opens and freed 3 minutes after you leave it. It has its own profile, so you sign in to Google once. The header shows today's Vietnamese lunar date (computed locally, UTC+7) with a solar / lunar popup: a click on a day shows its almanac, plus holidays, a converter and saved lunar dates that can be edited; the Calendar page has a view switcher, a new-event button and D / W / M / A, T, N / C, R / F5 keys while egui has the keyboard |
-| Database | done (core) | Strata engine in-process, with the same connection profiles as the Strata app: connections (add/edit/test/delete; delete asks first), database and object tree with search (Ctrl+P, Esc clears; opens the nodes that hold a match), copy name, script SELECT / INSERT / CREATE into a new query tab (never run), table data (WHERE filter, sort, 200-row pages), structure, DDL, SQL query tabs (Ctrl+Enter runs the selection), result grids (Ctrl+C copies as TSV, Ctrl+Shift+C with the column names, Ctrl+F focuses the filter), loading cards with Cancel for data, structure, DDL, read-only queries, EXPLAIN, ER and schema compare; SQL colours in the editor and DDL, cells edited in the grid (Tab goes on, paste from a spreadsheet, NULL or empty for a selection), F4 opens the row a foreign key points to |
+| Database | done (core) | Strata engine in-process, with the same connection profiles as the Strata app: connections (add/edit/test/delete; delete asks first), database and object tree with search (Ctrl+P, Esc clears; opens the nodes that hold a match), copy name, script SELECT / INSERT / CREATE into a new query tab (never run), table data (WHERE filter, sort, pages of 100, 200, 500 or 1000 rows), structure, DDL, SQL query tabs (Ctrl+Enter runs the selection), result grids (Ctrl+C copies as TSV, Ctrl+Shift+C with the column names, Ctrl+F focuses the filter), loading cards with Cancel for data, structure, DDL, read-only queries, EXPLAIN, ER and schema compare; SQL colours in the editor and DDL, cells edited in the grid (Tab goes on, paste from a spreadsheet, NULL or empty for a selection), F4 opens the row a foreign key points to |
 | Elasticsearch | done (core) | Inside Database: cluster overview (health banner, shard allocation bar, unassigned shards with their reason and a read-only allocation explain on click, node grid with roles, heap, CPU and disk), nodes, indices, document search (table or JSON, column picker, export the page as CSV or JSON), REST console (snippet menu, more endpoints such as `_count`, `_bulk`, `_cat/*`, `_mget`; `_bulk` with deletes asks first; history per connection with times and a filter), a histogram to zoom by dragging, Manage (aliases, templates, ILM, snapshots, data streams); an edit the cluster refuses opens again with what was typed |
 | API | done (core) | Reads the Relay workspace (collections, environments, globals) with DevSuite's built-in session, sends requests from Rust (reqwest), saves back to Relay on Ctrl+S. Supports {{variables}} including $guid/$timestamp/$isoTimestamp/$randomInt, :path variables, params synced with the URL, headers, raw / JSON / urlencoded / form-data (text and files) / binary / GraphQL bodies, auth inherit / bearer / basic / API key / OAuth 2.0 (client credentials, password), no-code tests and variables captured from a response, a collection runner, WebSocket and SSE sessions, cookies, history, timing and response diff, code snippets, import (Postman, OpenAPI / Swagger, Insomnia, Hoppscotch, HAR, `.http`, `.env`, cURL) and Postman v2.1 export; new, renamed, duplicated and deleted collections and folders; open tabs come back after a restart |
 | Mermaid | done | Drawn in pure Rust: mermaid-rs-renderer turns the text into SVG, resvg turns it into pixels. Line numbers and syntax colors, 23 templates, an Insert menu, outline, history, config, errors with their line and column and a one-click repair for an unclosed bracket, open/save `.mmd`, copy/export SVG and PNG, pan, Ctrl+wheel zoom, fit, 1:1, sharp re-render after zooming, colors that follow the preset |
@@ -206,7 +207,7 @@ this, undoing a mark, editing with Backspace and restoring an English word all w
 the word is swallowed and the change is typed with SendInput (Unicode). Our own input is tagged so
 the hook skips it. A mouse click or a new window in front starts a new word. The same thread owns
 the tray icon, a V or E drawn with resvg: click to switch, right-click for the menu. It starts with
-DevSuite unless another Vietnamese input method (EVKey, UniKey, OpenKey…) is running; the tab then
+DevSuite unless another Vietnamese input method is running; the tab then
 says so. Settings live in `native-vietkey.json`. The sidebar shows a V/E badge while it runs.
 
 ### Git
@@ -287,7 +288,7 @@ five groups; each page's state is made the first time it is shown and kept while
 | | Định dạng mã (`tb_format`) | SQL (MySQL, PostgreSQL, SQL Server), XML / HTML and CSS pretty-print or minify, YAML ⇄ JSON, query string ⇄ JSON; errors with line and column; Ctrl+Shift+C copies the result; DELIMITER, GO, psql commands and COPY data kept in SQL; YAML anchors and merges |
 | | Dữ liệu mẫu (`tb_fake`) | Fake data from typed columns as JSON, NDJSON, CSV, SQL INSERT (MySQL, PostgreSQL, SQLite) or a Markdown table; seeded, so the same seed gives the same data; Ctrl+Enter generates; columns guessed from CREATE TABLE, JSON or a CSV header |
 | | Mã hoá & Hash (`tb_encode`) | Base64, URL, HTML entities, Unicode escapes, Hex; Base32 / Base58 / Ascii85; gzip / zlib / deflate of decoded bytes; reads a JWT (never sent anywhere) and builds / signs one with HS256 / HS384 / HS512; MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512 / CRC-32 of text or a file, an SRI (`sha384-…`) value, and a compare box that accepts hex or SRI; HMAC with MD5 / SHA-1 / SHA-256 / SHA-384 / SHA-512 and MAC compare; HS256 / HS384 / HS512 JWT signature check with a secret kept in memory; Base64 image preview; URL parts and query table; Ctrl+O, Ctrl+Shift+C; decoded bytes as text or hex; the compare box also takes webhook signatures (`sha256=…`, `t=…,v1=…`) and a SHA256SUMS file |
-| | Đổi đơn vị (`tb_units`) | 14 categories (data size and rate, time, length, mass, temperature, CSS, …); a quick box reads text such as "5 GiB in MB" or "5 GB at 100 Mbps" |
+| | Đổi đơn vị (`tb_units`) | 15 categories (data size and rate, time, length, mass, temperature, CSS, power, …); a quick box reads text such as "5 GiB in MB" or "5 GB at 100 Mbps" |
 | | Thời gian & Tạo mã (`tb_time`) | Timestamps (s / ms / µs / ns, ISO 8601, RFC 2822, local / UTC, relative), time differences, cron in words with the next 5 / 10 / 20 / 50 runs, UUID v4 / v7, passwords with entropy, random strings and numbers; world clock with DST rules; relative and written-out inputs ("3 days ago", "hôm qua", "+2h", nginx log time); ISO week; working days without Vietnamese public holidays (lunar Tết, Hùng Kings' Day); pasted crontab lines, decimal durations, working days with or without the last day |
 | Văn bản | Xử lý văn bản (`tb_text`) | Case conversion, Vietnamese tools (remove marks, slug, NFC / NFD, TCVN3 and VNI to Unicode), line tools, counts, find and replace, lorem ipsum in Latin or Vietnamese; wrap at N columns, unique lines with duplicate counts, keep / drop matching lines, word stats; Ctrl+Shift+C copies, Ctrl+Shift+S uses the result as input; a sample for each tool |
 | | Ký tự Unicode (`tb_unicode`) | Every character with its code point, UTF-8 / UTF-16, category and name; finds and cleans invisible characters; NFC / NFD; lookup by code with escapes for many languages; recent characters |
@@ -368,7 +369,7 @@ not leave them set. In the tables, `=1` means any value.
 | `DEVSUITE_NATIVE_PANEL=shortcuts\|notes\|settings\|settings-<tab id>\|settings-color` | Opens that panel; tab ids: look, display, sidebar, security, backup. With `BACKUP_DIR` also `backup`, `backup-restore`, `backup-delete`, `backup-undo` |
 | `DEVSUITE_NATIVE_NOTES=1` | Fills the notification centre with samples |
 | `DEVSUITE_NATIVE_PALETTE=1` or `=<query>` | Opens the command palette, with that query |
-| `DEVSUITE_NATIVE_THEME_EDITOR=1` | Opens the theme editor |
+| `DEVSUITE_NATIVE_THEME_EDITOR=1\|rename\|delete\|taken` | Opens the theme editor; the last three on that state of the first saved theme |
 | `DEVSUITE_NATIVE_LOCK=1\|nohello\|busy\|error` | The lock screen in that state, without asking Windows Hello |
 
 ### Tools
@@ -379,33 +380,34 @@ not leave them set. In the tables, `=1` means any value.
 | `DEVSUITE_NATIVE_DB_VIEW=form\|compare\|tree\|structure\|ddl` | Connection form, schema compare, tree; the last two with `DB_OPEN` |
 | `DEVSUITE_NATIVE_DB_FILTER=<column>` | Opens the filter and sort builders |
 | `DEVSUITE_NATIVE_DB_EDIT=mark\|preview\|save\|export=<format>` | Makes sample edits in the open table. **`save` writes them to the database**: throwaway databases only |
+| `DEVSUITE_NATIVE_DB_SEL=cells\|form\|view` | Selects a few cells of the result grid, alone or with the row details or the value viewer |
 | `DEVSUITE_NATIVE_DB_FK=1` | Follows the first foreign key of the first row of the open table |
 | `DEVSUITE_NATIVE_DB_ER=<db>`, `DEVSUITE_NATIVE_DB_ER_FILTER=<text>` | ER diagram, filtered |
 | `DEVSUITE_NATIVE_DB_EXPLAIN=<db>;<sql>` | The plan of that query |
 | `DEVSUITE_NATIVE_DB_ENV=dev\|staging\|prod` | Shows connections with that environment; a production one keeps its mark |
 | `DEVSUITE_NATIVE_EXPORT_TO=<folder>` | Exports go there without a save dialog |
-| `DEVSUITE_NATIVE_ES=<view>` | Cluster view of the first Elasticsearch connection: nodes, indices, search, rest, manage, templates, ilm, snapshots, aliases, streams, doc, json, builder, zoom, run, selected, create, editor |
+| `DEVSUITE_NATIVE_ES=<view>` | Cluster view of the first Elasticsearch connection: nodes, indices, search, rest, manage, templates, ilm, snapshots, aliases, streams, doc, json, builder, zoom, run, selected, create, mapping, settings, compare, delete, editor |
 | `DEVSUITE_NATIVE_API_SEND=<url>` | Opens a new GET request for that URL and sends it |
 | `DEVSUITE_NATIVE_API_VIEW=<view>` | With `API_SEND`: tests, runner, code, console, timing, diff, history, auth, headers, body, vars, settings, cookies, jar, env. Alone: import |
 | `DEVSUITE_NATIVE_API_IMPORT=<file>` | Imports a file in memory (never saved) |
 | `DEVSUITE_NATIVE_API_LIVE=ws\|sse` | A live session against a local demo server |
 | `DEVSUITE_NATIVE_API_OPEN=<request id>` | Opens **and sends** a saved request |
 | `DEVSUITE_NATIVE_CODE_OPEN=<folder or file>` | Opens it and does not save the Code session |
-| `DEVSUITE_NATIVE_CODE_DEMO=<list>` | With `CODE_OPEN`: search=<q>, find=<q>, multi=<word>, scm, quick, palette, term, outline, side, diff, wrap, minimap, changes, split, zen, preview |
+| `DEVSUITE_NATIVE_CODE_DEMO=<list>` | With `CODE_OPEN`: search=<q>, filter=<file filter>, replace=<text>, find=<q>, multi=<word>, open=<file>, create=<name>, rename, delete, close, scm, quick, palette, term, outline, side, diff, wrap, minimap, changes, split, zen, preview, preview-side |
 | `DEVSUITE_NATIVE_GIT_REPO=<path>` | Opens a repository without saving the list |
 | `DEVSUITE_NATIVE_GIT_DEMO=<state>` | blame=<path>, history=<path>, file=<path>, merge=<path>, commit=<full sha>, review=<base>..<head>, compare=<a>..<b>, drop=<a>..<b>, refs=<filter>, branch, reset, open, tabs |
 | `DEVSUITE_NATIVE_GIT_MERGE=picked\|result` | The merge editor with every conflict taken from ours, or on the result tab |
 | `DEVSUITE_NATIVE_TERM_PROFILE=<id>` | Shell of the first tab (pwsh, powershell, cmd, gitbash, wsl) |
 | `DEVSUITE_NATIVE_TERM_RUN=<command>` | **Runs** that command in the first tab |
 | `DEVSUITE_NATIVE_TERM_FIND=<text>` | Opens the find bar on that text |
-| `DEVSUITE_NATIVE_TERM_COLORS=<preset>` | That colour preset |
+| `DEVSUITE_NATIVE_TERM_COLORS=<preset>` | That colour preset, with the colour menu open |
 | `DEVSUITE_NATIVE_TERM_DIALOG=paste\|close\|profile\|snippet` | That dialog |
 | `DEVSUITE_NATIVE_TERM_SPLIT`, `_SSHFORM`, `_SNIPPETS`, `_PROFILES`, `_HOVER` (`=1`) | Split view, SSH form, saved commands, profile editor, the last command block drawn as hovered |
-| `DEVSUITE_NATIVE_CALENDAR=<list>` | page, signin, busy, lunar, months, conv, edit, day:YYYY-MM-DD, keys, error, loading, slow |
+| `DEVSUITE_NATIVE_CALENDAR=<list>` | page, signin, busy, lunar, months, conv, edit, year, day:YYYY-MM-DD, keys, error, loading, slow |
 | `DEVSUITE_NATIVE_MERMAID=<template>` | Starts on that template (Flowchart, Sequence, ER, Gantt, …) |
 | `DEVSUITE_NATIVE_MERMAID_THEME=<theme>`, `DEVSUITE_NATIVE_MERMAID_SIDE=config\|history\|outline` | Diagram theme; side tab |
 | `DEVSUITE_NATIVE_MERMAID_AI=<text>` | Opens the AI dialog with that text (sends nothing) |
-| `DEVSUITE_NATIVE_LINUX_DEMO=<state>` | Made-up servers, nothing connects: overview, processes, services, network, docker, logs, logs-error, command, command-stopped, confirm-run, snippet, form, form-key, add, error, auth |
+| `DEVSUITE_NATIVE_LINUX_DEMO=<state>` | Made-up servers, nothing connects: overview, processes, services, network, docker, logs, logs-error, command, command-stopped, confirm, confirm-run, snippet, form, form-key, add, delete, error, auth |
 | `DEVSUITE_NATIVE_ONEDRIVE_DEMO=<state>` | Made-up folders, nothing is read from this PC: list, grid, details, search, empty, rename, delete, large, dupes, … (`open_demo` in `onedrive.rs`) |
 | `DEVSUITE_NATIVE_VIETKEY_SHOW=<any of import, texts, long, replace>`, `DEVSUITE_NATIVE_VIETKEY_SCROLL=<points>` | Gõ Việt's dialogs and lower cards |
 
@@ -418,17 +420,17 @@ regex, diff, markdown, table-csv, sysmon, logs, env, net, color, image, qr, time
 | --- | --- |
 | `DEVSUITE_TOOLBOX_PAGE=<id>`, `DEVSUITE_TOOLBOX_FIND=<query>` | Opens that page; searches the page list |
 | `DEVSUITE_NATIVE_JSON=sample\|full\|bad\|menu\|find\|next\|file:<path>` | JSON |
-| `DEVSUITE_NATIVE_FORMAT_DEMO=sample\|diff\|error\|menu`, `DEVSUITE_NATIVE_FORMAT_FILE=<path>` | Formatter |
+| `DEVSUITE_NATIVE_FORMAT_DEMO=sample\|diff\|error\|menu\|keys`, `DEVSUITE_NATIVE_FORMAT_FILE=<path>` | Formatter |
 | `DEVSUITE_NATIVE_FAKE_VIEW=table\|text\|paste\|sets` | Fake data |
 | `DEVSUITE_NATIVE_ENC_INPUT`, `_ENC_KEY`, `_ENC_EXPECTED` (`=<text>`) | Encode & Hash: input, HMAC / JWT key, value to compare. Made-up keys only |
 | `DEVSUITE_NATIVE_TIME_INPUT`, `_TIME_A`, `_TIME_B` (`=<text>`), `_TIME_DIFF=add\|format` | Time |
 | `DEVSUITE_NATIVE_TEXT_DEMO=1` | Text, with the tool's sample |
-| `DEVSUITE_NATIVE_UNICODE_DEMO=<code>` or `=name:<name>` | Unicode, with the sample text and that lookup |
+| `DEVSUITE_NATIVE_UNICODE_DEMO=<code>`, `=name:<name>[\|<code>]` or `=cmp:<a>\|<b>` | Unicode, with the sample text and that lookup, or text a compared with b |
 | `DEVSUITE_NATIVE_REGEX=<list>` | replace, list, split, lines, tests, explain, tree, error, nomatch, hint, text, long, slow, library, saved, recent, cheat |
 | `DEVSUITE_NATIVE_DIFF=<left>\|<right>[\|input\|side\|unified[\|options\|more\|pick\|find=<text>]]` | Text compare on two files: the view, then what is open |
 | `DEVSUITE_NATIVE_MD_FIND=<query>`, `DEVSUITE_NATIVE_MD_OPEN=<menu>` | Markdown: find bar; recent, tools, export, toc, heading, insert or confirm |
 | `DEVSUITE_TABLE_SHOT=<state>` | CSV table: grid, block, filter, nomatch, replace, edit, source, stats, csv, json, md, sql, html, goto, overwrite, delcol, big |
-| `DEVSUITE_NATIVE_LOGVIEW_OPEN=<file>[\|<file>…]`, `DEVSUITE_NATIVE_LOGVIEW_SET=<state>` | Log viewer: files, then parts split by `&&` (`q=…`, `ex=…`, `from=…`, `to=…`, `levels=EW`, `sel=5-9`, `json=5`, regex, follow, rules) |
+| `DEVSUITE_NATIVE_LOGVIEW_OPEN=<file>[\|<file>…]`, `DEVSUITE_NATIVE_LOGVIEW_SET=<state>` | Log viewer: files, then parts split by `&&` (`q=…`, `ex=…`, `from=…`, `to=…`, `levels=EW`, `sel=5-9`, `json=5`, `part=<line>:<from>-<to>`, regex, follow, rules) |
 | `DEVSUITE_NATIVE_SYSMON_DEMO`, `_ENV_DEMO`, `_NET_DEMO` (`=<state>`) | System monitor, environment variables, network with made-up data; nothing is read from this PC. States: `open_demo` in each file |
 | `DEVSUITE_NATIVE_COLOR_SCROLL=<points>` | Colours, scrolled down |
 | `DEVSUITE_NATIVE_IMAGE_OPEN=<file>`, `_IMAGE_TAB=<1-6>`, `_IMAGE_CROP=<x>,<y>,<w>,<h>` | Image |

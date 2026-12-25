@@ -130,9 +130,10 @@ fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, Option<std::io::Error>>
 /// folder is written and synced, then renamed over the target, so a crash, a full disk or a
 /// killed process leaves either the old file or the new one (the model is `save_file` in the
 /// native Code tool). A symbolic link is followed so the link itself stays; a read-only target is
-/// refused rather than replaced; the old file's permissions are kept. When no temporary file can
-/// be created next to the target (a folder the user may only write existing files in), it falls
-/// back to writing the file in place.
+/// refused rather than replaced; the old file's permissions are kept (see [`replace_keeping`]).
+/// When the folder refuses new files (the user may only write existing ones), it falls back to
+/// writing in place. Any other failure is an error: on a full disk, writing in place would empty
+/// the file first and then have no room for the new text.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -142,7 +143,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let target = if link { std::fs::canonicalize(path)? } else { path.to_path_buf() };
-    let Some(name) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Err(other("not a file path")) };
+    if target.file_name().is_none() {
+        return Err(other("not a file path"));
+    }
     if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -150,25 +153,96 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if existing.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = target.with_file_name(format!(".{name}.tmp-{}-{seq}", std::process::id()));
-    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-        Ok(f) => f,
-        Err(_) => return std::fs::write(&target, bytes),
+    let mut tries = 0;
+    let (tmp, mut f) = loop {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Not built from the target's name: a name near the 255 character limit has no room left.
+        let tmp = target.with_file_name(format!(".devsuite.tmp-{}-{seq}", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            // Left by a killed process that had the same id.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return std::fs::write(&target, bytes),
+            Err(e) => return Err(e),
+        }
     };
     let res = (|| {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        if let Some(m) = &existing {
-            std::fs::set_permissions(&tmp, m.permissions())?;
+        match &existing {
+            Some(m) => replace_keeping(&tmp, &target, m),
+            None => rename_retry(&tmp, &target),
         }
-        std::fs::rename(&tmp, &target)
     })();
-    if res.is_err() {
+    // ReplaceFileW can fail after taking the old file away; if the rename after it failed too, the
+    // temporary file is the only copy left and stays.
+    if res.is_err() && (existing.is_none() || std::fs::symlink_metadata(&target).is_ok()) {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// Access denied (5), sharing (32) or lock (33) violation: another program, often a virus
+/// scanner, briefly holds the file.
+#[cfg(windows)]
+fn busy(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn busy(_: &std::io::Error) -> bool {
+    false
+}
+
+/// Runs `f` again, for up to ~0.3 s, while the file is busy.
+fn retry_busy(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut wait = 10;
+    loop {
+        match f() {
+            Err(e) if busy(&e) && wait <= 160 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait *= 2;
+            }
+            r => return r,
+        }
+    }
+}
+
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_busy(|| std::fs::rename(from, to))
+}
+
+/// Puts `tmp` in place of the existing `target`, keeping its access rights, attributes, creation
+/// time and alternate streams, which a plain rename would drop.
+#[cfg(windows)]
+fn replace_keeping(tmp: &Path, target: &Path, old: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    // Declared here because the crate's windows-sys features do not include file storage.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(replaced: *const u16, replacement: *const u16, backup: *const u16, flags: u32, exclude: *mut c_void, reserved: *mut c_void) -> i32;
+    }
+    const IGNORE_MERGE_AND_ACL_ERRORS: u32 = 0x2 | 0x4;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (to, from) = (wide(target), wide(tmp));
+    let done = retry_busy(|| {
+        // SAFETY: both paths are NUL-terminated and outlive the call; the other pointers may be null.
+        let ok = unsafe { ReplaceFileW(to.as_ptr(), from.as_ptr(), std::ptr::null(), IGNORE_MERGE_AND_ACL_ERRORS, std::ptr::null_mut(), std::ptr::null_mut()) };
+        if ok != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    });
+    if done.is_ok() {
+        return Ok(());
+    }
+    // A file system without ReplaceFile, or a path too long for it: a rename is still atomic.
+    std::fs::set_permissions(tmp, old.permissions())?;
+    rename_retry(tmp, target)
+}
+
+#[cfg(not(windows))]
+fn replace_keeping(tmp: &Path, target: &Path, old: &std::fs::Metadata) -> std::io::Result<()> {
+    std::fs::set_permissions(tmp, old.permissions())?;
+    rename_retry(tmp, target)
 }
 
 #[derive(Deserialize)]
@@ -193,7 +267,7 @@ async fn roots() -> Response {
         } else {
             drives.push("/".to_string());
         }
-        Json(json!({ "home": dirs::home_dir(), "drives": drives, "sep": std::path::MAIN_SEPARATOR.to_string() })).into_response()
+        Json(json!({ "home": dirs::home_dir().map(|h| h.to_string_lossy().into_owned()), "drives": drives, "sep": std::path::MAIN_SEPARATOR.to_string() })).into_response()
     })
     .await
 }
@@ -223,7 +297,8 @@ async fn list(Query(q): Query<PathQ>) -> Response {
                 e.file_name().to_string_lossy().into_owned(),
                 json!({
                     "name": e.file_name().to_string_lossy(),
-                    "path": e.path(),
+                    // Lossy: json! panics on a path that is not Unicode, failing the whole listing.
+                    "path": e.path().to_string_lossy(),
                     "dir": dir,
                     "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
                     "mtime": meta.as_ref().map(mtime).unwrap_or(0),
@@ -275,6 +350,16 @@ fn decode(bytes: &[u8]) -> Option<(String, &'static str)> {
             Some((s.into_owned(), "windows-1252"))
         }
     }
+}
+
+/// `decode` for a file the client may save back. A UTF-8 file with a BOM but broken bytes is read
+/// as Windows-1252, like one without a BOM: decoded lossily, saving it would destroy those bytes.
+fn decode_for_edit(bytes: &[u8]) -> Option<(String, &'static str)> {
+    let (text, enc) = decode(bytes)?;
+    if enc == "utf-8-bom" && std::str::from_utf8(bytes).is_err() {
+        return Some((encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0.into_owned(), "windows-1252"));
+    }
+    Some((text, enc))
 }
 
 fn encode(text: &str, encoding: &str) -> Vec<u8> {
@@ -342,6 +427,15 @@ fn base64_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// Is `s` whole base64 (either alphabet, spaces and line breaks allowed)? `base64_decode` skips
+/// what it does not know, which would save a damaged file.
+fn is_base64(s: &str) -> bool {
+    let s = s.trim_ascii_end().trim_end_matches('=');
+    let known = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'/' | b'_');
+    let n = s.bytes().filter(known).count();
+    s.bytes().all(|c| known(&c) || c.is_ascii_whitespace()) && n % 4 != 1
+}
+
 /// Metadata of a path that must be a regular file no bigger than MAX_READ.
 fn readable_file(path: &Path) -> Result<std::fs::Metadata, Response> {
     let meta = std::fs::metadata(path).map_err(|e| err(StatusCode::NOT_FOUND, e))?;
@@ -370,7 +464,7 @@ async fn read(Query(q): Query<PathQ>) -> Response {
             Err(Some(e)) => return err(StatusCode::BAD_REQUEST, e),
         };
         let size = bytes.len() as u64;
-        let Some((content, encoding)) = decode(&bytes) else {
+        let Some((content, encoding)) = decode_for_edit(&bytes) else {
             return Json(json!({ "binary": true, "size": size })).into_response();
         };
         let eol = if content.contains("\r\n") { "CRLF" } else { "LF" };
@@ -425,6 +519,9 @@ async fn write(Json(r): Json<WriteReq>) -> Response {
     };
     blocking(move || {
         let asked = r.encoding.as_deref().unwrap_or("utf-8");
+        if asked == "base64" && !is_base64(&r.content) {
+            return err(StatusCode::BAD_REQUEST, "bad base64 content");
+        }
         let (bytes, enc) = encode_for_write(&r.content, asked);
         if path.is_dir() {
             return err(StatusCode::BAD_REQUEST, "is a folder");
@@ -490,12 +587,13 @@ async fn rename(Json(r): Json<RenameReq>) -> Response {
         (Ok(f), Ok(t)) => (f, t),
         (Err(e), _) | (_, Err(e)) => return err(StatusCode::BAD_REQUEST, e),
     };
-    if is_protected(&from) {
-        return err(StatusCode::BAD_REQUEST, "cannot move a drive root or the home folder");
-    }
     blocking(move || {
-        // On Windows "a.txt" -> "A.txt" names the same file, which already "exists".
-        if to.exists() && !case_only_rename(&from, &to, cfg!(windows)) {
+        if is_protected_on_disk(&from) {
+            return err(StatusCode::BAD_REQUEST, "cannot move a drive root or the home folder");
+        }
+        // On Windows "a.txt" -> "A.txt" names the same file, which already "exists". A link whose
+        // target is gone exists too: the rename would replace it.
+        if std::fs::symlink_metadata(&to).is_ok() && !case_only_rename(&from, &to, cfg!(windows)) {
             return err(StatusCode::CONFLICT, "target already exists");
         }
         match std::fs::rename(&from, &to) {
@@ -514,17 +612,35 @@ fn case_only_rename(from: &Path, to: &Path, insensitive: bool) -> bool {
     insensitive && a != b && a.to_lowercase() == b.to_lowercase()
 }
 
-/// Drive roots ("C:\", "/") and the user's home folder are never deleted or moved.
+/// Drive roots ("C:\", "/"), the user's home folder and the folders it is in ("C:\Users") are never
+/// deleted or moved.
 fn is_protected(p: &Path) -> bool {
     let p = lexical(p);
-    if p.parent().is_none() {
+    p.parent().is_none() || dirs::home_dir().is_some_and(|h| contains_path(&p, &lexical(&h)))
+}
+
+/// Is `inner` the folder `outer` or somewhere in it? Letter case is ignored on Windows.
+fn contains_path(outer: &Path, inner: &Path) -> bool {
+    let norm = |c: std::path::Component| {
+        let s = c.as_os_str().to_string_lossy().into_owned();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    let mut inner = inner.components().map(norm);
+    outer.components().map(norm).all(|c| inner.next() == Some(c))
+}
+
+/// `is_protected`, also for other names of the same folder, which only the disk can tell: Windows
+/// drops dots and spaces at the end ("C:\Users\me."), and has short names ("C:\Users\LONGNA~1")
+/// and links on the way. A link itself is not its target: deleting it is fine.
+fn is_protected_on_disk(p: &Path) -> bool {
+    if is_protected(p) {
         return true;
     }
-    let same = |a: &Path, b: &Path| {
-        let (a, b) = (a.to_string_lossy().replace('/', "\\"), b.to_string_lossy().replace('/', "\\"));
-        if cfg!(windows) { a.eq_ignore_ascii_case(&b) } else { a == b }
-    };
-    dirs::home_dir().is_some_and(|h| same(&lexical(&h), &p))
+    if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    let Ok(real) = std::fs::canonicalize(p) else { return false };
+    real.parent().is_none() || dirs::home_dir().and_then(|h| std::fs::canonicalize(h).ok()).is_some_and(|h| contains_path(&real, &h))
 }
 
 /// Resolves "." and ".." without touching the disk ("C:\x\.." is "C:\").
@@ -548,14 +664,15 @@ async fn delete(Json(r): Json<PathQ>) -> Response {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    if is_protected(&p) {
-        return err(StatusCode::BAD_REQUEST, "cannot delete a drive root or the home folder");
-    }
     blocking(move || {
+        if is_protected_on_disk(&p) {
+            return err(StatusCode::BAD_REQUEST, "cannot delete a drive root or the home folder");
+        }
         // symlink_metadata: a link to a folder is removed as a link, its target is left alone.
         let res = match std::fs::symlink_metadata(&p) {
             Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
-            Ok(_) => std::fs::remove_file(&p).or_else(|e| if p.is_dir() { std::fs::remove_dir(&p) } else { Err(e) }),
+            // A link to a folder needs remove_dir on Windows, also when its target is gone.
+            Ok(_) => std::fs::remove_file(&p).or_else(|e| std::fs::remove_dir(&p).map_err(|_| e)),
             Err(e) => Err(e),
         };
         match res {
@@ -593,7 +710,7 @@ async fn files(Query(q): Query<FilesQ>) -> Response {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let res = tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let mut out = vec![];
         for e in walker(&root).flatten() {
             if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -605,11 +722,9 @@ async fn files(Query(q): Query<FilesQ>) -> Response {
                 }
             }
         }
-        out
+        Json(json!({ "files": out })).into_response()
     })
     .await
-    .unwrap_or_default();
-    Json(json!({ "files": res })).into_response()
 }
 
 /// Raw bytes with a guessed content type (image preview in Code).
@@ -672,6 +787,28 @@ struct ReplaceReq {
     word: bool,
 }
 
+/// Replaces every match in `text`, line by line as "/fs/search" (and the preview made from it)
+/// finds them: on the whole text `^` and `$` would only match at its ends, and `\s+` or `[^x]*`
+/// would swallow line breaks and join lines. Returns the new text and the number of matches.
+fn replace_lines(text: &str, re: &regex::Regex, replacement: &str, expand: bool) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0;
+    for full in text.split_inclusive('\n') {
+        // The same line ends as str::lines.
+        let line = full.strip_suffix('\n').map_or(full, |l| l.strip_suffix('\r').unwrap_or(l));
+        let n = re.find_iter(line).count();
+        if n == 0 {
+            out.push_str(full);
+            continue;
+        }
+        count += n;
+        // Literal replacement unless regex mode (where $1 group references are allowed).
+        out.push_str(&if expand { re.replace_all(line, replacement) } else { re.replace_all(line, regex::NoExpand(replacement)) });
+        out.push_str(&full[line.len()..]);
+    }
+    (out, count)
+}
+
 /// Replace in files: rewrites each listed text file, keeping its encoding. Returns the count.
 async fn replace(Json(r): Json<ReplaceReq>) -> Response {
     if r.q.is_empty() {
@@ -681,9 +818,14 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
         Ok(re) => re,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let res = tokio::task::spawn_blocking(move || {
+    blocking(move || {
         let (mut files, mut count, mut errors) = (0usize, 0usize, vec![]);
+        let mut seen = std::collections::HashSet::new();
         for p in &r.paths {
+            // Listed twice, "a" -> "aa" would be applied twice.
+            if !seen.insert(p) {
+                continue;
+            }
             let Ok(path) = safe_path(p) else { errors.push(p.clone()); continue };
             if !std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
                 errors.push(p.clone());
@@ -691,12 +833,10 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
             }
             let Ok(bytes) = read_capped(&path, MAX_READ) else { errors.push(p.clone()); continue };
             let Some((text, enc)) = decode(&bytes) else { continue };
-            let n = re.find_iter(&text).count();
+            let (out, n) = replace_lines(&text, &re, &r.replacement, r.regex);
             if n == 0 {
                 continue;
             }
-            // Literal replacement unless regex mode (where $1 group references are allowed).
-            let out = if r.regex { re.replace_all(&text, r.replacement.as_str()) } else { re.replace_all(&text, regex::NoExpand(&r.replacement)) };
             // Never rewrite a file whose bytes would change outside the replaced text: invalid
             // UTF-8 after a BOM, a broken UTF-16 pair, or a replacement Windows-1252 cannot store.
             let Some(new_bytes) = encode_exact(&bytes, &text, &out, enc) else { errors.push(p.clone()); continue };
@@ -707,11 +847,9 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
                 errors.push(p.clone());
             }
         }
-        json!({ "files": files, "count": count, "errors": errors })
+        Json(json!({ "files": files, "count": count, "errors": errors })).into_response()
     })
     .await
-    .unwrap_or_else(|_| json!({ "error": "replace task failed" }));
-    Json(res).into_response()
 }
 
 #[derive(Deserialize)]
@@ -739,7 +877,10 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
         Ok(p) => p,
         Err(e) => return err(StatusCode::BAD_REQUEST, e),
     };
-    let res = tokio::task::spawn_blocking(move || {
+    blocking(move || {
+        if !root.is_dir() {
+            return err(StatusCode::BAD_REQUEST, "folder not found");
+        }
         let mut out = vec![];
         let mut total = 0usize;
         'outer: for e in walker(&root).flatten() {
@@ -750,10 +891,9 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
                 continue;
             }
             let Ok(bytes) = read_capped(e.path(), MAX_SEARCH_FILE) else { continue };
-            if bytes[..bytes.len().min(8192)].contains(&0) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
+            // Decoded like "/fs/read" and "/fs/replace" do: UTF-16 and Windows-1252 files are
+            // found too, and a BOM does not count as a column.
+            let Some((text, _)) = decode(&bytes) else { continue };
             let mut matches = vec![];
             for (i, line) in text.lines().enumerate() {
                 if let Some(m) = re.find(line) {
@@ -763,21 +903,19 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
                     matches.push(json!({ "line": i + 1, "col": col + 1, "len": len, "text": preview }));
                     total += 1;
                     if total >= MAX_MATCHES {
-                        out.push(json!({ "path": e.path(), "matches": matches }));
+                        out.push(json!({ "path": e.path().to_string_lossy(), "matches": matches }));
                         break 'outer;
                     }
                 }
             }
             if !matches.is_empty() {
-                out.push(json!({ "path": e.path(), "matches": matches }));
+                out.push(json!({ "path": e.path().to_string_lossy(), "matches": matches }));
             }
         }
-        (out, total)
+        // The scan stops at MAX_MATCHES: tell the UI the list is not complete.
+        Json(json!({ "results": out, "total": total, "truncated": total >= MAX_MATCHES })).into_response()
     })
     .await
-    .unwrap_or_default();
-    // The scan stops at MAX_MATCHES: tell the UI the list is not complete.
-    Json(json!({ "results": res.0, "total": res.1, "truncated": res.1 >= MAX_MATCHES })).into_response()
 }
 
 #[cfg(test)]
@@ -1056,6 +1194,97 @@ mod tests {
         let root = if cfg!(windows) { r"C:\" } else { "/" };
         let res = search(Query(SearchQ { root: root.into(), q: String::new(), regex: false, case: false, word: false })).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn replaces_line_by_line() {
+        let re = |p: &str| build_regex(p, true, true, false).unwrap();
+        assert_eq!(replace_lines("a\r\nb\n\nc", &re("^"), "> ", true), ("> a\r\n> b\n> \n> c".into(), 4));
+        assert_eq!(replace_lines("a;\r\nb;\r\n", &re(";$"), "", true), ("a\r\nb\r\n".into(), 2));
+        assert_eq!(replace_lines("a  \nb", &re(r"\s+"), "", true), ("a\nb".into(), 1), "lines are not joined");
+        assert_eq!(replace_lines("x=1", &re(r"(\w)=(\d)"), "$2=$1", true), ("1=x".into(), 1));
+        assert_eq!(replace_lines("x x", &re("x"), "$0$1", false), ("$0$1 $0$1".into(), 2), "literal");
+        assert_eq!(replace_lines("", &re("x"), "y", true), (String::new(), 0));
+    }
+
+    /// What the user saw in the search is what "/fs/replace" changes, byte for byte.
+    #[tokio::test]
+    async fn regex_replace_changes_what_search_showed() {
+        let dir = temp_dir("replace-lines");
+        let f = dir.join("a.txt");
+        let path = f.to_string_lossy().into_owned();
+        let body = |res: Response| async move {
+            assert!(res.status().is_success());
+            serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap()
+        };
+        // At most one match on a line, so the search total (lines) is also the number of matches.
+        for (q, to, before, after, lines) in [
+            ("^foo", "X", "foo 1\nfoo 2\r\n foo\nfoo", "X 1\nX 2\r\n foo\nX", vec![1, 2, 4]),
+            ("foo$", "X", "a foo\r\nfoo b\r\nfoo\r\n", "a X\r\nfoo b\r\nX\r\n", vec![1, 3]),
+            (r"foo\s*", "X", "foo  \r\n\r\n  bar\nfoo\n\nbaz", "X\r\n\r\n  bar\nX\n\nbaz", vec![1, 4]),
+            (r"foo\nbar", "X", "foo\nbar\n", "foo\nbar\n", vec![]),
+        ] {
+            std::fs::write(&f, before).unwrap();
+            let found = body(search(Query(SearchQ { root: dir.to_string_lossy().into_owned(), q: q.into(), regex: true, case: true, word: false })).await).await;
+            let shown: Vec<u64> = found["results"].as_array().unwrap().iter().flat_map(|r| r["matches"].as_array().unwrap()).map(|m| m["line"].as_u64().unwrap()).collect();
+            assert_eq!(shown, lines, "{q}");
+            let done = body(replace(Json(ReplaceReq { q: q.into(), replacement: to.into(), paths: vec![path.clone()], regex: true, case: true, word: false })).await).await;
+            assert_eq!(done["count"], found["total"], "{q}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), after, "{q}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_reads_other_encodings_and_replace_takes_a_file_once() {
+        let dir = temp_dir("search-enc");
+        std::fs::write(dir.join("a.txt"), encode("tên: chào", "utf-16le")).unwrap();
+        std::fs::write(dir.join("b.txt"), encode("chào", "utf-8-bom")).unwrap();
+        let res = search(Query(SearchQ { root: dir.to_string_lossy().into_owned(), q: "chào".into(), regex: false, case: true, word: false })).await;
+        let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let mut cols: Vec<_> = v["results"].as_array().unwrap().iter().map(|f| f["matches"][0]["col"].as_u64().unwrap()).collect();
+        cols.sort();
+        assert_eq!(cols, [1, 6]);
+        let b = dir.join("b.txt").to_string_lossy().into_owned();
+        let req = ReplaceReq { q: "chào".into(), replacement: "chào chào".into(), paths: vec![b.clone(), b], regex: false, case: true, word: false };
+        assert!(replace(Json(req)).await.status().is_success());
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), encode("chào chào", "utf-8-bom"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let res = search(Query(SearchQ { root: dir.to_string_lossy().into_owned(), q: "x".into(), regex: false, case: true, word: false })).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "a missing folder is not 'no results'");
+    }
+
+    #[test]
+    fn home_is_protected_under_any_name() {
+        let Some(h) = dirs::home_dir() else { return };
+        if let Some(up) = h.parent() {
+            assert!(is_protected(up), "deleting its parent would delete home");
+        }
+        assert!(!is_protected_on_disk(&h.join("devsuite-no-such-folder")));
+        if cfg!(windows) && h.is_dir() {
+            assert!(is_protected_on_disk(Path::new(&format!("{}.", h.display()))));
+            assert!(is_protected(Path::new(&h.to_string_lossy().to_uppercase())));
+        }
+        let (a, b) = if cfg!(windows) { (r"C:\Users\me", r"C:\Users\me2") } else { ("/home/me", "/home/me2") };
+        assert!(!contains_path(Path::new(a), Path::new(b)), "whole names are compared");
+    }
+
+    #[test]
+    fn broken_utf8_with_bom_survives_a_save() {
+        let bad = [0xEF, 0xBB, 0xBF, b'a', 0xFF, 0x81, b'b'];
+        let (text, enc) = decode_for_edit(&bad).unwrap();
+        assert_eq!(encode_for_write(&text, enc), (bad.to_vec(), "windows-1252"));
+        assert_eq!(decode_for_edit(&encode("ơ", "utf-8-bom")), Some(("ơ".to_string(), "utf-8-bom")));
+    }
+
+    #[test]
+    fn base64_is_checked() {
+        for ok in ["", "aGk=", "aGk", "aG\r\nk=\n", "-_-_"] {
+            assert!(is_base64(ok), "{ok}");
+        }
+        for bad in ["data:image/png;base64,aGk=", "a", "aG=k", "aGk*"] {
+            assert!(!is_base64(bad), "{bad}");
+        }
     }
 
     #[test]
