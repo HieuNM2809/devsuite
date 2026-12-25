@@ -1169,6 +1169,41 @@ pub fn suggest(t: &CustomTheme, key: &str) -> Option<(usize, Color32)> {
     None
 }
 
+/// One colour change that settles every failing check it is listed for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Fix {
+    slot: usize,
+    color: Color32,
+    /// How many of the failing checks it settles.
+    count: usize,
+}
+
+/// The suggestions for `keys` (failing checks), one per slot and direction: the strongest of them
+/// covers the weaker ones. A pale text colour used to list nearly the same change eight times. The
+/// second value says whether some check has no single change (only auto-fix helps).
+fn group_fixes(t: &CustomTheme, keys: &[&str]) -> (Vec<Fix>, bool) {
+    let Some(cur) = t.colors() else { return (Vec::new(), !keys.is_empty()) };
+    let mut fixes: Vec<Fix> = Vec::new();
+    let mut none = false;
+    for key in keys {
+        let Some((slot, color)) = suggest(t, key) else {
+            none = true;
+            continue;
+        };
+        let step = |c: Color32| luminance(c) - luminance(cur[slot]);
+        match fixes.iter_mut().find(|f| f.slot == slot && (step(f.color) > 0.0) == (step(color) > 0.0)) {
+            Some(f) => {
+                f.count += 1;
+                if step(color).abs() > step(f.color).abs() {
+                    f.color = color;
+                }
+            }
+            None => fixes.push(Fix { slot, color, count: 1 }),
+        }
+    }
+    (fixes, none)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The editor.
 
@@ -1182,6 +1217,12 @@ pub struct ThemeEditor {
     confirm_delete: Option<String>,
     /// A saved theme being renamed, and the name being typed.
     renaming: Option<(String, String)>,
+    /// The theme as it was loaded or last saved: what "unsaved changes" are measured against.
+    loaded: CustomTheme,
+    /// The saved theme being edited, which saving may replace without a warning.
+    editing: Option<String>,
+    /// The rename field was just opened and takes the keyboard.
+    focus_rename: bool,
 }
 
 /// Names of the five colour slots, in `CustomTheme::colors` order.
@@ -1190,16 +1231,22 @@ const SLOTS: [&str; 5] = ["Nền", "Bề mặt", "Chữ", "Viền", "Màu nhấn
 impl ThemeEditor {
     /// Starts from a palette (the current one, a preset or a custom theme).
     pub fn new(current: &Palette) -> Self {
-        let name = match current.id.strip_prefix(CUSTOM_PREFIX) {
-            Some(n) => n.to_string(),
-            None => crate::i18n::t("Giao diện của tôi").to_string(),
+        let editing = current.id.strip_prefix(CUSTOM_PREFIX).map(str::to_string);
+        // A free name: a second new theme used to replace the first "Giao diện của tôi" silently.
+        let name = match &editing {
+            Some(n) => n.clone(),
+            None => with_custom(|l| unique_name(crate::i18n::t("Giao diện của tôi"), &names(l))),
         };
+        let theme = CustomTheme::from_palette(&name, current);
         let mut e = ThemeEditor {
-            theme: CustomTheme::from_palette(&name, current),
+            loaded: theme.clone(),
+            theme,
+            editing,
             hex: Default::default(),
             sample: crate::i18n::t("Ô nhập mẫu").to_string(),
             confirm_delete: None,
             renaming: None,
+            focus_rename: false,
         };
         e.sync_hex();
         e
@@ -1215,14 +1262,35 @@ impl ThemeEditor {
         self.theme = CustomTheme::from_palette(&name, p);
         self.theme.name = match p.id.strip_prefix(CUSTOM_PREFIX) {
             Some(n) => n.to_string(),
+            // Not over the saved theme that was being edited: this is a new one.
+            None if self.editing.is_some() => with_custom(|l| unique_name(&name, &names(l))),
             None => name,
         };
+        self.mark_loaded(p.id.strip_prefix(CUSTOM_PREFIX).map(str::to_string));
         self.sync_hex();
     }
 
     fn edit_saved(&mut self, t: &CustomTheme) {
         self.theme = t.clone();
+        self.mark_loaded(Some(t.name.trim().to_string()));
         self.sync_hex();
+    }
+
+    /// The colours now shown are the starting point; `editing` is the saved theme they come from.
+    fn mark_loaded(&mut self, editing: Option<String>) {
+        self.loaded = self.theme.clone();
+        self.editing = editing;
+    }
+
+    /// Whether the colours or the name changed since the theme was loaded or saved.
+    fn unsaved(&self) -> bool {
+        self.theme != self.loaded
+    }
+
+    /// Whether saving now would replace a saved theme other than the one being edited.
+    fn replaces_other(&self, saved: &[&str]) -> bool {
+        let name = self.theme.name.trim();
+        self.editing.as_deref() != Some(name) && saved.contains(&name)
     }
 
     /// The preset this theme was based on, when it is a known one.
@@ -1261,7 +1329,7 @@ impl ThemeEditor {
         let foot_id = egui::Id::NULL.with("theme-editor-footer-h");
         let foot = ui.data(|d| d.get_temp::<f32>(foot_id)).unwrap_or(48.0);
         let body_h = editor_body_h(ui.ctx().content_rect().height(), foot);
-        egui::ScrollArea::vertical().id_salt("theme-editor-body").max_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("theme-editor-body").max_height(body_h).min_scrolled_height(body_h).auto_shrink([false, true]).show(ui, |ui| {
             self.store_banner(ui, p);
             self.top_row(ui, p);
             ui.add_space(8.0);
@@ -1292,16 +1360,23 @@ impl ThemeEditor {
             ui.separator();
             self.saved_list(ui, p, &mut out);
         });
-        let h = ui
+        let bottom = ui
             .scope(|ui| {
                 ui.separator();
                 self.actions(ui, p, &preview, &mut out);
             })
             .response
-            .rect
-            .height();
-        if (h - foot).abs() > 0.5 {
-            ui.data_mut(|d| d.insert_temp(foot_id, h));
+            .rect;
+        // The window clips to last frame's size: when the content grew it is drawn once more, or
+        // the bottom of the buttons stayed cut until the mouse moved.
+        let size_id = foot_id.with("whole");
+        let whole = ui.min_rect().height();
+        let last = ui.data(|d| d.get_temp::<f32>(size_id)).unwrap_or(0.0);
+        if (bottom.height() - foot).abs() > 0.5 || (whole - last).abs() > 0.5 {
+            ui.data_mut(|d| {
+                d.insert_temp(foot_id, bottom.height());
+                d.insert_temp(size_id, whole);
+            });
             ui.ctx().request_repaint();
         }
         out
@@ -1359,7 +1434,7 @@ impl ThemeEditor {
         ui.spacing_mut().interact_size.y = 30.0;
         ui.horizontal_wrapped(|ui| {
             ui.label(t("Bắt đầu từ"));
-            egui::ComboBox::from_id_salt("theme-editor-base").selected_text(t("Chọn…")).width(170.0).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("theme-editor-base").selected_text(t("Chọn giao diện…")).width(170.0).show_ui(ui, |ui| {
                 for pal in all_themes() {
                     let text = if pal.id.starts_with(CUSTOM_PREFIX) { format!("★ {}", pal.label) } else { pal.label.to_string() };
                     if ui.selectable_label(false, text).clicked() {
@@ -1380,6 +1455,9 @@ impl ThemeEditor {
                 self.reset_to_base();
             }
         });
+        if with_custom(|l| self.replaces_other(&names(l))) {
+            ui.add(egui::Label::new(egui::RichText::new(t("⚠ Đã có giao diện tên này: lưu sẽ thay giao diện đó. Đổi tên để giữ cả hai.")).size(12.0).color(warn_color(p))).wrap());
+        }
     }
 
     /// One row per colour: swatch picker, hex field, name.
@@ -1390,7 +1468,7 @@ impl ThemeEditor {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
                 let mut rgb = [colors[i].r(), colors[i].g(), colors[i].b()];
-                ui.spacing_mut().interact_size = egui::vec2(40.0, 26.0);
+                ui.spacing_mut().interact_size = egui::vec2(40.0, 30.0);
                 if egui::color_picker::color_edit_button_srgb(ui, &mut rgb).changed() {
                     colors[i] = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                     self.hex[i] = to_hex(colors[i]);
@@ -1441,15 +1519,15 @@ impl ThemeEditor {
             ui.label(egui::RichText::new(format!("✓ {}", t("Mọi cặp màu đều đủ tương phản (WCAG)"))).color(ok_color(p)));
             return;
         }
-        let mut apply = None;
         for (c, r) in &issues {
-            // The text wraps in the column with its fix under it: side by side they ran under the preview.
             let line = egui::RichText::new(tf(format!("⚠ {}: {:.2}:1, cần {}:1", t(c.label), r, c.min))).size(12.0).color(warn_color(p));
             ui.add(egui::Label::new(line).wrap());
-            let Some((slot, col)) = suggest(&self.theme, c.key) else {
-                ui.label(egui::RichText::new(t("dùng Tự sửa")).size(11.0).color(p.fg3)).on_hover_text(t("Cần đổi nhiều màu cùng lúc: bấm “Tự sửa tương phản”"));
-                continue;
-            };
+        }
+        ui.add_space(4.0);
+        let keys: Vec<&str> = issues.iter().map(|(c, _)| c.key).collect();
+        let (fixes, needs_auto) = group_fixes(&self.theme, &keys);
+        let mut apply = None;
+        for Fix { slot, color: col, count } in fixes {
             ui.horizontal(|ui| {
                 ui.set_min_height(30.0);
                 let (sw, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
@@ -1459,7 +1537,13 @@ impl ThemeEditor {
                     apply = Some((slot, col));
                 }
                 ui.label(egui::RichText::new(t(SLOTS[slot])).size(12.0).color(p.fg2));
+                if count > 1 {
+                    ui.label(egui::RichText::new(tf(format!("sửa {count} cảnh báo"))).size(12.0).color(p.fg3));
+                }
             });
+        }
+        if needs_auto {
+            ui.label(egui::RichText::new(t("dùng Tự sửa")).size(11.0).color(p.fg3)).on_hover_text(t("Cần đổi nhiều màu cùng lúc: bấm “Tự sửa tương phản”"));
         }
         if let Some((slot, col)) = apply {
             self.set_slot(slot, col);
@@ -1476,6 +1560,7 @@ impl ThemeEditor {
             if ui.add_enabled(self.theme.valid(), save).clicked() {
                 match save_custom(&self.theme) {
                     Ok(pal) => {
+                        self.mark_loaded(Some(self.theme.name.trim().to_string()));
                         kit::toast(ui.ctx(), kit::Kind::Ok, tf(format!("Đã lưu giao diện {}", self.theme.name.trim())));
                         *out = Some(pal);
                     }
@@ -1532,14 +1617,15 @@ impl ThemeEditor {
         use crate::i18n::{t, tf};
         use crate::kit;
         let saved = with_custom(|l| l.clone());
-        ui.horizontal(|ui| {
-            caption(ui, p, t("GIAO DIỆN ĐÃ LƯU"));
-            kit::badge(ui, p, &saved.len().to_string());
-        });
+        // Only the hint when there are none: a heading with a 0 pushed it out of a low window.
         if saved.is_empty() {
             ui.label(egui::RichText::new(t("Chưa có giao diện tuỳ chỉnh. Chỉnh màu rồi bấm “Lưu và dùng”.")).size(12.0).color(p.fg3));
             return;
         }
+        ui.horizontal(|ui| {
+            caption(ui, p, t("GIAO DIỆN ĐÃ LƯU"));
+            kit::badge(ui, p, &saved.len().to_string());
+        });
         ui.vertical(|ui| {
             for th in &saved {
                 let editing = th.name == self.theme.name.trim();
@@ -1551,6 +1637,10 @@ impl ThemeEditor {
                         swatches(ui, p, th);
                         if let Some((old, new)) = self.renaming.as_mut().filter(|(o, _)| *o == th.name) {
                             let r = ui.add_sized([180.0, 30.0], egui::TextEdit::singleline(new).char_limit(40).align(egui::Align2::LEFT_CENTER));
+                            // Ready to type: the field got the focus only after a click in it.
+                            if std::mem::take(&mut self.focus_rename) {
+                                r.request_focus();
+                            }
                             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             let (old, new) = (old.clone(), new.clone());
                             if enter || ui.add(kit::primary(t("Đổi tên"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
@@ -1558,6 +1648,10 @@ impl ThemeEditor {
                                     Ok(pal) => {
                                         if self.theme.name.trim() == old {
                                             self.theme.name = pal.label.to_string();
+                                        }
+                                        if self.editing.as_deref() == Some(old.as_str()) {
+                                            self.loaded.name = pal.label.to_string();
+                                            self.editing = Some(pal.label.to_string());
                                         }
                                         if p.id == format!("{CUSTOM_PREFIX}{old}") {
                                             *out = Some(pal);
@@ -1580,11 +1674,14 @@ impl ThemeEditor {
                                 if kit::btn(ui, p, "", t("Huỷ")).clicked() {
                                     self.confirm_delete = None;
                                 }
-                                let del = egui::Button::new(egui::RichText::new(t("Xoá")).color(Color32::WHITE)).fill(danger_fill()).corner_radius(7).min_size(egui::vec2(0.0, 30.0));
-                                if ui.add(del).clicked() {
+                                if kit::danger_btn(ui, p, "", t("Xoá")).clicked() {
                                     self.confirm_delete = None;
                                     match delete_custom(&th.name) {
                                         Ok(()) => {
+                                            // Its colours stay in the editor, now as a new theme.
+                                            if self.editing.as_deref() == Some(th.name.as_str()) {
+                                                self.editing = None;
+                                            }
                                             kit::toast(ui.ctx(), kit::Kind::Info, tf(format!("Đã xoá giao diện {}", th.name)));
                                             if p.id == th.id() {
                                                 *out = Some(preset(&th.base));
@@ -1606,6 +1703,7 @@ impl ThemeEditor {
                             }
                             if kit::btn(ui, p, "", t("Đổi tên")).clicked() {
                                 self.renaming = Some((th.name.clone(), th.name.clone()));
+                                self.focus_rename = true;
                                 self.confirm_delete = None;
                             }
                             if kit::btn(ui, p, "", t("Nhân bản")).clicked() {
@@ -1656,11 +1754,6 @@ fn warn_color(p: &Palette) -> Color32 {
     readable(if p.dark { hex(0xff7b72) } else { hex(0xd1242f) }, p.bg, p.fg, 4.5)
 }
 
-/// A red that holds white text (the confirm-delete button).
-fn danger_fill() -> Color32 {
-    readable(hex(0xd1242f), Color32::WHITE, Color32::BLACK, 4.5)
-}
-
 /// "AAA", "AA" or "Thấp" for a ratio against the check's minimum.
 fn grade(r: f32, min: f32) -> &'static str {
     if r >= 7.0 && min >= 4.5 || r >= 4.5 && min < 4.5 {
@@ -1708,7 +1801,8 @@ fn preview_card(ui: &mut egui::Ui, pp: &Palette, sample: &mut String) {
         ui.style_mut().visuals = visuals(pp);
         egui::Frame::new().fill(pp.bg).stroke(Stroke::new(1.0, pp.border)).corner_radius(10).show(ui, |ui| {
             ui.set_width(320.0);
-            ui.spacing_mut().item_spacing.y = 6.0;
+            // No gap between the strip and its line: the page colour showed through there.
+            ui.spacing_mut().item_spacing.y = 0.0;
             // Toolbar strip.
             egui::Frame::new().fill(pp.panel).corner_radius(CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 }).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1722,8 +1816,9 @@ fn preview_card(ui: &mut egui::Ui, pp: &Palette, sample: &mut String) {
             });
             let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
             ui.painter().rect_filled(line, 0.0, pp.border);
-            egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 12 }).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 12 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
                 ui.label(egui::RichText::new(t("Chữ phụ: mô tả ngắn")).color(pp.fg2));
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(t("Gợi ý: chữ mờ nhất")).size(11.0).color(pp.fg3));
@@ -1758,7 +1853,7 @@ fn preview_table(ui: &mut egui::Ui, pp: &Palette) {
             painter.hline(r.left() + 1.0..=r.right() - 1.0, r.top(), Stroke::new(1.0, pp.border));
         }
         for (j, cell) in row.iter().enumerate() {
-            let (font, color) = if i == 0 { (egui::FontId::new(11.5, semibold()), pp.fg2) } else if j == 0 { (egui::FontId::monospace(12.0), pp.fg) } else { (egui::FontId::proportional(12.5), if i == 3 && j == 1 { pp.accent } else { pp.fg2 }) };
+            let (font, color) = if i == 0 { (egui::FontId::new(11.5, semibold()), pp.fg2) } else if j == 0 { (egui::FontId::monospace(12.0), pp.fg) } else { (egui::FontId::proportional(12.5), if i == 3 && j == 1 { crate::kit::bad_text(pp) } else { pp.fg2 }) };
             let color = if i == 2 { pp.fg } else { color };
             painter.text(egui::pos2(r.left() + cols[j], r.center().y), egui::Align2::LEFT_CENTER, *cell, font, color);
         }
@@ -1779,7 +1874,20 @@ fn preview_code(ui: &mut egui::Ui, pp: &Palette) {
 /// The editor without state in the shell: the state lives in egui memory until `reset_editor`.
 pub fn editor_ui(ui: &mut egui::Ui, current: &Palette) -> Option<Palette> {
     let id = egui::Id::NULL.with("theme-editor-state");
-    let mut ed = ui.ctx().data(|d| d.get_temp::<ThemeEditor>(id)).unwrap_or_else(|| ThemeEditor::new(current));
+    let mut ed = ui.ctx().data(|d| d.get_temp::<ThemeEditor>(id)).unwrap_or_else(|| {
+        let mut ed = ThemeEditor::new(current);
+        // Screenshot runs: DEVSUITE_NATIVE_THEME_EDITOR=rename|delete|taken opens that state.
+        if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() {
+            let first = with_custom(|l| l.first().map(|t| t.name.clone())).unwrap_or_default();
+            match std::env::var("DEVSUITE_NATIVE_THEME_EDITOR").as_deref() {
+                Ok("rename") => ed.renaming = Some((first.clone(), first)),
+                Ok("delete") => ed.confirm_delete = Some(first),
+                Ok("taken") => ed.theme.name = first,
+                _ => {}
+            }
+        }
+        ed
+    });
     let out = ed.ui(ui, current);
     ui.ctx().data_mut(|d| d.insert_temp(id, ed));
     out
@@ -1790,7 +1898,8 @@ pub fn reset_editor(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<ThemeEditor>(egui::Id::NULL.with("theme-editor-state")));
 }
 
-/// The editor in its own window ("Tuỳ chỉnh giao diện"). Closing it resets the editor.
+/// The editor in its own window ("Tuỳ chỉnh giao diện"). Closing it resets the editor, unless it
+/// holds unsaved changes.
 pub fn editor_window(ctx: &egui::Context, open: &mut bool, current: &Palette) -> Option<Palette> {
     // Screenshot runs open it with DEVSUITE_NATIVE_THEME_EDITOR=1.
     let mut shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() && std::env::var_os("DEVSUITE_NATIVE_THEME_EDITOR").is_some();
@@ -1801,13 +1910,24 @@ pub fn editor_window(ctx: &egui::Context, open: &mut bool, current: &Palette) ->
     let mut out = None;
     let screen = ctx.content_rect();
     let w = EDITOR_W.min(screen.width() - 40.0).max(200.0);
-    let win = egui::Window::new(crate::i18n::t("Tuỳ chỉnh giao diện")).id(egui::Id::NULL.with("theme-editor-window")).open(open).collapsible(false).resizable(false);
+    let title = egui::RichText::new(crate::i18n::t("Tuỳ chỉnh giao diện")).font(egui::FontId::new(15.0, semibold()));
+    let win = egui::Window::new(title).id(egui::Id::NULL.with("theme-editor-window")).open(open).collapsible(false).resizable(false);
     win.pivot(egui::Align2::CENTER_CENTER).default_pos(screen.center()).default_width(w).show(ctx, |ui| {
         ui.set_width(w);
         out = editor_ui(ui, current);
     });
     if !*open {
-        reset_editor(ctx);
+        // Colours closed by mistake (the window's ×) are not lost: they are there on reopening.
+        let id = egui::Id::NULL.with("theme-editor-state");
+        if let Some(mut e) = ctx.data(|d| d.get_temp::<ThemeEditor>(id)).filter(|e| e.unsaved()) {
+            // Only the colours: a half-done delete or rename does not wait for the next opening.
+            e.confirm_delete = None;
+            e.renaming = None;
+            ctx.data_mut(|d| d.insert_temp(id, e));
+            crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Màu chưa lưu vẫn được giữ: mở lại trình chỉnh giao diện để làm tiếp"));
+        } else {
+            reset_editor(ctx);
+        }
     }
     out
 }
@@ -2452,6 +2572,23 @@ mod tests {
     }
 
     #[test]
+    fn the_editor_knows_what_saving_replaces() {
+        let mut e = ThemeEditor::new(&PRESETS[0]);
+        assert!(!e.unsaved());
+        e.theme.name = "Mine".into();
+        assert!(e.unsaved());
+        assert!(e.replaces_other(&["Mine", "Other"]));
+        assert!(!e.replaces_other(&["Other"]));
+        // Editing "Mine" itself: saving over it is what is wanted, over "Other" is not.
+        let mine = e.theme.clone();
+        e.edit_saved(&mine);
+        assert!(!e.unsaved());
+        assert!(!e.replaces_other(&["Mine", "Other"]));
+        e.theme.name = " Other ".into();
+        assert!(e.replaces_other(&["Mine", "Other"]));
+    }
+
+    #[test]
     fn unique_names() {
         assert_eq!(unique_name(" X ", &[]), "X");
         assert_eq!(unique_name("X", &["X"]), "X (2)");
@@ -2531,6 +2668,31 @@ mod tests {
         }
         // Nothing to suggest for an unknown key.
         assert!(suggest(&cases[0], "nope").is_none());
+    }
+
+    #[test]
+    fn grouped_fixes_settle_all_their_checks() {
+        let pale = theme("Pale", 0xfffbfc, 0xfbf0f3, 0x8a8f96, 0xecd6de, 0xf0a0b8);
+        let issues = |t: &CustomTheme| contrast_issues(&preview_palette(t)).into_iter().map(|(c, _)| c.key).collect::<Vec<_>>();
+        let keys = issues(&pale);
+        let (fixes, none) = group_fixes(&pale, &keys);
+        assert!(!none);
+        // One change per slot, and together they stand for every warning.
+        let mut slots: Vec<usize> = fixes.iter().map(|f| f.slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), fixes.len());
+        assert_eq!(fixes.iter().map(|f| f.count).sum::<usize>(), keys.len());
+        // Applying the text fix leaves no text warning behind.
+        let fix = fixes.iter().find(|f| f.slot == 2).expect("the text is too pale");
+        assert!(fix.count > 1);
+        let mut fixed = pale.clone();
+        let mut c = fixed.colors().unwrap();
+        c[2] = fix.color;
+        fixed.set_colors(c);
+        let left = issues(&fixed);
+        assert!(!left.iter().any(|k| k.starts_with("fg") || *k == "disabled-bg"), "{left:?}");
+        assert_eq!(group_fixes(&pale, &[]), (vec![], false));
     }
 
     #[test]
