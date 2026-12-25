@@ -8919,6 +8919,10 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("File lớn: chỉ hiện phần đầu", "Large file: only the beginning is shown"),
             ("Giá trị không hợp với thẻ {tag}", "The value does not fit the tag {tag}"),
             ("Hỗ trợ: map, list, neo & và *, gộp <<, thẻ !Ref !!str, khối | >, [ ] { }, chú thích; nhiều tài liệu --- thành mảng", "Supports: maps, lists, & and * anchors, << merges, !Ref !!str tags, | > blocks, [ ] { }, comments; several --- documents become a list"),
+            ("Chọn giao diện…", "Choose a theme…"),
+            ("⚠ Đã có giao diện tên này: lưu sẽ thay giao diện đó. Đổi tên để giữ cả hai.", "⚠ A theme with this name exists: saving will replace it. Rename this one to keep both."),
+            ("sửa {count} cảnh báo", "fixes {count} warnings"),
+            ("Màu chưa lưu vẫn được giữ: mở lại trình chỉnh giao diện để làm tiếp", "Unsaved colours are kept: reopen the theme editor to continue"),
         ])
     })
 }
