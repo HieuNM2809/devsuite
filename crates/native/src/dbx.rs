@@ -219,9 +219,10 @@ fn strip_open(sql: &str, engine: &str) -> (String, bool) {
             exec = false;
             out.push(' ');
             i += 2;
-        } else if bs_escapes(engine) && c[i] == '/' && c.get(i + 1) == Some(&'*') && c.get(i + 2) == Some(&'!') {
-            // MySQL runs the text of `/*!50001 DROP TABLE t */`: it is read as code.
-            i += 3;
+        } else if bs_escapes(engine) && c[i] == '/' && c.get(i + 1) == Some(&'*') && (c.get(i + 2) == Some(&'!') || c.get(i + 2) == Some(&'M') && c.get(i + 3) == Some(&'!')) {
+            // MySQL runs the text of `/*!50001 DROP TABLE t */`, MariaDB also that of
+            // `/*M!100100 … */`: it is read as code.
+            i += if c[i + 2] == 'M' { 4 } else { 3 };
             while i < c.len() && c[i].is_ascii_digit() {
                 i += 1;
             }
@@ -285,21 +286,55 @@ pub fn is_write(sql: &str, engine: &str) -> bool {
         || ranges.iter().any(|&(a, b)| {
             strip(&c[a..b].iter().collect::<String>(), engine).split(';').any(|st| {
                 let words: Vec<String> = st.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
-                // SQLite `PRAGMA foreign_keys = OFF` changes the database; `PRAGMA table_info(t)` reads.
-                words_write(&words) || words.first().is_some_and(|w| w == "pragma") && st.contains('=')
+                words_write(&words) || words.first().is_some_and(|w| w == "pragma") && pragma_write(st)
             })
         })
+}
+
+/// A SQLite PRAGMA (without strings and comments) may change something: `name = value`, `name(value)`
+/// (the same thing written otherwise) unless the argument only says what to read, and the ones
+/// that act by themselves.
+fn pragma_write(st: &str) -> bool {
+    const READ: [&str; 10] = ["table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check"];
+    const ACT: [&str; 4] = ["optimize", "incremental_vacuum", "wal_checkpoint", "shrink_memory"];
+    if st.contains('=') {
+        return true;
+    }
+    let (head, arg) = st.split_once('(').map_or((st, false), |(h, _)| (h, true));
+    // The last word: `PRAGMA main.table_info(t)`.
+    let name = head.split(|c: char| !c.is_alphanumeric() && c != '_').rfind(|w| !w.is_empty()).unwrap_or("").to_lowercase();
+    ACT.contains(&name.as_str()) || arg && !READ.contains(&name.as_str())
 }
 
 /// `is_write` for one statement, as lower-case words without strings and comments.
 fn words_write(words: &[String]) -> bool {
     // `bulk`: SQL Server BULK INSERT; `shutdown`, `restore`, `install` / `uninstall` (MySQL plugins).
-    const W: [&str; 40] = [
+    // `stop`, `change`: MySQL replication; the last line SQL Server's.
+    const W: [&str; 53] = [
         "insert", "update", "delete", "drop", "truncate", "alter", "create", "replace", "rename", "grant", "revoke", "merge", "upsert", "call", "exec", "execute", "do", "copy", "load", "import", "lock", "vacuum", "reindex", "cluster", "comment", "refresh", "attach", "detach", "optimize", "repair", "flush", "kill", "purge", "reassign", "discard", "bulk",
-        "shutdown", "restore", "install", "uninstall",
+        "shutdown", "restore", "install", "uninstall", "stop", "change", "binlog", "clone", "security",
+        "backup", "dbcc", "deny", "disable", "enable", "reconfigure", "writetext", "updatetext",
     ];
     let Some(first) = words.first().map(String::as_str) else { return false };
-    if first == "explain" {
+    const DML: [&str; 6] = ["insert", "update", "delete", "replace", "merge", "with"];
+    let second = words.get(1).map_or("", String::as_str);
+    // MariaDB `ANALYZE [FORMAT=JSON] DELETE …` runs the statement; ANALYZE TABLE only counts.
+    if matches!(first, "analyze" | "analyse") {
+        return !matches!(second, "table" | "tables" | "local" | "no_write_to_binlog") && words.iter().position(|w| DML.contains(&w.as_str())).is_some_and(|i| words_write(&words[i..]));
+    }
+    // START TRANSACTION and a session's RESET change no data; replication and the logs do.
+    if first == "start" {
+        return matches!(second, "replica" | "slave" | "group_replication");
+    }
+    if first == "reset" {
+        return matches!(second, "master" | "replica" | "slave" | "query" | "binary" | "persist");
+    }
+    // Blocks that hold statements (MariaDB BEGIN NOT ATOMIC, SQL Server IF / WHILE / DECLARE), and
+    // MariaDB `SET STATEMENT … FOR DELETE …`.
+    if (matches!(first, "begin" | "if" | "while" | "declare") || first == "set" && second == "statement") && words.iter().skip(1).any(|w| W.contains(&w.as_str())) {
+        return true;
+    }
+    if matches!(first, "explain" | "describe" | "desc") {
         // Plain EXPLAIN only plans; with ANALYZE the statement runs. Judge the statement itself
         // (the first verb after the options); none found: held, to be safe.
         if !words.iter().any(|w| w == "analyze" || w == "analyse") {
@@ -317,11 +352,12 @@ fn words_write(words: &[String]) -> bool {
     }
     // MySQL SET GLOBAL / PERSIST changes the server for everyone, SET PASSWORD an account; a
     // plain SET only the session.
-    if first == "set" && words.get(1).is_some_and(|w| matches!(w.as_str(), "global" | "persist" | "persist_only" | "password")) {
+    // (`SET a = 1, GLOBAL b = 2` too.)
+    if first == "set" && (matches!(second, "password" | "default") || words.iter().any(|w| matches!(w.as_str(), "global" | "persist" | "persist_only"))) {
         return true;
     }
     // PostgreSQL functions that act when selected: end sessions, move sequences, files.
-    const ACTS: [&str; 11] = ["pg_terminate_backend", "pg_cancel_backend", "setval", "nextval", "pg_reload_conf", "lo_unlink", "lo_import", "lo_export", "pg_drop_replication_slot", "pg_switch_wal", "dblink_exec"];
+    const ACTS: [&str; 20] = ["pg_terminate_backend", "pg_cancel_backend", "setval", "nextval", "pg_reload_conf", "lo_unlink", "lo_import", "lo_export", "pg_drop_replication_slot", "pg_switch_wal", "dblink_exec", "dblink", "lo_create", "lo_put", "lo_from_bytea", "pg_promote", "pg_rotate_logfile", "pg_create_restore_point", "pg_replication_slot_advance", "pg_logical_emit_message"];
     if words.iter().any(|w| ACTS.contains(&w.as_str())) {
         return true;
     }
@@ -921,7 +957,8 @@ pub fn dangers(sql: &str, engine: &str) -> Vec<(&'static str, String)> {
         let analyze = || strip(&text, engine).split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("analyze") || w.eq_ignore_ascii_case("analyse"));
         let k = match top.first().map(String::as_str) {
             Some("with") => top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")),
-            Some("explain") if analyze() => top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")),
+            // MariaDB: `ANALYZE DELETE FROM t` runs it.
+            Some("explain" | "analyze" | "analyse" | "describe" | "desc") if analyze() => top.iter().position(|w| matches!(w.as_str(), "select" | "insert" | "update" | "delete")),
             _ => Some(0),
         };
         let Some(k) = k.filter(|k| *k < top.len()) else { continue };
@@ -1249,10 +1286,18 @@ pub fn can_write() -> bool {
     std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none()
 }
 
+/// The longest query kept in the history, in bytes.
+const HISTORY_MAX_SQL: usize = 100_000;
+
 /// Adds a query to the history (newest last). Running it again moves it to the end and keeps its
-/// pin; past `max`, the oldest entries that are not pinned go (pinned ones may pass it).
+/// pin; past `max`, the oldest entries that are not pinned go (pinned ones may pass it). A script
+/// above `HISTORY_MAX_SQL` (a pasted dump) is not kept: it made the history file, written after
+/// every run, huge; and a shortened one would be run again incomplete.
 pub fn history_add(list: &mut Vec<Value>, conn: &str, db: Option<&str>, sql: &str, at: &str, max: usize) {
     let sql = sql.trim();
+    if sql.len() > HISTORY_MAX_SQL {
+        return;
+    }
     let pin = list.iter().any(|h| h["sql"].as_str() == Some(sql) && h["pin"].as_bool().unwrap_or(false));
     list.retain(|h| h["sql"].as_str() != Some(sql));
     let mut h = serde_json::json!({ "sql": sql, "conn": conn, "db": db, "at": at });
@@ -1324,8 +1369,12 @@ pub fn history_result(list: &mut [Value], sql: &str, ms: u64, rows: u64, err: Op
 pub fn fmt_ms(ms: u64) -> String {
     match ms {
         0..=999 => format!("{ms} ms"),
-        1_000..=59_999 => format!("{:.1} s", ms as f64 / 1000.0),
-        _ => format!("{} m {:02} s", ms / 60_000, ms / 1000 % 60),
+        // From 59 950 on it would round to "60.0 s".
+        1_000..=59_949 => format!("{:.1} s", ms as f64 / 1000.0),
+        _ => {
+            let s = (ms + 500) / 1000;
+            format!("{} m {:02} s", s / 60, s % 60)
+        }
     }
 }
 
@@ -1483,10 +1532,23 @@ pub fn default_name(sql: &str) -> String {
     }
 }
 
-/// Saves a query under a name for a connection, replacing one of the same name.
+/// Saves a query under a name for a connection, replacing one of the same name. Without a name it
+/// gets an automatic one, which never replaces another query: two long queries that start alike
+/// have the same one, so the second becomes "… (2)".
 pub fn saved_upsert(list: &mut Vec<Value>, conn: &str, name: &str, db: Option<&str>, sql: &str) {
     let name = name.trim();
-    let name = if name.is_empty() { default_name(sql) } else { name.to_string() };
+    let name = if name.is_empty() {
+        let base = default_name(sql);
+        let taken = |n: &str| list.iter().any(|s| s["conn"] == conn && s["name"] == n && !(s["sql"].as_str() == Some(sql.trim()) && s["db"].as_str() == db));
+        let (mut n, mut k) = (base.clone(), 2);
+        while taken(&n) {
+            n = format!("{base} ({k})");
+            k += 1;
+        }
+        n
+    } else {
+        name.to_string()
+    };
     let item = serde_json::json!({ "conn": conn, "name": name, "db": db, "sql": sql.trim() });
     match list.iter_mut().find(|s| s["conn"] == conn && s["name"] == name.as_str()) {
         Some(s) => *s = item,
@@ -1549,9 +1611,12 @@ pub fn saved_of(conn: &str) -> Vec<Value> {
 /// The first table a query reads (`FROM x`), without quotes: the target of copied INSERTs.
 pub fn first_table(sql: &str) -> Option<String> {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)\bfrom\s+((?:[`"\[]?[\w$]+[`"\]]?\s*\.\s*)*[`"\[]?[\w$]+[`"\]]?)"#).unwrap());
-    let m = re.captures(sql)?.get(1)?.as_str().to_string();
-    Some(m.chars().filter(|c| !"`\"[] \t\r\n".contains(*c)).collect())
+    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)\bfrom\s+((?:(?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+)\s*\.\s*)*(?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+))"#).unwrap());
+    // Each part on its own: a quoted name may hold spaces (`"Order details"`).
+    static PART: OnceLock<regex::Regex> = OnceLock::new();
+    let part = PART.get_or_init(|| regex::Regex::new(r#"`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$]+"#).unwrap());
+    let m = re.captures(sql)?.get(1)?.as_str();
+    Some(part.find_iter(m).map(|x| unquote(x.as_str())).collect::<Vec<_>>().join("."))
 }
 
 /// Orders grid cells: NULL first, then booleans, numbers, numeric text by value, other text
@@ -1960,13 +2025,15 @@ pub fn format_sql(sql: &str) -> String {
 /// Names the query editor completes: (text, kind) where kind is "keyword", "table" or "column".
 pub fn completion_words(tables: &[Value]) -> Vec<(String, &'static str)> {
     let mut out: Vec<(String, &'static str)> = vec![];
+    // A set: looking through the list was slow with thousands of columns.
+    let mut seen = std::collections::HashSet::new();
     for t in tables {
         if let Some(n) = t["table"]["name"].as_str() {
             out.push((n.to_string(), "table"));
         }
         for c in t["columns"].as_array().into_iter().flatten() {
             if let Some(n) = c["name"].as_str() {
-                if !out.iter().any(|(x, k)| x == n && *k == "column") {
+                if seen.insert(n) {
                     out.push((n.to_string(), "column"));
                 }
             }
@@ -2152,14 +2219,17 @@ fn suggest_by(pool: &[(String, &'static str)], word: &str, all: bool, max: usize
     }
     let mut head: Vec<(String, &'static str)> = vec![];
     let mut part: Vec<(String, &'static str)> = vec![];
+    let mut seen = std::collections::HashSet::new();
     for (w, k) in pool {
         let l = w.to_lowercase();
-        if l == lw || head.iter().chain(&part).any(|(x, _)| x == w) {
+        if l == lw {
             continue;
         }
         if l.starts_with(&lw) {
-            head.push((w.clone(), k));
-        } else if !lw.is_empty() && l.split(['_', '.']).skip(1).any(|p| p.starts_with(&lw)) {
+            if seen.insert(w) {
+                head.push((w.clone(), k));
+            }
+        } else if !lw.is_empty() && l.split(['_', '.']).skip(1).any(|p| p.starts_with(&lw)) && seen.insert(w) {
             part.push((w.clone(), k));
         }
     }
@@ -2302,6 +2372,11 @@ impl Complete {
         if !self.open || self.items.is_empty() {
             return;
         }
+        // Left open when its tab was hidden: Enter and the arrows belong to what has the focus now.
+        if !ctx.memory(|m| m.has_focus(id)) {
+            self.open = false;
+            return;
+        }
         let (down, up, pg_down, pg_up, pick, esc) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
@@ -2376,15 +2451,24 @@ impl Complete {
             return;
         }
         let r = out.galley.pos_from_cursor(cur.primary);
-        let pos = out.galley_pos + r.left_bottom().to_vec2() + egui::vec2(0.0, 2.0);
+        // Under the line, or over it when there is no room: moved up by the window edge, the list
+        // covered the line being typed.
+        const ROW: f32 = 22.0;
+        let height = self.items.len().min(10) as f32 * ROW + 36.0;
+        let (top, bottom) = (out.galley_pos.y + r.top(), out.galley_pos.y + r.bottom());
+        let screen = ui.ctx().content_rect();
+        let above = bottom + 2.0 + height > screen.bottom() && top - 2.0 - height >= screen.top();
+        let pos = egui::pos2(out.galley_pos.x + r.left(), if above { top - 2.0 } else { bottom + 2.0 });
+        let pivot = if above { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP };
         let mut clicked = None;
         let scroll = std::mem::take(&mut self.scroll);
-        egui::Area::new(id.with("complete")).order(egui::Order::Foreground).fixed_pos(pos).show(ui.ctx(), |ui| {
+        egui::Area::new(id.with("complete")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).show(ui.ctx(), |ui| {
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(4).shadow(ui.visuals().popup_shadow).show(ui, |ui| {
                 ui.set_min_width(260.0);
-                egui::ScrollArea::vertical().id_salt("complete-list").max_height(22.0 * 10.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("complete-list").max_height(ROW * 10.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for (k, (w, kind)) in self.items.iter().enumerate() {
-                        let (rr, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(260.0), 22.0), egui::Sense::click());
+                        let (rr, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(260.0), ROW), egui::Sense::click());
                         if k == self.sel {
                             ui.painter().rect_filled(rr, 4.0, p.sel);
                             if scroll {
@@ -2480,6 +2564,16 @@ const NOTE_ESTIMATE: &str = "ước lượng số dòng lệch xa thực tế";
 /// Note of a sort that did not fit in memory (EXPLAIN ANALYZE).
 const NOTE_DISK: &str = "sắp xếp tràn ra đĩa";
 
+/// What to do about a note of a plan step, shown on hover.
+fn note_tip(note: &str) -> &'static str {
+    match note {
+        NOTE_ESTIMATE => "Thống kê của bảng có thể đã cũ: chạy ANALYZE cho bảng rồi xem lại kế hoạch",
+        NOTE_DISK => "Dữ liệu sắp xếp không vừa bộ nhớ: thêm index theo thứ tự cần, hoặc tăng work_mem",
+        NOTE_TEMP => "Kết quả trung gian được ghi ra bảng tạm: lọc bớt dòng trước, hoặc thêm index cho cột nhóm",
+        _ => "Một index đúng các cột sắp xếp / nhóm, theo đúng thứ tự, giúp bỏ được bước này",
+    }
+}
+
 /// The planner's row estimate is off by 10× or more (and by at least 100 rows): statistics may
 /// be stale (ANALYZE the table) or the condition is hard to estimate. Only with EXPLAIN ANALYZE.
 fn pg_misestimate(plan: Option<f64>, actual: Option<f64>) -> bool {
@@ -2528,9 +2622,14 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
             let cols: Vec<String> = set["columns"].as_array()?.iter().map(|c| c["name"].as_str().unwrap_or("").to_string()).collect();
             let ix = |n: &str| cols.iter().position(|c| c == n);
             let (id, parent, detail) = (ix("id")?, ix("parent")?, ix("detail")?);
+            // Subqueries kept as a result of their own: scanning one is no scan of a table.
+            let made: Vec<String> = rows.iter().filter_map(|r| {
+                let d = sv(&r[detail]).to_uppercase();
+                d.strip_prefix("MATERIALIZE ").or_else(|| d.strip_prefix("CO-ROUTINE ")).map(|n| n.trim().to_string())
+            }).collect();
             // `path` holds the ids above: a row that is its own parent, or a loop of rows, is not
             // walked again (no endless recursion); `path.len()` also bounds the depth.
-            fn build(rows: &[Value], pid: i64, id: usize, parent: usize, detail: usize, path: &mut Vec<i64>) -> Vec<PlanNode> {
+            fn build(rows: &[Value], pid: i64, id: usize, parent: usize, detail: usize, made: &[String], path: &mut Vec<i64>) -> Vec<PlanNode> {
                 if path.len() > 64 {
                     return vec![];
                 }
@@ -2541,16 +2640,18 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                     .map(|r| {
                         let d = sv(&r[detail]);
                         let up = d.to_uppercase();
-                        let warn = up.starts_with("SCAN") && !up.contains("USING") && !up.contains("CONSTANT ROW") && !up.contains("SUBQUERY");
-                        let notes = if up.contains("TEMP B-TREE") { vec![NOTE_SORT] } else { vec![] };
-                        let children = int_of(&r[id]).map(|k| build(rows, k, id, parent, detail, path)).unwrap_or_default();
+                        let warn = up.starts_with("SCAN") && !up.contains("USING") && !up.contains("CONSTANT ROW") && !up.contains("SUBQUERY") && !up.split_whitespace().nth(1).is_some_and(|n| made.iter().any(|m| m == n));
+                        // UNION / EXCEPT / INTERSECT only drop repeated rows with it.
+                        let set_op = ["UNION", "EXCEPT", "INTERSECT"].iter().any(|k| up.starts_with(k));
+                        let notes = if !up.contains("TEMP B-TREE") { vec![] } else if set_op { vec![NOTE_TEMP] } else { vec![NOTE_SORT] };
+                        let children = int_of(&r[id]).map(|k| build(rows, k, id, parent, detail, made, path)).unwrap_or_default();
                         PlanNode { warn, notes, title: d, children, ..Default::default() }
                     })
                     .collect();
                 path.pop();
                 out
             }
-            Some(PlanNode { title: "QUERY PLAN".into(), children: build(rows, 0, id, parent, detail, &mut vec![]), ..Default::default() })
+            Some(PlanNode { title: "QUERY PLAN".into(), children: build(rows, 0, id, parent, detail, &made, &mut vec![]), ..Default::default() })
         }
         _ => {
             let raw = rows.first()?.as_array()?.first()?;
@@ -2608,7 +2709,11 @@ pub fn parse_plan(engine: &str, set: &Value) -> Option<PlanNode> {
                     if n["using_filesort"] == true {
                         node.notes.push(NOTE_SORT);
                     }
-                    if n["using_temporary_table"] == true {
+                    // MariaDB gives the sort and the temporary table as steps of their own.
+                    if key == "filesort" {
+                        node.notes.push(NOTE_SORT);
+                    }
+                    if n["using_temporary_table"] == true || key == "temporary_table" {
                         node.notes.push(NOTE_TEMP);
                     }
                     // prefix_cost: this table and the ones joined before it; query_cost: all.
@@ -2758,6 +2863,8 @@ pub fn plan_ui(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize) {
         }
         ui.add_space(4.0);
     }
+    // Steps close together: more of the plan shows at once.
+    ui.spacing_mut().item_spacing.y = 3.0;
     plan_node(ui, p, n, depth, id);
 }
 
@@ -2784,7 +2891,8 @@ fn plan_node(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize, id: egu
         ui.set_min_height(22.0);
         ui.add_space(depth as f32 * 18.0);
         if n.children.is_empty() {
-            ui.add_space(16.0);
+            // As wide as the arrow with its gap, so the dots of steps side by side line up.
+            ui.allocate_space(egui::vec2(16.0, 18.0));
         } else {
             let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), egui::Sense::click());
             crate::icons::paint(ui, r, if open { "chevron-down" } else { "chevron-right" }, 12.0, if resp.hovered() { p.fg } else { p.fg3 });
@@ -2794,7 +2902,16 @@ fn plan_node(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize, id: egu
         }
         let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 18.0), egui::Sense::hover());
         ui.painter().circle_filled(r.center(), 4.0, if n.warn { warn } else { p.accent });
-        ui.label(RichText::new(&n.title).family(crate::theme::semibold()).color(p.fg));
+        // Cut to the room left of the marks: a long condition ran past the pane's edge.
+        let marks = if n.warn { 130.0 } else { 0.0 } + n.notes.len() as f32 * 190.0 + if n.weight > 0.0 { 130.0 } else { 0.0 } + if open { 0.0 } else { 80.0 };
+        let room = (ui.available_width() - marks - 8.0).max(180.0);
+        let font = egui::FontId::new(13.0, crate::theme::semibold());
+        let shown = crate::kit::elide_with(&n.title, room, |t| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x));
+        let cut = shown != n.title;
+        let title = ui.add(egui::Label::new(RichText::new(shown).font(font.clone()).color(p.fg)).wrap_mode(egui::TextWrapMode::Extend));
+        if cut {
+            title.on_hover_text(&n.title);
+        }
         if !open {
             let hidden = plan_stats(n).0;
             ui.label(RichText::new(crate::i18n::tf(format!("(+{hidden} bước)"))).size(11.5).color(p.fg3));
@@ -2803,7 +2920,7 @@ fn plan_node(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize, id: egu
             ui.label(RichText::new(crate::i18n::t("⚠ quét toàn bảng")).size(11.5).color(warn)).on_hover_text(crate::i18n::t("Đọc mọi dòng của bảng: cân nhắc thêm index cho điều kiện lọc / join"));
         }
         for &note in &n.notes {
-            ui.label(RichText::new(crate::i18n::t(note)).size(11.5).color(warn));
+            ui.label(RichText::new(crate::i18n::t(note)).size(11.5).color(warn)).on_hover_text(crate::i18n::t(note_tip(note)));
         }
         if n.weight > 0.0 {
             let w = n.weight.clamp(0.0, 1.0);
@@ -2818,7 +2935,7 @@ fn plan_node(ui: &mut egui::Ui, p: &Palette, n: &PlanNode, depth: usize, id: egu
         // The indent is a column of its own, so wrapped details stay under their step instead of
         // going back to the left edge.
         ui.horizontal_top(|ui| {
-            ui.add_space(depth as f32 * 18.0 + 26.0);
+            ui.add_space(depth as f32 * 18.0 + 38.0);
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| plan_details(ui, p, n));
             });
@@ -2872,7 +2989,8 @@ pub fn er_subset(tables: &[Value], filter: &str, max: usize) -> (Vec<Value>, usi
     let words: Vec<String> = filter.split([',', ' ']).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
     let hit: Vec<&Value> = tables.iter().filter(|t| words.is_empty() || words.iter().any(|w| name(t).contains(w))).collect();
     let matched = hit.len();
-    let mut keep: Vec<String> = hit.iter().map(|t| name(t)).collect();
+    let hit_names: std::collections::HashSet<String> = hit.iter().map(|t| name(t)).collect();
+    let mut keep = hit_names.clone();
     if !words.is_empty() {
         // Neighbours through foreign keys, both ways.
         for t in tables {
@@ -2880,13 +2998,12 @@ pub fn er_subset(tables: &[Value], filter: &str, max: usize) -> (Vec<Value>, usi
             let n = name(t);
             if keep.contains(&n) {
                 keep.extend(refs);
-            } else if refs.iter().any(|r| hit.iter().any(|h| name(h) == *r)) {
-                keep.push(n);
+            } else if refs.iter().any(|r| hit_names.contains(r)) {
+                keep.insert(n);
             }
         }
     }
     // Past `max`, neighbours go before the tables that match: those are what was asked for.
-    let hit_names: Vec<String> = hit.iter().map(|t| name(t)).collect();
     let mut out: Vec<Value> = tables.iter().filter(|t| hit_names.contains(&name(t))).chain(tables.iter().filter(|t| !hit_names.contains(&name(t)) && keep.contains(&name(t)))).cloned().collect();
     out.truncate(max);
     (out, matched)
@@ -2895,9 +3012,23 @@ pub fn er_subset(tables: &[Value], filter: &str, max: usize) -> (Vec<Value>, usi
 /// Mermaid `erDiagram` text for Strata's `/er` tables: columns with PK / FK marks, and one
 /// relationship per foreign key.
 pub fn er_mermaid(db: &str, tables: &[Value]) -> String {
-    let mut s = format!("---\ntitle: {db}\n---\nerDiagram\n");
+    // The title is YAML: a name like `a: b` or `2025` is quoted, or the diagram does not parse.
+    let plain = db.starts_with(|c: char| c.is_alphabetic()) && db.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) && !matches!(db.to_lowercase().as_str(), "true" | "false" | "null" | "yes" | "no" | "on" | "off");
+    let title = if plain { db.to_string() } else { Value::String(db.to_string()).to_string() };
+    let mut s = format!("---\ntitle: {title}\n---\nerDiagram\n");
+    let raw = |t: &Value| t["table"]["name"].as_str().unwrap_or("?").to_string();
+    // Two schemas may have a table of the same name: those carry their schema, or they would be
+    // drawn as one box.
+    let mut count: HashMap<String, usize> = HashMap::new();
     for t in tables {
-        let name = mm_ident(t["table"]["name"].as_str().unwrap_or("?"));
+        *count.entry(raw(t).to_lowercase()).or_default() += 1;
+    }
+    let shown = |t: &Value| match t["table"]["schema"].as_str().filter(|x| !x.is_empty()) {
+        Some(sc) if count.get(&raw(t).to_lowercase()).is_some_and(|n| *n > 1) => mm_ident(&format!("{sc}_{}", raw(t))),
+        _ => mm_ident(&raw(t)),
+    };
+    for t in tables {
+        let name = shown(t);
         let fk_cols: Vec<String> = t["foreign_keys"].as_array().into_iter().flatten().flat_map(|f| f["columns"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string))).collect();
         s += &format!("    {name} {{\n");
         for c in t["columns"].as_array().into_iter().flatten() {
@@ -2906,7 +3037,7 @@ pub fn er_mermaid(db: &str, tables: &[Value]) -> String {
             if c["primary_key"].as_bool().unwrap_or(false) {
                 keys.push("PK");
             }
-            if fk_cols.iter().any(|f| f == cn) {
+            if fk_cols.iter().any(|f| f.eq_ignore_ascii_case(cn)) {
                 keys.push("FK");
             }
             s += &format!("        {} {}{}\n", mm_type(c["data_type"].as_str().unwrap_or("")), mm_ident(cn), if keys.is_empty() { String::new() } else { format!(" {}", keys.join(",")) });
@@ -2914,14 +3045,27 @@ pub fn er_mermaid(db: &str, tables: &[Value]) -> String {
         s += "    }\n";
     }
     for t in tables {
-        let name = mm_ident(t["table"]["name"].as_str().unwrap_or("?"));
+        let name = shown(t);
         for f in t["foreign_keys"].as_array().into_iter().flatten() {
-            if !tables.iter().any(|x| x["table"]["name"] == f["ref_table"]) {
-                continue;
-            }
-            let target = mm_ident(f["ref_table"].as_str().unwrap_or("?"));
+            // Without case: SQLite keeps `REFERENCES Users` as typed for a table `users`.
+            let schema = f["ref_schema"].as_str().or(t["table"]["schema"].as_str());
+            let to = f["ref_table"].as_str().unwrap_or("");
+            let Some(target) = tables.iter().filter(|x| raw(x).eq_ignore_ascii_case(to)).min_by_key(|x| x["table"]["schema"].as_str() != schema).map(shown) else { continue };
+            let on: Vec<String> = f["columns"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_lowercase)).collect();
+            // The parent may be missing when a key column takes NULL; the child is at most one
+            // row when the key columns are its primary key or a unique index.
+            let nullable = t["columns"].as_array().into_iter().flatten().any(|c| c["nullable"] == true && c["primary_key"] != true && on.contains(&c["name"].as_str().unwrap_or("").to_lowercase()));
+            let same = |mut names: Vec<String>| {
+                let mut on = on.clone();
+                names.sort();
+                on.sort();
+                !on.is_empty() && names == on
+            };
+            let pk = t["columns"].as_array().into_iter().flatten().filter(|c| c["primary_key"] == true).filter_map(|c| c["name"].as_str().map(str::to_lowercase)).collect();
+            let unique = same(pk) || t["indexes"].as_array().into_iter().flatten().filter(|i| i["unique"] == true).any(|i| same(i["columns"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_lowercase)).collect()));
+            let link = format!("{}--{}", if nullable { "|o" } else { "||" }, if unique { "o|" } else { "o{" });
             let label = f["columns"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            s += &format!("    {target} ||--o{{ {name} : \"{}\"\n", label.replace('"', "'"));
+            s += &format!("    {target} {link} {name} : \"{}\"\n", label.replace('"', "'"));
         }
     }
     s
@@ -2937,7 +3081,8 @@ pub enum Diff {
     TableExtra(String),
     ColumnMissing(String, String, String),
     ColumnExtra(String, String),
-    /// (table, column, source type, target type)
+    /// (table, column, source type, target type); a type ends with ` NOT NULL` on the side that has
+    /// it when the two differ in that.
     TypeDiffers(String, String, String, String),
 }
 
@@ -2945,22 +3090,82 @@ fn cols(t: &Value) -> Vec<(String, String, bool)> {
     t["columns"].as_array().into_iter().flatten().map(|c| (c["name"].as_str().unwrap_or("").to_string(), c["data_type"].as_str().unwrap_or("").to_string(), c["nullable"].as_bool().unwrap_or(true))).collect()
 }
 
+/// Ends the type of the side that is NOT NULL in `Diff::TypeDiffers`.
+const NOT_NULL: &str = " NOT NULL";
+
+/// The missing tables of `diffs` with the ones their foreign keys point to first (a CREATE TABLE
+/// needs those to exist); the other differences follow in their order. Tables in a loop of keys
+/// stay as they come.
+fn create_order<'a>(source: &[Value], diffs: &'a [Diff]) -> Vec<&'a Diff> {
+    let (mut todo, rest): (Vec<&Diff>, Vec<&Diff>) = diffs.iter().partition(|d| matches!(d, Diff::TableMissing(_)));
+    let name = |d: &Diff| if let Diff::TableMissing(t) = d { t.to_lowercase() } else { String::new() };
+    let mut refs: HashMap<String, Vec<String>> = HashMap::new();
+    for t in source {
+        // The schema counts only for engines that have them (MySQL gives the database there).
+        let own = t["table"]["schema"].as_str();
+        let to = t["foreign_keys"].as_array().into_iter().flatten().map(|f| full_name(&serde_json::json!({ "table": { "name": f["ref_table"], "schema": own.map(|o| f["ref_schema"].as_str().unwrap_or(o)) } })).to_lowercase()).collect();
+        refs.insert(full_name(t).to_lowercase(), to);
+    }
+    let mut out = vec![];
+    while !todo.is_empty() {
+        let left: std::collections::HashSet<String> = todo.iter().map(|d| name(d)).collect();
+        let free = |d: &&Diff| {
+            let n = name(d);
+            refs.get(&n).is_none_or(|r| r.iter().all(|x| *x == n || !left.contains(x)))
+        };
+        let (ready, wait): (Vec<&Diff>, Vec<&Diff>) = todo.into_iter().partition(free);
+        if ready.is_empty() {
+            out.extend(wait);
+            break;
+        }
+        out.extend(ready);
+        todo = wait;
+    }
+    out.extend(rest);
+    out
+}
+
+/// A table's name for the comparison: with its schema (PostgreSQL), but `public`.
+fn full_name(t: &Value) -> String {
+    let n = t["table"]["name"].as_str().unwrap_or("");
+    match t["table"]["schema"].as_str().filter(|s| !s.is_empty() && *s != "public") {
+        Some(s) => format!("{s}.{n}"),
+        None => n.to_string(),
+    }
+}
+
+/// The same table on both sides: name without case, and schema when both have one (`a.t` and `b.t`
+/// are two tables; MySQL and SQLite tables have none).
+fn same_table(a: &Value, b: &Value) -> bool {
+    let schema = |t: &Value| t["table"]["schema"].as_str().filter(|s| !s.is_empty()).map(str::to_lowercase);
+    let name = |t: &Value| t["table"]["name"].as_str().unwrap_or("").to_lowercase();
+    name(a) == name(b) && match (schema(a), schema(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
+}
+
 /// What the target lacks or has extra compared with the source.
 pub fn diff(source: &[Value], target: &[Value]) -> Vec<Diff> {
-    let name = |t: &Value| t["table"]["name"].as_str().unwrap_or("").to_string();
-    let find = |list: &[Value], n: &str| list.iter().find(|t| name(t).eq_ignore_ascii_case(n)).cloned();
+    let is_pk = |t: &Value, c: &str| t["columns"].as_array().into_iter().flatten().any(|x| x["primary_key"] == true && x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(c)));
     let mut out = vec![];
     for s in source {
-        let n = name(s);
-        match find(target, &n) {
+        let n = full_name(s);
+        match target.iter().find(|t| same_table(s, t)) {
             None => out.push(Diff::TableMissing(n)),
             Some(t) => {
-                let tc = cols(&t);
-                for (c, ty, _) in cols(s) {
+                let tc = cols(t);
+                for (c, ty, null) in cols(s) {
                     match tc.iter().find(|x| x.0.eq_ignore_ascii_case(&c)) {
                         None => out.push(Diff::ColumnMissing(n.clone(), c, ty)),
-                        Some(x) if !x.1.eq_ignore_ascii_case(&ty) => out.push(Diff::TypeDiffers(n.clone(), c, ty, x.1.clone())),
-                        _ => {}
+                        Some(x) => {
+                            // Not for key columns: engines report those either way.
+                            let nulls = null != x.2 && !is_pk(s, &c) && !is_pk(t, &c);
+                            if nulls || !x.1.eq_ignore_ascii_case(&ty) {
+                                let side = |ty: &str, null: bool| if nulls && !null { format!("{ty}{NOT_NULL}") } else { ty.to_string() };
+                                out.push(Diff::TypeDiffers(n.clone(), c, side(&ty, null), side(&x.1, x.2)));
+                            }
+                        }
                     }
                 }
                 for (c, _, _) in tc {
@@ -2972,8 +3177,8 @@ pub fn diff(source: &[Value], target: &[Value]) -> Vec<Diff> {
         }
     }
     for t in target {
-        if find(source, &name(t)).is_none() {
-            out.push(Diff::TableExtra(name(t)));
+        if !source.iter().any(|s| same_table(s, t)) {
+            out.push(Diff::TableExtra(full_name(t)));
         }
     }
     out
@@ -2984,11 +3189,19 @@ pub fn diff(source: &[Value], target: &[Value]) -> Vec<Diff> {
 pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
     // Names quoted (and their quote characters doubled) for the target engine.
     let q = |s: &str| ident(engine, s);
+    let table = |t: &str| source.iter().find(|x| full_name(x) == t);
+    // With its schema for the engines that have them.
+    let qt = |t: &str| match table(t) {
+        Some(x) => qualified(engine, x["table"]["schema"].as_str().filter(|_| engine.starts_with("postgres") || matches!(engine, "mssql" | "sqlserver")), x["table"]["name"].as_str().unwrap_or(t)),
+        None => q(t),
+    };
+    let column = |t: &str, c: &str| table(t).and_then(|x| x["columns"].as_array()?.iter().find(|x| x["name"].as_str() == Some(c)));
+    let mysql = matches!(engine, "mysql" | "mariadb");
     let mut out = String::new();
-    for d in diffs {
+    for d in create_order(source, diffs) {
         match d {
             Diff::TableMissing(t) => {
-                let src = source.iter().find(|x| x["table"]["name"].as_str() == Some(t.as_str()));
+                let src = table(t);
                 if let Some(ddl) = src.and_then(|s| s["ddl"].as_str()).filter(|d| !d.trim().is_empty()) {
                     out += &format!("{};\n\n", ddl.trim().trim_end_matches(';'));
                 } else if let Some(s) = src {
@@ -2998,17 +3211,36 @@ pub fn diff_sql(engine: &str, source: &[Value], diffs: &[Diff]) -> String {
                     if !pk.is_empty() {
                         lines.push(format!("  PRIMARY KEY ({})", pk.join(", ")));
                     }
-                    out += &format!("CREATE TABLE {} (\n{}\n);\n\n", q(t), lines.join(",\n"));
+                    out += &format!("CREATE TABLE {} (\n{}\n);\n\n", qt(t), lines.join(",\n"));
                 }
             }
-            Diff::ColumnMissing(t, c, ty) => out += &format!("ALTER TABLE {} ADD COLUMN {} {};\n", q(t), q(c), ty),
-            Diff::TypeDiffers(t, c, ty, _) => {
+            Diff::ColumnMissing(t, c, ty) => {
+                // SQL Server has no COLUMN here.
+                let add = if matches!(engine, "mssql" | "sqlserver") { "ADD" } else { "ADD COLUMN" };
+                let src = column(t, c).cloned().unwrap_or_else(|| serde_json::json!({ "name": c, "data_type": ty }));
+                // NOT NULL without a default fails on a table with rows (MySQL fills in a zero).
+                let bare = !mysql && src["nullable"] == false && default_sql(engine, &src).is_none();
+                let def = if bare { format!("{} {ty}", q(c)) } else { column_full(engine, &src) };
+                out += &format!("ALTER TABLE {} {add} {def};{}\n", qt(t), if bare { " -- NOT NULL in the source" } else { "" });
+            }
+            Diff::TypeDiffers(t, c, ty, was) => {
+                let (base, not_null) = ty.strip_suffix(NOT_NULL).map_or((ty.as_str(), false), |b| (b, true));
+                let (old, was_not_null) = was.strip_suffix(NOT_NULL).map_or((was.as_str(), false), |b| (b, true));
                 if engine.starts_with("postgres") {
-                    out += &format!("ALTER TABLE {} ALTER COLUMN {} TYPE {};\n", q(t), q(c), ty);
-                } else if engine == "mysql" || engine == "mariadb" {
-                    out += &format!("ALTER TABLE {} MODIFY COLUMN {} {};\n", q(t), q(c), ty);
+                    let alter = format!("ALTER TABLE {} ALTER COLUMN {}", qt(t), q(c));
+                    if !base.eq_ignore_ascii_case(old) {
+                        out += &format!("{alter} TYPE {base};\n");
+                    }
+                    if not_null != was_not_null {
+                        out += &format!("{alter} {} NOT NULL;\n", if not_null { "SET" } else { "DROP" });
+                    }
+                } else if mysql {
+                    // MODIFY replaces the whole definition: with the type alone, NOT NULL, the
+                    // default and AUTO_INCREMENT were lost.
+                    let def = column(t, c).map_or_else(|| format!("{} {ty}", q(c)), |src| column_full(engine, src));
+                    out += &format!("ALTER TABLE {} MODIFY COLUMN {def};\n", qt(t));
                 } else if matches!(engine, "mssql" | "sqlserver") {
-                    out += &format!("ALTER TABLE {} ALTER COLUMN {} {};\n", q(t), q(c), ty);
+                    out += &format!("ALTER TABLE {} ALTER COLUMN {} {};\n", qt(t), q(c), ty);
                 } else {
                     out += &format!("-- {t}.{c}: {ty} (SQLite cannot change a column type in place)\n");
                 }
@@ -3187,10 +3419,51 @@ pub fn column_def(engine: &str, c: &Value) -> String {
     if !c["nullable"].as_bool().unwrap_or(true) {
         s.push_str(" NOT NULL");
     }
-    if let Some(d) = c["default"].as_str().filter(|d| !d.is_empty()) {
+    if let Some(d) = default_sql(engine, c) {
         s.push_str(&format!(" DEFAULT {d}"));
     }
     s.trim_end().to_string()
+}
+
+/// A column's default as SQL. MySQL reports a text default without its quotes (`new` for
+/// `DEFAULT 'new'`); a PostgreSQL expression (`nextval(…)`, `'x'::text`) is left out for others.
+fn default_sql(engine: &str, c: &Value) -> Option<String> {
+    let d = c["default"].as_str().filter(|d| !d.is_empty())?;
+    if !engine.starts_with("postgres") && (d.contains("::") || d.starts_with("nextval(")) {
+        return None;
+    }
+    if !matches!(engine, "mysql" | "mariadb") {
+        return Some(d.to_string());
+    }
+    let l = d.to_lowercase();
+    let now = ["current_timestamp", "current_date", "current_time", "localtime", "now("].iter().any(|k| l.starts_with(k));
+    // MySQL 8 marks an expression default, which must stand in parentheses.
+    let expr = c["extra"].as_str().is_some_and(|e| e.to_lowercase().contains("default_generated"));
+    Some(if now || l == "null" || d.parse::<f64>().is_ok_and(f64::is_finite) || d.starts_with(['\'', '(']) || l.starts_with("b'") || l.starts_with("x'") {
+        d.to_string()
+    } else if expr {
+        format!("({d})")
+    } else {
+        sql_literal(engine, &Value::String(d.to_string()))
+    })
+}
+
+/// `column_def` with what else a MySQL column has: AUTO_INCREMENT, ON UPDATE and its comment.
+fn column_full(engine: &str, c: &Value) -> String {
+    let mut s = column_def(engine, c);
+    if matches!(engine, "mysql" | "mariadb") {
+        let extra = c["extra"].as_str().unwrap_or("").to_lowercase();
+        if extra.contains("auto_increment") {
+            s.push_str(" AUTO_INCREMENT");
+        }
+        if let Some(k) = extra.find("on update ") {
+            s.push_str(&format!(" ON UPDATE {}", extra[k + 10..].trim().to_uppercase()));
+        }
+        if let Some(t) = c["comment"].as_str().filter(|t| !t.is_empty()) {
+            s.push_str(&format!(" COMMENT {}", sql_literal(engine, &Value::String(t.to_string()))));
+        }
+    }
+    s
 }
 
 // ---------- selection statistics ----------
@@ -3315,13 +3588,55 @@ pub struct Sheet {
     pub rows: Vec<Vec<Value>>,
 }
 
+#[cfg(test)]
 fn parse_csv(text: &str, sep: char) -> Sheet {
+    scan_csv(text, sep).0
+}
+
+/// The names of an imported file made usable: without spaces around them, a blank one as
+/// `column_N`, and a repeated one with a number. The rows are sent as name → value, so of two
+/// columns with one name the first was dropped without a word; now the import names the extra one.
+/// A column without a name and without values is removed.
+fn clean_columns(sheet: &mut Sheet) {
+    for k in (0..sheet.columns.len()).rev() {
+        let empty = |r: &Vec<Value>| match r.get(k) {
+            None | Some(Value::Null) => true,
+            Some(v) => v.as_str().is_some_and(|s| s.trim().is_empty()),
+        };
+        if sheet.columns[k].trim().is_empty() && sheet.rows.iter().all(empty) {
+            sheet.columns.remove(k);
+            for r in sheet.rows.iter_mut().filter(|r| r.len() > k) {
+                r.remove(k);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (k, c) in sheet.columns.iter_mut().enumerate() {
+        let base = if c.trim().is_empty() { format!("column_{}", k + 1) } else { c.trim().to_string() };
+        let (mut name, mut n) = (base.clone(), 2);
+        while !seen.insert(name.to_lowercase()) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        *c = name;
+    }
+}
+
+/// Reads CSV text; also the line of a quote that is never closed (everything after it went into
+/// that one cell).
+fn scan_csv(text: &str, sep: char) -> (Sheet, Option<usize>) {
     let mut rows: Vec<Vec<String>> = vec![];
     let mut row = vec![];
     let mut cell = String::new();
     let mut quoted = false;
+    let (mut line, mut quote_line, mut prev) = (1, 1, ' ');
     let mut it = text.trim_start_matches('\u{feff}').chars().peekable();
     while let Some(c) = it.next() {
+        // `\r\n` counts once, at its `\r`.
+        if c == '\r' || c == '\n' && prev != '\r' {
+            line += 1;
+        }
+        prev = c;
         if quoted {
             if c == '"' {
                 if it.peek() == Some(&'"') {
@@ -3337,6 +3652,7 @@ fn parse_csv(text: &str, sep: char) -> Sheet {
             // `a, "b, c"`: the spaces before an opening quote go (as Excel and LibreOffice read it).
             cell.clear();
             quoted = true;
+            quote_line = line;
         } else if c == sep {
             row.push(std::mem::take(&mut cell));
         } else if c == '\n' || c == '\r' {
@@ -3371,7 +3687,7 @@ fn parse_csv(text: &str, sep: char) -> Sheet {
     }
     // Empty cells become NULL; the rest stay text (the database converts).
     let rows = rows.into_iter().map(|r| r.into_iter().map(|v| if v.is_empty() { Value::Null } else { Value::String(v) }).collect()).collect();
-    Sheet { columns, rows }
+    (Sheet { columns, rows }, quoted.then_some(quote_line))
 }
 
 /// Clipboard text as rows of cells: tab-separated lines as spreadsheets and the grid copy them, a
@@ -3387,6 +3703,14 @@ pub fn paste_grid(text: &str) -> Vec<Vec<String>> {
     if json || !line.contains(['\t', '\r', '\n']) {
         return vec![vec![if json { text } else { line }.to_string()]];
     }
+    // A quote that is never closed (`"12 inch`) is part of the text: read as a quoted cell it took
+    // in every row after it.
+    grid_rows(text, true).or_else(|| grid_rows(text, false)).unwrap_or_default()
+}
+
+/// The rows of tab-separated text; `quotes`: a cell may be quoted. `None` when a quote is never
+/// closed.
+fn grid_rows(text: &str, quotes: bool) -> Option<Vec<Vec<String>>> {
     let (mut rows, mut row, mut cell) = (vec![], vec![], String::new());
     let mut quoted = false;
     // Something of a row was read since the last line break.
@@ -3401,7 +3725,7 @@ pub fn paste_grid(text: &str) -> Vec<Vec<String>> {
             }
             '"' if quoted => quoted = false,
             _ if quoted => cell.push(c),
-            '"' if cell.is_empty() => quoted = true,
+            '"' if quotes && cell.is_empty() => quoted = true,
             '\t' => row.push(std::mem::take(&mut cell)),
             '\r' if it.peek() == Some(&'\n') => {}
             '\r' | '\n' => {
@@ -3412,11 +3736,14 @@ pub fn paste_grid(text: &str) -> Vec<Vec<String>> {
             _ => cell.push(c),
         }
     }
+    if quoted {
+        return None;
+    }
     if any {
         row.push(cell);
         rows.push(row);
     }
-    rows
+    Some(rows)
 }
 
 /// A CREATE TABLE written on one line (SQLite keeps it as typed) with each column and constraint
@@ -3500,8 +3827,29 @@ fn decode_text(bytes: &[u8]) -> Result<String, String> {
     }
 }
 
-/// Reads a CSV, TSV, JSON (array of objects) or spreadsheet file.
+/// Reads a CSV, TSV, JSON (array of objects) or spreadsheet file, its column names made usable.
 pub fn read_file(path: &std::path::Path) -> Result<Sheet, String> {
+    let mut sheet = read_raw(path)?;
+    clean_columns(&mut sheet);
+    Ok(sheet)
+}
+
+/// One object per line (JSON Lines); an error names its line in the file.
+fn json_lines(text: &str) -> Result<Vec<Value>, String> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(k, l)| {
+            serde_json::from_str(l).map_err(|e| {
+                // serde counts lines within the text it got: always 1 here.
+                let e = e.to_string();
+                crate::i18n::tf(format!("Dòng {}: {}", k + 1, e.split(" at line ").next().unwrap_or(&e)))
+            })
+        })
+        .collect()
+}
+
+fn read_raw(path: &std::path::Path) -> Result<Sheet, String> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "xlsx" | "xls" | "xlsm" | "ods" => {
@@ -3515,7 +3863,9 @@ pub fn read_file(path: &std::path::Path) -> Result<Sheet, String> {
             let items: Vec<Value> = match serde_json::from_str::<Value>(&text) {
                 Ok(Value::Array(a)) => a,
                 Ok(v @ Value::Object(_)) => vec![v],
-                _ => text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>().map_err(|e| e.to_string())?,
+                // A broken array: where it breaks, not a complaint about its first line alone.
+                Err(e) if text.trim_start().starts_with('[') => return Err(e.to_string()),
+                _ => json_lines(&text)?,
             };
             // `[1, 2]` or `["a"]` have no fields to import.
             if items.iter().any(|it| !it.is_object()) {
@@ -3547,7 +3897,10 @@ pub fn read_file(path: &std::path::Path) -> Result<Sheet, String> {
             let text = decode_text(&std::fs::read(path).map_err(|e| e.to_string())?)?;
             let first = text.lines().next().unwrap_or("");
             let sep = if ext == "tsv" || first.matches('\t').count() > first.matches(',').count() { '\t' } else if first.matches(';').count() > first.matches(',').count() { ';' } else { ',' };
-            Ok(parse_csv(&text, sep))
+            match scan_csv(&text, sep) {
+                (_, Some(line)) => Err(crate::i18n::tf(format!("Dấu nháy mở ở dòng {line} không được đóng: phần còn lại của file bị đọc thành một ô"))),
+                (sheet, None) => Ok(sheet),
+            }
         }
     }
 }
@@ -4669,5 +5022,167 @@ mod tests {
         for same in ["CREATE TABLE t (\n  id INTEGER,\n  n TEXT\n)", "CREATE INDEX i ON t (a, b)", "CREATE TABLE t(a TEXT, -- note\n b TEXT)", "CREATE TABLE t AS SELECT count(*) FROM u", "CREATE TABLE t(a TEXT DEFAULT 'x", ""] {
             assert_eq!(ddl_lines(same), same);
         }
+    }
+
+    #[test]
+    fn pass14_import_names_and_errors() {
+        let mut s = scan_csv(" id ,name,,name\n1,a,,b\n", ',').0;
+        clean_columns(&mut s);
+        assert_eq!(s.columns, vec!["id", "name", "name_2"]);
+        assert_eq!(s.rows[0], vec![json!("1"), json!("a"), json!("b")]);
+        let mut s = scan_csv("id,\n1,x\n", ',').0;
+        clean_columns(&mut s);
+        assert_eq!(s.columns, vec!["id", "column_2"]);
+        assert_eq!(scan_csv("a,b\r\n1,\"x\r\n2,y\r\n", ',').1, Some(2));
+        assert_eq!(scan_csv("a,b\n1,\"x\ny\"\n", ',').1, None);
+        assert_eq!(json_lines("{\"a\":1}\n\n{\"a\":2}").unwrap().len(), 2);
+        assert!(json_lines("{\"a\":1}\n\n{\"a\"").unwrap_err().contains('3'));
+    }
+
+    #[test]
+    fn pass14_er_links() {
+        let t = |n: &str, cols: Value, fks: Value, idx: Value| json!({"table":{"name":n},"columns":cols,"foreign_keys":fks,"indexes":idx});
+        let users = t("users", json!([{"name":"id","data_type":"int","primary_key":true}]), json!([]), json!([]));
+        let fk = json!([{"columns":["user_id"],"ref_table":"Users"}]);
+        let col = |may: bool| json!([{"name":"user_id","data_type":"int","nullable":may,"primary_key":false}]);
+        let m = er_mermaid("a: b", &[users, t("notes", col(true), fk.clone(), json!([])), t("profile", col(false), fk, json!([{"columns":["user_id"],"unique":true}]))]);
+        assert!(m.starts_with("---\ntitle: \"a: b\"\n---\n"), "{m}");
+        assert!(m.contains("users |o--o{ notes :"), "{m}");
+        assert!(m.contains("users ||--o| profile :"), "{m}");
+        // The same name in two schemas: two boxes, linked to the right one.
+        let s = |sc: &str, n: &str, fks: Value| json!({"table":{"name":n,"schema":sc},"columns":[],"foreign_keys":fks});
+        let m = er_mermaid("d", &[s("a", "t", json!([])), s("b", "t", json!([])), s("b", "x", json!([{"columns":["t_id"],"ref_schema":"b","ref_table":"t"}]))]);
+        assert!(m.contains("    a_t {") && m.contains("b_t ||--o{ x :"), "{m}");
+    }
+
+    #[test]
+    fn pass14_compare_sql() {
+        let src = vec![
+            json!({"table":{"name":"items"},"columns":[],"ddl":"CREATE TABLE items(x)","foreign_keys":[{"columns":["x"],"ref_table":"orders"}]}),
+            json!({"table":{"name":"orders"},"columns":[],"ddl":"CREATE TABLE orders(id)","foreign_keys":[]}),
+            json!({"table":{"name":"t"},"columns":[
+                {"name":"n","data_type":"bigint","nullable":false,"default":"0"},
+                {"name":"s","data_type":"varchar(9)","nullable":false,"default":"new","comment":"it's"},
+                {"name":"r","data_type":"int","nullable":false},
+                {"name":"same","data_type":"int","nullable":true}]}),
+        ];
+        let dst = vec![json!({"table":{"name":"t"},"columns":[{"name":"n","data_type":"int","nullable":true},{"name":"same","data_type":"INT","nullable":true}]})];
+        let d = diff(&src, &dst);
+        assert!(d.contains(&Diff::TypeDiffers("t".into(), "n".into(), "bigint NOT NULL".into(), "int".into())));
+        assert_eq!(d.len(), 5);
+        let my = diff_sql("mysql", &src, &d);
+        assert!(my.find("TABLE orders").unwrap() < my.find("TABLE items").unwrap(), "{my}");
+        assert!(my.contains("MODIFY COLUMN `n` bigint NOT NULL DEFAULT 0;"), "{my}");
+        assert!(my.contains("ADD COLUMN `s` varchar(9) NOT NULL DEFAULT 'new' COMMENT 'it''s';"), "{my}");
+        let pg = diff_sql("postgres", &src, &d);
+        assert!(pg.contains("ALTER COLUMN \"n\" TYPE bigint;\nALTER TABLE \"t\" ALTER COLUMN \"n\" SET NOT NULL;\n"), "{pg}");
+        assert!(pg.contains("ADD COLUMN \"r\" int; -- NOT NULL in the source\n"), "{pg}");
+        assert!(diff_sql("mssql", &src, &d).contains("ALTER TABLE [t] ADD [r] int;"));
+    }
+
+    #[test]
+    fn pass14_defaults_and_misc() {
+        let c = |d: &str, extra: &str| json!({"name":"c","data_type":"text","default":d,"extra":extra});
+        assert_eq!(default_sql("mysql", &c("new", "")).as_deref(), Some("'new'"));
+        assert_eq!(default_sql("mysql", &c("CURRENT_TIMESTAMP", "DEFAULT_GENERATED")).as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(default_sql("mysql", &c("uuid()", "DEFAULT_GENERATED")).as_deref(), Some("(uuid())"));
+        assert_eq!(default_sql("mysql", &c("'x'::text", "")), None);
+        assert_eq!(default_sql("postgres", &c("'x'::text", "")).as_deref(), Some("'x'::text"));
+        assert_eq!(first_table("select * from \"Order details\" d").as_deref(), Some("Order details"));
+        assert_eq!(first_table("select * from [dbo] . [My t]").as_deref(), Some("dbo.My t"));
+        assert_eq!(fmt_ms(59_949), "59.9 s");
+        assert_eq!(fmt_ms(59_970), "1 m 00 s");
+        let my = json!({"rows":[["{\"query_block\":{\"select_id\":1,\"filesort\":{\"sort_key\":\"t.a\",\"temporary_table\":{\"table\":{\"table_name\":\"t\",\"access_type\":\"ALL\"}}}}}"]]});
+        let p = parse_plan("mysql", &my).unwrap();
+        assert_eq!(p.children[0].notes, vec![NOTE_SORT]);
+        assert_eq!(p.children[0].children[0].notes, vec![NOTE_TEMP]);
+        let lite = json!({"columns":[{"name":"id"},{"name":"parent"},{"name":"detail"}],"rows":[[1,0,"MATERIALIZE big"],[2,1,"SCAN orders"],[3,0,"SCAN big"],[4,0,"UNION USING TEMP B-TREE"]]});
+        let p = parse_plan("sqlite", &lite).unwrap();
+        assert!(p.children[0].children[0].warn && !p.children[1].warn);
+        assert_eq!(p.children[2].notes, vec![NOTE_TEMP]);
+    }
+
+    #[test]
+    fn pass14_review_guard() {
+        for (sql, engine) in [
+            ("RESET MASTER", "mysql"),
+            ("reset replica all", "mysql"),
+            ("STOP REPLICA", "mysql"),
+            ("START SLAVE", "mysql"),
+            ("CHANGE MASTER TO MASTER_HOST='x'", "mysql"),
+            ("CHANGE REPLICATION SOURCE TO SOURCE_HOST='x'", "mysql"),
+            ("ANALYZE DELETE FROM t", "mysql"),
+            ("ANALYZE FORMAT=JSON UPDATE t SET a = 1", "mysql"),
+            ("/*M!100100 DROP TABLE t */", "mysql"),
+            ("SET STATEMENT max_statement_time = 1 FOR DELETE FROM t", "mysql"),
+            ("SET @a = 1, GLOBAL read_only = 0", "mysql"),
+            ("BEGIN NOT ATOMIC DELETE FROM t; END", "mysql"),
+            ("LOAD DATA INFILE 'x' INTO TABLE t", "mysql"),
+            ("DO $$ begin delete from t; end $$", "postgres"),
+            ("COPY t FROM STDIN", "postgres"),
+            ("REFRESH MATERIALIZED VIEW v", "postgres"),
+            ("VACUUM", "sqlite"),
+            ("with d as (delete from t returning *) select * from d", "postgres"),
+            ("PRAGMA foreign_keys(0)", "sqlite"),
+            ("PRAGMA main.user_version(3)", "sqlite"),
+            ("PRAGMA wal_checkpoint", "sqlite"),
+        ] {
+            assert!(is_write(sql, engine), "{sql}");
+        }
+        for (sql, engine) in [
+            ("START TRANSACTION", "mysql"),
+            ("BEGIN", "postgres"),
+            ("ANALYZE SELECT * FROM t", "mysql"),
+            ("ANALYZE TABLE t", "mysql"),
+            ("RESET search_path", "postgres"),
+            ("describe t", "mysql"),
+            ("PRAGMA main.table_info('t')", "sqlite"),
+            ("PRAGMA user_version", "sqlite"),
+            ("PRAGMA integrity_check(10)", "sqlite"),
+        ] {
+            assert!(!is_write(sql, engine), "{sql}");
+        }
+        assert_eq!(dangers("ANALYZE DELETE FROM t", "mysql").len(), 1);
+        assert!(dangers("ANALYZE TABLE t", "mysql").is_empty());
+    }
+
+    #[test]
+    fn pass14_review_paste_saved_history() {
+        assert_eq!(paste_grid("\"12 inch\ta\nx\tb\n"), vec![vec!["\"12 inch", "a"], vec!["x", "b"]]);
+        assert_eq!(paste_grid("\"a\nb\"\tc\n"), vec![vec!["a\nb", "c"]]);
+        let mut l = vec![];
+        let base = "select id, name, email, created_at from customers where id = ";
+        for k in [1, 2, 3, 2] {
+            saved_upsert(&mut l, "a", "", None, &format!("{base}{k}"));
+        }
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[2]["name"], json!("select id, name, email, created_at from… (3)"));
+        assert!(l[1]["sql"].as_str().unwrap().ends_with("= 2"));
+        // A name that was typed still replaces.
+        saved_upsert(&mut l, "a", "x", None, "select 1");
+        saved_upsert(&mut l, "a", "x", None, "select 2");
+        assert_eq!(l.len(), 4);
+        let mut h = vec![];
+        history_add(&mut h, "a", None, &"x".repeat(HISTORY_MAX_SQL + 1), "", 9);
+        assert!(h.is_empty());
+        history_add(&mut h, "a", None, &"x".repeat(HISTORY_MAX_SQL), "", 9);
+        assert_eq!(h.len(), 1);
+    }
+
+    #[test]
+    fn pass14_review_compare_schemas() {
+        let t = |schema: &str, ty: &str| json!({"table":{"name":"t","schema":schema},"columns":[{"name":"c","data_type":ty,"nullable":true}],"foreign_keys":[]});
+        let src = vec![t("public", "int"), t("app", "bigint"), t("old", "int")];
+        let d = diff(&src, &[t("app", "int"), t("public", "int")]);
+        assert_eq!(d, vec![Diff::TypeDiffers("app.t".into(), "c".into(), "bigint".into(), "int".into()), Diff::TableMissing("old.t".into())]);
+        let sql = diff_sql("postgres", &src, &d);
+        assert!(sql.contains("ALTER TABLE \"app\".\"t\" ALTER COLUMN \"c\" TYPE bigint;"), "{sql}");
+        assert!(sql.contains("CREATE TABLE \"old\".\"t\" ("), "{sql}");
+        // Everything a MySQL column has survives a MODIFY.
+        let col = |ty: &str| vec![json!({"table":{"name":"t"},"columns":[{"name":"id","data_type":ty,"nullable":false,"primary_key":true,"extra":"auto_increment","comment":"key"},{"name":"at","data_type":ty,"nullable":false,"default":"CURRENT_TIMESTAMP","extra":"DEFAULT_GENERATED on update CURRENT_TIMESTAMP"}]})];
+        let (a, b) = (col("x"), col("y"));
+        let sql = diff_sql("mysql", &a, &diff(&a, &b));
+        assert!(sql.contains("MODIFY COLUMN `id` x NOT NULL AUTO_INCREMENT COMMENT 'key';"), "{sql}");
+        assert!(sql.contains("MODIFY COLUMN `at` x NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;"), "{sql}");
     }
 }
