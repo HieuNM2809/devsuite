@@ -172,7 +172,6 @@ pub struct EsView {
     s_span: Option<(i64, i64)>,
     /// The bars being dragged over on the histogram (first, last touched).
     s_brush: Option<(usize, usize)>,
-    /// The _id of the open document, to open it again when the same page is searched again.
     /// The search on its way is the page shown, asked again: the open document stays open.
     s_same: bool,
     /// …by the live tail: its answer is dropped when a document was opened meanwhile.
@@ -965,12 +964,15 @@ fn secret_request(path: &str, body: &str) -> bool {
 }
 
 /// The console text as it is saved: without the bodies that may carry a secret (a comment says
-/// so), and without commented lines that do.
+/// so), and without the lines outside a request that do.
 fn console_redact(text: &str) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
-    let mut hide: Vec<bool> = lines.iter().map(|l| (l.trim().starts_with('#') || l.trim().starts_with("//")) && has_secret_key(l)).collect();
+    let reqs = console_requests(text);
+    // Lines above the first request belong to none: a pasted body, its request not typed yet.
+    let head = reqs.first().map_or(lines.len(), |r| r.first);
+    let mut hide: Vec<bool> = lines.iter().enumerate().map(|(i, l)| (i < head || l.trim().starts_with('#') || l.trim().starts_with("//")) && has_secret_key(l)).collect();
     let mut noted: std::collections::HashSet<usize> = Default::default();
-    for r in console_requests(text).iter().filter(|r| r.last > r.first) {
+    for r in reqs.iter().filter(|r| r.last > r.first) {
         if secret_request(&r.path, &lines[r.first..=r.last].join("\n")) {
             hide[r.first + 1..=r.last].fill(true);
             noted.insert(r.first);
@@ -1949,6 +1951,13 @@ fn typed_number(text: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+/// `name` when it is one index of the cluster's list; None for an alias, a pattern, a list of
+/// indices or a data stream, behind which one _id may be in several indices.
+fn index_named(list: Option<&Value>, name: &str) -> Option<String> {
+    let ix = name.trim();
+    list.and_then(Value::as_array).into_iter().flatten().any(|i| i["index"].as_str() == Some(ix)).then(|| ix.to_string()).filter(|i| !i.is_empty())
 }
 
 /// The request that saves a document: the whole source replaced, only if nobody changed it since
@@ -3968,8 +3977,7 @@ impl EsView {
     /// The index the documents shown came from when it is one concrete index (not a pattern, an
     /// alias or a data stream): documents can be edited there by id.
     fn concrete_index(&self) -> Option<String> {
-        let ix = self.s_docs_index.trim();
-        self.indices.as_ref().and_then(Value::as_array).into_iter().flatten().any(|i| i["index"].as_str() == Some(ix)).then(|| ix.to_string()).filter(|i| !i.is_empty())
+        index_named(self.indices.as_ref(), &self.s_docs_index)
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context) -> Option<EsAct> {
@@ -6810,7 +6818,8 @@ impl EsView {
                 return;
             }
             Some(Err(e)) => {
-                let again = self.retry_card(ui, p, e, false);
+                // Neither kind loaded: the real failure, not the "no such endpoint" of the other.
+                let again = self.retry_card(ui, p, errs.first().unwrap_or(e), false);
                 if self.mg == Mg::Ilm {
                     ui.label(RichText::new(crate::i18n::t("ILM có từ Elasticsearch 6.6 (OpenSearch dùng ISM: /_plugins/_ism).")).size(12.0).color(p.fg3));
                 }
@@ -8947,6 +8956,17 @@ mod tests {
     }
 
     #[test]
+    fn delete_needs_one_real_index() {
+        let list = json!([{ "index": "logs-1" }, { "index": "logs-2" }, { "index": "" }]);
+        assert_eq!(index_named(Some(&list), " logs-1 ").as_deref(), Some("logs-1"));
+        // An alias, a pattern, a list, everything, nothing.
+        for n in ["logs", "logs-*", "logs-1,logs-2", "_all", ""] {
+            assert_eq!(index_named(Some(&list), n), None, "{n}");
+        }
+        assert_eq!(index_named(None, "logs-1"), None);
+    }
+
+    #[test]
     fn zoom_to_the_last_bar_is_open() {
         let b = [(100, 1), (200, 0), (300, 5)];
         assert_eq!(zoom_span(&b, 0, 1, None), Some((100, 300)));
@@ -9009,6 +9029,7 @@ mod tests {
         assert!(clean.starts_with("GET /a/_search\n{ \"size\": 1 }\n\nPUT /_security/user/an\n#") && clean.ends_with("GET /b\n"), "{clean}");
         assert_eq!(console_redact(&clean), clean);
         assert_eq!(console_redact("GET /a\n\n"), "GET /a\n\n");
+        assert_eq!(console_redact("{\n\"password\": \"x\"\n}\nGET /a"), "{\n}\nGET /a");
     }
 
     #[test]
