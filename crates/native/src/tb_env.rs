@@ -406,6 +406,12 @@ pub fn drop_duplicates(entries: &[String], expand: impl Fn(&str) -> String) -> V
     entries.iter().zip(duplicates(&dirs)).filter(|(_, d)| d.is_none()).map(|(e, _)| e.clone()).collect()
 }
 
+/// Where the entry selected in `old` is in `new` (the same text), or None when it is gone.
+pub fn moved_selection(old: &[String], new: &[String], sel: Option<usize>) -> Option<usize> {
+    let e = old.get(sel?)?;
+    new.iter().position(|x| x == e)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DiffKind {
     Same,
@@ -827,12 +833,24 @@ pub enum Source {
 /// whatever started DevSuite).
 pub fn path_sources(entries: &[String], user: &[String], sys: &[String]) -> Vec<Source> {
     let us: HashSet<String> = user.iter().map(|e| norm_dir(e)).collect();
-    let ss: HashSet<String> = sys.iter().map(|e| norm_dir(e)).collect();
+    // How often the machine's Path names each folder: Windows puts its entries first, so a folder
+    // in both is the machine's that many times, then the user's.
+    let mut ss: HashMap<String, usize> = HashMap::new();
+    for e in sys {
+        *ss.entry(norm_dir(e)).or_default() += 1;
+    }
     entries
         .iter()
         .map(|e| {
             let k = norm_dir(e);
-            if ss.contains(&k) {
+            let left = ss.get_mut(&k);
+            let in_sys = left.is_some();
+            let from_sys = left.is_some_and(|n| {
+                let more = *n > 0;
+                *n = n.saturating_sub(1);
+                more
+            });
+            if from_sys || (in_sys && !us.contains(&k)) {
                 Source::System
             } else if us.contains(&k) {
                 Source::User
@@ -846,14 +864,34 @@ pub fn path_sources(entries: &[String], user: &[String], sys: &[String]) -> Vec<
 /// A program's output or a text file as text: UTF-16LE (what `wsl --version` prints, and what
 /// Windows PowerShell's `>` writes) or UTF-8, BOM dropped.
 pub fn decode_output(b: &[u8]) -> String {
+    decode_text(b).0
+}
+
+/// [`decode_output`], and whether some bytes could not be read as text (each became U+FFFD).
+/// Also reads UTF-16BE when it has its BOM.
+pub fn decode_text(b: &[u8]) -> (String, bool) {
+    if let Some(be) = b.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = be.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return (String::from_utf16_lossy(&units).replace('\0', ""), String::from_utf16(&units).is_err());
+    }
     let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
     let utf16 = b.starts_with(&[0xFF, 0xFE]) || (b.len() >= 4 && b.iter().skip(1).step_by(2).filter(|&&c| c == 0).count() * 2 > b.len() / 2);
     if utf16 {
         let b = b.strip_prefix(&[0xFF, 0xFE]).unwrap_or(b);
         let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&units).replace('\0', "")
+        (String::from_utf16_lossy(&units).replace('\0', ""), String::from_utf16(&units).is_err())
     } else {
-        String::from_utf8_lossy(b).into_owned()
+        (String::from_utf8_lossy(b).into_owned(), std::str::from_utf8(b).is_err())
+    }
+}
+
+/// For a file that was not all readable text: the rows that hold U+FFFD would write damaged text
+/// to the registry, so they are skipped. The other rows are fine.
+pub fn skip_undecoded(rows: &mut [ImportRow]) {
+    for r in rows.iter_mut().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_))) {
+        if r.name.contains('\u{FFFD}') || r.value.contains('\u{FFFD}') {
+            r.kind = ImportKind::Skip("Có ký tự không đọc được: lưu file dạng UTF-8 rồi nhập lại");
+        }
     }
 }
 
@@ -962,8 +1000,10 @@ pub fn tools_report(rows: &[(&str, &ToolStatus)], not_found: &str) -> String {
 
 /// Runs `path args` with no window and no input, and gives (exit code, stdout, stderr), or None
 /// when it is still running after `limit` (it is then killed; it is our own child process).
+/// A program that has exited may leave a child of its own holding the output open (a `.cmd` shim
+/// that starts a server): what was printed is taken after a short wait instead of waiting for
+/// that child to end.
 fn run_with_timeout(path: &Path, args: &[&str], limit: Duration) -> Result<Option<(Option<i32>, Vec<u8>, Vec<u8>)>, String> {
-    use std::io::Read;
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(path);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -973,22 +1013,8 @@ fn run_with_timeout(path: &Path, args: &[&str], limit: Duration) -> Result<Optio
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let mut so = child.stdout.take();
-    let mut se = child.stderr.take();
-    let ho = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = so.as_mut() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
-    let he = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(s) = se.as_mut() {
-            let _ = s.read_to_end(&mut b);
-        }
-        b
-    });
+    let out = child.stdout.take().map(read_chunks);
+    let err = child.stderr.take().map(read_chunks);
     let start = std::time::Instant::now();
     let code = loop {
         match child.try_wait() {
@@ -1003,7 +1029,45 @@ fn run_with_timeout(path: &Path, args: &[&str], limit: Duration) -> Result<Optio
             Err(e) => return Err(e.to_string()),
         }
     };
-    Ok(Some((code, ho.join().unwrap_or_default(), he.join().unwrap_or_default())))
+    let left = limit.saturating_sub(start.elapsed());
+    let until = std::time::Instant::now() + left.clamp(Duration::from_millis(200), PIPE_GRACE);
+    let take = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| rx.map_or_else(Vec::new, |rx| collect_until(&rx, until));
+    Ok(Some((code, take(out), take(err))))
+}
+
+/// The longest wait for the end of the output once the program itself has exited.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// Reads `r` on its own thread, giving each piece as it comes. The thread ends with the stream,
+/// or at the next piece once nobody listens any more.
+fn read_chunks(mut r: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = r.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// The most output kept: a version line is far shorter.
+const MAX_OUTPUT: usize = 1 << 20;
+
+/// Everything received until the sender is done, the time is `until` or [`MAX_OUTPUT`] is reached,
+/// whichever is first. Without the size a child that never stops printing would keep this going:
+/// what is already queued is still taken after `until`.
+fn collect_until(rx: &std::sync::mpsc::Receiver<Vec<u8>>, until: std::time::Instant) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Ok(b) = rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+        out.extend(b);
+        if out.len() >= MAX_OUTPUT {
+            break;
+        }
+    }
+    out
 }
 
 /// The program the Tools view may run for `cmd`: the first runnable hit in an absolute PATH
@@ -1672,9 +1736,12 @@ struct ImportDlg {
 }
 
 impl ImportDlg {
-    fn new(file: String, text: &str, current: &[RegVal]) -> Self {
+    fn new(file: String, text: &str, damaged: bool, current: &[RegVal]) -> Self {
         let (parsed, bad) = parse_dotenv(text);
-        let rows = import_plan(current, &parsed);
+        let mut rows = import_plan(current, &parsed);
+        if damaged {
+            skip_undecoded(&mut rows);
+        }
         let pick = rows.iter().map(import_default_pick).collect();
         ImportDlg { file, rows, pick, bad, reveal: false, err: None, done: false }
     }
@@ -1687,6 +1754,8 @@ struct PathEditor {
     orig_expand: bool,
     orig_entries: Vec<String>,
     entries: Vec<String>,
+    /// The draft before each change, for Ctrl+Z.
+    undo: Vec<Vec<String>>,
     flags: Vec<EditFlags>,
     /// The system PATH folders (for "already in the system PATH").
     system: Vec<String>,
@@ -1719,6 +1788,12 @@ impl PathEditor {
         }
     }
 
+    /// A new list for the draft; the selection stays on its folder, or goes when that is gone.
+    fn replace_entries(&mut self, new: Vec<String>) {
+        self.sel = moved_selection(&self.entries, &new, self.sel);
+        self.entries = new;
+    }
+
     fn changed(&self) -> bool {
         self.entries != self.orig_entries
     }
@@ -1744,7 +1819,7 @@ fn origin_label(o: Origin) -> &'static str {
         Origin::System => t("Hệ thống"),
         Origin::UserOverSystem => t("Người dùng ⟶ ghi đè"),
         Origin::Merged => t("Hệ thống + Người dùng"),
-        Origin::Process => t("Tiến trình"),
+        Origin::Process => t("Tiến trình này"),
     }
 }
 
@@ -1762,7 +1837,7 @@ fn source_label(s: Source) -> &'static str {
     match s {
         Source::User => t("Người dùng"),
         Source::System => t("Hệ thống"),
-        Source::Process => t("Tiến trình"),
+        Source::Process => t("Tiến trình này"),
     }
 }
 
@@ -1786,20 +1861,32 @@ fn elide_font(ui: &egui::Ui, text: &str, width: f32, font: &egui::FontId) -> Str
 }
 
 /// The width `kit::seg` gives `labels`.
-fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
+pub(crate) fn seg_w(ui: &egui::Ui, labels: &[&str]) -> f32 {
     let font = egui::FontId::new(12.5, crate::theme::semibold());
     labels.iter().map(|l| ui.fonts_mut(|f| f.layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x) + 22.0).sum::<f32>() + 6.0
 }
 
+/// `kit::tb_sep` when a control `next` px wide still fits after it: at the end of a line it was
+/// left hanging with nothing to separate.
+fn sep_before(ui: &mut egui::Ui, p: &Palette, next: f32) {
+    if ui.available_size_before_wrap().x > 13.0 + next + 2.0 * ui.spacing().item_spacing.x {
+        kit::tb_sep(ui, p);
+    }
+}
+
 /// The search field: a 30 px rounded box with a magnifier and a clear button.
-fn search_box(ui: &mut egui::Ui, p: &Palette, text: &mut String, hint: &str, width: f32, focus: bool) -> egui::Response {
+pub(crate) fn search_box(ui: &mut egui::Ui, p: &Palette, id: Option<egui::Id>, text: &mut String, hint: &str, width: f32, focus: bool) -> egui::Response {
     slot(ui, width, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         let rect = ui.max_rect();
         let back = ui.painter().add(egui::Shape::Noop);
         ui.add_space(8.0);
         crate::icons::show(ui, "search", 14.0, p.fg3);
         let clear_w = if text.is_empty() { 8.0 } else { 34.0 };
-        let r = ui.add(egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).hint_text(hint).frame(egui::Frame::NONE).desired_width((ui.available_width() - clear_w).max(40.0)));
+        let mut edit = egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).hint_text(hint).frame(egui::Frame::NONE).desired_width((ui.available_width() - clear_w).max(40.0));
+        if let Some(id) = id {
+            edit = edit.id(id);
+        }
+        let r = ui.add(edit);
         if focus {
             r.request_focus();
         }
@@ -1897,7 +1984,7 @@ impl State {
             }
             "tools" => self.tab = Tab::Tools,
             "export" => self.export_dlg = read_user_vars().ok().map(|vars| ExportDlg { vars, secrets: false }),
-            "import" => self.import_dlg = read_user_vars().ok().map(|cur| ImportDlg::new(r"C:\Users\demo\project\.env".to_string(), demo::DOTENV, &cur)),
+            "import" => self.import_dlg = read_user_vars().ok().map(|cur| ImportDlg::new(r"C:\Users\demo\project\.env".to_string(), demo::DOTENV, false, &cur)),
             _ => {}
         }
     }
@@ -2058,7 +2145,12 @@ impl State {
                 let l_vars = if nv > 0 { tf(format!("Biến ({nv})")) } else { t("Biến").to_string() };
                 let l_path = if np > 0 { format!("PATH ({np})") } else { "PATH".to_string() };
                 let before = self.tab;
-                kit::tabs(ui, p, &mut self.tab, &[(Tab::Vars, &l_vars), (Tab::Path, &l_path), (Tab::Which, t("Tìm lệnh")), (Tab::Tools, t("Công cụ"))]);
+                // The tabs shrink to what the buttons leave: in a split view they ran under them.
+                let right = if narrow { 2.0 * 30.0 + 18.0 } else { 0.0 };
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - right).max(120.0));
+                    kit::tabs(ui, p, &mut self.tab, &[(Tab::Vars, &l_vars), (Tab::Path, &l_path), (Tab::Which, t("Tìm lệnh")), (Tab::Tools, t("Công cụ"))]);
+                });
                 if self.tab != before && self.tab == Tab::Which {
                     self.which_focus = true;
                 }
@@ -2096,11 +2188,11 @@ impl State {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             // The search takes what the filter and the eye leave, or a line of its own: with a
             // guessed width the eye was pushed alone onto a second line.
-            let rest = w - seg_w(ui, &[t("Tất cả"), t("Người dùng"), t("Hệ thống"), t("Tiến trình")]) - 24.0 - 2.0 * 8.0 - 1.0;
+            let rest = w - seg_w(ui, &[t("Tất cả"), t("Người dùng"), t("Hệ thống"), t("Tiến trình này")]) - 24.0 - 2.0 * 8.0 - 1.0;
             let sw = if rest < 180.0 { w } else { rest.min(460.0) };
             let focus = std::mem::take(&mut self.focus_search);
-            search_box(ui, p, &mut self.search, t("Tìm theo tên hoặc giá trị (Ctrl+F)"), sw, focus);
-            kit::seg(ui, p, &mut self.origin, &[(OriginFilter::All, t("Tất cả")), (OriginFilter::User, t("Người dùng")), (OriginFilter::System, t("Hệ thống")), (OriginFilter::Process, t("Tiến trình"))]);
+            search_box(ui, p, None, &mut self.search, t("Tìm theo tên hoặc giá trị (Ctrl+F)"), sw, focus);
+            kit::seg(ui, p, &mut self.origin, &[(OriginFilter::All, t("Tất cả")), (OriginFilter::User, t("Người dùng")), (OriginFilter::System, t("Hệ thống")), (OriginFilter::Process, t("Tiến trình này"))]);
             let (icon, tip) = if self.reveal_all { ("eye-off", t("Ẩn mọi giá trị bí mật")) } else { ("eye", t("Hiện mọi giá trị bí mật")) };
             if kit::icon_btn_on(ui, p, icon, tip, self.reveal_all).clicked() {
                 self.reveal_all = !self.reveal_all;
@@ -2177,7 +2269,7 @@ impl State {
                 }
                 copy(ctx, env_json(&shown), msg);
             }
-            kit::tb_sep(ui, p);
+            sep_before(ui, p, btn_w(ui, t("Xuất .env…")));
             if kit::btn(ui, p, "export", t("Xuất .env…")).on_hover_text(t("Lưu các biến của người dùng (HKCU\\Environment) thành file .env")).clicked() {
                 match read_user_vars() {
                     Ok(vars) => self.export_dlg = Some(ExportDlg { vars, secrets: false }),
@@ -2192,14 +2284,28 @@ impl State {
             ui.add_space(4.0);
             egui::Frame::new().fill(kit::mix(p.bg, kit::AMBER, 0.12)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                let text = RichText::new(tf(format!("{stale} biến khác với registry. DevSuite nhận biến môi trường lúc khởi động: mở lại DevSuite để dùng giá trị mới."))).size(12.0).color(p.fg);
+                let label = if self.stale_only { t("Xem mọi biến") } else { t("Chỉ xem các biến này") };
+                // The button ends the line, or has its own under the text: after a wrapped text
+                // it stood in the middle of the second line.
+                let wide = ui.available_width() >= 860.0;
+                let mut flip = false;
+                bar_row(ui, false, |ui| {
                     crate::icons::show(ui, "info", 14.0, kit::warn_text(p));
-                    ui.label(RichText::new(tf(format!("{stale} biến khác với registry. DevSuite nhận biến môi trường lúc khởi động: mở lại DevSuite để dùng giá trị mới."))).size(12.0).color(p.fg));
-                    let label = if self.stale_only { t("Xem mọi biến") } else { t("Chỉ xem các biến này") };
-                    if kit::btn(ui, p, "filter", label).clicked() {
-                        self.stale_only = !self.stale_only;
+                    if wide {
+                        ui.label(text);
+                        let need = btn_w(ui, label);
+                        flip = trailing(ui, need, |ui| kit::btn(ui, p, "filter", label).clicked());
+                    } else {
+                        ui.add(egui::Label::new(text).wrap());
                     }
                 });
+                if !wide {
+                    flip = kit::btn(ui, p, "filter", label).clicked();
+                }
+                if flip {
+                    self.stale_only = !self.stale_only;
+                }
             });
         }
         ui.add_space(6.0);
@@ -2215,15 +2321,18 @@ impl State {
             });
             return;
         }
+        // Room for the eye in every row when one has it, so the badges line up.
+        let eyes = rows.iter().any(|r| is_secret_var(&r.name, &r.value));
         egui::ScrollArea::vertical().id_salt("env-vars").auto_shrink([false; 2]).show(ui, |ui| {
             for r in rows {
                 let missing = snap.broken.get(&r.name).map(Vec::as_slice).unwrap_or(&[]);
-                self.var_row(ui, p, ctx, r, missing);
+                self.var_row(ui, p, ctx, r, missing, eyes);
             }
         });
     }
 
-    fn var_row(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow, missing: &[String]) {
+    #[allow(clippy::too_many_arguments)]
+    fn var_row(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, r: &VarRow, missing: &[String], eyes: bool) {
         let w = ui.available_width();
         let open = self.open_var.as_deref() == Some(r.name.as_str());
         let secret = is_secret_var(&r.name, &r.value);
@@ -2231,7 +2340,7 @@ impl State {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click());
         row_bg(ui, p, rect, &resp, open);
         let mono = egui::FontId::monospace(12.5);
-        let btn_w = if secret { 82.0 } else { 56.0 };
+        let btn_w = if eyes { 82.0 } else { 56.0 };
         let badge = origin_label(r.origin);
         let show_badge = w > 520.0;
         let bw = if show_badge { badge_width(ui, badge) + 8.0 } else { 0.0 };
@@ -2370,9 +2479,11 @@ impl State {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     crate::icons::show(ui, "alert", 13.0, kit::warn_text(p));
-                    ui.label(RichText::new(tf(format!("{} đường dẫn không tồn tại: chương trình dùng biến này có thể lỗi.", missing.len()))).size(12.0).color(kit::warn_text(p)));
+                    ui.label(RichText::new(tf(format!("Đường dẫn không tồn tại ({}): chương trình dùng biến này có thể lỗi.", missing.len()))).size(12.0).color(kit::warn_text(p)));
                 });
-                if reveal || !is_secret_var(&r.name, &r.value) {
+                // The value itself when it is one path: it is already written above.
+                let same = missing.len() == 1 && missing[0] == r.value.trim();
+                if !same && (reveal || !is_secret_var(&r.name, &r.value)) {
                     for m in missing {
                         ui.add(egui::Label::new(RichText::new(m).monospace().size(12.0).color(kit::warn_text(p))).wrap());
                     }
@@ -2431,7 +2542,7 @@ impl State {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             kit::seg(ui, p, &mut self.path_view, &[(PathView::Active, t("Đang dùng")), (PathView::System, t("Hệ thống (HKLM)"))]);
             let focus = std::mem::take(&mut self.focus_search);
-            search_box(ui, p, &mut self.path_q, t("Lọc thư mục… (Ctrl+F)"), if w < 560.0 { w } else { 240.0 }, focus);
+            search_box(ui, p, None, &mut self.path_q, t("Lọc thư mục… (Ctrl+F)"), if w < 560.0 { w } else { 240.0 }, focus);
             kit::seg(ui, p, &mut self.path_problems, &[(false, t("Tất cả")), (true, t("Có vấn đề"))]);
             if kit::btn(ui, p, "edit", t("Sửa PATH người dùng…"))
                 .on_hover_text(t("Mở bản nháp PATH của người dùng (HKCU): đổi thứ tự, thêm, bỏ mục trùng hoặc thư mục không tồn tại. Chỉ ghi sau khi bạn xem thay đổi và xác nhận."))
@@ -2443,7 +2554,11 @@ impl State {
                 let text = snap.path.iter().map(|e| e.raw.as_str()).collect::<Vec<_>>().join("\r\n");
                 copy(ctx, text, t("Đã sao chép PATH").to_string());
             }
-            ui.add_space(6.0);
+        });
+        ui.add_space(4.0);
+        // A line of their own: after the buttons they broke in the middle of a phrase.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
             let chip = |ui: &mut egui::Ui, n: usize, label: String, col: Color32| {
                 let c = if n == 0 { p.fg3 } else { col };
                 ui.label(RichText::new(label).size(12.0).color(c));
@@ -2453,7 +2568,7 @@ impl State {
             chip(ui, dups, tf(format!("{dups} mục trùng")), kit::warn_text(p));
             chip(ui, shadow, tf(format!("{shadow} mục có lệnh bị che")), kit::warn_text(p));
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         if snap.path.is_empty() {
             kit::empty_state(ui, p, "folder", RichText::new(t("PATH đang trống")).size(15.0).color(p.fg), t("Tiến trình DevSuite không có biến PATH."), |_| {});
             return;
@@ -2509,7 +2624,8 @@ impl State {
         let btn_w = 56.0;
         let show_badge = w > 480.0;
         let badge = source_label(e.source);
-        let bw = if show_badge { badge_width(ui, badge) + 8.0 } else { 0.0 };
+        // One width for every row, so the notes before the badges line up too.
+        let bw = if show_badge { [Source::User, Source::System, Source::Process].iter().map(|s| badge_width(ui, source_label(*s))).fold(0.0f32, f32::max) + 8.0 } else { 0.0 };
         let mut flags = Vec::new();
         if let Some(j) = e.dup_of {
             flags.push(tf(format!("trùng #{}", j + 1)));
@@ -2534,7 +2650,8 @@ impl State {
                 Source::System => p.fg2,
                 Source::Process => p.fg3,
             };
-            paint_badge(ui, p, egui::pos2(rect.right() - btn_w - bw, cy), badge, col);
+            let own = badge_width(ui, badge);
+            paint_badge(ui, p, egui::pos2(rect.right() - btn_w - 8.0 - own, cy), badge, col);
         }
         let mut b = row_buttons(ui, rect, btn_w);
         if kit::icon_btn(&mut b, p, "copy", t("Sao chép đường dẫn")).clicked() {
@@ -2592,12 +2709,15 @@ impl State {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             kit::seg(ui, p, &mut self.path_view, &[(PathView::Active, t("Đang dùng")), (PathView::System, t("Hệ thống (HKLM)"))]);
             let focus = std::mem::take(&mut self.focus_search);
-            search_box(ui, p, &mut self.path_q, t("Lọc thư mục… (Ctrl+F)"), if w < 560.0 { w } else { 240.0 }, focus);
+            search_box(ui, p, None, &mut self.path_q, t("Lọc thư mục… (Ctrl+F)"), if w < 560.0 { w } else { 240.0 }, focus);
             kit::seg(ui, p, &mut self.path_problems, &[(false, t("Tất cả")), (true, t("Có vấn đề"))]);
             if kit::btn(ui, p, "copy", t("Sao chép PATH")).on_hover_text(t("Sao chép mỗi mục trên một dòng")).clicked() {
                 copy(ctx, snap.sys_path.join("\r\n"), t("Đã sao chép PATH hệ thống").to_string());
             }
-            ui.add_space(6.0);
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
             ui.label(RichText::new(tf(format!("{} mục", snap.sys_path.len()))).size(12.0).color(p.fg2));
             ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::bad_text(p) } else { p.fg3 }));
             ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { kit::warn_text(p) } else { p.fg3 }));
@@ -2745,14 +2865,14 @@ impl State {
 
     fn start_import(&mut self, ctx: &egui::Context) {
         let Some(path) = rfd::FileDialog::new().set_title(t("Nhập file .env")).add_filter(".env", &["env", "txt"]).add_filter(t("Tất cả file"), &["*"]).pick_file() else { return };
-        let text = match std::fs::metadata(&path) {
+        let (text, damaged) = match std::fs::metadata(&path) {
             Ok(m) if m.len() > 1 << 20 => {
                 kit::toast(ctx, kit::Kind::Error, t("File quá lớn cho một file .env (trên 1 MB)."));
                 return;
             }
             _ => match std::fs::read(&path) {
                 // A .env saved by Windows PowerShell 5.1 (`>`, Out-File) is UTF-16.
-                Ok(b) => decode_output(&b),
+                Ok(b) => decode_text(&b),
                 Err(e) => {
                     kit::toast(ctx, kit::Kind::Error, tf(format!("Không đọc được file: {e}")));
                     return;
@@ -2766,7 +2886,7 @@ impl State {
                 return;
             }
         };
-        self.import_dlg = Some(ImportDlg::new(path.display().to_string(), &text, &current));
+        self.import_dlg = Some(ImportDlg::new(path.display().to_string(), &text, damaged, &current));
     }
 
     /// The review of an import: every row with its change; only the ticked ones are written, and
@@ -2791,14 +2911,17 @@ impl State {
                 }
             });
             if !dlg.bad.is_empty() {
-                let lines: Vec<String> = dlg.bad.iter().take(8).map(|(l, _)| l.to_string()).collect();
-                ui.label(RichText::new(tf(format!("{} dòng không đọc được (dòng {})", dlg.bad.len(), lines.join(", ")))).size(12.0).color(kit::warn_text(p)));
+                let mut lines = dlg.bad.iter().take(8).map(|(l, _)| l.to_string()).collect::<Vec<_>>().join(", ");
+                if dlg.bad.len() > 8 {
+                    lines.push_str(", …");
+                }
+                ui.label(RichText::new(tf(format!("Dòng không đọc được: {lines}"))).size(12.0).color(kit::warn_text(p)));
             }
             let risky = dlg.rows.iter().filter(|r| matches!(r.kind, ImportKind::New | ImportKind::Change(_)) && risky_var(&r.name)).count();
             if risky > 0 {
                 ui.horizontal_wrapped(|ui| {
                     crate::icons::show(ui, "alert", 14.0, kit::warn_text(p));
-                    ui.label(RichText::new(tf(format!("{risky} biến đổi cách chương trình khác chạy (vd. NODE_OPTIONS, PATHEXT) nên chưa được chọn. Chỉ chọn nếu bạn tin file này."))).size(12.0).color(kit::warn_text(p)));
+                    ui.label(RichText::new(tf(format!("Chưa chọn {risky} biến có thể đổi cách chương trình khác chạy (vd. NODE_OPTIONS, PATHEXT). Chỉ chọn nếu bạn tin file này."))).size(12.0).color(kit::warn_text(p)));
                 });
             }
             ui.add_space(6.0);
@@ -2808,6 +2931,10 @@ impl State {
                     if dlg.rows.is_empty() {
                         ui.label(RichText::new(t("File không có biến nào.")).color(p.fg3));
                     }
+                    // One name column, so the values line up.
+                    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+                    let widest = dlg.rows.iter().map(|r| ui.fonts_mut(|f| f.layout_no_wrap(r.name.clone(), mono.clone(), p.fg).size().x)).fold(0.0f32, f32::max);
+                    let name_w = (widest + 21.0).min(ui.available_width() * 0.4);
                     for (i, r) in dlg.rows.iter().enumerate() {
                         let reveal = dlg.reveal;
                         ui.horizontal(|ui| {
@@ -2821,10 +2948,18 @@ impl State {
                                 ImportKind::Skip(_) => ("×", p.fg3),
                             };
                             ui.label(RichText::new(mark).monospace().strong().color(col));
-                            ui.label(RichText::new(&r.name).monospace().color(if writable { p.fg } else { p.fg3 }));
-                            if writable && risky_var(&r.name) {
-                                crate::icons::show(ui, "alert", 13.0, kit::warn_text(p)).on_hover_text(t("Biến này đổi cách chương trình khác chạy (có thể chạy mã lạ). Chỉ chọn nếu bạn tin file này."));
-                            }
+                            ui.allocate_ui_with_layout(Vec2::new(name_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_min_width(name_w);
+                                let risky = writable && risky_var(&r.name);
+                                let room = name_w - if risky { 21.0 } else { 0.0 };
+                                ui.scope(|ui| {
+                                    ui.set_max_width(room);
+                                    ui.add(egui::Label::new(RichText::new(&r.name).monospace().color(if writable { p.fg } else { p.fg3 })).truncate());
+                                });
+                                if risky {
+                                    crate::icons::show(ui, "alert", 13.0, kit::warn_text(p)).on_hover_text(t("Biến này đổi cách chương trình khác chạy (có thể chạy mã lạ). Chỉ chọn nếu bạn tin file này."));
+                                }
+                            });
                             let newv = shown_value(&r.name, &r.value, reveal);
                             let text = match &r.kind {
                                 ImportKind::Change(old) => format!("{}  →  {}", shown_value(&r.name, old, reveal), newv),
@@ -2893,7 +3028,7 @@ impl State {
                 // The stored machine PATH, not the running one: an entry added after DevSuite
                 // started counts too.
                 let system = snap.sys_dirs.clone();
-                let mut ed = PathEditor { orig, orig_expand, orig_entries: entries.clone(), entries, flags: Vec::new(), system, add: String::new(), sel: None, review: false, err: None, leave_at: None };
+                let mut ed = PathEditor { orig, orig_expand, orig_entries: entries.clone(), entries, undo: Vec::new(), flags: Vec::new(), system, add: String::new(), sel: None, review: false, err: None, leave_at: None };
                 ed.refresh();
                 self.editor = Some(ed);
             }
@@ -2905,6 +3040,7 @@ impl State {
         let Some(ed) = self.editor.as_mut() else { return };
         let mut close = false;
         let mut edited = false;
+        let before = ed.entries.clone();
         // The selection moved without a click: bring its row into view.
         let mut follow = false;
         let now = ctx.input(|i| i.time);
@@ -2924,7 +3060,15 @@ impl State {
         let in_sys = ed.flags.iter().filter(|f| f.in_system && f.dup_of.is_none()).count();
         bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            let w = (ui.available_width() - 520.0).clamp(180.0, 360.0);
+            // Everything on one line when it fits, else the folder field takes the first line.
+            let (l_dup, l_miss) = (tf(format!("Bỏ mục trùng ({dups})")), tf(format!("Bỏ thư mục không tồn tại ({missing})")));
+            let sure = ed.leave_at.is_some();
+            let close_label = if sure { t("Bỏ bản nháp?") } else { t("Đóng trình sửa") };
+            let need = btn_w(ui, t("Xem thay đổi…")) + btn_w(ui, close_label) + 12.0;
+            let adding = 30.0 + btn_w(ui, t("Thêm thư mục")) + 2.0 * 6.0 + 1.0;
+            let rest = 13.0 + btn_w(ui, &l_dup) + btn_w(ui, &l_miss) + btn_w(ui, t("Hoàn tác hết")) + need + 5.0 * 6.0;
+            let one_line = ui.available_width() - adding - rest;
+            let w = if one_line >= 180.0 { one_line.min(360.0) } else { (ui.available_width() - adding).max(140.0) };
             let r = ui.add(egui::TextEdit::singleline(&mut ed.add).align(egui::Align2::LEFT_CENTER).hint_text(t("Thêm thư mục, vd: C:\\tools\\bin")).font(egui::FontId::monospace(12.5)).desired_width(w).min_size(Vec2::new(0.0, 30.0)));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if kit::btn(ui, p, "folder", "").on_hover_text(t("Chọn thư mục…")).clicked() {
@@ -2933,7 +3077,7 @@ impl State {
                 }
             }
             let new = clean_entry(&ed.add);
-            if (kit::btn(ui, p, "plus", t("Thêm")).clicked() || enter) && !new.is_empty() {
+            if (kit::btn(ui, p, "plus", t("Thêm thư mục")).clicked() || enter) && !new.is_empty() {
                 let key = norm_dir(&expand_here(&new));
                 if let Some(i) = ed.entries.iter().position(|e| norm_dir(&expand_here(e)) == key) {
                     kit::toast(ctx, kit::Kind::Info, tf(format!("Thư mục này đã có ở mục #{}", i + 1)));
@@ -2952,23 +3096,23 @@ impl State {
                     edited = true;
                 }
             }
-            kit::tb_sep(ui, p);
-            if btn_on(ui, p, dups > 0, "copy", &tf(format!("Bỏ mục trùng ({dups})"))).on_hover_text(t("Giữ lần xuất hiện đầu tiên của mỗi thư mục")).clicked() {
-                ed.entries = drop_duplicates(&ed.entries, expand_here);
+            if one_line >= 180.0 {
+                kit::tb_sep(ui, p);
+            }
+            if btn_on(ui, p, dups > 0, "copy", &l_dup).on_hover_text(t("Giữ lần xuất hiện đầu tiên của mỗi thư mục")).clicked() {
+                let kept = drop_duplicates(&ed.entries, expand_here);
+                ed.replace_entries(kept);
                 edited = true;
             }
-            if btn_on(ui, p, missing > 0, "alert", &tf(format!("Bỏ thư mục không tồn tại ({missing})"))).clicked() {
+            if btn_on(ui, p, missing > 0, "alert", &l_miss).clicked() {
                 let keep: Vec<String> = ed.entries.iter().zip(&ed.flags).filter(|(_, f)| !f.missing).map(|(e, _)| e.clone()).collect();
-                ed.entries = keep;
+                ed.replace_entries(keep);
                 edited = true;
             }
-            if btn_on(ui, p, ed.changed(), "history", t("Hoàn tác hết")).on_disabled_hover_text(t("Chưa có thay đổi nào")).clicked() {
-                ed.entries = ed.orig_entries.clone();
+            if btn_on(ui, p, ed.changed(), "history", t("Hoàn tác hết")).on_hover_text(t("Trả lại PATH như lúc mở trình sửa. Ctrl+Z chỉ hoàn tác thay đổi gần nhất.")).on_disabled_hover_text(t("Chưa có thay đổi nào")).clicked() {
+                ed.replace_entries(ed.orig_entries.clone());
                 edited = true;
             }
-            let sure = ed.leave_at.is_some();
-            let close_label = if sure { t("Bỏ bản nháp?") } else { t("Đóng trình sửa") };
-            let need = btn_w(ui, t("Xem thay đổi…")) + btn_w(ui, close_label) + 12.0;
             trailing(ui, need, |ui| {
                 let can = ed.changed();
                 ui.add_enabled_ui(can, |ui| {
@@ -2996,7 +3140,7 @@ impl State {
             ui.label(RichText::new(tf(format!("{missing} thư mục không tồn tại"))).size(12.0).color(if missing > 0 { kit::bad_text(p) } else { p.fg3 }));
             ui.label(RichText::new(tf(format!("{dups} mục trùng"))).size(12.0).color(if dups > 0 { kit::warn_text(p) } else { p.fg3 }));
             ui.label(RichText::new(tf(format!("{in_sys} mục đã có trong PATH hệ thống"))).size(12.0).color(if in_sys > 0 { kit::warn_text(p) } else { p.fg3 }));
-            crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt khi đã chọn một dòng:\nAlt+↑ / Alt+↓  chuyển lên / xuống\nDelete  bỏ mục\n↑ / ↓  chọn dòng trên / dưới"));
+            crate::icons::show(ui, "keyboard", 14.0, p.fg3).on_hover_text(t("Phím tắt khi đã chọn một dòng:\nAlt+↑ / Alt+↓  chuyển lên / xuống\nDelete  bỏ mục\n↑ / ↓  chọn dòng trên / dưới\nCtrl+Z  hoàn tác thay đổi gần nhất"));
         });
         ui.add_space(6.0);
 
@@ -3095,6 +3239,8 @@ impl State {
         match act {
             Some((i, 0)) => {
                 ed.entries.remove(i);
+                // The selection stays on the folder it was on.
+                ed.sel = ed.sel.map(|k| if k > i { k - 1 } else { k });
                 edited = true;
             }
             Some((i, d)) => {
@@ -3104,6 +3250,16 @@ impl State {
                 edited = true;
             }
             None => {}
+        }
+        if edited && ed.entries != before {
+            ed.undo.push(before);
+        }
+        // Not while a text field has the focus: there Ctrl+Z undoes the typing.
+        if !typing && !ed.review && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            if let Some(old) = ed.undo.pop() {
+                ed.replace_entries(old);
+                edited = true;
+            }
         }
         if edited {
             ed.refresh();
@@ -3142,16 +3298,21 @@ impl State {
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for (k, s) in &diff {
                         let (mark, col) = match k {
-                            DiffKind::Same => ("  ", p.fg3),
+                            DiffKind::Same => ("  ", p.fg2),
                             DiffKind::Added => ("+ ", kit::ok_text(p)),
                             DiffKind::Removed => ("− ", kit::bad_text(p)),
                             DiffKind::Moved => ("↕ ", kit::warn_text(p)),
                         };
-                        let mut text = RichText::new(format!("{mark}{s}")).monospace().size(12.0).color(col);
+                        let mut text = RichText::new(s).monospace().size(12.0).color(col);
                         if *k == DiffKind::Removed {
                             text = text.strikethrough();
                         }
-                        ui.add(egui::Label::new(text).wrap());
+                        // The mark in a column of its own: a long folder wraps beside it.
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.label(RichText::new(mark).monospace().size(12.0).color(col));
+                            ui.add(egui::Label::new(text).wrap());
+                        });
                     }
                 });
             });
@@ -3204,7 +3365,7 @@ impl State {
         bar_row(ui, true, |ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             let focus = std::mem::take(&mut self.which_focus) | std::mem::take(&mut self.focus_search);
-            search_box(ui, p, &mut self.which_q, t("Tên lệnh, ví dụ git"), if w < 520.0 { w } else { (w - 300.0).clamp(220.0, 420.0) }, focus);
+            search_box(ui, p, None, &mut self.which_q, t("Tên lệnh, ví dụ git"), if w < 520.0 { w } else { (w - 300.0).clamp(220.0, 420.0) }, focus);
             for c in ["git", "node", "python", "cargo", "npm"] {
                 if kit::btn(ui, p, "", c).clicked() {
                     self.which_q = c.to_string();
@@ -3314,18 +3475,18 @@ impl State {
             if r.clicked() {
                 self.start_tools(ctx);
             }
-            if running > 0 {
-                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
-                ui.label(RichText::new(tf(format!("Đang kiểm tra {running} công cụ…"))).size(12.0).color(p.fg2));
-            } else {
-                ui.label(RichText::new(tf(format!("Tìm thấy {found} / {} công cụ trong PATH", TOOLS.len()))).size(12.0).color(p.fg2));
-            }
             let can = running == 0 && !self.tools.is_empty();
             let r = btn_on(ui, p, can, "copy", t("Sao chép báo cáo"));
             let r = if can { r.on_hover_text(t("Mỗi công cụ một dòng: phiên bản và đường dẫn, để dán vào báo lỗi hoặc tin nhắn")) } else { r.on_disabled_hover_text(t("Chờ kiểm tra xong")) };
             if r.clicked() {
                 let rows: Vec<(&str, &ToolStatus)> = TOOLS.iter().zip(&self.tools).map(|(s, st)| (s.label, st)).collect();
                 copy(ctx, tools_report(&rows, t("không có trong PATH")), t("Đã sao chép báo cáo công cụ").to_string());
+            }
+            if running > 0 {
+                ui.add(egui::Spinner::new().size(14.0).color(p.accent));
+                ui.label(RichText::new(tf(format!("Đang kiểm tra {running} công cụ…"))).size(12.0).color(p.fg2));
+            } else {
+                ui.label(RichText::new(tf(format!("Tìm thấy {found} / {} công cụ trong PATH", TOOLS.len()))).size(12.0).color(p.fg2));
             }
         });
         ui.add_space(8.0);
@@ -3358,12 +3519,9 @@ impl State {
                 let vx = x + 16.0 + (w * 0.22).clamp(70.0, 130.0);
                 let has_copy = matches!(&st, ToolStatus::Done { line, .. } if !line.is_empty());
                 let has_find = matches!(st, ToolStatus::Done { .. } | ToolStatus::Timeout { .. } | ToolStatus::Failed { .. });
-                let btn_w = match has_copy as u8 + has_find as u8 {
-                    0 => 8.0,
-                    1 => 32.0,
-                    _ => 56.0,
-                };
-                let vfont = egui::FontId::monospace(12.5);
+                let btn_w = if has_copy || has_find { 60.0 } else { 8.0 };
+                // A message is a sentence, only a version is code.
+                let vfont = if matches!(&st, ToolStatus::Done { version: Some(_), .. }) { egui::FontId::monospace(12.5) } else { egui::FontId::proportional(12.5) };
                 let vtext = elide_font(ui, &ver, (rect.right() - btn_w - vx).max(0.0), &vfont);
                 ui.painter().text(egui::pos2(vx, top), egui::Align2::LEFT_CENTER, vtext, vfont, ver_col);
                 let sfont = egui::FontId::monospace(11.5);
@@ -3377,6 +3535,9 @@ impl State {
                             copy_req = Some(full.clone());
                         }
                         resp.on_hover_text(full);
+                    } else {
+                        // The search button keeps its column.
+                        b.add_space(26.0);
                     }
                     // Every copy on PATH, not only the one that runs (two Pythons, an old Node).
                     if has_find && kit::icon_btn(&mut b, p, "search", t("Tìm mọi bản trong PATH (thẻ Tìm lệnh)")).clicked() {
@@ -3428,6 +3589,61 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn text_that_is_not_utf8_is_not_imported_damaged() {
+        // "TEN=caf\xE9" is Windows-1252; the other line is plain ASCII.
+        let (text, damaged) = decode_text(b"TEN=caf\xE9\nOK=1\n");
+        assert!(damaged);
+        let mut rows = import_plan(&[], &parse_dotenv(&text).0);
+        skip_undecoded(&mut rows);
+        let kind = |n: &str| rows.iter().find(|r| r.name == n).unwrap().kind.clone();
+        assert!(matches!(kind("TEN"), ImportKind::Skip(_)));
+        assert_eq!(kind("OK"), ImportKind::New);
+        assert_eq!(decode_text("A=é".as_bytes()), ("A=é".to_string(), false));
+        // UTF-16 with a BOM, both byte orders.
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain("A=é".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain("A=é".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(decode_text(&le), ("A=é".to_string(), false));
+        assert_eq!(decode_text(&be), ("A=é".to_string(), false));
+    }
+
+    #[test]
+    fn output_is_taken_while_someone_still_holds_the_pipe() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(b"v1.2".to_vec()).unwrap();
+        tx.send(b".3\n".to_vec()).unwrap();
+        // `tx` lives on, as a grandchild's copy of the pipe does.
+        assert_eq!(collect_until(&rx, std::time::Instant::now() + Duration::from_millis(50)), b"v1.2.3\n".to_vec());
+        drop(tx);
+        assert!(collect_until(&rx, std::time::Instant::now() + Duration::from_secs(60)).is_empty());
+        let all = read_chunks(std::io::Cursor::new(vec![7u8; 10_000]));
+        assert_eq!(collect_until(&all, std::time::Instant::now() + Duration::from_secs(60)).len(), 10_000);
+        // A child that never stops printing: the size ends it.
+        let endless = read_chunks(std::io::repeat(b'x'));
+        let got = collect_until(&endless, std::time::Instant::now() + Duration::from_secs(60)).len();
+        assert!((MAX_OUTPUT..MAX_OUTPUT + 4096).contains(&got), "{got}");
+    }
+
+    #[test]
+    fn a_folder_in_both_paths_is_the_machines_first_then_the_users() {
+        let entries = s(&[r"C:\git", r"C:\x", r"c:\git\", r"C:\GIT", r"C:\y"]);
+        let got = path_sources(&entries, &s(&[r"C:\git"]), &s(&[r"C:\git", r"C:\x", r"C:\git"]));
+        assert_eq!(got, vec![Source::System, Source::System, Source::System, Source::User, Source::Process]);
+        // Only in the machine's: never the user's, however often it comes.
+        assert_eq!(path_sources(&s(&["a", "a"]), &[], &s(&["a"])), vec![Source::System, Source::System]);
+    }
+
+    #[test]
+    fn the_editor_selection_follows_its_folder() {
+        let old = s(&["a", "b", "a", "c"]);
+        assert_eq!(moved_selection(&old, &s(&["a", "b", "c"]), Some(3)), Some(2));
+        // The repeated entry was dropped: the one that was kept is selected.
+        assert_eq!(moved_selection(&old, &s(&["a", "b", "c"]), Some(2)), Some(0));
+        assert_eq!(moved_selection(&old, &s(&["a", "c"]), Some(1)), None);
+        assert_eq!(moved_selection(&old, &old, None), None);
+        assert_eq!(moved_selection(&old, &old, Some(9)), None);
     }
 
     #[test]
