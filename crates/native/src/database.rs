@@ -120,6 +120,14 @@ struct QueryX {
     plan_req: Option<Pending>,
     /// What the last run sent: (char offset in the editor, text), to place its error.
     ran: Option<(usize, String)>,
+    /// The database `ran` went to, and whether it was one statement on its own: only then can it be
+    /// read again with another row limit.
+    ran_db: Option<String>,
+    ran_alone: bool,
+    /// Most rows a query brings back; 0: `ROW_LIMIT`.
+    limit: u64,
+    /// Find and replace over the editor.
+    bar: Option<FindBar>,
     /// The text of `ran` may write: found out once when it is sent, a dump takes long to read.
     ran_write: bool,
     /// The table the result shown reads (for copied INSERTs), with the result it is of:
@@ -158,6 +166,159 @@ struct QueryX {
 
 type ResultView = ((usize, Vec<(String, bool)>, String, u64), Value);
 
+/// Rows a query brings back unless another limit is chosen, and the limits offered (the last is
+/// the most the engine gives).
+const ROW_LIMIT: u64 = 5000;
+const ROW_LIMITS: [u64; 4] = [1000, ROW_LIMIT, 50_000, 200_000];
+
+impl QueryX {
+    fn row_limit(&self) -> u64 {
+        if self.limit == 0 { ROW_LIMIT } else { self.limit }
+    }
+}
+
+/// Find and replace in the query editor (Ctrl+F / Ctrl+H while typing in it).
+#[derive(Default)]
+struct FindBar {
+    q: String,
+    to: String,
+    case: bool,
+    /// The replace box is shown too.
+    replace: bool,
+    /// Where the matches start (chars), the one shown, and what they were found for: (text, q, case).
+    hits: Vec<usize>,
+    cur: usize,
+    of: Option<(String, String, bool)>,
+    /// The match shown is the first one from here on.
+    from: usize,
+    /// Give the find box the keyboard; scroll to the match shown.
+    focus: bool,
+    go: bool,
+}
+
+/// What the find bar asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum FindAct {
+    Close,
+    Replace,
+    All,
+}
+
+impl FindBar {
+    /// Finds again when the text or the search changed.
+    fn refresh(&mut self, sql: &str) {
+        if self.of.as_ref().is_some_and(|(t, q, c)| t == sql && *q == self.q && *c == self.case) {
+            return;
+        }
+        // Typing in the editor must not scroll it to a match.
+        self.go |= self.of.as_ref().is_none_or(|(_, q, c)| *q != self.q || *c != self.case);
+        self.hits = crate::dbx::text_hits(sql, &self.q, self.case);
+        self.cur = self.hits.iter().position(|h| *h >= self.from).unwrap_or(0);
+        self.of = Some((sql.to_string(), self.q.clone(), self.case));
+    }
+
+    fn step(&mut self, back: bool) {
+        let n = self.hits.len();
+        if n > 0 {
+            self.cur = (self.cur + if back { n - 1 } else { 1 }) % n;
+            self.from = self.hits[self.cur];
+            self.go = true;
+        }
+    }
+
+    /// The text with the match shown, or every match, replaced; how many were. The next match is
+    /// then the first after the new text.
+    fn replaced(&mut self, sql: &str, all: bool) -> Option<(String, usize)> {
+        let at = *self.hits.get(self.cur)?;
+        let hits = if all { self.hits.clone() } else { vec![at] };
+        if !all {
+            self.from = at + self.to.chars().count();
+            self.go = true;
+        }
+        Some((crate::dbx::replace_hits(sql, &hits, self.q.chars().count(), &self.to), hits.len()))
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, sql: &str, (find_id, to_id): (egui::Id, egui::Id)) -> Option<FindAct> {
+        self.refresh(sql);
+        let mut act = None;
+        let (enter, esc, shift) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape), i.modifiers.shift));
+        tool_row(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let r = ui.add(form_field(&mut self.q).desired_width(180.0).id(find_id).hint_text(crate::i18n::t("Tìm")));
+            if std::mem::take(&mut self.focus) {
+                r.request_focus();
+            }
+            if r.changed() {
+                self.refresh(sql);
+            }
+            if r.lost_focus() && enter {
+                self.step(shift);
+                r.request_focus();
+            }
+            if r.lost_focus() && esc {
+                act = Some(FindAct::Close);
+            }
+            if !self.q.is_empty() {
+                let n = self.hits.len();
+                let text = if n == 0 { crate::i18n::t("Không có kết quả").to_string() } else { format!("{} / {n}", self.cur + 1) };
+                ui.label(RichText::new(text).size(12.0).color(if n == 0 { kit::warn_text(p) } else { p.fg2 }));
+            }
+            if kit::icon_btn(ui, p, "chevron-up", crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
+                self.step(true);
+            }
+            if kit::icon_btn(ui, p, "chevron-down", crate::i18n::t("Kết quả tiếp (Enter)")).clicked() {
+                self.step(false);
+            }
+            if ui.add(egui::Button::selectable(self.case, RichText::new("Aa").size(12.0)).min_size(egui::vec2(30.0, 30.0)).corner_radius(6)).on_hover_text(crate::i18n::t("Phân biệt hoa/thường")).clicked() {
+                self.case = !self.case;
+            }
+            if self.replace {
+                let r = ui.add(form_field(&mut self.to).desired_width(180.0).id(to_id).hint_text(crate::i18n::t("Thay thế")));
+                let has = !self.hits.is_empty();
+                if r.lost_focus() && enter {
+                    act = has.then_some(FindAct::Replace);
+                    r.request_focus();
+                }
+                if r.lost_focus() && esc {
+                    act = Some(FindAct::Close);
+                }
+                for (a, label) in [(FindAct::Replace, "Thay"), (FindAct::All, "Thay tất cả")] {
+                    let label = crate::i18n::t(label);
+                    if gated(ui, has, label, |ui| kit::btn(ui, p, "", label)).clicked() && has {
+                        act = Some(a);
+                    }
+                }
+            } else if kit::icon_btn(ui, p, "swap", crate::i18n::t("Thay thế (Ctrl+H)")).clicked() {
+                self.replace = true;
+            }
+            if kit::icon_btn(ui, p, "close", crate::i18n::t("Đóng (Esc)")).clicked() {
+                act = Some(FindAct::Close);
+            }
+        });
+        // The case button, or an Enter that came with a change.
+        self.refresh(sql);
+        act
+    }
+}
+
+/// Puts another text in the editor as one undo step: egui notes a state only after a second without
+/// changes, so the text before and the one after are both noted here, and Ctrl+Z takes back exactly
+/// this. The cursor goes to char `at`.
+fn edit_sql(ctx: &egui::Context, id: egui::Id, sql: &mut String, new: String, at: usize) {
+    let one = |k: usize| egui::text::CCursorRange::one(egui::text::CCursor::new(k));
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let before = (st.cursor.char_range().unwrap_or_else(|| one(at)), std::mem::replace(sql, new));
+    let after = (one(at), sql.clone());
+    let mut undo = st.undoer();
+    undo.add_undo(&before);
+    // Feeding the new state drops the redos, which add_undo alone keeps.
+    undo.feed_state(ctx.input(|i| i.time), &after);
+    undo.add_undo(&after);
+    st.set_undoer(undo);
+    st.cursor.set_char_range(Some(after.0));
+    st.store(ctx, id);
+}
+
 /// The first `n` words of a statement in lower case, after its leading comments (the text of a MySQL
 /// `/*!40101 … */` counts: the server runs it).
 fn lead_words(sql: &str, n: usize) -> Vec<String> {
@@ -168,7 +329,7 @@ fn lead_words(sql: &str, n: usize) -> Vec<String> {
         } else if let Some(x) = t.strip_prefix("/*") {
             x.split_once("*/").map_or("", |p| p.1)
         } else if t.starts_with("--") || t.starts_with('#') {
-            t.split_once('\n').map_or("", |p| p.1)
+            t.split_once(['\n', '\r']).map_or("", |p| p.1)
         } else {
             break;
         }
@@ -648,6 +809,9 @@ pub(crate) struct Edit {
     preview: Option<Vec<String>>,
     /// A row was just added: the grid scrolls to it and selects it (it is below the last row).
     added: bool,
+    /// A save wrote only some of the changes, and which is not known: the rows shown may no longer
+    /// be what the table holds, so an edit is kept even when it equals the value shown.
+    partial: bool,
 }
 
 /// A foreign key of the table shown, to open the row it points to.
@@ -785,7 +949,7 @@ fn put_cell(e: &mut Edit, rows: &[Value], r: usize, c: usize, v: Value) {
             }
         }
         None => {
-            if rows[r][c] == v {
+            if rows[r][c] == v && !e.partial {
                 e.cells.remove(&(r, c));
             } else {
                 e.cells.insert((r, c), v);
@@ -1166,6 +1330,14 @@ struct Form {
     database: String,
     file: String,
     tls: bool,
+    /// The SSH tunnel (the profile's `ssh`); `ssh_secret` is the password, or the key's passphrase.
+    ssh: bool,
+    ssh_host: String,
+    ssh_port: String,
+    ssh_user: String,
+    ssh_key: bool,
+    ssh_key_path: String,
+    ssh_secret: String,
     group: String,
     /// dev / staging / prod (kept by DevSuite, per connection id).
     env: String,
@@ -1231,12 +1403,18 @@ impl Drop for Database {
 }
 
 impl Database {
-    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    /// Work that closing DevSuite would cut off or lose, unsaved row edits included (see
+    /// `ToolHooks` in main.rs).
     pub fn busy(&self) -> Option<String> {
-        let v: Vec<&str> = self.tabs.iter().filter(|t| tab_running(t).is_some()).map(|t| t.title.as_str()).collect();
+        let v: Vec<&str> = self.tabs.iter().filter(|t| keeps_open(t)).map(|t| t.title.as_str()).collect();
         (!v.is_empty()).then(|| v.join(", "))
     }
 
+    /// Takes in the answers and sends a script's next statement while nothing here is drawn
+    /// (another tool shown, DevSuite locked or minimised). Draws nothing.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+    }
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.
@@ -1672,7 +1850,7 @@ impl Database {
                             }
                         }
                     }
-                    // Test switch DEVSUITE_NATIVE_DB_VIEW=form|compare: the form of the first connection (a new one
+                    // Test switch DEVSUITE_NATIVE_DB_VIEW=form|compare|find: the form of the first connection (a new one
                     // when there is none), or the schema comparison on it.
                     match std::env::var("DEVSUITE_NATIVE_DB_VIEW").as_deref() {
                         Ok("form") => {
@@ -1682,6 +1860,15 @@ impl Database {
                         Ok("compare") => {
                             if let Some(id) = &first {
                                 self.open_compare(id, "main");
+                            }
+                        }
+                        // A query tab with the find bar open; nothing is sent.
+                        Ok("find") => {
+                            if let Some(id) = &first {
+                                self.open_sql(id, None, "SELECT id, city\nFROM customers\nWHERE city = 'Huế'\n  AND points > 10\nORDER BY city;".into());
+                                if let Some(TabKind::Query { x, .. }) = self.tabs.last_mut().map(|t| &mut t.kind) {
+                                    x.bar = Some(FindBar { q: "city".into(), replace: true, focus: true, ..Default::default() });
+                                }
                             }
                         }
                         _ => {}
@@ -2251,6 +2438,16 @@ impl Database {
                                                             ui.close();
                                                         }
                                                     }
+                                                    // Of tables only: a view has other statements for these. The two that lose data last.
+                                                    if gi == 0 {
+                                                        ui.separator();
+                                                        for (sk, label) in [(Script::Copy, "Script nhân bản bảng"), (Script::Rename, "Script đổi tên bảng"), (Script::Empty, "Script làm trống bảng"), (Script::Drop, "Script xoá bảng")] {
+                                                            if ui.button(crate::i18n::t(label)).on_hover_text(crate::i18n::t("Mở trong tab truy vấn mới, chưa chạy")).clicked() {
+                                                                actions.push(TreeAct::Script(id.clone(), db.clone(), o.clone(), sk));
+                                                                ui.close();
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                                 ui.separator();
                                                 if ui.button(crate::i18n::t("Nhập từ CSV / JSON / Excel…")).clicked() {
@@ -2438,6 +2635,12 @@ impl Database {
         let name = o["name"].as_str().unwrap_or("").to_string();
         let schema = o["schema"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
         let engine = self.conn(conn).and_then(|c| c["kind"].as_str()).unwrap_or("").to_string();
+        // These need nothing but the name.
+        if matches!(kind, Script::Rename | Script::Empty | Script::Drop) {
+            let text = script_text(kind, &engine, schema.as_deref(), &name, &Value::Null);
+            self.open_sql(conn, Some(db.to_string()), text);
+            return;
+        }
         let q = format!("db={}&schema={}&name={}", enc(db), enc(schema.as_deref().unwrap_or("")), enc(&name));
         let what = if matches!(kind, Script::Create) { "ddl" } else { "describe" };
         let req = backend::get(ctx, &format!("strata:/connections/{}/{what}?{q}", enc(conn)));
@@ -3003,9 +3206,7 @@ impl Database {
             ui.add_space(8.0);
             // Fields shrink with a narrow view (labels take ~120 px) instead of running off it.
             let w = (ui.available_width() - 130.0).clamp(160.0, 340.0);
-            fn field(text: &mut String) -> egui::TextEdit<'_> {
-                egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 30.0))
-            }
+            let field = form_field;
             egui::Grid::new("db-form").num_columns(2).min_row_height(30.0).spacing([14.0, 8.0]).show(ui, |ui| {
                 ui.spacing_mut().interact_size.y = 30.0;
                 ui.label(crate::i18n::t("Tên"));
@@ -3082,8 +3283,16 @@ impl Database {
                     }
                 });
                 ui.end_row();
+                if f.kind != "sqlite" {
+                    ssh_rows(ui, p, f, w);
+                }
             });
-            ui.label(RichText::new(crate::i18n::t("SSH tunnel và các tuỳ chọn khác giữ nguyên như đã đặt trong app Strata.")).size(12.0).color(p.fg3));
+            if f.ssh && f.kind != "sqlite" {
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khoá của máy chủ SSH (host key) không được kiểm tra: chỉ dùng trên mạng bạn tin cậy.")).size(12.0).color(p.fg3)).wrap());
+            }
+            if f.raw["url"].as_str().is_some_and(|u| !u.trim().is_empty()) || f.raw["options"].as_object().is_some_and(|o| !o.is_empty()) {
+                ui.add(egui::Label::new(RichText::new(crate::i18n::t("URL và các tuỳ chọn khác giữ nguyên như đã đặt trong app Strata.")).size(12.0).color(p.fg3)).wrap());
+            }
             ui.add_space(8.0);
             // A form that cannot work (no file, no host, a port that is not a port) is not sent:
             // a bad port used to be saved as 0 without a word.
@@ -3174,6 +3383,12 @@ enum Script {
     Update,
     Delete,
     Create,
+    /// The table and its rows under another name.
+    Copy,
+    Rename,
+    /// Every row removed.
+    Empty,
+    Drop,
 }
 
 /// A script waiting for the columns (/describe) or the DDL (/ddl) it is made from.
@@ -3197,6 +3412,13 @@ fn script_text(kind: Script, engine: &str, schema: Option<&str>, name: &str, v: 
         Script::Select => crate::dbx::script_select(engine, schema, name, &cols.into_iter().map(|c| c.0).collect::<Vec<_>>()),
         Script::Insert => crate::dbx::script_insert(engine, schema, name, &cols),
         Script::Create => crate::dbx::script_ddl(v["ddl"].as_str().unwrap_or("")),
+        Script::Copy => {
+            let cols: Vec<(String, String)> = v["columns"].as_array().into_iter().flatten().map(|c| (c["name"].as_str().unwrap_or("").to_string(), c["extra"].as_str().unwrap_or("").to_string())).collect();
+            crate::dbx::script_copy(engine, schema, name, &cols)
+        }
+        Script::Rename => crate::dbx::script_rename(engine, schema, name),
+        Script::Empty => crate::dbx::script_empty(engine, schema, name),
+        Script::Drop => crate::dbx::script_drop(engine, schema, name),
     }
 }
 
@@ -3282,6 +3504,7 @@ fn wait_ui(ui: &mut egui::Ui, p: &Palette, text: &str, cancel: Option<&str>) -> 
 
 fn form_from(c: &Value) -> Form {
     let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
+    let ssh = |k: &str| c["ssh"][k].as_str().unwrap_or("").to_string();
     Form {
         raw: c.clone(),
         name: s("name"),
@@ -3293,6 +3516,13 @@ fn form_from(c: &Value) -> Form {
         database: s("database"),
         file: s("file"),
         tls: c["tls"].as_bool().unwrap_or(false),
+        ssh: c["ssh"]["enabled"].as_bool().unwrap_or(false),
+        ssh_host: ssh("host"),
+        ssh_port: c["ssh"]["port"].as_u64().filter(|p| *p > 0).map(|p| p.to_string()).unwrap_or_default(),
+        ssh_user: ssh("user"),
+        ssh_key: c["ssh"]["auth"] == "key",
+        ssh_key_path: ssh("private_key_path"),
+        ssh_secret: String::new(),
         group: s("group"),
         env: crate::dbx::env_of(&s("id")),
         test: None,
@@ -3307,7 +3537,7 @@ fn blank_form() -> Form {
 
 /// Everything the form would save, to compare with what it held when it was opened.
 fn form_state(f: &Form) -> Value {
-    json!([form_body(f), f.port, f.env])
+    json!([form_body(f), f.port, f.ssh_port, f.env])
 }
 
 /// Why a connection form cannot be saved or tested yet (a Vietnamese source text for `i18n::t`).
@@ -3317,7 +3547,8 @@ fn form_problem(f: &Form) -> Option<&'static str> {
     }
     // A profile made in Strata may connect by URL instead of host and port.
     let by_url = f.raw["url"].as_str().is_some_and(|u| !u.trim().is_empty());
-    if f.host.trim().is_empty() && !by_url {
+    // Through a tunnel the host and port of the form are the ones used.
+    if f.host.trim().is_empty() && (!by_url || f.ssh) {
         return Some("Nhập máy chủ");
     }
     let port = f.port.trim();
@@ -3325,16 +3556,46 @@ fn form_problem(f: &Form) -> Option<&'static str> {
     if !port.is_empty() && !port.parse::<u16>().is_ok_and(|n| n > 0) {
         return Some("Cổng phải là số từ 1 đến 65535");
     }
+    if f.ssh {
+        let port = f.ssh_port.trim();
+        if f.ssh_host.trim().is_empty() {
+            return Some("Nhập máy chủ SSH");
+        }
+        if !port.is_empty() && !port.parse::<u16>().is_ok_and(|n| n > 0) {
+            return Some("Cổng SSH phải từ 1 đến 65535");
+        }
+        if f.ssh_user.trim().is_empty() {
+            return Some("Nhập người dùng SSH");
+        }
+        if f.ssh_key && f.ssh_key_path.trim().is_empty() {
+            return Some("Chọn tệp khoá SSH");
+        }
+        // Also after a copy, which has no password of its own.
+        if !f.ssh_key && f.ssh_secret.is_empty() && !ssh_saved(f) {
+            return Some("Nhập mật khẩu SSH");
+        }
+    }
     None
 }
 
+/// The profile being edited already signs in to SSH the way chosen in the form. Its secret is never
+/// sent here; one left empty in the form keeps it.
+fn ssh_saved(f: &Form) -> bool {
+    let s = &f.raw["ssh"];
+    f.raw["id"].as_str().is_some_and(|id| !id.is_empty()) && s["host"].as_str().is_some_and(|h| !h.is_empty()) && (s["auth"] == "key") == f.ssh_key
+}
+
 /// A new connection form with the settings of `c` (SSH and options included): a copy, saved as a
-/// new connection. The password is not copied; the profile only says one is stored.
+/// new connection. The passwords are not copied; the profile only says one is stored.
 fn dup_form(c: &Value) -> Form {
     let mut f = form_from(c);
     if let Some(o) = f.raw.as_object_mut() {
         for k in ["id", "has_password", "password", "open"] {
             o.remove(k);
+        }
+        if let Some(ssh) = o.get_mut("ssh").and_then(Value::as_object_mut) {
+            ssh.remove("password");
+            ssh.remove("passphrase");
         }
     }
     let name = f.name.trim().to_string();
@@ -3360,7 +3621,82 @@ fn form_body(f: &Form) -> Value {
     } else {
         v["password"] = json!(f.password);
     }
+    // A profile that never had a tunnel stays without one.
+    if f.ssh || v["ssh"].is_object() || !f.ssh_host.trim().is_empty() {
+        let mut s = v["ssh"].as_object().cloned().unwrap_or_default();
+        s.insert("enabled".into(), json!(f.ssh));
+        s.insert("host".into(), json!(f.ssh_host.trim()));
+        s.insert("port".into(), json!(f.ssh_port.trim().parse::<u16>().unwrap_or(0)));
+        s.insert("user".into(), json!(f.ssh_user.trim()));
+        s.insert("auth".into(), json!(if f.ssh_key { "key" } else { "password" }));
+        let path = f.ssh_key_path.trim();
+        s.insert("private_key_path".into(), if path.is_empty() { Value::Null } else { json!(path) });
+        // Left out when not typed: the engine then keeps the stored one, while "" would replace it.
+        s.remove("password");
+        s.remove("passphrase");
+        if !f.ssh_secret.is_empty() {
+            s.insert(if f.ssh_key { "passphrase" } else { "password" }.into(), json!(f.ssh_secret));
+        }
+        v["ssh"] = Value::Object(s);
+    }
     v
+}
+
+/// A one-line text box of the connection form and the find bar.
+fn form_field(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER).min_size(egui::vec2(0.0, 30.0))
+}
+
+/// The SSH tunnel rows of the connection form's grid: a tick, and the rest once it is on.
+fn ssh_rows(ui: &mut egui::Ui, p: &Palette, f: &mut Form, w: f32) {
+    ui.label("SSH tunnel");
+    ui.checkbox(&mut f.ssh, crate::i18n::t("Kết nối qua máy chủ SSH"));
+    ui.end_row();
+    if !f.ssh {
+        return;
+    }
+    ui.label(crate::i18n::t("Máy chủ SSH"));
+    ui.add(form_field(&mut f.ssh_host).desired_width(w));
+    ui.end_row();
+    ui.label(crate::i18n::t("Cổng SSH"));
+    ui.add(form_field(&mut f.ssh_port).hint_text("22").desired_width(90.0));
+    ui.end_row();
+    ui.label(crate::i18n::t("Người dùng SSH"));
+    ui.add(form_field(&mut f.ssh_user).desired_width(w));
+    ui.end_row();
+    ui.label(crate::i18n::t("Đăng nhập SSH"));
+    // What was typed for one way is not sent as the secret of the other.
+    if kit::seg(ui, p, &mut f.ssh_key, &[(false, crate::i18n::t("Mật khẩu")), (true, crate::i18n::t("Tệp khoá"))]) {
+        f.ssh_secret.clear();
+    }
+    ui.end_row();
+    if f.ssh_key {
+        ui.label(crate::i18n::t("Tệp khoá"));
+        line(ui, 30.0, |ui| {
+            ui.add(form_field(&mut f.ssh_key_path).hint_text("C:\\Users\\me\\.ssh\\id_ed25519").desired_width((w - 38.0).max(120.0)));
+            if kit::btn(ui, p, "folder", "").on_hover_text(crate::i18n::t("Chọn file khoá…")).clicked() {
+                let mut d = rfd::FileDialog::new().set_title(crate::i18n::t("Chọn file khoá…"));
+                // ssh keeps its keys there.
+                if let Some(dir) = std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".ssh")).filter(|d| d.is_dir()) {
+                    d = d.set_directory(dir);
+                }
+                if let Some(path) = d.pick_file() {
+                    f.ssh_key_path = path.display().to_string();
+                }
+            }
+        });
+        ui.end_row();
+    }
+    ui.label(if f.ssh_key { "Passphrase" } else { crate::i18n::t("Mật khẩu SSH") });
+    // Whether a key has a stored passphrase is not known.
+    let hint = match (ssh_saved(f), f.ssh_key) {
+        (true, false) => crate::i18n::t("đã lưu (để trống để giữ nguyên)"),
+        (true, true) => crate::i18n::t("để trống: giữ passphrase đã lưu, nếu có"),
+        (false, true) => crate::i18n::t("không bắt buộc"),
+        (false, false) => "",
+    };
+    ui.add(form_field(&mut f.ssh_secret).password(true).hint_text(hint).desired_width(w));
+    ui.end_row();
 }
 
 fn table_ref(db: &str, schema: &Option<String>, name: &str) -> Value {
@@ -3398,6 +3734,7 @@ fn table_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                         // not the new rows, which a second save would add twice.
                         t.edit.inserts.clear();
                         t.edit.editing = None;
+                        t.edit.partial = t.edit.count() > 0;
                         t.note = Some((crate::i18n::tf(format!("Chỉ {n}/{sent} thay đổi được ghi: có dòng không còn khớp khoá (đã bị sửa hoặc xoá ở nơi khác). Các dòng sửa và xoá được giữ lại để bạn kiểm tra; Bỏ thay đổi để tải lại bảng.")), true));
                         if t.edit.count() == 0 {
                             load_data(ctx, t);
@@ -4434,6 +4771,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                     ("Ctrl+Shift+F", "Định dạng SQL"),
                     ("Ctrl+/", "Bật / tắt chú thích -- cho các dòng"),
                     ("Tab / Enter", "Nhận gợi ý bảng, cột, từ khoá"),
+                    ("Ctrl+F / Ctrl+H", "Trong editor: tìm / tìm và thay thế"),
                     ("Ctrl+F", "Lọc dòng kết quả"),
                     ("F4", "Trong bảng: mở dòng mà khoá ngoại trỏ tới"),
                     ("Ctrl+V", "Trong bảng: dán ô từ Excel vào vùng đang chọn"),
@@ -4627,6 +4965,63 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         x.started = None;
         t.note = Some((crate::i18n::t("Đã ngừng chờ kết quả").to_string(), false));
     }
+    // Ctrl+F / Ctrl+H in the editor: find / replace there (elsewhere Ctrl+F filters the rows). Taken
+    // before the editor sees them: Ctrl+H deletes a character in egui.
+    let (find_id, to_id) = (te_id.with("find"), te_id.with("replace"));
+    let (in_editor, in_bar) = ctx.memory(|m| (m.has_focus(te_id), m.has_focus(find_id) || m.has_focus(to_id)));
+    if in_editor || in_bar {
+        let (f, h) = ui.input_mut(|i| if i.modifiers.shift || i.modifiers.alt { (false, false) } else { (i.consume_key(egui::Modifiers::COMMAND, egui::Key::F), i.consume_key(egui::Modifiers::COMMAND, egui::Key::H)) });
+        if f || h {
+            let bar = x.bar.get_or_insert_default();
+            if in_editor {
+                let (a, b) = egui::TextEdit::load_state(ctx, te_id).and_then(|s| s.cursor.char_range()).map_or((0, 0), |r| {
+                    let (pa, sa): (usize, usize) = (r.primary.index.into(), r.secondary.index.into());
+                    (pa.min(sa), pa.max(sa))
+                });
+                bar.from = a;
+                bar.of = None;
+                // A selected word is what is looked for.
+                if b > a && b - a <= 200 {
+                    let sel: String = sql.chars().skip(a).take(b - a).collect();
+                    if !sel.contains('\n') {
+                        bar.q = sel;
+                    }
+                }
+            }
+            bar.replace |= h;
+            bar.focus = true;
+        }
+    }
+    let mut show_at = None;
+    if let Some(mut bar) = x.bar.take() {
+        let act = bar.ui(ui, p, sql, (find_id, to_id));
+        match act {
+            Some(FindAct::Close) => {
+                let at = bar.hits.get(bar.cur).copied();
+                if let (Some(at), Some(mut st)) = (at, egui::TextEdit::load_state(ctx, te_id)) {
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                    st.store(ctx, te_id);
+                }
+                ctx.memory_mut(|m| m.request_focus(te_id));
+            }
+            Some(a) => {
+                if let Some((new, n)) = bar.replaced(sql, a == FindAct::All) {
+                    let at = bar.from.min(new.chars().count());
+                    edit_sql(ctx, te_id, sql, new, at);
+                    x.err_at = None;
+                    bar.refresh(sql);
+                    if a == FindAct::All {
+                        kit::toast(ctx, kit::Kind::Ok, crate::i18n::tf(format!("Đã thay {n} chỗ")));
+                    }
+                }
+            }
+            None => {}
+        }
+        if act != Some(FindAct::Close) {
+            show_at = std::mem::take(&mut bar.go).then(|| bar.hits.get(bar.cur).copied()).flatten();
+            x.bar = Some(bar);
+        }
+    }
     // The editor's share of the height, the same in every query tab.
     let split_id = egui::Id::NULL.with("db-query-split");
     let room = ui.available_height();
@@ -4639,7 +5034,7 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         let lang = query_lang(&engine);
         let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| query_layout(ui, p, hl, buf.as_str(), lang, wrap);
         egui::ScrollArea::vertical().id_salt("sql").max_height(editor_h).min_scrolled_height(editor_h).show(ui, |ui| {
-            egui::TextEdit::multiline(sql)
+            let out = egui::TextEdit::multiline(sql)
                 .layouter(&mut lay)
                 .id(te_id)
                 .font(egui::TextStyle::Monospace)
@@ -4647,7 +5042,12 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
                 .frame(egui::Frame::NONE)
                 .desired_width(f32::INFINITY)
                 .min_size(egui::vec2(ui.available_width(), editor_h))
-                .show(ui)
+                .show(ui);
+            if let Some(k) = show_at {
+                let r = out.galley.pos_from_cursor(egui::text::CCursor::new(k)).translate(out.galley_pos.to_vec2());
+                ui.scroll_to_rect(r.expand2(egui::vec2(0.0, 24.0)), None);
+            }
+            out
         })
     });
     {
@@ -4728,6 +5128,25 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         let rows_of = |a: usize, b: usize| (gp.y + g.pos_from_cursor(egui::text::CCursor::new(a)).min.y, gp.y + g.pos_from_cursor(egui::text::CCursor::new(b)).max.y);
         let gx = gp.x - 3.5;
         let mut shapes = vec![];
+        if let Some(bar) = x.bar.as_ref().filter(|b| !b.hits.is_empty()) {
+            // Only the matches in view: a long script may hold thousands.
+            let at = |y: f32| -> usize { g.cursor_from_pos(egui::vec2(0.0, y - gp.y)).index.into() };
+            let (from, to) = (at(view_rect.top() - 20.0), at(view_rect.bottom() + 40.0));
+            let len = bar.q.chars().count();
+            let first = bar.hits.partition_point(|h| h + len < from);
+            for (k, &h) in bar.hits.iter().enumerate().skip(first).take_while(|(_, h)| **h <= to) {
+                let fill = if k == bar.cur { kit::AMBER.gamma_multiply(0.45) } else { p.accent.gamma_multiply(0.22) };
+                let (a, b) = (g.pos_from_cursor(egui::text::CCursor::new(h)), g.pos_from_cursor(egui::text::CCursor::new(h + len)));
+                let mut part = |x0: f32, x1: f32, r: egui::Rect| shapes.push(egui::Shape::rect_filled(egui::Rect::from_x_y_ranges(x0..=x1, r.y_range()).translate(gp.to_vec2()), 2.0, fill));
+                if (a.top() - b.top()).abs() < 1.0 {
+                    part(a.left(), b.left(), a);
+                } else {
+                    // Wrapped in the middle: to the end of its row, and the start of the next.
+                    part(a.left(), g.rect.right(), a);
+                    part(0.0, b.left(), b);
+                }
+            }
+        }
         if te.has_focus() && crate::dbx::statements(sql, &engine).len() > 1 {
             if let Some((a, b)) = current {
                 let (top, bottom) = rows_of(a, b);
@@ -4782,14 +5201,16 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             };
             // One statement is sent as parsed: raw text with MySQL DELIMITER lines is rejected.
             let (sent_at, sent) = if block { (base, one_script(base, &q, &batch.stmts)) } else if is_sql(&engine) { single_stmt(base, &q, &batch.stmts) } else { (base, q.clone()) };
-            let body = json!({ "db": db, "query": sent, "max_rows": 5000 });
+            let body = json!({ "db": db, "query": sent, "max_rows": x.row_limit() });
             x.plan = None;
             x.ran_write = crate::dbx::is_write(&sent, &engine);
             x.ran = Some((sent_at, sent));
+            x.ran_db.clone_from(db);
+            x.ran_alone = !block && !many;
             x.err_at = None;
             x.failed = None;
             x.block = block.then_some(texts);
-            x.batch = many.then(|| (batch, path.clone(), json!({ "db": db, "max_rows": 5000 })));
+            x.batch = many.then(|| (batch, path.clone(), json!({ "db": db, "max_rows": x.row_limit() })));
             // A write on production, or a risky statement anywhere, waits for a confirmation.
             let danger = crate::dbx::dangers(&q, &engine);
             if confirm_writes && crate::dbx::is_write(&q, &engine) || !danger.is_empty() {
@@ -4930,6 +5351,9 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         v.insert("rows".into(), Value::Array(rows));
         x.view = Some((key, Value::Object(v)));
     }
+    // One plain read can be sent again with another limit; anything else keeps it for the next run.
+    let again = x.ran_alone && !x.ran_write && x.batch.is_none() && x.failed.is_none() && x.ran.is_some();
+    let mut new_limit = None;
     let shown_n = if local { x.view.as_ref().and_then(|(_, v)| v["rows"].as_array()).map_or(0, Vec::len) } else { total };
     line(ui, 30.0, |ui| {
         if let Some(m) = set["message"].as_str() {
@@ -4946,8 +5370,20 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
         if let Some(ms) = res["elapsed_ms"].as_f64() {
             ui.label(RichText::new(crate::dbx::fmt_ms(ms.max(0.0).round() as u64)).color(p.fg3));
         }
-        if set["truncated"].as_bool().unwrap_or(false) {
-            ui.label(RichText::new(crate::i18n::t("Chỉ hiện 5000 dòng đầu.")).size(12.0).color(p.fg3));
+        let cut = set["truncated"].as_bool().unwrap_or(false);
+        if cut || !cols.is_empty() && x.row_limit() != ROW_LIMIT {
+            let limit = x.row_limit();
+            let text = if cut { crate::i18n::tf(format!("Chỉ hiện {total} dòng đầu")) } else { crate::i18n::tf(format!("Giới hạn {limit} dòng")) };
+            let tip = if again { "Đổi giới hạn số dòng và tải lại" } else { "Đổi giới hạn số dòng cho lần chạy sau" };
+            let r = ui.link(RichText::new(text).size(12.0)).on_hover_text(crate::i18n::t(tip));
+            egui::Popup::menu(&r).show(|ui| {
+                for n in ROW_LIMITS {
+                    if ui.selectable_label(n == limit, crate::i18n::tf(format!("{n} dòng"))).clicked() {
+                        new_limit = Some(n).filter(|n| *n != limit);
+                        ui.close();
+                    }
+                }
+            });
         }
         if !cols.is_empty() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5013,6 +5449,16 @@ fn query_tab_ui(ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, t: &mut Tab
             x.sort = vec![(c, desc)];
         } else {
             sort_click(&mut x.sort, c, desc, add);
+        }
+    }
+    if let Some(n) = new_limit {
+        x.limit = n;
+        // Checked once more: what was held for a confirmation is never sent from here.
+        if let Some(q) = x.ran.as_ref().map(|r| r.1.clone()).filter(|q| again && !crate::dbx::is_write(q, &engine) && crate::dbx::dangers(q, &engine).is_empty()) {
+            let body = json!({ "db": x.ran_db, "query": q, "max_rows": n });
+            x.err_at = None;
+            *req = Some(send_run(ctx, &conn, &engine, None, &format!("strata:/connections/{}/execute", enc(&conn)), body));
+            t.error = None;
         }
     }
 }
@@ -6050,6 +6496,10 @@ pub(crate) fn grid_ui_ex(ui: &mut egui::Ui, p: &Palette, rs: &Value, id: (&str, 
                                                     *x = None;
                                                 }
                                             }
+                                            // After a partly written save the old value has to be sent (see `partial`).
+                                            None if e.partial => {
+                                                e.cells.insert((i, ci), orig.clone());
+                                            }
                                             None => {
                                                 e.cells.remove(&(i, ci));
                                             }
@@ -6598,7 +7048,7 @@ fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8
                     i += 1;
                 }
             } else {
-                while i < end && c[i] != '\n' {
+                while i < end && !matches!(c[i], '\n' | '\r') {
                     i += 1;
                 }
             }
@@ -6635,9 +7085,10 @@ fn secret_ranges(c: &[char], (from, end): (usize, usize), mysql: bool, depth: u8
                 }
             } else {
                 inner_secrets(c, (start + 1, close), found);
-                // `"password": "…"`: the name is quoted itself.
+                // `"password": "…"` or `"password" = '…'`: the name is quoted itself.
                 let mut after = c[i..].iter().skip_while(|x| x.is_whitespace());
-                if close - start <= 40 && after.next() == Some(&':') && after.next() != Some(&':') {
+                let next = after.next();
+                if close - start <= 40 && (next == Some(&':') && after.next() != Some(&':') || q == '"' && next == Some(&'=')) {
                     armed = secret_word(&c[start + 1..close].iter().collect::<String>().to_lowercase());
                 }
             }
@@ -7530,6 +7981,80 @@ mod tests {
     }
 
     #[test]
+    fn ssh_tunnel_form() {
+        let c = json!({ "id": "x1", "name": "A", "kind": "mysql", "host": "h", "port": 3306, "has_password": true,
+            "ssh": { "enabled": true, "host": "jump", "port": 2222, "user": "u", "auth": "password", "password": null, "private_key_path": null, "passphrase": null } });
+        let f = form_from(&c);
+        assert_eq!((f.ssh, f.ssh_host.as_str(), f.ssh_port.as_str(), f.ssh_user.as_str(), f.ssh_key), (true, "jump", "2222", "u", false));
+        assert_eq!(form_problem(&f), None);
+        // Secrets not typed are not sent at all: the stored ones stay.
+        let b = form_body(&f);
+        assert!(b["ssh"].get("password").is_none() && b["ssh"].get("passphrase").is_none() && b.get("password").is_none());
+        assert_eq!((b["ssh"]["enabled"].as_bool(), b["ssh"]["port"].as_u64(), b["ssh"]["auth"].as_str()), (Some(true), Some(2222), Some("password")));
+        let typed = Form { ssh_secret: "s".into(), ..f.clone() };
+        assert_eq!(form_body(&typed)["ssh"]["password"], "s");
+        assert_ne!(form_state(&typed), form_state(&f));
+        let key = Form { ssh_key: true, ssh_key_path: " C:/k ".into(), ssh_secret: "s".into(), ..f.clone() };
+        let b = form_body(&key);
+        assert_eq!((b["ssh"]["private_key_path"].as_str(), b["ssh"]["passphrase"].as_str()), (Some("C:/k"), Some("s")));
+        assert!(b["ssh"].get("password").is_none());
+        // A bad port is noticed, though it would be saved as 0.
+        let bad = Form { ssh_port: "x".into(), ..f.clone() };
+        assert!(form_problem(&bad).is_some() && form_state(&bad) != form_state(&f));
+        for bad in [Form { ssh_host: " ".into(), ..f.clone() }, Form { ssh_user: String::new(), ..f.clone() }, Form { ssh_key: true, ..f.clone() }] {
+            assert!(form_problem(&bad).is_some());
+        }
+        // A copy has no password of its own: it must be typed.
+        let d = dup_form(&c);
+        assert_eq!(form_problem(&d), Some("Nhập mật khẩu SSH"));
+        assert_eq!(form_problem(&Form { ssh_secret: "s".into(), ..d }), None);
+        // Off: nothing of it is asked for, and a profile without a tunnel stays without one.
+        assert_eq!(form_problem(&Form { ssh: false, ssh_host: String::new(), ..f }), None);
+        assert!(form_body(&form_from(&json!({ "id": "x2", "kind": "mysql", "host": "h" }))).get("ssh").is_none());
+        // With a tunnel, the host of the form is used even when the profile has a URL.
+        let url = Form { kind: "mysql".into(), ssh: true, raw: json!({ "url": "mysql://h/db" }), ..Default::default() };
+        assert_eq!(form_problem(&url), Some("Nhập máy chủ"));
+    }
+
+    #[test]
+    fn editor_find_bar() {
+        let sql = "select a from t where a = 1";
+        let mut b = FindBar { q: "a".into(), to: "bb".into(), from: 8, ..Default::default() };
+        b.refresh(sql);
+        assert_eq!((b.hits.clone(), b.cur), (vec![7, 22], 1));
+        b.step(false);
+        assert_eq!((b.cur, b.from), (0, 7));
+        // One is replaced and the next one follows; it is not found inside the new text.
+        let (text, n) = b.replaced(sql, false).unwrap();
+        assert_eq!((text.as_str(), n), ("select bb from t where a = 1", 1));
+        b.refresh(&text);
+        assert_eq!((b.hits.clone(), b.cur), (vec![23], 0));
+        assert_eq!(b.replaced(&text, true), Some(("select bb from t where bb = 1".to_string(), 1)));
+        b.refresh("nothing");
+        b.step(true);
+        assert_eq!(b.replaced("nothing", true), None);
+    }
+
+    #[test]
+    fn editor_replace_is_one_undo_step() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("t");
+        let mut sql = "a a".to_string();
+        edit_sql(&ctx, id, &mut sql, "b b".into(), 3);
+        assert_eq!(sql, "b b");
+        let st = egui::TextEdit::load_state(&ctx, id).unwrap();
+        let now = (st.cursor.char_range().unwrap(), sql);
+        assert_eq!(st.undoer().undo(&now).map(|s| s.1.clone()), Some("a a".to_string()));
+    }
+
+    #[test]
+    fn row_limits() {
+        assert_eq!(QueryX::default().row_limit(), 5000);
+        assert_eq!(QueryX { limit: 1000, ..Default::default() }.row_limit(), 1000);
+        assert!(ROW_LIMITS.contains(&ROW_LIMIT) && ROW_LIMITS.is_sorted());
+    }
+
+    #[test]
     fn key_needs_all_its_columns() {
         let page = json!({ "result": { "columns": [{ "name": "a" }, { "name": "b" }], "rows": [] } });
         let k = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -7991,6 +8516,33 @@ mod tests {
             t.job = Some((kind, backend::spawn(&egui::Context::default(), async { Ok(Value::Null) })));
             assert_eq!(keeps_open(&t), asks, "{kind}");
         }
+    }
+
+    #[test]
+    fn fix3_edit_kept_after_a_partial_save() {
+        let rows = vec![json!(["a"])];
+        let mut e = Edit::default();
+        put_cell(&mut e, &rows, 0, 0, json!("b"));
+        put_cell(&mut e, &rows, 0, 0, json!("a"));
+        assert!(e.cells.is_empty());
+        // The table may hold "b" by now: going back to "a" has to be written.
+        e.partial = true;
+        put_cell(&mut e, &rows, 0, 0, json!("a"));
+        assert_eq!(e.cells.get(&(0, 0)), Some(&json!("a")));
+        e.clear();
+        assert!(!e.partial);
+    }
+
+    #[test]
+    fn fix3_quoted_password_column() {
+        let want = format!("UPDATE users SET \"password\" = '{SECRET_MASK}' WHERE id = 1");
+        assert_eq!(mask_sql_secrets("UPDATE users SET \"password\" = 'S3cret' WHERE id = 1"), want);
+        assert_eq!(mask_sql_secrets(&want), want);
+        for q in ["select \"password\", 'x' from t", "select \"password\"::text, 'x'", "select \"city\" = 'x'"] {
+            assert_eq!(mask_sql_secrets(q), q);
+        }
+        // A lone carriage return ends the comment for PostgreSQL.
+        assert_eq!(lead_words("-- note\rBEGIN; x", 1), ["begin"]);
     }
 
     #[test]
