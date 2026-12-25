@@ -62,7 +62,6 @@ async fn roots() -> Json<Value> {
 /// Files On-Demand state from the Windows file attributes.
 fn state(attrs: u32) -> &'static str {
     const OFFLINE: u32 = 0x1000;
-    const PINNED: u32 = 0x80000;
     const UNPINNED: u32 = 0x100000;
     const RECALL_ON_OPEN: u32 = 0x40000;
     const RECALL_ON_DATA_ACCESS: u32 = 0x400000;
@@ -211,8 +210,6 @@ pub fn list_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
         let attrs = std::os::windows::fs::MetadataExt::file_attributes(&m);
         #[cfg(not(windows))]
         let attrs = 0u32;
-        const HIDDEN: u32 = 0x2;
-        const SYSTEM: u32 = 0x4;
         let name = e.file_name().to_string_lossy().into_owned();
         if attrs & (HIDDEN | SYSTEM) != 0 || name == "desktop.ini" {
             continue;
@@ -235,7 +232,8 @@ pub fn set_pinned(paths: &[PathBuf], keep: bool) -> Vec<String> {
         }
         // An empty folder has nothing for `folder\*` to match ("File not found"): pin just the folder.
         let has_children = path.is_dir() && std::fs::read_dir(path).is_ok_and(|mut rd| rd.next().is_some());
-        for args in attrib_calls(path, has_children, keep) {
+        let before = attributes(path);
+        for (i, args) in attrib_calls(path, has_children, keep, before).into_iter().enumerate() {
             let mut cmd = std::process::Command::new("attrib");
             cmd.args(&args);
             #[cfg(windows)]
@@ -244,11 +242,13 @@ pub fn set_pinned(paths: &[PathBuf], keep: bool) -> Vec<String> {
                 cmd.creation_flags(0x0800_0000);
             }
             match cmd.output() {
-                Ok(o) if o.status.success() => {}
+                // attrib ends with 0 even when it changed nothing ("Not resetting system file",
+                // "Access denied"), so look at the item itself after the first call.
+                Ok(o) if o.status.success() && (i > 0 || pin_applied(attributes(path), keep)) => {}
                 Ok(o) => {
                     let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
                     let msg = if out.is_empty() { String::from_utf8_lossy(&o.stderr).trim().to_string() } else { out };
-                    let msg = if msg.is_empty() { format!("attrib failed ({})", o.status) } else { msg };
+                    let msg = if msg.is_empty() { format!("attrib changed nothing ({})", o.status) } else { msg };
                     errors.push(format!("{p}: {msg}"));
                     break;
                 }
@@ -262,15 +262,39 @@ pub fn set_pinned(paths: &[PathBuf], keep: bool) -> Vec<String> {
     errors
 }
 
+const HIDDEN: u32 = 0x2;
+const SYSTEM: u32 = 0x4;
+const PINNED: u32 = 0x80000;
+
+/// Windows file attributes of `p` itself (0 when unreadable or not on Windows).
+fn attributes(p: &Path) -> u32 {
+    #[cfg(windows)]
+    return p.symlink_metadata().map(|m| std::os::windows::fs::MetadataExt::file_attributes(&m)).unwrap_or(0);
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        0
+    }
+}
+
+/// Do the attributes show what was asked: pinned (`keep`), or no longer pinned?
+fn pin_applied(attrs: u32, keep: bool) -> bool {
+    if keep { attrs & PINNED != 0 } else { attrs & PINNED == 0 && state(attrs) == "cloud" }
+}
+
 /// The `attrib` argument lists that pin (`keep`) or free up `path`. A folder with contents
 /// (`recurse`) takes two calls: the folder itself, then everything inside it (`folder\*` with
 /// /S /D). Passing the folder itself with /S would make attrib look for items *named* like the
 /// folder in its parent and all subfolders, changing same-named folders elsewhere and missing the
-/// folder's own contents.
-fn attrib_calls(path: &Path, recurse: bool, keep: bool) -> Vec<Vec<std::ffi::OsString>> {
+/// folder's own contents. attrib refuses hidden and system items (a folder with its own icon may
+/// be one) unless those flags are named too, so the ones in `attrs` are repeated for `path`.
+fn attrib_calls(path: &Path, recurse: bool, keep: bool, attrs: u32) -> Vec<Vec<std::ffi::OsString>> {
     let flags: [&str; 2] = if keep { ["+P", "-U"] } else { ["-P", "+U"] };
     let call = |target: &Path, recurse: bool| {
         let mut a: Vec<std::ffi::OsString> = flags.iter().map(|f| (*f).into()).collect();
+        if !recurse {
+            a.extend([(HIDDEN, "+H"), (SYSTEM, "+S")].into_iter().filter(|(bit, _)| attrs & bit != 0).map(|(_, f)| f.into()));
+        }
         a.push(target.as_os_str().to_owned());
         if recurse {
             a.push("/S".into());
@@ -285,6 +309,17 @@ fn attrib_calls(path: &Path, recurse: bool, keep: bool) -> Vec<Vec<std::ffi::OsS
     }
 }
 
+/// The spelling Explorer understands: backslashes only (for "D:/repo", as git prints paths, it
+/// opens Documents instead) and no `\\?\` prefix.
+#[cfg(windows)]
+fn explorer_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('/', "\\");
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    s.strip_prefix(r"\\?\").map(String::from).unwrap_or(s)
+}
+
 /// Opens a file or folder with its default app, or shows it selected in Explorer.
 pub fn open_in_shell(path: &Path, reveal: bool) -> std::io::Result<()> {
     // A quote would end the /select,"…" argument and let the rest be read as more switches.
@@ -297,11 +332,9 @@ pub fn open_in_shell(path: &Path, reveal: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        if reveal {
-            std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
-        } else {
-            std::process::Command::new("explorer.exe").arg(path).spawn()?;
-        }
+        // Always quoted: Explorer splits an unquoted "a,b.txt" at the comma.
+        let p = explorer_path(path);
+        std::process::Command::new("explorer.exe").raw_arg(if reveal { format!("/select,\"{p}\"") } else { format!("\"{p}\"") }).spawn()?;
     }
     #[cfg(not(windows))]
     std::process::Command::new("xdg-open").arg(if reveal { path.parent().unwrap_or(path) } else { path }).spawn()?;
@@ -360,15 +393,38 @@ mod tests {
     fn attrib_recurses_into_folder_not_by_name() {
         let s = |v: Vec<Vec<std::ffi::OsString>>| -> Vec<Vec<String>> { v.into_iter().map(|a| a.into_iter().map(|x| x.to_string_lossy().into_owned()).collect()).collect() };
         let dir = Path::new("C:\\OneDrive\\Docs");
-        let calls = s(attrib_calls(dir, true, true));
+        let calls = s(attrib_calls(dir, true, true, 0x10));
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], ["+P", "-U", "C:\\OneDrive\\Docs"]);
         assert_eq!(calls[1][..2], ["+P", "-U"]);
         assert_eq!(Path::new(&calls[1][2]), dir.join("*"));
         assert_eq!(calls[1][3..], ["/S", "/D"]);
         // A file (or empty folder) is one call, never /S (which would match the name in subfolders).
-        let calls = s(attrib_calls(Path::new("C:\\OneDrive\\a.txt"), false, false));
+        let calls = s(attrib_calls(Path::new("C:\\OneDrive\\a.txt"), false, false, 0x20));
         assert_eq!(calls, [["-P", "+U", "C:\\OneDrive\\a.txt"]]);
+        // Hidden + system folder: named again for the folder, not forced onto its contents.
+        let calls = s(attrib_calls(dir, true, true, 0x16));
+        assert_eq!(calls[0], ["+P", "-U", "+H", "+S", "C:\\OneDrive\\Docs"]);
+        assert_eq!(calls[1].len(), 5);
+    }
+
+    #[test]
+    fn pin_result_is_read_from_the_attributes() {
+        assert!(pin_applied(0x80020, true));
+        assert!(!pin_applied(0x20, true));
+        assert!(pin_applied(0x100020, false));
+        assert!(pin_applied(0x400020, false));
+        assert!(!pin_applied(0x80020, false));
+        assert!(!pin_applied(0x20, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explorer_gets_backslashes() {
+        assert_eq!(explorer_path(Path::new("D:/work/repo")), r"D:\work\repo");
+        assert_eq!(explorer_path(Path::new(r"\\?\C:\a,b.txt")), r"C:\a,b.txt");
+        assert_eq!(explorer_path(Path::new(r"\\?\UNC\srv\share\x")), r"\\srv\share\x");
+        assert_eq!(explorer_path(Path::new(r"\\srv\share")), r"\\srv\share");
     }
 
     #[test]
