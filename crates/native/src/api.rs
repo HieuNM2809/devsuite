@@ -480,6 +480,36 @@ fn blank_request(name: &str) -> Value {
 }
 
 impl Api {
+    /// Goes on with work in progress while the page is not drawn.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+    }
+
+    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    pub fn busy(&self) -> Option<String> {
+        if let Some(r) = self.runner.as_ref().filter(|r| r.unfinished()) {
+            return Some(r.title.clone());
+        }
+        (self.save.is_some() || self.tabs.iter().any(|t| t.sending.is_some())).then(|| tr("Đang chạy").to_string())
+    }
+
+    /// Writes what is only in memory yet, now.
+    pub fn flush(&mut self) {
+        if !self.keep.ready || self.no_save || self.save.is_some() {
+            return;
+        }
+        let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
+        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
+        if let Some(a) = keep["tabs"].as_array_mut() {
+            a.extend(self.keep.waiting.iter().cloned());
+        }
+        let text = keep.to_string();
+        if text != self.keep.written {
+            crate::apix::save_tabs(&text);
+            self.keep.written = text;
+        }
+    }
+
     pub fn new(ctx: &egui::Context) -> Self {
         let history = crate::apix::load_history();
         if let Some(m) = crate::apix::history_problem() {

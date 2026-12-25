@@ -1571,6 +1571,12 @@ fn match_spans(line: &str, re: &regex::Regex) -> Vec<(usize, usize)> {
 }
 
 impl Terminal {
+    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    pub fn busy(&self) -> Option<String> {
+        let v: Vec<String> = self.tabs.iter().chain(self.popped.iter().map(|x| &x.tab)).filter(|t| t.busy()).map(|t| t.busy_what()).collect();
+        (!v.is_empty()).then(|| v.join(", "))
+    }
+
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.

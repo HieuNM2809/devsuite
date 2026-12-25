@@ -1976,7 +1976,10 @@ fn tints(p: &Palette, c: Color32) -> (Color32, Color32) {
 impl State {
     /// The opened files changed here and not saved: closing DevSuite would lose that.
     pub fn unsaved(&self) -> Option<String> {
-        let names: Vec<&str> = [&self.left, &self.right].into_iter().filter(|s| s.dirty()).map(|s| s.name.as_str()).collect();
+        // Also those another file took the place of: they wait in the undo steps.
+        let waiting = self.undo.iter().flatten().filter(|s| s.dirty() && !s.past);
+        let mut names: Vec<&str> = [&self.left, &self.right].into_iter().filter(|s| s.dirty()).chain(waiting).map(|s| s.name.as_str()).collect();
+        names.dedup();
         (!names.is_empty()).then(|| names.join(", "))
     }
 

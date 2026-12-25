@@ -2137,6 +2137,17 @@ fn checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
 const IMG_EXT: [&str; 9] = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "avif", "tiff"];
 
 impl Code {
+    /// Goes on with work in progress while the page is not drawn.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+        self.autosave_tick(ctx);
+    }
+
+    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    pub fn busy(&self) -> Option<String> {
+        self.term.as_ref()?.busy()
+    }
+
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.

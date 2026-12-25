@@ -643,6 +643,17 @@ pub struct OneDrive {
 }
 
 impl OneDrive {
+    /// Goes on with work in progress while the page is not drawn.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.poll_paste(ctx);
+    }
+
+    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    pub fn busy(&self) -> Option<String> {
+        let g = self.pasting.as_ref()?.shared.lock().ok()?;
+        (!g.finished).then(|| format!("{}/{}", g.items_done, g.items))
+    }
+
     pub fn new(saved: Option<PathBuf>) -> Self {
         let roots = if demo::on() { demo::roots() } else { od::list_roots() };
         let cwd = saved

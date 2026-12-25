@@ -186,7 +186,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bảng lệnh (Ctrl+K)", "Command palette (Ctrl+K)"),
             (" — chưa có trong bản native", " — not available here yet"),
             ("Giao diện: nền và sáng/tối", "Appearance: background and light/dark"),
-            ("Mở {}", "Go to {}"),
+            ("Đi tới {}", "Go to {}"),
             ("Code: Mở thư mục…", "Code: Open folder…"),
             ("Git: Mở repository…", "Git: Open repository…"),
             ("Terminal: Tab mới", "Terminal: New tab"),

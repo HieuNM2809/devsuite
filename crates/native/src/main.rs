@@ -2771,7 +2771,7 @@ impl App {
                 let key = if i < vis.len().min(10) { format!("Ctrl+{}", (i + 1) % 10) } else { String::new() };
                 // Found by either name, whatever the language.
                 let other = match tl { Tool::Calendar => "Lịch", Tool::Vietkey => "Gõ Việt Vietnamese", Tool::Toolbox => "Tiện ích tools utilities", _ => "" };
-                Item::new(tl.icon(), if *tl == Tool::Arke && crate::i18n::english() { "Open Arke".to_string() } else { crate::i18n::tf(format!("Mở {}", tl.display())) }, if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other} {}", tl.label(), if *tl == Tool::Database { "db sql" } else { "" }).trim_end()).current(on_screen.contains(&Some(*tl)))
+                Item::new(tl.icon(), if *tl == Tool::Arke && crate::i18n::english() { "Open Arke".to_string() } else { crate::i18n::tf(format!("Đi tới {}", tl.display())) }, if self.settings.hidden.contains(tl) { t("đang ẩn khỏi thanh bên") } else { "" }, key, format!("tool:{}", tl.label())).group("Công cụ").kw(format!("{} {other} {}", tl.label(), if *tl == Tool::Database { "db sql" } else { "" }).trim_end()).current(on_screen.contains(&Some(*tl)))
             })
             .collect();
         // Every page of the toolbox by name: "json" goes straight to the JSON page.

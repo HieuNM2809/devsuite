@@ -1231,6 +1231,12 @@ impl Drop for Database {
 }
 
 impl Database {
+    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    pub fn busy(&self) -> Option<String> {
+        let v: Vec<&str> = self.tabs.iter().filter(|t| tab_running(t).is_some()).map(|t| t.title.as_str()).collect();
+        (!v.is_empty()).then(|| v.join(", "))
+    }
+
 
     /// Separate windows for pieces of this tool that the user popped out (see kit::popup_window).
     /// Called by main.rs every frame, also while this tool is hidden or itself popped out.

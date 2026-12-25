@@ -405,6 +405,16 @@ pub struct Linux {
 }
 
 impl Linux {
+    /// Goes on with work in progress while the page is not drawn.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
+    }
+
+    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    pub fn busy(&self) -> Option<String> {
+        self.cmd_req.is_some().then(|| crate::i18n::t("Đang chạy").to_string())
+    }
+
     pub fn new(ctx: &egui::Context) -> Self {
         let prefs: Prefs = load_json(&prefs_path());
         let shot = std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some();

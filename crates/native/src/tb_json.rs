@@ -5501,7 +5501,7 @@ impl State {
                     }
                 }
             }
-            let info = format!("· {} · {} · {} · {}", kind_name(&g.doc), human_bytes(self.input.len()), tf(format!("{} dòng", group(n))), tf(format!("{} khoá", group(g.stats.keys))));
+            let info = format!("· {} · {} · {} · {}", kind_name(&g.doc), human_bytes(self.input.len()), tf(format!("{} dòng chữ", group(n))), tf(format!("{} khoá", group(g.stats.keys))));
             // The path at the cursor sits on the right and takes up to 45% of the bar.
             let mono = egui::FontId::monospace(12.0);
             let path_w = path.as_ref().map_or(0.0, |s| {

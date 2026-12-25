@@ -3761,6 +3761,27 @@ fn saved_path() -> PathBuf {
 }
 
 impl Git {
+    /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
+    pub fn busy(&self) -> Option<String> {
+        let running = |r: &&Repo| r.op_req.is_some() || !r.steps.is_empty() || r.stuck.is_some() || r.merge.as_ref().is_some_and(crate::gitmerge::Merge::dirty);
+        let mut v: Vec<String> = self.repos.iter().filter(running).map(|r| r.name()).collect();
+        if let Some((d, _)) = &self.clone_req {
+            v.push(d.display().to_string());
+        }
+        (!v.is_empty()).then(|| v.join(", "))
+    }
+
+    /// Writes what is only in memory yet, now.
+    pub fn flush(&mut self) {
+        let mut changed = false;
+        for r in &self.repos {
+            changed |= store_draft(&mut self.drafts, &r.path, &r.message, &r.description);
+        }
+        if changed {
+            self.save();
+        }
+    }
+
     pub fn new(ctx: &egui::Context) -> Self {
         // A file that cannot be read is kept aside (or, when that fails, never written over).
         let loaded = crate::code::load_settings::<Saved>(&saved_path());
