@@ -793,6 +793,10 @@ struct ReplaceReq {
     replacement: String,
     /// Files to change (from a previous search).
     paths: Vec<String>,
+    /// "mtime" of each path as the search gave it (0 or missing: not known). A file written since
+    /// is left alone: what was previewed is no longer what would be changed.
+    #[serde(default)]
+    mtimes: Vec<u64>,
     #[serde(default)]
     regex: bool,
     #[serde(default)]
@@ -834,15 +838,17 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
     };
     blocking(move || {
         let (mut files, mut count, mut errors) = (0usize, 0usize, vec![]);
+        let mut changed = vec![];
         let mut seen = std::collections::HashSet::new();
-        for p in &r.paths {
+        for (i, p) in r.paths.iter().enumerate() {
             // Listed twice, "a" -> "aa" would be applied twice.
             if !seen.insert(p) {
                 continue;
             }
             let Ok(path) = safe_path(p) else { errors.push(p.clone()); continue };
-            if !std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
-                errors.push(p.clone());
+            let Some(meta) = std::fs::metadata(&path).ok().filter(|m| m.is_file()) else { errors.push(p.clone()); continue };
+            if r.mtimes.get(i).is_some_and(|t| *t != 0 && *t != mtime(&meta)) {
+                changed.push(p.clone());
                 continue;
             }
             let Ok(bytes) = read_capped(&path, MAX_READ) else { errors.push(p.clone()); continue };
@@ -861,7 +867,7 @@ async fn replace(Json(r): Json<ReplaceReq>) -> Response {
                 errors.push(p.clone());
             }
         }
-        Json(json!({ "files": files, "count": count, "errors": errors })).into_response()
+        Json(json!({ "files": files, "count": count, "errors": errors, "changed": changed })).into_response()
     })
     .await
 }
@@ -901,9 +907,13 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
             if !e.file_type().map(|t| t.is_file()).unwrap_or(false) || !reachable(e.path()) {
                 continue;
             }
-            if e.metadata().map(|m| m.len() > MAX_SEARCH_FILE).unwrap_or(true) {
+            // Asked of the file, as "/fs/replace" does: a folder's listing may lag behind. Before
+            // reading, so a write in between counts as a change.
+            let Ok(meta) = std::fs::metadata(e.path()) else { continue };
+            if meta.len() > MAX_SEARCH_FILE {
                 continue;
             }
+            let at = mtime(&meta);
             let Ok(bytes) = read_capped(e.path(), MAX_SEARCH_FILE) else { continue };
             // Decoded like "/fs/read" and "/fs/replace" do: UTF-16 and Windows-1252 files are
             // found too, and a BOM does not count as a column.
@@ -917,13 +927,13 @@ async fn search(Query(q): Query<SearchQ>) -> Response {
                     matches.push(json!({ "line": i + 1, "col": col + 1, "len": len, "text": preview }));
                     total += 1;
                     if total >= MAX_MATCHES {
-                        out.push(json!({ "path": e.path().to_string_lossy(), "matches": matches }));
+                        out.push(json!({ "path": e.path().to_string_lossy(), "mtime": at, "matches": matches }));
                         break 'outer;
                     }
                 }
             }
             if !matches.is_empty() {
-                out.push(json!({ "path": e.path().to_string_lossy(), "matches": matches }));
+                out.push(json!({ "path": e.path().to_string_lossy(), "mtime": at, "matches": matches }));
             }
         }
         // The scan stops at MAX_MATCHES: tell the UI the list is not complete.
@@ -1091,7 +1101,7 @@ mod tests {
         let f = dir.join("c.txt");
         std::fs::write(&f, encode("alpha beta alpha", "utf-16le")).unwrap();
         let path = f.to_string_lossy().into_owned();
-        let req = |q: &str, to: &str, p: &str| ReplaceReq { q: q.into(), replacement: to.into(), paths: vec![p.to_string()], regex: false, case: true, word: false };
+        let req = |q: &str, to: &str, p: &str| ReplaceReq { mtimes: vec![], q: q.into(), replacement: to.into(), paths: vec![p.to_string()], regex: false, case: true, word: false };
         let res = replace(Json(req("alpha", "gamma", &path))).await;
         assert!(res.status().is_success());
         assert_eq!(decode(&std::fs::read(&f).unwrap()), Some(("gamma beta gamma".to_string(), "utf-16le")), "encoding kept");
@@ -1169,7 +1179,7 @@ mod tests {
         let original = encode("café au lait", "windows-1252");
         std::fs::write(&f, &original).unwrap();
         let path = f.to_string_lossy().into_owned();
-        let req = ReplaceReq { q: "café".into(), replacement: "cà phê sữa".into(), paths: vec![path.clone()], regex: false, case: true, word: false };
+        let req = ReplaceReq { mtimes: vec![], q: "café".into(), replacement: "cà phê sữa".into(), paths: vec![path.clone()], regex: false, case: true, word: false };
         let res = replace(Json(req)).await;
         let v: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(v["files"], 0);
@@ -1247,7 +1257,7 @@ mod tests {
             let found = body(search(Query(SearchQ { root: dir.to_string_lossy().into_owned(), q: q.into(), regex: true, case: true, word: false })).await).await;
             let shown: Vec<u64> = found["results"].as_array().unwrap().iter().flat_map(|r| r["matches"].as_array().unwrap()).map(|m| m["line"].as_u64().unwrap()).collect();
             assert_eq!(shown, lines, "{q}");
-            let done = body(replace(Json(ReplaceReq { q: q.into(), replacement: to.into(), paths: vec![path.clone()], regex: true, case: true, word: false })).await).await;
+            let done = body(replace(Json(ReplaceReq { mtimes: vec![], q: q.into(), replacement: to.into(), paths: vec![path.clone()], regex: true, case: true, word: false })).await).await;
             assert_eq!(done["count"], found["total"], "{q}");
             assert_eq!(std::fs::read_to_string(&f).unwrap(), after, "{q}");
         }
@@ -1265,12 +1275,33 @@ mod tests {
         cols.sort();
         assert_eq!(cols, [1, 6]);
         let b = dir.join("b.txt").to_string_lossy().into_owned();
-        let req = ReplaceReq { q: "chào".into(), replacement: "chào chào".into(), paths: vec![b.clone(), b], regex: false, case: true, word: false };
+        let req = ReplaceReq { mtimes: vec![], q: "chào".into(), replacement: "chào chào".into(), paths: vec![b.clone(), b], regex: false, case: true, word: false };
         assert!(replace(Json(req)).await.status().is_success());
         assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), encode("chào chào", "utf-8-bom"));
         let _ = std::fs::remove_dir_all(&dir);
         let res = search(Query(SearchQ { root: dir.to_string_lossy().into_owned(), q: "x".into(), regex: false, case: true, word: false })).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "a missing folder is not 'no results'");
+    }
+
+    #[tokio::test]
+    async fn replace_leaves_a_file_written_after_the_search() {
+        let dir = temp_dir("replace-changed");
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, "old").unwrap();
+        std::fs::write(&b, "old").unwrap();
+        let body = |r: Response| async { serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap() };
+        let v = body(search(Query(SearchQ { root: dir.to_string_lossy().into_owned(), q: "old".into(), regex: false, case: true, word: false })).await).await;
+        let found: Vec<(String, u64)> = v["results"].as_array().unwrap().iter().map(|f| (f["path"].as_str().unwrap().into(), f["mtime"].as_u64().unwrap())).collect();
+        assert_eq!(found.len(), 2);
+        // Another program writes b while the preview is open.
+        let file = std::fs::File::options().write(true).open(&b).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        drop(file);
+        let (paths, mtimes): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+        let v = body(replace(Json(ReplaceReq { q: "old".into(), replacement: "new".into(), paths, mtimes, regex: false, case: true, word: false })).await).await;
+        assert_eq!((v["files"].as_u64(), v["errors"].as_array().unwrap().len(), v["changed"].as_array().unwrap().len()), (Some(1), 0, 1));
+        assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("new".into(), "old".into()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1332,7 +1363,7 @@ mod tests {
         assert_eq!(found["total"], 1);
         let path = foo.to_string_lossy().into_owned();
         let bad = format!("{path}.");
-        let done = body(replace(Json(ReplaceReq { q: "a".into(), replacement: "aa".into(), paths: vec![path, bad.clone()], regex: false, case: true, word: false })).await).await;
+        let done = body(replace(Json(ReplaceReq { mtimes: vec![], q: "a".into(), replacement: "aa".into(), paths: vec![path, bad.clone()], regex: false, case: true, word: false })).await).await;
         assert_eq!((&done["files"], &done["errors"]), (&json!(1), &json!([bad.clone()])));
         assert_eq!(std::fs::read(&foo).unwrap(), b"aa", "changed once");
         assert_eq!(delete(Json(PathQ { path: bad })).await.status(), StatusCode::BAD_REQUEST);

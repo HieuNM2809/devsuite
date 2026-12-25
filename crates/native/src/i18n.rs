@@ -9275,6 +9275,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đang xử lý, chưa sao chép được: thử lại khi xong", "Still processing, nothing copied: try again when it is done"),
             ("Không đọc được thư mục", "Can't read the folder"),
             ("Dung lượng tệp", "File size"),
+            ("{changed} file vừa được chương trình khác sửa nên chưa thay. Xem lại kết quả tìm rồi thay lần nữa.", "{changed} files were just changed by another program, so nothing was replaced in them. Check the search results and replace again."),
         ])
     })
 }

@@ -537,6 +537,8 @@ struct Hit {
 
 struct FileHits {
     path: PathBuf,
+    /// When the file was written, as the search saw it (0: not told).
+    mtime: u64,
     hits: Vec<Hit>,
     open: bool,
     /// Passes the file filter.
@@ -615,7 +617,8 @@ enum Modal {
     Conflict { id: u64 },
     /// Revert File on a tab too big for its edits to be undone.
     Revert { id: u64 },
-    ReplaceAll { plan: Result<Vec<PlanFile>, String>, on: Vec<bool> },
+    /// `mtimes`: when each file of the search was written; one written since is not changed.
+    ReplaceAll { plan: Result<Vec<PlanFile>, String>, on: Vec<bool>, mtimes: HashMap<PathBuf, u64> },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3224,13 +3227,15 @@ impl Code {
         let cut = self.s_results.last().filter(|_| self.s_truncated).map(|f| f.path.as_path());
         let plan = plan_replace(&files, &dirty, cut, &self.s_for.0, &self.srep, self.s_for.3, self.s_for.1, self.s_for.2);
         let on = vec![true; plan.as_ref().map(Vec::len).unwrap_or(0)];
-        Modal::ReplaceAll { plan, on }
+        let mtimes = self.s_results.iter().map(|f| (f.path.clone(), f.mtime)).collect();
+        Modal::ReplaceAll { plan, on, mtimes }
     }
 
-    fn replace_in_folder(&mut self, ctx: &egui::Context, paths: Vec<String>) {
+    fn replace_in_folder(&mut self, ctx: &egui::Context, paths: Vec<String>, mtimes: &HashMap<PathBuf, u64>) {
+        let mtimes: Vec<u64> = paths.iter().map(|p| mtimes.get(Path::new(p)).copied().unwrap_or(0)).collect();
         // The search the preview was made from, whatever the boxes hold now.
         let (q, case, word, regex) = &self.s_for;
-        let body = json!({ "q": q, "replacement": self.srep, "paths": paths, "case": case, "word": word, "regex": regex });
+        let body = json!({ "q": q, "replacement": self.srep, "paths": paths, "mtimes": mtimes, "case": case, "word": word, "regex": regex });
         self.jobs.push((Job::Replace, backend::post(ctx, "/fs/replace", body)));
     }
 
@@ -3595,6 +3600,7 @@ impl Code {
                             a.iter()
                                 .map(|f| FileHits {
                                     path: PathBuf::from(f["path"].as_str().unwrap_or("")),
+                                    mtime: f["mtime"].as_u64().unwrap_or(0),
                                     open: true,
                                     shown: true,
                                     hits: f["matches"]
@@ -3630,6 +3636,10 @@ impl Code {
                     let (count, files) = (v["count"].as_u64().unwrap_or(0), v["files"].as_u64().unwrap_or(0));
                     let msg = if errs > 0 { crate::i18n::tf(format!("Đã thay {count} chỗ trong {files} file, {errs} file lỗi")) } else { crate::i18n::tf(format!("Đã thay {count} chỗ trong {files} file")) };
                     self.toast(msg, errs == 0);
+                    let changed = v["changed"].as_array().map_or(0, Vec::len);
+                    if changed > 0 {
+                        self.toast(crate::i18n::tf(format!("{changed} file vừa được chương trình khác sửa nên chưa thay. Xem lại kết quả tìm rồi thay lần nữa.")), false);
+                    }
                     self.check_disk(ctx, true);
                     self.run_search(ctx);
                     self.refresh_scm(ctx);
@@ -7942,7 +7952,7 @@ impl Code {
                     ui.label(crate::i18n::tf(format!("Bỏ mọi thay đổi chưa lưu của \"{name}\" và đọc lại file trên đĩa?")));
                     ui.label(RichText::new(crate::i18n::t("File lớn: không thể hoàn tác (Ctrl+Z) việc này.")).color(crate::kit::bad_text(p)));
                 }
-                Modal::ReplaceAll { plan, on } => {
+                Modal::ReplaceAll { plan, on, .. } => {
                     ui.label(RichText::new(crate::i18n::t("Thay thế trong thư mục")).size(16.0).family(crate::theme::semibold()));
                     ui.add_space(6.0);
                     match plan {
@@ -8025,7 +8035,7 @@ impl Code {
                         Modal::ReplaceAll { .. } => (crate::i18n::t("Thay tất cả"), true),
                     };
                     let can = match modal {
-                        Modal::ReplaceAll { plan, on } => plan.as_ref().is_ok_and(|p| !replace_targets(p, on).is_empty()),
+                        Modal::ReplaceAll { plan, on, .. } => plan.as_ref().is_ok_and(|p| !replace_targets(p, on).is_empty()),
                         Modal::Rename { path, name } => rename_problem(path, name).is_none(),
                         Modal::Create { dir, name, .. } => create_problem(dir, name).is_none(),
                         _ => true,
@@ -8183,11 +8193,11 @@ impl Code {
                 }
             }
             Modal::Revert { id } => self.revert(ctx, id),
-            Modal::ReplaceAll { plan, on } => {
+            Modal::ReplaceAll { plan, on, mtimes } => {
                 if let Ok(plan) = plan {
                     let paths = replace_targets(&plan, &on);
                     if !paths.is_empty() {
-                        self.replace_in_folder(ctx, paths);
+                        self.replace_in_folder(ctx, paths, &mtimes);
                     }
                 }
             }

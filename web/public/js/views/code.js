@@ -556,10 +556,12 @@ export async function mount(el) {
     const ok = await confirmBox("Thay thế trong thư mục", `Thay ${n} chỗ "${q}" bằng "${replaceInput.value}" trong ${lastResults.length} file?\nFile đang mở chưa lưu sẽ được bỏ qua.`, "Thay tất cả", true);
     if (!ok) return;
     const dirty = new Set(state.tabs.filter((t) => t.dirty && t.path).map((t) => t.path.toLowerCase()));
-    const paths = lastResults.map((f) => f.path).filter((p) => !dirty.has(p.toLowerCase()));
+    const chosen = lastResults.filter((f) => !dirty.has(f.path.toLowerCase()));
+    const paths = chosen.map((f) => f.path), mtimes = chosen.map((f) => f.mtime || 0);
     try {
-      const r = await api("/fs/replace", { body: { q, replacement: replaceInput.value, paths, case: optCase.classList.contains("on"), word: optWord.classList.contains("on"), regex: optRe.classList.contains("on") } });
+      const r = await api("/fs/replace", { body: { q, replacement: replaceInput.value, paths, mtimes, case: optCase.classList.contains("on"), word: optWord.classList.contains("on"), regex: optRe.classList.contains("on") } });
       toast(`Đã thay ${r.count} chỗ trong ${r.files} file` + (r.errors?.length ? `\nLỗi: ${r.errors.join(", ")}` : ""), r.errors?.length ? "error" : "ok");
+      if (r.changed?.length) toast(r.changed.length + " file vừa được chương trình khác sửa nên chưa thay. Xem lại kết quả tìm rồi thay lần nữa.", "error");
       await checkExternalChanges();
       doSearch(); refreshScmSoon();
     } catch (e) { toast(e.message, "error"); }
