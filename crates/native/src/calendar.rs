@@ -239,6 +239,18 @@ fn due_soon(list: &[(NaiveDate, String)], today: NaiveDate) -> Vec<(i64, String)
     list.iter().map(|(d, n)| ((*d - today).num_days(), n.clone())).filter(|(k, _)| (0..=SOON_DAYS).contains(k)).collect()
 }
 
+/// The saved lunar dates of today and the next `SOON_DAYS` days, with the days left (0 = today),
+/// read from the file: for a reminder without the Calendar page. Writes nothing.
+#[allow(dead_code)]
+pub fn dates_due() -> Vec<(i64, String)> {
+    std::fs::read_to_string(saved_path()).map(|s| dates_due_in(&s, chrono::Local::now().date_naive())).unwrap_or_default()
+}
+
+fn dates_due_in(json: &str, today: NaiveDate) -> Vec<(i64, String)> {
+    let saved: Saved = serde_json::from_str(json.trim_start_matches('\u{feff}')).unwrap_or_default();
+    due_soon(&upcoming_yearly(&clean_yearly(saved.dates), today), today)
+}
+
 /// How many lunar years of the saved dates the .ics export holds.
 const ICS_YEARS: usize = 10;
 
@@ -1902,7 +1914,7 @@ impl Calendar {
             let bw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
             let cancel_w = if editing.is_some() { 30.0 } else { 0.0 };
             let w = (ui.available_width() - bw - 6.0 - cancel_w).max(80.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.new_name).id(egui::Id::unique("calendar-date-name")).hint_text(crate::i18n::t("Tên, vd: Giỗ ông nội")).char_limit(NAME_MAX).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).margin(egui::Margin::symmetric(8, 5)));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.new_name).id(egui::Id::unique("calendar-date-name")).hint_text(crate::i18n::t("Tên, vd: Giỗ ông")).char_limit(NAME_MAX).desired_width(w).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER).margin(egui::Margin::symmetric(8, 5)));
             // Not in the popup's first pass, laid out at another size: the box ended up cut off below.
             if !ui.is_sizing_pass() && std::mem::take(&mut self.focus_name) {
                 r.request_focus();
@@ -3544,6 +3556,14 @@ mod tests {
         // A list left from yesterday never shows a past day.
         assert_eq!(due_soon(&l, ymd(2026, 12, 17)), [(2, "b".to_string()), (3, "c".to_string())]);
         assert!(due_soon(&[], t).is_empty());
+    }
+
+    #[test]
+    fn saved_dates_due_are_read_from_the_file_text() {
+        let from = ymd(2026, 12, 14); // 6/11/2026 âm
+        let json = r#"{"page":"Tasks","dates":[{"name":"Xa","day":20,"month":11},{"name":"Mai kia","day":8,"month":11},{"name":"Nay","day":6,"month":11}]}"#;
+        assert_eq!(dates_due_in(json, from), [(0, "Nay".to_string()), (2, "Mai kia".to_string())]);
+        assert!(dates_due_in("not json", from).is_empty() && dates_due_in("{}", from).is_empty());
     }
 
     #[test]

@@ -253,10 +253,10 @@ fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
 }
 
-/// Whether `${VAR:-x}` in a snippet of this language is the shell's. Elsewhere it is a placeholder with
-/// the default "-x" (`OFFSET ${n:-1}`).
+/// Whether `${VAR:-x}` in a snippet of this language is the shell's: also in YAML (Docker Compose)
+/// and in .env files. Elsewhere it is a placeholder with the default "-x" (`OFFSET ${n:-1}`).
 fn shell_vars(lang: &str) -> bool {
-    matches!(lang_of(lang), Lang::Shell | Lang::Dockerfile)
+    matches!(lang_of(lang), Lang::Shell | Lang::Dockerfile | Lang::Yaml | Lang::Ini)
 }
 
 /// Splits code into text and `${name}` / `${name:default}` pieces. `$${` is a literal `${`.
@@ -2384,6 +2384,15 @@ mod tests {
         assert_eq!(super::fill(code, &HashMap::new(), true), "docker run -p ${PORT:-8080}:80 ${A:=1} ${B:+x} ${C:?no} nginx");
         // A negative default in any other language.
         assert_eq!(fill("OFFSET ${n:-1}", &HashMap::new()), "OFFSET -1");
+    }
+
+    #[test]
+    fn compose_defaults_stay_text() {
+        assert!(shell_vars("YAML") && shell_vars("yml") && !shell_vars("JSON") && !shell_vars("Plain text"));
+        let code = "ports:\n  - \"${PORT:-8080}:80\"\nimage: ${image:nginx}:${TAG:?set it}";
+        let shell = shell_vars("YAML");
+        assert_eq!(super::placeholders(code, shell), vec![Placeholder { name: "image".into(), default: "nginx".into() }]);
+        assert_eq!(super::fill(code, &HashMap::new(), shell), "ports:\n  - \"${PORT:-8080}:80\"\nimage: nginx:${TAG:?set it}");
     }
 
     #[test]
