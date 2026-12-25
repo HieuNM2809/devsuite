@@ -3368,6 +3368,7 @@ impl Yp {
 
     fn seq(&mut self, ind: usize) -> Result<J, FmtError> {
         let mut items = Vec::new();
+        self.raw.set(false);
         loop {
             self.skip();
             if self.i >= self.ls.len() {
@@ -3565,6 +3566,10 @@ impl Yp {
             return Err(self.err(no, col + *k, t("Lồng quá sâu")));
         }
         skip(k);
+        if matches!(s.get(*k), Some('[' | '{')) {
+            // The tag of a list is not the tag of its first item: "! [1, 2]".
+            self.raw.set(false);
+        }
         let unclosed = |k: usize, c: char| self.err(no, col + k, tf(format!("Thiếu '{c}' đóng khối")));
         if self.full && matches!(s.get(*k), Some('&' | '!')) {
             let at = *k;
@@ -7749,6 +7754,7 @@ a: 1"), Some("YAML → JSON"));
         let e = parse_yaml_stream("a: 1\nb: !!int x\n").unwrap_err();
         assert_eq!((e.line, e.col), (2, 4));
         assert!(parse_yaml_stream("a: !!str [1]\n").is_err());
+        assert_eq!(j("a: ! [1, 2]\nb: !\n  - 3\nc: ! 4\n").unwrap(), r#"{"a":[1,2],"b":[3],"c":"4"}"#);
     }
 
     #[test]
