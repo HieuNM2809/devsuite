@@ -222,6 +222,60 @@ pub fn restore_custom(custom: &mut Vec<Custom>, favs: &mut Vec<String>, mut c: C
     key
 }
 
+// ---------- blanks ----------
+
+/// The byte ranges of the blanks to fill in a snippet: "<branch>", "<user:pass>"… Not a generic
+/// type ("Vec<i32>"), a named regex group ("(?<year>…"), a URL or HTML.
+fn blanks(code: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    if code.contains("</") {
+        return out;
+    }
+    let mut at = 0;
+    while let Some(i) = code[at..].find('<').map(|i| at + i) {
+        at = i + 1;
+        if code[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '?' | '<')) {
+            continue;
+        }
+        let Some(j) = code[at..].find('>').map(|j| at + j) else { break };
+        let name = &code[at..j];
+        if name.chars().next().is_some_and(char::is_lowercase) && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':' | '(' | ')' | '.')) {
+            out.push(i..j + 1);
+            at = j + 1;
+        }
+    }
+    out
+}
+
+/// The names of the blanks, each once, in the order they appear.
+pub fn blank_names(code: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in blanks(code) {
+        let name = &code[r.start + 1..r.end - 1];
+        if !out.iter().any(|x| x == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// The snippet with its blanks replaced; one left empty stays as it was.
+pub fn fill_blanks(code: &str, values: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for r in blanks(code) {
+        let name = &code[r.start + 1..r.end - 1];
+        out.push_str(&code[at..r.start]);
+        match values.iter().find(|v| v.0 == name && !v.1.trim().is_empty()) {
+            Some(v) => out.push_str(v.1.trim()),
+            None => out.push_str(&code[r.clone()]),
+        }
+        at = r.end;
+    }
+    out.push_str(&code[at..]);
+    out
+}
+
 // ---------- search ----------
 
 /// Lower case without accents or Vietnamese marks ("Nhánh" and "nhanh" match).
@@ -522,6 +576,16 @@ struct ViewKey {
     custom_rev: u64,
     recent_rev: u64,
     english: bool,
+    only: Option<usize>,
+}
+
+/// The dialog that fills the blanks of a snippet before copying it.
+struct Fill {
+    id: String,
+    code: String,
+    /// (blank, value typed)
+    values: Vec<(String, String)>,
+    focus: bool,
 }
 
 /// The add / edit form for one of the user's entries.
@@ -548,6 +612,13 @@ pub struct State {
     confirm_del: Option<String>,
     view_key: Option<ViewKey>,
     view: Vec<(usize, usize)>,
+    /// Search matches per sheet (the user's own last), whatever `only` is.
+    counts: Vec<usize>,
+    /// While searching: only the results of this sheet are listed.
+    only: Option<usize>,
+    fill: Option<Fill>,
+    /// What was typed for each blank, offered again next time (this run only).
+    filled: std::collections::HashMap<String, String>,
     /// The highlighted entry, by id (kept while the list changes around it).
     selected: Option<String>,
     scroll_to_sel: bool,
@@ -589,6 +660,10 @@ impl Default for State {
             confirm_del: None,
             view_key: None,
             view: Vec::new(),
+            counts: vec![0; SHEETS.len() + 1],
+            only: None,
+            fill: None,
+            filled: Default::default(),
             selected: None,
             scroll_to_sel: false,
             focus_search: false,
@@ -648,6 +723,30 @@ impl State {
             return;
         }
         self.apply(k.value, true);
+        if shot() {
+            self.shot_state();
+        }
+    }
+
+    /// Screenshots only: DEVSUITE_NATIVE_CHEAT_OPEN opens a dialog or form: "new", "edit" (the
+    /// first own entry), "delete" (the same), "fill:<entry id>" or "only:<sheet id>".
+    fn shot_state(&mut self) {
+        let Ok(what) = std::env::var("DEVSUITE_NATIVE_CHEAT_OPEN") else { return };
+        match what.split_once(':').unwrap_or((what.as_str(), "")) {
+            ("new", _) => {
+                self.pick = Pick::Custom;
+                self.editor = Some(Editor { key: None, code: "kubectl logs -f deploy/<name> -n staging".into(), desc: "Log bản thử nghiệm".into(), focus: true });
+            }
+            ("edit", _) => self.start_edit(0),
+            ("delete", _) => self.confirm_del = self.custom.first().map(|c| c.key.clone()),
+            ("fill", id) => {
+                if let Some((si, ei)) = find(id, &self.custom) {
+                    self.open_fill(si, ei);
+                }
+            }
+            ("only", id) => self.only = SHEETS.iter().position(|s| s.id == id),
+            _ => {}
+        }
     }
 
     /// Takes over what the data file holds (and the sheet open last, with `pick`).
@@ -802,12 +901,24 @@ impl State {
     }
 
     fn refresh_view(&mut self) {
-        let key = ViewKey { pick: self.pick, query: self.query.clone(), fav_rev: self.fav_rev, custom_rev: self.custom_rev, recent_rev: self.recent_rev, english: crate::i18n::english() };
+        // The sheet filter belongs to one search.
+        if self.view_key.as_ref().is_some_and(|k| k.query != self.query) {
+            self.only = None;
+        }
+        let key = ViewKey { only: self.only, pick: self.pick, query: self.query.clone(), fav_rev: self.fav_rev, custom_rev: self.custom_rev, recent_rev: self.recent_rev, english: crate::i18n::english() };
         if self.view_key.as_ref() == Some(&key) {
             return;
         }
-        let query_changed = self.view_key.as_ref().is_none_or(|k| k.query != key.query || k.pick != key.pick);
+        let query_changed = self.view_key.as_ref().is_none_or(|k| k.query != key.query || k.pick != key.pick || k.only != key.only);
         self.view = if self.pick == Pick::Recent && words(&self.query).is_empty() { recent_view(&self.recent, &self.custom) } else { view(self.pick, &self.query, &self.favs, &self.custom) };
+        self.counts = vec![0; SHEETS.len() + 1];
+        for &(si, _) in &self.view {
+            self.counts[si] += 1;
+        }
+        // Nothing left in that sheet (an own entry deleted): every result again.
+        if let Some(only) = self.only.filter(|&o| !words(&self.query).is_empty() && self.counts[o] > 0) {
+            self.view.retain(|x| x.0 == only);
+        }
         self.view_key = Some(key);
         // A new search or sheet starts at its first entry; otherwise the selection stays if it is
         // still listed.
@@ -838,17 +949,77 @@ impl State {
     }
 
     fn copy(&mut self, ctx: &egui::Context, si: usize, ei: usize, now: f64) {
-        let Some(it) = item(&self.custom, si, ei) else { return };
-        ctx.copy_text(it.code.to_string());
-        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép: {}", short(it.code))));
-        self.copied = Some((it.id.clone(), now));
-        push_recent(&mut self.recent, &it.id, RECENT_MAX);
+        let Some((id, code)) = item(&self.custom, si, ei).map(|it| (it.id, it.code.to_string())) else { return };
+        self.copy_as(ctx, id, code, now);
+    }
+
+    /// Copies `code`, the text of entry `id` (as it is, or with its blanks filled).
+    fn copy_as(&mut self, ctx: &egui::Context, id: String, code: String, now: f64) {
+        kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép: {}", short(&code))));
+        ctx.copy_text(code);
+        self.copied = Some((id.clone(), now));
+        push_recent(&mut self.recent, &id, RECENT_MAX);
         // The "Gần đây" list is not re-ordered under the pointer while it is open.
         if self.pick != Pick::Recent {
             self.recent_rev += 1;
         }
-        self.selected = Some(it.id);
+        self.selected = Some(id);
         self.save();
+    }
+
+    /// Opens the dialog that fills an entry's blanks; false when it has none.
+    fn open_fill(&mut self, si: usize, ei: usize) -> bool {
+        let Some((id, code)) = item(&self.custom, si, ei).map(|it| (it.id, it.code.to_string())) else { return false };
+        let values: Vec<(String, String)> = blank_names(&code).into_iter().map(|n| (n.clone(), self.filled.get(&n).cloned().unwrap_or_default())).collect();
+        if values.is_empty() {
+            return false;
+        }
+        self.selected = Some(id.clone());
+        self.fill = Some(Fill { id, code, values, focus: true });
+        true
+    }
+
+    /// A field for each blank of the snippet, and what will be copied.
+    fn fill_dialog(&mut self, ctx: &egui::Context, p: &Palette, now: f64) {
+        let Some(f) = &mut self.fill else { return };
+        let (mut copy, mut close) = (false, false);
+        let r = egui::Modal::new(egui::Id::NULL.with("tb-cheat-fill")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(RichText::new(t("Điền chỗ trống rồi chép")).size(15.0).family(crate::theme::semibold()).color(p.fg));
+            ui.add_space(8.0);
+            let mut entered = false;
+            for (i, (name, value)) in f.values.iter_mut().enumerate() {
+                ui.label(RichText::new(name.as_str()).size(12.0).color(p.fg2));
+                let r = ui.add(egui::TextEdit::singleline(value).id(egui::Id::NULL.with(("tb-cheat-fill", i))).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY).min_size(Vec2::new(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                if i == 0 && f.focus {
+                    r.request_focus();
+                }
+                entered |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(4.0);
+            }
+            f.focus = false;
+            ui.add_space(4.0);
+            egui::Frame::new().fill(p.bg2).stroke(Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(fill_blanks(&f.code, &f.values)).monospace().size(12.5).color(p.fg)).wrap());
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 30.0;
+                copy = kit::primary_btn(ui, p, "copy", t("Sao chép")).on_hover_text("Enter").clicked() || entered;
+                close = kit::btn(ui, p, "close", t("Huỷ")).on_hover_text("Esc").clicked();
+            });
+        });
+        close |= r.should_close();
+        if copy {
+            if let Some(f) = self.fill.take() {
+                let code = fill_blanks(&f.code, &f.values);
+                self.filled.extend(f.values);
+                self.copy_as(ctx, f.id, code, now);
+            }
+        } else if close {
+            self.fill = None;
+        }
     }
 
     fn sel_pos(&self) -> Option<usize> {
@@ -994,9 +1165,13 @@ impl State {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
         }
+        let narrow = ui.available_width() < 600.0;
+        // The filter is set and cleared in the sheet list, which a narrow page does not show.
+        if narrow {
+            self.only = None;
+        }
         self.refresh_view();
 
-        let narrow = ui.available_width() < 600.0;
         self.keys(&ctx, now);
         // No spacing under the band, so its border sits on its edge and the panes start at it.
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
@@ -1020,7 +1195,8 @@ impl State {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(12, 10))).show(ui, |ui| self.entries(ui, p, now, false));
         }
         self.confirm_dialog(&ctx, p);
-        let busy = self.confirm_del.is_some();
+        self.fill_dialog(&ctx, p, now);
+        let busy = self.confirm_del.is_some() || self.fill.is_some();
         if let Some((c, _, _, until)) = self.undo.as_mut().filter(|_| !busy) {
             let msg = tf(format!("Đã xoá mục riêng: {}", short(&c.code)));
             match crate::tb_notes::undo_bar(&ctx, p, page, "cheat", &msg, until) {
@@ -1045,6 +1221,7 @@ impl State {
         let what = short(&c.code);
         let mut close = false;
         let mut delete = false;
+        let mut on_cancel = false;
         let r = egui::Modal::new(egui::Id::NULL.with("tb-cheat-confirm")).frame(egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(RichText::new(t("Xoá mục riêng?")).size(15.0).family(crate::theme::semibold()).color(p.fg));
@@ -1058,11 +1235,12 @@ impl State {
                 if kit::danger_btn(ui, p, "trash", t("Xoá")).clicked() {
                     delete = true;
                 }
-                if kit::btn(ui, p, "close", t("Huỷ")).clicked() {
-                    close = true;
-                }
+                let cancel = kit::btn(ui, p, "close", t("Huỷ"));
+                close = cancel.clicked();
+                on_cancel = cancel.has_focus();
             });
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // Enter on "Huỷ" (reached with Tab) presses it: it must not delete.
+            if !on_cancel && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 delete = true;
             }
         });
@@ -1078,12 +1256,14 @@ impl State {
     }
 
     fn keys(&mut self, ctx: &egui::Context, now: f64) {
-        if self.confirm_del.is_some() {
+        if self.confirm_del.is_some() || self.fill.is_some() {
             return;
         }
         let search_id = egui::Id::NULL.with("tb-cheat-search");
         let focused = ctx.memory(|m| m.focused());
         let free = focused.is_none() || focused == Some(search_id);
+        // Before the plain Enter, which also matches with Shift held.
+        let fill = free && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter));
         let (find, new, up, down, enter, fav) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
@@ -1125,7 +1305,7 @@ impl State {
         }
         if let Some(pos) = self.sel_pos() {
             let (si, ei) = self.view[pos];
-            if enter {
+            if enter || (fill && !self.open_fill(si, ei)) {
                 self.copy(ctx, si, ei, now);
             }
             if fav {
@@ -1206,13 +1386,11 @@ impl State {
     /// The list of sheets on the left. While searching, each shows its number of matches.
     fn sheets(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let searching = !words(&self.query).is_empty();
-        let mut counts = vec![0usize; SHEETS.len() + 1];
-        if searching {
-            for &(si, _) in &self.view {
-                counts[si] += 1;
-            }
-        }
+        let counts = &self.counts;
         let mut pick = None;
+        // While searching, a sheet with matches filters the results instead of ending the search.
+        let mut only = None;
+        let filter_tip = t("Chỉ xem kết quả trong bảng này; bấm lần nữa để xem tất cả");
         egui::ScrollArea::vertical().id_salt("tb-cheat-sheets-scroll").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             let fav_n = if searching { String::new() } else { self.favs.len().to_string() };
@@ -1226,9 +1404,14 @@ impl State {
                 pick = Some(Pick::Recent);
             }
             let own_n = if searching { counts[custom_si()] } else { self.custom.len() };
-            let r = kit::tree_row(ui, p, CUSTOM_ICON, t(CUSTOM_NAME), &own_n.to_string(), false, !searching && self.pick == Pick::Custom);
-            if r.on_hover_text(t("Các mục bạn tự thêm (Ctrl+N)")).clicked() {
-                pick = Some(Pick::Custom);
+            let r = kit::tree_row(ui, p, CUSTOM_ICON, t(CUSTOM_NAME), &own_n.to_string(), false, if searching { self.only == Some(custom_si()) } else { self.pick == Pick::Custom });
+            let filters = searching && own_n > 0;
+            if r.on_hover_text(if filters { filter_tip } else { t("Các mục bạn tự thêm (Ctrl+N)") }).clicked() {
+                if filters {
+                    only = Some(custom_si());
+                } else {
+                    pick = Some(Pick::Custom);
+                }
             }
             ui.add_space(4.0);
             let y = ui.cursor().top();
@@ -1236,13 +1419,24 @@ impl State {
             ui.add_space(5.0);
             for (si, s) in SHEETS.iter().enumerate() {
                 let n = if searching { counts[si] } else { s.entries.len() };
-                let sel = if searching { false } else { self.pick == Pick::Sheet(si) };
-                let r = kit::tree_row(ui, p, s.icon, t(s.name), &n.to_string(), false, sel);
+                let sel = if searching { self.only == Some(si) } else { self.pick == Pick::Sheet(si) };
+                let mut r = kit::tree_row(ui, p, s.icon, t(s.name), &n.to_string(), false, sel);
+                let filters = searching && n > 0;
+                if filters {
+                    r = r.on_hover_text(filter_tip);
+                }
                 if r.clicked() {
-                    pick = Some(Pick::Sheet(si));
+                    if filters {
+                        only = Some(si);
+                    } else {
+                        pick = Some(Pick::Sheet(si));
+                    }
                 }
             }
         });
+        if only.is_some() {
+            self.only = if self.only == only { None } else { only };
+        }
         if let Some(pk) = pick {
             self.open(pk);
         }
@@ -1283,7 +1477,9 @@ impl State {
                 }
             });
             let (ce, esc) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-            if ce && !ed.code.trim().is_empty() {
+            // Enter in the one-line description is done typing: save.
+            let done = desc.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ce || done) && !ed.code.trim().is_empty() {
                 save = true;
             }
             if esc && in_form {
@@ -1343,7 +1539,7 @@ impl State {
                 let hint = t("Bấm để sao chép · ↑↓ Enter · Ctrl+D: yêu thích");
                 let w = ui.fonts_mut(|f| f.layout_no_wrap(hint.to_string(), egui::FontId::proportional(11.5), p.fg3).size().x);
                 let keys = t(
-                    "Phím tắt:\nCtrl+F: tìm\n↑ ↓: chọn mục\nEnter: sao chép\nCtrl+D: thêm / bỏ yêu thích\nCtrl+N: thêm mục riêng\nF2: sửa mục riêng · Delete: xoá mục riêng\nChuột phải một mục: thêm lựa chọn",
+                    "Phím tắt:\nCtrl+F: tìm\n↑ ↓: chọn mục\nEnter: sao chép\nShift+Enter: điền các chỗ <…> rồi sao chép\nCtrl+D: thêm / bỏ yêu thích\nCtrl+N: thêm mục riêng\nF2: sửa mục riêng · Delete: xoá mục riêng\nChuột phải một mục: thêm lựa chọn",
                 );
                 if ui.available_width() >= w + 8.0 {
                     ui.label(RichText::new(hint).size(11.5).color(p.fg3)).on_hover_text(keys);
@@ -1390,6 +1586,7 @@ impl State {
         let mut edit = None;
         let mut delete = None;
         let mut mine = None;
+        let mut fill = None;
         // Beside the sheet list in a small window two columns are too thin: code over description.
         let stacked = narrow || ui.available_width() < 480.0;
         let show_sheet = searching || matches!(self.pick, Pick::Favorites | Pick::Recent);
@@ -1417,7 +1614,11 @@ impl State {
                 if starred {
                     star = Some((si, ei));
                 } else if resp.clicked() {
-                    copy = Some((si, ei));
+                    if ui.input(|i| i.modifiers.shift) {
+                        fill = Some((si, ei));
+                    } else {
+                        copy = Some((si, ei));
+                    }
                 }
                 if sel && scroll_to {
                     resp.scroll_to_me(None);
@@ -1426,6 +1627,10 @@ impl State {
                 resp.context_menu(|ui| {
                     if ui.button(t("Sao chép")).clicked() {
                         copy = Some((si, ei));
+                        ui.close();
+                    }
+                    if !blanks(it.code).is_empty() && ui.button(t("Điền chỗ trống rồi chép… (Shift+Enter)")).clicked() {
+                        fill = Some((si, ei));
                         ui.close();
                     }
                     if ui.button(if fav { t("Bỏ khỏi Yêu thích") } else { t("Thêm vào Yêu thích") }).clicked() {
@@ -1451,6 +1656,11 @@ impl State {
         });
         if let Some((si, ei)) = copy {
             self.copy(&ctx, si, ei, now);
+        }
+        if let Some((si, ei)) = fill {
+            if !self.open_fill(si, ei) {
+                self.copy(&ctx, si, ei, now);
+            }
         }
         if let Some((si, ei)) = star {
             self.toggle_fav(&ctx, si, ei);
@@ -1489,7 +1699,8 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws
     let (pad_x, pad_y, chip_pad, actions_w, gap) = (8.0, 6.0, 7.0, 54.0, 14.0);
     let inner_w = (full_w - 2.0 * pad_x - actions_w).max(80.0);
     let (code_w, desc_w) = if narrow { (inner_w, inner_w) } else {
-        let cw = (inner_w * 0.46).clamp(150.0, 460.0);
+        // The snippet gets the larger part: it wraps badly, the description is one short line.
+        let cw = (inner_w * 0.54).clamp(150.0, 560.0);
         (cw, (inner_w - cw - gap).max(60.0))
     };
     let painter = ui.painter().clone();
@@ -1553,6 +1764,7 @@ fn entry_row(ui: &mut egui::Ui, p: &Palette, salt: (usize, usize), it: &Item, ws
     star.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if fav { t("Bỏ khỏi Yêu thích (Ctrl+D)") } else { t("Thêm vào Yêu thích (Ctrl+D)") });
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let resp = if it.custom { resp.on_hover_text(t("Bấm để sao chép · chuột phải để sửa hoặc xoá")) } else { resp };
+    let resp = if hovered && !blanks(it.code).is_empty() { resp.on_hover_text(t("Shift+bấm: điền các chỗ <…> rồi sao chép")) } else { resp };
     (resp, star_clicked)
 }
 
@@ -1620,6 +1832,13 @@ pub static SHEETS: &[Sheet] = &[
             e("reflog", "git reflog", "Nhật ký các vị trí HEAD từng trỏ tới, dùng để cứu commit bị mất"),
             e("clean", "git clean -fd", "Xoá tệp và thư mục chưa theo dõi (không hoàn tác được)"),
             e("remote", "git remote -v", "Liệt kê các remote và URL"),
+            e("show", "git show <commit>", "Xem nội dung một commit"),
+            e("log-s", "git log -S \"text\" --oneline", "Tìm các commit đã thêm hoặc xoá một chuỗi"),
+            e("reset-hard", "git reset --hard origin/<branch>", "Đưa nhánh về đúng bản trên remote, bỏ mọi thay đổi ở tệp đang theo dõi"),
+            e("branch-d", "git branch -d <branch>", "Xoá nhánh local đã gộp (-D để xoá cả khi chưa gộp)"),
+            e("push-delete", "git push origin --delete <branch>", "Xoá nhánh trên remote"),
+            e("worktree", "git worktree add ../<dir> <branch>", "Mở một nhánh khác ở thư mục riêng, không cần stash"),
+            e("bisect", "git bisect start <bad> <good>", "Tìm nhị phân commit gây lỗi; sau đó đánh dấu git bisect good / bad"),
         ],
     },
     Sheet {
@@ -1631,7 +1850,7 @@ pub static SHEETS: &[Sheet] = &[
             e("images", "docker images", "Liệt kê các image trên máy"),
             e("run", "docker run -d --name web -p 8080:80 nginx", "Chạy container nền, cổng 8080 của máy vào cổng 80 của container"),
             e("run-rm", "docker run --rm -it ubuntu bash", "Chạy container tương tác, tự xoá khi thoát"),
-            e("run-v", "docker run --rm -v \"$PWD\":/app -w /app node:20 npm test", "Gắn thư mục hiện tại vào container và chạy lệnh trong đó"),
+            e("run-v", "docker run --rm -v \"$PWD\":/app -w /app node:24 npm test", "Gắn thư mục hiện tại vào container và chạy lệnh trong đó"),
             e("run-env", "docker run -e KEY=value --env-file .env <image>", "Truyền biến môi trường vào container"),
             e("exec", "docker exec -it <container> sh", "Mở shell trong container đang chạy"),
             e("logs", "docker logs -f --tail 100 <container>", "Theo dõi log, bắt đầu từ 100 dòng cuối"),
@@ -1656,6 +1875,9 @@ pub static SHEETS: &[Sheet] = &[
             e("compose-down", "docker compose down -v", "Dừng và xoá dịch vụ, kèm volume"),
             e("compose-logs", "docker compose logs -f <service>", "Theo dõi log của một dịch vụ"),
             e("compose-ps", "docker compose ps", "Trạng thái các dịch vụ của dự án"),
+            e("compose-exec", "docker compose exec <service> sh", "Mở shell trong dịch vụ đang chạy"),
+            e("compose-config", "docker compose config", "Kiểm tra và in cấu hình sau khi thay biến"),
+            e("image-prune", "docker image prune -a", "Xoá mọi image không có container nào dùng"),
         ],
     },
     Sheet {
@@ -1698,6 +1920,10 @@ pub static SHEETS: &[Sheet] = &[
             e("systemctl", "systemctl status <service>", "Trạng thái một dịch vụ systemd"),
             e("journalctl", "journalctl -u <service> -f", "Theo dõi log của một dịch vụ"),
             e("history", "history | grep <text>", "Tìm lại lệnh đã gõ"),
+            e("tar-t", "tar -tzf archive.tar.gz", "Xem danh sách tệp trong .tar.gz mà không giải nén"),
+            e("lsof", "lsof -i :8080", "Tiến trình đang dùng cổng 8080"),
+            e("systemctl-enable", "sudo systemctl enable --now <service>", "Chạy dịch vụ ngay và tự chạy cùng máy"),
+            e("nohup", "nohup ./script.sh > out.log 2>&1 &", "Chạy nền, không dừng khi đóng phiên đăng nhập"),
         ],
     },
     Sheet {
@@ -1714,7 +1940,7 @@ pub static SHEETS: &[Sheet] = &[
             e("move", "Move-Item old.txt new.txt", "Di chuyển hoặc đổi tên"),
             e("remove", "Remove-Item <path> -Recurse -Force", "Xoá thư mục và nội dung bên trong"),
             e("test-path", "Test-Path .\\config.json", "Kiểm tra tệp hoặc thư mục có tồn tại"),
-            e("top-cpu", "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10", "10 tiến trình dùng CPU nhiều nhất"),
+            e("top-cpu", "Get-Process | Sort-Object CPU -Descending | Select-Object -First 10", "10 tiến trình đã dùng nhiều thời gian CPU nhất (cộng dồn từ lúc chạy)"),
             e("stop-process", "Stop-Process -Name notepad", "Dừng tiến trình theo tên"),
             e("services", "Get-Service | Where-Object Status -eq Running", "Các dịch vụ đang chạy"),
             e("restart-service", "Restart-Service <name>", "Khởi động lại dịch vụ (cần quyền quản trị)"),
@@ -1727,7 +1953,7 @@ pub static SHEETS: &[Sheet] = &[
             e("export-csv", "Get-Process | Export-Csv procs.csv -NoTypeInformation", "Xuất kết quả ra tệp CSV"),
             e("env-path", "$env:PATH -split ';'", "Xem từng thư mục trong PATH"),
             e("env-set", "$env:NODE_ENV = \"production\"", "Đặt biến môi trường cho phiên hiện tại"),
-            e("lines", "(Get-Content file.txt | Measure-Object -Line).Lines", "Đếm số dòng của tệp"),
+            e("lines", "(Get-Content file.txt).Count", "Đếm số dòng của tệp, kể cả dòng trống"),
             e("foreach", "1..5 | ForEach-Object { \"Item $_\" }", "Lặp qua từng phần tử của pipeline"),
             e("help", "Get-Help <cmdlet> -Examples", "Xem ví dụ cách dùng một lệnh"),
             e("gcm", "Get-Command *network*", "Tìm lệnh theo tên"),
@@ -1735,6 +1961,7 @@ pub static SHEETS: &[Sheet] = &[
             e("policy", "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned", "Cho phép chạy script cục bộ cho người dùng hiện tại"),
             e("zip", "Compress-Archive -Path dir\\* -DestinationPath out.zip", "Nén thành tệp zip"),
             e("unzip", "Expand-Archive out.zip -DestinationPath dir", "Giải nén tệp zip"),
+            e("hash", "Get-FileHash file.zip -Algorithm SHA256", "Mã băm SHA-256 của tệp, để so với nơi tải"),
         ],
     },
     Sheet {
@@ -1748,13 +1975,15 @@ pub static SHEETS: &[Sheet] = &[
             e("like", "WHERE name LIKE 'abc%'", "So khớp mẫu: % là chuỗi bất kỳ, _ là một ký tự"),
             e("ilike", "WHERE name ILIKE '%abc%'", "(PostgreSQL) LIKE không phân biệt hoa thường"),
             e("in", "WHERE status IN ('new', 'paid')", "Thuộc một danh sách giá trị"),
-            e("between", "WHERE created_at BETWEEN '2024-01-01' AND '2024-12-31'", "Trong khoảng, tính cả hai đầu"),
+            e("between", "WHERE total BETWEEN 100 AND 200", "Trong khoảng, tính cả hai đầu"),
+            e("date-range", "WHERE created_at >= '2024-01-01' AND created_at < '2025-01-01'", "Lọc trọn năm 2024: BETWEEN đến '2024-12-31' sẽ sót các giờ trong ngày cuối"),
             e("null", "WHERE deleted_at IS NULL", "So sánh với NULL phải dùng IS / IS NOT"),
             e("join", "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id;", "Chỉ lấy các dòng khớp ở cả hai bảng"),
             e("left-join", "SELECT c.name, o.id FROM customers c LEFT JOIN orders o ON o.customer_id = c.id;", "Giữ mọi dòng của bảng trái, NULL khi không khớp"),
             e("group-by", "SELECT status, COUNT(*) FROM orders GROUP BY status HAVING COUNT(*) > 10;", "Gom nhóm, lọc nhóm bằng HAVING"),
             e("aggregates", "SELECT COUNT(*), SUM(total), AVG(total), MIN(total), MAX(total) FROM orders;", "Các hàm tổng hợp thường dùng"),
             e("subquery", "SELECT * FROM t WHERE id IN (SELECT t_id FROM u);", "Truy vấn con"),
+            e("union", "SELECT a FROM t1\nUNION ALL\nSELECT a FROM t2;", "Ghép kết quả hai truy vấn; UNION (không ALL) bỏ dòng trùng"),
             e("exists", "WHERE EXISTS (SELECT 1 FROM u WHERE u.t_id = t.id)", "Có ít nhất một dòng liên quan"),
             e("cte", "WITH big AS (SELECT * FROM orders WHERE total > 100)\nSELECT * FROM big;", "Bảng tạm đặt tên (CTE) cho truy vấn dễ đọc"),
             e("window", "SELECT name, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn FROM emp;", "Hàm cửa sổ: đánh số trong từng nhóm"),
@@ -1841,13 +2070,17 @@ pub static SHEETS: &[Sheet] = &[
             e("403", "403 Forbidden", "Đã xác thực nhưng không có quyền"),
             e("404", "404 Not Found", "Không tìm thấy tài nguyên"),
             e("405", "405 Method Not Allowed", "Địa chỉ này không hỗ trợ phương thức đó"),
+            e("406", "406 Not Acceptable", "Không có dạng dữ liệu nào khớp header Accept"),
             e("408", "408 Request Timeout", "Máy khách gửi yêu cầu quá chậm"),
             e("409", "409 Conflict", "Xung đột với trạng thái hiện tại, ví dụ trùng dữ liệu"),
             e("410", "410 Gone", "Tài nguyên đã bị xoá vĩnh viễn"),
+            e("412", "412 Precondition Failed", "Điều kiện If-Match / If-Unmodified-Since không thoả, ví dụ bản đã bị sửa"),
             e("413", "413 Content Too Large", "Nội dung gửi lên quá lớn"),
             e("415", "415 Unsupported Media Type", "Content-Type không được hỗ trợ"),
             e("422", "422 Unprocessable Content", "Đúng cú pháp nhưng dữ liệu không hợp lệ"),
             e("429", "429 Too Many Requests", "Gửi quá nhiều yêu cầu, xem Retry-After"),
+            e("431", "431 Request Header Fields Too Large", "Header quá lớn, thường do cookie quá dài"),
+            e("451", "451 Unavailable For Legal Reasons", "Bị chặn vì lý do pháp lý"),
             e("500", "500 Internal Server Error", "Lỗi không mong muốn ở máy chủ"),
             e("501", "501 Not Implemented", "Máy chủ không hỗ trợ chức năng này"),
             e("502", "502 Bad Gateway", "Proxy nhận phản hồi lỗi từ máy chủ phía sau"),
@@ -1865,6 +2098,7 @@ pub static SHEETS: &[Sheet] = &[
             e("authorization", "Authorization: Bearer <token>", "Gửi token xác thực"),
             e("basic-auth", "Authorization: Basic <base64(user:pass)>", "Xác thực cơ bản, tên và mật khẩu mã hóa Base64"),
             e("cache-no-store", "Cache-Control: no-store", "Không lưu phản hồi vào cache"),
+            e("cache-no-cache", "Cache-Control: no-cache", "Được lưu cache nhưng phải hỏi lại máy chủ trước mỗi lần dùng"),
             e("cache-max-age", "Cache-Control: public, max-age=3600", "Cho phép cache trong 1 giờ"),
             e("etag", "ETag: \"33a64df5\"", "Mã phiên bản của tài nguyên"),
             e("if-none-match", "If-None-Match: \"33a64df5\"", "Chỉ trả nội dung nếu phiên bản đã đổi, không thì 304"),
@@ -1881,9 +2115,13 @@ pub static SHEETS: &[Sheet] = &[
             e("origin", "Origin: https://app.example.com", "Nguồn gốc của yêu cầu, dùng cho CORS"),
             e("acao", "Access-Control-Allow-Origin: https://app.example.com", "CORS: nguồn gốc được phép đọc phản hồi"),
             e("acam", "Access-Control-Allow-Methods: GET, POST, PUT, DELETE", "CORS: các phương thức được phép"),
+            e("acah", "Access-Control-Allow-Headers: Content-Type, Authorization", "CORS: các header máy khách được phép gửi"),
+            e("acac", "Access-Control-Allow-Credentials: true", "CORS: cho gửi kèm cookie; khi đó Allow-Origin không được là *"),
             e("hsts", "Strict-Transport-Security: max-age=31536000; includeSubDomains", "Buộc trình duyệt chỉ dùng HTTPS trong một năm"),
             e("csp", "Content-Security-Policy: default-src 'self'", "Chỉ cho tải tài nguyên từ chính trang"),
             e("nosniff", "X-Content-Type-Options: nosniff", "Cấm trình duyệt tự đoán kiểu dữ liệu"),
+            e("frame-options", "X-Frame-Options: DENY", "Cấm nhúng trang vào iframe (bản mới: CSP frame-ancestors)"),
+            e("referrer-policy", "Referrer-Policy: strict-origin-when-cross-origin", "Chỉ gửi tên miền, không gửi đường dẫn, khi sang trang khác"),
             e("retry-after", "Retry-After: 120", "Số giây nên chờ trước khi thử lại"),
             e("range", "Range: bytes=0-1023", "Chỉ lấy một đoạn của tài nguyên"),
             e("x-forwarded-for", "X-Forwarded-For: 203.0.113.7, 10.0.0.1", "Địa chỉ IP gốc của máy khách đi qua proxy"),
@@ -1926,6 +2164,11 @@ pub static SHEETS: &[Sheet] = &[
             e("number", ":set number", "Hiện số dòng"),
             e("edit", ":e <file>", "Mở tệp khác"),
             e("split", ":sp / :vsp", "Chia cửa sổ ngang / dọc"),
+            e("window", "Ctrl+w w", "Chuyển sang cửa sổ kế tiếp"),
+            e("half-page", "Ctrl+d / Ctrl+u", "Cuộn xuống / lên nửa trang"),
+            e("match-pair", "%", "Nhảy tới dấu ngoặc tương ứng"),
+            e("ci-quote", "ci\"", "Thay nội dung trong cặp dấu nháy kép (ci( với ngoặc tròn)"),
+            e("noh", ":noh", "Tắt tô sáng kết quả tìm"),
         ],
     },
     Sheet {
@@ -1995,6 +2238,7 @@ pub static SHEETS: &[Sheet] = &[
         entries: &[
             e("get-pods-all", "kubectl get pods -A", "Pod của mọi namespace"),
             e("get-pods-wide", "kubectl get pods -o wide", "Pod kèm node và IP"),
+            e("get-pods-label", "kubectl get pods -l app=<name> -w", "Pod theo nhãn, cập nhật liên tục khi có thay đổi"),
             e("get-all", "kubectl get deploy,svc,ingress", "Deployment, service và ingress của namespace"),
             e("describe", "kubectl describe pod <pod>", "Chi tiết và sự kiện của một pod"),
             e("yaml", "kubectl get pod <pod> -o yaml", "Xem định nghĩa đầy đủ dạng YAML"),
@@ -2021,6 +2265,7 @@ pub static SHEETS: &[Sheet] = &[
             e("debug-pod", "kubectl run tmp --rm -it --image=busybox -- sh", "Pod tạm để gỡ lỗi, tự xoá khi thoát"),
             e("cp", "kubectl cp <pod>:/path/file ./file", "Sao chép tệp từ pod ra máy"),
             e("drain", "kubectl drain <node> --ignore-daemonsets", "Chuyển pod khỏi node để bảo trì"),
+            e("uncordon", "kubectl uncordon <node>", "Cho node nhận pod trở lại sau bảo trì"),
             e("explain", "kubectl explain deployment.spec", "Giải thích các trường của tài nguyên"),
             e("api-resources", "kubectl api-resources", "Các loại tài nguyên cụm hỗ trợ"),
         ],
@@ -2053,6 +2298,8 @@ pub static SHEETS: &[Sheet] = &[
             e("rsync", "rsync -avz --progress dir/ user@host:/srv/dir/", "Đồng bộ thư mục, chỉ gửi phần thay đổi"),
             e("rsync-delete", "rsync -avz --delete dir/ user@host:/srv/dir/", "Đồng bộ và xoá tệp không còn ở nguồn"),
             e("sftp", "sftp user@host", "Phiên truyền tệp tương tác (get, put, ls)"),
+            e("fingerprint", "ssh-keygen -lf ~/.ssh/id_ed25519.pub", "Xem dấu vân tay của khóa"),
+            e("escape-quit", "Enter ~ .", "Gõ lần lượt để ngắt một phiên SSH bị treo"),
         ],
     },
     Sheet {
@@ -2064,7 +2311,7 @@ pub static SHEETS: &[Sheet] = &[
             e("run", "cargo run --release", "Build bản tối ưu rồi chạy"),
             e("check", "cargo check", "Kiểm tra lỗi biên dịch, nhanh hơn build"),
             e("test", "cargo test -- --nocapture", "Chạy test, in cả println! của test"),
-            e("test-one", "cargo test parse_ -- --exact", "Chạy test theo tên (bỏ --exact để lọc theo phần tên)"),
+            e("test-one", "cargo test tests::parse_empty -- --exact", "Chạy đúng một test theo tên đầy đủ (bỏ --exact để lọc theo phần tên)"),
             e("clippy", "cargo clippy --all-targets -- -D warnings", "Lint, coi mọi cảnh báo là lỗi"),
             e("fmt", "cargo fmt --all", "Định dạng toàn bộ mã nguồn"),
             e("add", "cargo add serde --features derive", "Thêm thư viện vào Cargo.toml"),
@@ -2178,7 +2425,7 @@ pub static SHEETS: &[Sheet] = &[
             e("auto-flow", "grid-auto-flow: dense;", "Lấp chỗ trống bằng các phần tử sau"),
             e("auto-rows", "grid-auto-rows: minmax(100px, auto);", "Chiều cao các hàng tự sinh"),
             e("subgrid", "grid-template-columns: subgrid;", "Con dùng chung đường lưới với cha"),
-            e("container-query", "container-type: inline-size;\n@container (min-width: 600px) { .card { display: grid; } }", "Đổi bố cục theo chiều rộng khung chứa"),
+            e("container-query", ".wrap { container-type: inline-size; }\n@container (min-width: 600px) { .card { display: grid; } }", "Đổi bố cục theo chiều rộng khung chứa"),
         ],
     },
 ];
@@ -2435,6 +2682,51 @@ mod tests {
         assert!(highlight_ranges("abc", &[]).is_empty());
         assert!(highlight_ranges("ab", &words("abc")).is_empty());
         assert_eq!(highlight_ranges("aaaa", &words("aa")), vec![0..4]);
+    }
+
+    #[test]
+    fn blanks_are_found_and_filled() {
+        assert_eq!(blank_names("git clone <url> [dir]"), vec!["url"]);
+        assert_eq!(blank_names("kubectl set image deploy/<name> <container>=<image>:<tag>"), vec!["name", "container", "image", "tag"]);
+        assert_eq!(blank_names("cp <f> <f>.bak"), vec!["f"]);
+        assert_eq!(blank_names("Basic <base64(user:pass)>"), vec!["base64(user:pass)"]);
+        assert_eq!(blank_names("đi <tên>"), vec!["tên"]);
+        for none in ["let v: Vec<i32> = x;", "(?<year>\\d{4})", "<https://example.com>", "<b>x</b>", "a < b > c", "cat <<eof>x", "<", "<>", "x <a", "xs.filter(|x| **x > 0)"] {
+            assert!(blank_names(none).is_empty(), "{none}");
+        }
+        let v = |k: &str, x: &str| (k.to_string(), x.to_string());
+        assert_eq!(fill_blanks("cp <f> <f>.bak <d>", &[v("f", " a.txt "), v("d", " ")]), "cp a.txt a.txt.bak <d>");
+        // A value that looks like a blank is not filled again.
+        assert_eq!(fill_blanks("<a> <b>", &[v("a", "<b>"), v("b", "1")]), "<b> 1");
+        assert_eq!(fill_blanks("ls", &[]), "ls");
+        // Code sheets have none but the crate name of `cargo tree`.
+        for s in SHEETS.iter().filter(|s| ["rust", "python", "markdown", "regex", "sql", "css-layout"].contains(&s.id)) {
+            for e in s.entries {
+                assert_eq!(blank_names(e.code).is_empty(), entry_id(s, e) != "rust:tree", "{}", entry_id(s, e));
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_can_be_limited_to_one_sheet() {
+        let mut s = State::default();
+        s.query = "log".into();
+        s.refresh_view();
+        let all = s.view.len();
+        let docker = SHEETS.iter().position(|x| x.id == "docker").unwrap();
+        s.only = Some(docker);
+        s.refresh_view();
+        assert!(s.view.len() < all && s.view.iter().all(|x| x.0 == docker));
+        assert_eq!(s.view.len(), s.counts[docker]);
+        assert_eq!(s.counts.iter().sum::<usize>(), all, "the counts stay those of the whole search");
+        // Another search lists every sheet again.
+        s.query = "log file".into();
+        s.refresh_view();
+        assert_eq!(s.only, None);
+        // The user's own entries have no match: nothing is hidden.
+        s.only = Some(custom_si());
+        s.refresh_view();
+        assert_eq!(s.view, search("log file", &[]));
     }
 
     #[test]

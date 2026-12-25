@@ -101,6 +101,8 @@ struct SavedPomo {
 struct SavedTimer {
     label: String,
     total_ms: u64,
+    /// The part of `total_ms` added with "+1 minute" (this round only).
+    extra_ms: u64,
     left_ms: u64,
     end_ms: Option<i64>,
     repeat: bool,
@@ -204,14 +206,13 @@ fn load_saved() -> Saved {
     clean(load_kept(&saved_path(), &KEEP_SAVED))
 }
 
-fn store_saved(s: &Saved) {
+fn store_saved(s: &Saved) -> Result<(), String> {
     // A screenshot run never writes the user's settings, nor is a broken file written over.
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
+        return Ok(());
     }
-    if let Ok(t) = serde_json::to_string_pretty(s) {
-        let _ = crate::theme::write_atomic(&saved_path(), &t);
-    }
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    crate::theme::write_atomic(&saved_path(), &text)
 }
 
 /// Keeps loaded settings in range (a hand-edited file).
@@ -223,6 +224,11 @@ fn clean(mut s: Saved) -> Saved {
     s.presets.retain(|x| parse_len(&x.len).is_some());
     s.timers.retain(|x| x.total_ms > 0 && x.total_ms as f64 <= MAX_SECS * 1000.0);
     s.timers.truncate(MAX_SAVED_TIMERS);
+    for x in &mut s.timers {
+        if x.extra_ms >= x.total_ms {
+            x.extra_ms = 0;
+        }
+    }
     s.presets.truncate(MAX_PRESETS);
     s.history.retain(|k, v| chrono::NaiveDate::parse_from_str(k, "%Y-%m-%d").is_ok() && v.sessions > 0);
     prune_history(&mut s.history);
@@ -490,9 +496,10 @@ fn short_len(d: Duration) -> String {
     out.join(" ")
 }
 
-/// The wall-clock time a timer with `rem` left ends: "14:35", with the date when not today.
+/// The wall-clock time a timer with `rem` left ends: "14:35", with the date when not today. Rounded
+/// to the second: `rem` is cut to milliseconds, so a countdown to 14:30 ended at 14:29:59.999.
 fn end_clock(now: chrono::NaiveDateTime, rem: Duration) -> String {
-    let end = now + chrono::Duration::milliseconds(rem.as_millis().min(i64::MAX as u128) as i64);
+    let end = now + chrono::Duration::milliseconds(rem.as_millis().min(i64::MAX as u128) as i64 + 500);
     if end.date() == now.date() { end.format("%H:%M").to_string() } else { end.format("%H:%M %d/%m").to_string() }
 }
 
@@ -547,6 +554,12 @@ fn best_worst(rows: &[LapRow]) -> Option<(usize, usize)> {
     let best = rows.iter().min_by_key(|r| r.lap)?;
     let worst = rows.iter().max_by_key(|r| r.lap)?;
     (best.lap != worst.lap).then_some((best.n, worst.n))
+}
+
+/// The average lap (none without laps).
+fn lap_mean(rows: &[LapRow]) -> Option<Duration> {
+    let last = rows.last()?;
+    Some(last.split / u32::try_from(rows.len()).ok()?)
 }
 
 /// The laps as tab-separated text with a header line.
@@ -604,12 +617,20 @@ fn phase_len(s: &Saved, ph: Phase) -> Duration {
     }))
 }
 
+/// The shortest length (minutes) a phase already `el` in can be given without ending at once.
+fn least_min(el: Duration) -> u32 {
+    if el.is_zero() { 1 } else { u32::try_from(el.as_secs() / 60 + 1).unwrap_or(u32::MAX) }
+}
+
 // ---------- state ----------
 
 struct Timer {
     id: u64,
     label: String,
+    /// The length of this round, `extra` included.
     total: Duration,
+    /// Added with "+1 minute" to this round only: a reset or the next round drops it.
+    extra: Duration,
     run: Run,
     done: bool,
     /// Starts again by itself at the end (an interval timer: "stand up every 30 minutes").
@@ -627,6 +648,13 @@ fn next_round(elapsed: Duration, total: Duration) -> (u32, Duration) {
     (u32::try_from(n).unwrap_or(u32::MAX), Duration::from_nanos((e.saturating_sub(n * t)).min(u64::MAX as u128) as u64))
 }
 
+/// A repeating timer at the end of a round of `total`, of which `extra` was added to that round
+/// only: the rounds ended and how far the current one (without the extra) is, as [`next_round`].
+fn end_round(elapsed: Duration, total: Duration, extra: Duration) -> (u32, Duration) {
+    let base = total.saturating_sub(extra);
+    next_round(base + elapsed.saturating_sub(total), base)
+}
+
 /// A countdown as it is saved; `wall_ms` is the Unix time now in ms.
 fn snapshot(x: &Timer, now: Instant, wall_ms: i64) -> SavedTimer {
     let rem = i64::try_from(x.remaining(now).as_millis()).unwrap_or(i64::MAX);
@@ -634,6 +662,7 @@ fn snapshot(x: &Timer, now: Instant, wall_ms: i64) -> SavedTimer {
     SavedTimer {
         label: x.label.clone(),
         total_ms: u64::try_from(x.total.as_millis()).unwrap_or(u64::MAX),
+        extra_ms: millis(x.extra),
         left_ms: if running || x.done { 0 } else { rem as u64 },
         // Whole seconds, so the value does not change from frame to frame (no rewrite each frame).
         end_ms: running.then(|| wall_ms.saturating_add(rem).saturating_add(500).div_euclid(1000) * 1000),
@@ -658,7 +687,7 @@ fn restore_run(st: &SavedTimer, wall_ms: i64, now: Instant) -> (Run, bool, u32) 
                 (Run { acc: total - rem, since: Some(now) }, false, 0)
             } else if st.repeat && !total.is_zero() {
                 // The rounds that ended while closed are counted; the current one keeps its rhythm.
-                let (n, into) = next_round(total + Duration::from_millis(left.unsigned_abs()), total);
+                let (n, into) = end_round(total + Duration::from_millis(left.unsigned_abs()), total, Duration::from_millis(st.extra_ms));
                 (Run { acc: into, since: Some(now) }, false, n)
             } else {
                 (Run { acc: total, since: None }, true, 1)
@@ -752,8 +781,30 @@ impl Timer {
     fn remaining(&self, now: Instant) -> Duration {
         self.total.saturating_sub(self.run.elapsed(now))
     }
+    /// The length as set, without the minutes added to this round.
+    fn base(&self) -> Duration {
+        self.total.saturating_sub(self.extra)
+    }
+    /// Back to its start as it was set, not running, no rounds counted.
+    fn rewind(&mut self) {
+        self.total = self.base();
+        self.extra = ZERO;
+        self.run = Run::default();
+        self.done = false;
+        self.rounds = 0;
+    }
+    /// One minute more, this round only; a finished one runs on for that minute.
+    fn add_minute(&mut self, now: Instant) {
+        let before = self.total;
+        self.total = (self.total + Duration::from_secs(60)).min(Duration::from_secs(MAX_SECS as u64)).max(before);
+        self.extra += self.total - before;
+        if self.done && self.total > before {
+            self.done = false;
+            self.run.start(now);
+        }
+    }
     fn name(&self) -> String {
-        if self.label.trim().is_empty() { short_len(self.total) } else { self.label.trim().to_string() }
+        if self.label.trim().is_empty() { short_len(self.base()) } else { self.label.trim().to_string() }
     }
 }
 
@@ -769,6 +820,8 @@ pub struct State {
     s: Saved,
     last_saved: Option<Saved>,
     dirty_at: Option<Instant>,
+    /// The last save failed (said once): it is tried again every few seconds.
+    save_failed: bool,
     // stopwatch
     sw: Run,
     splits: Vec<Duration>,
@@ -796,6 +849,7 @@ impl Default for State {
             s: Saved::default(),
             last_saved: None,
             dirty_at: None,
+            save_failed: false,
             sw: Run::default(),
             splits: Vec::new(),
             timers: Vec::new(),
@@ -807,6 +861,15 @@ impl Default for State {
             confirm_reset: None,
             confirm_del: None,
             pending: Vec::new(),
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A change made just before the app closes is not written yet.
+        if !cfg!(test) && self.loaded && self.last_saved.as_ref() != Some(&self.s) {
+            let _ = store_saved(&self.s);
         }
     }
 }
@@ -894,7 +957,13 @@ impl State {
             let (now, wall) = (Instant::now(), chrono::Utc::now().timestamp_millis());
             for st in self.s.timers.clone() {
                 let (run, done, ended) = restore_run(&st, wall, now);
-                let x = Timer { id: self.next_id, label: st.label, total: Duration::from_millis(st.total_ms), run, done, repeat: st.repeat, rounds: st.rounds.saturating_add(if st.repeat { ended } else { 0 }) };
+                let (mut total, mut extra) = (Duration::from_millis(st.total_ms), Duration::from_millis(st.extra_ms));
+                // A new round started meanwhile: the added minutes were for the old one.
+                if st.repeat && ended > 0 {
+                    total = total.saturating_sub(extra);
+                    extra = ZERO;
+                }
+                let x = Timer { id: self.next_id, label: st.label, total, extra, run, done, repeat: st.repeat, rounds: st.rounds.saturating_add(if st.repeat { ended } else { 0 }) };
                 self.next_id += 1;
                 if ended > 0 {
                     self.pending.push(if x.repeat { tf(format!("{} lượt của \"{}\" đã xong khi ứng dụng đang đóng", ended, x.name())) } else { tf(format!("Hết giờ khi ứng dụng đang đóng: {}", x.name())) });
@@ -964,7 +1033,9 @@ impl State {
         for x in &mut self.timers {
             if x.run.running() && x.remaining(now).is_zero() {
                 if x.repeat && !x.total.is_zero() {
-                    let (n, into) = next_round(x.run.elapsed(now), x.total);
+                    let (n, into) = end_round(x.run.elapsed(now), x.total, x.extra);
+                    x.total = x.base();
+                    x.extra = ZERO;
                     x.run = Run { acc: ZERO, since: Some(now.checked_sub(into).unwrap_or(now)) };
                     x.rounds = x.rounds.saturating_add(n);
                     msgs.push(tf(format!("Hết giờ: {} (lượt {}, đã chạy lại)", x.name(), x.rounds)));
@@ -1040,12 +1111,24 @@ impl State {
             return;
         }
         let at = *self.dirty_at.get_or_insert_with(Instant::now);
-        if at.elapsed() > Duration::from_millis(700) {
-            store_saved(&self.s);
-            self.last_saved = Some(self.s.clone());
+        let wait = Duration::from_millis(if self.save_failed { 5000 } else { 700 });
+        if at.elapsed() > wait {
             self.dirty_at = None;
+            match store_saved(&self.s) {
+                Ok(()) => {
+                    self.last_saved = Some(self.s.clone());
+                    self.save_failed = false;
+                }
+                Err(e) => {
+                    if !self.save_failed {
+                        kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được tệp: {}", e)));
+                    }
+                    self.save_failed = true;
+                    ctx.request_repaint_after(wait);
+                }
+            }
         } else {
-            ctx.request_repaint_after(Duration::from_millis(750));
+            ctx.request_repaint_after(wait + Duration::from_millis(50));
         }
     }
 
@@ -1197,7 +1280,9 @@ impl State {
             self.confirm_reset = None;
         }
         if !ctx.text_edit_focused() {
-            let (sp, l, r) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::L), i.consume_key(Modifiers::NONE, Key::R)));
+            // Space presses the button Tab went to, if any.
+            let free = ctx.memory(|m| m.focused()).is_none();
+            let (sp, l, r) = ctx.input_mut(|i| (free && i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::L), i.consume_key(Modifiers::NONE, Key::R)));
             if sp {
                 self.sw.toggle(now);
             }
@@ -1216,7 +1301,7 @@ impl State {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new(fmt_sw(el)).monospace().size(size).color(if self.sw.running() || el.is_zero() { p.fg } else { p.fg2 }));
                 let cur = el.saturating_sub(self.splits.last().copied().unwrap_or(ZERO));
-                let sub = if self.splits.is_empty() { t("Chưa có vòng nào").to_string() } else { tf(format!("Vòng {} · {}", self.splits.len() + 1, fmt_sw(cur))) };
+                let sub = if self.splits.is_empty() { t("Chưa có vòng nào").to_string() } else { format!("{} {} · {}", t("Vòng"), self.splits.len() + 1, fmt_sw(cur)) }; // not `tf`: a new text 30 times a second
                 ui.label(RichText::new(sub).size(14.0).color(p.fg3));
             });
             ui.add_space(12.0);
@@ -1255,8 +1340,14 @@ impl State {
             }
             let bw = best_worst(&rows);
             let w = ui.available_width();
+            // Columns stay close together on a wide page; the last one names the fastest / slowest.
             let c0 = 44.0;
-            let c = ((w - c0) / 3.0).max(60.0);
+            let tag_w = if w >= 420.0 { 90.0 } else { 0.0 };
+            let c = ((w - c0 - tag_w) / 3.0).clamp(60.0, 220.0);
+            if let (Some((b, wo)), Some(mean)) = (bw, lap_mean(&rows)) {
+                ui.label(RichText::new(tf(format!("Trung bình {} · nhanh nhất {} (vòng {}) · chậm nhất {} (vòng {})", fmt_sw(mean), fmt_sw(rows[b - 1].lap), b, fmt_sw(rows[wo - 1].lap), wo))).size(12.5).color(p.fg2));
+                ui.add_space(4.0);
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 cell(ui, c0, RichText::new("#").size(11.5).color(p.fg3));
@@ -1291,6 +1382,9 @@ impl State {
                             None => ("—".into(), p.fg3),
                         };
                         cell(ui, c, RichText::new(d).monospace().color(col));
+                        if let (Some((col, name)), true) = (tag, tag_w > 0.0) {
+                            cell(ui, tag_w, RichText::new(name).size(11.5).color(col));
+                        }
                     });
                 }
             });
@@ -1304,7 +1398,7 @@ impl State {
         if start {
             run.start(Instant::now());
         }
-        self.timers.push(Timer { id: self.next_id, label, total: len, run, done: false, repeat: false, rounds: 0 });
+        self.timers.push(Timer { id: self.next_id, label, total: len, extra: ZERO, run, done: false, repeat: false, rounds: 0 });
         self.next_id += 1;
     }
 
@@ -1404,7 +1498,12 @@ impl State {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t("Mẫu của bạn:")).color(p.fg2));
                     for (i, x) in self.s.presets.iter().enumerate() {
-                        let r = kit::btn(ui, p, "pin", &preset_text(x)).on_hover_text(t("Bấm để chạy · chuột phải để xoá mẫu"));
+                        // A long label is cut; the tooltip has it whole.
+                        let full = preset_text(x);
+                        let shown = kit::elide(ui, &full, (ui.available_width() - 60.0).clamp(80.0, 280.0), 13.0);
+                        let tip = t("Bấm để chạy · chuột phải để xoá mẫu");
+                        let r = kit::btn(ui, p, "pin", &shown);
+                        let r = if shown == full { r.on_hover_text(tip) } else { r.on_hover_text(format!("{full}\n{tip}")) };
                         if r.clicked() {
                             run = Some(i);
                         }
@@ -1463,7 +1562,11 @@ impl State {
                     ui.horizontal(|ui| {
                         crate::icons::show(ui, if x.done { "bell" } else { "timer" }, 15.0, if x.done { p.accent } else { p.fg3 });
                         let w = (ui.available_width() - 72.0).max(60.0);
-                        ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(short_len(x.total)).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(egui::FontId::new(14.0, crate::theme::semibold())));
+                        let base = short_len(x.base());
+                        let r = ui.add(egui::TextEdit::singleline(&mut x.label).hint_text(base).frame(egui::Frame::NONE).desired_width(w).min_size(Vec2::new(0.0, 24.0)).align(egui::Align2::LEFT_CENTER).font(egui::FontId::new(14.0, crate::theme::semibold())));
+                        if !r.has_focus() && kit::elide(ui, &x.label, w - 8.0, 14.0) != x.label {
+                            r.on_hover_text(x.label.as_str());
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let confirm = asking == Some(x.id);
                             let started = !x.done && !x.run.elapsed(now).is_zero();
@@ -1474,13 +1577,11 @@ impl State {
                                     ask = Some(x.id);
                                 }
                             }
-                            if kit::icon_btn_on(ui, p, "refresh", t("Lặp lại: hết giờ thì báo rồi tự chạy lại từ đầu"), x.repeat).clicked() {
+                            if kit::icon_btn_on(ui, p, "swap", t("Lặp lại: hết giờ thì báo rồi tự chạy lại từ đầu"), x.repeat).clicked() {
                                 x.repeat = !x.repeat;
                                 // A finished timer set to repeat starts its next round.
                                 if x.repeat && x.done {
-                                    x.done = false;
-                                    x.rounds = 0;
-                                    x.run = Run::default();
+                                    x.rewind();
                                     x.run.start(Instant::now());
                                 }
                             }
@@ -1503,15 +1604,11 @@ impl State {
                             if x.done {
                                 // Both start over: the rounds of an earlier repeat are not carried on.
                                 if ui.add(kit::primary(t("Chạy lại"), p).min_size(Vec2::new(0.0, 30.0))).clicked() {
-                                    x.run = Run::default();
-                                    x.done = false;
-                                    x.rounds = 0;
+                                    x.rewind();
                                     x.run.start(Instant::now());
                                 }
                                 if kit::btn(ui, p, "check", t("Tắt")).on_hover_text(t("Đưa về lúc đầu, không chạy")).clicked() {
-                                    x.run = Run::default();
-                                    x.done = false;
-                                    x.rounds = 0;
+                                    x.rewind();
                                 }
                             } else {
                                 let (icon, tip) = if x.run.running() { ("pause", t("Tạm ngưng")) } else { ("play", if rem == x.total { t("Bắt đầu") } else { t("Tiếp tục") }) };
@@ -1520,19 +1617,14 @@ impl State {
                                 }
                                 if kit::btn(ui, p, "refresh", "").on_hover_text(t("Đặt lại")).clicked() {
                                     let was = x.run.running();
-                                    x.run = Run::default();
-                                    x.rounds = 0;
+                                    x.rewind();
                                     if was {
                                         x.run.start(Instant::now());
                                     }
                                 }
                             }
-                            if kit::btn(ui, p, "plus", &tf(format!("{} phút", 1))).on_hover_text(t("Thêm 1 phút")).clicked() {
-                                x.total = (x.total + Duration::from_secs(60)).min(Duration::from_secs(MAX_SECS as u64));
-                                if x.done {
-                                    x.done = false;
-                                    x.run.start(Instant::now());
-                                }
+                            if kit::btn(ui, p, "plus", &tf(format!("{} phút", 1))).on_hover_text(t("Thêm 1 phút cho lượt này")).clicked() {
+                                x.add_minute(Instant::now());
                             }
                         });
                         let used = group.response.rect.width();
@@ -1576,7 +1668,8 @@ impl State {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
         if !ctx.text_edit_focused() {
-            let (sp, skip) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::S)));
+            let free = ctx.memory(|m| m.focused()).is_none();
+            let (sp, skip) = ctx.input_mut(|i| (free && i.consume_key(Modifiers::NONE, Key::Space), i.consume_key(Modifiers::NONE, Key::S)));
             if sp {
                 self.pomo.run.toggle(now);
             }
@@ -1674,14 +1767,19 @@ impl State {
         card(ui, p, |ui| {
             head(ui, p, t("Cài đặt"), |_| {});
             let running = self.pomo.run.running();
+            // The phase under way cannot be made shorter than what has passed: it would end at once
+            // and count as done. A typed number counts when finished ("30" is not 3 on the way).
+            let cur = self.pomo.phase;
+            let least = least_min(self.pomo.run.elapsed(Instant::now()));
+            let low = |ph: Phase, max: u32| if ph == cur { least.min(max) } else { 1 };
             egui::Grid::new("tb-timer-pomo-set").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
-                for (label, v, max) in [(t("Tập trung (phút)"), &mut self.s.work_min, 180u32), (t("Nghỉ ngắn (phút)"), &mut self.s.short_min, 60), (t("Nghỉ dài (phút)"), &mut self.s.long_min, 120)] {
+                for (ph, label, v, max) in [(Phase::Work, t("Tập trung (phút)"), &mut self.s.work_min, 180u32), (Phase::Short, t("Nghỉ ngắn (phút)"), &mut self.s.short_min, 60), (Phase::Long, t("Nghỉ dài (phút)"), &mut self.s.long_min, 120)] {
                     ui.label(RichText::new(label).color(p.fg2));
-                    ui.add_sized([90.0, 30.0], egui::DragValue::new(v).range(1..=max).speed(0.2));
+                    ui.add_sized([90.0, 30.0], egui::DragValue::new(v).range(low(ph, max)..=max).speed(0.2).update_while_editing(false));
                     ui.end_row();
                 }
                 ui.label(RichText::new(t("Số phiên trước nghỉ dài")).color(p.fg2));
-                ui.add_sized([90.0, 30.0], egui::DragValue::new(&mut self.s.cycles).range(1..=12).speed(0.1));
+                ui.add_sized([90.0, 30.0], egui::DragValue::new(&mut self.s.cycles).range(1..=12).speed(0.1).update_while_editing(false));
                 ui.end_row();
                 ui.label(RichText::new(t("Tự chạy giờ nghỉ")).color(p.fg2));
                 // The two switches have the same labels: each in its own id scope.
@@ -1702,9 +1800,9 @@ impl State {
             ui.horizontal(|ui| {
                 if kit::btn(ui, p, "refresh", t("Về mặc định 25 / 5 / 15")).clicked() {
                     let d = Saved::default();
-                    self.s.work_min = d.work_min;
-                    self.s.short_min = d.short_min;
-                    self.s.long_min = d.long_min;
+                    self.s.work_min = d.work_min.max(low(Phase::Work, 180));
+                    self.s.short_min = d.short_min.max(low(Phase::Short, 60));
+                    self.s.long_min = d.long_min.max(low(Phase::Long, 120));
                     self.s.cycles = d.cycles;
                 }
             });
@@ -2042,13 +2140,62 @@ mod tests {
     #[test]
     fn timer_remaining_and_name() {
         let t0 = Instant::now();
-        let mut x = Timer { id: 1, label: "  ".into(), total: Duration::from_secs(90), run: Run::default(), done: false, repeat: false, rounds: 0 };
+        let mut x = Timer { id: 1, label: "  ".into(), total: Duration::from_secs(90), extra: ZERO, run: Run::default(), done: false, repeat: false, rounds: 0 };
         assert_eq!(x.name(), "1m 30s");
         x.run.start(t0);
         assert_eq!(x.remaining(t0 + Duration::from_secs(30)), Duration::from_secs(60));
         assert_eq!(x.remaining(t0 + Duration::from_secs(200)), ZERO);
         x.label = " Trà ".into();
         assert_eq!(x.name(), "Trà");
+    }
+
+    #[test]
+    fn an_added_minute_is_for_one_round() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut x = Timer { id: 1, label: String::new(), total: s(300), extra: ZERO, run: Run::default(), done: false, repeat: true, rounds: 2 };
+        x.run.start(t0);
+        x.add_minute(t0);
+        x.add_minute(t0);
+        assert_eq!((x.total, x.extra, x.base()), (s(420), s(120), s(300)));
+        assert_eq!(x.name(), "5m");
+        // The longer round ends at 420 s; the next ones are 300 s again.
+        assert_eq!(end_round(s(420), x.total, x.extra), (1, ZERO));
+        assert_eq!(end_round(s(420 + 300 + 10), x.total, x.extra), (2, s(10)));
+        // Saved with it, and restored after the longer round ended.
+        let st = snapshot(&x, t0, 1_800_000_000_000);
+        assert_eq!((st.total_ms, st.extra_ms), (420_000, 120_000));
+        let (run, done, ended) = restore_run(&st, 1_800_000_430_000, t0);
+        assert_eq!((run.elapsed(t0), done, ended), (s(10), false, 1));
+        x.rewind();
+        assert_eq!((x.total, x.extra, x.rounds, x.run.running()), (s(300), ZERO, 0, false));
+        // A finished one runs on for that minute.
+        x.run.stop_at(x.total);
+        x.done = true;
+        x.add_minute(t0);
+        assert!(!x.done && x.run.running());
+        assert_eq!(x.remaining(t0), s(60));
+        // At the limit nothing changes.
+        x.total = Duration::from_secs(MAX_SECS as u64);
+        x.extra = ZERO;
+        x.add_minute(t0);
+        assert_eq!(x.extra, ZERO);
+    }
+
+    #[test]
+    fn a_running_phase_is_not_cut_short() {
+        assert_eq!(least_min(ZERO), 1);
+        assert_eq!(least_min(Duration::from_secs(59)), 1);
+        assert_eq!(least_min(Duration::from_secs(60)), 2);
+        assert_eq!(least_min(Duration::from_secs(1799)), 30);
+    }
+
+    #[test]
+    fn a_countdown_to_a_time_ends_at_that_time() {
+        // 14:29:59.999 once the length was cut to milliseconds.
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 13).unwrap().and_hms_nano_opt(14, 10, 30, 123_999_999).unwrap();
+        assert_eq!(end_clock(now, until_clock("@14:30", now).unwrap()), "14:30");
+        assert_eq!(end_clock(now, until_clock("@0:00", now).unwrap()), "00:00 14/12");
     }
 
     #[test]
@@ -2060,6 +2207,8 @@ mod tests {
         assert_eq!(rows[1], LapRow { n: 2, lap: ms(12_000), split: ms(22_000), delta: Some(2000) });
         assert_eq!(rows[2], LapRow { n: 3, lap: ms(9_500), split: ms(31_500), delta: Some(-2500) });
         assert_eq!(best_worst(&rows), Some((3, 2)));
+        assert_eq!(lap_mean(&rows), Some(ms(10_500)));
+        assert_eq!(lap_mean(&[]), None);
         assert_eq!(best_worst(&rows[..1]), None);
         assert_eq!(best_worst(&lap_rows(&[ms(5), ms(10)])), None);
         let text = laps_text(&rows);
@@ -2285,7 +2434,7 @@ mod tests {
         let t0 = Instant::now();
         let wall = 1_800_000_000_000i64;
         let s = Duration::from_secs;
-        let mut x = Timer { id: 1, label: "Trà".into(), total: s(300), run: Run::default(), done: false, repeat: false, rounds: 0 };
+        let mut x = Timer { id: 1, label: "Trà".into(), total: s(300), extra: ZERO, run: Run::default(), done: false, repeat: false, rounds: 0 };
         // Running, 60 s in: it ends 240 s from now, on a whole second.
         x.run.start(t0);
         let st = snapshot(&x, t0 + s(60), wall + 400);
