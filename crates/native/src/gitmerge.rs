@@ -76,7 +76,7 @@ pub struct Merge {
     lines: Vec<usize>,
     /// Select the next marker line in the result editor on the next frame (F8 on that tab).
     jump: bool,
-    /// "<<<<<<<" lines of a block that never closes (kept as common text by `parse`): still
+    /// Marker lines of blocks that never close or open (kept as common text by `parse`): still
     /// unresolved, so saving stays blocked until they are fixed by hand.
     stray: usize,
     /// Long unchanged runs shown whole, by segment index (folded to their ends otherwise).
@@ -151,14 +151,39 @@ fn marker(line: &str, m: &str) -> bool {
     line.starts_with(m) && (line.len() == m.len() || line[m.len()..].starts_with([' ', '\r', '\n']))
 }
 
-/// Splits a file with git conflict markers into common text and conflicts.
+/// Splits a file with git conflict markers into common text and conflicts, each compared.
 pub fn parse(text: &str) -> Vec<Seg> {
+    let mut segs = split(text);
+    for s in &mut segs {
+        if let Seg::Conflict { ours, base, theirs, merged, changed, words, .. } = s {
+            // Where the sides part is a guess then: nothing to merge without the user.
+            if !unsure_split(theirs) {
+                *merged = auto_merge(ours, base.as_deref(), theirs);
+            }
+            *changed = side_changes(ours, base.as_deref(), theirs);
+            *words = side_words(ours, base.as_deref(), theirs);
+            mark_all(&mut changed.0, &words.0);
+            mark_all(&mut changed.1, &words.1);
+        }
+    }
+    segs
+}
+
+/// A second "=======" in the block, all of them read as theirs after the first: one may be the
+/// file's own line (a heading underline) and the other git's.
+fn unsure_split(theirs: &str) -> bool {
+    theirs.lines().any(|l| marker(l, MARKERS[2]))
+}
+
+/// The blocks of `parse`, not compared yet.
+fn split(text: &str) -> Vec<Seg> {
     let mut segs = Vec::new();
     let mut same = String::new();
     let (mut ours, mut base, mut theirs) = (String::new(), None::<String>, String::new());
     let (mut ours_name, mut stage) = (String::new(), 0u8); // 0 outside, 1 ours, 2 base, 3 theirs
     // The open block's lines as they were, to give back unchanged if it never closes.
     let mut raw = String::new();
+    let mut sep = "";
     for line in text.split_inclusive('\n') {
         if stage == 0 {
             raw.clear();
@@ -178,16 +203,21 @@ pub fn parse(text: &str) -> Vec<Seg> {
                 base = Some(String::new());
                 stage = 2;
             }
-            1 | 2 if marker(line, "=======") => stage = 3,
+            1 | 2 if marker(line, "=======") => {
+                sep = line;
+                stage = 3;
+            }
             1 => ours.push_str(line),
             2 => base.get_or_insert_with(String::new).push_str(line),
+            // Git writes the base right after ours, so the "=======" before it was a line of ours.
+            3 if base.is_none() && marker(line, "|||||||") => {
+                ours.push_str(sep);
+                ours.push_str(&std::mem::take(&mut theirs));
+                base = Some(String::new());
+                stage = 2;
+            }
             _ if marker(line, ">>>>>>>") => {
-                let merged = auto_merge(&ours, base.as_deref(), &theirs);
-                let mut changed = side_changes(&ours, base.as_deref(), &theirs);
-                let words = side_words(&ours, base.as_deref(), &theirs);
-                mark_all(&mut changed.0, &words.0);
-                mark_all(&mut changed.1, &words.1);
-                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None, merged, changed, words });
+                segs.push(Seg::Conflict { ours: std::mem::take(&mut ours), base: base.take(), theirs: std::mem::take(&mut theirs), ours_name: std::mem::take(&mut ours_name), theirs_name: line[7..].trim().to_string(), pick: Pick::None, merged: None, changed: Default::default(), words: Default::default() });
                 stage = 0;
             }
             _ => theirs.push_str(line),
@@ -204,15 +234,26 @@ pub fn parse(text: &str) -> Vec<Seg> {
 }
 
 fn ensure_nl(s: &str) -> String {
+    end_with(s, "\n")
+}
+
+/// `s` with the line end `nl` when its last line has none.
+fn end_with(s: &str, nl: &str) -> String {
     if s.is_empty() || s.ends_with('\n') {
         s.to_string()
     } else {
-        format!("{s}\n")
+        format!("{s}{nl}")
     }
 }
 
 /// The merged text; unresolved conflicts keep their markers.
 pub fn build(segs: &[Seg]) -> String {
+    build_with(segs, "\n")
+}
+
+/// `build` with `nl` as the end of the lines it adds.
+fn build_with(segs: &[Seg], nl: &str) -> String {
+    let ensure_nl = |s: &str| end_with(s, nl);
     let mut out = String::new();
     for s in segs {
         match s {
@@ -230,13 +271,46 @@ pub fn build(segs: &[Seg]) -> String {
                     out.push_str(ours);
                 }
                 Pick::None | Pick::Auto => {
-                    out.push_str(&format!("<<<<<<< {ours_name}\n{}", ensure_nl(ours)));
+                    out.push_str(&format!("<<<<<<< {ours_name}{nl}{}", ensure_nl(ours)));
                     if let Some(b) = base {
-                        out.push_str(&format!("||||||| base\n{}", ensure_nl(b)));
+                        out.push_str(&format!("||||||| base{nl}{}", ensure_nl(b)));
                     }
-                    out.push_str(&format!("=======\n{}>>>>>>> {theirs_name}\n", ensure_nl(theirs)));
+                    out.push_str(&format!("======={nl}{}>>>>>>> {theirs_name}{nl}", ensure_nl(theirs)));
                 }
             },
+        }
+    }
+    out
+}
+
+/// `text` ("\n" line ends) with each line ended as the same line in `like`; lines not in it end as
+/// most of `like` does (`crlf` when it has no line end at all).
+fn with_ends(text: &str, like: &str, crlf: bool) -> String {
+    use crate::tb_diff::engine;
+    match engine::eol_of(like) {
+        engine::Eol::Lf => return text.to_string(),
+        engine::Eol::Crlf => return text.replace('\n', "\r\n"),
+        engine::Eol::None if crlf => return text.replace('\n', "\r\n"),
+        engine::Eol::None => return text.to_string(),
+        engine::Eol::Mixed => {}
+    }
+    let from: Vec<bool> = like.split_inclusive('\n').map(|l| l.ends_with("\r\n")).collect();
+    let mut ends = vec![crlf_mostly(like); text.split_inclusive('\n').count()];
+    for r in engine::diff_texts(like, text, engine::Opts::default()).rows {
+        if let (Some(l), Some(n)) = (r.l, r.r) {
+            if let (Some(e), Some(c)) = (ends.get_mut(n as usize), from.get(l as usize)) {
+                *e = *c;
+            }
+        }
+    }
+    let mut out = String::with_capacity(text.len() + ends.len());
+    for (line, crlf) in text.split_inclusive('\n').zip(ends) {
+        match line.strip_suffix('\n') {
+            Some(l) if crlf => {
+                out.push_str(l);
+                out.push_str("\r\n");
+            }
+            _ => out.push_str(line),
         }
     }
     out
@@ -276,15 +350,38 @@ fn own_marks(segs: &[Seg]) -> [usize; 4] {
         }
     }
     let mut k = marker_kinds(&all);
-    // An opening marker in the common text is an unclosed block, not the file's own line.
-    k[0] = k[0].saturating_sub(stray_opens(segs));
+    // An opening or closing marker is what is left of a block, not the file's own line.
+    k[0] = 0;
+    k[3] = 0;
     k
 }
 
-/// Opening markers left in the common text: `parse` keeps a block that never closes as it was,
-/// and any other "<<<<<<<" outside a block would have opened one.
-fn stray_opens(segs: &[Seg]) -> usize {
-    segs.iter().map(|s| if let Seg::Same(t) = s { t.lines().filter(|l| marker(l, MARKERS[0])).count() } else { 0 }).sum()
+/// Blocks opened or closed in `text`, whichever is more.
+fn edge_marks(text: &str) -> usize {
+    let k = marker_kinds(text);
+    k[0].max(k[3])
+}
+
+/// Markers left in the common text: `parse` keeps a block that never closes as it was, and one
+/// that lost its opening line (or was nested in another) leaves its end there.
+fn stray_marks(segs: &[Seg]) -> usize {
+    segs.iter().map(|s| if let Seg::Same(t) = s { edge_marks(t) } else { 0 }).sum()
+}
+
+/// Markers inside the text the picks take: a block nested in another, still to fix by hand.
+fn nested_marks(segs: &[Seg]) -> usize {
+    segs.iter()
+        .map(|s| match s {
+            Seg::Conflict { ours, theirs, merged, pick, .. } => match pick {
+                Pick::None => 0,
+                Pick::Ours => edge_marks(ours),
+                Pick::Theirs => edge_marks(theirs),
+                Pick::Both | Pick::BothRev => edge_marks(ours) + edge_marks(theirs),
+                Pick::Auto => edge_marks(merged.as_deref().unwrap_or_default()),
+            },
+            Seg::Same(_) => 0,
+        })
+        .sum()
 }
 
 /// The git answer's output, or its error text when it failed.
@@ -677,7 +774,7 @@ impl Merge {
         let result = build(&segs);
         let base_marks = own_marks(&segs);
         let lines = conflict_lines(&segs);
-        let stray = stray_opens(&segs);
+        let stray = stray_marks(&segs);
         Self { path: path.to_string(), repo: String::new(), segs, result, manual: false, result_tab: false, crlf, cur: 0, scroll: false, ask: None, full: std::path::PathBuf::new(), disk: raw.to_string(), bom, base_marks, undo: Vec::new(), redo: Vec::new(), lines, jump: false, stray, unfolded: Default::default(), whole: None, heights: Vec::new(), heights_w: 0.0 }
     }
 
@@ -822,7 +919,7 @@ impl Merge {
         if self.manual {
             markers_beyond(&self.result, &self.base_marks)
         } else {
-            self.picks().iter().filter(|p| **p == Pick::None).count() + self.stray
+            self.picks().iter().filter(|p| **p == Pick::None).count() + self.stray + nested_marks(&self.segs)
         }
     }
 
@@ -913,9 +1010,27 @@ impl Merge {
         self.manual = false;
     }
 
+    /// The result of the picks with every line ended as in the file opened, which may mix line
+    /// ends (ours CRLF, theirs LF).
+    fn exact(&self) -> String {
+        let mut raw = split(self.disk.strip_prefix('\u{feff}').unwrap_or(&self.disk));
+        // The same blocks as `segs`: line ends do not change what is a marker.
+        for (r, s) in raw.iter_mut().zip(&self.segs) {
+            if let (Seg::Conflict { ours, base, theirs, merged, pick, .. }, Seg::Conflict { merged: want, pick: now, .. }) = (r, s) {
+                *pick = *now;
+                if let (Pick::Auto, Some(want)) = (*now, want) {
+                    let same = auto_merge(ours, base.as_deref(), theirs).filter(|t| t.replace("\r\n", "\n") == *want);
+                    *merged = Some(same.unwrap_or_else(|| with_ends(want, ours, self.crlf)));
+                }
+            }
+        }
+        build_with(&raw, if self.crlf { "\r\n" } else { "\n" })
+    }
+
     fn final_text(&self) -> String {
+        let exact = self.exact();
         // A hand edit may have pasted CRLF text: normalise first so no line gets "\r\r\n".
-        let text = if self.crlf { self.result.replace("\r\n", "\n").replace('\n', "\r\n") } else { self.result.clone() };
+        let text = if self.manual { with_ends(&self.result.replace("\r\n", "\n"), &exact, self.crlf) } else { exact };
         if self.bom {
             format!("\u{feff}{text}")
         } else {
@@ -1500,6 +1615,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
     let mut out = None;
     if let Some(a) = m.ask {
         match ask_ui(ui.ctx(), p, m, a) {
+            // The save (or the deletion) would be refused half way: the question stays.
+            Some(Answer::Go) if busy && matches!(a, Ask::Disk | Ask::Drop(_)) => kit::toast(ui.ctx(), kit::Kind::Info, crate::i18n::t("Đang chạy…")),
             Some(Answer::Go) => {
                 m.ask = None;
                 // Confirmed: no second question.
@@ -1751,8 +1868,8 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
             ui,
             p,
             "merge",
-            RichText::new(crate::i18n::t("Có khối xung đột không đóng")).family(crate::theme::semibold()).size(15.0),
-            crate::i18n::t("File có dòng <<<<<<< nhưng thiếu ======= hoặc >>>>>>> nên không tách được hai bên. Sửa tay ở tab Kết quả (F8 tìm dấu xung đột), rồi lưu."),
+            RichText::new(crate::i18n::t("Có dấu xung đột không đủ cặp")).family(crate::theme::semibold()).size(15.0),
+            crate::i18n::t("File có dòng <<<<<<< hoặc >>>>>>> không đủ cặp nên không tách được hai bên. Sửa tay ở tab Kết quả (F8 tìm dấu xung đột), rồi lưu."),
             |ui| fix = kit::btn(ui, p, "", crate::i18n::t("Mở tab Kết quả")).clicked(),
         );
         if fix {
@@ -1858,6 +1975,10 @@ pub fn ui(ui: &mut egui::Ui, p: &Palette, m: &mut Merge, busy: bool) -> Option<O
                                     }
                                 }
                             });
+                        }
+                        if unsure_split(theirs) {
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Khối này có nhiều dòng =======: chỗ tách hai bên có thể sai. Xem kỹ hai bên, hoặc sửa tay ở tab Kết quả.")).size(12.5).color(ink(p, AMBER))).wrap());
                         }
                         ui.add_space(6.0);
                         let on = |a: Pick| *pick == a || *pick == Pick::Both || *pick == Pick::BothRev;
@@ -2490,6 +2611,64 @@ mod tests {
         assert!(blank_note("\n  \t\n").is_some());
         assert_ne!(blank_note(""), blank_note("\n"));
         assert_eq!(blank_note("\n    x\n"), None);
+    }
+
+    #[test]
+    fn mixed_line_ends_are_kept_line_by_line() {
+        // Common text of both kinds; ours CRLF, theirs LF.
+        let t = "a\r\nb\n<<<<<<< HEAD\r\nx\r\n=======\r\nx\ny\n>>>>>>> t\r\nc\r\nd\n";
+        let mut m = Merge::from_text("f.txt", t);
+        m.set_all(Pick::Theirs);
+        assert_eq!(m.result, "a\nb\nx\ny\nc\nd\n");
+        assert_eq!(m.final_text(), "a\r\nb\nx\ny\nc\r\nd\n");
+        m.set_all(Pick::Ours);
+        assert_eq!(m.final_text(), "a\r\nb\nx\r\nc\r\nd\n");
+        // A hand edit: untouched lines keep their ends, the new one ends as most do.
+        m.result = "a\nb\nx\nnew\nc\nd\n".into();
+        m.manual = true;
+        assert_eq!(m.final_text(), "a\r\nb\nx\r\nnew\r\nc\r\nd\n");
+        // The whole file in conflict over its line ends: theirs is LF throughout.
+        let mut m = Merge::from_text("f.txt", "<<<<<<< HEAD\na\r\nb\r\nc\r\nd\r\n=======\na\nb\n>>>>>>> t\n");
+        m.set_all(Pick::Theirs);
+        assert_eq!(m.final_text(), "a\nb\n");
+        // The automatic merge of the same text keeps our line ends.
+        let mut m = Merge::from_text("f.txt", "<<<<<<< HEAD\na\r\n=======\na\n>>>>>>> t\n");
+        m.set_one(0, Pick::Auto);
+        assert_eq!(m.final_text(), "a\r\n");
+    }
+
+    #[test]
+    fn pasted_crlf_does_not_mix_into_an_lf_file() {
+        let mut m = Merge::from_text("f.txt", "a\nb\n");
+        m.result = "a\r\nb\n".into();
+        m.manual = true;
+        assert_eq!(m.final_text(), "a\nb\n");
+    }
+
+    #[test]
+    fn markers_of_a_nested_or_opened_block_are_not_saved() {
+        // An unclosed block swallowed by the next one: its marker is inside ours.
+        let mut m = Merge::from_text("f.txt", "<<<<<<< a\no\n<<<<<<< b\nx\n=======\nt\n>>>>>>> b\n");
+        m.set_one(0, Pick::Ours);
+        assert_eq!(m.remaining(), 1);
+        m.set_all(Pick::Theirs);
+        assert_eq!(m.remaining(), 0);
+        // Nested blocks: the outer one's end is left in the common text.
+        let mut m = Merge::from_text("f.txt", "<<<<<<< a\n<<<<<<< b\nx\n=======\ny\n>>>>>>> b\n=======\nz\n>>>>>>> a\n");
+        m.set_all(Pick::Theirs);
+        assert_eq!(m.remaining(), 1);
+        // The opening line removed by hand before the file was opened here.
+        assert_eq!(Merge::from_text("f.txt", "o\n=======\nt\n>>>>>>> b\n").remaining(), 1);
+    }
+
+    #[test]
+    fn a_heading_underline_in_a_block_is_not_taken_for_the_middle() {
+        // With a base section the real middle is known.
+        let s = parse("<<<<<<< a\nTitle\n=======\no\n||||||| b\nb\n=======\nt\n>>>>>>> c\n");
+        assert!(matches!(&s[0], Seg::Conflict { ours, base: Some(b), theirs, .. } if ours == "Title\n=======\no\n" && b == "b\n" && theirs == "t\n"));
+        // Without one it is a guess: no automatic merge.
+        let s = parse("<<<<<<< a\nx\n=======\nx\n=======\n>>>>>>> c\n");
+        assert!(matches!(&s[0], Seg::Conflict { theirs, merged: None, .. } if unsure_split(theirs)));
     }
 
     #[test]
