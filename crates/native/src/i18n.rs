@@ -9300,6 +9300,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Chọn một kiểu auth để dùng chung cho mọi request bên trong.", "Choose an auth type to share with every request inside."),
             ("Ghi chú cho request này (đi theo khi xuất ra Postman)", "Notes about this request (they go along in a Postman export)"),
             ("chưa nhập được lệnh lấy một phần dữ liệu từ tệp hoặc stdin; chỉ nhận một tệp làm cả body (--data-binary @tệp, -T tệp) hoặc tệp trong form (-F tên=@tệp)", "a command that takes part of its data from a file or stdin can't be imported yet; only one file as the whole body (--data-binary @file, -T file) or files in a form (-F name=@file)"),
+            ("Phím tắt\nBấm giờ: Space bắt đầu / tạm dừng · L ghi vòng · R đặt lại (khi đã dừng)\nĐếm ngược: Enter trong ô thời lượng để thêm và chạy · Space tạm dừng / tiếp tục tất cả\nPomodoro: Space bắt đầu / tạm dừng · S bỏ qua phần hiện tại", "Shortcuts\nStopwatch: Space start / pause · L lap · R reset (when paused)\nCountdown: Enter in the length box to add and start · Space pause / resume all\nPomodoro: Space start / pause · S skip the current phase"),
+            ("Dán cả một cột cũng được: mỗi thời điểm thành một dòng kết quả.", "You can paste a whole column: every time gets its own result row."),
+            ("Dùng dấu chấm cho số lẻ, vd. 1.5", "Use a dot for decimals, e.g. 1.5"),
+            ("Dấu chấm không dùng để nhóm hàng nghìn, viết 1,250,000 hoặc 1250000", "Dots do not group thousands here, write 1,250,000 or 1250000"),
+            ("Sửa thành {}", "Change to {}"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())
