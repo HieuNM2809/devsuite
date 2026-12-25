@@ -14,7 +14,9 @@
 //! * Backup: the app's settings are copied into the user's OneDrive folder
 //!   (`OneDrive\DevSuite Backup\<computer>\<date>`), where OneDrive syncs them to other PCs; the
 //!   20 newest of each computer are kept. Secrets never go along: DB connections lose their
-//!   passwords, Linux hosts their DPAPI-encrypted secrets (bound to this PC, useless elsewhere).
+//!   passwords, Linux hosts their DPAPI-encrypted secrets (bound to this PC, useless elsewhere),
+//!   and the commands run on servers, recorded by themselves, stay out. A restore leaves this PC's
+//!   lock settings alone.
 //!   A backup counts only once its manifest is written, last and atomically. A restore is checked
 //!   before anything is touched and compared with this PC part by part (each part can be left
 //!   out, a damaged one always is), applied on the next start, keeps the current files in
@@ -691,6 +693,13 @@ const MANIFEST: &str = "devsuite-backup.json";
 /// tokens and passwords, so a backup leaves those values out (`scrub_terminal`) and a restore
 /// takes them from this PC's file again (`unscrub_terminal`).
 const TERMINAL: &str = "native-terminal.json";
+/// Fields that belong to one PC: a backup leaves them out where they can hold a secret (`fill`),
+/// and a restore keeps this PC's own (`keep_own`). The lock settings, since a PC without Windows
+/// Hello could never be unlocked again with another's "lock on start"; and the history of commands
+/// run on servers, recorded by itself, passwords typed in a command included.
+const OWN_LOCK: [&str; 2] = ["lock_on_start", "lock_idle"];
+const LINUX_CMDS: &str = "native-linux-snippets.json";
+const OWN_CMDS: [&str; 1] = ["history"];
 /// What a left-out variable's line becomes in a backup: `# NAME=<not backed up>`. A comment, so
 /// a profile restored on another PC still starts (without that variable) and its editor shows
 /// which variable to type again. Not translated: a restore must recognise it.
@@ -752,17 +761,25 @@ fn secret_key(k: &str) -> bool {
     k == "pwd" || ["password", "passwd", "passphrase", "secret", "token", "apikey", "privatekey", "credential"].iter().any(|w| k.contains(w))
 }
 
-/// "scheme://user:pass@host/…?password=…" without its password parts; None when nothing changes.
+/// "scheme://user:pass@host/…?password=…" without its password parts, for each URL in the text;
+/// None when nothing changes.
 fn redact_url(s: &str) -> Option<String> {
     let i = s.find("://")?;
-    let rest = &s[i + 3..];
+    let all = &s[i + 3..];
+    let next = next_url(all);
+    // This URL, without the separator before the next one.
+    let rest = all[..next.unwrap_or(all.len())].trim_end_matches(|c: char| next.is_some() && url_sep(c));
     let mut end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let scheme = &s[scheme_start(&s[..i])..i];
+    let web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    // Outside the web an '@' is hardly ever part of a path, so the last one before the query ends
+    // the password, whatever is in it: "root:2024/abc@h" is no port, "u:p@x/y@h" has one password.
+    let last = if web || rest.starts_with('[') { None } else { rest[..query_start(rest)].rfind('@').filter(|at| *at > end) };
     // A password with a raw '/', '?' or '#' in it ("u:p/w@h"): "u:p" is no host (no port after
     // the ':'), so the authority runs on to the '@' after it. Else the password went out whole.
-    if !rest[..end].contains('@') && userinfo_like(&rest[..end]) {
-        if let Some(at) = rest[end..].find('@').map(|a| a + end) {
-            end = rest[at..].find(['/', '?', '#']).map_or(rest.len(), |e| e + at);
-        }
+    let raw = || if !rest[..end].contains('@') && userinfo_like(&rest[..end]) { rest[end..].find('@').map(|a| a + end) } else { None };
+    if let Some(at) = last.or_else(raw) {
+        end = rest[at..].find(['/', '?', '#']).map_or(rest.len(), |e| e + at);
     }
     let auth = &rest[..end];
     let mut out = String::with_capacity(s.len());
@@ -792,7 +809,37 @@ fn redact_url(s: &str) -> Option<String> {
         }
         None => out.push_str(tail),
     }
+    if let Some(n) = next {
+        out.push_str(&all[rest.len()..n]);
+        out.push_str(&redact_url(&all[n..]).unwrap_or_else(|| all[n..].to_string()));
+    }
     (out != s).then_some(out)
+}
+
+/// Where the scheme name that ends `s` starts ("a, https" → 3).
+fn scheme_start(s: &str) -> usize {
+    s.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')).len()
+}
+
+/// What stands between two URLs of a list.
+fn url_sep(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | ';' | '|' | '"' | '\'')
+}
+
+/// Where the next URL of a list starts in `rest` (a URL after its "://"). Not inside what still
+/// looks like a password without its '@': a password may hold anything, "://" included.
+fn next_url(rest: &str) -> Option<usize> {
+    rest.match_indices("://").map(|(j, _)| scheme_start(&rest[..j])).find(|&n| {
+        let before = rest[..n].trim_end_matches(url_sep);
+        let auth = &before[..before.find(['/', '?', '#']).unwrap_or(before.len())];
+        before.len() < n && (auth.contains('@') || !userinfo_like(auth))
+    })
+}
+
+/// Where the query of a URL starts: at its first "?name=" (a '?' alone may be in a password).
+fn query_start(rest: &str) -> usize {
+    let named = |q: usize| rest[q + 1..].split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')));
+    rest.match_indices('?').map(|(q, _)| q).find(|q| named(*q)).unwrap_or(rest.len())
 }
 
 /// "user:pass" rather than "host:port" or an IPv6 "[::1]": something not all digits after a ':'.
@@ -987,6 +1034,17 @@ fn unscrub_terminal(theirs: &mut Value, ours: Option<&Value>) -> bool {
         }
     }
     marked
+}
+
+/// Puts this PC's own `keys` (from `ours`) into a backup's file; those it does not have go.
+fn keep_own(theirs: &mut Value, ours: Option<&Value>, keys: &[&str]) {
+    let Some(o) = theirs.as_object_mut() else { return };
+    for k in keys {
+        match ours.and_then(|v| v.get(*k)) {
+            Some(v) => o.insert(k.to_string(), v.clone()),
+            None => o.remove(*k),
+        };
+    }
 }
 
 /// What a file of a backup is called on screen.
@@ -1215,6 +1273,10 @@ fn fill(dir: &Path, data: &Path, strata: &Path, machine: &str, at: &str) -> Resu
             }
             Ok(mut v) if name == TERMINAL => {
                 scrub_terminal(&mut v);
+                put(&mut files, name, &pretty(&v))?;
+            }
+            Ok(mut v) if name == LINUX_CMDS => {
+                keep_own(&mut v, None, &OWN_CMDS);
                 put(&mut files, name, &pretty(&v))?;
             }
             Ok(_) => put(&mut files, name, &raw)?,
@@ -1652,6 +1714,15 @@ fn file_item(src: &Path, data: &Path, f: &str) -> Result<Option<Write>, String> 
     if f == TERMINAL && unscrub_terminal(&mut v, ours.as_ref()) {
         raw = pretty(&v);
     }
+    let own: &[&str] = match f {
+        "native.json" => &OWN_LOCK,
+        LINUX_CMDS => &OWN_CMDS,
+        _ => &[],
+    };
+    if !own.is_empty() {
+        keep_own(&mut v, ours.as_ref(), own);
+        raw = pretty(&v);
+    }
     if ours.as_ref() == Some(&v) {
         return Ok(None);
     }
@@ -1861,9 +1932,11 @@ fn apply(plan: &Plan, keep_root: &Path, from: &str, undo: bool) -> Result<Option
             clean(&tmps[i..]);
             let e = why(&e);
             return Err(if put_back(&plan.writes[..i], &keep, &had) {
-                // No record: there is nothing to undo. The copies stay all the same.
+                // Nothing is left to undo, and as the newest folder it would hide the restore before
+                // it, which still can be. The record first, should the folder not go whole.
                 let _ = std::fs::remove_file(keep.join(RECORD));
-                tf(format!("Khôi phục dừng giữa chừng ({e}). Cài đặt cũ đã được đặt lại từ {}.", keep.display()))
+                let _ = std::fs::remove_dir_all(&keep);
+                tf(format!("Khôi phục dừng giữa chừng ({e}). Cài đặt cũ đã được đặt lại."))
             } else {
                 tf(format!("Khôi phục dừng giữa chừng ({e}) và có file chưa đặt lại được. Bản cũ còn ở {}.", keep.display()))
             });
@@ -2670,6 +2743,92 @@ mod tests {
         // A connection string holding a URL still loses its password.
         assert_eq!(redact_pairs("Server=h;Url=http://x/y;Password=p").as_deref(), Some("Server=h;Url=http://x/y"));
         assert_eq!(redact_pairs("http://h/?a=1;password=2"), None);
+    }
+
+    #[test]
+    fn odd_urls_lose_their_whole_password() {
+        // Digits before a raw '/' are no port when an '@' follows; an '@' in the password.
+        assert_eq!(redact_url("mysql://root:2024/abc@h:3306/db").as_deref(), Some("mysql://root@h:3306/db"));
+        assert_eq!(redact_url("mysql://u:p@x/y@h/db").as_deref(), Some("mysql://u@h/db"));
+        assert_eq!(redact_url("mysql://u:p?a=b@h/db").as_deref(), Some("mysql://u@h/db"));
+        // An '@' in the query is not the authority's.
+        assert_eq!(redact_url("postgres://db:5432/x?user=me@corp"), None);
+        assert_eq!(redact_url("postgres://u:p@db/x?user=me@corp").as_deref(), Some("postgres://u@db/x?user=me@corp"));
+        assert_eq!(redact_url("s3://bucket/a@b"), None);
+        // Every URL of a list.
+        assert_eq!(redact_url("https://u:p@h1:9200,https://u:S3@h2:9200").as_deref(), Some("https://u@h1:9200,https://u@h2:9200"));
+        assert_eq!(redact_url("https://h1:9200, https://u:S3@h2:9200").as_deref(), Some("https://h1:9200, https://u@h2:9200"));
+        assert_eq!(redact_url("https://h1/?token=x https://h2/").as_deref(), Some("https://h1/ https://h2/"));
+        assert_eq!(redact_url("https://h1:9200,https://h2:9200/a@b"), None);
+        // "://" in a password starts no other URL.
+        assert_eq!(redact_url("mysql://u:p://x@h/db").as_deref(), Some("mysql://u@h/db"));
+        assert_eq!(redact_url("mysql://u:p,x://y@h/db").as_deref(), Some("mysql://u@h/db"));
+    }
+
+    #[test]
+    fn a_restore_keeps_the_lock_settings_of_this_pc() {
+        let base = base("lock");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata.json"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("native.json"), r#"{"preset":"dark","lock_on_start":true,"lock_idle":5}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        let restored = |name: &str, own: Option<&str>| {
+            let other = base.join(name);
+            std::fs::create_dir_all(&other).unwrap();
+            if let Some(own) = own {
+                std::fs::write(other.join("native.json"), own).unwrap();
+            }
+            restore(&dir, &other, &other.join("strata.json")).unwrap();
+            json_of(&other.join("native.json"))
+        };
+        assert_eq!(restored("off", Some(r#"{"preset":"white","lock_on_start":false,"lock_idle":0}"#)), json!({ "preset": "dark", "lock_on_start": false, "lock_idle": 0 }));
+        assert_eq!(restored("none", None), json!({ "preset": "dark" }));
+        assert_eq!(restored("broken", Some("{")), json!({ "preset": "dark" }));
+        // Nothing but the lock differs: nothing to restore.
+        std::fs::write(data.join("native.json"), r#"{"preset":"dark","lock_on_start":false}"#).unwrap();
+        assert!(check(&dir, &data, &strata).1.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commands_run_on_servers_stay_on_this_pc() {
+        let base = base("cmds");
+        let (data, root, strata) = (base.join("data"), base.join("od"), base.join("strata.json"));
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join(LINUX_CMDS);
+        std::fs::write(&file, r#"{"snippets":[{"name":"n","cmd":"uptime"}],"history":{"h1":["mysql -pS3cret"]}}"#).unwrap();
+        let dir = make_in(&root, &data, &strata, "PC1", "2026-12-12_093000", "2026-12-12 09:30", None).unwrap();
+        let backed = std::fs::read_to_string(dir.join(LINUX_CMDS)).unwrap();
+        assert!(!backed.contains("S3cret") && !backed.contains("history") && backed.contains("uptime"), "{backed}");
+        // The history left out is no difference, and a restore does not wipe it.
+        assert!(check(&dir, &data, &strata).1.is_empty());
+        std::fs::write(&file, r#"{"snippets":[],"history":{"h1":["df"]}}"#).unwrap();
+        restore(&dir, &data, &strata).unwrap();
+        assert_eq!(json_of(&file), json!({ "snippets": [{ "name": "n", "cmd": "uptime" }], "history": { "h1": ["df"] } }));
+        // An older backup still holds one: it is not taken over.
+        std::fs::write(dir.join(LINUX_CMDS), r#"{"snippets":[],"history":{"h1":["old"]}}"#).unwrap();
+        restore(&dir, &data, &strata).unwrap();
+        assert_eq!(json_of(&file), json!({ "snippets": [], "history": { "h1": ["df"] } }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_failed_restore_leaves_the_one_before_it_undoable() {
+        let base = base("failed-second");
+        let (data, keep) = (base.join("data"), base.join("data").join("before-restore"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("native.json"), "1").unwrap();
+        let w = |name: &str, to: &str, bytes: &str| Write { to: data.join(to), bytes: Some(bytes.into()), name: name.into(), added: vec![], removed: vec![], note: String::new() };
+        let first = apply(&Plan { writes: vec![w("native.json", "native.json", "2")] }, &keep, "A", false).unwrap().unwrap();
+        // The second file cannot be put in: a folder with something in it has its name.
+        std::fs::create_dir_all(data.join("taken").join("x")).unwrap();
+        let e = apply(&Plan { writes: vec![w("native.json", "native.json", "3"), w("native-git.json", "taken", "3")] }, &keep, "B", false).unwrap_err();
+        assert!(!e.contains("before-restore"), "{e}");
+        assert_eq!(std::fs::read_to_string(data.join("native.json")).unwrap(), "2");
+        let last = last_restore(&data, chrono::Local::now().naive_local()).unwrap().0;
+        assert_eq!((last.dir, last.machine.as_str()), (first, "A"));
+        assert_eq!(std::fs::read_dir(&keep).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

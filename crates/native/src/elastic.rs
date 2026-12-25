@@ -8107,7 +8107,7 @@ impl EsView {
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let b = ui.add_enabled(alias_err.is_none(), kit::primary(crate::i18n::t("Thêm"), p).min_size(egui::vec2(0.0, 30.0)));
+                        let b = ui.add_enabled(alias_err.is_none(), kit::primary(crate::i18n::t("Thêm alias"), p).min_size(egui::vec2(0.0, 30.0)));
                         if b.on_disabled_hover_text(alias_err.unwrap_or("")).clicked() || (enter && alias_err.is_none()) {
                             let body = json!({ "actions": [ { "add": { "index": index, "alias": alias.trim() } } ] });
                             run = Some((format!("Alias {}", alias.trim()), "POST".into(), "/_aliases".into(), Some(body.to_string())));
