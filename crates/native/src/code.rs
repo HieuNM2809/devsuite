@@ -429,6 +429,9 @@ struct Doc {
     draft: Option<(String, u64)>,
     /// The version on disk (mtime) the "not saved" note of auto save was shown for.
     conflict_told: u64,
+    /// The version on disk (mtime) the user chose to write over. `mtime` stays the version read, so
+    /// a save that fails, or a file changed once more, asks again about anything newer.
+    agreed: u64,
 }
 
 impl Doc {
@@ -466,6 +469,7 @@ impl Doc {
             popped: false,
             draft: None,
             conflict_told: 0,
+            agreed: 0,
         }
     }
     fn is_text(&self) -> bool {
@@ -474,7 +478,7 @@ impl Doc {
     /// The version of the file on disk when it is not the one this tab read or wrote last:
     /// saving over it would throw away someone else's changes. An mtime of 0 is unknown.
     fn changed_on_disk(&self) -> Option<u64> {
-        self.path.as_deref().and_then(mtime_ms).filter(|m| self.mtime != 0 && *m != self.mtime)
+        self.path.as_deref().and_then(mtime_ms).filter(|m| self.mtime != 0 && *m != self.mtime && *m != self.agreed)
     }
     /// Takes the line ends of a file just read; returns its text for the editor.
     fn take_eols(&mut self, content: &str) -> String {
@@ -493,6 +497,7 @@ impl Doc {
         self.dirty = self.text != self.saved;
         self.preview = false;
         self.mtime = mtime.unwrap_or(self.mtime);
+        self.agreed = 0;
         // Emptied meanwhile: the line ends were changed for the whole file.
         if !self.eols.is_empty() {
             self.eols = eols;
@@ -557,6 +562,8 @@ struct ScmItem {
     y: char,
     rel: String,
     full: PathBuf,
+    /// The old name of a renamed (or copied) file.
+    orig: Option<String>,
 }
 
 /// Both sides of a merge changed the file, and it is not resolved.
@@ -568,6 +575,19 @@ impl ScmItem {
     /// Something of the file is in the index, ready for the next commit.
     fn staged(&self) -> bool {
         !matches!(self.x, ' ' | '?' | '!') && !is_conflict(self.x, self.y)
+    }
+    /// Staged as it is on disk: nothing of it is left to stage.
+    fn all_staged(&self) -> bool {
+        self.staged() && self.y == ' '
+    }
+    /// git's arguments that stage the whole file, or take all of it out of the index. The file on
+    /// disk is not touched. A rename has two names, and both go together.
+    fn stage_args(&self, stage: bool) -> Vec<&str> {
+        // `reset` with a path also works before the first commit and in the middle of a merge.
+        let mut a = if stage { vec!["--literal-pathspecs", "add", "-A", "--"] } else { vec!["--literal-pathspecs", "reset", "-q", "--"] };
+        a.push(&self.rel);
+        a.extend(self.orig.as_deref().filter(|_| (if stage { self.y } else { self.x }) == 'R'));
+        a
     }
     /// The one letter shown for the two git gives (index, work tree).
     fn letter(&self) -> char {
@@ -598,6 +618,8 @@ enum Job {
     Delete { path: PathBuf },
     /// Discarded one file's changes (git checkout, or the Recycle Bin for a new file).
     Discard { path: PathBuf, removed: bool },
+    /// Staged or unstaged one file.
+    Stage,
     Branch,
     Files { root: PathBuf },
     Init,
@@ -650,6 +672,10 @@ struct Find {
     asked: Option<(u64, Option<(usize, usize)>, u64, u64)>,
     /// "Replace" was used: go to the next match once the matches are listed again.
     advance: bool,
+    /// F3 (1) or Shift+F3 (-1) was pressed: done once the matches are listed.
+    step: i32,
+    /// One of the bar's boxes has the keyboard.
+    typing: bool,
     matches: Vec<(usize, usize)>,
     error: Option<String>,
     /// Replace keeps the case of what it replaces (foo → bar, Foo → Bar, FOO → BAR).
@@ -902,6 +928,21 @@ enum Cmd {
     NavForward,
     /// Reads the file again, dropping the unsaved edits.
     Revert,
+    /// F3 / Shift+F3: the next / previous match, from the caret on.
+    FindNext,
+    FindPrev,
+    /// F12: where the name at the caret is defined in this file, else a search of the folder.
+    GotoSymbol,
+    /// The file's path with the caret's line, `src/a.rs:12`.
+    CopyPos,
+}
+
+/// What was picked in the editor's right-click menu.
+enum EdMenu {
+    /// Cut, copy or paste, done by the editor itself as for the keys.
+    Clip(egui::ViewportCommand),
+    SelectAll,
+    Run(Cmd),
 }
 
 const COMMANDS: &[(&str, &str, Cmd)] = &[
@@ -945,6 +986,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Đi tới dòng…", "Ctrl+G", Cmd::GotoLine),
     ("Editor: Tìm", "Ctrl+F", Cmd::Find),
     ("Editor: Thay thế", "Ctrl+H", Cmd::Replace),
+    ("Editor: Kết quả tìm tiếp theo", "F3", Cmd::FindNext),
+    ("Editor: Kết quả tìm trước đó", "Shift+F3", Cmd::FindPrev),
     ("Editor: Bật/tắt comment dòng", "Ctrl+/", Cmd::Comment),
     ("Editor: Chuyển dòng lên", "Alt+↑", Cmd::MoveLineUp),
     ("Editor: Chuyển dòng xuống", "Alt+↓", Cmd::MoveLineDown),
@@ -966,6 +1009,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Editor: Đặt con trỏ ở mọi chỗ giống vùng chọn", "Ctrl+Shift+L", Cmd::SelectAllOccurrences),
     ("Editor: Thêm chỗ giống vùng chọn tiếp theo", "Ctrl+D", Cmd::AddNextOccurrence),
     ("Editor: Đi tới symbol…", "Ctrl+Shift+O", Cmd::Outline),
+    ("Editor: Đi tới symbol tại con trỏ", "F12", Cmd::GotoSymbol),
     ("Editor: Đi tới dấu ngoặc khớp", "Ctrl+Shift+\\", Cmd::GotoBracket),
     ("Editor: Đổi ngôn ngữ…", "", Cmd::Lang),
     ("Editor: Đổi CRLF/LF", "", Cmd::Eol),
@@ -981,6 +1025,7 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Explorer: Hiện file hiện tại", "", Cmd::Reveal),
     ("File: Sao chép đường dẫn của file hiện tại", "Shift+Alt+C", Cmd::CopyPath),
     ("File: Sao chép đường dẫn tương đối của file hiện tại", "", Cmd::CopyRelPath),
+    ("File: Sao chép đường dẫn kèm số dòng", "", Cmd::CopyPos),
     ("View: Mở preview", "Ctrl+Shift+V", Cmd::Preview),
     ("View: Mở preview bên cạnh", "", Cmd::PreviewSide),
 ];
@@ -1028,8 +1073,11 @@ pub struct Code {
     csv: HashMap<u64, CsvView>,
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO=multi=<word>: cursors on the first matches.
     demo_multi: Option<String>,
-    /// Test switch DEVSUITE_NATIVE_CODE_DEMO: commands to run once the first file is loaded.
-    demo_late: Vec<Cmd>,
+    /// Commands for the next frame, once a text tab is active: from the editor's right-click menu,
+    /// and from the test switch DEVSUITE_NATIVE_CODE_DEMO.
+    late: Vec<Cmd>,
+    /// Test switch DEVSUITE_NATIVE_CODE_DEMO=menu: the editor's right-click menu stays open.
+    demo_menu: bool,
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO=diff: opens the first changed file's diff.
     demo_diff: bool,
     auto_save: AutoSave,
@@ -1649,12 +1697,10 @@ fn parse_status(out: &str, top: &Path) -> Vec<ScmItem> {
     while let Some(s) = parts.next() {
         let mut ch = s.chars();
         let (x, y) = (ch.next().unwrap_or(' '), ch.next().unwrap_or(' '));
-        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            parts.next();
-        }
+        let orig = if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') { parts.next().map(str::to_string) } else { None };
         // Not an entry: skipped, never cut inside a character.
         let Some(rel) = s.get(3..).filter(|r| !r.is_empty() && s.as_bytes()[2] == b' ') else { continue };
-        items.push(ScmItem { x, y, full: top.join(rel.replace('/', "\\")), rel: rel.to_string() });
+        items.push(ScmItem { x, y, full: top.join(rel.replace('/', "\\")), rel: rel.to_string(), orig });
     }
     items
 }
@@ -2316,6 +2362,7 @@ impl Code {
         let ed = ed_key(id, POP_G);
         let has_focus = ctx.memory(|m| m.has_focus(ed));
         let (mut save_all, mut save, mut find, mut replace, mut close, mut comment, mut wrap, mut font) = (false, false, false, false, false, false, false, 0.0f32);
+        let mut again = None;
         ctx.input_mut(|i| {
             let ctrl = Modifiers::COMMAND;
             save_all = i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::S);
@@ -2325,6 +2372,11 @@ impl Code {
             close = i.consume_key(ctrl, Key::W);
             comment = has_focus && i.consume_key(ctrl, Key::Slash);
             wrap = i.consume_key(Modifiers::ALT, Key::Z);
+            if take_key(i, Modifiers::SHIFT, Key::F3) {
+                again = Some(false);
+            } else if take_key(i, Modifiers::NONE, Key::F3) {
+                again = Some(true);
+            }
             if i.consume_key(ctrl, Key::Equals) || i.consume_key(ctrl, Key::Plus) {
                 font = 1.0;
             } else if i.consume_key(ctrl, Key::Minus) {
@@ -2339,6 +2391,9 @@ impl Code {
         }
         if find || replace {
             pop.find = Self::open_find(pop.find.take(), self.docs.iter().find(|d| d.id == id), replace);
+        }
+        if let Some(next) = again {
+            pop.find = Self::find_again(pop.find.take(), self.docs.iter().find(|d| d.id == id), next);
         }
         if comment {
             if let (Some(d), Some(sel)) = (self.doc_mut(id), cursor_of(ctx, ed)) {
@@ -2448,7 +2503,8 @@ impl Code {
             drag_tab: None,
             csv: HashMap::new(),
             demo_multi: None,
-            demo_late: vec![],
+            late: vec![],
+            demo_menu: false,
             demo_diff: false,
             auto_save: s.auto_save,
             trim_ws: s.trim_ws,
@@ -2508,7 +2564,7 @@ impl Code {
                 c.open_file(ctx, &p, false, None);
             }
             // DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term,outline,
-            // wrap,minimap,changes,split,zen,side,diff,preview,preview-side,open=<file>,filter=<file filter>,replace=<text>,
+            // wrap,minimap,changes,split,zen,side,diff,menu,goto=<text for Ctrl+P>,preview,preview-side,open=<file>,filter=<file filter>,replace=<text>,
             // rename,delete,create,close — screenshots only.
             for part in std::env::var("DEVSUITE_NATIVE_CODE_DEMO").unwrap_or_default().split(',') {
                 let (k, v) = part.split_once('=').unwrap_or((part, ""));
@@ -2536,6 +2592,8 @@ impl Code {
                         }
                     }
                     "diff" => c.demo_diff = true,
+                    "menu" => c.demo_menu = true,
+                    "goto" => c.quick = Some(Quick { mode: QMode::Files, q: v.into(), sel: 0, focus: true }),
                     "filter" => c.s_filter = v.into(),
                     "replace" => {
                         c.srep = v.into();
@@ -2547,11 +2605,11 @@ impl Code {
                     "close" => c.modal = c.docs.first().map(|d| Modal::CloseDirty { id: d.id }),
                     "wrap" => c.wrap = true,
                     "minimap" => c.minimap = true,
-                    "changes" => c.demo_late.push(Cmd::OpenChanges),
-                    "split" => c.demo_late.push(Cmd::Split),
-                    "zen" => c.demo_late.push(Cmd::Zen),
-                    "preview" => c.demo_late.push(Cmd::Preview),
-                    "preview-side" => c.demo_late.push(Cmd::PreviewSide),
+                    "changes" => c.late.push(Cmd::OpenChanges),
+                    "split" => c.late.push(Cmd::Split),
+                    "zen" => c.late.push(Cmd::Zen),
+                    "preview" => c.late.push(Cmd::Preview),
+                    "preview-side" => c.late.push(Cmd::PreviewSide),
                     _ => {}
                 }
             }
@@ -3343,6 +3401,25 @@ impl Code {
         self.jobs.push((Job::Commit { msg }, p));
     }
 
+    /// Stages one file of the list, or takes it out of the index: only the index changes.
+    fn stage(&mut self, ctx: &egui::Context, idx: usize, on: bool) {
+        // One git at a time: two would fight over the index's lock.
+        if self.committing || self.jobs.iter().any(|(j, _)| matches!(j, Job::Stage)) {
+            return;
+        }
+        let (Some(top), Some(it)) = (self.scm_top.clone(), self.scm_items.get(idx)) else { return };
+        let args: Vec<String> = it.stage_args(on).into_iter().map(str::to_string).collect();
+        let unsaved = on && self.docs.iter().any(|d| d.dirty && d.path.as_deref().is_some_and(|p| same_path(p, &it.full)));
+        let p = backend::spawn(ctx, async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            git_run(&top, &args, None).await.map(|_| Value::Null)
+        });
+        self.jobs.push((Job::Stage, p));
+        if unsaved {
+            self.toast(crate::i18n::t("Đã stage bản trên đĩa: tab của file này còn thay đổi chưa lưu"), true);
+        }
+    }
+
     /// Throws away one file's changes in the background (asked first by Modal::Discard).
     fn discard(&mut self, ctx: &egui::Context, rel: String, full: PathBuf, kind: DiscardKind) {
         let Some(top) = self.scm_top.clone() else { return };
@@ -3807,6 +3884,12 @@ impl Code {
                     self.refresh_scm(ctx);
                 }
             },
+            Job::Stage => {
+                if let Err(e) = r {
+                    self.toast(e, false);
+                }
+                self.refresh_scm(ctx);
+            }
             Job::Branch => {
                 // The old name stays until the answer is here: clearing it first made it blink.
                 self.branch = match r {
@@ -3992,6 +4075,21 @@ impl Code {
             Cmd::Find | Cmd::Replace => {
                 if let Some(a) = self.active {
                     self.find = Self::open_find(self.find.take(), self.docs.iter().find(|d| d.id == a), matches!(c, Cmd::Replace));
+                }
+            }
+            Cmd::FindNext | Cmd::FindPrev => {
+                if let Some(a) = self.active.filter(|_| self.active_doc().is_some_and(|d| d.is_text())) {
+                    self.find = Self::find_again(self.find.take(), self.docs.iter().find(|d| d.id == a), matches!(c, Cmd::FindNext));
+                    // From the palette the editor has lost the keyboard.
+                    if self.find.as_ref().is_some_and(|f| f.step != 0 && !f.typing) {
+                        ctx.memory_mut(|m| m.request_focus(ed_key(a, self.fg)));
+                    }
+                }
+            }
+            Cmd::GotoSymbol => self.goto_symbol(ctx),
+            Cmd::CopyPos => {
+                if let Some(a) = self.active {
+                    self.copy_pos(ctx, a);
                 }
             }
             Cmd::Lang => {
@@ -4241,6 +4339,67 @@ impl Code {
         })
     }
 
+    /// F3 / Shift+F3 on `doc`: one match on or back from the caret. A bar that is closed or empty
+    /// takes the selected text first; without one it waits for something to look for.
+    fn find_again(find: Option<Find>, doc: Option<&Doc>, next: bool) -> Option<Find> {
+        let Some(d) = doc.filter(|d| d.is_text()) else { return find };
+        let mut f = match find {
+            Some(f) if !f.q.is_empty() => f,
+            f => Self::open_find(f, Some(d), false)?,
+        };
+        f.focus = f.q.is_empty();
+        f.step = if f.q.is_empty() { 0 } else if next { 1 } else { -1 };
+        Some(f)
+    }
+
+    /// F12: goes to where the outline has the name at the caret. Several places: a list to pick
+    /// from. None: the whole word is searched for in the folder.
+    fn goto_symbol(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.active_doc().filter(|d| d.is_text()) else { return };
+        let id = d.id;
+        let (a, b) = word_at(&d.text, d.last_cursor.map_or(0, |c| c.0.min(c.1)));
+        let word: String = d.text.chars().skip(a).take(b - a).collect();
+        if word.is_empty() {
+            self.toast(crate::i18n::t("Đặt con trỏ vào một tên trước"), false);
+            return;
+        }
+        let syms = if d.text.len() > 1 << 20 { vec![] } else { symbols(&d.text, d.lang) };
+        let lines = symbol_lines(&syms, &word);
+        let here = line_col(&d.text, a).0 + 1;
+        match lines[..] {
+            [line] if line != here => {
+                let lt = d.text.split('\n').nth(line - 1).unwrap_or("");
+                let col = find_all(lt, &word, true, 1).first().map_or(0, |m| m.0);
+                let c = char_at_line(&d.text, line, col + 1);
+                if let Some(d) = self.doc_mut(id) {
+                    d.reveal = Some((c, c + (b - a), true));
+                    d.extra.clear();
+                }
+            }
+            // Not defined here, or this is the definition: where it is used.
+            [] | [_] if self.root.is_some() => {
+                (self.s_re, self.s_word, self.s_case) = (false, true, true);
+                self.sq = word;
+                self.show_pane(ctx, Pane::Search);
+                self.run_search(ctx);
+            }
+            [] | [_] => self.toast(crate::i18n::tf(format!("Không thấy chỗ khai báo khác của “{word}” trong file. Mở thư mục để tìm rộng hơn.")), true),
+            _ => self.quick = Some(Quick { mode: QMode::Files, q: format!("@{word}"), sel: 0, focus: true }),
+        }
+    }
+
+    /// Copies `src/a.rs:12` for the caret of a tab: what Ctrl+P and the terminal's links take.
+    fn copy_pos(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(d) = self.docs.iter().find(|d| d.id == id) else { return };
+        let Some(path) = d.path.as_deref() else {
+            self.toast(crate::i18n::t("Tab này chưa được lưu thành file"), false);
+            return;
+        };
+        let local = format!("{}:{}", self.rel(path), d.pos.0.max(1));
+        ctx.copy_text(local.clone());
+        self.toast(crate::i18n::tf(format!("Đã sao chép: {local}")), true);
+    }
+
     /// Opens (or shows) the side-by-side diff of the active file against its git HEAD.
     fn open_changes(&mut self, ctx: &egui::Context) {
         let Some(src) = self.active_doc() else { return };
@@ -4419,7 +4578,10 @@ impl Code {
         }
         let zen_esc = self.zen && self.find.is_none() && self.quick.is_none() && !self.active_doc().is_some_and(|d| !d.extra.is_empty());
         let focused = ctx.memory(|m| m.focused());
-        let nav_keys = self.quick.is_none() && (focused.is_none() || self.active.is_some_and(|a| focused == Some(ed_key(a, self.fg))));
+        let in_editor = self.quick.is_none() && self.active.is_some_and(|a| focused == Some(ed_key(a, self.fg)));
+        let nav_keys = in_editor || self.quick.is_none() && focused.is_none();
+        // Not for a terminal, whose programs have an F3 of their own.
+        let find_keys = in_editor || self.quick.is_none() && self.find.as_ref().is_some_and(|f| f.typing || focused.is_none());
         ctx.input_mut(|i| {
             let ctrl = Modifiers::COMMAND;
             let cs = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -4482,6 +4644,14 @@ impl Code {
                 cmds.push(Some(Cmd::NavBack));
             } else if nav_keys && take_key(i, Modifiers::ALT, Key::ArrowRight) {
                 cmds.push(Some(Cmd::NavForward));
+            }
+            if find_keys && take_key(i, Modifiers::SHIFT, Key::F3) {
+                cmds.push(Some(Cmd::FindPrev));
+            } else if find_keys && take_key(i, Modifiers::NONE, Key::F3) {
+                cmds.push(Some(Cmd::FindNext));
+            }
+            if in_editor && take_key(i, Modifiers::NONE, Key::F12) {
+                cmds.push(Some(Cmd::GotoSymbol));
             }
             if i.consume_key(ctrl, Key::S) {
                 cmds.push(Some(Cmd::Save));
@@ -4562,8 +4732,8 @@ impl Code {
         self.poll(&ctx);
         self.shortcuts(&ctx, actions);
         self.timers(&ctx);
-        if !self.demo_late.is_empty() && self.active_doc().is_some_and(|d| d.is_text()) {
-            for c in std::mem::take(&mut self.demo_late) {
+        if !self.late.is_empty() && self.active_doc().is_some_and(|d| d.is_text()) {
+            for c in std::mem::take(&mut self.late) {
                 self.run(&ctx, c, actions);
             }
         }
@@ -5451,6 +5621,7 @@ impl Code {
         let mut open_diff = None;
         let mut open_file = None;
         let mut discard: Option<Modal> = None;
+        let mut stage: Option<(usize, bool)> = None;
         egui::ScrollArea::vertical().id_salt("code-scm").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, it) in self.scm_items.iter().enumerate() {
@@ -5460,14 +5631,40 @@ impl Code {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                if resp.hovered() {
+                let cy = rect.center().y;
+                // Before the letter: a tick on what the next commit takes, a "+" under the mouse on the rest.
+                let conflict = is_conflict(it.x, it.y);
+                let mark = egui::Rect::from_center_size(egui::pos2(rect.right() - 36.0, cy), egui::vec2(22.0, 22.0));
+                let mark_resp = (!conflict).then(|| ui.interact(mark, resp.id.with("stage"), egui::Sense::click()));
+                let over = resp.hovered() || mark_resp.as_ref().is_some_and(|r| r.hovered() || r.has_focus());
+                if over {
                     ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
                 }
-                let cy = rect.center().y;
+                if let Some(r) = mark_resp {
+                    if r.hovered() {
+                        ui.painter().rect_filled(mark, 5.0, p.bg3);
+                    }
+                    if it.staged() {
+                        crate::icons::paint(ui, mark, "check", 13.0, if it.all_staged() { p.accent } else { p.fg3 });
+                    } else if over {
+                        crate::icons::paint(ui, mark, "plus", 13.0, p.fg2);
+                    }
+                    crate::kit::focus_ring(ui, p, &r, mark, 5.0);
+                    let tip = if it.all_staged() {
+                        crate::i18n::t("Đã stage: nhấn để bỏ stage")
+                    } else if it.staged() {
+                        crate::i18n::t("Mới stage một phần: nhấn để stage cả file")
+                    } else {
+                        crate::i18n::t("Stage: chỉ file đã stage vào commit tới")
+                    };
+                    if r.on_hover_text(tip).clicked() {
+                        stage = Some((i, !it.all_staged()));
+                    }
+                }
                 let name = file_name(Path::new(&it.rel));
                 file_icon(ui, egui::pos2(rect.left() + 18.0, cy), &name, None);
                 let dir = Path::new(&it.rel).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                let (shown_name, shown_dir) = name_and_dir(ui, &name, &dir, rect.right() - 30.0 - (rect.left() + 30.0), 13.0, 11.5);
+                let (shown_name, shown_dir) = name_and_dir(ui, &name, &dir, rect.right() - 52.0 - (rect.left() + 30.0), 13.0, 11.5);
                 let nr = ui.painter().text(egui::pos2(rect.left() + 30.0, cy), egui::Align2::LEFT_CENTER, &shown_name, egui::FontId::proportional(13.0), if st == 'D' { color } else { p.fg });
                 ui.painter().text(egui::pos2(nr.right() + 6.0, cy), egui::Align2::LEFT_CENTER, &shown_dir, egui::FontId::proportional(11.5), p.fg3);
                 ui.painter().text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, st.to_string(), egui::FontId::monospace(12.0), color);
@@ -5493,6 +5690,15 @@ impl Code {
                         ui.close();
                     }
                     ui.separator();
+                    for (label, on, can) in [(crate::i18n::t("Stage"), true, !it.all_staged()), (crate::i18n::t("Bỏ stage"), false, it.staged())] {
+                        let r = ui.add_enabled(can && !conflict, egui::Button::new(label));
+                        let r = if conflict { r.on_disabled_hover_text(crate::i18n::t("Còn file xung đột: giải quyết và stage chúng trong Git trước")) } else { r };
+                        if r.clicked() {
+                            stage = Some((i, on));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     let kind = discard_kind(it.x, it.y);
                     let r = ui.add_enabled(kind.is_some(), egui::Button::new(crate::i18n::t("Huỷ thay đổi…")));
                     let r = if kind.is_none() { r.on_disabled_hover_text(crate::i18n::t("Đổi tên, sao chép hay xung đột merge: hãy dùng Git")) } else { r };
@@ -5505,6 +5711,9 @@ impl Code {
                 });
             }
         });
+        if let Some((i, on)) = stage {
+            self.stage(ctx, i, on);
+        }
         if let Some(m) = discard {
             self.modal = Some(m);
         }
@@ -6820,6 +7029,9 @@ impl Code {
         let follow = if is_fg || has_focus { std::mem::take(&mut doc.follow) } else { false };
         let alt_down = ctx.input(|i| i.modifiers.alt);
         let prev_primary = egui::TextEdit::load_state(ctx, ed_id).and_then(|s| s.cursor.char_range()).map(|r| (r.secondary.index.0, r.primary.index.0));
+        let (menu_press, menu_down) = ctx.input(|i| (i.pointer.secondary_pressed(), i.pointer.secondary_down() || i.pointer.secondary_released()));
+        let demo_menu = self.demo_menu && main_fg;
+        let mut picked: Option<EdMenu> = None;
         let full = ui.available_rect_before_wrap();
         let ed_rect = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - mm_w, full.bottom()));
         let mm_jump = match self.mm_scroll {
@@ -6854,7 +7066,7 @@ impl Code {
         let doc_id = doc.id;
         let sticky_syms: &[Sym] = if self.sticky { self.crumb_syms.iter().find(|c| c.0 == doc_id).map(|c| c.2.as_slice()).unwrap_or(&[]) } else { &[] };
         let mut sticky_jump: Option<usize> = None;
-        let Doc { text, hl, ver, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, extra, .. } = doc;
+        let Doc { text, hl, ver, lang, gutter, dirty, saved, edited, preview, pos, last_cursor, extra, path, .. } = doc;
         let ver0 = *ver;
         let lang = *lang;
         let (dark, fg) = (p.dark, p.fg);
@@ -6914,12 +7126,67 @@ impl Code {
                     extra.clear();
                 }
             }
+            // egui's caret follows the right button as it does the left one: a selection clicked
+            // in stays for the menu, and elsewhere the caret goes there without selecting.
+            let mut cursor_range = out.cursor_range;
+            let hold_id = ed_id.with("menu-sel");
+            if menu_press {
+                let keep = cursor_range.filter(|_| out.response.hovered()).map(|r| {
+                    let at = r.primary.index.0;
+                    let inside = |(a, h): (usize, usize)| a != h && (a.min(h)..=a.max(h)).contains(&at);
+                    match prev_primary.filter(|s| inside(*s) || extra.iter().any(|e| inside(*e))) {
+                        Some(s) => s,
+                        None => {
+                            extra.clear();
+                            (at, at)
+                        }
+                    }
+                });
+                ctx.data_mut(|d| d.insert_temp(hold_id, keep));
+            }
+            if menu_down {
+                if let Some((a, h)) = ctx.data(|d| d.get_temp::<Option<(usize, usize)>>(hold_id)).flatten() {
+                    set_sel(ctx, ed_id, a, h);
+                    cursor_range = Some(CCursorRange::two(CCursor::new(a), CCursor::new(h)));
+                }
+            }
+            let mut menu = egui::Popup::context_menu(&out.response);
+            if demo_menu {
+                menu = menu.open(true).at_position(out.galley_pos + egui::vec2(120.0, 60.0));
+            }
+            menu.show(|ui| {
+                ui.set_min_width(250.0);
+                let mut item = |ui: &mut egui::Ui, label: &str, key: &str, act: EdMenu| {
+                    if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
+                        picked = Some(act);
+                        ui.close();
+                    }
+                };
+                item(ui, crate::i18n::t("Cắt"), "Ctrl+X", EdMenu::Clip(egui::ViewportCommand::RequestCut));
+                item(ui, crate::i18n::t("Sao chép"), "Ctrl+C", EdMenu::Clip(egui::ViewportCommand::RequestCopy));
+                item(ui, crate::i18n::t("Dán"), "Ctrl+V", EdMenu::Clip(egui::ViewportCommand::RequestPaste));
+                item(ui, crate::i18n::t("Chọn tất cả"), "Ctrl+A", EdMenu::SelectAll);
+                ui.separator();
+                item(ui, crate::i18n::t("Bật/tắt comment dòng"), "Ctrl+/", EdMenu::Run(Cmd::Comment));
+                // The rest works in the main window: its panes, its lists.
+                if g != POP_G {
+                    item(ui, crate::i18n::t("Đi tới symbol tại con trỏ"), "F12", EdMenu::Run(Cmd::GotoSymbol));
+                    item(ui, crate::i18n::t("Tìm trong thư mục"), "Ctrl+Shift+F", EdMenu::Run(Cmd::Search));
+                }
+                if path.is_some() {
+                    ui.separator();
+                    if g != POP_G {
+                        item(ui, crate::i18n::t("Mở thay đổi (so với HEAD)"), "", EdMenu::Run(Cmd::OpenChanges));
+                    }
+                    item(ui, crate::i18n::t("Sao chép đường dẫn kèm số dòng"), "", EdMenu::Run(Cmd::CopyPos));
+                }
+            });
             let clip = ui.clip_rect();
             let galley = &out.galley;
             let gp = out.galley_pos;
             // Current line, find matches: painted under the text.
             let mut under = vec![];
-            if let Some(cr) = out.cursor_range {
+            if let Some(cr) = cursor_range {
                 let c = galley.pos_from_cursor(cr.primary).translate(gp.to_vec2());
                 cursor_rect = Some(c);
                 if follow {
@@ -6962,7 +7229,7 @@ impl Code {
                 }
             }
             // The selected word's other places, and the bracket pair at the caret.
-            if let Some(cr) = out.cursor_range {
+            if let Some(cr) = cursor_range {
                 let (h, a) = (cr.primary.index.0, cr.secondary.index.0);
                 let top = galley.cursor_from_pos(egui::vec2(0.0, clip.top() - gp.y - row_h)).index.0;
                 let bot = galley.cursor_from_pos(egui::vec2(f32::INFINITY, clip.bottom() - gp.y + row_h)).index.0;
@@ -7015,7 +7282,7 @@ impl Code {
             let g_rect = egui::Rect::from_min_max(egui::pos2(clip.left(), clip.top()), egui::pos2(clip.left() + gutter_w, clip.bottom()));
             let painter = ui.painter();
             painter.rect_filled(g_rect, 0.0, p.bg);
-            let cur_line = out.cursor_range.map(|cr| galley.layout_from_cursor(cr.primary));
+            let cur_line = cursor_range.map(|cr| galley.layout_from_cursor(cr.primary));
             // The code's own size: a smaller one has another baseline, so numbers and text were not level.
             let num_font = font.clone();
             let mut line = 1usize;
@@ -7201,6 +7468,34 @@ impl Code {
         if changed || keyed {
             self.persist_at = Some(Instant::now());
         }
+        match picked {
+            None => {}
+            Some(EdMenu::Clip(c)) => {
+                // Arrives as the key's own event on the next frame: one cursor or many, a whole
+                // line without a selection.
+                ctx.memory_mut(|m| m.request_focus(ed_id));
+                ctx.send_viewport_cmd(c);
+            }
+            Some(EdMenu::SelectAll) => {
+                set_sel(ctx, ed_id, 0, self.docs[idx].text.chars().count());
+                self.docs[idx].extra.clear();
+                ctx.memory_mut(|m| m.request_focus(ed_id));
+            }
+            Some(EdMenu::Run(Cmd::CopyPos)) => self.copy_pos(ctx, doc_id),
+            Some(EdMenu::Run(c)) if g == POP_G => {
+                let d = &mut self.docs[idx];
+                if let Some((h, a)) = d.last_cursor {
+                    if line_cmd(ctx, ed_id, d, c, (a, h)) {
+                        self.persist_at = Some(Instant::now());
+                    }
+                }
+                ctx.memory_mut(|m| m.request_focus(ed_id));
+            }
+            Some(EdMenu::Run(c)) => {
+                self.late.push(c);
+                ctx.request_repaint();
+            }
+        }
         if let Some(l) = sticky_jump {
             let d = &mut self.docs[idx];
             let lt = d.text.split('\n').nth(l.saturating_sub(1)).unwrap_or("");
@@ -7237,6 +7532,16 @@ impl Code {
         if let Some(m) = f.refresh(doc) {
             doc.reveal = Some((m.0, m.1, false));
         }
+        // From the caret, which may have moved since the last match shown.
+        let again = std::mem::take(&mut f.step);
+        if again != 0 {
+            let c = doc.last_cursor.unwrap_or((0, 0));
+            if let Some(k) = match_from(&f.matches, (c.0.min(c.1), c.0.max(c.1)), again > 0) {
+                f.cur = k;
+                doc.reveal = Some((f.matches[k].0, f.matches[k].1, false));
+            }
+        }
+        f.typing = false;
         let mut close = false;
         let mut step = 0i32;
         let mut replace_one = false;
@@ -7314,6 +7619,7 @@ impl Code {
                             st.store(ctx, r.id);
                         }
                     }
+                    f.typing |= r.has_focus();
                     if r.has_focus() {
                         ui.input_mut(|i| {
                             if take_key(i, Modifiers::ALT, Key::Enter) {
@@ -7341,10 +7647,10 @@ impl Code {
                         status(ui, f, info_w);
                     }
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if crate::kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
+                    if crate::kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Kết quả trước (Shift+Enter, Shift+F3)")).clicked() {
                         step = -1;
                     }
-                    if crate::kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Kết quả sau (Enter)")).clicked() {
+                    if crate::kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Kết quả sau (Enter, F3)")).clicked() {
                         step = 1;
                     }
                     if crate::kit::icon_btn(ui, p, "close", crate::i18n::t("Đóng (Esc)")).clicked() {
@@ -7369,6 +7675,7 @@ impl Code {
                         ui.add_space(30.0);
                         let hint = if f.regex { crate::i18n::t("Thay thế ($1, \\n…)") } else { crate::i18n::t("Thay thế") };
                         let r = ui.add(egui::TextEdit::singleline(&mut f.rep).align(egui::Align2::LEFT_CENTER).hint_text(hint).desired_width(box_w)).on_hover_text(crate::i18n::t("Enter: thay thế\nCtrl+Alt+Enter: thay tất cả\nVới .*: $1 là nhóm 1, $& là cả chỗ khớp, \\n xuống dòng, \\t tab"));
+                        f.typing |= r.has_focus();
                         if r.has_focus() && ui.input_mut(|i| take_key(i, Modifiers::COMMAND | Modifiers::ALT, Key::Enter)) {
                             replace_all = true;
                         }
@@ -7592,7 +7899,12 @@ impl Code {
             Sym(usize, SymKind),
         }
         let mut items: Vec<(String, String, String, It)> = vec![];
-        let text = q.q.clone();
+        let mut text = q.q.clone();
+        // "src/a.rs:12": the line is kept for the file picked.
+        let mut place = None;
+        if q.mode == QMode::Files && !text.starts_with(['@', ':']) {
+            (text, place) = split_place(&text, self.root.as_deref());
+        }
         match q.mode {
             QMode::Files if text.starts_with('@') => match self.active_doc().filter(|d| d.is_text()) {
                 None => items.push((crate::i18n::t("Không có editor đang mở").into(), String::new(), String::new(), It::Line(0, 0))),
@@ -7655,7 +7967,12 @@ impl Code {
                     for (_, f) in scored {
                         // The folder only: the name is not worth showing twice (the whole path on hover).
                         let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
-                        items.push((name.to_string(), dir.to_string(), String::new(), It::File(f.clone())));
+                        let at = match place {
+                            Some((l, 0)) => format!(":{l}"),
+                            Some((l, c)) => format!(":{l}:{c}"),
+                            None => String::new(),
+                        };
+                        items.push((name.to_string(), dir.to_string(), at, It::File(f.clone())));
                     }
                 }
             },
@@ -7707,7 +8024,7 @@ impl Code {
             QMode::Commands => crate::i18n::t("> Lệnh…"),
             QMode::Lang => crate::i18n::t("Chọn ngôn ngữ"),
         };
-        let area = egui::Area::new(egui::Id::NULL.with("code-quick")).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, r.top() + 46.0)).show(ctx, |ui| {
+        let area = egui::Area::new(egui::Id::NULL.with("code-quick")).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, r.top() + 36.0)).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(8).shadow(ui.visuals().window_shadow).show(ui, |ui| {
                 ui.set_width(w);
                 let te = ui.add(egui::TextEdit::singleline(&mut q.q).align(egui::Align2::LEFT_CENTER).hint_text(placeholder).desired_width(f32::INFINITY).font(egui::FontId::proportional(14.0)));
@@ -7806,7 +8123,7 @@ impl Code {
         match chosen {
             Some(It::File(f)) => {
                 if let Some(root) = self.root.clone() {
-                    self.open_file(ctx, &root.join(f.replace('/', "\\")), false, None);
+                    self.open_file(ctx, &root.join(f.replace('/', "\\")), false, place.map(|(l, c)| (l, c.max(1), 0)));
                 }
             }
             Some(It::Line(n, col)) if n > 0 => {
@@ -8182,8 +8499,8 @@ impl Code {
                     if dont_save {
                         d.close_after_save = false;
                     } else {
-                        // Unknown: the next save does not ask.
-                        d.mtime = 0;
+                        // Only the version there now: one written after this asks again.
+                        d.agreed = d.changed_on_disk().unwrap_or(d.agreed);
                     }
                 }
                 if dont_save {
@@ -9001,6 +9318,62 @@ fn trim_trailing(text: &str, sel: (usize, usize), keep: Option<usize>) -> Option
     };
     let sel = (map(sel.0), map(sel.1));
     Some((out, sel))
+}
+
+/// The match F3 goes to from the selection `sel` (start <= end): the first after it, or the last
+/// before it, round the ends. The one selected already does not count.
+fn match_from(matches: &[(usize, usize)], sel: (usize, usize), next: bool) -> Option<usize> {
+    if next {
+        // A match may start where the selected one ends; one starting at a bare caret counts too.
+        matches.iter().position(|m| m.0 >= sel.1 && *m != sel).or((!matches.is_empty()).then_some(0))
+    } else {
+        matches.iter().rposition(|m| m.1 <= sel.0 && *m != sel).or(matches.len().checked_sub(1))
+    }
+}
+
+/// The lines (1-based) that define `name`. Rust's `impl` blocks only when nothing else does.
+fn symbol_lines(syms: &[Sym], name: &str) -> Vec<usize> {
+    let of = |impls: bool| -> Vec<usize> { syms.iter().filter(|s| s.name == name && (s.kind == SymKind::Impl) == impls).map(|s| s.line).collect() };
+    let v = of(false);
+    if v.is_empty() { of(true) } else { v }
+}
+
+/// A place pasted into Ctrl+P, as logs and compilers write it: `src/a.rs:12`, `a.rs:12:5`,
+/// `src\a.cs(12,5)`, also with the open folder `root` in front. Returns what to look for in the
+/// list of files, and the (line, column) to go to.
+fn split_place(s: &str, root: Option<&Path>) -> (String, Option<(usize, usize)>) {
+    let s = s.trim().replace('\\', "/");
+    let mut found = None;
+    if let Some((head, at)) = s.strip_suffix(')').and_then(|t| t.rsplit_once('(')).and_then(|(h, t)| Some((h, parse_goto(t)?))) {
+        found = Some((head.to_string(), Some(at)));
+    }
+    if found.is_none() {
+        for (i, _) in s.match_indices(':') {
+            // The ":" of a drive is followed by a slash, never by a number.
+            let rest = &s[i + 1..];
+            let n = rest.find(|c: char| !c.is_ascii_digit() && c != ':').unwrap_or(rest.len());
+            // Still being typed: "a.rs:".
+            if rest.is_empty() {
+                found = Some((s[..i].to_string(), None));
+            } else if let Some(at) = parse_goto(rest[..n].trim_end_matches(':')) {
+                found = Some((s[..i].to_string(), Some(at)));
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+    }
+    let (mut name, at) = found.unwrap_or((s, None));
+    if let Some(r) = root.map(|r| format!("{}/", r.to_string_lossy().replace('\\', "/").trim_end_matches('/'))) {
+        // Windows names ignore case. `get`: never cut inside a character.
+        if name.get(..r.len()).is_some_and(|h| h.eq_ignore_ascii_case(&r)) {
+            name = name.split_off(r.len());
+        }
+    }
+    if let Some(rest) = name.strip_prefix("./") {
+        name = rest.to_string();
+    }
+    (name, at)
 }
 
 /// "12", "12:5", "12,5" or "12 5" typed after ":" in Go to Line: (line, column), column 0 when
@@ -12273,6 +12646,14 @@ mod pass12_tests {
         assert_eq!(d.changed_on_disk(), None);
         d.mtime = m - 1;
         assert_eq!(d.changed_on_disk(), Some(m));
+        // "Overwrite" is for that version only, and is over once the file is saved.
+        d.agreed = m;
+        assert_eq!(d.changed_on_disk(), None);
+        d.agreed = m - 2;
+        assert_eq!(d.changed_on_disk(), Some(m));
+        d.agreed = m;
+        d.mark_saved("one".into(), vec![], Some(m - 3));
+        assert_eq!(d.changed_on_disk(), Some(m));
         // Deleted: the save writes it again.
         std::fs::remove_file(&f).unwrap();
         assert_eq!(d.changed_on_disk(), None);
@@ -12378,7 +12759,7 @@ mod pass13_tests {
     #[test]
     fn git_marks_colour_files_and_their_folders() {
         let top = Path::new("repo");
-        let item = |x, y, rel: &str| ScmItem { x, y, rel: rel.into(), full: top.join(rel) };
+        let item = |x, y, rel: &str| ScmItem { x, y, rel: rel.into(), full: top.join(rel), orig: None };
         let m = git_marks(top, &[item(' ', 'M', "src/net/a.rs"), item('?', '?', "src/New.rs"), item('A', ' ', "b.rs")]);
         let get = |rel: &str| m.get(&mark_key(&top.join(rel))).copied();
         assert_eq!(get("src/net/a.rs"), Some('M'));
@@ -12790,5 +13171,79 @@ mod review14_tests {
         // "o x o y o": x and y lie between replacements of three characters.
         let at = |c| char_after_replace("o x o y o", &re, "ooo", false, false, c);
         assert_eq!([at(0), at(2), at(7), at(9)], [0, 4, 11, 15]);
+    }
+}
+
+#[cfg(test)]
+mod pass15_tests {
+    use super::*;
+
+    #[test]
+    fn f3_goes_on_from_the_caret() {
+        let m = [(2, 4), (4, 6), (10, 12)];
+        assert_eq!(match_from(&m, (0, 0), true), Some(0));
+        assert_eq!(match_from(&m, (2, 4), true), Some(1));
+        assert_eq!(match_from(&m, (4, 4), true), Some(1));
+        assert_eq!(match_from(&m, (10, 12), true), Some(0));
+        assert_eq!(match_from(&m, (10, 12), false), Some(1));
+        assert_eq!(match_from(&m, (4, 6), false), Some(0));
+        assert_eq!(match_from(&m, (2, 4), false), Some(2));
+        assert_eq!(match_from(&[], (1, 1), true), None);
+        assert_eq!(match_from(&[], (1, 1), false), None);
+    }
+
+    #[test]
+    fn f3_takes_the_selection_when_the_bar_is_closed() {
+        let mut d = Doc::new(1, None, "x".into());
+        d.body = Body::Text;
+        d.text = "ab cd ab".into();
+        d.last_cursor = Some((2, 0));
+        let f = Code::find_again(None, Some(&d), true).unwrap();
+        assert_eq!((f.q.as_str(), f.step, f.focus), ("ab", 1, false));
+        // Nothing selected and nothing to look for: the box waits for it.
+        d.last_cursor = Some((2, 2));
+        let f = Code::find_again(None, Some(&d), false).unwrap();
+        assert_eq!((f.q.as_str(), f.step, f.focus), ("", 0, true));
+        // A bar with a query keeps it, whatever is selected.
+        d.last_cursor = Some((5, 3));
+        let f = Code::find_again(Some(Find { q: "ab".into(), ..Default::default() }), Some(&d), false).unwrap();
+        assert_eq!((f.q.as_str(), f.step), ("ab", -1));
+    }
+
+    #[test]
+    fn places_pasted_into_ctrl_p() {
+        let root = Path::new("D:\\work\\App");
+        let at = |s: &str| split_place(s, Some(root));
+        let is = |name: &str, p: Option<(usize, usize)>| (name.to_string(), p);
+        assert_eq!(at("src/a.rs"), is("src/a.rs", None));
+        assert_eq!(at("src/a.rs:"), is("src/a.rs", None));
+        assert_eq!(at("src\\a.rs:120"), is("src/a.rs", Some((120, 0))));
+        assert_eq!(at(" ./src/a.rs:120:7 "), is("src/a.rs", Some((120, 7))));
+        assert_eq!(at("src/a.rs:12:5: error: no"), is("src/a.rs", Some((12, 5))));
+        assert_eq!(at("Foo.cs(12,5)"), is("Foo.cs", Some((12, 5))));
+        assert_eq!(at("d:\\Work\\app\\src\\a.rs:3"), is("src/a.rs", Some((3, 0))));
+        // Not places.
+        assert_eq!(at("a (copy)"), is("a (copy)", None));
+        assert_eq!(at("a.rs:0"), is("a.rs:0", None));
+        assert_eq!(at("thư mục/ghi chú"), is("thư mục/ghi chú", None));
+        assert_eq!(split_place("", None), is("", None));
+    }
+
+    #[test]
+    fn a_name_is_found_in_the_outline() {
+        let syms = symbols("struct Basket {\n}\n\nimpl Basket {\n    fn total(&self) {}\n}\n\nfn main() {}\n", Lang::Rust);
+        assert_eq!(symbol_lines(&syms, "Basket"), [1]);
+        assert_eq!(symbol_lines(&syms, "total"), [5]);
+        assert!(symbol_lines(&syms, "tot").is_empty());
+    }
+
+    #[test]
+    fn staging_takes_both_names_of_a_rename() {
+        let items = parse_status("R  new.rs\0old.rs\0MM a.rs\0?? n.txt\0UU c.rs\0", Path::new("repo"));
+        assert_eq!(items.iter().map(|i| (i.staged(), i.all_staged())).collect::<Vec<_>>(), [(true, true), (true, false), (false, false), (false, false)]);
+        assert_eq!(items[0].stage_args(false), ["--literal-pathspecs", "reset", "-q", "--", "new.rs", "old.rs"]);
+        // The old name has left the index already: git add would not find it.
+        assert_eq!(items[0].stage_args(true), ["--literal-pathspecs", "add", "-A", "--", "new.rs"]);
+        assert_eq!(items[2].stage_args(true), ["--literal-pathspecs", "add", "-A", "--", "n.txt"]);
     }
 }
