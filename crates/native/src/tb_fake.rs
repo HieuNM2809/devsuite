@@ -1390,12 +1390,24 @@ pub struct Generated {
     pub millis: u128,
 }
 
-/// Generates `rows` rows in the chosen format. `progress` counts the rows done; None when
-/// `cancel` was set.
-pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &AtomicUsize, cancel: &AtomicBool) -> Option<Generated> {
+/// The biggest result made: running out of memory ends the whole app, and Copy and Save may each
+/// need another copy of it.
+pub const MAX_OUT: usize = 512 << 20;
+
+/// Why a run ended without a result.
+#[derive(Debug, PartialEq)]
+pub enum Stop {
+    Cancelled,
+    /// The result would pass the size limit; the rows made by then.
+    TooBig(usize),
+}
+
+/// Generates `rows` rows in the chosen format. `progress` counts the rows done; an error when
+/// `cancel` was set or the result passes `max` bytes (checked every 512 rows).
+pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, max: usize, progress: &AtomicUsize, cancel: &AtomicBool) -> Result<Generated, Stop> {
     let started = std::time::Instant::now();
     let names = &spec.names;
-    let mut out = String::with_capacity((rows * names.len() * 18).min(256 << 20));
+    let mut out = String::with_capacity((rows * names.len() * 18).min(256 << 20).min(max));
     let mut preview = Vec::new();
     let delim = o.delim.ch();
     match o.format {
@@ -1428,7 +1440,12 @@ pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &Ato
     for r in 0..rows {
         if r % 512 == 0 {
             if cancel.load(Ordering::Relaxed) {
-                return None;
+                return Err(Stop::Cancelled);
+            }
+            // The next 512 rows are about as long as those before: stopped ahead of them, the text
+            // does not grow (and so double its memory) past the limit first.
+            if r > 0 && out.len() + out.len() / r * 512.min(rows - r) > max {
+                return Err(Stop::TooBig(r));
             }
             progress.store(r, Ordering::Relaxed);
         }
@@ -1489,7 +1506,7 @@ pub fn generate(spec: &Spec, rows: usize, seed: u64, o: &OutOpts, progress: &Ato
     }
     progress.store(rows, Ordering::Relaxed);
     let (head, lines) = text_head(&out, TEXT_LINES);
-    Some(Generated {
+    Ok(Generated {
         head,
         lines,
         text: out,
@@ -1679,14 +1696,37 @@ pub fn parse_templates(text: &str) -> Result<Vec<NamedSet>, String> {
     Ok(sets)
 }
 
-/// Adds imported sets (a set with the same name is replaced); returns how many.
-pub fn merge_sets(sets: &mut Vec<NamedSet>, imported: &[NamedSet]) -> usize {
+/// What an import did: how many sets were added, and the new names of those whose own was taken.
+#[derive(Debug, Default, PartialEq)]
+pub struct Merged {
+    pub added: usize,
+    pub renamed: Vec<String>,
+}
+
+/// Adds imported sets. A saved set is never replaced: another one of the same name comes in as
+/// "name (2)", and one that is already here (under its name or such a one) is left out.
+pub fn merge_sets(sets: &mut Vec<NamedSet>, imported: &[NamedSet]) -> Merged {
+    let mut done = Merged::default();
     for s in imported {
-        let i = upsert_set(sets, &s.name, &s.columns);
-        sets[i].table = s.table.clone();
-        sets[i].locale = s.locale;
+        let base = s.name.trim();
+        // At most one try per saved set, plus the free name after them.
+        for k in 1.. {
+            let name = if k == 1 { base.to_string() } else { format!("{base} ({k})") };
+            match sets.iter().find(|x| same_name(&x.name, &name)) {
+                Some(x) if x.columns == s.columns && x.table == s.table && x.locale == s.locale => break,
+                Some(_) => {}
+                None => {
+                    if k > 1 {
+                        done.renamed.push(name.clone());
+                    }
+                    sets.push(NamedSet { name, ..s.clone() });
+                    done.added += 1;
+                    break;
+                }
+            }
+        }
     }
-    imported.len()
+    done
 }
 
 /// A name for a new column that is not taken yet ("column_3").
@@ -2087,33 +2127,40 @@ fn write_atomic(path: &std::path::Path, text: &str) -> Result<(), String> {
 }
 
 /// Writes save number `seq` unless a newer one has already been written.
-/// Returns whether it wrote.
-fn write_in_order(path: &std::path::Path, text: &str, seq: u64) -> bool {
+/// Returns whether it wrote; a write that failed does not count as the newest.
+fn write_in_order(path: &std::path::Path, text: &str, seq: u64) -> Result<bool, String> {
     let mut last = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if seq <= *last {
-        return false;
+        return Ok(false);
     }
+    write_atomic(path, text)?;
     *last = seq;
-    write_atomic(path, text).is_ok()
+    Ok(true)
 }
 
-/// Saves the settings: on a thread while the tool is open, synchronously (`wait`) when it closes
-/// so the write finishes before the app exits.
-fn store_saved(s: &Saved, wait: bool) {
+/// A finished save: its number and the error, if it failed.
+type WriteDone = (u64, Option<String>);
+
+/// Saves the settings: on a thread while the tool is open (`report` gets the outcome),
+/// synchronously (None) when it closes so the write finishes before the app exits. Returns the
+/// number of a save that will report, 0 for none.
+fn store_saved(s: &Saved, report: Option<(mpsc::Sender<WriteDone>, egui::Context)>) -> u64 {
     // A screenshot run never writes the user's settings.
     if shot() {
-        return;
+        return 0;
     }
-    let Ok(text) = serde_json::to_string_pretty(s) else { return };
+    let Ok(text) = serde_json::to_string_pretty(s) else { return 0 };
     let path = data_path();
     let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    if wait {
-        write_in_order(&path, &text, seq);
-    } else {
-        std::thread::spawn(move || {
-            write_in_order(&path, &text, seq);
-        });
-    }
+    let Some((tx, ctx)) = report else {
+        let _ = write_in_order(&path, &text, seq);
+        return 0;
+    };
+    std::thread::spawn(move || {
+        let _ = tx.send((seq, write_in_order(&path, &text, seq).err()));
+        ctx.request_repaint();
+    });
+    seq
 }
 
 // ======================================================================================
@@ -2144,7 +2191,7 @@ enum Pane {
 }
 
 struct Job {
-    rx: mpsc::Receiver<Option<Generated>>,
+    rx: mpsc::Receiver<Result<Generated, Stop>>,
     progress: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
     total: usize,
@@ -2157,6 +2204,11 @@ pub struct State {
     loaded: bool,
     saved: Saved,
     last_saved: Option<Saved>,
+    /// The save on its way (0: none), and where saves report.
+    writing: u64,
+    writes: (mpsc::Sender<WriteDone>, mpsc::Receiver<WriteDone>),
+    /// What could not be saved: not tried again before the next change (closing tries once more).
+    failed: Option<Saved>,
     dirty_at: Option<f64>,
     seed: u64,
     seed_text: String,
@@ -2233,6 +2285,9 @@ impl Default for State {
             loaded: false,
             saved: Saved::default(),
             last_saved: None,
+            writing: 0,
+            writes: mpsc::channel(),
+            failed: None,
             dirty_at: None,
             seed,
             seed_text: seed.to_string(),
@@ -2262,8 +2317,9 @@ impl Drop for State {
         if let Some(j) = &self.job {
             j.cancel.store(true, Ordering::Relaxed);
         }
-        if self.loaded && !self.keep && self.last_saved.as_ref() != Some(&self.saved) {
-            store_saved(&self.saved, true);
+        // A save still on its way may fail, or be cut off when the app exits: written again here.
+        if self.loaded && !self.keep && (self.writing != 0 || self.last_saved.as_ref() != Some(&self.saved)) {
+            store_saved(&self.saved, None);
         }
     }
 }
@@ -2374,7 +2430,7 @@ impl State {
         let cancel = Arc::new(AtomicBool::new(false));
         let (pg, cn, ctx2) = (progress.clone(), cancel.clone(), ctx.clone());
         let spawned = std::thread::Builder::new().name("tb-fake-gen".into()).spawn(move || {
-            let r = generate(&spec, rows, seed, &opts, &pg, &cn);
+            let r = generate(&spec, rows, seed, &opts, MAX_OUT, &pg, &cn);
             let _ = tx.send(r);
             ctx2.request_repaint();
         });
@@ -2389,15 +2445,18 @@ impl State {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(j) = &self.job {
             match j.rx.try_recv() {
-                Ok(Some(g)) => {
+                Ok(Ok(g)) => {
                     self.out_key = j.key.clone();
                     self.out_data = j.data.clone();
                     self.out = Some(Arc::new(g));
                     self.job = None;
                 }
-                Ok(None) => {
+                Ok(Err(stop)) => {
                     self.stopped_key = j.key.clone();
                     self.job = None;
+                    if let Stop::TooBig(rows) = stop {
+                        kit::toast(ctx, kit::Kind::Error, tf(format!("Kết quả vượt {} nên đã dừng ở dòng {}. Hãy giảm số dòng hoặc số cột.", human_size(MAX_OUT), rows)));
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // The run died: keep its key, or the automatic run would start it again forever.
@@ -2452,14 +2511,33 @@ impl State {
         }
     }
 
+    /// Notes how a save ended. After a failed one the settings count as not saved again.
+    fn save_done(&mut self, (seq, error): WriteDone) -> Option<String> {
+        // One overtaken by a newer save does not matter.
+        if seq != self.writing {
+            return None;
+        }
+        self.writing = 0;
+        if error.is_some() {
+            self.failed = self.last_saved.take();
+        }
+        error
+    }
+
     fn persist(&mut self, ctx: &egui::Context, now: f64) {
-        if self.keep || self.last_saved.as_ref() == Some(&self.saved) {
+        while let Ok(done) = self.writes.1.try_recv() {
+            if let Some(e) = self.save_done(done) {
+                kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được cài đặt của trang này: {}. Sẽ thử lại khi có thay đổi mới hoặc khi đóng trang.", e)));
+            }
+        }
+        if self.keep || self.last_saved.as_ref() == Some(&self.saved) || self.failed.as_ref() == Some(&self.saved) {
             self.dirty_at = None;
             return;
         }
         let at = *self.dirty_at.get_or_insert(now);
         if now - at > 0.8 {
-            store_saved(&self.saved, false);
+            self.writing = store_saved(&self.saved, Some((self.writes.0.clone(), ctx.clone())));
+            self.failed = None;
             self.last_saved = Some(self.saved.clone());
             self.dirty_at = None;
         } else {
@@ -2575,9 +2653,17 @@ impl State {
         self.tpl_rx = None;
         match msg {
             TplMsg::Imported(Ok(sets)) => {
-                let n = merge_sets(&mut self.saved.sets, &sets);
+                let m = merge_sets(&mut self.saved.sets, &sets);
                 self.confirm_set = None;
-                kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nhập {} bộ cột", n)));
+                if m.added == 0 {
+                    kit::toast(ctx, kit::Kind::Info, t("Các bộ cột trong tệp đều đã có sẵn"));
+                } else if m.renamed.is_empty() {
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nhập {} bộ cột", m.added)));
+                } else {
+                    let names = m.renamed.iter().take(5).map(String::as_str).collect::<Vec<_>>().join(", ");
+                    let more = if m.renamed.len() > 5 { ", …" } else { "" };
+                    kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã nhập {} bộ cột. Tên đã có nên lưu thành: {}{}", m.added, names, more)));
+                }
             }
             TplMsg::Exported(Ok(path)) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu vào {}", path.display()))),
             TplMsg::Imported(Err(e)) | TplMsg::Exported(Err(e)) => {
@@ -2738,7 +2824,19 @@ impl State {
             ui.add_space(8.0);
             let h = (screen.height() - 330.0).clamp(80.0, 260.0);
             egui::ScrollArea::vertical().id_salt("tb-fake-paste-text").max_height(h).show(ui, |ui| {
-                let r = ui.add(egui::TextEdit::multiline(&mut self.paste_text).code_editor().desired_width(f32::INFINITY).desired_rows(10).hint_text("CREATE TABLE users (id INT, email VARCHAR(255), …)"));
+                let id = egui::Id::NULL.with("tb-fake-paste-edit");
+                if crate::tb_encode::take_big_paste(ctx, id, &mut self.paste_text) {
+                    self.paste = Some(columns_from_text(&self.paste_text, loc));
+                }
+                if crate::tb_encode::too_long_to_edit(&self.paste_text) {
+                    if kit::btn(ui, p, "close", t("Xoá hết")).clicked() {
+                        self.paste_text.clear();
+                        self.paste = None;
+                    }
+                    crate::tb_encode::long_text(ui, p, &self.paste_text, 0.0);
+                    return;
+                }
+                let r = ui.add(egui::TextEdit::multiline(&mut self.paste_text).id(id).code_editor().desired_width(f32::INFINITY).desired_rows(10).hint_text("CREATE TABLE users (id INT, email VARCHAR(255), …)"));
                 if r.changed() {
                     self.paste = (!self.paste_text.trim().is_empty()).then(|| columns_from_text(&self.paste_text, loc));
                 }
@@ -2945,7 +3043,7 @@ impl State {
                     ui.separator();
                     ui.horizontal(|ui| {
                         let busy = self.tpl_rx.is_some();
-                        if ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "import", t("Nhập từ tệp…"))).on_hover_text(t("Nhập bộ cột từ tệp JSON (bộ trùng tên được thay)")).clicked() {
+                        if ui.add_enabled(!busy, |ui: &mut egui::Ui| kit::btn(ui, p, "import", t("Nhập từ tệp…"))).on_hover_text(t("Nhập bộ cột từ tệp JSON (bộ trùng tên được thêm với tên mới)")).clicked() {
                             self.import_templates(ui.ctx());
                         }
                         let can = !busy && (!self.saved.sets.is_empty() || !self.saved.current.columns.is_empty());
@@ -2966,6 +3064,7 @@ impl State {
                 {
                     self.keep = false;
                     self.last_saved = None;
+                    self.failed = None;
                 }
                 if self.undo.is_some() && kit::btn(ui, p, "history", lab(t("Hoàn tác"))).on_hover_text(t("Khôi phục các cột trước lần thay / xoá gần nhất (Ctrl+Z)")).clicked() {
                     self.undo(&ctx);
@@ -3894,7 +3993,7 @@ mod tests {
     }
 
     fn run(cols: &[Column], rows: usize, seed: u64, o: &OutOpts) -> Generated {
-        generate(&spec_of(cols), rows, seed, o, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap()
+        generate(&spec_of(cols), rows, seed, o, MAX_OUT, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap()
     }
 
     fn opts(f: Format) -> OutOpts {
@@ -4309,14 +4408,23 @@ mod tests {
     fn cancel_and_progress() {
         let spec = spec_of(&preset(0).1);
         let cancel = AtomicBool::new(true);
-        assert!(generate(&spec, 10_000, 1, &opts(Format::Csv), &AtomicUsize::new(0), &cancel).is_none());
+        assert_eq!(generate(&spec, 10_000, 1, &opts(Format::Csv), MAX_OUT, &AtomicUsize::new(0), &cancel).unwrap_err(), Stop::Cancelled);
         let prog = AtomicUsize::new(0);
-        let g = generate(&spec, 1234, 1, &opts(Format::Csv), &prog, &AtomicBool::new(false)).unwrap();
+        let g = generate(&spec, 1234, 1, &opts(Format::Csv), MAX_OUT, &prog, &AtomicBool::new(false)).unwrap();
         assert_eq!(prog.load(Ordering::Relaxed), 1234);
         assert_eq!(g.rows, 1234);
         assert_eq!(g.preview.len(), PREVIEW_ROWS);
         assert_eq!(g.lines, 1235);
         assert_eq!(g.head.lines().count(), TEXT_LINES);
+    }
+
+    #[test]
+    fn a_result_over_the_limit_stops() {
+        let spec = spec_of(&preset(0).1);
+        let go = |rows, max| generate(&spec, rows, 1, &opts(Format::Json), max, &AtomicUsize::new(0), &AtomicBool::new(false));
+        let size = go(2000, MAX_OUT).unwrap().text.len();
+        assert!(matches!(go(2000, size / 2), Err(Stop::TooBig(r)) if (512..=1024).contains(&r)));
+        assert_eq!(go(2000, size * 2).unwrap().rows, 2000);
     }
 
     #[test]
@@ -4348,8 +4456,8 @@ mod tests {
         let path = dir.join("native-tb-fake.json");
         // Newer save first, then an older one that arrives late: the older is dropped.
         let base = SAVE_SEQ.fetch_add(2, Ordering::SeqCst) + 1;
-        assert!(write_in_order(&path, "new", base + 1));
-        assert!(!write_in_order(&path, "old", base));
+        assert_eq!(write_in_order(&path, "new", base + 1), Ok(true));
+        assert_eq!(write_in_order(&path, "old", base), Ok(false));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         // Many writers at once: the file ends with the newest, whole.
         let first = SAVE_SEQ.fetch_add(16, Ordering::SeqCst) + 1;
@@ -4360,12 +4468,31 @@ mod tests {
             })
             .collect();
         for h in hs {
-            h.join().unwrap();
+            h.join().unwrap().unwrap();
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("save {}", first + 15));
+        // A write that fails (its folder is a file) is reported.
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(write_in_order(&path.join("x.json"), "no", seq).is_err());
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "temp files left: {:?}", left);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_counts_as_not_saved() {
+        // `loaded` stays false: dropping this state writes nothing.
+        let mut s = State::default();
+        s.writing = 7;
+        s.last_saved = Some(Saved::default());
+        assert_eq!(s.save_done((6, Some("old".into()))), None);
+        assert!(s.last_saved.is_some());
+        assert_eq!(s.save_done((7, Some("disk full".into()))).as_deref(), Some("disk full"));
+        assert!(s.last_saved.is_none() && s.failed.is_some() && s.writing == 0);
+        s.writing = 8;
+        s.last_saved = Some(Saved::default());
+        assert_eq!(s.save_done((8, None)), None);
+        assert!(s.last_saved.is_some() && s.writing == 0);
     }
 
     #[test]
@@ -4386,7 +4513,7 @@ mod tests {
     #[test]
     fn big_runs_are_quick_enough() {
         let spec = spec_of(&preset(0).1);
-        let g = generate(&spec, 20_000, 1, &opts(Format::Json), &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap();
+        let g = generate(&spec, 20_000, 1, &opts(Format::Json), MAX_OUT, &AtomicUsize::new(0), &AtomicBool::new(false)).unwrap();
         assert_eq!(g.rows, 20_000);
         let v: serde_json::Value = serde_json::from_str(&g.text).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 20_000);
@@ -4594,14 +4721,18 @@ mod tests {
         assert!(parse_templates("[]").is_err());
         assert!(parse_templates("42").is_err());
         assert!(parse_templates("{oops").is_err());
-        // Merging replaces a set of the same name (any case) and adds the others.
+        // Merging never replaces a set of the same name (any case): the new one gets a free name.
         let mut mine = vec![NamedSet { name: "USERS".into(), columns: vec![Column::new("id", Kind::Seq)], ..NamedSet::default() }, NamedSet { name: "keep".into(), columns: vec![Column::new("k", Kind::Int)], ..NamedSet::default() }];
-        assert_eq!(merge_sets(&mut mine, &sets), 2);
-        assert_eq!(mine.len(), 3);
-        assert_eq!(mine[0].columns, sets[0].columns);
-        assert_eq!((mine[0].table.as_deref(), mine[0].locale), (Some("app.users"), Some(Locale::En)));
-        assert_eq!(mine[1].name, "keep");
-        assert_eq!(mine[2].name, "orders");
+        let before = mine.clone();
+        assert_eq!(merge_sets(&mut mine, &sets), Merged { added: 2, renamed: vec!["users (2)".into()] });
+        assert_eq!(mine[..2], before[..]);
+        assert_eq!(mine[2], NamedSet { name: "users (2)".into(), ..sets[0].clone() });
+        assert_eq!(mine[3], sets[1]);
+        // The same file again adds nothing; a third version gets the next name.
+        assert_eq!(merge_sets(&mut mine, &sets), Merged::default());
+        assert_eq!(mine.len(), 4);
+        let third = NamedSet { name: "Users".into(), columns: preset(2).1, ..NamedSet::default() };
+        assert_eq!(merge_sets(&mut mine, &[third]).renamed, ["Users (3)"]);
     }
 
     #[test]

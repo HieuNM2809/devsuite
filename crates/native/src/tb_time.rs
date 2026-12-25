@@ -146,20 +146,21 @@ fn load_saved() -> (Saved, Option<String>) {
     (k.value, k.problem)
 }
 
-fn store_saved(s: &Saved) {
+fn store_saved(s: &Saved) -> Result<(), String> {
     // A screenshot run never writes the user's settings, nor is a broken file written over.
     if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
+        return Ok(());
     }
-    if let Ok(t) = serde_json::to_string_pretty(s) {
-        let _ = crate::theme::write_atomic(&saved_path(), &t);
-    }
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    crate::theme::write_atomic(&saved_path(), &text)
 }
 
 pub struct State {
     s: Saved,
     loaded: bool,
     last_saved: Option<Saved>,
+    /// What could not be saved: not tried again before the next change (closing tries once more).
+    failed: Option<Saved>,
     dirty_at: Option<f64>,
     input: String,
     diff_mode: DiffMode,
@@ -198,7 +199,7 @@ pub struct State {
 impl Drop for State {
     fn drop(&mut self) {
         if self.loaded && !cfg!(test) && self.last_saved.as_ref() != Some(&self.s) {
-            store_saved(&self.s);
+            let _ = store_saved(&self.s);
         }
     }
 }
@@ -209,6 +210,7 @@ impl Default for State {
             s: Saved::default(),
             loaded: false,
             last_saved: None,
+            failed: None,
             dirty_at: None,
             input: String::new(),
             diff_mode: DiffMode::Between,
@@ -637,15 +639,20 @@ impl State {
     }
 
     fn persist(&mut self, ctx: &egui::Context) {
-        if self.last_saved.as_ref() == Some(&self.s) {
+        if self.last_saved.as_ref() == Some(&self.s) || self.failed.as_ref() == Some(&self.s) {
             self.dirty_at = None;
             return;
         }
         let now = ctx.input(|i| i.time);
         let at = *self.dirty_at.get_or_insert(now);
         if now - at > 0.8 {
-            store_saved(&self.s);
-            self.last_saved = Some(self.s.clone());
+            match store_saved(&self.s) {
+                Ok(()) => (self.last_saved, self.failed) = (Some(self.s.clone()), None),
+                Err(e) => {
+                    self.failed = Some(self.s.clone());
+                    kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được cài đặt của trang này: {}. Sẽ thử lại khi có thay đổi mới hoặc khi đóng trang.", e)));
+                }
+            }
             self.dirty_at = None;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(900));
@@ -2746,11 +2753,15 @@ pub fn parse_duration(s: &str) -> Option<Vec<(i64, DurUnit)>> {
             i += 1;
             continue;
         }
+        // A term's own sign counts by itself ("-1d -2h" is 26 hours back, "-1d +2h" 22); one
+        // without takes the sign in front of it all ("-1d 2h").
         let mut term_sign = sign;
         if chars[i] == '-' || chars[i] == '+' {
-            if chars[i] == '-' {
-                term_sign = -sign;
+            if neg && out.is_empty() {
+                // "--1d", "-+1d"
+                return None;
             }
+            term_sign = if chars[i] == '-' { -1 } else { 1 };
             i += 1;
         }
         let st = i;
@@ -4151,7 +4162,8 @@ pub fn parse_span_ms(s: &str) -> Option<(i64, bool)> {
     }
     let mut approx = false;
     let mut ms: i64 = 0;
-    for (n, u) in parse_duration(body)? {
+    // With its sign: a term's own sign must not be turned round by the one in front.
+    for (n, u) in parse_duration(s)? {
         let k: i64 = match u {
             DurUnit::Year => {
                 approx = true;
@@ -4170,7 +4182,7 @@ pub fn parse_span_ms(s: &str) -> Option<(i64, bool)> {
         };
         ms = ms.checked_add(n.checked_mul(k)?)?;
     }
-    Some((ms.checked_mul(sg)?, approx))
+    Some((ms, approx))
 }
 
 fn sign_of(ms: i64) -> &'static str {
@@ -5204,6 +5216,18 @@ mod tests {
         assert_eq!(parse_duration("1.5h"), Some(vec![(1, DurUnit::Hour), (1_800_000, DurUnit::Milli)]));
         assert_eq!(parse_duration("-0.5d"), Some(vec![(0, DurUnit::Day), (-43_200_000, DurUnit::Milli)]));
         assert_eq!(parse_duration("2.0d"), Some(vec![(2, DurUnit::Day)]));
+        // A term's own sign is absolute; a term without one takes the leading sign.
+        let now = utc(2024, 5, 10, 12, 0, 0);
+        for (s, h) in [("-1d -2h", -26), ("-1d-2h", -26), ("-1d +2h", -22), ("-1d 2h", -26), ("1d -2h", 22), ("+1d -2h", 22), ("+1d 2h", 26)] {
+            assert_eq!(parse_span_ms(s), Some((h * 3_600_000, false)), "{s}");
+            if s.starts_with(['-', '+']) {
+                let want = now + TimeDelta::hours(h);
+                assert_eq!(parse_relative(s, now, Zone::Utc), Some(want), "{s}");
+                assert_eq!(parse_relative(&format!("now{s}"), now, Zone::Utc), Some(want), "now{s}");
+            }
+        }
+        assert_eq!(parse_duration("--1d"), None);
+        assert_eq!(parse_span_ms("- -1d"), None);
         for (s, ms) in [("PT1.5S", 1500), ("PT0,25S", 250), ("P1DT2H3M4.5S", 93_784_500), ("1.5 giờ", 5_400_000), ("0.5w", 302_400_000), ("1.25s 10ms", 1260)] {
             assert_eq!(parse_span_ms(s), Some((ms, false)), "{s}");
         }

@@ -518,31 +518,60 @@ pub fn wrap_lines(s: &str, width: usize) -> String {
     out
 }
 
-/// Decodes hex; skips whitespace, `:`, `-`, `,` separators and `0x` / `\x` prefixes.
+/// Decodes hex; skips whitespace, `:`, `-`, `,` separators and `0x` / `\x` prefixes. Digits are
+/// paired only inside a group, never across a separator or prefix: "0x1, 0x2" is 01 02, not 12. A
+/// one-digit group is a byte when the others are at most two digits long; any other odd group is
+/// an error.
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    let mut digits: Vec<(usize, u8)> = Vec::with_capacity(s.len());
     let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::with_capacity(chars.len() / 2);
+    // The group being read: its first position, digits so far and the digit waiting for its pair.
+    let (mut start, mut len, mut hi) = (0usize, 0usize, 0u8);
+    let (mut groups, mut longest) = (0usize, 0usize);
+    // The first one-digit group, and the first other odd one: (position, digits).
+    let (mut single, mut odd) = (None, None);
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if ((c == '0' && (i == 0 || !chars[i - 1].is_ascii_hexdigit())) || c == '\\') && matches!(chars.get(i + 1), Some('x' | 'X')) {
-            i += 2;
+    loop {
+        let c = chars.get(i).copied();
+        let prefix = c.is_some_and(|c| (c == '0' && (i == 0 || !chars[i - 1].is_ascii_hexdigit())) || c == '\\') && matches!(chars.get(i + 1), Some('x' | 'X'));
+        if prefix || c.is_none_or(|c| c.is_whitespace() || matches!(c, ':' | '-' | ',')) {
+            if len > 0 {
+                groups += 1;
+                longest = longest.max(len);
+                if len == 1 {
+                    out.push(hi);
+                    single = single.or(Some((start, len)));
+                } else if len % 2 == 1 {
+                    odd = odd.or(Some((start, len)));
+                }
+                len = 0;
+            }
+            if c.is_none() {
+                break;
+            }
+            i += if prefix { 2 } else { 1 };
             continue;
         }
-        if c.is_whitespace() || matches!(c, ':' | '-' | ',') {
-            i += 1;
-            continue;
+        let c = c.unwrap_or_default();
+        let Some(d) = c.to_digit(16) else {
+            return Err(tf(format!("Ký tự không phải hex '{}' ở vị trí {}", c.escape_default(), i + 1)));
+        };
+        if len == 0 {
+            start = i;
         }
-        match c.to_digit(16) {
-            Some(d) => digits.push((i, d as u8)),
-            None => return Err(tf(format!("Ký tự không phải hex '{}' ở vị trí {}", c.escape_default(), i + 1))),
+        if len % 2 == 0 {
+            hi = d as u8;
+        } else {
+            out.push(hi << 4 | d as u8);
         }
+        len += 1;
         i += 1;
     }
-    if digits.len() % 2 == 1 {
-        return Err(tf(format!("Số chữ số hex lẻ ({}): thiếu một chữ số", digits.len())));
+    match odd.or(single.filter(|_| groups == 1 || longest > 2)) {
+        None => Ok(out),
+        Some((_, n)) if groups == 1 => Err(tf(format!("Số chữ số hex lẻ ({}): thiếu một chữ số", n))),
+        Some((at, n)) => Err(tf(format!("Nhóm hex ở vị trí {} có số chữ số lẻ ({}): thiếu một chữ số", at + 1, n))),
     }
-    Ok(digits.chunks(2).map(|p| p[0].1 << 4 | p[1].1).collect())
 }
 
 /// A hex dump (offset, 16 bytes, ASCII) of the first `max` bytes.
@@ -2388,9 +2417,13 @@ impl State {
         }
     }
 
-    /// Puts the result in the input and flips the direction.
-    fn swap(&mut self) {
+    /// Puts the result in the input and flips the direction. The input takes what a text file may
+    /// hold: a decompressed result can be 64 MB, too much to convert on every change.
+    fn swap(&mut self, ctx: &egui::Context) {
         if let Out::Text(s) = &self.out {
+            if s.len() as u64 > MAX_TEXT_FILE {
+                return kit::toast(ctx, kit::Kind::Error, tf(format!("Kết quả quá lớn ({}) để đưa lên đầu vào: tối đa 10 MB. Hãy lưu thành tệp.", human_size(s.len() as u64))));
+            }
             self.input = s.clone();
             self.file = None;
             self.o.dir = if self.o.dir == Dir::Encode { Dir::Decode } else { Dir::Encode };
@@ -2795,7 +2828,14 @@ impl State {
                     let any = self.o.dir == Dir::Decode && self.unspaced();
                     let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| mono_galley(ui, buf.as_str(), wrap, any);
                     egui::ScrollArea::vertical().id_salt("tb-enc-in").max_height(bh).show(ui, |ui| {
-                        let r = ui.add(egui::TextEdit::multiline(&mut self.input).layouter(&mut lay).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(hint));
+                        let id = egui::Id::NULL.with("tb-enc-in-edit");
+                        if take_big_paste(ui.ctx(), id, &mut self.input) {
+                            self.dirty = true;
+                        }
+                        if too_long_to_edit(&self.input) {
+                            return long_text(ui, p, &self.input, bh);
+                        }
+                        let r = ui.add(egui::TextEdit::multiline(&mut self.input).id(id).layouter(&mut lay).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(hint));
                         if r.changed() {
                             self.dirty = true;
                         }
@@ -2948,15 +2988,7 @@ impl State {
                     });
                 }
                 Out::Text(s) => {
-                    let shown = if s.len() > PREVIEW {
-                        let mut end = PREVIEW;
-                        while !s.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        &s[..end]
-                    } else {
-                        s.as_str()
-                    };
+                    let shown = head_of(s, PREVIEW);
                     if shown.len() < s.len() {
                         ui.label(RichText::new(t("Kết quả dài: chỉ hiện một phần, nút Sao chép lấy toàn bộ.")).size(11.5).color(kit::warn_text(p)));
                     }
@@ -3014,7 +3046,7 @@ impl State {
             }
         }
         if swap {
-            self.swap();
+            self.swap(ctx);
         }
         if switch {
             if let Some((m, d)) = self.suggest.take() {
@@ -3221,7 +3253,14 @@ impl State {
                         ui.fonts_mut(|f| f.layout_job(jwt_job(buf.as_str(), p, p.bg, font, wrap)))
                     };
                     egui::ScrollArea::vertical().id_salt("tb-enc-jwt-in").max_height(bh).show(ui, |ui| {
-                        if ui.add(egui::TextEdit::multiline(&mut self.input).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(t("Dán JWT (eyJhbGciOi…), có thể kèm \"Bearer \"…")).layouter(&mut lay)).changed() {
+                        let id = egui::Id::NULL.with("tb-enc-jwt-edit");
+                        if take_big_paste(ui.ctx(), id, &mut self.input) {
+                            self.dirty = true;
+                        }
+                        if too_long_to_edit(&self.input) {
+                            return long_text(ui, p, &self.input, bh);
+                        }
+                        if ui.add(egui::TextEdit::multiline(&mut self.input).id(id).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(t("Dán JWT (eyJhbGciOi…), có thể kèm \"Bearer \"…")).layouter(&mut lay)).changed() {
                             self.dirty = true;
                         }
                     });
@@ -3391,7 +3430,14 @@ impl State {
                     },
                     |ui, bh| {
                         egui::ScrollArea::vertical().id_salt("tb-enc-hash-in").max_height(bh).show(ui, |ui| {
-                            if ui.add(egui::TextEdit::multiline(&mut self.input).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(t("Gõ hoặc dán văn bản cần tính hash…"))).changed() {
+                            let id = egui::Id::NULL.with("tb-enc-hash-edit");
+                            if take_big_paste(ui.ctx(), id, &mut self.input) {
+                                self.dirty = true;
+                            }
+                            if too_long_to_edit(&self.input) {
+                                return long_text(ui, p, &self.input, bh);
+                            }
+                            if ui.add(egui::TextEdit::multiline(&mut self.input).id(id).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(t("Gõ hoặc dán văn bản cần tính hash…"))).changed() {
                                 self.dirty = true;
                             }
                         });
@@ -3493,7 +3539,14 @@ impl State {
                 },
                 |ui, bh| {
                     egui::ScrollArea::vertical().id_salt("tb-enc-hmac-in").max_height(bh).show(ui, |ui| {
-                        if ui.add(egui::TextEdit::multiline(&mut self.input).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(t("Gõ hoặc dán thông điệp cần ký…"))).changed() {
+                        let id = egui::Id::NULL.with("tb-enc-hmac-edit");
+                        if take_big_paste(ui.ctx(), id, &mut self.input) {
+                            self.dirty = true;
+                        }
+                        if too_long_to_edit(&self.input) {
+                            return long_text(ui, p, &self.input, bh);
+                        }
+                        if ui.add(egui::TextEdit::multiline(&mut self.input).id(id).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, bh)).hint_text(t("Gõ hoặc dán thông điệp cần ký…"))).changed() {
                             self.dirty = true;
                         }
                     });
@@ -3762,6 +3815,62 @@ fn mono_galley(ui: &egui::Ui, text: &str, wrap: f32, anywhere: bool) -> Arc<egui
     ui.fonts_mut(|f| f.layout_job(job))
 }
 
+/// The most bytes of text put in an editor: egui lays out every glyph on the UI thread, so a text
+/// of many MB freezes the app (and takes tens of times its size in memory).
+const EDIT_MAX: usize = 1 << 20;
+/// How much of a longer text is shown.
+const LONG_HEAD: usize = 50_000;
+
+/// Whether `text` is shown with [`long_text`] instead of an editor.
+pub(crate) fn too_long_to_edit(text: &str) -> bool {
+    text.len() > EDIT_MAX
+}
+
+/// The start of `s`, at most `max` bytes, cut between two characters.
+fn head_of(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Puts `new` in place of the characters `from..to` of `text` (past the end: at the end).
+fn replace_chars(text: &mut String, from: usize, to: usize, new: &str) {
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (a, b) = (at(from), at(to.max(from)));
+    text.replace_range(a..b, new);
+}
+
+/// Takes a paste that would make `text` too long to edit out of the events of the focused editor
+/// `id` and puts it in `text` itself, so the editor never lays it out. True when it did.
+pub(crate) fn take_big_paste(ctx: &egui::Context, id: egui::Id, text: &mut String) -> bool {
+    if !ctx.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    let room = EDIT_MAX.saturating_sub(text.len());
+    let pasted = ctx.input_mut(|i| {
+        let at = i.events.iter().position(|e| matches!(e, egui::Event::Paste(s) if s.len() > room))?;
+        match i.events.remove(at) {
+            egui::Event::Paste(s) => Some(s),
+            _ => None,
+        }
+    });
+    let Some(s) = pasted else { return false };
+    let sel = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()).map(|r| r.sorted_cursors().map(|c| c.index.0));
+    let [from, to] = sel.unwrap_or([usize::MAX; 2]);
+    replace_chars(text, from, to, &s);
+    true
+}
+
+/// A text too long for an editor: its size and its start, read only.
+pub(crate) fn long_text(ui: &mut egui::Ui, p: &Palette, text: &str, h: f32) {
+    let size = human_size(text.len() as u64);
+    ui.label(RichText::new(tf(format!("Văn bản dài ({}): chỉ hiện phần đầu và không sửa được ở đây; toàn bộ vẫn được dùng.", size))).size(11.5).color(kit::warn_text(p)));
+    let mut ro = head_of(text, LONG_HEAD);
+    ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_width(f32::INFINITY).min_size(egui::vec2(0.0, h)));
+}
+
 /// A token with header, payload and signature in three colours, as jwt.io shows it. The text is
 /// kept to the byte, so an editor can use it as its layout.
 fn jwt_job(tok: &str, p: &Palette, bg: Color32, font: egui::FontId, wrap: f32) -> egui::text::LayoutJob {
@@ -3847,10 +3956,13 @@ fn json_box(ui: &mut egui::Ui, p: &Palette, title: &str, json: &str, id: &str, r
                 }
             });
         });
+        if json.len() > PREVIEW {
+            ui.label(RichText::new(t("Kết quả dài: chỉ hiện một phần, nút Sao chép lấy toàn bộ.")).size(11.5).color(kit::warn_text(p)));
+        }
         egui::Frame::new().fill(p.bg2).corner_radius(6).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| {
-                let mut ro = json;
+                let mut ro = head_of(json, PREVIEW);
                 ui.add(egui::TextEdit::multiline(&mut ro).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).desired_rows(rows).desired_width(f32::INFINITY));
             });
         });
@@ -3860,6 +3972,19 @@ fn json_box(ui: &mut egui::Ui, p: &Palette, title: &str, json: &str, id: &str, r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_texts_are_cut_and_pasted_by_character() {
+        assert_eq!(head_of("việt", 100), "việt");
+        assert_eq!(head_of("việt", 3), "vi");
+        let mut s = String::from("aệc");
+        replace_chars(&mut s, 1, 2, "XY");
+        assert_eq!(s, "aXYc");
+        replace_chars(&mut s, usize::MAX, usize::MAX, "!");
+        assert_eq!(s, "aXYc!");
+        replace_chars(&mut s, 0, 0, "<");
+        assert_eq!(s, "<aXYc!");
+    }
 
     #[test]
     fn base64_rfc4648_vectors() {
@@ -3951,6 +4076,17 @@ mod tests {
         assert_eq!(hex_decode("0x00").unwrap(), vec![0]);
         assert!(hex_decode("486").is_err());
         assert!(hex_decode("4g").unwrap_err().contains('2'));
+        // Digits are never paired across a separator or prefix.
+        assert_eq!(hex_decode("0x1, 0x2").unwrap(), [1, 2]);
+        assert_eq!(hex_decode("0x0, 0x1, 0x2, 0x3").unwrap(), [0, 1, 2, 3]);
+        assert_eq!(hex_decode("0:1a:2b:3").unwrap(), [0, 0x1a, 0x2b, 3]);
+        assert_eq!(hex_decode("\\x4\\x5").unwrap(), [4, 5]);
+        assert_eq!(hex_decode("4 8 6 5").unwrap(), [4, 8, 6, 5]);
+        assert_eq!(hex_decode("4865\n6c6c").unwrap(), b"Hell");
+        assert_eq!(hex_decode(" ").unwrap(), b"");
+        for bad in ["4", "0x1", "486 5", "486 900", "4865 7"] {
+            assert!(hex_decode(bad).is_err(), "{bad}");
+        }
         assert!(hex_dump(b"Hello", 512).starts_with("00000000  48 65 6c 6c 6f"));
     }
 
