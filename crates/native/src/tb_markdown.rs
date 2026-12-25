@@ -744,6 +744,7 @@ fn preview_events(evs: Vec<Event<'_>>, print: bool) -> Vec<Event<'_>> {
                 None => out.push(Event::End(TagEnd::BlockQuote(k))),
             },
             Event::Html(s) if print => out.push(Event::Html(open_details(&s).into())),
+            Event::InlineHtml(s) if print => out.push(Event::InlineHtml(open_details(&s).into())),
             Event::Text(s) if !in_code => match crate::preview::mark_split(&s) {
                 Some(parts) => {
                     for (mark, part) in parts {
@@ -4930,6 +4931,9 @@ mod tests {
         assert_eq!((p.matches("<details").count(), p.matches(" open").count()), (2, 2), "{p}");
         assert!(p.contains("<details class=\"markdown-alert markdown-alert-faq\" open>") && p.contains("<details open><summary>S"), "{p}");
         assert!(p.contains("<code>&lt;details&gt;</code>"));
+        // A tag in the middle of a line too, and a callout in a list.
+        assert!(html_page("Xem <details><summary>S</summary>ẩn</details>\n", "x", true).contains("<details open><summary>"));
+        assert!(html_page("- > [!tip]- A\n  > x\n", "x", true).contains("markdown-alert-tip\" open>"));
         // On screen they stay folded.
         assert!(!html_page(s, "x", false).contains(" open"));
         assert_eq!(open_details("<DETAILS class=a>ẩ<detailsx>"), "<DETAILS open class=a>ẩ<detailsx>");
