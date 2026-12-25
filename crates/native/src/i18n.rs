@@ -9200,6 +9200,12 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã xuất HTML: {name}. Không nhúng {n} ảnh vì quá lớn; cần giữ các tệp ảnh đi kèm", "Exported HTML: {name}. {n} images were too big to embed; keep the image files with it"),
             ("{} / {n} dòng chữ", "{} / {n} lines"),
             ("Kết quả chưa đủ: vượt 16 MB, hoặc lệnh đã thoát mà việc chạy nền vẫn còn ghi ra.", "Output is incomplete: over 16 MB, or the command ended while a background job was still writing."),
+            ("Một số ký tự không đọc được theo bảng mã {} và hiện là “\u{fffd}”. Hãy chọn bảng mã khác ở tab Văn bản nguồn trước khi sửa.", "Some characters could not be read as {} and show as “\u{fffd}”. Pick another encoding in the Source text tab before editing."),
+            ("File có ký tự không đọc được", "The file has unreadable characters"),
+            ("Lưu sẽ ghi “\u{fffd}” đè lên các ký tự đó, không lấy lại được. Để giữ chúng, bấm Huỷ rồi chọn bảng mã khác ở tab Văn bản nguồn.", "Saving writes “\u{fffd}” over those characters, and they cannot be recovered. To keep them, click Cancel and pick another encoding in the Source text tab."),
+            ("Bỏ tên cột đã đặt?", "Drop the column names you gave?"),
+            ("Lấy dòng đầu làm tiêu đề sẽ thay các tên cột bạn đã đặt. Không hoàn tác được.", "Using the first row as the header replaces the column names you gave. This cannot be undone."),
+            ("Dùng dòng đầu", "Use the first row"),
         ])
     })
 }
