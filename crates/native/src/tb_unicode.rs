@@ -2200,12 +2200,29 @@ struct Opts {
     /// The "cut to a limit" tool of the length tab.
     cut_limit: usize,
     cut_unit: LenUnit,
+    /// The characters last copied or picked on the lookup tab, newest first.
+    recent: String,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { tab: Tab::Chars, filter: Filter::All, dedup: false, clean: CleanOpts::default(), vn: VnOut::Nfc, dd: true, cut_limit: 280, cut_unit: LenUnit::Graphemes }
+        Opts { tab: Tab::Chars, filter: Filter::All, dedup: false, clean: CleanOpts::default(), vn: VnOut::Nfc, dd: true, cut_limit: 280, cut_unit: LenUnit::Graphemes, recent: String::new() }
     }
+}
+
+/// How many recently used characters are kept.
+const RECENT_MAX: usize = 24;
+
+/// `c` moved (or added) to the front of the recent characters.
+fn push_recent(list: &str, c: char) -> String {
+    std::iter::once(c).chain(list.chars().filter(|&x| x != c)).take(RECENT_MAX).collect()
+}
+
+/// The height of the input box: its text's, estimated from the counts and the characters that fit
+/// in a row, so a short text leaves the room to the results; at most `cap`.
+fn input_height(lines: usize, chars: usize, per_row: usize, cap: f32) -> f32 {
+    let rows = lines + chars / per_row.max(1);
+    (rows.min(1000) as f32 * 16.0 + 24.0).clamp(76.0, cap.max(76.0))
 }
 
 fn saved_path() -> PathBuf {
@@ -2471,6 +2488,17 @@ impl State {
         self.sel = None;
     }
 
+    /// Brings back the text kept for undo; the current one takes its place, so what was typed
+    /// since is not lost and a second click redoes.
+    fn undo(&mut self) {
+        let Some(u) = self.undo.take() else { return };
+        let cur = std::mem::take(&mut self.input);
+        if !cur.is_empty() && cur != u {
+            self.undo = Some(cur);
+        }
+        self.set_input(u);
+    }
+
     fn busy(&self) -> bool {
         self.an_gen != self.gen && self.job.running()
     }
@@ -2528,8 +2556,14 @@ impl State {
                     self.focus_lookup = true;
                 }
                 if self.o.tab != Tab::Lookup {
+                    // Icons only when the labels do not fit: the last button dropped to a row of
+                    // its own, and the page jumped when it came and went.
+                    let w = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
+                    let need = 13.0 + 8.0 + w(t("Ví dụ")) + 8.0 + 30.0 + 8.0 + w(t("Hoàn tác"));
+                    let compact = ui.available_size_before_wrap().x < need;
+                    let label = |s: &'static str| if compact { "" } else { s };
                     kit::tb_sep(ui, p);
-                    if kit::btn(ui, p, "note", t("Ví dụ")).on_hover_text(t("Điền một đoạn mẫu có ký tự vô hình, NFD và chữ giả Latin")).clicked() {
+                    if kit::btn(ui, p, "note", label(t("Ví dụ"))).on_hover_text(t("Điền một đoạn mẫu có ký tự vô hình, NFD và chữ giả Latin")).clicked() {
                         // Nothing to undo when the box was empty (the button would bring back nothing).
                         let old = std::mem::take(&mut self.input);
                         if !old.is_empty() && old != SAMPLE {
@@ -2541,11 +2575,8 @@ impl State {
                         self.undo = Some(std::mem::take(&mut self.input));
                         self.changed();
                     }
-                    if let Some(u) = self.undo.clone() {
-                        if kit::btn(ui, p, "history", t("Hoàn tác")).on_hover_text(t("Trả lại văn bản trước lần thay đổi gần nhất")).clicked() {
-                            self.undo = None;
-                            self.set_input(u);
-                        }
+                    if self.undo.is_some() && kit::btn(ui, p, "history", label(t("Hoàn tác"))).on_hover_text(t("Hoàn tác: trả lại văn bản trước lần thay đổi gần nhất (bấm lần nữa để làm lại)")).clicked() {
+                        self.undo();
                     }
                 }
             });
@@ -2560,7 +2591,9 @@ impl State {
                 egui::ScrollArea::vertical().id_salt("tb-uni-lookup").auto_shrink([false, false]).show(ui, |ui| self.lookup_ui(ui, p));
             } else {
                 let h = ui.available_height();
-                let input_h = (h * if self.o.tab == Tab::Chars { 0.26 } else { 0.3 }).clamp(76.0, 220.0);
+                let cap = (h * if self.o.tab == Tab::Chars { 0.26 } else { 0.3 }).clamp(76.0, 220.0);
+                let (lines, chars) = self.an.as_ref().map_or((0, 0), |a| (a.stats.lines, a.stats.graphemes));
+                let input_h = input_height(lines, chars, ((ui.available_width() - 16.0) / 7.5).max(1.0) as usize, cap);
                 self.input_ui(ui, p, input_h);
                 ui.add_space(6.0);
                 self.stats_ui(ui, p);
@@ -2821,7 +2854,40 @@ impl State {
             return;
         }
         let s = &a.stats;
+        // The action comes first: under the ten options it was below the fold of a small window.
+        // Keyed by the input's generation, not the analysis': while a big text is still being
+        // analysed, a result made from the older text would overwrite the newer edits on "apply".
+        let key_ok = self.clean_cache.as_ref().is_some_and(|c| c.0 == self.gen && c.1 == self.o.clean);
+        if !key_ok {
+            let r = clean(&self.input, &self.o.clean);
+            self.clean_cache = Some((self.gen, self.o.clean.clone(), Arc::new(r)));
+        }
+        let res = self.clean_cache.as_ref().map(|c| c.2.clone()).unwrap_or_default();
+        let rest = s.odd_of(Odd::Replacement) + s.odd_of(Odd::PrivateUse);
+        if rest > 0 {
+            notice(ui, p, "alert", &tf(format!("{rest} ký tự lỗi giải mã (U+FFFD) hoặc vùng dùng riêng không tự sửa được: chữ gốc đã mất hoặc chỉ một phông hiểu được.")), AMBER);
+            ui.add_space(8.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            let ctx = ui.ctx().clone();
+            let changes = res.1;
+            let can = changes > 0 && res.0 != self.input;
+            if ui.add_enabled(can, kit::primary(t("Làm sạch văn bản"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
+                self.undo = Some(std::mem::take(&mut self.input));
+                self.set_input(res.0.clone());
+                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã đổi hoặc xoá {changes} ký tự")));
+            }
+            if kit::btn(ui, p, "copy", t("Sao chép bản sạch")).clicked() {
+                ctx.copy_text(res.0.clone());
+                kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép bản sạch"));
+            }
+            let msg = if can { tf(format!("Sẽ đổi hoặc xoá {changes} ký tự")) } else { t("Không còn gì cần làm sạch theo lựa chọn này").to_string() };
+            ui.label(RichText::new(msg).size(12.5).color(if can { p.fg2 } else { kit::ok_text(p) }));
+        });
+        ui.add_space(10.0);
         card(ui, p, t("Sẽ làm sạch"), |ui| {
+            let before = self.o.clean.clone();
             let o = &mut self.o.clean;
             let items: [(&mut bool, &str, &str, usize); 10] = [
                 (&mut o.invisible, t("Xoá ký tự vô hình"), "ZWSP, ZWNJ, WJ, BOM, SHY", s.odd_of(Odd::Invisible)),
@@ -2847,37 +2913,10 @@ impl State {
                     }
                 });
             }
-        });
-        // Keyed by the input's generation, not the analysis': while a big text is still being
-        // analysed, a result made from the older text would overwrite the newer edits on "apply".
-        let key_ok = self.clean_cache.as_ref().is_some_and(|c| c.0 == self.gen && c.1 == self.o.clean);
-        if !key_ok {
-            let r = clean(&self.input, &self.o.clean);
-            self.clean_cache = Some((self.gen, self.o.clean.clone(), Arc::new(r)));
-        }
-        let res = self.clean_cache.as_ref().map(|c| c.2.clone()).unwrap_or_default();
-        ui.add_space(8.0);
-        let rest = s.odd_of(Odd::Replacement) + s.odd_of(Odd::PrivateUse);
-        if rest > 0 {
-            notice(ui, p, "alert", &tf(format!("{rest} ký tự lỗi giải mã (U+FFFD) hoặc vùng dùng riêng không tự sửa được: chữ gốc đã mất hoặc chỉ một phông hiểu được.")), AMBER);
-            ui.add_space(8.0);
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-            let ctx = ui.ctx().clone();
-            let changes = res.1;
-            let can = changes > 0 && res.0 != self.input;
-            if ui.add_enabled(can, kit::primary(t("Làm sạch văn bản"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
-                self.undo = Some(std::mem::take(&mut self.input));
-                self.set_input(res.0.clone());
-                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã đổi hoặc xoá {changes} ký tự")));
+            // The row above was drawn with the options as they were.
+            if self.o.clean != before {
+                ui.ctx().request_repaint();
             }
-            if kit::btn(ui, p, "copy", t("Sao chép bản sạch")).clicked() {
-                ctx.copy_text(res.0.clone());
-                kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép bản sạch"));
-            }
-            let msg = if can { tf(format!("Sẽ đổi hoặc xoá {changes} ký tự")) } else { t("Không còn gì cần làm sạch theo lựa chọn này").to_string() };
-            ui.label(RichText::new(msg).size(12.5).color(if can { p.fg2 } else { kit::ok_text(p) }));
         });
         ui.add_space(10.0);
         card(ui, p, t("Văn bản, ký tự lạ được đánh dấu"), |ui| {
@@ -3020,6 +3059,7 @@ impl State {
             // Name results are on screen: no need for the lookup's help.
             Ok(v) if v.is_empty() && !self.name_q.trim().is_empty() => return,
             Ok(v) if v.is_empty() => {
+                self.recent_ui(ui, p);
                 let mut pick = None;
                 kit::empty_state(ui, p, "search", t("Tra ký tự theo mã"), t("Gõ mã theo kiểu nào cũng được: U+, HTML, JavaScript, Rust, Python, CSS, URL, hoặc dán chính ký tự."), |ui| {
                     // Centred by its measured width where the row fits, wrapping in a narrow window.
@@ -3104,6 +3144,7 @@ impl State {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.focus_name = true;
         }
+        let mut enter = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             crate::icons::show(ui, "search", 15.0, p.fg3);
@@ -3116,7 +3157,8 @@ impl State {
                     .min_size(egui::vec2(0.0, 30.0))
                     .hint_text(t("Tìm theo tên: heart, arrow, dong, e circumflex, tim, mũi tên…")),
             );
-            let r = r.on_hover_text(t("Tìm ký tự và emoji theo tên tiếng Anh (hoặc vài từ khoá tiếng Việt).\n\nPhím tắt:\nCtrl+F: tới ô tìm theo tên\nEsc: xoá ô\nBấm một ô kết quả: tra mã; chuột phải: sao chép"));
+            let r = r.on_hover_text(t("Tìm ký tự và emoji theo tên tiếng Anh (hoặc vài từ khoá tiếng Việt).\n\nPhím tắt:\nCtrl+F: tới ô tìm theo tên\nEsc: xoá ô\nEnter: tra kết quả đầu tiên\nBấm một ô kết quả: tra mã; chuột phải: sao chép"));
+            enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if std::mem::take(&mut self.focus_name) {
                 r.request_focus();
             }
@@ -3143,31 +3185,65 @@ impl State {
         }
         let more = res.len() > MAX;
         ui.label(RichText::new(if more { tf(format!("Hơn {MAX} kết quả, hiện {MAX} đầu")) } else { tf(format!("{} kết quả", res.len())) }).size(12.0).color(p.fg3));
-        let mut open: Option<char> = None;
+        let mut open: Option<char> = if enter { res.first().map(|r| r.0) } else { None };
+        let mut copied: Option<char> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
             for (c, n) in res.iter().take(MAX) {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
-                let (h, _) = kit::anim(ui, &resp);
-                ui.painter().rect(rect, 6.0, kit::mix(p.bg2, p.bg3, h), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                let s = match glyph_drawn(ui, *c, None) {
-                    Glyph::Tag(s) => s,
-                    Glyph::Text(s) => s,
-                };
-                let size = if s.chars().count() > 2 { 10.5 } else { 22.0 };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, s, egui::FontId::proportional(size), p.fg);
-                let resp = resp.on_hover_text(format!("{}  {n}", ucode(*c)));
+                let resp = char_tile(ui, p, *c, n);
                 if resp.clicked() {
                     open = Some(*c);
                 }
                 if resp.secondary_clicked() {
-                    ctx.copy_text(c.to_string());
-                    kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {c}")));
+                    copied = Some(*c);
                 }
             }
         });
+        self.picked(&ctx, open, copied);
+    }
+
+    /// A tile of the lookup tab was clicked (look it up) or right-clicked (copy it).
+    fn picked(&mut self, ctx: &egui::Context, open: Option<char>, copied: Option<char>) {
+        if let Some(c) = copied {
+            ctx.copy_text(c.to_string());
+            kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã sao chép {c}")));
+        }
         if let Some(c) = open {
             self.lookup = ucode(c);
+        }
+        if let Some(c) = open.or(copied) {
+            self.o.recent = push_recent(&self.o.recent, c);
+        }
+    }
+
+    /// The characters last copied or picked, while nothing is being looked up.
+    fn recent_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        if self.o.recent.is_empty() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let (mut open, mut copied, mut clear) = (None, None, false);
+        ui.horizontal(|ui| {
+            ui.set_min_height(24.0);
+            ui.label(RichText::new(t("Gần đây")).family(crate::theme::semibold()).size(13.0));
+            clear = kit::icon_btn(ui, p, "close", t("Xoá danh sách gần đây")).clicked();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for c in self.o.recent.chars() {
+                let nm = name(c).unwrap_or_else(|| block(c).to_string());
+                let resp = char_tile(ui, p, c, &nm);
+                if resp.clicked() {
+                    open = Some(c);
+                }
+                if resp.secondary_clicked() {
+                    copied = Some(c);
+                }
+            }
+        });
+        self.picked(&ctx, open, copied);
+        if clear {
+            self.o.recent.clear();
         }
     }
 
@@ -3397,7 +3473,7 @@ impl State {
                         let mut job = egui::text::LayoutJob::default();
                         let plain = egui::TextFormat { font_id: egui::FontId::monospace(14.0), color: p.fg, ..Default::default() };
                         let bad = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
-                        let hid = egui::TextFormat { font_id: egui::FontId::monospace(10.5), color: kit::warn_text(p), background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
+                        let hid = egui::TextFormat { valign: egui::Align::Center, font_id: egui::FontId::monospace(10.5), color: kit::warn_text(p), background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
                         for c in f.word.chars() {
                             if is_hidden(c) {
                                 job.append(&format!(" {} ", tag(c)), 0.0, hid.clone());
@@ -3505,6 +3581,7 @@ impl State {
                     }
                 }
                 if resp.on_hover_text(t("Bấm để sao chép ký tự")).clicked() {
+                    self.o.recent = push_recent(&self.o.recent, c);
                     ctx.copy_text(c.to_string());
                     kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép ký tự"));
                 }
@@ -3541,6 +3618,7 @@ impl State {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if kit::btn(ui, p, "copy", t("Ký tự")).clicked() {
+                            self.o.recent = push_recent(&self.o.recent, c);
                             ctx.copy_text(c.to_string());
                             kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép ký tự"));
                         }
@@ -3780,6 +3858,20 @@ impl Cols {
 
 // ---------- widgets ----------
 
+/// A character on a 44 px tile, its code and name on hover.
+fn char_tile(ui: &mut egui::Ui, p: &Palette, c: char, name: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+    let (h, _) = kit::anim(ui, &resp);
+    ui.painter().rect(rect, 6.0, kit::mix(p.bg2, p.bg3, h), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    kit::focus_ring(ui, p, &resp, rect, 6.0);
+    let s = match glyph_drawn(ui, c, odd(None, c, None)) {
+        Glyph::Tag(s) | Glyph::Text(s) => s,
+    };
+    let size = if s.chars().count() > 2 { 10.5 } else { 22.0 };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, s, egui::FontId::proportional(size), p.fg);
+    resp.on_hover_text(format!("{}  {name}", ucode(c)))
+}
+
 fn readable(c: Color32, p: &Palette) -> Color32 {
     crate::theme::readable(c, p.bg, p.fg, 4.5)
 }
@@ -3895,7 +3987,7 @@ fn marked_job(a: &Analysis, p: &Palette, width: f32) -> egui::text::LayoutJob {
     job.wrap.max_width = width;
     let plain = egui::TextFormat { font_id: egui::FontId::monospace(13.0), color: p.fg, ..Default::default() };
     let col = kit::warn_text(p);
-    let mark = egui::TextFormat { font_id: egui::FontId::monospace(10.5), color: col, background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
+    let mark = egui::TextFormat { valign: egui::Align::Center, font_id: egui::FontId::monospace(10.5), color: col, background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
     let look = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
     let mut run = String::new();
     for (i, &c) in a.chars.iter().enumerate().take(PREVIEW_CHARS) {
@@ -4285,6 +4377,37 @@ mod tests {
         assert_eq!(save_wait(t0, t0 + std::time::Duration::from_millis(300)), Some(SAVE_DEBOUNCE - std::time::Duration::from_millis(300)));
         assert_eq!(save_wait(t0, t0 + SAVE_DEBOUNCE), None);
         assert_eq!(save_wait(t0 + SAVE_DEBOUNCE, t0), Some(SAVE_DEBOUNCE));
+    }
+
+    #[test]
+    fn recent_characters() {
+        assert_eq!(push_recent("", '₫'), "₫");
+        assert_eq!(push_recent("ab₫", '₫'), "₫ab");
+        let full: String = (0..RECENT_MAX as u32).filter_map(|i| char::from_u32(0x4E00 + i)).collect();
+        let next = push_recent(&full, 'x');
+        assert_eq!((next.chars().count(), next.chars().next()), (RECENT_MAX, Some('x')));
+    }
+
+    #[test]
+    fn input_box_follows_its_text() {
+        assert_eq!(input_height(2, 60, 100, 220.0), 76.0);
+        assert_eq!(input_height(6, 60, 100, 220.0), 120.0);
+        assert_eq!(input_height(1, 100_000, 100, 220.0), 220.0);
+        assert_eq!(input_height(50, 0, 0, 40.0), 76.0);
+    }
+
+    #[test]
+    fn undo_keeps_what_was_typed_since() {
+        let mut s = State::default();
+        s.input = "new".into();
+        s.undo = Some("old".into());
+        s.undo();
+        assert_eq!((s.input.as_str(), s.undo.as_deref()), ("old", Some("new")));
+        s.undo();
+        assert_eq!((s.input.as_str(), s.undo.as_deref()), ("new", Some("old")));
+        s.input.clear();
+        s.undo();
+        assert_eq!((s.input.as_str(), s.undo.as_deref()), ("old", None));
     }
 
     #[test]
