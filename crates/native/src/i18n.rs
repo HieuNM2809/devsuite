@@ -9102,6 +9102,13 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các tab khác", "Other tabs"),
             ("Chưa lưu: {place} còn giá trị đã ẩn (••••), lưu sẽ ghi đè giá trị thật trong Relay. Hãy nhập lại giá trị đó rồi lưu.", "Not saved: {place} still has a hidden value (••••), and saving would overwrite the real one in Relay. Enter that value again, then save."),
             ("Lịch sử không giữ giá trị bí mật: đã dùng giá trị trong request đã lưu, có thể khác lúc gửi.", "The history does not keep secret values: the ones in the saved request were used, which may differ from those sent."),
+            ("Thường", "Normal"),
+            ("Thứ Hai tuần sau", "Next Monday"),
+            ("Phím tắt:\nCtrl+N — ghi chú mới\nCtrl+F — tìm ghi chú (gõ #thẻ để lọc theo thẻ)\nCtrl+E — chuyển Soạn / Xem trước\nCtrl+Shift+P — ghim / bỏ ghim\nCtrl+Shift+S — xuất ghi chú ra tệp .md\nCtrl+D — nhân bản ghi chú\nCtrl+B / Ctrl+I khi soạn — in đậm / in nghiêng\nEnter trong danh sách — thêm mục (Enter ở mục trống để kết thúc)\nTab / Shift+Tab trong danh sách — thụt vào / lùi ra\n↑ / ↓ — chọn ghi chú trước / sau\nEsc trong ô tìm — xoá tìm kiếm\n\n[[tiêu đề]] trong nội dung — liên kết tới ghi chú khác (bấm ở chế độ Xem trước để mở; chưa có thì tạo mới)", "Shortcuts:\nCtrl+N — new note\nCtrl+F — search notes (type #tag to filter by tag)\nCtrl+E — switch Edit / Preview\nCtrl+Shift+P — pin / unpin\nCtrl+Shift+S — export the note to a .md file\nCtrl+D — duplicate the note\nCtrl+B / Ctrl+I while editing — bold / italic\nEnter in a list — new item (Enter on an empty item ends the list)\nTab / Shift+Tab in a list — indent / outdent\n↑ / ↓ — previous / next note\nEsc in the search box — clear the search\n\n[[title]] in the text — link to another note (click it in Preview to open it; created if it does not exist)"),
+            ("Thêm việc", "Add task"),
+            ("Đặt hạn", "Set due date"),
+            ("Ngày khác…", "Another date…"),
+            ("Bỏ hạn", "Clear due date"),
         ])
     })
 }
