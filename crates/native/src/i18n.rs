@@ -9305,6 +9305,19 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Dùng dấu chấm cho số lẻ, vd. 1.5", "Use a dot for decimals, e.g. 1.5"),
             ("Dấu chấm không dùng để nhóm hàng nghìn, viết 1,250,000 hoặc 1250000", "Dots do not group thousands here, write 1,250,000 or 1250000"),
             ("Sửa thành {}", "Change to {}"),
+            ("Mở tệp văn bản (Ctrl+O)", "Open text file (Ctrl+O)"),
+            ("Mở tệp văn bản (Ctrl+O, hoặc kéo thả)", "Open a text file (Ctrl+O, or drag and drop)"),
+            ("Đang xử lý, chưa lưu được: thử lại khi xong", "Still working, nothing to save yet: try again when it is done"),
+            ("Phím tắt:\nCtrl+O  mở tệp văn bản\nCtrl+S  lưu kết quả ra tệp\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào", "Shortcuts:\nCtrl+O  open a text file\nCtrl+S  save the result to a file\nCtrl+Shift+C  copy result\nCtrl+Shift+S  use result as input"),
+            ("Phím tắt: F3 / Shift+F3 kết quả tiếp / trước; Alt+I, M, S, X, U bật tắt cờ; Ctrl+O mở tệp làm văn bản thử.", "Shortcuts: F3 / Shift+F3 next / previous match; Alt+I, M, S, X, U toggle flags; Ctrl+O open a file as the test text."),
+            ("Lưu cả cờ, chuỗi thay thế và ca kiểm thử, không lưu văn bản mở từ tệp; trùng tên thì ghi đè.", "Saves the flags, replacement and tests too, but not a text opened from a file; the same name overwrites."),
+            ("Thả tệp văn bản để dùng làm văn bản thử", "Drop a text file to use it as the test text"),
+            ("Thả tệp văn bản để soi từng ký tự", "Drop a text file to inspect its characters"),
+            ("Đã mở {name}: tệp lớn ({:.1} MB) nên chỉ nạp 1 MB đầu", "Opened {name}: the file is large ({:.1} MB), so only the first 1 MB was loaded"),
+            ("{} chỗ trong tệp không giải mã được nên hiện là � (U+FFFD): ký tự này không có sẵn trong tệp.", "{} places in the file could not be decoded and show as � (U+FFFD): that character is not in the file itself."),
+            ("Tệp lớn ({:.1} MB): chỉ nạp và soi 1 MB đầu.", "Large file ({:.1} MB): only the first 1 MB is loaded and inspected."),
+            ("Token quá dài ({}): chỉ đọc được token tối đa 1 MB.", "The token is too long ({}): tokens up to 1 MB can be read."),
+            ("Nội dung dán quá dài ({}): ô này nhận tối đa 64 KB", "The pasted text is too long ({}): this box takes at most 64 KB"),
         ];
     static D: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     D.get_or_init(|| TABLE.iter().copied().collect())
