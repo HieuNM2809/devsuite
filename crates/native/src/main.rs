@@ -540,6 +540,99 @@ fn nav_key(m: egui::Modifiers, key: egui::Key) -> Option<usize> {
     KEYS.iter().position(|k| *k == key)
 }
 
+/// Whether the page on screen has its own use for a key the shell would take first (Ctrl+K,
+/// Ctrl+Shift+N, Ctrl+digits): what its tooltips promise works, as in the tool's own window.
+/// `page` is the Toolbox page on screen; `md_editor`: the Markdown page's editor has the keyboard.
+fn tool_keeps(t: Tool, page: Option<&str>, md_editor: bool, m: egui::Modifiers, key: egui::Key) -> bool {
+    use egui::Key;
+    if !m.ctrl || m.alt {
+        return false;
+    }
+    match (t, key, m.shift) {
+        // Ctrl+K is the shell's (cut to the end of the line), Ctrl+0 the default font size.
+        (Tool::Terminal, Key::K | Key::Num0, false) => true,
+        // Its tabs. Not used (no server chosen, a dialog open): the shell acts after the page.
+        (Tool::Linux, Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6, false) => true,
+        // New folder.
+        (Tool::OneDrive, Key::N, true) => true,
+        // A link; the quick converter.
+        (Tool::Toolbox, Key::K, false) => page == Some("units") || (page == Some("markdown") && md_editor),
+        _ => false,
+    }
+}
+
+/// Takes the first Ctrl+digit press of a tool in `vis` out of the input, except those `keeps`
+/// leaves to the tool on screen.
+fn take_nav_key(ctx: &egui::Context, vis: &[Tool], keeps: impl Fn(egui::Modifiers, egui::Key) -> bool) -> Option<Tool> {
+    ctx.input_mut(|i| {
+        let mut hit = None;
+        i.events.retain(|e| match e {
+            egui::Event::Key { key, pressed: true, modifiers, .. } if hit.is_none() && !keeps(*modifiers, *key) => match nav_key(*modifiers, *key).and_then(|n| vis.get(n).copied()) {
+                Some(t) => {
+                    hit = Some(t);
+                    false
+                }
+                None => true,
+            },
+            _ => true,
+        });
+        hit
+    })
+}
+
+/// Terminal's Ctrl+= / Ctrl+- / Ctrl+0 set its own font size: taken once it has read them, or egui
+/// would zoom the whole app as well at the end of the frame.
+fn eat_zoom_keys(ctx: &egui::Context) {
+    use egui::Key;
+    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Equals | Key::Plus | Key::Minus | Key::Num0, modifiers, .. } if modifiers.ctrl && !modifiers.alt)));
+}
+
+/// Whether the main window is minimised: nothing is drawn in it then, and `App::ui` may not run.
+fn hidden(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().visible()) == Some(false)
+}
+
+/// Windows is shutting down or signing out: no question may hold that up.
+#[cfg(windows)]
+fn windows_closing() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+#[cfg(not(windows))]
+fn windows_closing() -> bool {
+    false
+}
+
+/// Whether closing the main window has to be asked about first.
+fn close_needs_ask(losses: usize, confirmed: bool, restarting: bool, shot: bool, shutdown: bool) -> bool {
+    losses > 0 && !confirmed && !restarting && !shot && !shutdown
+}
+
+/// What the shell asks of the tools besides drawing. A tool that has something to say has an
+/// inherent `pub fn` of the same name and parameters, which Rust picks over these empty ones.
+#[allow(dead_code)]
+trait ToolHooks {
+    /// Work in progress that closing DevSuite would cut off, in the user's words; None when idle
+    /// (an idle shell or a finished command is not work).
+    fn busy(&self) -> Option<String> {
+        None
+    }
+    /// Takes in finished background work and goes on with the next step while the tool is not
+    /// drawn. Must not draw or open a window, and must not ask for frames when nothing runs.
+    fn background(&mut self, _ctx: &egui::Context) {}
+    /// Writes what is only in memory yet, now.
+    fn flush(&mut self) {}
+}
+
+impl ToolHooks for git::Git {}
+impl ToolHooks for api::Api {}
+impl ToolHooks for database::Database {}
+impl ToolHooks for linux::Linux {}
+impl ToolHooks for onedrive::OneDrive {}
+impl ToolHooks for terminal::Terminal {}
+impl ToolHooks for code::Code {}
+
 fn settings_path() -> PathBuf {
     devsuite_server::default_data_dir().join("native.json")
 }
@@ -631,6 +724,88 @@ struct ArkeDock {
     follow: u8,
 }
 
+/// Arke's window docked in this process's main window, and its process. Only a direct child window
+/// of another process, run from the same file name as `exe`, counts (the Calendar's is our own).
+#[cfg(windows)]
+fn docked_window(exe: &std::path::Path) -> Option<(isize, u32)> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowThreadProcessId, GW_CHILD, GW_HWNDNEXT};
+    struct Search {
+        name: String,
+        me: u32,
+        found: Option<(isize, u32)>,
+    }
+    fn exe_of(pid: u32) -> Option<String> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+            let _ = CloseHandle(h);
+            ok.then(|| String::from_utf16_lossy(&buf[..n as usize]))
+        }
+    }
+    unsafe fn pid_of(h: HWND) -> u32 {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid as *mut u32)) };
+        pid
+    }
+    unsafe extern "system" fn each(top: HWND, lp: LPARAM) -> windows_core::BOOL {
+        let s = unsafe { &mut *(lp.0 as *mut Search) };
+        unsafe {
+            if pid_of(top) != s.me {
+                return true.into();
+            }
+            let mut kid = GetWindow(top, GW_CHILD).ok();
+            // Bounded: the list can change while it is walked.
+            for _ in 0..256 {
+                let Some(h) = kid else { break };
+                let pid = pid_of(h);
+                if pid != 0 && pid != s.me && exe_of(pid).is_some_and(|p| p.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case(&s.name))) {
+                    s.found = Some((h.0 as isize, pid));
+                    return false.into();
+                }
+                kid = GetWindow(h, GW_HWNDNEXT).ok();
+            }
+        }
+        true.into()
+    }
+    let mut s = Search { name: exe.file_name()?.to_string_lossy().into_owned(), me: unsafe { GetCurrentProcessId() }, found: None };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut Search as isize));
+    }
+    s.found
+}
+
+/// Whether that window was closed (its handle is gone, or names another program's window by now).
+/// A hidden or hung one still exists.
+#[cfg(windows)]
+fn window_gone((h, pid): (isize, u32)) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+    let h = HWND(h as *mut core::ffi::c_void);
+    let mut now = 0u32;
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return true;
+        }
+        GetWindowThreadProcessId(h, Some(&mut now as *mut u32));
+    }
+    now != pid
+}
+
+#[cfg(not(windows))]
+fn docked_window(_exe: &std::path::Path) -> Option<(isize, u32)> {
+    None
+}
+
+#[cfg(not(windows))]
+fn window_gone(_w: (isize, u32)) -> bool {
+    false
+}
+
 /// The overlays of the shell and the tools on screen (this frame or the last): menus, popups,
 /// dialogs and windows, not tooltips and toasts.
 fn overlays(ctx: &egui::Context) -> Vec<egui::LayerId> {
@@ -651,6 +826,8 @@ impl ArkeDock {
         std::thread::spawn(move || {
             // Arke is docked and shown: its pop-ups need watching.
             let mut live = false;
+            // Its window: closed with its own close button, nothing else tells.
+            let mut window = None;
             loop {
                 let next = if live {
                     match rx.recv_timeout(std::time::Duration::from_millis(500)) {
@@ -666,6 +843,15 @@ impl ArkeDock {
                 };
                 let Some(first) = next else {
                     devsuite_server::arke_dock::tick();
+                    if let Some(exe) = exe2.as_ref().filter(|_| window.is_some_and(window_gone)) {
+                        window = None;
+                        live = false;
+                        // Lets the backend forget the window too; there is nothing left to hide.
+                        let hide = devsuite_server::arke_dock::DockReq { action: "hide".into(), path: None, x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+                        let _ = devsuite_server::arke_dock::dock(exe, &hide);
+                        ph.store(ARKE_CLOSED, SeqCst);
+                        ctx.request_repaint();
+                    }
                     continue;
                 };
                 let mut queue = vec![first];
@@ -684,6 +870,7 @@ impl ArkeDock {
                             if req.action == "show" {
                                 ph.store(ARKE_DOCKED, SeqCst);
                                 er.lock().unwrap().clear();
+                                window = docked_window(exe);
                             } else if v.get("docked") == Some(&serde_json::Value::Bool(false)) {
                                 ph.store(ARKE_CLOSED, SeqCst);
                             } else if req.action == "close" || req.action == "release" {
@@ -872,9 +1059,20 @@ struct App {
     in_popout: Option<Tool>,
     /// A popped-out window to bring to the front.
     focus_popout: Option<Tool>,
-    /// Where popped-out windows are now; written into the settings when they are saved
-    /// (the window builder keeps reading the saved place, so a move is never fought).
+    /// Where popped-out windows are now; written into the settings when they are saved.
     popout_live: std::collections::BTreeMap<String, [f32; 4]>,
+    /// The place each popped-out window was opened at (None: chosen by Windows). The window
+    /// builder names only this one: naming a newer place would move the window there and end its
+    /// maximised state.
+    popout_open: std::collections::BTreeMap<String, Option<[f32; 4]>>,
+    /// The last frame drew the tools and their popped-out pieces: DevSuite is not locked, and
+    /// every piece in its own window has a viewport.
+    pieces_shown: bool,
+    /// A timer rang while DevSuite was locked or minimised: said once the user is back.
+    rang: bool,
+    /// The question before closing is open, and its answer "close anyway".
+    close_ask: bool,
+    close_ok: bool,
     /// Pixels per point of the main window, for placing popped-out windows.
     ppp: f32,
     /// A sidebar entry being dragged to a new place.
@@ -984,6 +1182,11 @@ impl App {
             in_popout: None,
             focus_popout: None,
             popout_live: Default::default(),
+            popout_open: Default::default(),
+            pieces_shown: false,
+            rang: false,
+            close_ask: false,
+            close_ok: false,
             ppp: 1.0,
             drag: None,
             shortcuts: panel == "shortcuts",
@@ -1010,6 +1213,10 @@ impl App {
             nav_step: 0.0,
         };
         secure::probe_hello();
+        // A countdown or Pomodoro still running from last time rings although nobody opens it.
+        if app.shot.is_none() && toolbox::timer_running() {
+            app.toolbox = Some(toolbox::Toolbox::new());
+        }
         match restored {
             Some(Ok(m)) => kit::toast(&cc.egui_ctx, kit::Kind::Ok, m),
             Some(Err(e)) => kit::toast(&cc.egui_ctx, kit::Kind::Error, e),
@@ -1026,7 +1233,7 @@ impl App {
         // The window comes back where it was (it is still hidden here). Not in a screenshot run,
         // which has a set size and stays off the desktop.
         if app.shot.is_none() {
-            if let Some(r) = app.settings.main_rect.and_then(|r| main_place(r, desktop_rect())) {
+            if let Some(r) = app.settings.main_rect.and_then(|r| main_place(r, &monitors())) {
                 move_main_window(r);
             }
             if app.settings.main_max {
@@ -1115,6 +1322,9 @@ impl App {
                 self.settings_bad = Some((problem, kept.copy.or(copy)));
             } else {
                 self.settings_bad = None;
+                // The file may name another tool: Arke's or Calendar's window goes with the old one.
+                self.leave_tool();
+                self.right_active = false;
                 self.settings = kept.value;
                 self.settings.fix_order();
                 crate::i18n::set_english(self.settings.lang == "en");
@@ -2008,8 +2218,171 @@ impl App {
         if let Some(m) = &self.mermaid {
             m.on_exit();
         }
+        self.flush_tools();
         // On a worker thread: OneDrive can be slow. A toast says how it went.
         self.backups.start_make(ctx);
+    }
+
+    /// Commit messages and API requests typed in the last moments, or in a tool hidden since.
+    fn flush_tools(&mut self) {
+        if let Some(g) = self.git.as_mut() {
+            g.flush();
+        }
+        if let Some(a) = self.api.as_mut() {
+            a.flush();
+        }
+    }
+
+    /// Runs the timers. `away`: nothing drawn now can be seen (locked, or minimised), so a toast
+    /// would run out unseen; the sound and the flashing taskbar button come at once, and a toast
+    /// says it again when the user is back. No timer's name is shown before that.
+    fn tick_timers(&mut self, ctx: &egui::Context, away: bool) {
+        let Some(tb) = self.toolbox.as_mut() else { return };
+        let before = if away { kit::notes(ctx).1 } else { 0 };
+        tb.tick(ctx);
+        if away {
+            let (list, unread) = kit::notes(ctx);
+            // An error is about the timer's file; the rest are timers that ended, now or while
+            // DevSuite was closed.
+            self.rang |= list.iter().rev().take(unread.saturating_sub(before)).any(|n| n.kind != kit::Kind::Error);
+        } else if std::mem::take(&mut self.rang) {
+            kit::toast(ctx, kit::Kind::Info, crate::i18n::t("Có hẹn giờ đã hết trong lúc DevSuite bị khoá hoặc thu nhỏ: xem trong Thông báo"));
+        }
+    }
+
+    /// On the lock screen: a timer rang, without its name.
+    fn rang_note(&self, ctx: &egui::Context, p: &theme::Palette) {
+        if !self.rang {
+            return;
+        }
+        egui::Area::new(egui::Id::NULL.with("lock-rang")).order(egui::Order::Foreground).interactable(false).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 16.0)).show(ctx, |ui| {
+            egui::Frame::new().fill(p.bg3).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icons::show(ui, "timer", 16.0, p.accent);
+                    ui.label(RichText::new(crate::i18n::t("Có hẹn giờ đã hết. Mở khoá để xem.")).size(13.0).color(p.fg));
+                });
+            });
+        });
+    }
+
+    /// Lets the tools take in finished work while they are not drawn (see `ToolHooks`).
+    fn background(&mut self, ctx: &egui::Context) {
+        if let Some(x) = self.api.as_mut() {
+            x.background(ctx);
+        }
+        if let Some(x) = self.database.as_mut() {
+            x.background(ctx);
+        }
+        if let Some(x) = self.code.as_mut() {
+            x.background(ctx);
+        }
+        if let Some(x) = self.linux.as_mut() {
+            x.background(ctx);
+        }
+        if let Some(x) = self.onedrive.as_mut() {
+            x.background(ctx);
+        }
+        if let Some(x) = self.terminal.as_mut() {
+            x.background(ctx);
+        }
+    }
+
+    /// What closing DevSuite now would cut off or lose, one line each.
+    fn losses(&self) -> Vec<String> {
+        let busy = [
+            (Tool::Terminal, self.terminal.as_ref().and_then(|x| x.busy())),
+            (Tool::Git, self.git.as_ref().and_then(|x| x.busy())),
+            (Tool::Database, self.database.as_ref().and_then(|x| x.busy())),
+            (Tool::OneDrive, self.onedrive.as_ref().and_then(|x| x.busy())),
+            (Tool::Linux, self.linux.as_ref().and_then(|x| x.busy())),
+            (Tool::Api, self.api.as_ref().and_then(|x| x.busy())),
+            (Tool::Code, self.code.as_ref().and_then(|x| x.busy())),
+        ];
+        let mut out: Vec<String> = busy.into_iter().filter_map(|(t, what)| Some(format!("{}: {}", t.display(), what?))).collect();
+        if let Some(tb) = &self.toolbox {
+            out.extend(tb.unsaved());
+        }
+        out
+    }
+
+    /// The main window was told to close: asks first when that would lose something. Windows
+    /// ending the session does not come this way (winit leaves WM_QUERYENDSESSION to Windows, which
+    /// goes on), and a close sent during a shutdown is not asked about either.
+    fn check_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        // Work that finished behind another tool is not work any more.
+        if let Some(g) = self.git.as_mut() {
+            g.poll(ctx);
+        }
+        self.background(ctx);
+        if !close_needs_ask(self.losses().len(), self.close_ok, self.restart, self.shot.is_some(), windows_closing()) {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.close_ask = true;
+        if hidden(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// The question before closing. On the lock screen it does not say what is open.
+    fn close_ui(&mut self, ctx: &egui::Context, p: &theme::Palette, locked: bool) {
+        if !self.close_ask {
+            return;
+        }
+        let losses = self.losses();
+        if losses.is_empty() {
+            // All of it finished or was saved meanwhile: nothing to ask, and nothing closes by itself.
+            self.close_ask = false;
+            return;
+        }
+        let mut act = None;
+        let r = egui::Modal::new(egui::Id::NULL.with("app-close-ask")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(460.0f32.min(ctx.content_rect().width() - 80.0).max(200.0));
+            ui.horizontal(|ui| {
+                icons::show(ui, "alert", 16.0, kit::warn_text(p));
+                ui.label(RichText::new(crate::i18n::t("Đóng DevSuite?")).family(theme::semibold()).size(16.0).color(p.fg));
+            });
+            ui.add_space(6.0);
+            let why = if locked { crate::i18n::t("Còn việc đang chạy hoặc thay đổi chưa lưu; đóng sẽ mất. Mở khoá để xem.") } else { crate::i18n::t("Đóng bây giờ sẽ dừng việc đang chạy và bỏ thay đổi chưa lưu ở đây:") };
+            ui.add(egui::Label::new(RichText::new(why).size(12.5).color(p.fg2)).wrap());
+            if !locked {
+                ui.add_space(8.0);
+                egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                        for l in &losses {
+                            ui.add(egui::Label::new(RichText::new(l).size(12.5).color(p.fg)).wrap());
+                        }
+                    });
+                });
+            }
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::danger_btn(ui, p, "", crate::i18n::t("Đóng luôn")).clicked() {
+                    act = Some(true);
+                }
+                if kit::btn(ui, p, "", crate::i18n::t("Ở lại")).clicked() {
+                    act = Some(false);
+                }
+            });
+        });
+        if r.should_close() {
+            act = act.or(Some(false));
+        }
+        match act {
+            Some(true) => {
+                self.close_ask = false;
+                self.close_ok = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(false) => self.close_ask = false,
+            None => {}
+        }
     }
 
     fn take_shot(&mut self, ctx: &egui::Context) {
@@ -2099,18 +2472,26 @@ impl App {
         }
     }
 
-    /// The window of a popped-out tool: last place and size, or a default size.
+    /// Settles where the window of `t` opens, once per opening: where it was last.
+    fn popout_place(&mut self, t: Tool) {
+        let key = t.label();
+        if self.popout_open.contains_key(key) {
+            return;
+        }
+        // A monitor that was unplugged would leave the window off-screen: then the OS picks.
+        let place = self.popout_live.get(key).or_else(|| self.settings.popout_rects.get(key)).copied().filter(|[x, y, w, h]| w.is_finite() && h.is_finite() && x.is_finite() && y.is_finite() && on_screen(*x, *y, *w, self.ppp));
+        self.popout_open.insert(key.to_string(), place);
+    }
+
+    /// The window of a popped-out tool: the place it opened at (`popout_place`), or a default size.
     fn popout_builder(&self, t: Tool, top: bool) -> egui::ViewportBuilder {
         let mut b = egui::ViewportBuilder::default()
             .with_title(format!("{} · DevSuite", t.display()))
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([520.0, 360.0])
             .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
-        if let Some([x, y, w, h]) = self.settings.popout_rects.get(t.label()).copied() {
-            // A monitor that was unplugged would leave the window off-screen: then the OS picks.
-            if w.is_finite() && h.is_finite() && x.is_finite() && y.is_finite() && on_screen(x, y, w, self.ppp) {
-                b = b.with_position([x, y]).with_inner_size([w.max(520.0), h.max(360.0)]);
-            }
+        if let Some([x, y, w, h]) = self.popout_open.get(t.label()).copied().flatten() {
+            b = b.with_position([x, y]).with_inner_size([w.max(520.0), h.max(360.0)]);
         }
         b
     }
@@ -2123,6 +2504,7 @@ impl App {
             }
             let id = egui::ViewportId::from_hash_of(("devsuite-popout", t.label()));
             let top = self.settings.popout_top.contains(&t);
+            self.popout_place(t);
             let builder = self.popout_builder(t, top).with_visible(false);
             ctx.clone().show_viewport_immediate(id, builder, |_ui, _class| {});
         }
@@ -2134,6 +2516,8 @@ impl App {
     /// same place (kit remembers it for the session) once DevSuite is unlocked.
     fn piece_popups(&mut self, ctx: &egui::Context) {
         let p = self.palette;
+        self.pieces_shown = true;
+        self.background(ctx);
         if let Some(x) = self.toolbox.as_mut() {
             x.popups(ctx, &p);
         }
@@ -2153,6 +2537,9 @@ impl App {
 
     /// Shows every popped-out tool in its own OS window.
     fn popouts_ui(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, actions: &mut Vec<Action>) {
+        // Windows closed since: they open at their newest place next time.
+        let popouts = &self.settings.popouts;
+        self.popout_open.retain(|k, _| popouts.iter().any(|t| t.label() == k));
         for t in self.settings.popouts.clone() {
             if !splittable(t) {
                 continue;
@@ -2166,6 +2553,7 @@ impl App {
             let top = self.settings.popout_top.contains(&t);
             // Shown again explicitly: while locked the window was hidden, and egui only sends
             // a visibility change when the builder names one.
+            self.popout_place(t);
             let builder = self.popout_builder(t, top).with_visible(true);
             let (closed, act) = ctx.clone().show_viewport_immediate(id, builder, |ui, _class| {
                 let p = self.palette;
@@ -2213,6 +2601,9 @@ impl App {
                 self.in_popout = Some(t);
                 self.tool_ui(t, &mut child, frame, actions);
                 self.in_popout = None;
+                if t == Tool::Terminal {
+                    eat_zoom_keys(ui.ctx());
+                }
                 (closed, act)
             });
             match act {
@@ -2622,9 +3013,49 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Before every `ui`, and alone while the main window is minimised (eframe runs no egui pass
+    /// then): timers and running work go on. Nothing may be drawn and no window shown here. What
+    /// runs wakes it by itself: a worker when it is done, a timer at its next due time.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_close(ctx);
+        if !hidden(ctx) {
+            return;
+        }
+        self.tick_timers(ctx, true);
+        if let Some(g) = self.git.as_mut() {
+            g.poll(ctx);
+        }
+        // Locked, or nothing drawn yet: only those two.
+        if !self.pieces_shown {
+            return;
+        }
+        if let Some(c) = self.calendar.as_mut() {
+            c.tick(ctx);
+        }
+        self.background(ctx);
+        // With no window but the main one, no piece is popped out and `popups` only polls (the
+        // Toolbox's does nothing then). With one that is not minimised, `ui` runs and does it.
+        if ctx.input(|i| i.raw.viewports.len()) <= 1 {
+            let p = self.palette;
+            if let Some(x) = self.database.as_mut() {
+                x.popups(ctx, &p);
+            }
+            if let Some(x) = self.code.as_mut() {
+                x.popups(ctx, &p);
+            }
+            if let Some(x) = self.terminal.as_mut() {
+                x.popups(ctx, &p);
+            }
+            if let Some(x) = self.api.as_mut() {
+                x.popups(ctx, &p);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.win_w = ctx.content_rect().width();
+        self.ppp = ctx.pixels_per_point();
         self.take_shot(&ctx);
         self.note_main_window(&ctx);
         // Ctrl+= / Ctrl+- / Ctrl+0 zoom the whole app (egui's own keys, where the tool on screen does
@@ -2638,6 +3069,12 @@ impl eframe::App for App {
             self.lock.lock();
         }
         let p = self.palette;
+        // A git run of several commands goes on while another tool is shown, and under the lock.
+        // The Git page polls again when it is drawn: a result is taken once, and nothing asks for
+        // a frame unless a command or a draft waits.
+        if let Some(g) = self.git.as_mut() {
+            g.poll(&ctx);
+        }
         if self.lock.ui(ui, &p, self.settings.lock_idle) {
             // Native child windows would draw over the lock screen.
             if let Some(c) = self.calendar.as_mut() {
@@ -2645,6 +3082,11 @@ impl eframe::App for App {
             }
             self.arke.hide();
             self.popouts_hidden(&ctx);
+            // Their windows close now (see `piece_popups`): `logic` leaves the pieces alone.
+            self.pieces_shown = false;
+            self.tick_timers(&ctx, true);
+            self.rang_note(&ctx, &p);
+            self.close_ui(&ctx, &p, true);
             return;
         }
         if let Some(c) = self.calendar.as_mut() {
@@ -2658,9 +3100,14 @@ impl eframe::App for App {
                 self.reapply(&ctx);
             }
         }
-        // Ctrl+K command palette (not while Terminal has the keyboard: Ctrl+K belongs to the shell).
-        let kb_tool = if self.right_active { self.split_tool().unwrap_or(self.settings.tool) } else { self.settings.tool };
-        if kb_tool != Tool::Terminal || self.palette_ui.open {
+        // Keys the page on screen uses itself stay with it (not with a tool in its own window).
+        let kb_tool = self.active_tool();
+        let here = !self.popped(kb_tool);
+        let page = self.toolbox.as_ref().and_then(|t| t.page_id());
+        let md_editor = ctx.memory(|m| m.focused()) == Some(egui::Id::NULL.with("tb-md-editor"));
+        let keeps = |m: egui::Modifiers, k: egui::Key| here && tool_keeps(kb_tool, page, md_editor, m, k);
+        // Ctrl+K command palette.
+        if !keeps(egui::Modifiers::CTRL, egui::Key::K) || self.palette_ui.open {
             self.palette_ui.toggle_key(&ctx);
         }
         // F1 / Ctrl+? shortcut sheet, Ctrl+Shift+N notifications.
@@ -2668,7 +3115,7 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Questionmark) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Slash)) {
                 self.shortcuts = !self.shortcuts;
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::N)) {
+            if !keeps(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::N) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::N)) {
                 self.notes = !self.notes;
             }
             // Ctrl+, settings, as in most editors (opened by the sidebar).
@@ -2688,21 +3135,7 @@ impl eframe::App for App {
         // Ctrl+1..9, Ctrl+0: the tools in sidebar order. The key is taken, so the tool on screen
         // does not act on it too.
         let vis = self.settings.visible();
-        let pick = ctx.input_mut(|i| {
-            let mut hit = None;
-            i.events.retain(|e| match e {
-                egui::Event::Key { key, pressed: true, modifiers, .. } if hit.is_none() => match nav_key(*modifiers, *key).and_then(|n| vis.get(n).copied()) {
-                    Some(t) => {
-                        hit = Some(t);
-                        false
-                    }
-                    None => true,
-                },
-                _ => true,
-            });
-            hit
-        });
-        if let Some(t) = pick {
+        if let Some(t) = take_nav_key(&ctx, &vis, keeps) {
             self.select(t);
         }
         // Ctrl+\ split view (Code uses Ctrl+\ for its own editor split, when it has the keyboard).
@@ -2729,7 +3162,15 @@ impl eframe::App for App {
         let p = self.palette;
         let mut actions = Vec::new();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| self.content(ui, frame, &mut actions));
-        self.ppp = ctx.pixels_per_point();
+        if here && kb_tool == Tool::Terminal {
+            eat_zoom_keys(&ctx);
+        } else if here && kb_tool == Tool::Linux {
+            // Ctrl+1…6 the page had no use for.
+            if let Some(t) = take_nav_key(&ctx, &vis, |_, _| false) {
+                self.select(t);
+                ctx.request_repaint();
+            }
+        }
         self.popouts_ui(&ctx, frame, &mut actions);
         self.piece_popups(&ctx);
         kit::set_note_source(&ctx, self.settings.tool.label());
@@ -2754,9 +3195,8 @@ impl eframe::App for App {
         shell::shortcuts_ui(&ctx, &p, &mut self.shortcuts, &mut self.shortcuts_q);
         let side_w = self.side_w();
         shell::notes_ui(&ctx, &p, &mut self.notes, side_w);
-        if let Some(tb) = self.toolbox.as_mut() {
-            tb.tick(&ctx);
-        }
+        // Minimised while a tool's own window keeps the frames coming: nobody sees this one.
+        self.tick_timers(&ctx, hidden(&ctx));
         kit::toasts_ui(&ctx, &p);
         if let Some(t) = theme::editor_window(&ctx, &mut self.theme_editor_open, &self.palette) {
             self.settings.preset = t.id.into();
@@ -2769,6 +3209,7 @@ impl eframe::App for App {
             self.restart = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.close_ui(&ctx, &p, false);
         if self.settings.tool == Tool::Arke {
             self.arke.cover(&ctx);
         }
@@ -2828,6 +3269,7 @@ impl eframe::App for App {
         if let Some(d) = self.database.as_mut() {
             d.flush_buffers();
         }
+        self.flush_tools();
         if self.settings.backup_auto && std::env::var_os("DEVSUITE_NATIVE_SHOT").is_none() {
             if let Some(root) = secure::backup_root().filter(|r| !secure::recent(r, 20)) {
                 let _ = secure::make(&root);
@@ -3153,6 +3595,44 @@ mod shell_tests {
     }
 
     #[test]
+    fn a_page_keeps_the_keys_it_shows() {
+        use egui::{Key, Modifiers};
+        let (c, cs) = (Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT);
+        let keeps = |t, page, md, m, k| tool_keeps(t, page, md, m, k);
+        assert!(keeps(Tool::Linux, None, false, c, Key::Num1) && keeps(Tool::Linux, None, false, c, Key::Num6));
+        assert!(!keeps(Tool::Linux, None, false, c, Key::Num7));
+        assert!(keeps(Tool::Terminal, None, false, c, Key::Num0) && keeps(Tool::Terminal, None, false, c, Key::K));
+        assert!(!keeps(Tool::Terminal, None, false, c, Key::Num1));
+        assert!(keeps(Tool::OneDrive, None, false, cs, Key::N) && !keeps(Tool::OneDrive, None, false, c, Key::N));
+        assert!(!keeps(Tool::Git, None, false, cs, Key::N));
+        assert!(keeps(Tool::Toolbox, Some("units"), false, c, Key::K));
+        // Markdown: only while its editor has the keyboard, else the palette.
+        assert!(keeps(Tool::Toolbox, Some("markdown"), true, c, Key::K) && !keeps(Tool::Toolbox, Some("markdown"), false, c, Key::K));
+        assert!(!keeps(Tool::Toolbox, Some("json"), true, c, Key::K) && !keeps(Tool::Toolbox, None, false, c, Key::K));
+        assert!(!keeps(Tool::Code, Some("units"), true, c, Key::K));
+        // AltGr types characters.
+        assert!(!keeps(Tool::Linux, None, false, c | Modifiers::ALT, Key::Num2));
+    }
+
+    #[test]
+    fn the_page_ids_the_shell_names_exist() {
+        for id in ["units", "markdown"] {
+            assert!(toolbox::Page::ALL.iter().any(|p| p.id() == id), "{id}");
+        }
+    }
+
+    #[test]
+    fn closing_asks_only_when_something_is_lost() {
+        assert!(close_needs_ask(2, false, false, false, false));
+        assert!(!close_needs_ask(0, false, false, false, false));
+        // Answered, restarting after a restore, a screenshot run, Windows shutting down.
+        assert!(!close_needs_ask(2, true, false, false, false));
+        assert!(!close_needs_ask(2, false, true, false, false));
+        assert!(!close_needs_ask(2, false, false, true, false));
+        assert!(!close_needs_ask(2, false, false, false, true));
+    }
+
+    #[test]
     fn the_settings_popup_fits_every_window() {
         assert_eq!(settings_height(900.0), SETTINGS_H);
         // 600 less 8 above and below, 24 of padding and 2 of border.
@@ -3217,35 +3697,34 @@ mod shell_tests {
 
 
 /// Whether a window whose top-left corner is at (x, y) points, w points wide, keeps its title bar
-/// on the desktop as it is now (all monitors together), so it can still be grabbed.
+/// on a monitor as they are now, so it can still be grabbed. `ppp` is the main window's: a new
+/// window turns points into pixels with the scale of the monitor Windows makes it on, most often
+/// the same one, not with that of the monitor it was last on.
 fn on_screen(x: f32, y: f32, w: f32, ppp: f32) -> bool {
-    match desktop_rect() {
-        Some([l, t, r, b]) => {
-            let ppp = if ppp > 0.0 { ppp } else { 1.0 };
-            let (l, t, r, b) = (l as f32 / ppp, t as f32 / ppp, r as f32 / ppp, b as f32 / ppp);
-            on_desktop(x, y, w, [l, t, r, b])
-        }
-        None => true,
-    }
+    let ppp = if ppp > 0.0 { ppp } else { 1.0 };
+    let m: Vec<[f32; 4]> = monitors().into_iter().map(|d| d.map(|v| v as f32 / ppp)).collect();
+    m.is_empty() || on_desktop(x, y, w, &m)
 }
 
-/// At least 120 points of the title bar inside the desktop rectangle [left, top, right, bottom].
-fn on_desktop(x: f32, y: f32, w: f32, d: [f32; 4]) -> bool {
-    let [l, t, r, b] = d;
-    let visible = (x + w).min(r) - x.max(l);
-    visible >= 120.0f32.min(w) && y >= t - 4.0 && y <= b - 40.0
+/// At least 120 points of the title bar on the monitors [left, top, right, bottom], over its whole
+/// height (4 points above the top edge are fine). Each monitor counts, not the rectangle around
+/// them all: beside a smaller monitor that has corners no monitor shows.
+fn on_desktop(x: f32, y: f32, w: f32, monitors: &[[f32; 4]]) -> bool {
+    let shown = |at: f32| monitors.iter().filter(|[_, t, _, b]| at >= *t && at <= *b).map(|[l, _, r, _]| ((x + w).min(*r) - x.max(*l)).max(0.0)).sum::<f32>();
+    [y + 4.0, y + 40.0].into_iter().all(|at| shown(at) >= 120.0f32.min(w))
 }
 
 /// Where to put the main window back: its last place, no larger than the desktop; None when its
-/// title bar would be off the desktop as it is now (a monitor unplugged).
-fn main_place(r: [i32; 4], desktop: Option<[i32; 4]>) -> Option<[i32; 4]> {
+/// title bar would be on no monitor as they are now (one unplugged or moved).
+fn main_place(r: [i32; 4], monitors: &[[i32; 4]]) -> Option<[i32; 4]> {
     let [x, y, w, h] = r;
     if w < 200 || h < 150 {
         return None;
     }
-    let Some(d) = desktop else { return Some(r) };
+    let Some(d) = monitors.iter().copied().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]) else { return Some(r) };
     let (w, h) = (w.min(d[2].saturating_sub(d[0])), h.min(d[3].saturating_sub(d[1])));
-    on_desktop(x as f32, y as f32, w as f32, d.map(|v| v as f32)).then_some([x, y, w, h])
+    let m: Vec<[f32; 4]> = monitors.iter().map(|m| m.map(|v| v as f32)).collect();
+    on_desktop(x as f32, y as f32, w as f32, &m).then_some([x, y, w, h])
 }
 
 /// Moves this thread's main window (physical pixels, outer frame) without showing or focusing it.
@@ -3278,21 +3757,29 @@ fn move_main_window(r: [i32; 4]) {
 #[cfg(not(windows))]
 fn move_main_window(_r: [i32; 4]) {}
 
-/// The virtual desktop (every monitor) in physical pixels.
+/// Every monitor in physical pixels [left, top, right, bottom]; empty when Windows does not say.
 #[cfg(windows)]
-fn desktop_rect() -> Option<[i32; 4]> {
+fn monitors() -> Vec<[i32; 4]> {
+    // The windows crate has it behind a feature this crate does not turn on. The handles are
+    // pointer-sized and unused; RECT is four i32.
+    type Each = unsafe extern "system" fn(isize, isize, *const [i32; 4], isize) -> i32;
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn GetSystemMetrics(index: i32) -> i32;
+        fn EnumDisplayMonitors(hdc: isize, clip: *const [i32; 4], each: Each, data: isize) -> i32;
     }
-    // SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN
-    let (x, y, w, h) = unsafe { (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)) };
-    (w > 0 && h > 0).then_some([x, y, x + w, y + h])
+    unsafe extern "system" fn each(_monitor: isize, _hdc: isize, rect: *const [i32; 4], data: isize) -> i32 {
+        unsafe { (*(data as *mut Vec<[i32; 4]>)).push(*rect) };
+        1
+    }
+    let mut out: Vec<[i32; 4]> = vec![];
+    unsafe { EnumDisplayMonitors(0, std::ptr::null(), each, &mut out as *mut Vec<[i32; 4]> as isize) };
+    out.retain(|r| r[2] > r[0] && r[3] > r[1]);
+    out
 }
 
 #[cfg(not(windows))]
-fn desktop_rect() -> Option<[i32; 4]> {
-    None
+fn monitors() -> Vec<[i32; 4]> {
+    vec![]
 }
 
 #[cfg(test)]
@@ -3301,18 +3788,33 @@ mod popout_place_tests {
 
     #[test]
     fn the_main_window_comes_back_only_where_it_can_be_reached() {
-        let d = Some([0, 0, 1920, 1080]);
+        let d = &[[0, 0, 1920, 1080]];
         assert_eq!(main_place([80, 40, 1400, 900], d), Some([80, 40, 1400, 900]));
         assert_eq!(main_place([0, 0, 2560, 1400], d), Some([0, 0, 1920, 1080]), "from a larger screen");
         assert_eq!(main_place([2000, 40, 1400, 900], d), None, "on a monitor that is gone");
-        assert_eq!(main_place([-1900, 40, 1400, 900], Some([-1920, 0, 1920, 1080])), Some([-1900, 40, 1400, 900]), "a monitor on the left");
+        assert_eq!(main_place([-1900, 40, 1400, 900], &[[-1920, 0, 1920, 1080]]), Some([-1900, 40, 1400, 900]), "a monitor on the left");
         assert_eq!(main_place([80, 40, 10, 10], d), None);
-        assert_eq!(main_place([80, 40, 1400, 900], None), Some([80, 40, 1400, 900]));
+        assert_eq!(main_place([80, 40, 1400, 900], &[]), Some([80, 40, 1400, 900]));
+    }
+
+    #[test]
+    fn the_empty_corner_beside_a_smaller_monitor_is_not_a_place() {
+        // 1920x1080 at the left, 2560x1440 to its right.
+        let two = [[0, 0, 1920, 1080], [1920, 0, 4480, 1440]];
+        assert_eq!(main_place([100, 1200, 1400, 900], &two), None);
+        assert_eq!(main_place([2000, 1200, 1400, 900], &two), Some([2000, 1200, 1400, 900]));
+        // Across both, and 200 pixels of it on the tall one.
+        assert_eq!(main_place([1000, 40, 1400, 900], &two), Some([1000, 40, 1400, 900]));
+        assert_eq!(main_place([720, 1200, 1400, 900], &two), Some([720, 1200, 1400, 900]));
+        // A title bar over the edge between two monitors, one above the other.
+        let stacked = [[0, 0, 1920, 1080], [0, 1080, 1920, 2160]];
+        assert_eq!(main_place([100, 1060, 1400, 900], &stacked), Some([100, 1060, 1400, 900]));
+        assert_eq!(main_place([100, 1060, 1400, 900], &stacked[..1]), None);
     }
 
     #[test]
     fn windows_off_the_desktop_are_not_restored() {
-        let d = [0.0, 0.0, 1920.0, 1080.0];
+        let d = &[[0.0, 0.0, 1920.0, 1080.0]];
         assert!(on_desktop(100.0, 100.0, 1100.0, d));
         assert!(on_desktop(-900.0, 50.0, 1100.0, d), "200 points still on screen");
         assert!(!on_desktop(2000.0, 100.0, 1100.0, d), "on a monitor that is gone");

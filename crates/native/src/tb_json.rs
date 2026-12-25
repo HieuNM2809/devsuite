@@ -394,6 +394,33 @@ pub fn parse(s: &str) -> Result<Value, ParseError> {
     Ok(v)
 }
 
+/// The byte offset of the first `\u` escape that is half of a surrogate pair, as in `"\ud800"`:
+/// valid JSON, but not a character, so `parse` puts U+FFFD in its place. Any text is accepted.
+pub fn lone_surrogate(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let hex = |i: usize| s.get(i..i + 4).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|h| u32::from_str_radix(h, 16).ok());
+    let mut i = 0;
+    while let Some(n) = b.get(i..).and_then(|r| r.iter().position(|c| *c == b'\\')) {
+        let at = i + n;
+        // Past the escaped character: the second backslash of `\\` starts nothing.
+        i = at + 2;
+        if b.get(at + 1) != Some(&b'u') {
+            continue;
+        }
+        match hex(at + 2) {
+            Some(0xd800..=0xdbff) if b.get(at + 6..at + 8) == Some(&b"\\u"[..]) && matches!(hex(at + 8), Some(0xdc00..=0xdfff)) => i = at + 12,
+            Some(0xd800..=0xdfff) => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What a result made from a text with a `lone_surrogate` says.
+fn lone_text() -> &'static str {
+    t("Có mã \\uD800–\\uDFFF đứng lẻ (nửa ký tự): kết quả thay nó bằng ký tự “\u{fffd}”.")
+}
+
 /// Parses a stream of JSON values one after another: JSON Lines / NDJSON (one value per line)
 /// or concatenated documents (`{…}{…}`, pretty-printed ones too). Errors carry the position in
 /// the whole text.
@@ -3090,7 +3117,8 @@ fn infer_cell(s: &str) -> Value {
         _ => {
             let first = s.as_bytes()[0];
             if first == b'-' || first.is_ascii_digit() || ((first == b'{' || first == b'[') && s.len() > 1) {
-                if let Ok(v) = parse(s) {
+                // A half surrogate pair would be lost: the cell stays the text it is.
+                if let Some(v) = parse(s).ok().filter(|_| lone_surrogate(s).is_none()) {
                     return v;
                 }
             }
@@ -3721,7 +3749,8 @@ pub fn to_yaml(v: &Value) -> String {
 
 /// Strings whose text is a JSON object or array (a payload logged as text: `"{\"a\":1}"`)
 /// replaced by the parsed value, all the way down (inside what was parsed too). A string is
-/// left as it is when expanding it would nest deeper than MAX_DEPTH. Returns how many strings
+/// left as it is when expanding it would nest deeper than MAX_DEPTH or lose a half surrogate
+/// pair (`lone_surrogate`). Returns how many strings
 /// were replaced.
 pub fn expand_json_strings(v: &mut Value) -> usize {
     fn walk(v: &mut Value, depth: usize) -> usize {
@@ -3729,7 +3758,7 @@ pub fn expand_json_strings(v: &mut Value) -> usize {
             Value::Str(s) => {
                 let t = s.trim();
                 let looks = (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'));
-                let Some(mut inner) = looks.then(|| parse(t).ok()).flatten() else { return 0 };
+                let Some(mut inner) = looks.then(|| parse(t).ok().filter(|_| lone_surrogate(t).is_none())).flatten() else { return 0 };
                 let n = 1 + walk(&mut inner, depth);
                 if depth + stats(&inner).depth > MAX_DEPTH {
                     return 0;
@@ -4140,6 +4169,8 @@ struct Parsed {
     stats: Stats,
     min_len: usize,
     ms: f64,
+    /// See `lone_surrogate`.
+    lone: Option<usize>,
 }
 
 fn parse_job(text: String) -> Parsed {
@@ -4150,9 +4181,9 @@ fn parse_job(text: String) -> Parsed {
             let min_len = to_text(&v, Indent::Min).len();
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             // The text is dropped here, off the UI thread.
-            Parsed { doc: Ok(Arc::new(v)), stats, min_len, ms }
+            Parsed { doc: Ok(Arc::new(v)), stats, min_len, ms, lone: lone_surrogate(&text) }
         }
-        Err(e) => Parsed { doc: Err(e), stats: Stats::default(), min_len: 0, ms: t0.elapsed().as_secs_f64() * 1000.0 },
+        Err(e) => Parsed { doc: Err(e), stats: Stats::default(), min_len: 0, ms: t0.elapsed().as_secs_f64() * 1000.0, lone: None },
     }
 }
 
@@ -4164,6 +4195,8 @@ struct Good {
     stats: Stats,
     min_len: usize,
     ms: f64,
+    /// See `lone_surrogate`.
+    lone: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -4256,7 +4289,8 @@ pub struct State {
     /// What "Xoá", an opened file or a generated schema took out of the CSV box, document B and
     /// the schema box, to put back.
     dropped: [String; 3],
-    action: Bg<u64, (String, Result<String, String>)>,
+    /// What was done, the new text, and whether it lost a `lone_surrogate`.
+    action: Bg<u64, (String, Result<String, String>, bool)>,
     seq: u64,
     jump: Option<usize>,
     force_edit: bool,
@@ -4302,7 +4336,8 @@ pub struct State {
     schema_make: Bg<u64, String>,
     schema_confirm: bool,
     /// A copy whose text is made on a worker (values of big documents): (text, toast).
-    copy_out: Bg<u64, (String, String)>,
+    /// The text, what to say, and whether it lost a `lone_surrogate`.
+    copy_out: Bg<u64, (String, String, bool)>,
     /// A file being written: the message to show.
     save_job: Bg<u64, Result<String, String>>,
     /// The longest line of the input, by input version.
@@ -4695,7 +4730,7 @@ impl State {
             let old = self.good.as_ref().map(|g| (g.gen, g.doc.clone(), g.stats.keys));
             if let Some((g, pr)) = &self.parse.done {
                 match &pr.doc {
-                    Ok(d) => self.good = Some(Good { gen: *g, doc: d.clone(), stats: pr.stats.clone(), min_len: pr.min_len, ms: pr.ms }),
+                    Ok(d) => self.good = Some(Good { gen: *g, doc: d.clone(), stats: pr.stats.clone(), min_len: pr.min_len, ms: pr.ms, lone: pr.lone }),
                     Err(e) if e.kind == ErrKind::Empty => self.good = None,
                     Err(_) => {}
                 }
@@ -4707,7 +4742,7 @@ impl State {
             }
         }
         if self.action.poll() {
-            if let Some((_, (label, res))) = self.action.done.take() {
+            if let Some((_, (label, res, lone))) = self.action.done.take() {
                 let (from_gen, act) = self.action_from;
                 match res {
                     // The editor was typed in while the action ran on the older text: putting
@@ -4721,6 +4756,9 @@ impl State {
                         }
                         self.set_input(s, true);
                         kit::toast(ctx, kit::Kind::Ok, label);
+                        if lone {
+                            kit::toast(ctx, kit::Kind::Error, format!("{} {}", lone_text(), t("Bấm Hoàn tác để lấy lại bản cũ.")));
+                        }
                     }
                     Err(e) => kit::toast(ctx, kit::Kind::Error, e),
                 }
@@ -4746,9 +4784,12 @@ impl State {
             }
         }
         if self.copy_out.poll() {
-            if let Some((_, (text, what))) = self.copy_out.done.take() {
+            if let Some((_, (text, what, lone))) = self.copy_out.done.take() {
                 ctx.copy_text(text);
                 kit::toast(ctx, kit::Kind::Ok, what);
+                if lone {
+                    kit::toast(ctx, kit::Kind::Error, lone_text());
+                }
             }
         }
         if self.save_job.poll() {
@@ -4775,7 +4816,7 @@ impl State {
                 _ => {
                     if self.input.trim().is_empty() {
                         self.parse.pending = None;
-                        self.parse.done = Some((self.gen, Parsed { doc: Err(ParseError { kind: ErrKind::Empty, offset: 0, line: 1, col: 1 }), stats: Stats::default(), min_len: 0, ms: 0.0 }));
+                        self.parse.done = Some((self.gen, Parsed { doc: Err(ParseError { kind: ErrKind::Empty, offset: 0, line: 1, col: 1 }), stats: Stats::default(), min_len: 0, ms: 0.0, lone: None }));
                         self.good = None;
                     } else {
                         let text = self.input.clone();
@@ -4798,7 +4839,7 @@ impl State {
         let (sort_key, sort_desc) = (self.sort_key.trim().to_string(), self.sort_desc);
         self.seq += 1;
         self.action_from = (self.gen, act);
-        self.action.start(ctx, self.seq, move || {
+        let job = move |text: &str| -> (String, Result<String, String>) {
             let (label, res) = match act {
                 Act::Format => (t("Đã định dạng"), parse(&text).map(|v| to_text(&v, indent)).map_err(|e| e.describe())),
                 Act::Minify => (t("Đã rút gọn"), parse(&text).map(|v| to_text(&v, Indent::Min)).map_err(|e| e.describe())),
@@ -4857,6 +4898,12 @@ impl State {
                 }
             };
             (label.to_string(), res)
+        };
+        self.action.start(ctx, self.seq, move || {
+            // These two do not read the text as JSON: nothing in it changes.
+            let lone = !matches!(act, Act::Escape | Act::FromCsv) && lone_surrogate(&text).is_some();
+            let (label, res) = job(&text);
+            (label, res, lone)
         });
     }
 
@@ -4915,7 +4962,12 @@ impl State {
         let (d, ind) = (doc.clone(), self.s.indent);
         self.seq += 1;
         self.action_from = (self.gen, Act::Format);
-        self.action.start(ctx, self.seq, move || (t("Đã đưa vào ô soạn thảo (có thể hoàn tác)").to_string(), Ok(nodes_text(&d, &nodes, list, ind))));
+        let lone = self.has_lone();
+        self.action.start(ctx, self.seq, move || {
+            let s = nodes_text(&d, &nodes, list, ind);
+            let lone = lone && s.contains('\u{fffd}');
+            (t("Đã đưa vào ô soạn thảo (có thể hoàn tác)").to_string(), Ok(s), lone)
+        });
     }
 
     /// Puts the editor's cursor on a node of the document `gen` (the views' version): only when
@@ -4935,7 +4987,24 @@ impl State {
     fn copy_bg(&mut self, ctx: &egui::Context, what: &str, make: impl FnOnce() -> String + Send + 'static) {
         self.seq += 1;
         let what = what.to_string();
-        self.copy_out.start(ctx, self.seq, move || (make(), what));
+        let lone = self.has_lone();
+        self.copy_out.start(ctx, self.seq, move || {
+            let s = make();
+            let lone = lone && s.contains('\u{fffd}');
+            (s, what, lone)
+        });
+    }
+
+    /// The document shown was read from a text with a `lone_surrogate`.
+    fn has_lone(&self) -> bool {
+        self.good.as_ref().is_some_and(|g| g.lone.is_some())
+    }
+
+    /// Says so when `text`, made from the document, holds the stand-in of a `lone_surrogate`.
+    fn warn_lone(&self, ctx: &egui::Context, text: &str) {
+        if self.has_lone() && text.contains('\u{fffd}') {
+            kit::toast(ctx, kit::Kind::Error, lone_text());
+        }
     }
 
     fn persist(&mut self, ui: &egui::Ui) {
@@ -5416,8 +5485,22 @@ impl State {
             let n = self.line_count();
             let path = self.cursor_path();
             let Some(g) = &self.good else { return };
-            icons::show(&mut c, "ok", 14.0, kit::GREEN);
-            c.label(small(t("JSON hợp lệ").into(), p.fg));
+            match g.lone {
+                None => {
+                    icons::show(&mut c, "ok", 14.0, kit::GREEN);
+                    c.label(small(t("JSON hợp lệ").into(), p.fg));
+                }
+                // Valid, but what is made from it differs there.
+                Some(off) => {
+                    let amber = kit::warn_text(p);
+                    icons::show(&mut c, "alert", 14.0, amber);
+                    let r = c.add(egui::Label::new(small(t("JSON hợp lệ").into(), amber).underline()).sense(Sense::click()));
+                    if r.on_hover_text(format!("{} {}", lone_text(), t("Bấm để tới chỗ đó."))).clicked() && g.gen == self.gen {
+                        self.jump = Some(off);
+                        self.big_goto = Some(line_col(&self.input, off).0.saturating_sub(1));
+                    }
+                }
+            }
             let info = format!("· {} · {} · {} · {}", kind_name(&g.doc), human_bytes(self.input.len()), tf(format!("{} dòng", group(n))), tf(format!("{} khoá", group(g.stats.keys))));
             // The path at the cursor sits on the right and takes up to 45% of the bar.
             let mono = egui::FontId::monospace(12.0);
@@ -6312,6 +6395,7 @@ impl State {
                 ui.add(egui::Label::new(RichText::new(size).strong()).extend());
                 if kit::btn(ui, p, "copy", if roomy { t("Sao chép") } else { "" }).on_hover_text(t("Sao chép")).clicked() {
                     copy(&ctx, d.0.to_string(), t("Đã sao chép CSV"));
+                    self.warn_lone(&ctx, &d.0);
                 }
                 if kit::btn(ui, p, "save", if roomy { t("Lưu .csv…") } else { "" }).on_hover_text(t("Lưu .csv…")).clicked() {
                     save = true;
@@ -6331,6 +6415,7 @@ impl State {
             Some(Ok((csv, _, _, starts))) => {
                 if save {
                     self.save_as(&ctx, csv.clone(), "data.csv", "csv");
+                    self.warn_lone(&ctx, &csv);
                 }
                 out_view(ui, p, "tbj-csv-out", &csv, Some(&starts), None);
             }
@@ -7380,6 +7465,28 @@ mod tests {
         assert_eq!(to_text(&v, Indent::Min), r#""a\"b\\c\né😀/""#);
         assert_eq!(to_text(&Value::Str("\u{1}".into()), Indent::Min), r#""\u0001""#);
         assert_eq!(p("\u{feff}[1]"), Value::Arr(vec![Value::Num("1".into())]));
+    }
+
+    #[test]
+    fn half_surrogate_pairs_are_found() {
+        assert_eq!(lone_surrogate(r#"{"a":"\ud800"}"#), Some(6));
+        assert_eq!(lone_surrogate(r#""\uDC00""#), Some(1));
+        assert_eq!(lone_surrogate(r#""\ud83d\ud83d\ude00""#), Some(1));
+        assert_eq!(lone_surrogate(r#""\ud83d\ude00\ud800x""#), Some(13));
+        // A pair, an escaped backslash, plain letters, U+FFFD itself.
+        for s in [r#""\ud83d\ude00 \u00e9""#, r#""\\ud800""#, r#""ud800 \ufffd""#, "\"\u{fffd}é\"", ""] {
+            assert_eq!(lone_surrogate(s), None, "{s}");
+        }
+        // Broken text never panics.
+        for s in ["\\", "\\u", "\\ué", "\\é\\ud8", "\\ud800\\", "\\ud800\\ué€"] {
+            let _ = lone_surrogate(s);
+        }
+        // JSON held in a string or a CSV cell is not opened when that would lose one.
+        let src = r#"{"a":"{\"b\":\"\\ud800\"}"}"#;
+        let mut v = p(src);
+        assert_eq!(expand_json_strings(&mut v), 0);
+        assert_eq!(to_text(&v, Indent::Min), src);
+        assert_eq!(infer_cell(r#"["\ud800"]"#), Value::Str(r#"["\ud800"]"#.into()));
     }
 
     #[test]

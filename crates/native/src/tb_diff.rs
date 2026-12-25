@@ -1974,6 +1974,12 @@ fn tints(p: &Palette, c: Color32) -> (Color32, Color32) {
 }
 
 impl State {
+    /// The opened files changed here and not saved: closing DevSuite would lose that.
+    pub fn unsaved(&self) -> Option<String> {
+        let names: Vec<&str> = [&self.left, &self.right].into_iter().filter(|s| s.dirty()).map(|s| s.name.as_str()).collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &crate::theme::Palette) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);

@@ -2274,6 +2274,17 @@ impl Default for State {
 }
 
 impl State {
+    /// The table changed here and not saved, also a cell still being typed in: closing DevSuite
+    /// would lose that.
+    pub fn unsaved(&self) -> Option<String> {
+        let typing = match self.edit {
+            Some(Edit::Cell(r, c)) => r < self.table.rows.len() && c < self.table.cols() && self.table.cell(r, c) != self.edit_buf,
+            Some(Edit::Header(c)) => c < self.table.cols() && !self.edit_buf.trim().is_empty() && self.table.headers[c] != self.edit_buf.trim(),
+            None => false,
+        };
+        (self.dirty || typing).then(|| if self.name.is_empty() { t("(không tên)").to_string() } else { self.name.clone() })
+    }
+
     fn with_saved(s: Saved) -> State {
         State {
             table: Arc::new(Table::default()),
