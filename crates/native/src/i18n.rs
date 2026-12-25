@@ -8618,6 +8618,19 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Bỏ các từ lập trình", "Remove the code words"),
             ("Thêm ứng dụng", "Add app"),
             ("Thêm từ tắt", "Add abbreviation"),
+            ("Đã dừng tìm.", "Search stopped."),
+            ("Dừng tìm", "Stop"),
+            ("Bỏ lần tìm này; sửa mẫu hoặc văn bản sẽ tìm lại", "Gives up this search; editing the pattern or the text searches again"),
+            ("Bấm để tới chỗ lỗi trong mẫu", "Click to go to the error in the pattern"),
+            ("và {} cảnh báo nữa", "and {} more warnings"),
+            ("Bắt đầu nhanh", "Quick start"),
+            ("Gõ mẫu vào ô trên cùng, hoặc chọn một mẫu thông dụng để thử.", "Type a pattern in the top field, or pick a common one to try."),
+            ("Chưa có văn bản thử.", "No test text yet."),
+            ("Dán hoặc gõ văn bản để xem mẫu khớp ở đâu.", "Paste or type text to see where the pattern matches."),
+            ("Sẽ có kết quả nếu bật thêm cờ:", "It would match with one more flag on:"),
+            ("Bật cờ {}", "Turn on flag {}"),
+            ("Chưa có kết quả", "No result yet"),
+            ("Lưu cả cờ, chuỗi thay thế, ca kiểm thử và văn bản thử (20 KB đầu); trùng tên thì ghi đè.", "Saves flags, replacement, tests and the test text (first 20 KB); a same name overwrites."),
         ])
     })
 }
