@@ -322,7 +322,22 @@ fn same_login(a: &Host, b: &Host) -> bool {
     (&a.host, a.port, &a.user, &a.auth, &a.secret, &a.key_path) == (&b.host, b.port, &b.user, &b.auth, &b.secret, &b.key_path)
 }
 
+const NO_PASSWORD: &str = "Chưa lưu mật khẩu cho host này";
+
+/// The password or passphrase to log in with; `None` only for a key without a passphrase.
+/// The page tells a login problem (never retried by itself) by the words "Chưa lưu mật khẩu".
+fn usable_secret(h: &Host) -> Result<Option<String>, String> {
+    match secret_of(h) {
+        // hosts.json copied from another PC or Windows user.
+        None if !h.secret.is_empty() => Err("Chưa lưu mật khẩu dùng được trên máy này (không giải mã được bản đã lưu): hãy nhập lại".into()),
+        None if h.auth != "key" => Err(NO_PASSWORD.into()),
+        s => Ok(s),
+    }
+}
+
 async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
+    // Checked before the server is contacted: connections that never log in get this PC banned.
+    let secret = usable_secret(h)?;
     let config = Arc::new(russh::client::Config {
         inactivity_timeout: Some(Duration::from_secs(600)),
         keepalive_interval: Some(Duration::from_secs(30)),
@@ -353,11 +368,6 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
             ),
             e => format!("Không kết nối được {}:{}: {e}", h.host, h.port),
         })?;
-    let secret = secret_of(h);
-    if secret.is_none() && !h.secret.is_empty() {
-        // hosts.json copied from another PC or Windows user: "no password saved" would mislead.
-        return Err("Không giải mã được mật khẩu đã lưu cho host này: hãy nhập lại".into());
-    }
     let ok = if h.auth == "key" {
         let path = if h.key_path.is_empty() {
             dirs::home_dir().map(|d| d.join(".ssh").join("id_ed25519")).filter(|p| p.is_file()).or_else(|| dirs::home_dir().map(|d| d.join(".ssh").join("id_rsa")))
@@ -373,7 +383,7 @@ async fn connect(st: &AppState, h: &Host) -> Result<Handle, String> {
             .map_err(|e| e.to_string())?
             .success()
     } else {
-        let pw = secret.ok_or("Chưa lưu mật khẩu cho host này")?;
+        let pw = secret.ok_or(NO_PASSWORD)?;
         session.authenticate_password(&h.user, pw).await.map_err(|e| e.to_string())?.success()
     };
     if !ok {
@@ -983,6 +993,21 @@ mod tests {
         assert!(!super::same_login(&a, &super::Host { port: 23, ..a.clone() }));
         assert!(!super::same_login(&a, &super::Host { user: "root".into(), ..a.clone() }));
         assert!(!super::same_login(&a, &super::Host { secret: "00".into(), ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { auth: "key".into(), ..a.clone() }));
+        assert!(!super::same_login(&a, &super::Host { key_path: "~/.ssh/other".into(), ..a.clone() }));
+    }
+
+    #[test]
+    fn missing_or_unreadable_secret_is_a_login_problem() {
+        let pw = super::Host { auth: "password".into(), ..Default::default() };
+        assert_eq!(super::usable_secret(&pw), Err(super::NO_PASSWORD.to_string()));
+        // A key without a passphrase needs no secret.
+        assert_eq!(super::usable_secret(&super::Host { auth: "key".into(), ..Default::default() }), Ok(None));
+        // Not hex, so it can never be decrypted.
+        for auth in ["password", "key"] {
+            let e = super::usable_secret(&super::Host { auth: auth.into(), secret: "zz".into(), ..Default::default() }).unwrap_err();
+            assert!(e.contains("Chưa lưu mật khẩu"), "{e}");
+        }
     }
 
     #[test]
