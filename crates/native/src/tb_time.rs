@@ -876,7 +876,7 @@ impl State {
                         }
                         ui.add_space(8.0);
                         ui.checkbox(&mut self.s.vn_holidays, t("Trừ ngày lễ Việt Nam"))
-                            .on_hover_text(t("Tết Dương lịch, Tết Nguyên đán (5 ngày), Giỗ Tổ 10/3 âm lịch, 30/4, 1/5, 1–2/9. Không tính ngày nghỉ bù và lịch hoán đổi hằng năm."));
+                            .on_hover_text(t("Tết Dương lịch, Tết Nguyên đán (5 ngày), Giỗ Tổ 10/3 âm lịch, 30/4, 1/5, 27/7 (từ 2027), 1–2/9, 24/11 (từ 2026). Không tính ngày nghỉ bù và lịch hoán đổi hằng năm."));
                         ui.add_space(8.0);
                         ui.checkbox(&mut self.s.incl_end, t("Tính cả ngày cuối")).on_hover_text(t("Số ngày làm việc gồm cả ngày của mốc sau: từ thứ Hai đến thứ Sáu là 5 ngày thay vì 4."));
                     });
@@ -2719,6 +2719,8 @@ pub enum Dst {
     Eu,
     /// USA and Canada: second Sunday of March 02:00 to first Sunday of November 02:00.
     Us,
+    /// British Columbia: the US rule until 8 March 2026, daylight time all year since then.
+    Bc,
     /// South-east Australia: first Sunday of October to first Sunday of April, 02:00 standard.
     AuSouth,
     /// New Zealand: last Sunday of September to first Sunday of April, 02:00 standard.
@@ -2796,7 +2798,7 @@ pub const CITIES: &[City] = &[
     city("bogota", "Bogotá", "Bogotá", -300, Dst::None),
     city("mexicocity", "Thành phố Mexico", "Mexico City", -360, Dst::None),
     city("phoenix", "Phoenix", "Phoenix", -420, Dst::None),
-    city("vancouver", "Vancouver", "Vancouver", -480, Dst::Us),
+    city("vancouver", "Vancouver", "Vancouver", -480, Dst::Bc),
     city("anchorage", "Anchorage", "Anchorage", -540, Dst::Us),
     city("honolulu", "Honolulu", "Honolulu", -600, Dst::None),
 ];
@@ -2858,7 +2860,9 @@ pub fn dst_on(rule: Dst, std: i32, t: DateTime<Utc>) -> bool {
             (at(last_sunday(y, 3), 1).map(|x| x + shift), at(last_sunday(y, 10), 1).map(|x| x + shift))
         }
         // The autumn change is at 02:00 daylight time, which is 01:00 standard.
-        Dst::Us => (at(nth_sunday(y, 3, 2), 2), at(nth_sunday(y, 11, 1), 1)),
+        Dst::Bc if y > 2026 => return true,
+        Dst::Bc if y == 2026 => return at(nth_sunday(y, 3, 2), 2).is_some_and(|s| wall >= s),
+        Dst::Us | Dst::Bc => (at(nth_sunday(y, 3, 2), 2), at(nth_sunday(y, 11, 1), 1)),
         Dst::AuSouth => (at(nth_sunday(y, 10, 1), 2), at(nth_sunday(y, 4, 1), 2)),
         Dst::Nz => (at(last_sunday(y, 9), 2), at(nth_sunday(y, 4, 1), 2)),
     };
@@ -2970,7 +2974,7 @@ pub fn lunar_to_solar(day: u32, month: u32, year: i32) -> Option<NaiveDate> {
 
 /// Vietnam's public holidays of a year (Labour Code 2019): New Year, Tết (the last day of the
 /// lunar year and the first four of the new one), Hùng Kings (10/3 lunar), 30/4, 1/5, and 2/9 with
-/// 1/9. Substitute days and the government's yearly swaps are not included.
+/// 1/9; 24/11 since 2026 (Resolution 28/2026/QH16) and 27/7 since 2027 (Law 52/2026/QH16). Substitute days and the government's yearly swaps are not included.
 pub fn vn_holidays(year: i32) -> Vec<(NaiveDate, &'static str, &'static str)> {
     let mut v = Vec::new();
     let mut fixed = |m: u32, d: u32, vi: &'static str, en: &'static str| {
@@ -2981,6 +2985,12 @@ pub fn vn_holidays(year: i32) -> Vec<(NaiveDate, &'static str, &'static str)> {
     fixed(1, 1, "Tết Dương lịch", "New Year's Day");
     fixed(4, 30, "Ngày Giải phóng miền Nam", "Reunification Day");
     fixed(5, 1, "Quốc tế Lao động", "Labour Day");
+    if year >= 2027 {
+        fixed(7, 27, "Ngày Thương binh – Liệt sĩ", "War Invalids and Martyrs Day");
+    }
+    if year >= 2026 {
+        fixed(11, 24, "Ngày Văn hoá Việt Nam", "Vietnam Culture Day");
+    }
     fixed(9, 1, "Quốc khánh (ngày liền kề)", "National Day (adjacent day)");
     fixed(9, 2, "Quốc khánh", "National Day");
     if let Some(tet) = lunar_to_solar(1, 1, year) {
@@ -4413,7 +4423,9 @@ mod tests {
     fn vietnamese_holidays_and_working_days() {
         let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
         let h = vn_holidays(2026);
-        assert_eq!(h.len(), 11);
+        // 24/11 is a day off since 2026, 27/7 since 2027.
+        assert_eq!((vn_holidays(2025).len(), h.len(), vn_holidays(2027).len()), (11, 12, 13));
+        assert!(h.iter().any(|y| y.0 == d(2026, 11, 24)));
         for x in [d(2026, 1, 1), d(2026, 2, 16), d(2026, 2, 20), d(2026, 4, 30), d(2026, 5, 1), d(2026, 9, 1), d(2026, 9, 2)] {
             assert!(h.iter().any(|y| y.0 == x), "{x}");
         }
@@ -4819,6 +4831,9 @@ mod tests {
         assert!(parse_instant("0001-01-01T00:00:00Z", now(), Zone::Utc).is_ok());
         let max = DateTime::<Utc>::MAX_UTC;
         assert!(!dst_on(Dst::Us, -300, max));
+        // Vancouver stays on daylight time since 8 March 2026.
+        assert!(!dst_on(Dst::Bc, -480, utc(2026, 1, 15, 12, 0, 0)) && !dst_on(Dst::Bc, -480, utc(2025, 12, 1, 12, 0, 0)));
+        assert!(dst_on(Dst::Bc, -480, utc(2026, 12, 25, 12, 0, 0)) && dst_on(Dst::Bc, -480, utc(2027, 1, 15, 12, 0, 0)));
         assert!(!dst_on(Dst::Eu, 120, max));
         let _ = city_offset(city_by_id("auckland").unwrap(), max);
         assert_eq!(clock_lines(&["auckland".to_string(), "losangeles".to_string()], max, true).len(), 1);

@@ -834,6 +834,9 @@ fn marks(date: NaiveDate, l: Lunar) -> Vec<(Mark, &'static str)> {
         (30, 4) => v.push((Mark::DayOff, "Ngày Giải phóng miền Nam")),
         (1, 5) => v.push((Mark::DayOff, "Quốc tế Lao động")),
         (2, 9) => v.push((Mark::DayOff, "Quốc khánh")),
+        // Days off by law since 2027 and 2026.
+        (27, 7) => v.push((if date.year() >= 2027 { Mark::DayOff } else { Mark::Festival }, "Ngày Thương binh – Liệt sĩ")),
+        (24, 11) if date.year() >= 2026 => v.push((Mark::DayOff, "Ngày Văn hoá Việt Nam")),
         (27, 2) => v.push((Mark::Festival, "Ngày Thầy thuốc Việt Nam")),
         (8, 3) => v.push((Mark::Festival, "Quốc tế Phụ nữ")),
         (1, 6) => v.push((Mark::Festival, "Quốc tế Thiếu nhi")),
@@ -3132,6 +3135,9 @@ mod tests {
     #[test]
     fn holidays_and_festivals() {
         assert_eq!(names(ymd(2026, 9, 2)), vec![(Mark::DayOff, "Quốc khánh")]);
+        assert!(names(ymd(2026, 11, 24)).contains(&(Mark::DayOff, "Ngày Văn hoá Việt Nam")));
+        assert!(names(ymd(2027, 7, 27)).contains(&(Mark::DayOff, "Ngày Thương binh – Liệt sĩ")));
+        assert!(names(ymd(2026, 7, 27)).contains(&(Mark::Festival, "Ngày Thương binh – Liệt sĩ")));
         assert!(names(ymd(2026, 2, 17)).contains(&(Mark::DayOff, "Tết Nguyên Đán (mùng 1)")));
         assert!(names(ymd(2026, 2, 17)).contains(&(Mark::Moon, "Mùng 1")));
         // Giao thừa: 29 tháng Chạp in 2025 (month 12 had 29 days).

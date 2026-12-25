@@ -3580,7 +3580,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Giờ mùa hè (DST) theo quy tắc hiện hành của Mỹ, EU, Úc và New Zealand; ngày lệch so với múi giờ đã chọn.", "Daylight saving follows current US, EU, Australian and New Zealand rules; day shift is relative to the chosen zone."),
             ("Tuần ISO · ngày trong năm", "ISO week · day of year"),
             ("Trừ ngày lễ Việt Nam", "Exclude Vietnamese holidays"),
-            ("Tết Dương lịch, Tết Nguyên đán (5 ngày), Giỗ Tổ 10/3 âm lịch, 30/4, 1/5, 1–2/9. Không tính ngày nghỉ bù và lịch hoán đổi hằng năm.", "New Year, Lunar New Year (5 days), Hung Kings' Day (10/3 lunar), 30/4, 1/5, 1–2/9. Substitute days and yearly swaps are not included."),
+            ("Tết Dương lịch, Tết Nguyên đán (5 ngày), Giỗ Tổ 10/3 âm lịch, 30/4, 1/5, 27/7 (từ 2027), 1–2/9, 24/11 (từ 2026). Không tính ngày nghỉ bù và lịch hoán đổi hằng năm.", "New Year, Lunar New Year (5 days), Hung Kings' Day (10/3 lunar), 30/4, 1/5, 27/7 (from 2027), 1–2/9, 24/11 (from 2026). Substitute days and yearly swaps are not included."),
             ("Ngày làm việc (trừ lễ Việt Nam)", "Working days (excluding Vietnamese holidays)"),
             ("{n} (bỏ {skipped} ngày lễ rơi vào thứ Hai–Sáu)", "{n} ({skipped} weekday holidays skipped)"),
             ("Ngày lễ Việt Nam năm {from}", "Vietnamese holidays {from}"),
@@ -8401,6 +8401,8 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tìm ký tự và emoji theo tên tiếng Anh (hoặc vài từ khoá tiếng Việt).\n\nPhím tắt:\nCtrl+F: tới ô tìm theo tên\nEsc: xoá ô\nEnter: tra kết quả đầu tiên\nBấm một ô kết quả: tra mã; chuột phải: sao chép", "Find characters and emoji by English name (or a few Vietnamese keywords).\n\nShortcuts:\nCtrl+F: go to the name search\nEsc: clear the box\nEnter: look up the first result\nClick a result: look it up; right-click: copy"),
             ("Tính cả ngày cuối", "Include the last day"),
             ("Số ngày làm việc gồm cả ngày của mốc sau: từ thứ Hai đến thứ Sáu là 5 ngày thay vì 4.", "Working days include the day of the later time: Monday to Friday is 5 days instead of 4."),
+            ("Ngày Thương binh – Liệt sĩ", "War Invalids and Martyrs Day"),
+            ("Ngày Văn hoá Việt Nam", "Vietnam Culture Day"),
         ])
     })
 }
