@@ -8493,6 +8493,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Thêm thao tác", "More actions"),
             ("Các dòng giống nhau, chỉ khác cách xuống dòng.", "The lines are the same; only the line endings differ."),
             ("Mở lại file như đang có trên đĩa và bỏ các lựa chọn ở đây", "Open the file again as it is on disk and drop the choices made here"),
+            ("Sao lưu", "Backup"),
+            ("Trắng", "White"),
+            ("Giấy (ấm)", "Paper (warm)"),
+            ("Sương (xanh nhạt)", "Mist (soft blue)"),
+            ("Bạc hà", "Mint"),
+            ("Hoa hồng", "Rose"),
+            ("Xanh đêm (navy)", "Midnight (navy)"),
+            ("Than chì (đen)", "Graphite (black)"),
+            ("Đang dùng màu nhấn của Windows", "Using the Windows accent colour"),
+            ("Windows đang tối thì dùng giao diện Tối, đang sáng thì dùng Trắng (nếu giao diện đang chọn khác kiểu)", "Uses the Dark theme when Windows is dark and White when it is light (if the chosen theme is of the other kind)"),
+            ("Cài đặt: {}", "Settings: {}"),
         ])
     })
 }
