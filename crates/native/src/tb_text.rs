@@ -508,6 +508,8 @@ pub mod ops {
                 'Ó' => 'Ĩ',
                 'ò' => 'ị',
                 'Ò' => 'Ị',
+                'î' => 'ỵ',
+                'Î' => 'Ỵ',
                 c => c,
             });
             i += 1;
@@ -520,6 +522,10 @@ pub mod ops {
     /// A Vietnamese-aware sort key: letters in alphabet order (a < ă < â < b, d < đ, o < ô < ơ),
     /// case and tones only breaking ties.
     fn coll_key(s: &str) -> (Vec<u32>, Vec<u32>) {
+        // Decomposed letters (a list copied from macOS) sort as the precomposed ones: their marks
+        // used to count as letters after "z".
+        let nfc = if s.chars().any(is_mark) { std::borrow::Cow::Owned(to_nfc(s)) } else { std::borrow::Cow::Borrowed(s) };
+        let s: &str = &nfc;
         let mut prim = Vec::with_capacity(s.len());
         let mut sec = Vec::with_capacity(s.len());
         for c in s.chars() {
@@ -937,16 +943,140 @@ pub mod ops {
         pub whole_word: bool,
     }
 
-    /// The text with every match replaced, and how many there were. In regex mode the
-    /// replacement may use $1 / ${name} and \n, \t, \r, \\; in plain mode it is taken literally.
-    pub fn find_replace(s: &str, f: &Find) -> Result<(String, usize), String> {
+    /// What one run of the find tool gives.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Scan {
+        pub text: String,
+        /// The matches, and the lines they start on.
+        pub matches: usize,
+        pub lines: usize,
+        /// The lines left by the two line filters.
+        pub kept: usize,
+        /// The byte ranges of the first `MARK_MAX` non-empty matches, to mark them in the input.
+        pub marks: Vec<std::ops::Range<usize>>,
+    }
+
+    /// Only so many matches are marked in the input.
+    pub const MARK_MAX: usize = 2000;
+
+    impl Scan {
+        fn mark(&mut self, r: std::ops::Range<usize>) {
+            if !r.is_empty() && self.marks.len() < MARK_MAX {
+                self.marks.push(r);
+            }
+        }
+    }
+
+    /// The find tool: the output, the counts and the marks from ONE pass of the pattern, which can
+    /// be slow on a long text. A replacement may use $1 / ${name} and \n, \t, \r, \\ in regex
+    /// mode and is taken literally in plain mode. The line filters look at each line by itself.
+    pub fn find_scan(s: &str, f: &Find, mode: FindMode) -> Result<Scan, String> {
+        let mut out = Scan::default();
         if f.find.is_empty() {
-            return Ok((s.to_string(), 0));
+            if mode != FindMode::Extract {
+                out.text = s.to_string();
+                out.kept = s.lines().count();
+            }
+            return Ok(out);
         }
         let re = find_regex(f)?;
-        let n = re.find_iter(s).count();
-        let out = if f.regex { re.replace_all(s, unescape_replacement(f.replace).as_str()) } else { re.replace_all(s, regex::NoExpand(f.replace)) };
-        Ok((out.into_owned(), n))
+        match mode {
+            FindMode::KeepLines | FindMode::DropLines => {
+                let mut at = 0;
+                let mut kept: Vec<String> = Vec::new();
+                for piece in s.split_inclusive('\n') {
+                    let (body, _) = split_eol(piece);
+                    let before = out.matches;
+                    for m in re.find_iter(body) {
+                        out.matches += 1;
+                        out.mark(at + m.start()..at + m.end());
+                    }
+                    let hit = out.matches > before;
+                    out.lines += usize::from(hit);
+                    if hit == (mode == FindMode::KeepLines) {
+                        kept.push(body.to_string());
+                    }
+                    at += piece.len();
+                }
+                out.kept = kept.len();
+                out.text = join(kept, s.ends_with('\n'), eol_of(s));
+            }
+            FindMode::Replace | FindMode::Extract => {
+                let extract = mode == FindMode::Extract;
+                let template = if f.regex { unescape_replacement(f.replace) } else { f.replace.to_string() };
+                let eol = eol_of(s);
+                // The end of the last match copied, how far line breaks are counted, and the line.
+                let (mut end, mut scanned, mut line, mut last) = (0usize, 0usize, 0usize, None);
+                let mut visit = |out: &mut Scan, m: regex::Match| {
+                    out.matches += 1;
+                    line += s.as_bytes()[scanned..m.start()].iter().filter(|&&b| b == b'\n').count();
+                    scanned = m.start();
+                    if last != Some(line) {
+                        out.lines += 1;
+                        last = Some(line);
+                    }
+                    out.mark(m.range());
+                };
+                if extract {
+                    for m in re.find_iter(s).filter(|m| !m.is_empty()) {
+                        if out.matches > 0 {
+                            out.text.push_str(eol);
+                        }
+                        out.text.push_str(m.as_str());
+                        visit(&mut out, m);
+                    }
+                } else if f.regex {
+                    for c in re.captures_iter(s) {
+                        let Some(m) = c.get(0) else { continue };
+                        out.text.push_str(&s[end..m.start()]);
+                        c.expand(&template, &mut out.text);
+                        end = m.end();
+                        visit(&mut out, m);
+                    }
+                    out.text.push_str(&s[end..]);
+                } else {
+                    for m in re.find_iter(s) {
+                        out.text.push_str(&s[end..m.start()]);
+                        out.text.push_str(&template);
+                        end = m.end();
+                        visit(&mut out, m);
+                    }
+                    out.text.push_str(&s[end..]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// References in a regex replacement to groups the pattern does not have: "$2_$1" reads a group
+    /// named "2_" and silently drops its text.
+    pub fn replacement_warnings(f: &Find) -> Vec<String> {
+        if !f.regex || f.find.is_empty() || !f.replace.contains('$') {
+            return Vec::new();
+        }
+        let Ok(re) = find_regex(f) else { return Vec::new() };
+        let names: Vec<Option<String>> = re.capture_names().skip(1).map(|n| n.map(str::to_string)).collect();
+        crate::tb_regex::engine::template_warnings(&unescape_replacement(f.replace), names.len(), &names)
+    }
+
+    #[cfg(test)]
+    pub fn find_replace(s: &str, f: &Find) -> Result<(String, usize), String> {
+        find_scan(s, f, FindMode::Replace).map(|r| (r.text, r.matches))
+    }
+
+    #[cfg(test)]
+    fn extract_matches(s: &str, f: &Find) -> Result<(String, usize), String> {
+        find_scan(s, f, FindMode::Extract).map(|r| (r.text, r.matches))
+    }
+
+    #[cfg(test)]
+    fn match_counts(s: &str, f: &Find) -> Result<(usize, usize), String> {
+        find_scan(s, f, FindMode::Replace).map(|r| (r.matches, r.lines))
+    }
+
+    #[cfg(test)]
+    fn filter_lines(s: &str, f: &Find, keep: bool) -> Result<(String, usize), String> {
+        find_scan(s, f, if keep { FindMode::KeepLines } else { FindMode::DropLines }).map(|r| (r.text, r.kept))
     }
 
     /// The escapes of a regex replacement: the one-line box has no other way to give a line break
@@ -1003,56 +1133,11 @@ pub mod ops {
         ("Ngày", r"\b(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{4}|\d{4}-\d{2}-\d{2})\b"),
     ];
 
-    /// Every non-empty match, one per line, and how many there are.
-    pub fn extract_matches(s: &str, f: &Find) -> Result<(String, usize), String> {
-        if f.find.is_empty() {
-            return Ok((String::new(), 0));
-        }
-        let re = find_regex(f)?;
-        let v: Vec<&str> = re.find_iter(s).map(|m| m.as_str()).filter(|m| !m.is_empty()).collect();
-        let n = v.len();
-        Ok((v.join(eol_of(s)), n))
-    }
-
     /// The lines of `s`, each once in first-seen order, and how many are left.
     pub fn unique_lines(s: &str) -> (String, usize) {
         let mut seen = std::collections::HashSet::new();
         let v: Vec<&str> = s.lines().filter(|l| seen.insert(*l)).collect();
         (v.join(eol_of(s)), v.len())
-    }
-
-    /// How many matches there are and on how many lines (the line each match starts on). Matched
-    /// over the whole text, as the replacement is: a pattern with "\n" in it used to count 0
-    /// matches while the replace changed them.
-    pub fn match_counts(s: &str, f: &Find) -> Result<(usize, usize), String> {
-        if f.find.is_empty() {
-            return Ok((0, 0));
-        }
-        let re = find_regex(f)?;
-        let (mut n, mut lines) = (0, 0);
-        let (mut line, mut scanned, mut last) = (0usize, 0usize, None);
-        for m in re.find_iter(s) {
-            n += 1;
-            line += s.as_bytes()[scanned..m.start()].iter().filter(|&&b| b == b'\n').count();
-            scanned = m.start();
-            if last != Some(line) {
-                lines += 1;
-                last = Some(line);
-            }
-        }
-        Ok((n, lines))
-    }
-
-    /// The lines with a match (`keep`) or without one; and how many lines are left.
-    pub fn filter_lines(s: &str, f: &Find, keep: bool) -> Result<(String, usize), String> {
-        if f.find.is_empty() {
-            return Ok((s.to_string(), s.lines().count()));
-        }
-        let re = find_regex(f)?;
-        let (lines, end, eol) = lines_of(s);
-        let v: Vec<String> = lines.into_iter().filter(|l| re.is_match(l) == keep).map(str::to_string).collect();
-        let n = v.len();
-        Ok((join(v, end, eol), n))
     }
 
     // ---------- more counts ----------
@@ -1204,6 +1289,11 @@ pub mod ops {
     /// quotes). Blank lines are skipped.
     pub fn parse_table(s: &str, d: Delim) -> Vec<Vec<String>> {
         let d = if d == Delim::Auto { sniff_delim(s) } else { d };
+        if d == Delim::Pipe {
+            if let Some(rows) = parse_markdown(s) {
+                return rows;
+            }
+        }
         if d == Delim::Spaces {
             return s.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split_whitespace().map(str::to_string).collect()).collect();
         }
@@ -1251,6 +1341,41 @@ pub mod ops {
         rows
     }
 
+    /// A Markdown table (its second line is "|---|:--:|"): the cells without the outer pipes, the
+    /// line of dashes left out, "\|" read as a pipe. `None` for any other text.
+    fn parse_markdown(s: &str) -> Option<Vec<Vec<String>>> {
+        let cells = |l: &str| -> Vec<String> {
+            let l = l.trim();
+            let l = l.strip_prefix('|').unwrap_or(l);
+            let mut out = Vec::new();
+            let mut cur = String::new();
+            let mut it = l.chars().peekable();
+            while let Some(c) = it.next() {
+                match c {
+                    '\\' if it.peek() == Some(&'|') => {
+                        cur.push('|');
+                        it.next();
+                    }
+                    '|' => out.push(std::mem::take(&mut cur).trim().to_string()),
+                    c => cur.push(c),
+                }
+            }
+            // What follows the closing pipe is not a cell.
+            if !cur.trim().is_empty() {
+                out.push(cur.trim().to_string());
+            }
+            out
+        };
+        let mut lines = s.lines().filter(|l| !l.trim().is_empty());
+        let (head, rule) = (lines.next()?, lines.next()?);
+        let is_rule = |c: &String| c.contains('-') && c.trim_start_matches(':').trim_end_matches(':').chars().all(|x| x == '-');
+        let marks = cells(rule);
+        if !rule.contains('|') || marks.is_empty() || !marks.iter().all(is_rule) {
+            return None;
+        }
+        Some(std::iter::once(head).chain(lines).map(cells).collect())
+    }
+
     /// One field, quoted when it holds the separator, a quote or a line break.
     pub fn write_field(f: &str, sep: char) -> String {
         if f.contains(sep) || f.contains('"') || f.contains('\n') || f.contains('\r') {
@@ -1274,6 +1399,13 @@ pub mod ops {
         Markdown,
     }
 
+    /// Short rows are filled up with empty cells in tables of at most this many cells: one line of
+    /// 20,000 commas over 5,000 short lines asked for 100 million.
+    const FILL_MAX: usize = 2_000_000;
+    /// The widest a column is padded to, and about how many characters a padded table may hold.
+    const PAD_MAX: usize = 200;
+    const PAD_TOTAL: usize = 8_000_000;
+
     pub fn write_table(rows: &[Vec<String>], out: TableOut) -> String {
         let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
         let cell = |r: &Vec<String>, i: usize| r.get(i).cloned().unwrap_or_default();
@@ -1295,9 +1427,30 @@ pub mod ops {
                 };
                 // Padded by visible characters: `{:<w$}` pads by code points, so a decomposed
                 // "Việt" or an emoji put the next column out of line.
-                let widths: Vec<usize> = (0..ncols).map(|i| rows.iter().map(|r| glen(&text(r, i))).max().unwrap_or(0).max(if md { 3 } else { 0 })).collect();
+                let least = if md { 3 } else { 0 };
+                let mut widths: Vec<usize> = vec![least; ncols];
+                let mut held = 0;
+                for r in rows {
+                    for (i, w) in widths.iter_mut().enumerate().take(r.len()) {
+                        let n = glen(&text(r, i));
+                        held += n;
+                        *w = (*w).max(n);
+                    }
+                }
+                // A longer cell runs over its column: every row was padded to the longest one, and
+                // one 20 KB cell among 5,000 short rows made 100 MB of spaces.
+                let mut cap = PAD_MAX;
+                let total = widths.iter().map(|w| (*w).min(cap)).sum::<usize>().saturating_mul(rows.len());
+                let budget = PAD_TOTAL.max(held.saturating_mul(8));
+                if total > budget {
+                    cap = (budget / (rows.len() * ncols).max(1)).clamp(3, PAD_MAX);
+                }
+                for w in &mut widths {
+                    *w = (*w).min(cap);
+                }
+                let full = rows.len().saturating_mul(ncols) <= FILL_MAX;
                 let line = |r: &Vec<String>| {
-                    let cells: Vec<String> = (0..ncols)
+                    let cells: Vec<String> = (0..if full { ncols } else { r.len() })
                         .map(|i| {
                             let c = text(r, i);
                             let pad = widths[i].saturating_sub(glen(&c));
@@ -1390,7 +1543,8 @@ pub mod ops {
                 let rows = parse_table(s, o.from);
                 let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
                 let pick = parse_cols(o.cols, ncols)?;
-                let rows: Vec<Vec<String>> = rows.into_iter().map(|r| pick.iter().map(|&i| tidy(r.get(i).cloned().unwrap_or_default())).collect()).collect();
+                let full = rows.len().saturating_mul(pick.len()) <= FILL_MAX;
+                let rows: Vec<Vec<String>> = rows.into_iter().map(|r| pick.iter().filter(|&&i| full || i < r.len()).map(|&i| tidy(r.get(i).cloned().unwrap_or_default())).collect()).collect();
                 Ok((write_table(&rows, o.to), rows.len(), pick.len()))
             }
             ColMode::Split => {
@@ -1786,6 +1940,7 @@ pub mod ops {
             assert_eq!(vni_to_unicode("Ñaø Naüng"), "Đà Nẵng");
             assert_eq!(vni_to_unicode("VIEÄT NAM"), "VIỆT NAM");
             assert_eq!(vni_to_unicode("tæ leä, kyõ thuaät, ò"), "tỉ lệ, kỹ thuật, ị");
+            assert_eq!(vni_to_unicode("lî, LÎ"), "lỵ, LỴ");
             assert_eq!(vni_to_unicode("hello"), "hello");
         }
 
@@ -2056,6 +2211,73 @@ pub mod ops {
             assert_eq!(write_field("say \"hi\"", ','), "\"say \"\"hi\"\"\"");
             // What is written is read back.
             assert_eq!(parse_table(&write_table(&rows, TableOut::Csv), Delim::Comma), rows);
+        }
+
+        #[test]
+        fn markdown_tables_are_read_back() {
+            let rows = vec![strings(&["id", "tên"]), strings(&["1", "a|b"]), strings(&["22", ""])];
+            let md = write_table(&rows, TableOut::Markdown);
+            assert_eq!(parse_table(&md, Delim::Auto), rows);
+            assert_eq!(parse_table("a | b\n:-- | --:\n1 | 2\n", Delim::Pipe), vec![strings(&["a", "b"]), strings(&["1", "2"])]);
+            // No line of dashes: plain pipe-separated text.
+            assert_eq!(parse_table("a|b\n1|2", Delim::Auto), vec![strings(&["a", "b"]), strings(&["1", "2"])]);
+        }
+
+        #[test]
+        fn decomposed_letters_sort_with_the_precomposed() {
+            let (a, d) = (to_nfd("ấm"), to_nfd("đá"));
+            assert_eq!(line_tool(&format!("zô\n{d}\nbà\n{a}"), Lines::SortAz, &lo()), format!("{a}\nbà\n{d}\nzô"));
+        }
+
+        #[test]
+        fn one_scan_gives_text_counts_and_marks() {
+            let marks = |s: &str, f: &Find, m: FindMode| find_scan(s, f, m).unwrap().marks;
+            assert_eq!(marks("đa đá đa", &fr("đa", ""), FindMode::Replace), vec![0..3, 9..12]);
+            assert!(marks("abc", &Find { regex: true, ..fr("x*", "") }, FindMode::Replace).is_empty());
+            assert_eq!(marks(&"a".repeat(MARK_MAX + 5), &fr("a", ""), FindMode::Extract).len(), MARK_MAX);
+            // The filters' marks are places in the whole text, line breaks counted.
+            let r = find_scan("x\r\nab a\r\nb", &fr("a", ""), FindMode::KeepLines).unwrap();
+            assert_eq!(r, Scan { text: "ab a".into(), matches: 2, lines: 1, kept: 1, marks: vec![3..4, 6..7] });
+            // Empty matches replace as the regex crate's replace_all does.
+            let e = Find { regex: true, ..fr("x*", "-") };
+            assert_eq!(find_scan("abc", &e, FindMode::Replace).unwrap().text, "-a-b-c-");
+        }
+
+        #[test]
+        fn unknown_groups_are_warned_about() {
+            let re = |b: &'static str| Find { regex: true, ..fr(r"(\d+)-(\w+)", b) };
+            assert_eq!(find_replace("12-ab", &re("${2}_${1}")).unwrap().0, "ab_12");
+            assert!(replacement_warnings(&re("${2}_${1}")).is_empty());
+            assert!(replacement_warnings(&re("$2-$1")).is_empty());
+            assert_eq!(find_replace("12-ab", &re("$2_$1")).unwrap().0, "12");
+            assert_eq!(replacement_warnings(&re("$2_$1")).len(), 1);
+            assert_eq!(replacement_warnings(&re("$3")).len(), 1);
+            // Plain mode takes "$" literally.
+            assert!(replacement_warnings(&fr("a", "$9")).is_empty());
+        }
+
+        #[test]
+        fn one_long_cell_does_not_blow_up_a_table() {
+            let mut rows = vec![strings(&["a", "b"]); 5000];
+            rows[0][0] = "x".repeat(20_000);
+            for out in [TableOut::Aligned, TableOut::Markdown] {
+                let t = write_table(&rows, out);
+                assert!(t.len() < 2_000_000, "{}", t.len());
+                assert!(t.contains(&"x".repeat(20_000)));
+            }
+            // Many columns: the padding is limited as a whole too, and no cell is lost.
+            let mut wide = vec![vec!["c".to_string(); 400]; 2000];
+            wide[0] = vec!["y".repeat(200); 400];
+            let t = write_table(&wide, TableOut::Aligned);
+            assert!(t.len() < 16_000_000, "{}", t.len());
+            assert_eq!(t.matches('c').count(), 1999 * 400);
+            // One very long row does not fill up all the short ones.
+            let sparse = format!("{}\n{}", ",".repeat(20_000), "a,b\n".repeat(5000));
+            for to in [TableOut::Csv, TableOut::Aligned, TableOut::Markdown] {
+                let (t, rows, cols) = columns_tool(&sparse, &ColOpts { to, ..co() }).unwrap();
+                assert_eq!((rows, cols), (5001, 20_001));
+                assert!(t.len() < 1_000_000, "{}", t.len());
+            }
         }
 
         #[test]
@@ -2413,6 +2635,10 @@ struct Outcome {
     text: String,
     note: Option<String>,
     error: Option<String>,
+    /// The find tool's matches, to mark them in the input.
+    marks: Vec<std::ops::Range<usize>>,
+    /// What is probably wrong with the replacement (all of it, one per line).
+    warn: Option<String>,
 }
 
 /// Runs the chosen tool on the input (and on list B for the list comparison).
@@ -2445,33 +2671,27 @@ fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
         }
         Cat::Find => {
             let f = ops::Find { find: &o.find, replace: &o.replace, regex: o.regex, ignore_case: o.ignore_case, whole_word: o.whole_word };
-            let counts = match ops::match_counts(input, &f) {
-                Ok(c) => c,
-                Err(e) => return Outcome { text: String::new(), note: None, error: Some(first_line(&e)) },
+            let r = match ops::find_scan(input, &f, o.find_mode) {
+                Ok(r) => r,
+                Err(e) => return Outcome { error: Some(first_line(&e)), ..Outcome::default() },
             };
-            let note = |extra: Option<usize>| {
-                (!o.find.is_empty()).then(|| match extra {
-                    None => tf(format!("{} chỗ khớp trên {} dòng", counts.0, counts.1)),
-                    Some(k) => tf(format!("{} chỗ khớp trên {} dòng · còn {} dòng", counts.0, counts.1, k)),
-                })
-            };
-            let r = match o.find_mode {
-                ops::FindMode::Replace => ops::find_replace(input, &f).map(|(text, _)| (text, None)),
-                ops::FindMode::KeepLines => ops::filter_lines(input, &f, true).map(|(text, k)| (text, Some(k))),
-                ops::FindMode::DropLines => ops::filter_lines(input, &f, false).map(|(text, k)| (text, Some(k))),
+            let (text, left) = match o.find_mode {
+                ops::FindMode::Replace => (r.text, None),
+                ops::FindMode::KeepLines | ops::FindMode::DropLines => (r.text, Some(r.kept)),
                 // One line per match: the count of lines left is the number of matches shown.
-                ops::FindMode::Extract => ops::extract_matches(input, &f).map(|(text, _)| {
-                    if !o.find_unique {
-                        return (text, None);
-                    }
-                    let (text, k) = ops::unique_lines(&text);
+                ops::FindMode::Extract if o.find_unique => {
+                    let (text, k) = ops::unique_lines(&r.text);
                     (text, Some(k))
-                }),
+                }
+                ops::FindMode::Extract => (r.text, None),
             };
-            return match r {
-                Ok((text, k)) => Outcome { text, note: note(k), error: None },
-                Err(e) => Outcome { text: String::new(), note: None, error: Some(first_line(&e)) },
-            };
+            let note = (!o.find.is_empty()).then(|| match left {
+                None => tf(format!("{} chỗ khớp trên {} dòng", r.matches, r.lines)),
+                Some(k) => tf(format!("{} chỗ khớp trên {} dòng · còn {} dòng", r.matches, r.lines, k)),
+            });
+            let warns = if o.find_mode == ops::FindMode::Replace { ops::replacement_warnings(&f) } else { Vec::new() };
+            let marks = if input.len() <= MARK_BYTES { r.marks } else { Vec::new() };
+            return Outcome { text, note, error: None, marks, warn: (!warns.is_empty()).then(|| warns.join("\n")) };
         }
         Cat::Lorem => ops::lorem(o.lorem_lang, o.lorem_unit, o.lorem_count as usize, o.lorem_seed, o.lorem_classic),
         Cat::Stats => String::new(),
@@ -2496,9 +2716,9 @@ fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
                     } else {
                         Some(tf(format!("{n} mục")))
                     };
-                    Outcome { text, note, error: None }
+                    Outcome { text, note, ..Outcome::default() }
                 }
-                Err(part) => Outcome { text: String::new(), note: None, error: Some(tf(format!("Cột \"{part}\" không hợp lệ: dùng số từ 1, ví dụ 1,3-5 hoặc 2-"))) },
+                Err(part) => Outcome { error: Some(tf(format!("Cột \"{part}\" không hợp lệ: dùng số từ 1, ví dụ 1,3-5 hoặc 2-"))), ..Outcome::default() },
             };
         }
         Cat::Escape => {
@@ -2506,18 +2726,18 @@ fn run(o: &Opts, input: &str, list_b: &str) -> Outcome {
                 ops::escape(input, o.esc_lang)
             } else {
                 return match ops::unescape(input, o.esc_lang) {
-                    Ok(text) => Outcome { text, note: None, error: None },
-                    Err((pos, seq)) => Outcome { text: String::new(), note: None, error: Some(tf(format!("Chuỗi thoát \"{seq}\" ở vị trí {pos} không hợp lệ"))) },
+                    Ok(text) => Outcome { text, ..Outcome::default() },
+                    Err((pos, seq)) => Outcome { error: Some(tf(format!("Chuỗi thoát \"{seq}\" ở vị trí {pos} không hợp lệ"))), ..Outcome::default() },
                 };
             }
         }
         Cat::Compare => {
             let (text, st) = ops::compare_lists(input, list_b, o.cmp_loose, o.cmp_out);
             let note = (st.a + st.b > 0).then(|| tf(format!("A: {} · B: {} · chỉ A: {} · chỉ B: {} · cả hai: {}", st.a, st.b, st.only_a, st.only_b, st.both)));
-            return Outcome { text, note, error: None };
+            return Outcome { text, note, ..Outcome::default() };
         }
     };
-    Outcome { text, note: None, error: None }
+    Outcome { text, ..Outcome::default() }
 }
 
 /// The regex crate's errors span several lines with a caret; the last line says what is wrong.
@@ -2628,7 +2848,17 @@ pub struct State {
     /// The input and list B before the last change made by a button (clear, sample, swap, a
     /// dropped file): those replace the text outside the editor, so its own Ctrl+Z cannot.
     undo: Option<(String, String)>,
+    /// List B's count line, for the input generation it was taken at.
+    b_info: (u64, String),
 }
+
+/// Matches are marked in the input up to this many bytes of text: the marks are laid out with the
+/// text on the UI thread.
+const MARK_BYTES: usize = 64 * 1024;
+/// A regex runs on the worker from this many bytes: some patterns take time quadratic in the text.
+const REGEX_BIG: usize = 8 * 1024;
+/// Only this much of a text is put in an editor, which lays all of it out: 20 MB froze the page.
+const SHOW_MAX: usize = 512 * 1024;
 
 /// Files bigger than this are not loaded into the input.
 const MAX_FILE: u64 = 20 * 1024 * 1024;
@@ -2687,6 +2917,7 @@ impl Default for State {
             save_at: None,
             file_name: None,
             undo: None,
+            b_info: (0, String::new()),
         }
     }
 }
@@ -2754,6 +2985,11 @@ impl State {
         self.remember();
         self.set_input(a);
         self.list_b = b;
+    }
+
+    /// The tool runs on the worker: a big text, or a regex on more than a little.
+    fn slow(&self) -> bool {
+        self.big() || (self.opts.cat == Cat::Find && self.opts.regex && !self.opts.find.is_empty() && self.input.len() > REGEX_BIG)
     }
 
     /// Saves the options once they have stayed changed for a moment.
@@ -2855,7 +3091,7 @@ impl State {
                     if self.opts.cat == Cat::Stats && self.in_extra.as_ref().is_none_or(|e| e.0 != g) {
                         self.in_extra = Some((g, Extra::default()));
                     }
-                    self.set_out(Outcome { text: String::new(), note: None, error: Some(t("Không xử lý được văn bản này").to_string()) });
+                    self.set_out(Outcome { error: Some(t("Không xử lý được văn bản này").to_string()), ..Outcome::default() });
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -2875,7 +3111,7 @@ impl State {
             self.set_out(Outcome::default());
             return;
         }
-        if !big || (self.opts.cat == Cat::Lorem && !stale) {
+        if !self.slow() || (self.opts.cat == Cat::Lorem && !stale) {
             let out = run(&self.opts, &self.input, &self.list_b);
             self.set_out(out);
             self.done = Some(key);
@@ -2896,7 +3132,9 @@ impl State {
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         show_load_problems(&ctx);
-        let narrow = ui.available_width() < NARROW;
+        // Kept from before the toolbar: a control wider than the page must not widen the panes too.
+        let page_w = ui.available_width();
+        let narrow = page_w < NARROW;
         self.shortcuts(&ctx);
         let bar = egui::Frame::new().fill(p.panel).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2913,7 +3151,7 @@ impl State {
         // between the body and the bar counts too (the bar's text was cut at the window's edge).
         let gap = ui.spacing().item_spacing.y;
         let avail = ui.available_size();
-        let body = egui::vec2(avail.x, (avail.y - BAR_H - gap).max(120.0));
+        let body = egui::vec2(page_w, (avail.y - BAR_H - gap).max(120.0));
         let body_rect = ui
             .allocate_ui_with_layout(body, egui::Layout::top_down(egui::Align::Min), |ui| {
                 // 5 px above and below: with the spacing around the body that makes 10 on every side.
@@ -2931,6 +3169,7 @@ impl State {
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Thả tệp văn bản để mở làm đầu vào"), egui::FontId::proportional(15.0), p.accent);
         }
         ui.scope(|ui| {
+            ui.set_max_width(page_w);
             ui.spacing_mut().interact_size.y = BAR_H - 6.0;
             self.status(ui, p);
         });
@@ -3145,21 +3384,36 @@ impl State {
     }
 
     fn find_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        // Both fields share the row when they fit next to their labels, else each has its own: a
-        // field that did not fit used to drop under its label.
-        let labels = text_w(ui, t("Tìm")) + text_w(ui, t("Thay bằng"));
+        // The replacement only shows while it is used. Both fields share the row when they fit next
+        // to their labels, else each has its own: a field that did not fit used to drop under its label.
+        let replacing = self.opts.find_mode == ops::FindMode::Replace;
+        let (find_w, repl_w) = (text_w(ui, t("Tìm")), text_w(ui, t("Thay bằng")));
         let avail = ui.available_width();
-        let one_row = avail - labels - 3.0 * 6.0 >= 280.0;
-        let w = if one_row { ((avail - labels - 3.0 * 6.0) / 2.0 - 1.0).min(280.0) } else { (avail - text_w(ui, t("Thay bằng")) - 7.0).clamp(80.0, 280.0) };
+        let one_row = avail - find_w - repl_w - 3.0 * 6.0 >= 280.0;
+        let w = if !replacing {
+            (avail - find_w - 7.0).clamp(80.0, 560.0)
+        } else if one_row {
+            ((avail - find_w - repl_w - 3.0 * 6.0) / 2.0 - 1.0).min(280.0)
+        } else {
+            (avail - repl_w - 7.0).clamp(80.0, 280.0)
+        };
         lbl(ui, p, t("Tìm"));
         field(ui, &mut self.opts.find, w, if self.opts.regex { r"(\d+)-(\w+)" } else { t("Chuỗi cần tìm") });
-        let replacing = self.opts.find_mode == ops::FindMode::Replace;
-        if !one_row {
-            next_row(ui);
+        if replacing {
+            if !one_row {
+                next_row(ui);
+            }
+            lbl(ui, p, t("Thay bằng"));
+            field(ui, &mut self.opts.replace, w, if self.opts.regex { "${2}_${1}" } else { t("Để trống: xoá chỗ khớp") });
+            if let Some(w) = &self.out.warn {
+                next_row(ui);
+                let col = if p.dark { egui::Color32::from_rgb(0xe3, 0xb3, 0x41) } else { egui::Color32::from_rgb(0x9a, 0x67, 0x00) };
+                crate::icons::show(ui, "alert", 14.0, col);
+                let first = w.lines().next().unwrap_or_default();
+                let shown = kit::elide(ui, first, (ui.available_size_before_wrap().x - 8.0).max(60.0), 12.0);
+                ui.label(RichText::new(shown).size(12.0).color(col)).on_hover_text(w);
+            }
         }
-        lbl(ui, p, t("Thay bằng"));
-        let hint = if self.opts.regex { "$2_$1" } else { "" };
-        ui.add_enabled(replacing, egui::TextEdit::singleline(&mut self.opts.replace).hint_text(hint).desired_width(w).min_size(egui::vec2(w, 30.0)).align(egui::Align2::LEFT_CENTER)).on_disabled_hover_text(t("Chỉ dùng ở chế độ Thay thế"));
         next_row(ui);
         kit::seg(
             ui,
@@ -3174,13 +3428,13 @@ impl State {
         );
         check(ui, &mut self.opts.regex, t("Biểu thức chính quy")).on_hover_text(t("Cú pháp Rust regex; trong chuỗi thay dùng $1, ${tên}, \\n (xuống dòng), \\t (tab)"));
         check(ui, &mut self.opts.ignore_case, t("Không phân biệt hoa/thường"));
-        check(ui, &mut self.opts.whole_word, t("Nguyên từ"));
+        check(ui, &mut self.opts.whole_word, t("Chỉ khớp nguyên từ"));
         if self.opts.find_mode == ops::FindMode::Extract {
             check(ui, &mut self.opts.find_unique, t("Bỏ trùng")).on_hover_text(t("Mỗi kết quả giống nhau chỉ hiện một lần"));
         }
         next_row(ui);
         // Ready-made patterns: a click puts the regex in the find box (and turns regex on).
-        lbl(ui, p, t("Mẫu có sẵn")).on_hover_text(t("Chọn \"Trích chỗ khớp\" để lấy riêng từng email, liên kết, số điện thoại… mỗi cái một dòng"));
+        lbl(ui, p, t("Mẫu tìm sẵn")).on_hover_text(t("Chọn \"Trích chỗ khớp\" để lấy riêng từng email, liên kết, số điện thoại… mỗi cái một dòng"));
         for (label, pat) in ops::PRESETS {
             let on = self.opts.regex && self.opts.find == pat;
             if chip(ui, p, t(label), on).on_hover_text(pat).clicked() {
@@ -3277,6 +3531,9 @@ impl State {
         kit::seg(ui, p, &mut self.opts.lorem_unit, &[(LoremUnit::Paragraphs, t("Đoạn")), (LoremUnit::Sentences, t("Câu")), (LoremUnit::Words, t("Từ đơn"))]);
         ui.add_sized([60.0, 30.0], egui::DragValue::new(&mut self.opts.lorem_count).range(1..=1000).speed(0.2));
         check(ui, &mut self.opts.lorem_classic, t("Mở đầu kinh điển"));
+        // The button's icon and padding are about 50 px.
+        let w = text_w(ui, t("Tạo lại")) + 50.0;
+        set_off(ui, w);
         if kit::btn(ui, p, "refresh", t("Tạo lại")).clicked() {
             self.opts.lorem_seed = self.opts.lorem_seed.wrapping_add(0x9E37_79B9);
         }
@@ -3290,25 +3547,39 @@ impl State {
             return;
         }
         if narrow {
-            let h = ((size.y - gap) / 2.0).max(90.0);
+            // The counts need more room than the text they are taken of. At least 60 px each: with
+            // 90 the status bar was pushed off a short window.
+            let share = if self.opts.cat == Cat::Stats { 0.35 } else { 0.5 };
+            let h_in = ((size.y - gap) * share).max(60.0);
+            let h_out = (size.y - gap - h_in).max(60.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = gap;
-                self.input_pane(ui, p, egui::vec2(size.x, h));
-                self.output_pane(ui, p, egui::vec2(size.x, h));
+                self.input_pane(ui, p, egui::vec2(size.x, h_in), narrow);
+                self.output_pane(ui, p, egui::vec2(size.x, h_out));
             });
         } else {
             let w = ((size.x - gap) / 2.0).max(120.0);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                self.input_pane(ui, p, egui::vec2(w, size.y));
+                self.input_pane(ui, p, egui::vec2(w, size.y), narrow);
                 self.output_pane(ui, p, egui::vec2(w, size.y));
             });
         }
     }
 
-    fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
+    fn input_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2, narrow: bool) {
         let compare = self.opts.cat == Cat::Compare;
         let gap = 10.0;
+        // Above the result the two lists sit side by side: one over the other showed 3 lines each.
+        if compare && narrow && size.x >= 480.0 {
+            let half = egui::vec2((size.x - gap) / 2.0, size.y);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                self.input_a(ui, p, half, true);
+                self.list_b_pane(ui, p, half);
+            });
+            return;
+        }
         let size = if compare { egui::vec2(size.x, ((size.y - gap) / 2.0).max(60.0)) } else { size };
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = gap;
@@ -3319,13 +3590,15 @@ impl State {
         });
     }
 
-    /// List B of the comparison, under the input (list A).
+    /// List B of the comparison, under the input (list A) or beside it.
     fn list_b_pane(&mut self, ui: &mut egui::Ui, p: &Palette, size: Vec2) {
         pane(ui, p, p.bg, size, "tb-text-b", |ui| {
             let mut clear = false;
             let mut swap = false;
-            let n = self.list_b.lines().filter(|l| !l.trim().is_empty()).count();
-            let info = if n == 0 { String::new() } else { tf(format!("{n} dòng")) };
+            if self.b_info.0 != self.gen {
+                self.b_info = (self.gen, count_text(self.list_b.chars().count(), self.list_b.lines().count()));
+            }
+            let info = self.b_info.1.clone();
             pane_head(ui, p, t("Danh sách B"), &info, 2, |ui| {
                 clear = ui.add_enabled(!self.list_b.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "trash", t("Xoá danh sách B"))).clicked();
                 swap = kit::icon_btn(ui, p, "swap", t("Đổi chỗ A và B")).clicked();
@@ -3341,7 +3614,7 @@ impl State {
                 self.file_name = None;
                 self.gen += 1;
             }
-            if editor(ui, p, &mut self.list_b, true, true, t("Mỗi dòng một mục…")).changed() {
+            if editor(ui, p, &mut self.list_b, true, true, &[], t("Mỗi dòng một mục…")).changed() {
                 self.gen += 1;
                 ui.ctx().request_repaint();
             }
@@ -3384,7 +3657,9 @@ impl State {
                     self.open_file(&ui.ctx().clone(), &path);
                 }
             }
-            let resp = editor(ui, p, &mut self.input, true, true, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
+            let fresh = self.opts.cat == Cat::Find && self.done.as_ref().is_some_and(|d| d.0 == self.gen && d.1.cat == Cat::Find);
+            let marks = if fresh { &self.out.marks[..] } else { &[] };
+            let resp = editor(ui, p, &mut self.input, true, true, marks, t("Gõ hoặc dán văn bản vào đây (Ctrl+V), hoặc kéo thả một tệp văn bản…"));
             if resp.changed() {
                 self.gen += 1;
                 ui.ctx().request_repaint();
@@ -3425,7 +3700,7 @@ impl State {
             } else if stats {
                 let extra = self.in_extra.as_ref().map(|e| e.1.clone()).unwrap_or_default();
                 stats_grid(ui, p, &self.in_stats.1, &extra);
-            } else if self.job.is_some() && self.done.as_ref().is_none_or(|d| d.0 != self.gen) && self.out.text.is_empty() {
+            } else if self.job.is_some() && self.out.text.is_empty() {
                 kit::loading(ui, p, t("Đang xử lý…"));
             } else if let Some(e) = &self.out.error {
                 let title = match self.opts.cat {
@@ -3436,25 +3711,34 @@ impl State {
                 };
                 empty(ui, p, "alert", title, e, "");
             } else if self.opts.cat == Cat::Compare && self.input.trim().is_empty() && self.list_b.trim().is_empty() {
-                if empty(ui, p, "diff", t("Chưa có danh sách"), t("Dán danh sách A ở ô trên và danh sách B ở ô dưới, mỗi dòng một mục."), t("Thử văn bản mẫu")) {
+                if empty(ui, p, "diff", t("Chưa có danh sách"), t("Dán danh sách vào ô A và ô B, mỗi dòng một mục."), t("Thử văn bản mẫu")) {
                     self.insert_sample();
                 }
             } else if self.input.is_empty() && !matches!(self.opts.cat, Cat::Lorem | Cat::Compare) {
                 if empty(ui, p, "text", t("Chưa có văn bản"), t("Nhập hoặc dán văn bản vào ô Đầu vào: kết quả hiện ở đây ngay khi gõ."), t("Thử văn bản mẫu")) {
                     self.insert_sample();
                 }
+            } else if self.out.text.is_empty() && self.job.is_none() {
+                // A tool that rightly gives nothing used to leave a blank pane, as if it had failed.
+                let (title, help) = match (self.opts.cat, self.opts.find_mode) {
+                    (Cat::Find, ops::FindMode::Extract | ops::FindMode::KeepLines) => (t("Không có chỗ khớp nào"), if self.opts.find.is_empty() { t("Nhập chuỗi cần tìm hoặc chọn một mẫu có sẵn.") } else { "" }),
+                    (Cat::Compare, _) => (t("Không có mục nào"), t("Không có mục nào thuộc phần đang chọn.")),
+                    _ => (t("Kết quả trống"), t("Công cụ này không giữ lại gì từ đầu vào.")),
+                };
+                empty(ui, p, "search", title, help, "");
             } else {
                 let mut s = self.out.text.as_str();
                 // A table's lines are not wrapped: the columns lined up by the tool fell apart. Not
                 // for a huge one, which would be laid out twice.
                 let wrap = self.opts.cat != Cat::Columns || self.opts.col_mode != ops::ColMode::Convert || s.len() > BIG;
-                editor(ui, p, &mut s, false, wrap, "");
+                editor(ui, p, &mut s, false, wrap, &[], "");
             }
         });
     }
 
     fn status(&self, ui: &mut egui::Ui, p: &Palette) {
-        let st = self.in_stats.1;
+        // The lorem tool has no input: the bar counted the text hidden behind it.
+        let st = if self.opts.cat == Cat::Lorem { self.out_stats } else { self.in_stats.1 };
         let mut left = vec![tf(format!("{} ký tự", st.chars))];
         // Decomposed accents or emoji sequences: the visible count differs from the code points.
         if st.graphemes != st.chars {
@@ -3465,8 +3749,9 @@ impl State {
             tf(format!("{} dòng chữ", st.lines)),
             tf(format!("{} byte UTF-8", st.bytes)),
         ]);
-        if st.words > 0 {
-            left.push(tf(format!("Đọc ~{}", tf(ops::duration_vi(st.reading_secs)))));
+        // In a narrow split pane there was only room for "Đ…".
+        if st.words > 0 && ui.available_width() >= 480.0 {
+            left.push(tf(format!("Đọc ~{}", duration(st.reading_secs))));
         }
         let mut right = Vec::new();
         if self.job.is_some() {
@@ -3483,12 +3768,29 @@ impl State {
     }
 }
 
+/// A reading or speaking time in the UI's language. Not through `tf`: other pages' "5 giây" and
+/// "10 giây" have translations of their own, so it read "5 seconds" beside "9 sec".
+fn duration(secs: u64) -> String {
+    if !crate::i18n::english() {
+        return ops::duration_vi(secs);
+    }
+    match (secs / 60, secs % 60) {
+        (0, s) => format!("{s} sec"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} sec"),
+    }
+}
+
 /// "12 ký tự · 3 dòng" for a pane header.
 fn count_line(st: &ops::Stats) -> String {
-    if st.chars == 0 {
+    count_text(st.chars, st.lines)
+}
+
+fn count_text(chars: usize, lines: usize) -> String {
+    if chars == 0 {
         return String::new();
     }
-    tf(format!("{} ký tự · {} dòng", st.chars, st.lines))
+    tf(format!("{chars} ký tự · {lines} dòng"))
 }
 
 fn stats_report(st: &ops::Stats, extra: Option<&Extra>) -> String {
@@ -3501,8 +3803,8 @@ fn stats_report(st: &ops::Stats, extra: Option<&Extra>) -> String {
         tf(format!("Dòng: {}", st.lines)),
         tf(format!("Đoạn: {}", st.paragraphs)),
         tf(format!("Byte (UTF-8): {}", st.bytes)),
-        tf(format!("Thời gian đọc: {}", tf(ops::duration_vi(st.reading_secs)))),
-        tf(format!("Thời gian nói: {}", tf(ops::duration_vi(st.speaking_secs)))),
+        tf(format!("Thời gian đọc: {}", duration(st.reading_secs))),
+        tf(format!("Thời gian nói: {}", duration(st.speaking_secs))),
     ];
     if let Some(x) = extra {
         out.push(tf(format!("Từ khác nhau: {}", x.distinct)));
@@ -3519,7 +3821,7 @@ fn stats_report(st: &ops::Stats, extra: Option<&Extra>) -> String {
 fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
     let longest_label = if x.longest.0 > 0 { tf(format!("Dòng dài nhất (dòng {})", x.longest.0)) } else { t("Dòng dài nhất").to_string() };
     let avg = if x.distinct == 0 { "0".to_string() } else { format!("{:.1}", x.avg_word) };
-    let cards = [
+    let mut cards = vec![
         (st.chars.to_string(), t("Ký tự")),
         (st.graphemes.to_string(), t("Ký tự hiển thị")),
         (st.chars_no_space.to_string(), t("Không khoảng trắng")),
@@ -3529,19 +3831,24 @@ fn stats_grid(ui: &mut egui::Ui, p: &Palette, st: &ops::Stats, x: &Extra) {
         (st.lines.to_string(), t("Các dòng")),
         (st.paragraphs.to_string(), t("Đoạn")),
         (st.bytes.to_string(), t("Byte UTF-8")),
-        (tf(ops::duration_vi(st.reading_secs)), t("Thời gian đọc")),
-        (tf(ops::duration_vi(st.speaking_secs)), t("Thời gian nói")),
+        (duration(st.reading_secs), t("Thời gian đọc")),
+        (duration(st.speaking_secs), t("Thời gian nói")),
         (avg, t("Độ dài từ trung bình")),
         (tf(format!("{} ký tự", x.longest.1)), longest_label.as_str()),
     ];
+    // The same number twice says nothing (as in the status bar); twelve cards also fill their rows.
+    if st.graphemes == st.chars {
+        cards.remove(1);
+    }
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         // The gaps are added by hand: with egui's spacing on top, rows were 18 px apart and
         // columns 8.
         ui.spacing_mut().item_spacing.y = 0.0;
         let w = ui.available_width();
         let cols = ((w + 8.0) / 160.0).floor().clamp(1.0, 4.0) as usize;
-        let cw = (w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
         for row in cards.chunks(cols) {
+            // A last row with fewer cards is as wide as the others.
+            let cw = (w - 8.0 * (row.len() as f32 - 1.0)) / row.len() as f32;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 for (v, l) in row {
@@ -3627,8 +3934,28 @@ fn pane_head(ui: &mut egui::Ui, p: &Palette, title: &str, info: &str, n_btn: usi
 }
 
 /// A multi-line editor filling the rest of the pane, scrolling inside it (sideways too without
-/// `wrap`).
-fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, wrap: bool, hint: &str) -> egui::Response {
+/// `wrap`), with a tint behind the byte ranges in `marks`.
+///
+/// Of a text over `SHOW_MAX` only the start is shown, read-only, with a line saying so.
+fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, wrap: bool, marks: &[std::ops::Range<usize>], hint: &str) -> egui::Response {
+    if text.as_str().len() > SHOW_MAX {
+        ui.label(RichText::new(t("Văn bản lớn: chỉ hiện phần đầu, không sửa được. Công cụ, sao chép và lưu vẫn dùng toàn bộ.")).size(12.0).color(p.fg2));
+        let mut head = shown_part(text.as_str());
+        return editor_box(ui, p, &mut head, interactive, true, &[], hint);
+    }
+    editor_box(ui, p, text, interactive, wrap, marks, hint)
+}
+
+/// The start of a text, at most `SHOW_MAX` bytes, cut between characters.
+fn shown_part(s: &str) -> &str {
+    let mut n = s.len().min(SHOW_MAX);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+fn editor_box(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, interactive: bool, wrap: bool, marks: &[std::ops::Range<usize>], hint: &str) -> egui::Response {
     let h = ui.available_height();
     let mut resp = None;
     // As wide as its longest line, the box has nothing to wrap.
@@ -3640,9 +3967,42 @@ fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, inter
         if !hint.is_empty() {
             te = te.hint_text(RichText::new(hint).color(p.fg3));
         }
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, w: f32| {
+            let mut job = marked_job(buf.as_str(), marks, p.fg, kit::accent_bg(p));
+            job.wrap.max_width = w;
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+        if !marks.is_empty() {
+            te = te.layouter(&mut layouter);
+        }
         resp = Some(ui.add(te));
     });
     resp.unwrap_or_else(|| ui.label(""))
+}
+
+/// The text with `tint` behind the `marks`. They may be one key press behind the text: a range that
+/// no longer falls on whole characters is left out.
+fn marked_job(text: &str, marks: &[std::ops::Range<usize>], fg: egui::Color32, tint: egui::Color32) -> egui::text::LayoutJob {
+    let plain = egui::TextFormat::simple(egui::FontId::monospace(13.0), fg);
+    let marked = egui::TextFormat { background: tint, ..plain.clone() };
+    let mut job = egui::text::LayoutJob::default();
+    let mut at = 0;
+    for m in marks {
+        if m.start < at {
+            continue;
+        }
+        let (Some(before), Some(hit)) = (text.get(at..m.start), text.get(m.clone())) else { continue };
+        if !before.is_empty() {
+            job.append(before, 0.0, plain.clone());
+        }
+        job.append(hit, 0.0, marked.clone());
+        at = m.end;
+    }
+    // Also for an empty text, which needs a section for the height of its cursor.
+    if at < text.len() || at == 0 {
+        job.append(&text[at..], 0.0, plain);
+    }
+    job
 }
 
 /// Starts the next row of a toolbar at the height of its controls: after `end_row` egui gives a
@@ -3668,10 +4028,22 @@ fn lbl(ui: &mut egui::Ui, p: &Palette, text: &str) -> egui::Response {
 
 /// A toolbar checkbox, set off from the control before it (its box touched the previous label).
 fn check(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
-    if ui.cursor().left() > ui.max_rect().left() + 1.0 {
+    let w = ui.spacing().icon_width + ui.spacing().icon_spacing + text_w(ui, label) + 4.0;
+    set_off(ui, w);
+    ui.checkbox(on, label)
+}
+
+/// 8 px more before a control `w` wide, or the next row when it does not fit: a space added at the
+/// end of a full row made the whole page wider than its window.
+fn set_off(ui: &mut egui::Ui, w: f32) {
+    if ui.cursor().left() <= ui.max_rect().left() + 1.0 {
+        return;
+    }
+    if ui.available_size_before_wrap().x < w + 8.0 {
+        next_row(ui);
+    } else {
         ui.add_space(8.0);
     }
-    ui.checkbox(on, label)
 }
 
 /// The free space above an empty state's text in a pane `h` high (`None`: room for the full one
@@ -3991,6 +4363,50 @@ mod tests {
         assert_eq!(empty_pad(600.0, 80.0), None);
         assert_eq!(empty_pad(120.0, 80.0), Some(20.0));
         assert_eq!(empty_pad(60.0, 80.0), Some(0.0));
+    }
+
+    #[test]
+    fn regexes_on_long_text_run_on_the_worker() {
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        s.opts.cat = Cat::Find;
+        s.opts.find = "đa".into();
+        s.set_input("đa x đa".into());
+        s.refresh(&ctx);
+        assert_eq!(s.out.marks, vec![0..3, 6..9]);
+        let text = "a1 ".repeat(REGEX_BIG);
+        s.opts.find = r"\d".into();
+        s.opts.replace = "$1".into();
+        s.opts.regex = true;
+        s.set_input(text.clone());
+        s.refresh(&ctx);
+        assert!(s.job.is_some());
+        settle(&mut s, &ctx);
+        assert_eq!(s.out.text, text.replace('1', ""));
+        assert_eq!(s.out.marks.len(), ops::MARK_MAX);
+        assert!(s.out.warn.is_some());
+        // Plain text stays on the UI thread.
+        s.opts.regex = false;
+        s.refresh(&ctx);
+        assert!(s.job.is_none() && s.out.warn.is_none());
+    }
+
+    #[test]
+    fn a_huge_text_is_shown_in_part() {
+        assert_eq!(shown_part("abc"), "abc");
+        // "ệ" is 3 bytes and SHOW_MAX is not a multiple of 3.
+        let big = "ệ".repeat(SHOW_MAX / 3 + 10);
+        assert_eq!(shown_part(&big).len(), SHOW_MAX - SHOW_MAX % 3);
+    }
+
+    #[test]
+    fn marked_text_is_laid_out_whole() {
+        let c = egui::Color32::WHITE;
+        for text in ["đa x đa", "", "ab", "ééééé"] {
+            // Ranges past the end or inside a character are skipped, the text stays whole.
+            assert_eq!(marked_job(text, &[0..3, 6..9, 40..50], c, c).text, text);
+        }
+        assert_eq!(marked_job("đa x đa", &[0..3, 6..9], c, egui::Color32::RED).sections.len(), 3);
     }
 
     #[test]
