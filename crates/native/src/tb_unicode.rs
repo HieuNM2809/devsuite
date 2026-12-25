@@ -351,7 +351,14 @@ pub enum Odd {
 pub const ODD_KINDS: [Odd; 9] = [Odd::Invisible, Odd::Joiner, Odd::Bidi, Odd::Space, Odd::LineSep, Odd::Control, Odd::Replacement, Odd::PrivateUse, Odd::Lookalike];
 
 fn is_invisible(c: char) -> bool {
-    matches!(c as u32, 0x200B | 0x200C | 0x2060 | 0xFEFF | 0x00AD | 0x034F | 0x2061..=0x2064 | 0x180E | 0x115F | 0x1160 | 0x3164 | 0xFFA0 | 0x17B4 | 0x17B5)
+    matches!(c as u32, 0x200B | 0x200C | 0x2060 | 0xFEFF | 0x00AD | 0x034F | 0x2061..=0x2064 | 0x180E | 0x115F | 0x1160 | 0x3164 | 0xFFA0 | 0x17B4 | 0x17B5
+        | 0x206A..=0x206F | 0xFFF9..=0xFFFB | 0xE0001)
+}
+
+/// A tag character: an invisible copy of an ASCII one. Only flags like England's use them; anywhere
+/// else they hide text.
+fn is_tag_char(c: char) -> bool {
+    matches!(c as u32, 0xE0020..=0xE007F)
 }
 
 fn is_bidi(c: char) -> bool {
@@ -426,6 +433,45 @@ pub fn odd(prev: Option<char>, c: char, next: Option<char>) -> Option<Odd> {
     } else {
         None
     }
+}
+
+/// `odd` for every char of a text. A run of look-alikes touching Latin text is fake as a whole: in
+/// "раураl" only the letter beside the "l" was, and cleaning left the other four. Not when the run
+/// also touches a letter of another script ("xМосква"): that is a real word glued to Latin.
+pub fn odds(chars: &[char]) -> Vec<Option<Odd>> {
+    let mut v: Vec<Option<Odd>> = (0..chars.len()).map(|i| odd(if i > 0 { Some(chars[i - 1]) } else { None }, chars[i], chars.get(i + 1).copied())).collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        while i < chars.len() && lookalike(chars[i]).is_some() {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let sides = [start.checked_sub(1).map(|k| chars[k]), chars.get(i).copied()].map(|c| c.and_then(script_of));
+        if sides.contains(&Some("Latin")) && !sides.iter().flatten().any(|s| *s != "Latin") {
+            v[start..i].fill(Some(Odd::Lookalike));
+        }
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        while i < chars.len() && is_tag_char(chars[i]) {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        // A flag: the black flag, a region code of 3 to 6 tags, the cancel tag.
+        let flag = start > 0 && chars[start - 1] == '\u{1F3F4}' && (4..=7).contains(&(i - start)) && chars[i - 1] == '\u{E007F}';
+        if !flag {
+            v[start..i].fill(Some(Odd::Invisible));
+        }
+    }
+    v
 }
 
 fn is_private_use(c: char) -> bool {
@@ -543,13 +589,13 @@ fn smart_ascii(c: char) -> Option<&'static str> {
 /// Cleans `s` as `o` says; also gives how many chars were removed or replaced.
 pub fn clean(s: &str, o: &CleanOpts) -> (String, usize) {
     let chars: Vec<char> = s.chars().collect();
+    let kinds = odds(&chars);
     let mut out = String::with_capacity(s.len());
     let mut n = 0usize;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-        let next = chars.get(i + 1).copied();
+        let (kind, next) = (kinds[i], chars.get(i + 1).copied());
         i += 1;
         if o.crlf && c == '\r' {
             if next != Some('\n') {
@@ -558,7 +604,7 @@ pub fn clean(s: &str, o: &CleanOpts) -> (String, usize) {
             n += 1;
             continue;
         }
-        let rep: Option<&str> = match odd(prev, c, next) {
+        let rep: Option<&str> = match kind {
             Some(Odd::Invisible) if o.invisible => Some(""),
             Some(Odd::Joiner) if o.joiner => Some(""),
             Some(Odd::Bidi) if o.bidi => Some(""),
@@ -649,7 +695,7 @@ fn is_regional(c: char) -> bool {
 
 /// Joins the previous char into one visible character (approximately UAX #29).
 fn extends(c: char) -> bool {
-    is_mark(c) || matches!(c as u32, 0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
+    is_mark(c) || matches!(c as u32, 0x200C..=0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F)
 }
 
 /// An emoji or pictographic symbol (approximately Extended_Pictographic): what a zero-width
@@ -767,15 +813,17 @@ pub fn line_count(s: &str) -> usize {
     n
 }
 
+/// Words between spaces (a zero-width space too, but not the soft hyphens, joiners and marks that
+/// sit inside a word).
 pub fn word_count(s: &str) -> usize {
-    s.split(|c: char| c.is_whitespace() || is_invisible(c) || is_bidi(c)).filter(|w| w.chars().any(|c| c.is_alphanumeric())).count()
+    s.split(|c: char| c.is_whitespace() || c == '\u{200B}').filter(|w| w.chars().any(|c| c.is_alphanumeric())).count()
 }
 
 pub fn stats(s: &str) -> Stats {
     let chars: Vec<char> = s.chars().collect();
     let mut st = Stats { chars: chars.len(), utf8: s.len(), graphemes: grapheme_count(s), words: word_count(s), lines: line_count(s), ..Default::default() };
     let decomp = &tables().decomp;
-    for (i, &c) in chars.iter().enumerate() {
+    for &c in &chars {
         st.utf16 += c.len_utf16();
         if !c.is_ascii() {
             st.non_ascii += 1;
@@ -785,11 +833,10 @@ pub fn stats(s: &str) -> Stats {
         } else if ccc(c) > 0 {
             st.marks += 1;
         }
-        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-        if let Some(k) = odd(prev, c, chars.get(i + 1).copied()) {
-            if let Some(j) = ODD_KINDS.iter().position(|&x| x == k) {
-                st.odd[j] += 1;
-            }
+    }
+    for k in odds(&chars).into_iter().flatten() {
+        if let Some(j) = ODD_KINDS.iter().position(|&x| x == k) {
+            st.odd[j] += 1;
         }
     }
     st
@@ -1191,13 +1238,17 @@ fn hex_run(s: &[char], max: usize) -> (u32, usize) {
 /// A list of byte pairs that is valid UTF-8 ("C3 A9") and a list of UTF-16 units with a
 /// surrogate pair ("D83D DE00") read as the characters they encode.
 pub fn parse_lookup(input: &str) -> Result<Vec<char>, String> {
-    let s = input.trim();
-    if s.is_empty() {
-        return Ok(Vec::new());
+    // Only plain spaces are trimmed or skipped: a pasted no-break or ideographic space is the very
+    // character to look up, and used to vanish.
+    let ascii_space = |c: char| c.is_ascii_whitespace();
+    let s = input.trim_matches(ascii_space);
+    // Nothing but separators: those characters themselves.
+    if s.chars().all(|c| c == ',') {
+        return Ok(if s.is_empty() { input } else { s }.chars().collect());
     }
     // Only hex numbers separated by spaces or commas: code points ("1EA1 20AC"). A single hex
     // digit is a character, not a code: "a" used to look up U+000A (a line feed) and "7" BEL.
-    let toks: Vec<&str> = s.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
+    let toks: Vec<&str> = s.split(|c: char| ascii_space(c) || c == ',').filter(|t| !t.is_empty()).collect();
     if toks.iter().all(|t| (2..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit())) {
         let vals: Vec<u32> = toks.iter().map(|t| u32::from_str_radix(t, 16).unwrap_or(u32::MAX)).collect();
         // Byte pairs that read as UTF-8 are UTF-8 ("C3 A9" is é, as the table's UTF-8 column
@@ -1328,7 +1379,7 @@ pub fn parse_lookup(input: &str) -> Result<Vec<char>, String> {
                 out.push(c);
                 i += 1;
             }
-        } else if c.is_whitespace() || c == ',' {
+        } else if ascii_space(c) || c == ',' {
             i += 1;
         } else {
             out.push(c);
@@ -1614,7 +1665,7 @@ pub fn confusable_latin(c: char) -> Option<char> {
 
 /// A hidden char that changes nothing visible (dropped by the skeleton).
 fn is_hidden(c: char) -> bool {
-    is_invisible(c) || is_bidi(c) || c == '\u{200D}' || matches!(c as u32, 0xFE00..=0xFE0F)
+    is_invisible(c) || is_bidi(c) || is_tag_char(c) || c == '\u{200D}' || matches!(c as u32, 0xFE00..=0xFE0F)
 }
 
 /// What a text looks like, for comparing look-alikes (a simplified UTS #39 skeleton): hidden
@@ -1643,17 +1694,21 @@ pub fn script_of(c: char) -> Option<&'static str> {
         return None;
     }
     Some(match c as u32 {
-        0x0000..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xFF21..=0xFF5A | 0x1D400..=0x1D6A3 => "Latin",
+        // Modifier letters ("Hawaiʻi") and letterlike symbols belong to no script.
+        0x02B0..=0x02FF | 0x2100..=0x214F => return None,
+        // With phonetic letters, superscripts ("xⁿ") and the ligatures of PDF text ("ﬁle").
+        0x0000..=0x02AF | 0x1D00..=0x1DBF | 0x1E00..=0x1EFF | 0x2071..=0x209C | 0x2C60..=0x2C7F | 0xA720..=0xA7FF | 0xAB30..=0xAB6F | 0xFB00..=0xFB06 | 0xFF21..=0xFF5A
+        | 0x1D400..=0x1D6A3 => "Latin",
         0x0370..=0x03FF | 0x1F00..=0x1FFF => "Greek",
         0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => "Cyrillic",
         0x0530..=0x058F => "Armenian",
-        0x0590..=0x05FF => "Hebrew",
-        0x0600..=0x06FF | 0x0750..=0x077F => "Arabic",
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => "Hebrew",
+        0x0600..=0x06FF | 0x0750..=0x077F | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => "Arabic",
         0x0E00..=0x0E7F => "Thai",
         0x13A0..=0x13FF => "Cherokee",
-        0x3040..=0x30FF => "Kana",
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF => "Han",
-        0x1100..=0x11FF | 0xAC00..=0xD7AF => "Hangul",
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => "Kana",
+        0x3005..=0x3007 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFD => "Han",
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => "Hangul",
         0x2160..=0x2188 => "Number forms",
         _ => "Other",
     })
@@ -1691,11 +1746,15 @@ pub struct WordFlag {
 pub fn confusable_words(s: &str) -> Vec<WordFlag> {
     let chars: Vec<char> = s.chars().collect();
     let latin_ctx = chars.iter().any(|c| c.is_ascii_alphabetic());
-    let in_word = |c: char| c.is_alphanumeric() || is_mark(c) || is_hidden(c) || confusable_latin(c).is_some();
+    // Not fullwidth punctuation: it made a "fake" of every Latin word before a Chinese comma.
+    let fake = |c: char| if c.is_ascii() { None } else { confusable_latin(c).filter(char::is_ascii_alphanumeric) };
+    let in_word = |c: char| c.is_alphanumeric() || is_mark(c) || is_hidden(c) || fake(c).is_some();
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        if !in_word(chars[i]) || is_hidden(chars[i]) && !chars.get(i + 1).is_some_and(|&n| n.is_alphanumeric()) {
+        // The tail of an emoji before a word ("❤️abc") is not hidden in the word.
+        let emoji_tail = i > 0 && extends(chars[i]) && is_hidden(chars[i]) && (is_pictographic(chars[i - 1]) || extends(chars[i - 1]));
+        if emoji_tail || !in_word(chars[i]) || is_hidden(chars[i]) && !chars.get(i + 1).is_some_and(|&n| n.is_alphanumeric()) {
             i += 1;
             continue;
         }
@@ -1706,12 +1765,13 @@ pub fn confusable_words(s: &str) -> Vec<WordFlag> {
         let word: String = chars[start..i].iter().collect();
         let sc: Vec<&'static str> = scripts(&word).into_iter().filter(|s| *s != "Number forms").collect();
         let letters: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
-        let fakes: Vec<(char, char)> = word.chars().filter(|c| !c.is_ascii()).filter_map(|c| confusable_latin(c).map(|l| (c, l))).collect();
-        let hidden = word.chars().filter(|&c| is_hidden(c)).count();
+        let fakes: Vec<(char, char)> = word.chars().filter_map(|c| fake(c).map(|l| (c, l))).collect();
+        // A keycap emoji ("1️⃣") holds a variation selector for its look, not to hide anything.
+        let hidden = (start..i).filter(|&k| is_hidden(chars[k]) && !(chars[k] == '\u{FE0F}' && chars[start..k].last().is_some_and(|c| c.is_ascii_digit()))).count();
         // Han, Kana and Hangul mix with each other and with Latin in normal writing (UTS #39
         // "highly restrictive"); any two of the other scripts in one word do not.
         let mixed = sc.iter().filter(|s| !matches!(**s, "Han" | "Kana" | "Hangul")).count() > 1;
-        let fake_latin = !fakes.is_empty() && (sc.contains(&"Latin") || (latin_ctx && letters.len() >= 2 && fakes.len() == letters.len()));
+        let fake_latin = !fakes.is_empty() && (sc.contains(&"Latin") || (latin_ctx && letters.len() >= 2 && letters.iter().all(|&c| fake(c).is_some())));
         if mixed || fake_latin || hidden > 0 {
             out.push(WordFlag { word, at: start, scripts: sc, fakes, hidden });
         }
@@ -1738,16 +1798,53 @@ pub fn compare(a: &str, b: &str) -> Same {
     }
 }
 
-/// Where two texts differ, char by char: (index, char of `a`, char of `b`), at most `max`.
+/// Where two texts differ, char by char: (index in `a`, char of `a`, char of `b`), at most `max`.
+/// The texts are aligned first: compared place by place, one hidden char made everything after it
+/// differ, and the char to blame was lost among them.
 pub fn char_diffs(a: &str, b: &str, max: usize) -> Vec<(usize, Option<char>, Option<char>)> {
     let (va, vb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    (0..va.len().max(vb.len()))
-        .filter_map(|i| {
-            let (x, y) = (va.get(i).copied(), vb.get(i).copied());
-            (x != y).then_some((i, x, y))
-        })
-        .take(max)
-        .collect()
+    let pre = va.iter().zip(&vb).take_while(|(x, y)| x == y).count();
+    let suf = va[pre..].iter().rev().zip(vb[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (x, y) = (&va[pre..va.len() - suf], &vb[pre..vb.len() - suf]);
+    let (n, m) = (x.len(), y.len());
+    // The table below would be too big: place by place after all.
+    if n.saturating_mul(m) > 1_000_000 {
+        return (0..n.max(m)).map(|i| (pre + i, x.get(i).copied(), y.get(i).copied())).filter(|d| d.1 != d.2).take(max).collect();
+    }
+    // cost[i][j]: the fewest changes that turn x[i..] into y[j..].
+    let w = m + 1;
+    let mut cost = vec![0u32; (n + 1) * w];
+    for i in (0..=n).rev() {
+        for j in (0..=m).rev() {
+            cost[i * w + j] = if i == n {
+                (m - j) as u32
+            } else if j == m {
+                (n - i) as u32
+            } else {
+                let swap = cost[(i + 1) * w + j + 1] + u32::from(x[i] != y[j]);
+                swap.min(1 + cost[(i + 1) * w + j]).min(1 + cost[i * w + j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while (i < n || j < m) && out.len() < max {
+        let at = cost[i * w + j];
+        if i < n && j < m && at == cost[(i + 1) * w + j + 1] + u32::from(x[i] != y[j]) {
+            if x[i] != y[j] {
+                out.push((pre + i, Some(x[i]), Some(y[j])));
+            }
+            i += 1;
+            j += 1;
+        } else if i < n && at == 1 + cost[(i + 1) * w + j] {
+            out.push((pre + i, Some(x[i]), None));
+            i += 1;
+        } else {
+            out.push((pre + i, None, Some(y[j])));
+            j += 1;
+        }
+    }
+    out
 }
 
 // ----- search by name -----
@@ -2084,6 +2181,12 @@ pub struct Analysis {
     pub smart: usize,
     /// CR chars (what the "CRLF → LF" option changes).
     pub cr: usize,
+    /// Spaces and tabs at the end of lines (what the "trailing" option removes).
+    pub trailing: usize,
+}
+
+fn trailing_count(s: &str) -> usize {
+    s.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).map(|l| l.len() - l.trim_end_matches([' ', '\t']).len()).sum()
 }
 
 impl Analysis {
@@ -2094,15 +2197,10 @@ impl Analysis {
 
 pub fn analyze(s: &str) -> Analysis {
     let chars: Vec<char> = s.chars().collect();
-    let odd = (0..chars.len())
-        .map(|i| {
-            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-            odd(prev, chars[i], chars.get(i + 1).copied()).and_then(|k| ODD_KINDS.iter().position(|&x| x == k)).map_or(0, |j| j as u8 + 1)
-        })
-        .collect();
+    let odd = odds(&chars).into_iter().map(|k| k.and_then(|k| ODD_KINDS.iter().position(|&x| x == k)).map_or(0, |j| j as u8 + 1)).collect();
     let smart = chars.iter().filter(|&&c| smart_ascii(c).is_some()).count();
     let cr = chars.iter().filter(|&&c| c == '\r').count();
-    Analysis { stats: stats(s), form: detect_form(s), odd, smart, cr, chars }
+    Analysis { stats: stats(s), form: detect_form(s), odd, smart, cr, trailing: trailing_count(s), chars }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Debug)]
@@ -2154,7 +2252,11 @@ fn build_rows(a: &Analysis, f: Filter, dedup: bool) -> Vec<Row> {
 fn rows_tsv(rows: &[Row], dedup: bool) -> String {
     let mut s = String::from(if dedup { "Char\tCode\tUTF-8\tUTF-16\tCategory\tName\tCount\n" } else { "#\tChar\tCode\tUTF-8\tUTF-16\tCategory\tName\n" });
     for r in rows {
-        let shown = if r.odd.is_some() || r.c.is_control() { tag(r.c) } else { r.c.to_string() };
+        let shown = match glyph(r.c, r.odd) {
+            // A bare quote opens a quoted cell: a spreadsheet put all the rows after it in one cell.
+            _ if r.c == '"' => "\"\"\"\"".to_string(),
+            Glyph::Tag(s) | Glyph::Text(s) => s,
+        };
         let nm = name(r.c).unwrap_or_else(|| block(r.c).to_string());
         if dedup {
             s.push_str(&format!("{shown}\t{}\t{}\t{}\t{}\t{nm}\t{}\n", ucode(r.c), utf8_hex(r.c), utf16_hex(r.c), category(r.c), r.n));
@@ -2209,6 +2311,9 @@ impl Default for Opts {
         Opts { tab: Tab::Chars, filter: Filter::All, dedup: false, clean: CleanOpts::default(), vn: VnOut::Nfc, dd: true, cut_limit: 280, cut_unit: LenUnit::Graphemes, recent: String::new() }
     }
 }
+
+/// How many characters found by name are shown.
+const NAME_MAX: usize = 240;
 
 /// How many recently used characters are kept.
 const RECENT_MAX: usize = 24;
@@ -2296,6 +2401,11 @@ const SAMPLE: &str = "Xin chào\u{00A0}thế giới!\u{200B} Tie\u{0302}\u{0301}
 const LOOKUP_EXAMPLES: [&str; 5] = ["U+1EA1", "&#x1F600;", "\\u00A0", "%E2%82%AB", "\\u{200B}"];
 
 // ---------- labels ----------
+
+/// A label whose English is singular here; the dictionary has the plural, for the tab and lists.
+fn one(vi: &'static str, en: &'static str) -> &'static str {
+    if crate::i18n::english() { en } else { vi }
+}
 
 fn cat_label(code: &str) -> &'static str {
     match code {
@@ -2425,17 +2535,25 @@ impl Default for State {
     fn default() -> Self {
         let o = load_opts();
         // DEVSUITE_NATIVE_UNICODE_DEMO (screenshot runs only): start with the sample text and look
-        // the variable's value up; "name:heart" searches by name instead.
+        // the variable's value up; "name:heart|2764" searches by name (and looks 2764 up),
+        // "cmp:a|b" inspects the text a and compares it with b.
         let demo = if shot_mode() && !cfg!(test) { std::env::var("DEVSUITE_NATIVE_UNICODE_DEMO").ok() } else { None };
-        let (lookup, name_q) = match demo.as_deref().map(|d| (d, d.strip_prefix("name:"))) {
-            Some((_, Some(n))) => (String::new(), n.to_string()),
-            Some((d, None)) => (d.to_string(), String::new()),
-            None => (String::new(), String::new()),
-        };
+        let (mut lookup, mut name_q, mut cmp_b) = (String::new(), String::new(), String::new());
+        let mut input = if demo.is_some() { SAMPLE.to_string() } else { String::new() };
+        if let Some(d) = demo.as_deref() {
+            let two = |x: &str| x.split_once('|').map_or((x.to_string(), String::new()), |(a, b)| (a.to_string(), b.to_string()));
+            if let Some(x) = d.strip_prefix("name:") {
+                (name_q, lookup) = two(x);
+            } else if let Some(x) = d.strip_prefix("cmp:") {
+                (input, cmp_b) = two(x);
+            } else {
+                lookup = d.to_string();
+            }
+        }
         State {
             saved_o: o.clone(),
             o,
-            input: if demo.is_some() { SAMPLE.to_string() } else { String::new() },
+            input,
             gen: 1,
             an: None,
             an_gen: 0,
@@ -2462,7 +2580,7 @@ impl Default for State {
             vn_len: (0, 0),
             only_multi: false,
             conf_cache: None,
-            cmp_b: String::new(),
+            cmp_b,
             dirty_since: None,
         }
     }
@@ -2559,11 +2677,14 @@ impl State {
                     // Icons only when the labels do not fit: the last button dropped to a row of
                     // its own, and the page jumped when it came and went.
                     let w = |s: &str| ui.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 46.0;
-                    let need = 13.0 + 8.0 + w(t("Ví dụ")) + 8.0 + 30.0 + 8.0 + w(t("Hoàn tác"));
+                    let need = 13.0 + 8.0 + w(one("Ví dụ", "Example")) + 8.0 + 30.0 + 8.0 + w(t("Hoàn tác"));
                     let compact = ui.available_size_before_wrap().x < need;
                     let label = |s: &'static str| if compact { "" } else { s };
-                    kit::tb_sep(ui, p);
-                    if kit::btn(ui, p, "note", label(t("Ví dụ"))).on_hover_text(t("Điền một đoạn mẫu có ký tự vô hình, NFD và chữ giả Latin")).clicked() {
+                    // Not at the start of a second row, where it separates nothing.
+                    if ui.available_size_before_wrap().x >= 21.0 + 30.0 {
+                        kit::tb_sep(ui, p);
+                    }
+                    if kit::btn(ui, p, "note", label(one("Ví dụ", "Example"))).on_hover_text(t("Điền một đoạn mẫu có ký tự vô hình, NFD và chữ giả Latin")).clicked() {
                         // Nothing to undo when the box was empty (the button would bring back nothing).
                         let old = std::mem::take(&mut self.input);
                         if !old.is_empty() && old != SAMPLE {
@@ -2598,7 +2719,10 @@ impl State {
                 ui.add_space(6.0);
                 self.stats_ui(ui, p);
                 ui.add_space(8.0);
+                let pasted_big = self.busy() && self.an.as_ref().is_some_and(|a| a.chars.is_empty());
                 match self.o.tab {
+                    // Not "no text yet" while the first big text is being analysed.
+                    _ if pasted_big => kit::loading(ui, p, t("Đang phân tích…")),
                     Tab::Chars => self.chars_ui(ui, p),
                     Tab::Clean => {
                         egui::ScrollArea::vertical().id_salt("tb-uni-clean").auto_shrink([false, false]).show(ui, |ui| self.clean_ui(ui, p));
@@ -2664,7 +2788,8 @@ impl State {
             chip(ui, p, &tf(format!("{} đơn vị UTF-16", s.utf16)), t("Độ dài trong JavaScript, Java, C# (string.length)"), None);
             chip(ui, p, &tf(format!("{} từ", s.words)), t("Các cụm cách nhau bởi khoảng trắng, có ít nhất một chữ hoặc số"), None);
             chip(ui, p, &tf(format!("{} dòng chữ", s.lines)), t("Tính cả CRLF, CR, LF và U+2028/2029"), None);
-            if s.non_ascii > 0 {
+            // In a very narrow pane it only pushed the copy button to a row of its own.
+            if s.non_ascii > 0 && ui.max_rect().width() >= 420.0 {
                 chip(ui, p, &tf(format!("{} ngoài ASCII", s.non_ascii)), t("Ký tự có mã trên U+007F"), None);
             }
             let odd = s.odd_total();
@@ -2685,7 +2810,7 @@ impl State {
             if self.busy() {
                 ui.add(egui::Spinner::new().size(14.0));
             }
-            if kit::icon_btn(ui, p, "copy", t("Sao chép các số đếm")).clicked() {
+            if s.chars > 0 && kit::icon_btn(ui, p, "copy", t("Sao chép các số đếm")).clicked() {
                 let txt = tf(format!(
                     "Ký tự: {}\nKý tự hiển thị: {}\nByte UTF-8: {}\nĐơn vị UTF-16: {}\nTừ: {}\nDòng: {}",
                     s.chars, s.graphemes, s.utf8, s.utf16, s.words, s.lines
@@ -2801,8 +2926,10 @@ impl State {
                 }
             }
             let mut action: Option<(usize, RowAction)> = None;
+            // Before `show_rows`, which adds the spacing to every row: set inside, the rows were
+            // packed tighter than reckoned, and the last ones that fit were missing.
+            ui.spacing_mut().item_spacing.y = 0.0;
             let out = area.show_rows(ui, ROW_H, n, |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 for i in range {
                     let r = self.rows[i];
                     if let Some(act) = cols.row(ui, p, &r, self.sel == Some(i)) {
@@ -2899,7 +3026,7 @@ impl State {
                 (&mut o.lookalikes, t("Chữ giả Latin → Latin"), t("а, е, о, р, с Kirin/Hy Lạp nằm cạnh chữ Latin"), s.odd_of(Odd::Lookalike)),
                 (&mut o.smart, t("Ngoặc, gạch kiểu chữ in → ASCII"), "“ ” ‘ ’ – — …", a.smart),
                 (&mut o.crlf, t("CRLF / CR → LF"), t("xuống dòng kiểu Unix"), a.cr),
-                (&mut o.trailing, t("Xoá khoảng trắng cuối dòng"), "", 0),
+                (&mut o.trailing, t("Xoá khoảng trắng cuối dòng"), "", a.trailing),
             ];
             for (v, label, help, n) in items {
                 ui.horizontal_wrapped(|ui| {
@@ -3023,6 +3150,8 @@ impl State {
 
     fn lookup_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
+        // Rows start as tall as their boxes, so the icons drawn first are level with them.
+        let row_h = std::mem::replace(&mut ui.spacing_mut().interact_size.y, 30.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             crate::icons::show(ui, "hash", 15.0, p.fg3);
@@ -3039,6 +3168,10 @@ impl State {
                 r.request_focus();
                 self.focus_lookup = false;
             }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.lookup.clear();
+                r.request_focus();
+            }
             // Always there (disabled while empty), so both fields end at the same edge as the cards.
             if ui.add_enabled(!self.lookup.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).clicked() {
                 self.lookup.clear();
@@ -3049,11 +3182,19 @@ impl State {
             self.lookup_parsed = Some(self.lookup.clone());
         }
         ui.add_space(6.0);
-        self.name_search_ui(ui, p);
+        self.name_field_ui(ui, p);
+        ui.spacing_mut().interact_size.y = row_h;
         ui.add_space(10.0);
+        // What is looked up comes above the name results: under up to 240 tiles, a click on one of
+        // them seemed to do nothing.
+        if matches!(&self.lookup_res, Ok(v) if v.is_empty()) {
+            self.name_results_ui(ui, p, f32::INFINITY);
+        }
         let chars = match &self.lookup_res {
             Err(e) => {
-                notice(ui, p, "alert", e, kit::RED);
+                notice(ui, p, "alert", &tf(e.clone()), kit::RED);
+                ui.add_space(8.0);
+                self.name_results_ui(ui, p, f32::INFINITY);
                 return;
             }
             // Name results are on screen: no need for the lookup's help.
@@ -3114,6 +3255,10 @@ impl State {
             });
         }
         ui.add_space(10.0);
+        // Four rows of tiles: the ways to write the character stay within reach.
+        if self.name_results_ui(ui, p, 188.0) {
+            ui.add_space(10.0);
+        }
         // Keyed by the text `chars` was parsed from: a click above may already have changed
         // `lookup` for the next frame.
         let src = self.lookup_parsed.clone().unwrap_or_default();
@@ -3121,8 +3266,8 @@ impl State {
             self.esc_cache = Some((src, Arc::new(escape_rows(&chars))));
         }
         let rows = self.esc_cache.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+        ui.spacing_mut().interact_size.y = 30.0;
         ui.horizontal(|ui| {
-            ui.set_min_height(26.0);
             ui.label(RichText::new(t("Cách viết trong mã nguồn")).family(crate::theme::semibold()).size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::btn(ui, p, "table", t("Sao chép tất cả")).on_hover_text(t("Mọi cách viết, mỗi dòng một cách: tên, Tab, giá trị")).clicked() {
@@ -3138,8 +3283,8 @@ impl State {
         }
     }
 
-    /// The "search by name" field of the lookup tab and its results as a grid of tiles.
-    fn name_search_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// The "search by name" field of the lookup tab; Enter opens its first result.
+    fn name_field_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.focus_name = true;
@@ -3162,44 +3307,59 @@ impl State {
             if std::mem::take(&mut self.focus_name) {
                 r.request_focus();
             }
-            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // egui takes the focus away on Esc before the field is drawn: `has_focus` is false by now.
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.name_q.clear();
+                r.request_focus();
             }
             if ui.add_enabled(!self.name_q.is_empty(), |ui: &mut egui::Ui| kit::btn(ui, p, "close", "").on_hover_text(t("Xoá"))).clicked() {
                 self.name_q.clear();
             }
         });
         let q = self.name_q.trim().to_string();
-        if q.is_empty() {
-            return;
-        }
-        const MAX: usize = 240;
         if self.name_res.as_ref().is_none_or(|r| r.0 != q) {
-            self.name_res = Some((q.clone(), Arc::new(search_names(&q, MAX + 1))));
+            self.name_res = Some((q.clone(), Arc::new(search_names(&q, NAME_MAX + 1))));
         }
-        let res = self.name_res.as_ref().map(|r| r.1.clone()).unwrap_or_default();
-        ui.add_space(6.0);
+        if enter {
+            let first = self.name_res.as_ref().and_then(|r| r.1.first()).map(|r| r.0);
+            self.picked(&ctx, first, None);
+        }
+    }
+
+    /// The characters found by name as a grid of tiles, at most `max_h` high; false when nothing
+    /// is searched for.
+    fn name_results_ui(&mut self, ui: &mut egui::Ui, p: &Palette, max_h: f32) -> bool {
+        const MAX: usize = NAME_MAX;
+        let ctx = ui.ctx().clone();
+        let Some((q, res)) = self.name_res.clone().filter(|r| !r.0.is_empty()) else { return false };
         if res.is_empty() {
             notice(ui, p, "info", &tf(format!("Không có ký tự nào tên chứa \"{q}\". Thử từ tiếng Anh như heart, arrow, check.")), p.fg2);
-            return;
+            return true;
         }
         let more = res.len() > MAX;
         ui.label(RichText::new(if more { tf(format!("Hơn {MAX} kết quả, hiện {MAX} đầu")) } else { tf(format!("{} kết quả", res.len())) }).size(12.0).color(p.fg3));
-        let mut open: Option<char> = if enter { res.first().map(|r| r.0) } else { None };
-        let mut copied: Option<char> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            for (c, n) in res.iter().take(MAX) {
-                let resp = char_tile(ui, p, *c, n);
-                if resp.clicked() {
-                    open = Some(*c);
+        let (mut open, mut copied) = (None, None);
+        let mut tiles = |ui: &mut egui::Ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for (c, n) in res.iter().take(MAX) {
+                    let resp = char_tile(ui, p, *c, n);
+                    if resp.clicked() {
+                        open = Some(*c);
+                    }
+                    if resp.secondary_clicked() {
+                        copied = Some(*c);
+                    }
                 }
-                if resp.secondary_clicked() {
-                    copied = Some(*c);
-                }
-            }
-        });
+            });
+        };
+        if max_h.is_finite() {
+            egui::ScrollArea::vertical().id_salt(("tb-uni-names", q.as_str())).max_height(max_h).auto_shrink([false, true]).show(ui, tiles);
+        } else {
+            tiles(ui);
+        }
         self.picked(&ctx, open, copied);
+        true
     }
 
     /// A tile of the lookup tab was clicked (look it up) or right-clicked (copy it).
@@ -3347,6 +3507,9 @@ impl State {
                 ui.set_width(ui.available_width());
                 ui.add(egui::Label::new(RichText::new(shown).monospace()).wrap().selectable(true));
             });
+            if lens[1] > PREVIEW_CHARS {
+                ui.label(RichText::new(tf(format!("… chỉ hiện {PREVIEW_CHARS} ký tự đầu"))).size(11.5).color(p.fg3));
+            }
         });
         ui.add_space(8.0);
         card(ui, p, &tf(format!("Từng ký tự hiển thị ({})", spans.len())), |ui| {
@@ -3363,13 +3526,13 @@ impl State {
             let w = ui.available_width();
             let cols = [0.0, 48.0, 128.0, 212.0, 272.0];
             let (hr, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
-            for (x, h) in cols.iter().zip(["#", t("Ký tự"), t("Điểm mã"), "UTF-8", "UTF-16"]) {
+            for (x, h) in cols.iter().zip(["#", one("Ký tự", "Character"), t("Điểm mã"), "UTF-8", "UTF-16"]) {
                 ui.painter().text(egui::pos2(hr.left() + x + 6.0, hr.center().y), egui::Align2::LEFT_CENTER, h, font.clone(), p.fg2);
             }
             ui.painter().text(egui::pos2(hr.left() + 338.0, hr.center().y), egui::Align2::LEFT_CENTER, t("Mã"), font.clone(), p.fg2);
             ui.painter().hline(hr.x_range(), hr.bottom(), Stroke::new(1.0, p.border));
+            ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical().id_salt("tb-uni-graphemes").max_height(360.0).auto_shrink([false, true]).show_rows(ui, ROW_H, count, |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 for k in range {
                     let i = &span_at(k);
                     let g = &text[spans[*i].clone()];
@@ -3392,19 +3555,24 @@ impl State {
                     let at = |x: f32| egui::pos2(rect.left() + x + 6.0, y);
                     let painter = ui.painter();
                     painter.text(at(cols[0]), egui::Align2::LEFT_CENTER, (i + 1).to_string(), egui::FontId::proportional(12.0), p.fg3);
-                    let big = egui::FontId::proportional(17.0);
-                    let (shown, font) = if n_cp == 1 {
-                        match glyph_drawn(ui, cps[0], odd(None, cps[0], None)) {
-                            // A tag ("NBSP") is a name, not the character: small, as in the table.
-                            Glyph::Tag(s) => (s, egui::FontId::monospace(10.5)),
-                            Glyph::Text(s) => (s, big),
-                        }
+                    let kind = odd(None, cps[0], None);
+                    let shown = if n_cp == 1 {
+                        glyph_drawn(ui, cps[0], kind)
+                    } else if g == "\r\n" {
+                        Glyph::Tag("CRLF".into())
                     } else {
-                        (cps.iter().collect(), big)
+                        Glyph::Text(cps.iter().collect())
                     };
                     // Kept in its column: a wide cluster no longer paints over the counts.
                     let glyph_col = egui::Rect::from_x_y_ranges(rect.left() + cols[1]..=rect.left() + cols[2], rect.y_range()).intersect(rect);
-                    painter.with_clip_rect(glyph_col.intersect(painter.clip_rect())).text(at(cols[1]), egui::Align2::LEFT_CENTER, shown, font, p.fg);
+                    let clipped = painter.with_clip_rect(glyph_col.intersect(painter.clip_rect()));
+                    match shown {
+                        // A tag ("NBSP") is a name, not the character: drawn as in the table.
+                        Glyph::Tag(s) => paint_tag(&clipped, p, at(cols[1]), s, kind.is_some()),
+                        Glyph::Text(s) => {
+                            clipped.text(at(cols[1]), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(17.0), p.fg);
+                        }
+                    }
                     let strong = |n: usize| if n > 1 { kit::warn_text(p) } else { p.fg2 };
                     let mono = egui::FontId::monospace(12.5);
                     painter.text(at(cols[2]), egui::Align2::LEFT_CENTER, n_cp.to_string(), mono.clone(), strong(n_cp));
@@ -3466,15 +3634,18 @@ impl State {
             card(ui, p, t("Từ đáng ngờ"), |ui| {
                 const MAX: usize = 100;
                 for f in flags.iter().take(MAX) {
+                    // A "word" can be a whole text without spaces: laid out in full every frame, it froze the page.
+                    let (head, long) = head_chars(&f.word, 120);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         // Level with the word: the tags hung above its line.
                         ui.set_row_height(24.0);
                         let mut job = egui::text::LayoutJob::default();
-                        let plain = egui::TextFormat { font_id: egui::FontId::monospace(14.0), color: p.fg, ..Default::default() };
+                        // Every part centred: with the text at the bottom of the row, the tags hung above it.
+                        let plain = egui::TextFormat { valign: egui::Align::Center, font_id: egui::FontId::monospace(14.0), color: p.fg, ..Default::default() };
                         let bad = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
                         let hid = egui::TextFormat { valign: egui::Align::Center, font_id: egui::FontId::monospace(10.5), color: kit::warn_text(p), background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
-                        for c in f.word.chars() {
+                        for c in head.chars() {
                             if is_hidden(c) {
                                 job.append(&format!(" {} ", tag(c)), 0.0, hid.clone());
                             } else if !c.is_ascii() && confusable_latin(c).is_some() {
@@ -3483,6 +3654,9 @@ impl State {
                                 job.append(&c.to_string(), 0.0, plain.clone());
                             }
                         }
+                        if long {
+                            job.append("…", 0.0, plain);
+                        }
                         ui.add(egui::Label::new(job).selectable(true));
                         if f.scripts.len() > 1 {
                             pill(ui, p, &f.scripts.join(" + "), kit::RED);
@@ -3490,12 +3664,12 @@ impl State {
                         if f.hidden > 0 {
                             pill(ui, p, &tf(format!("{} ký tự ẩn", f.hidden)), AMBER);
                         }
-                        let fakes: Vec<String> = f.fakes.iter().map(|(c, l)| format!("{c} {} → {l}", ucode(*c))).collect();
+                        let fakes: Vec<String> = f.fakes.iter().take(40).map(|(c, l)| format!("{c} {} → {l}", ucode(*c))).collect();
                         if !fakes.is_empty() {
                             let shown = fakes.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
                             ui.label(RichText::new(shown).size(11.5).color(p.fg3)).on_hover_text(fakes.join("\n"));
                         }
-                        let looks = skeleton(&f.word);
+                        let looks = format!("{}{}", skeleton(head), if long { "…" } else { "" });
                         ui.label(RichText::new(tf(format!("đọc thành “{looks}”"))).size(12.0).color(p.fg2));
                     });
                 }
@@ -3522,7 +3696,9 @@ impl State {
                 Same::Confusable => notice(ui, p, "alert", t("Trông giống nhau nhưng KHÁC mã: một bên có chữ giả hoặc ký tự ẩn."), kit::RED),
                 Same::Different => notice(ui, p, "info", t("Khác nhau thấy rõ."), p.fg2),
             }
-            if !diffs.is_empty() && diffs.len() < 30 {
+            // Two texts with little in common: a list of their differences tells nothing.
+            let more = diffs.len() >= 30;
+            if !diffs.is_empty() && (!more || same == Same::Confusable) {
                 ui.add_space(4.0);
                 egui::Grid::new("tb-uni-cmp-diff").striped(true).num_columns(3).spacing(egui::vec2(16.0, 4.0)).show(ui, |ui| {
                     for h in [t("Vị trí"), t("Văn bản"), t("Chuỗi so")] {
@@ -3530,13 +3706,16 @@ impl State {
                     }
                     ui.end_row();
                     let cell = |c: Option<char>| c.map(|c| format!("{}  {}", match glyph(c, odd(None, c, None)) { Glyph::Tag(s) | Glyph::Text(s) => s }, ucode(c))).unwrap_or_else(|| "—".into());
-                    for (i, x, y) in diffs {
+                    for (i, x, y) in diffs.into_iter().take(29) {
                         ui.label(RichText::new((i + 1).to_string()).size(12.0).color(p.fg3));
                         ui.label(RichText::new(cell(x)).monospace());
                         ui.label(RichText::new(cell(y)).monospace());
                         ui.end_row();
                     }
                 });
+                if more {
+                    ui.label(RichText::new(t("… và còn nữa: chỉ hiện 29 chỗ khác đầu tiên")).size(11.5).color(p.fg3));
+                }
             }
         });
         ui.add_space(8.0);
@@ -3597,11 +3776,9 @@ impl State {
                     let d = to_nfd(&c.to_string());
                     if d.chars().count() > 1 {
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                             ui.label(RichText::new(t("Tách (NFD):")).size(12.5).color(p.fg2));
-                            for (i, x) in d.chars().enumerate() {
-                                if i > 0 {
-                                    ui.label(RichText::new("+").color(p.fg3));
-                                }
+                            for x in d.chars() {
                                 let label = match glyph(x, None) {
                                     Glyph::Tag(s) | Glyph::Text(s) => s,
                                 };
@@ -3617,13 +3794,13 @@ impl State {
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if kit::btn(ui, p, "copy", t("Ký tự")).clicked() {
+                        if kit::btn(ui, p, "copy", t("Sao chép ký tự")).clicked() {
                             self.o.recent = push_recent(&self.o.recent, c);
                             ctx.copy_text(c.to_string());
                             kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép ký tự"));
                         }
                         if let Some(n) = &nm {
-                            if kit::btn(ui, p, "copy", t("Tên")).clicked() {
+                            if kit::btn(ui, p, "copy", t("Sao chép tên")).clicked() {
                                 ctx.copy_text(n.clone());
                                 kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép tên"));
                             }
@@ -3739,7 +3916,7 @@ impl Cols {
         if let Some(x) = self.idx {
             paint(x, if self.dedup { t("Số lần") } else { "#" });
         }
-        paint(self.glyph, t("Ký tự"));
+        paint(self.glyph, one("Ký tự", "Character"));
         paint(self.code, t("Mã"));
         if let Some(x) = self.utf8 {
             paint(x, "UTF-8");
@@ -3778,11 +3955,7 @@ impl Cols {
         }
         match glyph_drawn(ui, r.c, r.odd) {
             Glyph::Tag(s) => {
-                let col = if r.odd.is_some() { kit::warn_text(p) } else { p.fg2 };
-                let g = painter.layout_no_wrap(s, egui::FontId::monospace(10.5), col);
-                let br = egui::Rect::from_min_size(at(self.glyph) - Vec2::new(0.0, 9.0), Vec2::new(g.size().x + 10.0, 18.0));
-                painter.rect_filled(br, 4.0, if r.odd.is_some() { AMBER.gamma_multiply(if p.dark { 0.22 } else { 0.14 }) } else { p.bg3 });
-                painter.galley(br.min + Vec2::new(5.0, (18.0 - g.size().y) / 2.0), g, col);
+                paint_tag(&painter, p, at(self.glyph), s, r.odd.is_some());
             }
             Glyph::Text(s) => {
                 painter.text(at(self.glyph + 4.0), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(17.0), p.fg);
@@ -3872,6 +4045,15 @@ fn char_tile(ui: &mut egui::Ui, p: &Palette, c: char, name: &str) -> egui::Respo
     resp.on_hover_text(format!("{}  {name}", ucode(c)))
 }
 
+/// The name of a char that cannot be seen ("NBSP") as a small tag; `at` is its left centre.
+fn paint_tag(painter: &egui::Painter, p: &Palette, at: egui::Pos2, s: String, odd: bool) {
+    let col = if odd { kit::warn_text(p) } else { p.fg2 };
+    let g = painter.layout_no_wrap(s, egui::FontId::monospace(10.5), col);
+    let r = egui::Rect::from_min_size(at - Vec2::new(0.0, 9.0), Vec2::new(g.size().x + 10.0, 18.0));
+    painter.rect_filled(r, 4.0, if odd { AMBER.gamma_multiply(if p.dark { 0.22 } else { 0.14 }) } else { p.bg3 });
+    painter.galley(r.min + Vec2::new(5.0, (18.0 - g.size().y) / 2.0), g, col);
+}
+
 fn readable(c: Color32, p: &Palette) -> Color32 {
     crate::theme::readable(c, p.bg, p.fg, 4.5)
 }
@@ -3934,28 +4116,30 @@ fn result_row(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
     let ctx = ui.ctx().clone();
     egui::Frame::new().fill(p.bg).stroke(Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        // Label, value and button in one row that starts at its full height: in a nested
+        // right-to-left layout the value sat a pixel higher than its label.
+        ui.spacing_mut().interact_size.y = 30.0;
         ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
             let lw = if ui.available_width() > 520.0 { 210.0 } else { 120.0 };
-            // Left-aligned: `add_sized` centred each label in its column.
-            ui.allocate_ui_with_layout(egui::vec2(lw, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let vw = (ui.available_width() - lw - 24.0 - ui.spacing().item_spacing.x * 2.0).max(40.0);
+            let col = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(egui::vec2(lw, 30.0), col, |ui| {
                 ui.set_min_width(lw);
                 ui.add(egui::Label::new(RichText::new(label).size(12.5).color(p.fg2)).truncate());
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
-                    ctx.copy_text(value.to_string());
-                    kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
+            ui.allocate_ui_with_layout(egui::vec2(vw, 30.0), col, |ui| {
+                ui.set_width(vw);
+                let (head, more) = head_chars(value, ESC_SHOWN);
+                let shown = if more { format!("{head}…") } else { head.to_string() };
+                let r = ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.5)).wrap().selectable(true));
+                if more {
+                    r.on_hover_text(tf(format!("Chỉ hiện phần đầu; nút sao chép lấy đủ {} ký tự", value.chars().count())));
                 }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let (head, more) = head_chars(value, ESC_SHOWN);
-                    let shown = if more { format!("{head}…") } else { head.to_string() };
-                    let r = ui.add(egui::Label::new(RichText::new(shown).monospace().size(12.5)).wrap().selectable(true));
-                    if more {
-                        r.on_hover_text(tf(format!("Chỉ hiện phần đầu; nút sao chép lấy đủ {} ký tự", value.chars().count())));
-                    }
-                });
             });
+            if kit::icon_btn(ui, p, "copy", t("Sao chép")).clicked() {
+                ctx.copy_text(value.to_string());
+                kit::toast(&ctx, kit::Kind::Ok, tf(format!("Đã sao chép {label}")));
+            }
         });
     });
     ui.add_space(4.0);
@@ -3970,10 +4154,12 @@ fn mini_row(ui: &mut egui::Ui, p: &Palette, c: char) -> bool {
     }
     let y = rect.center().y;
     let odd = odd(None, c, None);
-    let s = match glyph(c, odd) {
-        Glyph::Tag(s) | Glyph::Text(s) => s,
-    };
-    ui.painter().text(egui::pos2(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(15.0), if odd.is_some() { kit::warn_text(p) } else { p.fg });
+    match glyph_drawn(ui, c, odd) {
+        Glyph::Tag(s) => paint_tag(ui.painter(), p, egui::pos2(rect.left() + 6.0, y), s, odd.is_some()),
+        Glyph::Text(s) => {
+            ui.painter().text(egui::pos2(rect.left() + 8.0, y), egui::Align2::LEFT_CENTER, s, egui::FontId::proportional(15.0), if odd.is_some() { kit::warn_text(p) } else { p.fg });
+        }
+    }
     ui.painter().text(egui::pos2(rect.left() + 70.0, y), egui::Align2::LEFT_CENTER, ucode(c), egui::FontId::monospace(12.5), p.fg);
     let nm = name(c).unwrap_or_else(|| block(c).to_string());
     let shown = kit::elide(ui, &nm, (rect.width() - 170.0).max(10.0), 12.0);
@@ -3985,7 +4171,8 @@ fn mini_row(ui: &mut egui::Ui, p: &Palette, c: char) -> bool {
 fn marked_job(a: &Analysis, p: &Palette, width: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
-    let plain = egui::TextFormat { font_id: egui::FontId::monospace(13.0), color: p.fg, ..Default::default() };
+    // Taller lines: the highlights of one line touched those of the next.
+    let plain = egui::TextFormat { valign: egui::Align::Center, line_height: Some(20.0), font_id: egui::FontId::monospace(13.0), color: p.fg, ..Default::default() };
     let col = kit::warn_text(p);
     let mark = egui::TextFormat { valign: egui::Align::Center, font_id: egui::FontId::monospace(10.5), color: col, background: AMBER.gamma_multiply(if p.dark { 0.25 } else { 0.16 }), ..Default::default() };
     let look = egui::TextFormat { background: kit::RED.gamma_multiply(if p.dark { 0.3 } else { 0.18 }), ..plain.clone() };
@@ -4229,6 +4416,7 @@ mod tests {
         assert_eq!(line_count("a\n"), 2);
         assert_eq!(line_count("a\rb\nc"), 3);
         assert_eq!(word_count("  — , 1 a\u{200B}b "), 3);
+        assert_eq!(word_count("sửa\u{AD}chữa \u{200E}x\u{2060}y\u{FEFF}"), 2);
         let st = stats("a\u{200B}\u{A0}b");
         assert_eq!(st.odd_total(), 2);
         assert_eq!(st.odd_of(Odd::Space), 1);
@@ -4394,6 +4582,90 @@ mod tests {
         assert_eq!(input_height(6, 60, 100, 220.0), 120.0);
         assert_eq!(input_height(1, 100_000, 100, 220.0), 220.0);
         assert_eq!(input_height(50, 0, 0, 40.0), 76.0);
+    }
+
+    #[test]
+    fn a_run_of_lookalikes_is_fake_as_a_whole() {
+        let look = |s: &str| odds(&s.chars().collect::<Vec<_>>()).iter().filter(|k| **k == Some(Odd::Lookalike)).count();
+        // Five Cyrillic letters, then a Latin "l".
+        let fake = "\u{440}\u{430}\u{443}\u{440}\u{430}l";
+        assert_eq!(look(fake), 5);
+        assert_eq!(clean(fake, &CleanOpts { lookalikes: true, ..CleanOpts::default() }), ("paypal".to_string(), 5));
+        assert_eq!(stats(fake).odd_of(Odd::Lookalike), 5);
+        // Russian on its own is left alone; glued to Latin only the letter that touches it stands out.
+        assert_eq!(look("\u{440}\u{430}\u{443}"), 0);
+        assert_eq!(look("xМосква"), 1);
+    }
+
+    #[test]
+    fn trailing_spaces_are_counted_as_cleaned() {
+        for s in ["x \t\ny  ", "a \r\nb", "", "  \n", "plain"] {
+            let o = CleanOpts { trailing: true, ..CleanOpts::default() };
+            assert_eq!(trailing_count(s), clean(s, &o).1, "{s:?}");
+        }
+        assert_eq!(trailing_count("x \t\ny  "), 4);
+    }
+
+    #[test]
+    fn differences_are_aligned() {
+        assert_eq!(char_diffs("pay\u{200B}pal", "paypal", 10), vec![(3, Some('\u{200B}'), None)]);
+        assert_eq!(char_diffs("paypal", "\u{FEFF}paypal", 10), vec![(0, None, Some('\u{FEFF}'))]);
+        assert_eq!(char_diffs("a1b2c", "a3b4c", 10), vec![(1, Some('1'), Some('3')), (3, Some('2'), Some('4'))]);
+        assert_eq!(char_diffs("a1b2c", "a3b4c", 1).len(), 1);
+        assert!(char_diffs("same", "same", 10).is_empty());
+        assert_eq!(char_diffs("", "ab", 10).len(), 2);
+        // Too long to align: still finds the changes in place.
+        let (a, b) = (format!("x{}x", "a".repeat(2000)), format!("y{}y", "a".repeat(2000)));
+        assert_eq!(char_diffs(&a, &b, 10), vec![(0, Some('x'), Some('y')), (2001, Some('x'), Some('y'))]);
+    }
+
+    #[test]
+    fn emoji_selectors_hide_nothing() {
+        assert!(confusable_words("1\u{FE0F}\u{20E3} step").is_empty());
+        assert!(confusable_words("❤\u{FE0F}abc").is_empty());
+        assert_eq!(confusable_words("ab\u{FE0F}c").len(), 1);
+    }
+
+    #[test]
+    fn hidden_tag_characters_are_found() {
+        let hide = |s: &str| s.chars().filter_map(|c| char::from_u32(0xE0000 + c as u32)).collect::<String>();
+        let s = format!("hi{}", hide("secret"));
+        assert_eq!(analyze(&s).stats.odd_of(Odd::Invisible), 6);
+        assert_eq!(clean(&s, &CleanOpts::default()), ("hi".to_string(), 6));
+        assert_eq!(confusable_words(&s).len(), 1);
+        // The flag of England is made of them and stays whole; text hidden behind a flag does not.
+        let flag = format!("\u{1F3F4}{}\u{E007F}", hide("gbeng"));
+        assert_eq!(clean(&flag, &CleanOpts::default()), (flag.clone(), 0));
+        assert!(confusable_words(&format!("{flag}abc")).is_empty());
+        let s = format!("\u{1F3F4}{}", hide("a long message"));
+        assert_eq!(clean(&s, &CleanOpts::default()).0, "\u{1F3F4}");
+    }
+
+    #[test]
+    fn ordinary_words_are_not_suspicious() {
+        // Fullwidth punctuation, PDF ligatures, phonetics, modifier letters, superscripts, kana.
+        for s in ["你好，world！很好", "ABC，DEF。", "o\u{FB03}ce \u{FB01}le", "f\u{259}\u{2C8}n\u{25B}t\u{26A}k", "Hawai\u{2BB}i", "x\u{207F}", "PC\u{FF76}\u{FF85}", "人々のPC"] {
+            assert!(confusable_words(s).is_empty(), "{s:?} {:?}", confusable_words(s));
+        }
+        // Fullwidth letters still are.
+        assert_eq!(confusable_words("\u{FF50}aypal").len(), 1);
+    }
+
+    #[test]
+    fn separators_can_be_looked_up() {
+        assert_eq!(parse_lookup(","), Ok(vec![',']));
+        assert_eq!(parse_lookup(" "), Ok(vec![' ']));
+        assert_eq!(parse_lookup("\u{A0}"), Ok(vec!['\u{A0}']));
+        assert_eq!(parse_lookup("a\u{3000}b c"), Ok(vec!['a', '\u{3000}', 'b', 'c']));
+        assert_eq!(parse_lookup("41, 42,"), Ok(vec!['A', 'B']));
+    }
+
+    #[test]
+    fn table_copy_keeps_its_cells() {
+        let a = analyze("\"p\u{430}y");
+        let tsv = rows_tsv(&build_rows(&a, Filter::All, false), false);
+        let cells: Vec<&str> = tsv.lines().skip(1).filter_map(|l| l.split('\t').nth(1)).collect();
+        assert_eq!(cells, vec!["\"\"\"\"", "p", "\u{430}", "y"]);
     }
 
     #[test]
