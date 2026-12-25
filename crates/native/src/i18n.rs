@@ -8591,7 +8591,6 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không chờ kết quả nữa; lệnh có thể vẫn chạy tiếp trên server", "Stop waiting for the result; the command may keep running on the server"),
             ("Không tự thử lại: đăng nhập sai nhiều lần có thể khiến server chặn máy này.", "Not retried automatically: repeated failed logins can make the server block this computer."),
             ("Kiểm tra người dùng, mật khẩu hoặc private key.", "Check the user, password or private key."),
-            ("Kết quả vượt 16 MB: phần sau đã bị cắt và lệnh bị ngắt.", "The output passed 16 MB: the rest was cut and the command was disconnected."),
             ("Mở shell trong container (docker exec)", "Open a shell in the container (docker exec)"),
             ("Thử lại với sudo", "Retry with sudo"),
             ("Đã dừng chờ kết quả. Lệnh có thể vẫn đang chạy trên server.", "Stopped waiting for the result. The command may still be running on the server."),
@@ -9200,6 +9199,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Không lưu được bản nháp Markdown; sẽ tự thử lại", "Could not save the Markdown draft; it will be tried again"),
             ("Đã xuất HTML: {name}. Không nhúng {n} ảnh vì quá lớn; cần giữ các tệp ảnh đi kèm", "Exported HTML: {name}. {n} images were too big to embed; keep the image files with it"),
             ("{} / {n} dòng chữ", "{} / {n} lines"),
+            ("Kết quả chưa đủ: vượt 16 MB, hoặc lệnh đã thoát mà việc chạy nền vẫn còn ghi ra.", "Output is incomplete: over 16 MB, or the command ended while a background job was still writing."),
         ])
     })
 }

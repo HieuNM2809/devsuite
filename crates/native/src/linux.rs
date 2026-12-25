@@ -2432,7 +2432,7 @@ impl Linux {
                 ui.label(RichText::new(crate::i18n::t("Không có dòng nào khớp bộ lọc.")).size(12.5).color(p.fg2));
             }
             if cut {
-                ui.label(RichText::new(crate::i18n::t("Kết quả vượt 16 MB: phần sau đã bị cắt và lệnh bị ngắt.")).size(12.0).color(warn(p)));
+                ui.label(RichText::new(crate::i18n::t("Kết quả chưa đủ: vượt 16 MB, hoặc lệnh đã thoát mà việc chạy nền vẫn còn ghi ra.")).size(12.0).color(warn(p)));
             }
             // A huge output shows its end (like a terminal); copy and save still take all of it.
             let (mut tail, clipped) = clip_tail(text, OUT_SHOW_MAX);
