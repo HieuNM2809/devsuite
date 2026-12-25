@@ -8704,6 +8704,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Hình cũ", "Before"),
             ("Hình mới", "After"),
             ("Còn {conflicts} file xung đột. Stage tất cả sẽ đánh dấu chúng là đã giải quyết, kể cả khi còn dấu <<<<<<< trong file. Vẫn stage?", "{conflicts} files are still in conflict. Staging everything marks them as resolved, even with <<<<<<< markers left in them. Stage anyway?"),
+            ("Khoá tiếp theo:", "Next key:"),
+            ("Bấm, hoặc phím Tab để chọn khoá đầu tiên", "Click one, or press Tab to take the first key"),
+            ("Bảng lấy từ", "Rows from"),
+            ("Cả tài liệu thành một dòng", "The whole document as one row"),
+            ("Mảng mà mỗi phần tử thành một dòng CSV", "The array whose items become the CSV rows"),
+            ("Thêm mới", "Added"),
+            ("Trả lại nội dung vừa xoá", "Put back what was just cleared"),
+            ("(+{} ký tự) …", "(+{} characters) …"),
+            ("Cây chỉ hiện {} dòng đầu: nút này nằm xa hơn. Dùng Truy vấn để xem.", "The tree shows only the first {} rows and this node is further down. Use Query to see it."),
+            ("Bảng quá lớn: hơn {} cột cho {} dòng. Các phần tử có khoá quá khác nhau.", "Table too large: over {} columns for {} rows. The items have too few keys in common."),
         ])
     })
 }
