@@ -3114,12 +3114,12 @@ fn eq_ci(a: &Path, b: &Path) -> bool {
     if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
         return true;
     }
-    fold(a).trim_end_matches('\\') == fold(b).trim_end_matches('\\')
+    path_key(a).trim_end_matches('\\') == path_key(b).trim_end_matches('\\')
 }
 
 /// A path as Windows compares it: capitals, `/` as `\`. Not `to_lowercase`, which makes one name
 /// of ß and ẞ, of K and the Kelvin sign, of Ω and the Ohm sign: those are different files.
-fn fold(p: &Path) -> String {
+fn path_key(p: &Path) -> String {
     p.to_string_lossy()
         .chars()
         .map(|c| match c {
@@ -3173,14 +3173,14 @@ fn root_for<'a>(roots: &'a [(String, PathBuf)], p: &Path) -> Option<&'a (String,
 
 /// `p` is strictly under `root` (never `root` itself), compared without case as Windows does.
 fn inside(p: &Path, root: &Path) -> bool {
-    let (p, r) = (fold(p), fold(root));
+    let (p, r) = (path_key(p), path_key(root));
     let r = r.trim_end_matches('\\');
     !r.is_empty() && p.len() > r.len() + 1 && p.starts_with(r) && p[r.len()..].starts_with('\\')
 }
 
 /// `paths` without those inside another of them.
 fn outermost(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let key = |p: &Path| fold(p).trim_end_matches('\\').to_string();
+    let key = |p: &Path| path_key(p).trim_end_matches('\\').to_string();
     let all: HashSet<String> = paths.iter().map(|p| key(p)).collect();
     paths.into_iter().filter(|p| !p.ancestors().skip(1).any(|a| all.contains(&key(a)))).collect()
 }
