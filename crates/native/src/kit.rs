@@ -216,9 +216,34 @@ pub fn accent_bg(p: &Palette) -> Color32 {
 }
 
 
-/// `.btn.primary`, rounded like `btn` and `primary_btn` (7 px).
-pub fn primary(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(Color32::WHITE)).fill(crate::theme::accent_fill(p)).stroke(Stroke::new(1.0, crate::theme::accent_fill(p))).corner_radius(7).min_size(Vec2::new(0.0, 30.0))
+/// `.btn.primary` as a widget, for `ui.add`, `add_enabled` and `add_sized`: the same look and
+/// feedback as `primary_btn`.
+pub fn primary(text: impl Into<String>, p: &Palette) -> Primary {
+    Primary { text: text.into(), base: crate::theme::accent_fill(p), p: *p, min: Vec2::new(0.0, 30.0) }
+}
+
+/// See `primary`.
+pub struct Primary {
+    text: String,
+    base: Color32,
+    p: Palette,
+    min: Vec2,
+}
+
+impl Primary {
+    pub fn min_size(mut self, min: Vec2) -> Self {
+        self.min = min;
+        self
+    }
+}
+
+impl egui::Widget for Primary {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        // A justified layout (add_sized, full-width columns) stretches the button.
+        let (l, avail) = (*ui.layout(), ui.available_size());
+        let min = Vec2::new(if l.horizontal_justify() { avail.x } else { self.min.x }, if l.vertical_justify() { avail.y } else { self.min.y });
+        solid_btn(ui, &self.p, self.base, "", &self.text, min)
+    }
 }
 
 /// The fill of a solid (white-text) button: `base` darkened a little on hover and more while
@@ -228,15 +253,15 @@ fn solid_fill(base: Color32, h: f32, d: f32) -> Color32 {
 }
 
 /// A solid 30 px button with white text and an optional leading icon, painted like `btn` (hover,
-/// press sink, keyboard focus ring), unlike `primary`, whose egui fill does not react to hover.
-fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &str) -> egui::Response {
+/// press sink, keyboard focus ring), at least `min` large.
+fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &str, min: Vec2) -> egui::Response {
     let font = egui::FontId::new(13.0, crate::theme::semibold());
     let tw = if label.is_empty() { 0.0 } else { ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x) };
     let iw = if icon.is_empty() { 0.0 } else { 15.0 };
     let gap = if iw > 0.0 && tw > 0.0 { 7.0 } else { 0.0 };
     let w = if tw == 0.0 { 30.0 } else { tw + iw + gap + 26.0 };
     let enabled = ui.is_enabled();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w.max(min.x), min.y.max(24.0)), Sense::click());
     let (h, d) = if enabled { anim(ui, &resp) } else { (0.0, 0.0) };
     let r = rect.translate(Vec2::new(0.0, d));
     let (fill, fg) = if enabled { (solid_fill(base, h, d), Color32::WHITE) } else { (p.bg3, faded(p.fg2, p.bg3)) };
@@ -266,9 +291,8 @@ fn solid_btn(ui: &mut egui::Ui, p: &Palette, base: Color32, icon: &str, label: &
 }
 
 /// The main action of a view as a painted 30 px accent button (hover darkens, press sinks).
-#[allow(dead_code)] // New: for tools moving off `primary`.
 pub fn primary_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
-    solid_btn(ui, p, crate::theme::accent_fill(p), icon, label)
+    solid_btn(ui, p, crate::theme::accent_fill(p), icon, label, Vec2::new(0.0, 30.0))
 }
 
 /// `RED` darkened until a white label has 4.5:1 on it (3.9:1 as it is).
@@ -279,7 +303,7 @@ fn danger_fill() -> Color32 {
 /// A destructive action (delete, drop, force push) as a solid red 30 px button.
 #[allow(dead_code)] // New: for confirmations in the tools.
 pub fn danger_btn(ui: &mut egui::Ui, p: &Palette, icon: &str, label: &str) -> egui::Response {
-    solid_btn(ui, p, danger_fill(), icon, label)
+    solid_btn(ui, p, danger_fill(), icon, label, Vec2::new(0.0, 30.0))
 }
 
 

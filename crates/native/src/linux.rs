@@ -1276,7 +1276,7 @@ impl Linux {
                 if self.hosts.is_empty() && self.hosts_req.is_none() {
                     let mut add = false;
                     crate::kit::empty_state(ui, p, "server", RichText::new(crate::i18n::t("Chưa có server nào")).family(crate::theme::semibold()).size(15.0), crate::i18n::t("Thêm một server SSH để xem CPU, bộ nhớ, dịch vụ, Docker và chạy lệnh."), |ui| {
-                        add = ui.add(crate::kit::primary(crate::i18n::t("Thêm server"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked();
+                        add = ui.add(crate::kit::primary(crate::i18n::t("Thêm server"), p).min_size(egui::vec2(0.0, 30.0))).clicked();
                     });
                     if add {
                         self.form = Some(Form::blank());
@@ -1546,7 +1546,7 @@ impl Linux {
             ui.horizontal(|ui| {
                 let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
                 let can = !e.cmd.trim().is_empty();
-                if ui.add_enabled(can, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).on_hover_text("Ctrl+Enter").clicked() || (enter && can) {
+                if ui.add_enabled(can, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Ctrl+Enter").clicked() || (enter && can) {
                     answer = Some("save");
                 }
                 if crate::kit::btn(ui, p, "", crate::i18n::t("Huỷ")).clicked() {
@@ -1662,7 +1662,7 @@ impl Linux {
                 if crate::kit::btn(ui, p, "edit", crate::i18n::t("Sửa")).clicked() {
                     self.form = Some(form_from_host(h, false));
                 }
-                if ui.add(crate::kit::primary("Terminal SSH", p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).on_hover_text(crate::i18n::t("Mở phiên ssh trong tab Terminal của DevSuite")).clicked() {
+                if ui.add(crate::kit::primary("Terminal SSH", p).min_size(egui::vec2(0.0, 30.0))).on_hover_text(crate::i18n::t("Mở phiên ssh trong tab Terminal của DevSuite")).clicked() {
                     open_terminal(ctx, h, None, actions);
                 }
                 if wt {
@@ -2157,7 +2157,7 @@ impl Linux {
                 });
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(self.cmd_req.is_none() && !self.cmd.trim().is_empty(), crate::kit::primary(crate::i18n::t("Chạy"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked() {
+                if ui.add_enabled(self.cmd_req.is_none() && !self.cmd.trim().is_empty(), crate::kit::primary(crate::i18n::t("Chạy"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                     go = true;
                 }
                 if crate::kit::btn(ui, p, "save", "").on_hover_text(crate::i18n::t("Lưu thành lệnh mẫu")).clicked() {
@@ -2428,7 +2428,7 @@ impl Linux {
             ui.checkbox(&mut self.log_sudo, "sudo");
             ui.checkbox(&mut self.log_follow, crate::i18n::t("Theo dõi")).on_hover_text(crate::i18n::t("Đọc lại mỗi 3 giây"));
             let ready = log_cmd(self.log_kind, &self.log_targets[k], self.log_lines).is_some();
-            if ui.add_enabled(ready && self.log_req.is_none(), crate::kit::primary(crate::i18n::t("Xem"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).clicked() {
+            if ui.add_enabled(ready && self.log_req.is_none(), crate::kit::primary(crate::i18n::t("Xem"), p).min_size(egui::vec2(0.0, 30.0))).clicked() {
                 go = true;
             }
         });
@@ -2632,7 +2632,7 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
     // Ctrl+Enter saves, Esc cancels.
     let (enter, esc) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     ui.horizontal(|ui| {
-        if ui.add_enabled(!busy && ready, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0)).corner_radius(7)).on_hover_text("Ctrl+Enter").on_disabled_hover_text(if busy { crate::i18n::t("Đang lưu…") } else { crate::i18n::t("Cần máy chủ, người dùng và cổng hợp lệ") }).clicked() || (enter && ready && !busy) {
+        if ui.add_enabled(!busy && ready, crate::kit::primary(crate::i18n::t("Lưu"), p).min_size(egui::vec2(0.0, 30.0))).on_hover_text("Ctrl+Enter").on_disabled_hover_text(if busy { crate::i18n::t("Đang lưu…") } else { crate::i18n::t("Cần máy chủ, người dùng và cổng hợp lệ") }).clicked() || (enter && ready && !busy) {
             *save = true;
         }
         // Typing goes on: the question about unsaved changes starts over.

@@ -5491,13 +5491,6 @@ fn composer_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ct
         let one_row = ui.available_width() >= text_w(ui, &label) + text_w(ui, crate::i18n::t("Commit & Push")) + text_w(ui, "Amend") + 96.0;
         // Not clickable yet: a plain grey button that stays readable (a disabled accent button
         // fades to white on pale blue), saying what is missing.
-        let button = if can {
-            kit::primary(label, p)
-        } else {
-            egui::Button::new(RichText::new(label).color(p.fg2)).fill(p.bg3).sense(egui::Sense::hover())
-        }
-        .corner_radius(7)
-        .min_size(egui::vec2(0.0, 30.0));
         let why = if busy {
             crate::i18n::t("Đang chạy…")
         } else if !repo.amend && staged.is_empty() {
@@ -5507,7 +5500,12 @@ fn composer_ui(ui: &mut egui::Ui, p: &Palette, repo: &mut Repo, snap: &Value, ct
         } else {
             "Ctrl+Enter"
         };
-        if ui.add(button).on_hover_text(why).clicked() || (can && commit_key) {
+        let resp = if can {
+            ui.add(kit::primary(label, p))
+        } else {
+            ui.add(egui::Button::new(RichText::new(label).color(p.fg2)).fill(p.bg3).sense(egui::Sense::hover()).corner_radius(7).min_size(egui::vec2(0.0, 30.0)))
+        };
+        if resp.on_hover_text(why).clicked() || (can && commit_key) {
             let mut args = vec!["commit".to_string()];
             if repo.amend {
                 args.push("--amend".into());

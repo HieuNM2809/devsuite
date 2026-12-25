@@ -581,7 +581,7 @@ impl Lock {
                         ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t("Đang chờ Windows Hello…"), egui::FontId::proportional(13.0), p.fg2);
                         ui.add_space(10.0);
                         kit::spinner(ui, 16.0, p.accent);
-                    } else if ui.add(kit::primary(t("Mở khoá bằng Windows Hello"), p).corner_radius(8).min_size(egui::vec2(260.0, 40.0))).clicked() {
+                    } else if ui.add(kit::primary(t("Mở khoá bằng Windows Hello"), p).min_size(egui::vec2(260.0, 40.0))).clicked() {
                         go = true;
                     }
                     if let Some(e) = &self.err {

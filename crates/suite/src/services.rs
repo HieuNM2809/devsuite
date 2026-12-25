@@ -2,8 +2,9 @@
 //!
 //! * Strata DB Studio is linked as a library and served in-process on a random loopback port.
 //! * Relay API client runs as the `relay-server` child process (built by this workspace from
-//!   the fakepostman sources). Its UI and seed files are embedded in this binary and extracted
-//!   to the data folder, so the suite does not depend on the source folders at run time.
+//!   the fakepostman sources). Its UI files are embedded in this binary and extracted to the data
+//!   folder, so the suite does not depend on the source folders at run time. Its `seed` folder is
+//!   NOT embedded: it holds the developer's own collections, which must not ship to others.
 
 use rust_embed::RustEmbed;
 use std::{
@@ -16,11 +17,6 @@ use std::{
 #[folder = "../../../fakepostman/public"]
 #[allow_missing = true]
 struct RelayPublic;
-
-#[derive(RustEmbed)]
-#[folder = "../../../fakepostman/seed"]
-#[allow_missing = true]
-struct RelaySeed;
 
 pub struct Services {
     strata_port: u16,
@@ -220,8 +216,8 @@ async fn start_relay(data_dir: &Path) -> anyhow::Result<(u16, tokio::process::Ch
     {
         let (public, seed) = (public.clone(), seed.clone());
         tokio::task::spawn_blocking(move || {
-            extract::<RelayPublic>(&public)?;
-            extract::<RelaySeed>(&seed)
+            std::fs::create_dir_all(&seed)?;
+            extract::<RelayPublic>(&public)
         })
         .await??;
     }
