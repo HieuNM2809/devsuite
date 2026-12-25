@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const AUTO_SAVE_DELAY: Duration = Duration::from_millis(1000);
@@ -428,7 +429,6 @@ impl Doc {
     }
 }
 
-#[derive(Clone)]
 struct Entry {
     name: String,
     path: PathBuf,
@@ -440,12 +440,23 @@ struct Hit {
     col: usize,
     len: usize,
     text: String,
+    /// Every match in `text` (from, to; in characters): the search gives the first of each line.
+    marks: Vec<(usize, usize)>,
 }
 
 struct FileHits {
     path: PathBuf,
     hits: Vec<Hit>,
     open: bool,
+    /// Passes the file filter.
+    shown: bool,
+}
+
+impl FileHits {
+    /// Matches, not lines: the number the replace dialog gives too.
+    fn count(&self) -> usize {
+        self.hits.iter().map(|h| h.marks.len()).sum()
+    }
 }
 
 struct ScmItem {
@@ -483,7 +494,7 @@ enum Job {
     /// Discarded one file's changes (git checkout, or the Recycle Bin for a new file).
     Discard { path: PathBuf, removed: bool },
     Branch,
-    Files,
+    Files { root: PathBuf },
     Init,
     PickFolder,
     PickFile,
@@ -816,7 +827,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
 pub struct Code {
     root: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
-    dirs: HashMap<PathBuf, Vec<Entry>>,
+    /// Folders read so far. Shared: the tree is walked every frame, and copying thousands of names is slow.
+    dirs: HashMap<PathBuf, Arc<Vec<Arc<Entry>>>>,
     sel: Option<PathBuf>,
     docs: Vec<Doc>,
     active: Option<u64>,
@@ -887,6 +899,12 @@ pub struct Code {
     s_focus: bool,
     /// The latest search sent; older answers are dropped.
     s_seq: u64,
+    /// What `s_results` answers: text, case, whole word, regex.
+    s_for: (String, bool, bool, bool),
+    /// Ask to replace once the search now running has answered.
+    s_replace: bool,
+    /// Which files' results are shown (`file_filter`).
+    s_filter: String,
     // source control
     scm_top: Option<PathBuf>,
     scm_items: Vec<ScmItem>,
@@ -902,6 +920,8 @@ pub struct Code {
     // overlays
     quick: Option<Quick>,
     files: Option<Vec<String>>,
+    /// The indexes in `files` that match this text, best first (quick open).
+    quick_found: Option<(String, Vec<usize>)>,
     find: Option<Find>,
     modal: Option<Modal>,
     toast: Option<(String, bool, Instant)>,
@@ -968,7 +988,7 @@ enum DiscardKind {
 fn discard_kind(x: char, y: char) -> Option<DiscardKind> {
     match (x, y) {
         ('?', _) => Some(DiscardKind::Recycle),
-        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') | ('R' | 'C', _) | ('!', _) => None,
+        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') | ('R' | 'C', _) | (_, 'R' | 'C') | ('!', _) => None,
         ('A', _) => Some(DiscardKind::Unadd),
         (' ' | 'M' | 'D' | 'T', ' ' | 'M' | 'D' | 'T') if (x, y) != (' ', ' ') => Some(DiscardKind::Checkout),
         _ => None,
@@ -1305,10 +1325,166 @@ fn file_icon(ui: &egui::Ui, c: egui::Pos2, name: &str, badge: Option<(&str, Colo
     }
 }
 
+/// Sort key of a file name: case ignored, digits by their value ("page2" before "page10").
+fn name_key(name: &str) -> (String, String) {
+    let low = name.to_lowercase();
+    let mut key = String::with_capacity(low.len() + 8);
+    let mut rest = low.as_str();
+    while let Some(c) = rest.chars().next() {
+        if c.is_ascii_digit() {
+            let run = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let n = rest[..run].trim_start_matches('0');
+            // How many digits, then the digits: a longer number is a bigger one. The '0' keeps
+            // digits where they sort among other characters.
+            key.push('0');
+            key.push(char::from_u32(n.len() as u32 + 1).unwrap_or(char::MAX));
+            key.push_str(n);
+            rest = &rest[run..];
+        } else {
+            key.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    (key, name.to_string())
+}
+
+/// `kit::empty_state` for the sidebar: its text keeps off the edges.
+fn side_empty(ui: &mut egui::Ui, p: &Palette, icon: &str, title: &str, help: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| crate::kit::empty_state(ui, p, icon, title, help, add));
+}
+
+/// How many characters of a name stand before its extension (all of a folder's, and of ".env").
+fn stem_len(name: &str, dir: bool) -> usize {
+    match name.rfind('.') {
+        Some(i) if i > 0 && !dir => name[..i].chars().count(),
+        _ => name.chars().count(),
+    }
+}
+
+/// Whether the results shown answer what the search boxes hold now.
+fn same_search(shown: &(String, bool, bool, bool), q: &str, case: bool, word: bool, regex: bool) -> bool {
+    shown.0 == q && (shown.1, shown.2, shown.3) == (case, word, regex)
+}
+
+/// Every match of the search in a found line, as (from, to) in characters; at least the one the
+/// search gave (1-based `col`), which may lie behind the 300 characters sent of a long line.
+fn line_marks(re: Option<&regex::Regex>, text: &str, col: usize, len: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    // Counted on from the last match, not from the start for each.
+    let (mut byte, mut ch) = (0, 0);
+    for m in re.iter().flat_map(|r| r.find_iter(text)).filter(|m| !m.is_empty()) {
+        ch += text[byte..m.start()].chars().count();
+        let from = ch;
+        ch += m.as_str().chars().count();
+        byte = m.end();
+        out.push((from, ch));
+    }
+    if out.is_empty() {
+        let from = col.saturating_sub(1);
+        out.push((from, from + len));
+    }
+    out
+}
+
+/// The part that differs in a changed line: (from, to) in characters on each side, between what
+/// both start and end with. None when they share too little for it to say anything.
+fn changed_part(a: &str, b: &str) -> Option<((usize, usize), (usize, usize))> {
+    let (x, y): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let pre = x.iter().zip(&y).take_while(|(c, d)| c == d).count();
+    let suf = x[pre..].iter().rev().zip(y[pre..].iter().rev()).take_while(|(c, d)| c == d).count();
+    let ink = |s: &[char]| s.iter().filter(|c| !c.is_whitespace()).count();
+    let common = ink(&x[..pre]) + ink(&x[x.len() - suf..]);
+    (common > 0 && common * 3 >= ink(&x).max(ink(&y))).then(|| ((pre, x.len() - suf), (pre, y.len() - suf)))
+}
+
+/// A line of a diff view with its middle at `cy`, the changed part on a stronger colour.
+fn diff_line(painter: &egui::Painter, x: f32, cy: f32, text: String, font: &egui::FontId, color: Color32, part: Option<((usize, usize), Color32)>) {
+    let g = painter.layout_no_wrap(text, font.clone(), color);
+    let top = cy - g.size().y / 2.0;
+    if let Some(((from, to), mark)) = part.filter(|((from, to), _)| from < to) {
+        let at = |n: usize| x + g.pos_from_cursor(CCursor::new(n)).min.x;
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(at(from), top), egui::pos2(at(to), top + g.size().y)), 2.0, mark);
+    }
+    painter.galley(egui::pos2(x, top), g, color);
+}
+
+/// Whether the file filter of the search pane lets `rel` (a path in the folder) through: parts
+/// between commas, "!" before one to leave files out. A part with * or ? is a pattern for the
+/// file name (for the whole path when it has a "/"), any other is a piece of the path.
+fn file_filter(filter: &str, rel: &str) -> bool {
+    fn glob(pat: &[char], s: &[char]) -> bool {
+        // After a "*": where it stands and how much of `s` it has taken.
+        let (mut i, mut j, mut star) = (0, 0, None);
+        while j < s.len() {
+            if i < pat.len() && pat[i] == '*' {
+                star = Some((i, j));
+                i += 1;
+            } else if i < pat.len() && (pat[i] == '?' || pat[i] == s[j]) {
+                i += 1;
+                j += 1;
+            } else if let Some((si, sj)) = star {
+                star = Some((si, sj + 1));
+                i = si + 1;
+                j = sj + 1;
+            } else {
+                return false;
+            }
+        }
+        pat[i..].iter().all(|c| *c == '*')
+    }
+    let rel = rel.replace('\\', "/").to_lowercase();
+    let name = rel.rsplit('/').next().unwrap_or(&rel);
+    let hit = |part: &str| {
+        if !part.contains(['*', '?']) {
+            return rel.contains(part);
+        }
+        let pat: Vec<char> = part.chars().collect();
+        let s: Vec<char> = if part.contains('/') { rel.chars().collect() } else { name.chars().collect() };
+        glob(&pat, &s)
+    };
+    let filter = filter.replace('\\', "/").to_lowercase();
+    let (mut any, mut ok) = (false, false);
+    for part in filter.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+        match part.strip_prefix('!').map(str::trim) {
+            // "!" alone: still being typed.
+            Some("") => {}
+            Some(out) => {
+                if hit(out) {
+                    return false;
+                }
+            }
+            None => {
+                any = true;
+                ok |= hit(part);
+            }
+        }
+    }
+    ok || !any
+}
+
 /// Below this width the sidebar has no place beside the editor.
 const NARROW: f32 = 520.0;
 /// Row height of the sidebar's lists.
 const ROW_H: f32 = 25.0;
+
+/// The entries of `git status --porcelain=v1 -z`: "XY path", and after a rename or copy the old
+/// path as a part of its own. Either column can say so: a rename in the work tree (after
+/// `git add -N`) is " R".
+fn parse_status(out: &str, top: &Path) -> Vec<ScmItem> {
+    let mut items = vec![];
+    let mut parts = out.split('\0').filter(|s| !s.is_empty());
+    while let Some(s) = parts.next() {
+        let mut ch = s.chars();
+        let (x, y) = (ch.next().unwrap_or(' '), ch.next().unwrap_or(' '));
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            parts.next();
+        }
+        // Not an entry: skipped, never cut inside a character.
+        let Some(rel) = s.get(3..).filter(|r| !r.is_empty() && s.as_bytes()[2] == b' ') else { continue };
+        items.push(ScmItem { x, y, full: top.join(rel.replace('/', "\\")), rel: rel.to_string() });
+    }
+    items
+}
 
 /// The colour of a git status letter ('•': a folder with changes in it).
 fn status_color(p: &Palette, st: char) -> Color32 {
@@ -1928,6 +2104,9 @@ impl Code {
             s_info: String::new(),
             s_focus: false,
             s_seq: 0,
+            s_for: Default::default(),
+            s_replace: false,
+            s_filter: String::new(),
             scm_top: None,
             scm_items: vec![],
             git_marks: HashMap::new(),
@@ -1938,6 +2117,7 @@ impl Code {
             branch: String::new(),
             quick: None,
             files: None,
+            quick_found: None,
             find: None,
             modal: None,
             toast: None,
@@ -1959,7 +2139,8 @@ impl Code {
                 c.open_file(ctx, &p, false, None);
             }
             // DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term,outline,
-            // wrap,minimap,changes,split,zen,side,diff — screenshots only.
+            // wrap,minimap,changes,split,zen,side,diff,filter=<file filter>,replace=<text>,
+            // rename,delete,create,close — screenshots only.
             for part in std::env::var("DEVSUITE_NATIVE_CODE_DEMO").unwrap_or_default().split(',') {
                 let (k, v) = part.split_once('=').unwrap_or((part, ""));
                 match k {
@@ -1980,6 +2161,15 @@ impl Code {
                     "outline" => c.pane = Pane::Outline,
                     "side" => c.side_over = true,
                     "diff" => c.demo_diff = true,
+                    "filter" => c.s_filter = v.into(),
+                    "replace" => {
+                        c.srep = v.into();
+                        c.s_replace = true;
+                    }
+                    "rename" => c.modal = c.docs.first().and_then(|d| Some(Modal::Rename { path: d.path.clone()?, name: d.name.clone() })),
+                    "delete" => c.modal = c.docs.first().and_then(|d| Some(Modal::Delete { path: d.path.clone()?, dir: false })),
+                    "create" => c.modal = c.root.clone().map(|dir| Modal::Create { dir, is_dir: false, name: v.into() }),
+                    "close" => c.modal = c.docs.first().map(|d| Modal::CloseDirty { id: d.id }),
                     "wrap" => c.wrap = true,
                     "minimap" => c.minimap = true,
                     "changes" => c.demo_late.push(Cmd::OpenChanges),
@@ -2113,6 +2303,9 @@ impl Code {
         self.dirs.clear();
         self.files = None;
         self.sel = None;
+        // A search still running answers about the folder before.
+        self.s_seq += 1;
+        self.s_replace = false;
         self.s_results.clear();
         self.s_info.clear();
         self.scm_items.clear();
@@ -2144,11 +2337,11 @@ impl Code {
         self.persist();
     }
 
-    fn list(&mut self, dir: &Path) -> Vec<Entry> {
+    fn list(&mut self, dir: &Path) -> Arc<Vec<Arc<Entry>>> {
         if let Some(v) = self.dirs.get(dir) {
             return v.clone();
         }
-        let mut v: Vec<Entry> = std::fs::read_dir(dir)
+        let mut v: Vec<Arc<Entry>> = std::fs::read_dir(dir)
             .map(|rd| {
                 rd.flatten()
                     // Git's own data, not the project's (VS Code hides it too).
@@ -2156,12 +2349,13 @@ impl Code {
                     .map(|e| {
                         let path = e.path();
                         let dir = e.file_type().map(|t| t.is_dir() || (t.is_symlink() && path.is_dir())).unwrap_or(false);
-                        Entry { name: e.file_name().to_string_lossy().into_owned(), path, dir }
+                        Arc::new(Entry { name: e.file_name().to_string_lossy().into_owned(), path, dir })
                     })
                     .collect()
             })
             .unwrap_or_default();
-        v.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        v.sort_by_cached_key(|e| (!e.dir, name_key(&e.name)));
+        let v = Arc::new(v);
         self.dirs.insert(dir.to_path_buf(), v.clone());
         v
     }
@@ -2535,23 +2729,23 @@ impl Code {
     }
 
     fn reveal_in_tree(&mut self, p: &Path) {
-        let Some(root) = self.root.clone() else { return };
-        if !p.starts_with(&root) {
+        if !self.root.as_ref().is_some_and(|r| p.starts_with(r)) {
             return;
         }
-        let mut d = p.parent();
-        while let Some(x) = d {
-            if x == root || !x.starts_with(&root) {
-                break;
-            }
-            self.expanded.insert(x.to_path_buf());
-            d = x.parent();
-        }
-        self.sel = Some(p.to_path_buf());
-        self.tree_show = true;
+        self.select_in_tree(p);
         self.pane = Pane::Explorer;
         self.side = true;
         self.side_over = self.narrow;
+    }
+
+    /// Selects a path in the Explorer's tree, with every folder above it open.
+    fn select_in_tree(&mut self, p: &Path) {
+        let Some(root) = self.root.clone() else { return };
+        for x in p.ancestors().skip(1).take_while(|x| *x != root && x.starts_with(&root)) {
+            self.expanded.insert(x.to_path_buf());
+        }
+        self.sel = Some(p.to_path_buf());
+        self.tree_show = true;
     }
 
     fn open_diff(&mut self, ctx: &egui::Context, it_idx: usize) {
@@ -2587,7 +2781,9 @@ impl Code {
     fn run_search(&mut self, ctx: &egui::Context) {
         // Whatever is still on its way answers an older query.
         self.s_seq += 1;
+        self.s_replace = false;
         self.s_results.clear();
+        self.s_for = (self.sq.clone(), self.s_case, self.s_word, self.s_re);
         if self.sq.is_empty() {
             self.s_info.clear();
             return;
@@ -2601,23 +2797,36 @@ impl Code {
         self.jobs.push((Job::Search { seq: self.s_seq }, backend::get(ctx, &url)));
     }
 
+    /// Shows the results in the files `s_filter` names, and counts them.
+    fn filter_results(&mut self) {
+        let root = self.root.clone().unwrap_or_default();
+        for f in &mut self.s_results {
+            f.shown = file_filter(&self.s_filter, &f.path.strip_prefix(&root).unwrap_or(&f.path).to_string_lossy());
+        }
+        let all: usize = self.s_results.iter().map(|f| f.hits.len()).sum();
+        let (total, files) = self.s_results.iter().filter(|f| f.shown).fold((0, 0), |(n, k), f| (n + f.count(), k + 1));
+        self.s_info = if files == 0 { crate::i18n::t("Không có kết quả").to_string() } else { crate::i18n::tf(format!("{total} kết quả trong {files} file{}", if all >= 5000 { crate::i18n::t(" (đã giới hạn)") } else { "" })) };
+    }
+
     /// The preview of "replace all", for the confirmation.
     fn replace_modal(&self) -> Modal {
-        let files: Vec<(PathBuf, Vec<(usize, String)>)> = self.s_results.iter().map(|f| (f.path.clone(), f.hits.iter().map(|h| (h.line, h.text.clone())).collect())).collect();
+        let files: Vec<(PathBuf, Vec<(usize, String)>)> = self.s_results.iter().filter(|f| f.shown).map(|f| (f.path.clone(), f.hits.iter().map(|h| (h.line, h.text.clone())).collect())).collect();
         let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.clone()).collect();
-        let plan = plan_replace(&files, &dirty, &self.sq, &self.srep, self.s_re, self.s_case, self.s_word);
+        let plan = plan_replace(&files, &dirty, &self.s_for.0, &self.srep, self.s_for.3, self.s_for.1, self.s_for.2);
         let on = vec![true; plan.as_ref().map(Vec::len).unwrap_or(0)];
         Modal::ReplaceAll { plan, on }
     }
 
     fn replace_in_folder(&mut self, ctx: &egui::Context, paths: Vec<String>) {
-        let body = json!({ "q": self.sq, "replacement": self.srep, "paths": paths, "case": self.s_case, "word": self.s_word, "regex": self.s_re });
+        // The search the preview was made from, whatever the boxes hold now.
+        let (q, case, word, regex) = &self.s_for;
+        let body = json!({ "q": q, "replacement": self.srep, "paths": paths, "case": case, "word": word, "regex": regex });
         self.jobs.push((Job::Replace, backend::post(ctx, "/fs/replace", body)));
     }
 
     /// Answers about the folder open before must not fill the lists of the new one.
     fn drop_scm_jobs(&mut self) {
-        self.jobs.retain(|(j, _)| !matches!(j, Job::Top | Job::Status));
+        self.jobs.retain(|(j, _)| !matches!(j, Job::Top | Job::Status | Job::Branch | Job::Files { .. }));
         self.scm_again = false;
         self.git_marks.clear();
         self.scm_state.clear();
@@ -2938,6 +3147,8 @@ impl Code {
             Job::Search { seq } if seq != self.s_seq => {}
             Job::Search { .. } => match r {
                 Ok(v) => {
+                    let (q, case, word, rx) = &self.s_for;
+                    let re = search_regex(q, *rx, *case, *word).ok();
                     self.s_results = v["results"]
                         .as_array()
                         .map(|a| {
@@ -2945,18 +3156,33 @@ impl Code {
                                 .map(|f| FileHits {
                                     path: PathBuf::from(f["path"].as_str().unwrap_or("")),
                                     open: true,
+                                    shown: true,
                                     hits: f["matches"]
                                         .as_array()
-                                        .map(|m| m.iter().map(|h| Hit { line: h["line"].as_u64().unwrap_or(1) as usize, col: h["col"].as_u64().unwrap_or(1) as usize, len: h["len"].as_u64().unwrap_or(0) as usize, text: h["text"].as_str().unwrap_or("").to_string() }).collect())
+                                        .map(|m| {
+                                            m.iter()
+                                                .map(|h| {
+                                                    let (col, len) = (h["col"].as_u64().unwrap_or(1) as usize, h["len"].as_u64().unwrap_or(0) as usize);
+                                                    let text = h["text"].as_str().unwrap_or("").to_string();
+                                                    let marks = line_marks(re.as_ref(), &text, col, len);
+                                                    Hit { line: h["line"].as_u64().unwrap_or(1) as usize, col, len, text, marks }
+                                                })
+                                                .collect()
+                                        })
                                         .unwrap_or_default(),
                                 })
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let total = v["total"].as_u64().unwrap_or(0);
-                    self.s_info = if self.s_results.is_empty() { crate::i18n::t("Không có kết quả").to_string() } else { crate::i18n::tf(format!("{total} kết quả trong {} file{}", self.s_results.len(), if total >= 5000 { crate::i18n::t(" (đã giới hạn)") } else { "" })) };
+                    self.filter_results();
+                    if std::mem::take(&mut self.s_replace) && self.modal.is_none() && self.s_results.iter().any(|f| f.shown) {
+                        self.modal = Some(self.replace_modal());
+                    }
                 }
-                Err(e) => self.s_info = e,
+                Err(e) => {
+                    self.s_replace = false;
+                    self.s_info = e;
+                }
             },
             Job::Replace => match r {
                 Ok(v) => {
@@ -2999,22 +3225,7 @@ impl Code {
                 }
                 if let (Ok(v), Some(top)) = (r, self.scm_top.clone()) {
                     let out = v["stdout"].as_str().unwrap_or("");
-                    let parts: Vec<&str> = out.split('\0').filter(|s| !s.is_empty()).collect();
-                    let mut items = vec![];
-                    let mut i = 0;
-                    while i < parts.len() {
-                        let s = parts[i];
-                        if s.len() > 3 {
-                            let mut ch = s.chars();
-                            let (x, y) = (ch.next().unwrap_or(' '), ch.next().unwrap_or(' '));
-                            let rel = s[3..].to_string();
-                            if x == 'R' || x == 'C' {
-                                i += 1;
-                            }
-                            items.push(ScmItem { x, y, full: top.join(rel.replace('/', "\\")), rel });
-                        }
-                        i += 1;
-                    }
+                    let items = parse_status(out, &top);
                     self.scm_state = if items.is_empty() { crate::i18n::t("Không có thay đổi.").into() } else { String::new() };
                     self.git_marks = git_marks(&top, &items);
                     self.scm_items = items;
@@ -3128,7 +3339,10 @@ impl Code {
                     _ => String::new(),
                 };
             }
-            Job::Files => {
+            // The list of a folder closed since (answered in the same frame as the change).
+            Job::Files { root } if self.root.as_ref() != Some(&root) => {}
+            Job::Files { .. } => {
+                self.quick_found = None;
                 match r {
                     Ok(v) => self.files = Some(v["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()),
                     Err(e) => {
@@ -4041,12 +4255,12 @@ impl Code {
     fn outline_ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let doc = self.active_doc().filter(|d| d.is_text()).map(|d| (d.id, d.lang, d.pos.0, d.text.len()));
         let Some((id, lang, line, len)) = doc else {
-            crate::kit::empty_state(ui, p, "brackets", crate::i18n::t("Chưa có editor nào"), crate::i18n::t("Mở một file văn bản để xem các symbol của nó."), |_| {});
+            side_empty(ui, p, "brackets", crate::i18n::t("Chưa có editor nào"), crate::i18n::t("Mở một file văn bản để xem các symbol của nó."), |_| {});
             return;
         };
         if len > 1 << 20 || (lang != Lang::Markdown && sym_rules(lang).is_none()) {
             let msg = if len > 1 << 20 { crate::i18n::t("File quá lớn để lập outline (trên 1 MB).") } else { crate::i18n::t("Ngôn ngữ này chưa có outline (Rust, JS/TS, Python, Go, C#, Java, Markdown).") };
-            crate::kit::empty_state(ui, p, "brackets", crate::i18n::t("Không có outline"), msg, |_| {});
+            side_empty(ui, p, "brackets", crate::i18n::t("Không có outline"), msg, |_| {});
             return;
         }
         // Same cache as the breadcrumbs.
@@ -4069,7 +4283,7 @@ impl Code {
             });
         });
         if syms.is_empty() {
-            crate::kit::empty_state(ui, p, "brackets", crate::i18n::t("Không tìm thấy symbol"), crate::i18n::t("File này chưa có hàm, kiểu hay tiêu đề nào."), |_| {});
+            side_empty(ui, p, "brackets", crate::i18n::t("Không tìm thấy symbol"), crate::i18n::t("File này chưa có hàm, kiểu hay tiêu đề nào."), |_| {});
             return;
         }
         let cur = sym_trail(&syms, line).last().map(|s| s.line);
@@ -4141,10 +4355,7 @@ impl Code {
 
     fn explorer_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, actions: &mut Vec<Action>) {
         let Some(root) = self.root.clone() else {
-            ui.add_space(30.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(crate::i18n::t("Chưa mở thư mục")).color(p.fg2));
-                ui.add_space(8.0);
+            side_empty(ui, p, "folder", crate::i18n::t("Chưa mở thư mục"), "", |ui| {
                 if ui.add(crate::kit::primary(crate::i18n::t("Mở thư mục"), p)).clicked() {
                     self.pick(ctx, true);
                 }
@@ -4191,20 +4402,16 @@ impl Code {
             self.modal = Some(Modal::Create { dir, is_dir, name: String::new() });
         }
         // Flatten the visible tree.
-        let mut rows: Vec<(Entry, usize)> = vec![];
-        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+        let mut rows: Vec<(Arc<Entry>, usize)> = vec![];
         // Depth-first, keeping order: walk recursively.
-        fn walk(c: &mut Code, dir: &Path, depth: usize, rows: &mut Vec<(Entry, usize)>) {
-            for e in c.list(dir) {
-                let open = e.dir && c.expanded.contains(&e.path);
-                let path = e.path.clone();
-                rows.push((e, depth));
-                if open && rows.len() < 20000 {
-                    walk(c, &path, depth + 1, rows);
+        fn walk(c: &mut Code, dir: &Path, depth: usize, rows: &mut Vec<(Arc<Entry>, usize)>) {
+            for e in c.list(dir).iter() {
+                rows.push((e.clone(), depth));
+                if e.dir && rows.len() < 20000 && c.expanded.contains(&e.path) {
+                    walk(c, &e.path, depth + 1, rows);
                 }
             }
         }
-        stack.clear();
         walk(self, &root, 0, &mut rows);
         let dirty: Vec<PathBuf> = self.docs.iter().filter(|d| d.dirty).filter_map(|d| d.path.clone()).collect();
         let active_path = self.active_doc().and_then(|d| d.path.clone());
@@ -4255,8 +4462,31 @@ impl Code {
                 }
             }
         }
-        let mut clicked: Option<(Entry, bool)> = None;
-        let mut menu: Option<(Entry, &'static str)> = None;
+        let mut clicked: Option<(Arc<Entry>, bool)> = None;
+        let mut menu: Option<(Arc<Entry>, &'static str)> = None;
+        // The empty space under the rows: a click clears the selection (new files go to the root),
+        // a right click has the root's menu. Before the rows: egui gives a click to the widget
+        // added last, and this one, added after them, took every click in the tree.
+        let rest = ui.interact(ui.available_rect_before_wrap(), ui.make_persistent_id("tree-bg"), egui::Sense::click());
+        if rest.clicked() {
+            self.sel = None;
+            self.tree_keys = false;
+        }
+        rest.context_menu(|ui| {
+            for (label, what) in [(crate::i18n::t("File mới…"), "new-file"), (crate::i18n::t("Thư mục mới…"), "new-folder")] {
+                if ui.button(label).clicked() {
+                    menu = Some((Arc::new(Entry { name: file_name(&root), path: root.clone(), dir: true }), what));
+                    ui.close();
+                }
+            }
+        });
+        if rows.is_empty() {
+            side_empty(ui, p, "folder", crate::i18n::t("Thư mục trống"), "", |ui| {
+                if crate::kit::btn(ui, p, "new-file", crate::i18n::t("File mới…")).clicked() {
+                    self.modal = Some(Modal::Create { dir: root.clone(), is_dir: false, name: String::new() });
+                }
+            });
+        }
         // No gaps: they broke the indent guides into dashes.
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         let out = tree.show_rows(ui, row_h, rows.len(), |ui, range| {
@@ -4350,18 +4580,6 @@ impl Code {
         });
         ui.spacing_mut().item_spacing.y = gap;
         self.tree_view = (out.state.clamped_offset().y, out.inner_rect.height());
-        // Click on empty space: context menu for the root folder.
-        let rest = ui.interact(ui.max_rect(), ui.make_persistent_id("tree-bg"), egui::Sense::click());
-        rest.context_menu(|ui| {
-            if ui.button(crate::i18n::t("File mới…")).clicked() {
-                menu = Some((Entry { name: file_name(&root), path: root.clone(), dir: true }, "new-file"));
-                ui.close();
-            }
-            if ui.button(crate::i18n::t("Thư mục mới…")).clicked() {
-                menu = Some((Entry { name: file_name(&root), path: root.clone(), dir: true }, "new-folder"));
-                ui.close();
-            }
-        });
         if let Some((e, dbl)) = clicked {
             self.sel = Some(e.path.clone());
             self.tree_keys = !dbl;
@@ -4392,8 +4610,8 @@ impl Code {
                 "mermaid" => actions.push(Action::OpenInMermaid(e.path.clone())),
                 "copy" => ctx.copy_text(e.path.display().to_string()),
                 "copy-rel" => ctx.copy_text(self.rel(&e.path)),
-                "rename" => self.modal = Some(Modal::Rename { name: e.name.clone(), path: e.path }),
-                "delete" => self.modal = Some(Modal::Delete { path: e.path, dir: e.dir }),
+                "rename" => self.modal = Some(Modal::Rename { name: e.name.clone(), path: e.path.clone() }),
+                "delete" => self.modal = Some(Modal::Delete { path: e.path.clone(), dir: e.dir }),
                 _ => {}
             }
         }
@@ -4423,6 +4641,7 @@ impl Code {
         let mut go = false;
         let mut replace = false;
         let mut clear = false;
+        let mut refilter = false;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
             ui.set_max_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -4451,15 +4670,20 @@ impl Code {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let all = crate::i18n::t("Thay tất cả");
                 let all_w = ui.fonts_mut(|f| f.layout_no_wrap(all.to_string(), egui::FontId::proportional(13.0), p.fg).size().x) + 2.0 * ui.spacing().button_padding.x + 2.0;
-                let w = (ui.available_width() - all_w.ceil() - 4.0).max(60.0);
+                // At least as wide as the three toggles above, so the two boxes end on one line.
+                let all_w = all_w.ceil().max(3.0 * (OPT_W + 2.0) - 4.0);
+                let w = (ui.available_width() - all_w - 4.0).max(60.0);
                 let r = ui.add(egui::TextEdit::singleline(&mut self.srep).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Thay thế")).desired_width(w));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.ctrl) {
                     replace = true;
                 }
-                if ui.add_enabled(!self.s_results.is_empty(), egui::Button::new(all)).on_hover_text(crate::i18n::t("Thay tất cả kết quả và lưu xuống file (Ctrl+Enter)")).on_disabled_hover_text(crate::i18n::t("Không có kết quả để thay")).clicked() {
+                if ui.add_enabled(self.s_results.iter().any(|f| f.shown), egui::Button::new(all).min_size(egui::vec2(all_w, 0.0))).on_hover_text(crate::i18n::t("Thay tất cả kết quả và lưu xuống file (Ctrl+Enter)")).on_disabled_hover_text(crate::i18n::t("Không có kết quả để thay")).clicked() {
                     replace = true;
                 }
             });
+            if !self.s_results.is_empty() {
+                refilter = ui.add(egui::TextEdit::singleline(&mut self.s_filter).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Lọc file: *.rs, src/, !test")).desired_width(f32::INFINITY)).on_hover_text(crate::i18n::t("Chỉ hiện và thay trong các file khớp. Cách nhau bằng dấu phẩy; ! ở đầu để loại ra.")).changed();
+            }
             if !self.s_info.is_empty() && self.s_results.is_empty() {
                 // A message (a regex error can be long): on as many lines as it needs.
                 ui.add(egui::Label::new(RichText::new(&self.s_info).size(11.5).color(p.fg2)).wrap());
@@ -4484,37 +4708,58 @@ impl Code {
                 });
             }
         });
+        if refilter {
+            self.filter_results();
+        }
         if clear {
             // Also drops an answer still on its way.
             self.s_seq += 1;
+            self.s_filter.clear();
             self.s_results.clear();
             self.s_info.clear();
         }
         if go {
             self.run_search(ctx);
         }
-        if replace && !self.s_results.is_empty() {
-            self.modal = Some(self.replace_modal());
+        if replace && self.s_results.iter().any(|f| f.shown) {
+            if same_search(&self.s_for, &self.sq, self.s_case, self.s_word, self.s_re) {
+                self.modal = Some(self.replace_modal());
+            } else {
+                // The text was changed since: the list (and the preview made from it) is of the
+                // old one, while the files would get the new one. Search first, then ask.
+                self.run_search(ctx);
+                self.s_replace = true;
+            }
         }
         if self.s_results.is_empty() && self.s_info.is_empty() {
-            crate::kit::empty_state(ui, p, "search", crate::i18n::t("Tìm trong thư mục"), crate::i18n::t("Gõ từ cần tìm rồi nhấn Enter. Aa: phân biệt hoa/thường, ab: nguyên từ, .*: regex."), |_| {});
+            side_empty(ui, p, "search", crate::i18n::t("Tìm trong thư mục"), crate::i18n::t("Gõ từ cần tìm rồi nhấn Enter. Aa: phân biệt hoa/thường, ab: nguyên từ, .*: regex."), |_| {});
             return;
         }
         let mut open: Option<(PathBuf, usize, usize, usize)> = None;
         let root = self.root.clone();
         egui::ScrollArea::vertical().id_salt("code-search").auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for f in self.s_results.iter_mut() {
+            for f in self.s_results.iter_mut().filter(|f| f.shown) {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
+                // Thousands of files: the closed ones, and those out of view with all their
+                // matches, only take their height.
+                if !ui.is_rect_visible(rect) {
+                    let h = if f.open { f.hits.len() as f32 * ROW_H } else { 0.0 };
+                    let below = egui::Rect::from_min_size(rect.left_bottom(), egui::vec2(rect.width(), h));
+                    if !ui.is_rect_visible(below) {
+                        ui.allocate_space(egui::vec2(rect.width(), h));
+                        continue;
+                    }
+                }
                 let name = file_name(&f.path);
                 let dir = root.as_ref().and_then(|r| f.path.parent()?.strip_prefix(r).ok().map(|x| x.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
-                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), egui::Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(rect, 0.0, p.bg3.gamma_multiply(0.7));
                 }
                 let cy = rect.center().y;
                 crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 13.0, cy), egui::vec2(12.0, 12.0)), if f.open { "chevron-down" } else { "chevron-right" }, 12.0, p.fg3);
                 file_icon(ui, egui::pos2(rect.left() + 30.0, cy), &name, None);
-                let badge = f.hits.len().to_string();
+                let badge = f.count().to_string();
                 let bw = ui.painter().text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, badge, egui::FontId::proportional(11.0), p.fg2).width();
                 let (nx, room) = (rect.left() + 44.0, rect.right() - 12.0 - bw - 10.0 - (rect.left() + 44.0));
                 let (shown_name, shown_dir) = name_and_dir(ui, &name, &dir, room, 13.0, 11.5);
@@ -4553,15 +4798,24 @@ impl Code {
                     }
                     let chars: Vec<char> = h.text.chars().collect();
                     let s = h.col.saturating_sub(1).min(chars.len());
-                    let e = (s + h.len).min(chars.len());
-                    let pre: String = chars[s.saturating_sub(30)..s].iter().collect::<String>().trim_start().to_string();
-                    let hit: String = chars[s..e].iter().collect();
-                    let post: String = chars[e..(e + 120).min(chars.len())].iter().collect();
+                    let mut pre: String = chars[s.saturating_sub(30)..s].iter().collect::<String>().trim_start().to_string();
+                    if chars.iter().take(s.saturating_sub(30)).any(|c| !c.is_whitespace()) {
+                        pre.insert(0, '…');
+                    }
                     let font = egui::FontId::proportional(12.5);
                     let mut job = egui::text::LayoutJob::default();
                     job.append(&pre, 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg2, ..Default::default() });
-                    job.append(&hit, 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg, background: Color32::from_rgba_unmultiplied(0xea, 0x5c, 0x00, if p.dark { 90 } else { 70 }), ..Default::default() });
-                    job.append(&post, 0.0, egui::TextFormat { font_id: font, color: p.fg2, ..Default::default() });
+                    let end = (s + 200).min(chars.len());
+                    let mut at = s;
+                    for &(a, b) in h.marks.iter().filter(|m| m.0 >= s && m.0 < end) {
+                        let (a, b) = (a.max(at), b.min(end));
+                        job.append(&chars[at..a].iter().collect::<String>(), 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg2, ..Default::default() });
+                        job.append(&chars[a..b.max(a)].iter().collect::<String>(), 0.0, egui::TextFormat { font_id: font.clone(), color: p.fg, background: Color32::from_rgba_unmultiplied(0xea, 0x5c, 0x00, if p.dark { 90 } else { 70 }), ..Default::default() });
+                        at = b.max(a);
+                    }
+                    job.append(&chars[at..end].iter().collect::<String>(), 0.0, egui::TextFormat { font_id: font, color: p.fg2, ..Default::default() });
+                    // One row, with an ellipsis at the panel's edge.
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 34.0 - 8.0);
                     let g = ui.painter().layout_job(job);
                     let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                     clip.galley(egui::pos2(rect.left() + 34.0, rect.center().y - g.size().y / 2.0), g, p.fg);
@@ -4614,10 +4868,8 @@ impl Code {
             });
         });
         if self.scm_state == "not-repo" {
-            ui.add_space(20.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(crate::i18n::t("Thư mục không phải git repository.")).color(p.fg2));
-                if ui.button(crate::i18n::t("Khởi tạo repository")).clicked() {
+            side_empty(ui, p, "git", crate::i18n::t("Thư mục không phải git repository."), "", |ui| {
+                if ui.add(crate::kit::primary(crate::i18n::t("Khởi tạo repository"), p)).clicked() {
                     if let Some(r) = &self.root {
                         let p = backend::post(ctx, "/git/exec", json!({ "repo": r, "args": ["init"] }));
                         self.jobs.push((Job::Init, p));
@@ -4636,7 +4888,7 @@ impl Code {
             let label = if self.committing { crate::i18n::t("Đang commit…") } else { crate::i18n::t("✓ Commit tất cả") };
             let tip = crate::i18n::t("Lưu các tab đang sửa, git add -A rồi commit (Ctrl+Enter trong ô message)");
             let can = !self.scm_items.is_empty() && !self.committing;
-            if ui.add_enabled(can, |ui: &mut egui::Ui| crate::kit::primary_btn(ui, p, "", label)).on_hover_text(tip).clicked() {
+            if ui.add_enabled(can, |ui: &mut egui::Ui| crate::kit::primary_btn(ui, p, "", label)).on_hover_text(tip).on_disabled_hover_text(if self.committing { label } else { crate::i18n::t("Không có thay đổi để commit") }).clicked() {
                 commit = true;
             }
         });
@@ -4645,7 +4897,7 @@ impl Code {
         }
         if !self.scm_state.is_empty() {
             ui.add_space(6.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new(&self.scm_state).color(p.fg3)));
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| ui.vertical_centered(|ui| ui.label(RichText::new(&self.scm_state).color(p.fg2))));
         }
         let mut open_diff = None;
         let mut open_file = None;
@@ -5399,11 +5651,40 @@ impl Code {
         // Two columns of numbers; none for a message.
         let num_w = if digits == 0 { 0.0 } else { digits.to_string().len().max(3) as f32 * cw + 12.0 };
         let wide = 2.0 * num_w + 32.0 + cw * lines.iter().map(|(_, l)| l.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>()).max().unwrap_or(0) as f32;
+        // Double click or the button: the file, at that line. A deleted file has none.
+        let mut open: Option<usize> = None;
+        let gone = lines.iter().any(|(k, l)| *k == b'@' && l.contains(" +0,0 "));
+        if digits > 0 {
+            let count = |sign: u8| lines.iter().zip(&nums).filter(|((k, _), n)| *k == sign && **n != (0, 0)).count();
+            let (adds, dels) = (count(b'+'), count(b'-'));
+            let x = ui.available_rect_before_wrap().x_range();
+            ui.horizontal(|ui| {
+                ui.set_height(30.0);
+                ui.add_space(14.0);
+                ui.label(RichText::new(format!("HEAD → {}", crate::i18n::t("Working tree"))).size(12.0).family(crate::theme::semibold()).color(p.fg2));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if !gone && crate::kit::icon_btn(ui, p, "file", crate::i18n::t("Mở file")).clicked() {
+                        open = Some(nums.iter().map(|n| n.1).find(|n| *n > 0).unwrap_or(1));
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("−{dels}")).size(12.0).color(crate::kit::bad_text(p)));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("+{adds}")).size(12.0).color(crate::kit::ok_text(p)));
+                });
+            });
+            ui.painter().hline(x, ui.cursor().top(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+        }
         // Rows without gaps: the colours of a change are one block.
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::both().id_salt(("code-diff", self.docs[idx].id, g)).auto_shrink(false).show_rows(ui, row_h, lines.len(), |ui, range| {
             for (i, (k, l)) in lines.iter().enumerate().take(range.end).skip(range.start) {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(wide), row_h), egui::Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(wide), row_h), egui::Sense::click());
+                if resp.double_clicked() && !gone {
+                    // A removed line has none of its own in the file: the next one that has.
+                    open = nums[i..].iter().map(|n| n.1).find(|n| *n > 0);
+                }
                 let (bg, fg) = match k {
                     b'+' => (add_bg, p.fg),
                     b'-' => (del_bg, p.fg),
@@ -5420,6 +5701,11 @@ impl Code {
                 ui.painter().text(egui::pos2(rect.left() + 2.0 * num_w + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, l.replace('\t', "    "), font.clone(), fg);
             }
         });
+        if let (Some(line), Some(path)) = (open, self.docs[idx].path.clone()) {
+            self.focus_group(g);
+            let ctx = ui.ctx().clone();
+            self.open_file(&ctx, &path, false, Some((line, 1, 0)));
+        }
     }
 
     /// Side by side: HEAD on the left, the open tab (live, unsaved edits included) on the right.
@@ -5490,6 +5776,15 @@ impl Code {
             return;
         }
         let mut step: i32 = 0;
+        if self.active == Some(id) && self.fg == g && self.modal.is_none() && self.quick.is_none() {
+            ctx.input_mut(|i| {
+                if take_key(i, Modifiers::SHIFT, Key::F7) {
+                    step = -1;
+                } else if take_key(i, Modifiers::NONE, Key::F7) {
+                    step = 1;
+                }
+            });
+        }
         let mut open_line: Option<usize> = None;
         let jump = c.jump;
         // Header: the two sides, the counts, previous / next change.
@@ -5514,10 +5809,10 @@ impl Code {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if crate::kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Thay đổi tiếp theo")).clicked() {
+                if crate::kit::icon_btn(ui, p, "arrow-down", crate::i18n::t("Thay đổi kế tiếp (F7)")).clicked() {
                     step = 1;
                 }
-                if crate::kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Thay đổi trước")).clicked() {
+                if crate::kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Thay đổi trước (Shift+F7)")).clicked() {
                     step = -1;
                 }
                 ui.add_space(6.0);
@@ -5536,8 +5831,12 @@ impl Code {
         } else {
             (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9), Color32::from_rgb(0x1a, 0x7f, 0x37), Color32::from_rgb(0xcf, 0x22, 0x2e))
         };
+        let (add_mark, del_mark) = if p.dark { (Color32::from_rgba_unmultiplied(46, 160, 67, 90), Color32::from_rgba_unmultiplied(248, 81, 73, 90)) } else { (Color32::from_rgb(0xab, 0xf2, 0xbc), Color32::from_rgb(0xff, 0xc4, 0xc0)) };
+        let tabs = |s: &str| s.replace('\t', "    ");
         let digits = a.len().max(b.len()).to_string().len().max(3) as f32;
         let num_w = 14.0 + digits * font.size * 0.56;
+        // The other side of a changed line, for the one-column view.
+        let changed: Vec<DRow> = if inline { c.rows.iter().filter(|r| r.kind(&a, &b) == b'~').copied().collect() } else { vec![] };
         let (lines, starts) = if inline { inline_rows(&c.rows, &a, &b) } else { (vec![], vec![]) };
         let (total, starts) = if inline { (lines.len(), &starts) } else { (c.rows.len(), &c.starts) };
         // Long lines: both sides scroll sideways together (Shift + wheel, or a touchpad).
@@ -5576,7 +5875,13 @@ impl Code {
                     painter.text(egui::pos2(rect.left() + 2.0 * num_w + 4.0, cy), egui::Align2::LEFT_CENTER, sign, font.clone(), strong);
                     let text = new.map(|n| b[n]).or(old.map(|n| a[n])).unwrap_or("");
                     let clip = egui::Rect::from_min_max(egui::pos2(rect.left() + text_x - 1.0, rect.top()), rect.max).intersect(ui.clip_rect());
-                    painter.with_clip_rect(clip).text(egui::pos2(rect.left() + text_x - x_off, cy), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), if k == b' ' { p.fg2 } else { p.fg });
+                    let twin = match k {
+                        b'-' => changed.binary_search_by_key(&old, |r| r.old).ok(),
+                        b'+' => changed.binary_search_by_key(&new, |r| r.new).ok(),
+                        _ => None,
+                    };
+                    let part = twin.and_then(|i| changed[i].old.zip(changed[i].new)).and_then(|(o, n)| changed_part(&tabs(a[o]), &tabs(b[n]))).map(|(o, n)| if k == b'-' { (o, del_mark) } else { (n, add_mark) });
+                    diff_line(&painter.with_clip_rect(clip), rect.left() + text_x - x_off, cy, tabs(text), &font, if k == b' ' { p.fg2 } else { p.fg }, part);
                     if resp.double_clicked() {
                         // A removed line has no line of its own in the file: the next one that has.
                         open_line = new.or_else(|| lines[i..].iter().find_map(|l| l.2)).map(|n| n + 1);
@@ -5587,11 +5892,12 @@ impl Code {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
                 let k = r.kind(&a, &b);
                 let mid = full.left() + half;
+                let part = r.old.zip(r.new).filter(|_| k == b'~').and_then(|(o, n)| changed_part(&tabs(a[o]), &tabs(b[n])));
                 let sides = [
-                    (egui::Rect::from_min_max(rect.min, egui::pos2(mid, rect.bottom())), r.old.map(|i| (i, a[i])), matches!(k, b'-' | b'~'), del_bg, del_strong, "−"),
-                    (egui::Rect::from_min_max(egui::pos2(mid + 1.0, rect.top()), rect.max), r.new.map(|i| (i, b[i])), matches!(k, b'+' | b'~'), add_bg, add_strong, "+"),
+                    (egui::Rect::from_min_max(rect.min, egui::pos2(mid, rect.bottom())), r.old.map(|i| (i, a[i])), matches!(k, b'-' | b'~'), del_bg, del_strong, "−", part.map(|x| (x.0, del_mark))),
+                    (egui::Rect::from_min_max(egui::pos2(mid + 1.0, rect.top()), rect.max), r.new.map(|i| (i, b[i])), matches!(k, b'+' | b'~'), add_bg, add_strong, "+", part.map(|x| (x.1, add_mark))),
                 ];
-                for (sr, line, marked, bg, strong, sign) in sides {
+                for (sr, line, marked, bg, strong, sign, part) in sides {
                     let painter = ui.painter().with_clip_rect(sr.intersect(ui.clip_rect()));
                     match line {
                         None => {
@@ -5605,7 +5911,7 @@ impl Code {
                             }
                             painter.text(egui::pos2(sr.left() + num_w - 6.0, sr.center().y), egui::Align2::RIGHT_CENTER, (i + 1).to_string(), num_font.clone(), if marked { strong.gamma_multiply(0.9) } else { p.fg3 });
                             let clip = egui::Rect::from_min_max(egui::pos2(sr.left() + text_x - 1.0, sr.top()), sr.max).intersect(ui.clip_rect());
-                            painter.with_clip_rect(clip).text(egui::pos2(sr.left() + text_x - x_off, sr.center().y), egui::Align2::LEFT_CENTER, text.replace('\t', "    "), font.clone(), if marked { p.fg } else { p.fg2 });
+                            diff_line(&painter.with_clip_rect(clip), sr.left() + text_x - x_off, sr.center().y, tabs(text), &font, if marked { p.fg } else { p.fg2 }, part);
                         }
                     }
                 }
@@ -6432,9 +6738,9 @@ impl Code {
 
     fn quick_ui(&mut self, ctx: &egui::Context, p: &Palette, actions: &mut Vec<Action>) {
         // Also after a refresh dropped the list while this is open (it stayed on "indexing" then).
-        if self.files.is_none() && self.quick.as_ref().is_some_and(|q| matches!(q.mode, QMode::Files)) && !self.jobs.iter().any(|(j, _)| matches!(j, Job::Files)) {
+        if self.files.is_none() && self.quick.as_ref().is_some_and(|q| matches!(q.mode, QMode::Files)) && !self.jobs.iter().any(|(j, _)| matches!(j, Job::Files { .. })) {
             if let Some(root) = &self.root {
-                self.jobs.push((Job::Files, backend::get(ctx, &format!("/fs/files?root={}", enc(&root.to_string_lossy())))));
+                self.jobs.push((Job::Files { root: root.clone() }, backend::get(ctx, &format!("/fs/files?root={}", enc(&root.to_string_lossy())))));
             }
         }
         let Some(q) = self.quick.as_mut() else { return };
@@ -6498,17 +6804,21 @@ impl Code {
                         let open: Vec<String> = self.docs.iter().filter_map(|d| d.path.as_ref()).filter_map(|p| p.strip_prefix(self.root.as_ref()?).ok()).map(|r| r.to_string_lossy().replace('\\', "/")).collect();
                         files.iter().filter(|f| open.contains(f)).chain(files.iter().filter(|f| !open.contains(f)).take(60)).map(|f| (0, f)).collect()
                     } else {
-                        let mut v: Vec<(i32, &String)> = files.iter().filter_map(|f| fuzzy(&text, f).map(|s| (s, f))).collect();
-                        v.sort_by(|a, b| b.0.cmp(&a.0));
-                        v.truncate(80);
-                        v
+                        // Kept while the text stays: matching 30 000 names on every frame (the
+                        // caret blinks) is slow.
+                        if self.quick_found.as_ref().is_none_or(|q| q.0 != text) {
+                            let mut v: Vec<(i32, usize)> = files.iter().enumerate().filter_map(|(i, f)| fuzzy(&text, f).map(|s| (s, i))).collect();
+                            v.sort_by(|a, b| b.0.cmp(&a.0));
+                            v.truncate(80);
+                            self.quick_found = Some((text.clone(), v.into_iter().map(|x| x.1).collect()));
+                        }
+                        self.quick_found.iter().flat_map(|q| &q.1).filter_map(|i| Some((0, files.get(*i)?))).collect()
                     };
                     scored.dedup_by(|a, b| a.1 == b.1);
                     for (_, f) in scored {
-                        let name = f.rsplit('/').next().unwrap_or(f).to_string();
-                        // A file at the root: its path is its name, not worth showing twice.
-                        let path = if name == *f { String::new() } else { f.clone() };
-                        items.push((name, path, String::new(), It::File(f.clone())));
+                        // The folder only: the name is not worth showing twice (the whole path on hover).
+                        let (dir, name) = f.rsplit_once('/').unwrap_or(("", f));
+                        items.push((name.to_string(), dir.to_string(), String::new(), It::File(f.clone())));
                     }
                 }
             },
@@ -6700,6 +7010,20 @@ impl Code {
             return;
         }
         let mut result: Option<bool> = None;
+        // The first frame of this dialog: its text box takes the keyboard once (asking for it on
+        // every frame kept Tab from ever reaching the buttons).
+        let seen = egui::Id::NULL.with("code-modal-pass");
+        let pass = ctx.cumulative_pass_nr();
+        let fresh = ctx.data(|d| d.get_temp::<u64>(seen)).is_none_or(|n| n + 1 < pass);
+        ctx.data_mut(|d| d.insert_temp(seen, pass));
+        if fresh {
+            // Not the editor below: it would get the Enter meant for the dialog.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         // The second button: "Don't save" (closing), "Use the file on disk" (a conflict).
         let mut dont_save = false;
         let resp = egui::Modal::new(egui::Id::NULL.with("code-modal")).frame(egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(10).inner_margin(18)).show(ctx, |ui| {
@@ -6713,13 +7037,17 @@ impl Code {
                     ui.label(RichText::new(dir.display().to_string()).size(11.5).color(p.fg3));
                     ui.add_space(8.0);
                     let r = ui.add(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("Tên (có thể gồm thư mục con, vd: src/app.js)")).desired_width(f32::INFINITY));
-                    r.request_focus();
+                    // Asked before the focus is given back (a name with a problem stays being typed).
+                    let entered = enter && r.lost_focus();
+                    if fresh || entered {
+                        r.request_focus();
+                    }
                     // Nothing typed yet is not an error to show.
                     let problem = if name.trim().is_empty() { None } else { create_problem(dir, name) };
                     if let Some(why) = problem {
                         ui.label(RichText::new(why).size(12.0).color(crate::kit::bad_text(p)));
                     }
-                    if enter && create_problem(dir, name).is_none() {
+                    if entered && create_problem(dir, name).is_none() {
                         result = Some(true);
                     }
                 }
@@ -6728,13 +7056,21 @@ impl Code {
                     ui.label(RichText::new(path.display().to_string()).size(11.5).color(p.fg3));
                     ui.add_space(8.0);
                     let r = ui.add(egui::TextEdit::singleline(name).align(egui::Align2::LEFT_CENTER).desired_width(f32::INFINITY));
-                    r.request_focus();
+                    // Asked before the focus is given back (a name with a problem stays being typed).
+                    let entered = enter && r.lost_focus();
+                    if fresh || entered {
+                        r.request_focus();
+                    }
+                    if fresh {
+                        // Selected without the extension: typing gives the new name.
+                        set_sel(ctx, r.id, 0, stem_len(name, path.is_dir()));
+                    }
                     // Unchanged is not a problem to show; it just does nothing.
                     let problem = if name.trim() == file_name(path) { None } else { rename_problem(path, name) };
                     if let Some(why) = problem {
                         ui.label(RichText::new(why).size(12.0).color(crate::kit::bad_text(p)));
                     }
-                    if enter && problem.is_none() && !name.trim().is_empty() {
+                    if entered && problem.is_none() && !name.trim().is_empty() {
                         result = Some(true);
                     }
                 }
@@ -6788,13 +7124,13 @@ impl Code {
                         }
                         Ok(plan) => {
                             let (n, files) = plan.iter().zip(on.iter()).filter(|(f, on)| **on && !f.dirty).fold((0, 0), |(n, k), (f, _)| (n + f.count, k + 1));
-                            ui.label(crate::i18n::tf(format!("Thay {n} chỗ \"{}\" bằng \"{}\" trong {files} file?", self.sq, self.srep)));
+                            ui.label(crate::i18n::tf(format!("Thay {n} chỗ \"{}\" bằng \"{}\" trong {files} file?", self.s_for.0, self.srep)));
                             ui.label(RichText::new(crate::i18n::t("Bỏ chọn file không muốn đổi. File đang mở chưa lưu sẽ được bỏ qua.")).size(12.0).color(p.fg2));
                             ui.add_space(8.0);
                             let mono = egui::FontId::monospace(12.0);
                             let (add_bg, del_bg) = if p.dark { (Color32::from_rgba_unmultiplied(46, 160, 67, 40), Color32::from_rgba_unmultiplied(248, 81, 73, 40)) } else { (Color32::from_rgb(0xe6, 0xff, 0xec), Color32::from_rgb(0xff, 0xeb, 0xe9)) };
                             egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(8).inner_margin(6).show(ui, |ui| {
-                                egui::ScrollArea::vertical().id_salt("code-replace-plan").max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
+                                egui::ScrollArea::vertical().id_salt("code-replace-plan").max_height((ctx.content_rect().height() - 260.0).clamp(120.0, 420.0)).auto_shrink([false, true]).show(ui, |ui| {
                                     for (f, on) in plan.iter().zip(on.iter_mut()) {
                                         let name = file_name(&f.path);
                                         let dir = self.root.as_ref().and_then(|r| f.path.parent()?.strip_prefix(r).ok().map(|x| x.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
@@ -6881,6 +7217,10 @@ impl Code {
         if resp.should_close() && result.is_none() {
             result = Some(false);
         }
+        // Enter is the main button where nothing is lost for good, unless Tab went to another one.
+        if result.is_none() && !fresh && matches!(modal, Modal::Delete { .. } | Modal::CloseDirty { .. }) && ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(Key::Enter)) {
+            result = Some(true);
+        }
         let Some(ok) = result else { return };
         let Some(modal) = self.modal.take() else { return };
         if !ok {
@@ -6888,6 +7228,9 @@ impl Code {
                 if let Some(d) = self.doc_mut(id) {
                     d.close_after_save = false;
                 }
+            }
+            if let (Modal::CloseDirty { .. } | Modal::Conflict { .. } | Modal::Revert { .. }, Some(a)) = (&modal, self.active) {
+                self.focus_editor(ctx, a);
             }
             return;
         }
@@ -6905,10 +7248,9 @@ impl Code {
                 };
                 match res {
                     Ok(()) => {
-                        self.expanded.insert(dir);
                         self.refresh_tree();
-                        self.sel = Some(path.clone());
-                        self.tree_show = true;
+                        // Also the sub-folders typed in the name ("src/app.js").
+                        self.select_in_tree(&path);
                         self.refresh_scm(ctx);
                         if !is_dir {
                             self.open_file(ctx, &path, false, None);
@@ -8514,7 +8856,8 @@ fn symbols(text: &str, lang: Lang) -> Vec<Sym> {
                 (Lang::Go, SymKind::Method) => format!("{}.{}", &c[1], &c[2]),
                 _ => c.get(*g).map(|m| m.as_str().trim().to_string()).unwrap_or_default(),
             };
-            if name.is_empty() || SYM_SKIP.contains(&name.as_str()) {
+            // Only the rules for methods can mistake a keyword for a name: `fn new` and `def do` are names.
+            if name.is_empty() || (kind == SymKind::Method && SYM_SKIP.contains(&name.as_str())) {
                 continue;
             }
             // C#/Java: a call or an assignment is not a declaration.
@@ -8755,7 +9098,8 @@ struct PlanFile {
 fn search_regex(q: &str, regex: bool, case: bool, word: bool) -> Result<regex::Regex, String> {
     let mut pat = if regex { q.to_string() } else { regex::escape(q) };
     if word {
-        pat = format!(r"\b{pat}\b");
+        // Grouped, like the backend: "a|b" is two whole words.
+        pat = format!(r"\b(?:{pat})\b");
     }
     regex::RegexBuilder::new(&pat).case_insensitive(!case).build().map_err(|e| e.to_string())
 }
@@ -9117,6 +9461,87 @@ mod trim_save_tests {
         assert_eq!(neighbor(&[1, 2, 3], 3), Some(2));
         assert_eq!(neighbor(&[1], 1), None);
         assert_eq!(neighbor(&[4, 5], 9), Some(4));
+    }
+}
+
+#[cfg(test)]
+mod pass14_side_tests {
+    use super::*;
+
+    #[test]
+    fn names_sort_by_the_value_of_their_digits() {
+        let mut v = ["page10.md", "Page2.md", "a.rs", "B.rs", "page02.md", "page.md", "ảnh1.png", "v1.10", "v1.9"];
+        v.sort_by_cached_key(|n| name_key(n));
+        assert_eq!(v, ["a.rs", "B.rs", "page.md", "Page2.md", "page02.md", "page10.md", "v1.9", "v1.10", "ảnh1.png"]);
+    }
+
+    #[test]
+    fn file_filter_parts() {
+        let f = |q: &str| file_filter(q, "src\\Net\\mod.rs");
+        for yes in ["", " , ", "*.rs", "*.ts, *.rs", "net/", "src\\net", "src/*", "MOD", "m?d.rs", "!test", "!", "*.rs, !*.ts"] {
+            assert!(f(yes), "{yes}");
+        }
+        for no in ["*.ts", "!*.rs", "*.rs, !net", "src/*.ts", "m?.rs", "mod.rsx"] {
+            assert!(!f(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn status_with_renames_in_either_column() {
+        let top = Path::new("repo");
+        let list = |out: &str| parse_status(out, top).into_iter().map(|i| (i.x, i.y, i.rel)).collect::<Vec<_>>();
+        // A rename in the work tree: the old path has a character over its third byte.
+        assert_eq!(list(" R b.txt\0aế.txt\0?? new.rs\0"), [(' ', 'R', "b.txt".to_string()), ('?', '?', "new.rs".to_string())]);
+        assert_eq!(list("R  dir/b.txt\0a.txt\0 M ghi chú.md\0"), [('R', ' ', "dir/b.txt".to_string()), (' ', 'M', "ghi chú.md".to_string())]);
+        assert_eq!(list(" C b\0a\0D  c\0"), [(' ', 'C', "b".to_string()), ('D', ' ', "c".to_string())]);
+        // Nothing readable: no entry, no panic.
+        assert_eq!(list("aế.txt\0ế\0 M \0R\0"), []);
+        assert_eq!(list(""), []);
+        assert!(discard_kind(' ', 'R').is_none() && discard_kind('A', 'R').is_none());
+    }
+
+    #[test]
+    fn replace_only_with_the_results_of_the_search_typed() {
+        let shown = ("foo".to_string(), false, true, false);
+        assert!(same_search(&shown, "foo", false, true, false));
+        for (q, c, w, r) in [("fo", false, true, false), ("Foo", false, true, false), ("foo", true, true, false), ("foo", false, false, false), ("foo", false, true, true)] {
+            assert!(!same_search(&shown, q, c, w, r), "{q} {c} {w} {r}");
+        }
+    }
+
+    #[test]
+    fn every_match_of_a_line_is_marked() {
+        let re = search_regex("giỏ", false, false, false).unwrap();
+        assert_eq!(line_marks(Some(&re), "để giỏ = Giỏ::new()", 4, 3), [(3, 6), (9, 12)]);
+        // Nothing found in the part sent, or no pattern: what the search said.
+        assert_eq!(line_marks(Some(&re), "abc", 401, 3), [(400, 403)]);
+        assert_eq!(line_marks(None, "abc", 1, 2), [(0, 2)]);
+        let words = search_regex("a|b", true, true, true).unwrap();
+        assert_eq!(line_marks(Some(&words), "ab a cb b", 4, 1), [(3, 4), (8, 9)]);
+    }
+
+    #[test]
+    fn changed_part_of_a_line() {
+        assert_eq!(changed_part("  sum(a)", "  sum(a, b)"), Some(((7, 7), (7, 10))));
+        assert_eq!(changed_part("đổi x thành y", "đổi xx thành y"), Some(((5, 5), (5, 6))));
+        // Only the indentation is shared.
+        assert_eq!(changed_part("    foo", "    bar"), None);
+        assert_eq!(changed_part("", "a"), None);
+    }
+
+    #[test]
+    fn outline_has_functions_named_like_keywords() {
+        let names = |t: &str, l: Lang| symbols(t, l).into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names("impl A {\n    pub fn new() -> Self {\n", Lang::Rust), ["A", "new"]);
+        assert_eq!(names("class A {\n    if (x) {\n    go() {\n", Lang::JavaScript), ["A", "go"]);
+    }
+
+    #[test]
+    fn rename_selects_the_name_without_its_extension() {
+        assert_eq!(stem_len("báo cáo.tar.gz", false), 11);
+        assert_eq!(stem_len(".env", false), 4);
+        assert_eq!(stem_len("Makefile", false), 8);
+        assert_eq!(stem_len("v1.2", true), 4);
     }
 }
 
