@@ -495,6 +495,38 @@ pub struct Spec {
     pub col: Option<usize>,
     /// Column and descending.
     pub sort: Option<(usize, bool)>,
+    /// Further sort keys, for the rows equal in those before. Empty without `sort`.
+    pub then: Vec<(usize, bool)>,
+}
+
+impl Spec {
+    /// Every sort key, the most important first.
+    fn keys(&self) -> Vec<(usize, bool)> {
+        self.sort.iter().chain(&self.then).copied().collect()
+    }
+
+    fn set_keys(&mut self, keys: Vec<(usize, bool)>) {
+        let mut it = keys.into_iter();
+        self.sort = it.next();
+        self.then = it.collect();
+    }
+}
+
+/// The sort keys after a click on the header of column `c`: ascending, descending, off. `add`
+/// (Shift) does so for that column beside the other keys; without it they are dropped.
+fn click_sort(mut keys: Vec<(usize, bool)>, c: usize, add: bool) -> Vec<(usize, bool)> {
+    if !add && keys.len() > 1 {
+        return vec![(c, false)];
+    }
+    match keys.iter().position(|k| k.0 == c) {
+        Some(i) if keys[i].1 => {
+            keys.remove(i);
+        }
+        Some(i) => keys[i].1 = true,
+        None if add => keys.push((c, false)),
+        None => keys = vec![(c, false)],
+    }
+    keys
 }
 
 /// Whether `hay` contains `needle_lower` (already lower-case), ignoring case.
@@ -802,7 +834,8 @@ pub fn compute_view(t: &Table, spec: &Spec) -> Vec<u32> {
             }
         })
         .collect();
-    if let Some((c, desc)) = spec.sort {
+    // The sort is stable: from the last key to the first, each keeps the order of those after it.
+    for (c, desc) in spec.keys().into_iter().rev() {
         if c < t.cols() {
             sort_view(t, &mut v, c, desc);
         }
@@ -2097,6 +2130,8 @@ enum Act {
     EditCell,
     EditHeader(usize),
     Sort(usize, Option<bool>),
+    /// Sort by this column too, after the ones already chosen.
+    SortAdd(usize),
     Fit(usize),
     CopyCell(usize, usize),
     CopyRow(usize),
@@ -2606,7 +2641,9 @@ impl State {
             }
             Pending::DelCol(c, _) => self.delete_col_now(ctx, c),
             Pending::Overwrite => {
-                self.stamp = None;
+                // Agreed to lose the version there now, not a later one: when this write fails (the
+                // file is held open), changes made after it are asked about again.
+                self.stamp = self.path.as_deref().and_then(stamp);
                 // Unreadable bytes are asked about first: that answer is known by now.
                 self.save_now(ctx, false, true);
             }
@@ -2779,7 +2816,7 @@ impl State {
             self.ask(ctx, Pending::Lossy);
             return;
         }
-        if !save_as && self.path.as_ref() == Some(&path) && self.stamp.is_some() {
+        if !save_as && self.path.as_ref() == Some(&path) {
             // Gone is fine (it is written again); changed by someone else is asked about first.
             if stamp(&path).is_some_and(|now| Some(now) != self.stamp) {
                 self.ask(ctx, Pending::Overwrite);
@@ -3023,12 +3060,11 @@ impl State {
             }
         };
         for spec in std::iter::once(&mut self.spec).chain(self.applied.as_mut()) {
-            if let Some((c, _)) = &mut spec.sort {
-                if !fix(c) {
-                    spec.sort = None;
-                    lost = true;
-                }
-            }
+            let mut keys = spec.keys();
+            let n = keys.len();
+            keys.retain_mut(|k| fix(&mut k.0));
+            lost |= keys.len() < n;
+            spec.set_keys(keys);
             if let Some(c) = &mut spec.col {
                 if !fix(c) {
                     lost = true;
@@ -3121,7 +3157,8 @@ impl State {
             self.stats.insert(to, s);
         }
         for spec in std::iter::once(&mut self.spec).chain(self.applied.as_mut()) {
-            spec.sort = spec.sort.map(|(c, d)| (moved_col(c, from, to), d));
+            let keys = spec.keys().into_iter().map(|(c, d)| (moved_col(c, from, to), d)).collect();
+            spec.set_keys(keys);
             spec.col = spec.col.map(|c| moved_col(c, from, to));
         }
         self.sel = self.sel.map(|(r, c)| (r, moved_col(c, from, to)));
@@ -3743,13 +3780,10 @@ impl State {
         }
     }
 
-    fn cycle_sort(&mut self, c: usize) {
+    fn cycle_sort(&mut self, c: usize, add: bool) {
         self.commit_edit();
-        self.spec.sort = match self.spec.sort {
-            Some((x, false)) if x == c => Some((c, true)),
-            Some((x, true)) if x == c => None,
-            _ => Some((c, false)),
-        };
+        let keys = click_sort(self.spec.keys(), c, add);
+        self.spec.set_keys(keys);
         self.spec_at = -1.0;
     }
 
@@ -3812,9 +3846,10 @@ impl State {
                 Act::EditHeader(c) => self.begin_header_edit(c),
                 Act::Sort(c, dir) => {
                     self.commit_edit();
-                    self.spec.sort = dir.map(|d| (c, d));
+                    self.spec.set_keys(dir.map(|d| (c, d)).into_iter().collect());
                     self.spec_at = -1.0;
                 }
+                Act::SortAdd(c) => self.cycle_sort(c, true),
                 Act::Fit(c) => self.fit_col(ui, c),
                 Act::CopyCell(r, c) => {
                     let s = self.table.cell(r, c).to_string();
@@ -4147,7 +4182,7 @@ impl State {
     // ----- drawing -----
 
     /// Screenshot runs only: `DEVSUITE_TABLE_SHOT` fills the page with made-up rows and opens one
-    /// state: grid, block, filter, nomatch, replace, edit, source, stats, csv, json, md, sql, html,
+    /// state: grid, block, filter, sort2, nomatch, replace, edit, source, stats, csv, json, md, sql, html,
     /// goto, overwrite, delcol, or big (200k rows, the last ones in view).
     fn shot_setup(&mut self) {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -4181,7 +4216,10 @@ impl State {
                     self.push(Op::Cell { r: 0, c: 1, old });
                 }
                 "filter" => {
-                    self.spec = Spec { query: ">50".into(), col: Some(4), sort: Some((4, true)) };
+                    self.spec = Spec { query: ">50".into(), col: Some(4), sort: Some((4, true)), ..Default::default() };
+                }
+                "sort2" => {
+                    self.spec.set_keys(vec![(2, false), (4, true)]);
                 }
                 "nomatch" => self.spec.query = "không có".into(),
                 "replace" => {
@@ -4341,7 +4379,7 @@ impl State {
                 Some(FileCmd::Close) => self.guard(ctx, Pending::Clear),
                 None => {}
             }
-            let _ = kit::icon_btn(ui, p, "help", &format!("{}\n{}", t(KEYS_HELP), t("Ctrl+Shift+C (tab Bảng)   Sao chép vùng chọn kèm tiêu đề")));
+            let _ = kit::icon_btn(ui, p, "help", &format!("{}\n{}\n{}", t(KEYS_HELP), t("Shift+nhấp tiêu đề cột   Sắp xếp thêm theo cột đó"), t("Ctrl+Shift+C (tab Bảng)   Sao chép vùng chọn kèm tiêu đề")));
         });
     }
 
@@ -4842,7 +4880,7 @@ impl State {
                             if secondary {
                                 self.menu = Some(Menu::Head(c));
                             } else {
-                                self.cycle_sort(c);
+                                self.cycle_sort(c, shift_held);
                             }
                         } else if in_gut && !secondary {
                             self.select_all();
@@ -5041,12 +5079,14 @@ impl State {
             // Header row, pinned to the top of the view.
             let hy = scr.top();
             painter.rect_filled(egui::Rect::from_min_max(egui::pos2(scr.left(), hy), egui::pos2(scr.right(), hy + HEAD_H)), 0.0, p.panel);
+            let sort_keys = self.spec.keys();
             for c in c0..c1 {
                 let hr = egui::Rect::from_min_size(egui::pos2(origin.x + xs[c], hy), Vec2::new(xs[c + 1] - xs[c], HEAD_H));
-                let sorted = self.spec.sort.filter(|s| s.0 == c);
+                let sorted = sort_keys.iter().position(|k| k.0 == c);
+                let many = sort_keys.len() > 1;
                 let mut room = hr.shrink2(Vec2::new(8.0, 0.0));
                 if sorted.is_some() {
-                    room.max.x -= 16.0;
+                    room.max.x -= if many { 24.0 } else { 16.0 };
                 }
                 // On one line like the cells, and over its numbers when the column is right-aligned.
                 let head = cell_text(&self.table.headers[c]);
@@ -5057,8 +5097,13 @@ impl State {
                 if (altered || cut) && hover.is_some_and(|h| hr.contains(h) && h.x >= scr.left() + gut) {
                     tip = Some(short(&self.table.headers[c], 2000));
                 }
-                if let Some((_, desc)) = sorted {
-                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(hr.right() - 14.0, hr.center().y), Vec2::splat(12.0)), if desc { "arrow-down" } else { "arrow-up" }, 12.0, p.accent);
+                if let Some(i) = sorted {
+                    let desc = sort_keys[i].1;
+                    // Which key it is, when there are several.
+                    if many {
+                        painter.with_clip_rect(hr.intersect(clip)).text(egui::pos2(hr.right() - 8.0, hr.center().y), egui::Align2::RIGHT_CENTER, i + 1, nfont.clone(), p.accent);
+                    }
+                    crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(hr.right() - if many { 22.0 } else { 14.0 }, hr.center().y), Vec2::splat(12.0)), if desc { "arrow-down" } else { "arrow-up" }, 12.0, p.accent);
                 }
                 painter.vline(hr.right() - 0.5, hr.y_range(), Stroke::new(1.0, p.border));
             }
@@ -5212,6 +5257,9 @@ impl State {
                 item(ui, t("Sắp xếp tăng dần"), Act::Sort(c, Some(false)));
                 item(ui, t("Sắp xếp giảm dần"), Act::Sort(c, Some(true)));
                 if self.spec.sort.is_some() {
+                    if !self.spec.keys().iter().any(|k| k.0 == c) {
+                        item(ui, t("Sắp xếp thêm theo cột này  (Shift+nhấp)"), Act::SortAdd(c));
+                    }
                     item(ui, t("Bỏ sắp xếp"), Act::Sort(c, None));
                 }
                 ui.separator();
@@ -6073,7 +6121,7 @@ mod tests {
         s.undo_last(&ctx);
         assert_eq!(s.table.rows[2][1], "ha noi");
         // Only the filtered column.
-        s.spec = Spec { query: "n".into(), col: Some(0), sort: None };
+        s.spec = Spec { query: "n".into(), col: Some(0), ..Default::default() };
         s.view = Arc::new(compute_view(&s.table, &s.spec));
         s.replace_with = "N".into();
         assert_eq!(s.replace_all(), 2);
@@ -6187,7 +6235,7 @@ mod tests {
         assert!(cell_meets(" ", CmpOp::Eq, "") && cell_meets("x", CmpOp::Ne, ""));
         assert!(cell_meets("anything", CmpOp::Gt, ""));
         let t = tbl("name,score\nAn,88\nBinh,92\nChi,\nDung,75\n");
-        let v = |q: &str, col: Option<usize>| compute_view(&t, &Spec { query: q.into(), col, sort: None });
+        let v = |q: &str, col: Option<usize>| compute_view(&t, &Spec { query: q.into(), col, ..Default::default() });
         assert_eq!(v(">80", Some(1)), vec![0, 1]);
         assert_eq!(v("<=75", Some(1)), vec![3]);
         assert_eq!(v("=", Some(1)), vec![2]);
@@ -6205,7 +6253,7 @@ mod tests {
         assert_eq!(value_filter(" >5 ", false), "=>5");
         assert_eq!(value_filter("Hà Nội", true), "!=Hà Nội");
         let t = tbl("id,city\n12345678901234567890,Hà Nội\n12345678901234567891,Huế\n>5,Hà Nội\n");
-        let v = |q: String, col: usize| compute_view(&t, &Spec { query: q, col: Some(col), sort: None });
+        let v = |q: String, col: usize| compute_view(&t, &Spec { query: q, col: Some(col), ..Default::default() });
         assert_eq!(v(value_filter("12345678901234567891", false), 0), vec![1]);
         assert_eq!(v(value_filter("12345678901234567891", true), 0), vec![0, 2]);
         assert_eq!(v(value_filter(">5", false), 0), vec![2]);
@@ -6401,7 +6449,7 @@ mod tests {
         assert!(cell_meets("007", CmpOp::Eq, "7") && cell_meets("-0", CmpOp::Eq, "0") && cell_meets("5.0", CmpOp::Eq, "5"));
         let t = tbl("id\n12345678901234568\n12345678901234567\n5\n12345678901234567890\n-9007199254740993\n-9007199254740992\n");
         assert_eq!(compute_view(&t, &Spec { sort: Some((0, false)), ..Default::default() }), vec![4, 5, 2, 1, 0, 3]);
-        assert_eq!(compute_view(&t, &Spec { query: "=12345678901234568".into(), col: Some(0), sort: None }), vec![0]);
+        assert_eq!(compute_view(&t, &Spec { query: "=12345678901234568".into(), col: Some(0), ..Default::default() }), vec![0]);
     }
 
     #[test]
@@ -6451,7 +6499,7 @@ mod tests {
     fn deleting_the_filtered_column_shows_its_rows_again() {
         let ctx = egui::Context::default();
         let mut s = state_with("a,b\n1,x\n2,y\n");
-        s.spec = Spec { query: "x".into(), col: Some(1), sort: None };
+        s.spec = Spec { query: "x".into(), col: Some(1), ..Default::default() };
         s.applied = Some(s.spec.clone());
         s.view = Arc::new(vec![0]);
         s.delete_col_now(&ctx, 0);
@@ -6461,7 +6509,7 @@ mod tests {
         assert!(s.spec == Spec::default() && s.applied.is_none());
         // The filter box was just emptied and the filtered view is still shown.
         let mut s = state_with("a,b\n1,x\n2,y\n");
-        s.applied = Some(Spec { query: "x".into(), col: Some(1), sort: None });
+        s.applied = Some(Spec { query: "x".into(), col: Some(1), ..Default::default() });
         s.view = Arc::new(vec![0]);
         s.delete_col_now(&ctx, 1);
         assert!(s.applied.is_none());
@@ -6726,6 +6774,49 @@ mod tests {
         assert_eq!((s.in_enc, s.lossy, s.enc), (InEnc::Auto, false, "Windows-1252"));
         assert_eq!(s.table.rows[0][0], "naïve");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sorts_by_several_columns() {
+        let t = tbl("city,n\nb,1\na,2\nb,3\na,1\n");
+        let mut spec = Spec::default();
+        spec.set_keys(vec![(0, false), (1, true)]);
+        assert_eq!(compute_view(&t, &spec), vec![1, 3, 2, 0]);
+        spec.set_keys(vec![(1, false), (0, false)]);
+        assert_eq!(compute_view(&t, &spec), vec![3, 0, 1, 2]);
+        // Shift adds, turns and removes one key; a plain click starts again with one.
+        let k = click_sort(vec![(0, false)], 1, true);
+        assert_eq!(k, vec![(0, false), (1, false)]);
+        let k = click_sort(k, 0, true);
+        assert_eq!(k, vec![(0, true), (1, false)]);
+        assert_eq!(click_sort(k.clone(), 0, true), vec![(1, false)]);
+        assert_eq!(click_sort(k, 0, false), vec![(0, false)]);
+        assert_eq!(click_sort(vec![(0, false)], 0, false), vec![(0, true)]);
+        assert!(click_sort(vec![(0, true)], 0, false).is_empty());
+        // The first key's column deleted: the next one takes over.
+        let ctx = egui::Context::default();
+        let mut s = state_with("a,b,c\n1,2,3\n");
+        s.spec.set_keys(vec![(0, false), (2, true)]);
+        s.delete_col_now(&ctx, 0);
+        assert_eq!(s.spec.keys(), vec![(1, true)]);
+    }
+
+    #[test]
+    fn a_failed_overwrite_does_not_agree_to_later_changes() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!("devsuite-tbt-again-{}.csv", std::process::id()));
+        std::fs::write(&path, "a\n1\n").unwrap();
+        let mut s = state_with("a\n2\n");
+        s.path = Some(path.clone());
+        s.stamp = stamp(&path);
+        std::fs::write(&path, "a\n1\nadded elsewhere\n").unwrap();
+        s.run_pending(&ctx, Pending::Overwrite);
+        // As if that write had failed: the result is thrown away, and the file changes once more.
+        let _ = s.save_job.take().unwrap().rx.recv().unwrap();
+        std::fs::write(&path, "a\n1\nadded elsewhere\nand again\n").unwrap();
+        s.save_table(&ctx, false);
+        assert!(matches!(s.pending, Some(Pending::Overwrite)) && s.save_job.is_none());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
