@@ -7784,7 +7784,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Tự gộp", "Auto-merge"),
             ("Làm lại lựa chọn vừa hoàn tác (Ctrl+Y)", "Redo the undone pick (Ctrl+Y)"),
             ("Chưa hoàn tác gì để làm lại", "Nothing undone to redo"),
-            ("Tự gộp {} xung đột", "Auto-merge {} conflicts"),
+            ("Tự gộp {} xung đột", "Auto-merge conflicts: {}"),
             ("Gộp từng dòng các xung đột mà hai bên giống nhau, một bên không đổi so với bản gốc, hoặc hai bên sửa các dòng khác nhau. Các xung đột còn lại để bạn chọn.", "Merges line by line the conflicts where both sides are the same, one side is unchanged from the base, or the sides changed different lines. The rest are left for you to pick."),
             ("Dòng bắt đầu xung đột trong file lúc mở", "Line where the conflict starts in the file as opened"),
             ("Lấy cả thay đổi của hai bên: chúng sửa các dòng khác nhau (hoặc giống nhau)", "Take both sides' changes: they touch different lines (or are the same)"),
