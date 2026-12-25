@@ -8859,6 +8859,17 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Số ở trường {at} dài hơn mức giữ được chính xác, có thể đã bị làm tròn: lưu sẽ ghi số như hiện ở trên.", "The number in field {at} is longer than can be kept exactly and may have been rounded: saving writes it as shown above."),
             ("Tôi đã kiểm tra, vẫn lưu", "I have checked it, save anyway"),
             ("Xác nhận số có thể đã bị làm tròn trước", "First confirm the number that may have been rounded"),
+            ("Trình gộp 3 bên còn thay đổi chưa lưu: lưu hoặc quay lại trước.", "The 3-way merge editor has unsaved changes: save them or go back first."),
+            ("Không có branch, remote hay tag nào khớp.", "No branch, remote or tag matches."),
+            ("Blame trước commit này", "Blame before this commit"),
+            ("Ai viết dòng này trước lần sửa đó: blame file ở commit cha, theo cả tên cũ của file", "Who wrote this line before that edit: blames the file at the parent commit, under its old name if it was renamed"),
+            ("Working tree chỉ có thể là bên được so sánh, không phải bản gốc", "The working tree can only be the compared side, not the base"),
+            ("HEAD đã chuyển đi nơi khác từ lúc dừng nên không tiếp tục được. Huỷ để quay về {}.", "HEAD has moved elsewhere since the rewrite stopped, so it cannot continue. Abandon it to go back to {}."),
+            ("Bản viết lại có {got} commit thay vì {want} như kế hoạch nên {branch} chưa bị đổi. Huỷ để quay về {branch}.", "The rewrite has {got} commits instead of the planned {want}, so {branch} has not changed. Abandon it to go back to {branch}."),
+            ("{branch} đã đổi từ lúc bắt đầu viết lại nên không bị ghi đè. Huỷ để quay về {branch}.", "{branch} has changed since the rewrite started, so it was not overwritten. Abandon the rewrite to go back to {branch}."),
+            ("Không có bản cũ hơn: file được tạo ở commit {}.", "There is no older version: the file was created in commit {}."),
+            ("File ({})", "Files ({})"),
+            ("Commit ({})", "Commits ({})"),
         ])
     })
 }
