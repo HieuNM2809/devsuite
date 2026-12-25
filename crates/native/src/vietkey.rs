@@ -362,6 +362,17 @@ fn commit(before: &Config, edited: &Config) {
 
 /// The first line of the files we write starts with this, in every version so far.
 const MACRO_HEADER: &str = "# Gõ Việt";
+/// In the header of files whose abbreviations have a \ before a # ; or \ at their start (a line
+/// starting with # or ; is a note). Files of earlier versions have not: there a \ is just that.
+const KEY_ESCAPES: &str = "\\# \\; \\\\";
+
+fn escape_key(k: &str) -> String {
+    if k.starts_with(['#', ';', '\\']) { format!("\\{k}") } else { k.to_string() }
+}
+
+fn unescape_key(k: &str) -> &str {
+    k.strip_prefix('\\').filter(|r| r.starts_with(['#', ';', '\\'])).unwrap_or(k)
+}
 
 /// A text on one line of our file. Spaces at its ends are written \s: the reader drops bare ones
 /// (files edited by hand have them around the separator).
@@ -398,13 +409,13 @@ fn unescape(s: &str) -> String {
 
 /// The abbreviations as a text file: a line each, "abbreviation=text" (a Tab instead of the = for
 /// an abbreviation that has = or : in it). Line breaks and Tabs in the text are written \n, \t,
-/// spaces at its ends \s.
+/// spaces at its ends \s; an abbreviation starting with # or ; gets a \ before it.
 fn export_macros(m: &[(String, String)]) -> String {
-    let mut out = format!("{MACRO_HEADER} — gõ tắt: từ tắt=thay bằng\r\n");
+    let mut out = format!("{MACRO_HEADER} — gõ tắt: từ tắt=thay bằng ({KEY_ESCAPES})\r\n");
     for (k, v) in m.iter().filter(|(k, _)| !k.trim().is_empty()) {
         let k = k.trim();
         let sep = if k.contains(['=', ':']) { '\t' } else { '=' };
-        out.push_str(&format!("{k}{sep}{}\r\n", escape(v)));
+        out.push_str(&format!("{}{sep}{}\r\n", escape_key(k), escape(v)));
     }
     out
 }
@@ -453,7 +464,9 @@ fn read_macros(text: &str) -> ParsedMacros {
             return p;
         }
     }
-    let ours = text.lines().map(str::trim).take_while(|l| l.is_empty() || l.starts_with(['#', ';'])).any(|l| l.starts_with(MACRO_HEADER));
+    let header = text.lines().map(str::trim).take_while(|l| l.is_empty() || l.starts_with(['#', ';'])).find(|l| l.starts_with(MACRO_HEADER));
+    let ours = header.is_some();
+    let key_escapes = header.is_some_and(|h| h.contains(KEY_ESCAPES));
     let mut p = ParsedMacros::default();
     for line in text.lines() {
         let t = line.trim_end_matches('\r').trim_start();
@@ -467,6 +480,7 @@ fn read_macros(text: &str) -> ParsedMacros {
             p.skipped += 1;
             continue;
         };
+        let k = if key_escapes { unescape_key(k) } else { k };
         // Ours: only plain blanks go, a no-break space at an end belongs to the text.
         p.push(k, if ours { unescape(v.trim_matches([' ', '\t'])) } else { v.trim().to_string() });
     }
@@ -3300,6 +3314,19 @@ mod tests {
         let text = export_macros(&list);
         assert!(text.contains("dear=Dear\\s\r\n"), "{text}");
         assert_eq!(parse_macros(&text), list);
+    }
+
+    #[test]
+    fn abbreviations_that_look_like_a_note_come_back() {
+        let list = pairs(&[("#a", "x"), (";b", "y "), ("\\#c", "1"), ("\\", "2"), ("\\\\d", "3"), ("\\e", "4"), ("#f=g", "5"), ("#", "6"), ("h#", "7")]);
+        let text = export_macros(&list);
+        let p = read_macros(&text);
+        assert_eq!(p.items, list, "{text}");
+        assert_eq!((p.dups, p.skipped), (0, 0));
+        // Files of earlier versions and of other input methods: a \ is part of the abbreviation.
+        for head in ["# Gõ Việt — gõ tắt: từ tắt=thay bằng\n", ""] {
+            assert_eq!(parse_macros(&format!("{head}#a=x\n\\#c=1\n\\\\d=3\n")), pairs(&[("\\#c", "1"), ("\\\\d", "3")]));
+        }
     }
 
     #[test]
