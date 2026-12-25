@@ -104,6 +104,8 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
                 Ok(v) if v.is_object() => v,
                 // `.http` text saved under another name (or pasted).
                 _ if looks_like_http(text) => return http_file(text, stem).map(Imported::Collection),
+                // YAML's own message (with its line), not what the JSON reader made of it.
+                Err(ye) if ext == "yaml" || ext == "yml" => return Err(tf(format!("Không đọc được YAML: {ye}"))),
                 _ => return Err(tf(format!("Không phải JSON hay YAML mà Relay đọc được ({je})"))),
             }
         }
@@ -142,7 +144,12 @@ pub fn import_text(text: &str, file_name: &str) -> Result<Imported, String> {
         return Ok(Imported::Environment(json!({ "id": uid(), "name": text_of(&j["name"]), "values": rows })));
     }
     if j["openapi"].is_string() || j["swagger"].is_string() || j["openapi"].is_number() || j["swagger"].is_number() {
-        return Ok(Imported::Collection(openapi(&j)));
+        let c = openapi(&j);
+        // An empty collection would look like an import that worked.
+        if count_requests(&c["items"]) == 0 {
+            return Err(tr("Tài liệu OpenAPI không có request nào để nhập").into());
+        }
+        return Ok(Imported::Collection(c));
     }
     if is_hopp_collection(&j) || j.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(is_hopp_collection)) {
         return hoppscotch(&j, stem).map(Imported::Collection);
@@ -219,6 +226,39 @@ pub fn dotenv_rows(text: &str) -> Option<Vec<Value>> {
         rows.push(r);
     }
     (!rows.is_empty()).then_some(rows)
+}
+
+/// The rows of an `a=1&b=x%20y` body, decoded: Relay encodes form values when it sends them, so
+/// text kept as written would be encoded twice.
+fn form_rows(text: &str) -> Vec<Value> {
+    text.split('&')
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            kv(&form_text(k), &form_text(v), "", true)
+        })
+        .collect()
+}
+
+/// `+` and `%XX` decoded; a bad escape stays as written, and so does text that is not UTF-8.
+fn form_text(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
+        match (b[i], hex(b.get(i + 1)), hex(b.get(i + 2))) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+            (b'+', ..) => out.push(b' '),
+            (c, ..) => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 /// Whether a double-quoted value (after its opening quote) has its closing quote.
@@ -305,11 +345,25 @@ fn http_file(text: &str, stem: &str) -> Result<Value, String> {
         let mut name = title;
         let mut i = 0;
         let mut found = None;
-        // Before the request line: blank lines, comments and file variables.
+        let mut pre_script = false;
+        // Before the request line: blank lines, comments, file variables and JetBrains
+        // pre-request scripts (`< {% … %}`, `< setup.js`).
         while i < lines.len() {
             let (n, raw) = lines[i];
             let l = raw.trim();
             i += 1;
+            if pre_script {
+                pre_script = !l.contains("%}");
+                continue;
+            }
+            if let Some(s) = l.strip_prefix('<') {
+                pre_script = s.trim_start().starts_with("{%") && !s.contains("%}");
+                continue;
+            }
+            // JetBrains' other request kinds have no HTTP request to import.
+            if l.split_whitespace().next().is_some_and(|w| matches!(w, "WEBSOCKET" | "GRPC" | "RSOCKET")) {
+                break;
+            }
             if l.is_empty() {
                 continue;
             }
@@ -402,10 +456,10 @@ fn http_file(text: &str, stem: &str) -> Result<Value, String> {
                 // REST Client lets a form run over lines that start with `&`.
                 let flat: String = body.iter().map(|l| l.trim()).collect();
                 r["body"]["mode"] = json!("urlencoded");
-                r["body"]["urlencoded"] = Value::Array(flat.split('&').filter(|s| !s.is_empty()).map(|p| {
-                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                    kv(k, v, "", true)
-                }).collect());
+                r["body"]["urlencoded"] = Value::Array(form_rows(&flat));
+            } else if let Some(f) = body_file(&text) {
+                r["body"]["mode"] = json!("binary");
+                r["body"]["file"] = json!(f);
             } else {
                 r["body"]["mode"] = json!("raw");
                 r["body"]["rawLang"] = json!(if ct.contains("json") || (ct.is_empty() && text.trim_start().starts_with(['{', '['])) { "json" } else if ct.contains("xml") { "xml" } else if ct.contains("html") { "html" } else { "text" });
@@ -420,6 +474,17 @@ fn http_file(text: &str, stem: &str) -> Result<Value, String> {
     c["variables"] = Value::Array(vars);
     c["items"] = Value::Array(items);
     Ok(c)
+}
+
+/// The file a `.http` body names (`< ./data.json`, `<@ ./data.json`) when that is all there is:
+/// sent as text, the request would carry the path instead of the file.
+fn body_file(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let f = t.strip_prefix("<@").or_else(|| t.strip_prefix('<'))?;
+    // An encoding may follow `<@` (`<@latin1 ./a.txt`); markup such as `<a/>` has no space here.
+    let f = if t.starts_with("<@") && !f.starts_with(' ') { f.split_once(' ')?.1 } else { f.strip_prefix(' ')? };
+    let f = f.trim();
+    (!f.is_empty() && !f.contains(['\n', '<', '>'])).then_some(f)
 }
 
 /// Browser-only HAR entries that are not API calls (Chrome and Edge mark each entry's type).
@@ -503,6 +568,10 @@ fn har(j: &Value, stem: &str) -> Result<Value, String> {
                     })
                     .collect(),
             );
+        } else if let (true, Some(text)) = (mime.contains("x-www-form-urlencoded"), pd["text"].as_str().filter(|t| t.contains('='))) {
+            // The text as sent is sure to be encoded; browsers list `params` encoded or not.
+            r["body"]["mode"] = json!("urlencoded");
+            r["body"]["urlencoded"] = Value::Array(form_rows(text.trim()));
         } else if mime.contains("x-www-form-urlencoded") && params.is_some() {
             r["body"]["mode"] = json!("urlencoded");
             r["body"]["urlencoded"] = Value::Array(params.into_iter().flatten().map(|p| kv(&text_of(&p["name"]), &text_of(&p["value"]), "", true)).collect());
@@ -981,22 +1050,30 @@ fn postman_item(it: &Value) -> Value {
         }
         "urlencoded" => {
             r["body"]["mode"] = json!("urlencoded");
-            r["body"]["urlencoded"] = Value::Array(b["urlencoded"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().map(|x| kv(x["key"].as_str().unwrap_or(""), &text_of(&x["value"]), "", x["disabled"].as_bool() != Some(true))).collect());
+            r["body"]["urlencoded"] = Value::Array(b["urlencoded"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().map(|x| kv(x["key"].as_str().unwrap_or(""), &text_of(&x["value"]), &desc_of(&x["description"]), x["disabled"].as_bool() != Some(true))).collect());
         }
         "formdata" => {
             r["body"]["mode"] = json!("formdata");
-            r["body"]["formdata"] = Value::Array(b["formdata"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().map(|x| {
-                let mut row = kv(x["key"].as_str().unwrap_or(""), &text_of(&x["value"]), "", x["disabled"].as_bool() != Some(true));
-                if x["type"] == "file" {
-                    let src = x["src"].as_array().and_then(|a| a.first()).map(text_of).unwrap_or_else(|| text_of(&x["src"]));
-                    row["type"] = json!("file");
+            r["body"]["formdata"] = Value::Array(b["formdata"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().flat_map(|x| {
+                let mut row = kv(x["key"].as_str().unwrap_or(""), &text_of(&x["value"]), &desc_of(&x["description"]), x["disabled"].as_bool() != Some(true));
+                if x["type"] != "file" {
+                    row["type"] = json!("text");
+                    return vec![row];
+                }
+                row["type"] = json!("file");
+                // One Postman part may hold several files: a row each.
+                let files = match &x["src"] {
+                    Value::Array(a) if !a.is_empty() => a.iter().map(text_of).collect(),
+                    Value::Array(_) => vec![String::new()],
+                    o => vec![text_of(o)],
+                };
+                files.into_iter().map(|src| {
+                    let mut row = row.clone();
                     // Relay sends the file at `src`; `fileName` is kept for older readers.
                     row["src"] = json!(src);
                     row["fileName"] = json!(src);
-                } else {
-                    row["type"] = json!("text");
-                }
-                row
+                    row
+                }).collect()
             }).collect());
         }
         "graphql" => {
@@ -1127,7 +1204,7 @@ fn pm_item(node: &Value, skipped: &mut usize) -> Option<Value> {
             let b = &node["body"];
             match b["mode"].as_str().unwrap_or("none") {
                 "raw" => r["body"] = json!({ "mode": "raw", "raw": text_of(&b["raw"]), "options": { "raw": { "language": b["rawLang"].as_str().unwrap_or("text") } } }),
-                "urlencoded" => r["body"] = json!({ "mode": "urlencoded", "urlencoded": pm_rows(&b["urlencoded"], false) }),
+                "urlencoded" => r["body"] = json!({ "mode": "urlencoded", "urlencoded": pm_rows(&b["urlencoded"], true) }),
                 "formdata" => {
                     let rows: Vec<Value> = b["formdata"]
                         .as_array()
@@ -1141,6 +1218,9 @@ fn pm_item(node: &Value, skipped: &mut usize) -> Option<Value> {
                             let mut o = if x["type"] == "file" { json!({ "key": text_of(&x["key"]), "type": "file", "src": src }) } else { json!({ "key": text_of(&x["key"]), "value": text_of(&x["value"]), "type": "text" }) };
                             if x["enabled"].as_bool() == Some(false) {
                                 o["disabled"] = json!(true);
+                            }
+                            if x["description"].as_str().is_some_and(|d| !d.is_empty()) {
+                                o["description"] = x["description"].clone();
                             }
                             o
                         })
@@ -1253,12 +1333,21 @@ fn example_in(spec: &Value, schema: &Value, depth: usize, left: &mut usize) -> V
         if let Some(parts) = s[k].as_array() {
             if k == "allOf" {
                 let mut out = Map::new();
+                let mut plain = None;
                 for p in parts {
-                    if let Value::Object(o) = example_in(spec, p, depth + 1, left) {
-                        out.extend(o);
+                    match example_in(spec, p, depth + 1, left) {
+                        Value::Object(o) => out.extend(o),
+                        Value::Null => {}
+                        v => plain = plain.or(Some(v)),
                     }
                 }
-                return Value::Object(out);
+                // Properties written next to `allOf` belong to the object too.
+                example_props(spec, s, depth, left, &mut out);
+                // `allOf: [{ $ref: an enum }]` is a value, not an object.
+                return match plain {
+                    Some(v) if out.is_empty() => v,
+                    _ => Value::Object(out),
+                };
             }
             if let Some(first) = parts.first() {
                 return example_in(spec, first, depth + 1, left);
@@ -1275,11 +1364,7 @@ fn example_in(spec: &Value, schema: &Value, depth: usize, left: &mut usize) -> V
     match ty.as_str() {
         "object" => {
             let mut out = Map::new();
-            if let Some(props) = s["properties"].as_object() {
-                for (k, v) in props {
-                    out.insert(k.clone(), example_in(spec, v, depth + 1, left));
-                }
-            }
+            example_props(spec, s, depth, left, &mut out);
             Value::Object(out)
         }
         "array" => json!([example_in(spec, &s["items"], depth + 1, left)]),
@@ -1296,6 +1381,16 @@ fn example_in(spec: &Value, schema: &Value, depth: usize, left: &mut usize) -> V
             _ => "string",
         }),
         _ => Value::Null,
+    }
+}
+
+/// Adds an example of each property of `s`, without the read-only ones: a request must not send
+/// them (examples are only built for requests).
+fn example_props(spec: &Value, s: &Value, depth: usize, left: &mut usize, out: &mut Map<String, Value>) {
+    for (k, v) in s["properties"].as_object().into_iter().flatten() {
+        if v["readOnly"].as_bool() != Some(true) && deref(spec, v)["readOnly"].as_bool() != Some(true) {
+            out.insert(k.clone(), example_in(spec, v, depth + 1, left));
+        }
     }
 }
 
@@ -1359,7 +1454,6 @@ fn openapi(spec: &Value) -> Value {
     }
     let mut folders: Vec<(String, Value)> = vec![];
     let mut loose = vec![];
-    let consumes_form = spec["consumes"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().is_some_and(|s| s.contains("form"))));
     for (path, ops) in spec["paths"].as_object().into_iter().flatten() {
         let ops = deref(spec, ops);
         let shared: Vec<Value> = ops["parameters"].as_array().cloned().unwrap_or_default();
@@ -1381,6 +1475,9 @@ fn openapi(spec: &Value) -> Value {
                 }
                 _ => {}
             }
+            // Swagger 2: the operation's own `consumes` replaces the file's.
+            let consumes = if op["consumes"].is_array() { &op["consumes"] } else { &spec["consumes"] };
+            let consumes_form = consumes.as_array().is_some_and(|a| a.iter().any(|x| x.as_str().is_some_and(|s| s.contains("urlencoded"))));
             let mut params: Vec<Value> = shared.clone();
             for p in op["parameters"].as_array().into_iter().flatten() {
                 let pd = deref(spec, p);
@@ -1393,8 +1490,8 @@ fn openapi(spec: &Value) -> Value {
                 let p = deref(spec, p);
                 let pname = p["name"].as_str().unwrap_or("");
                 // Swagger 2 puts a non-body parameter's type, default and enum on the parameter itself.
-                let ex = if !p["example"].is_null() { example_text(&p["example"]) } else if p["schema"].is_object() { example_text(&example(spec, &p["schema"], 0)).trim_matches('"').to_string() } else { given_example(spec, p).map(|v| example_text(&v)).unwrap_or_default() };
-                let ex = if ex == "string" || ex == "0" && !p["required"].as_bool().unwrap_or(false) { String::new() } else { ex };
+                let ex = if !p["example"].is_null() { example_text(&p["example"]) } else if let Some((_, e)) = p["examples"].as_object().and_then(|o| o.iter().next()) { example_text(&deref(spec, e)["value"]) } else if p["schema"].is_object() { example_text(&example(spec, &p["schema"], 0)).trim_matches('"').to_string() } else { given_example(spec, p).map(|v| example_text(&v)).unwrap_or_default() };
+                let ex = if ex == "string" || (ex == "0" || ex == "0.0") && !p["required"].as_bool().unwrap_or(false) { String::new() } else { ex };
                 let d = p["description"].as_str().unwrap_or("");
                 match p["in"].as_str().unwrap_or("") {
                     "query" => qs.push(kv(pname, &ex, d, p["required"].as_bool() == Some(true))),
@@ -1421,7 +1518,7 @@ fn openapi(spec: &Value) -> Value {
             r["pathVars"] = Value::Array(path_vars(&url, &pv));
             let content = &deref(spec, &op["requestBody"])["content"];
             if let Some(media) = content.as_object() {
-                let pick = media.iter().find(|(k, _)| k.contains("json")).or_else(|| media.iter().next());
+                let pick = media.iter().find(|(k, _)| *k == "application/json").or_else(|| media.iter().find(|(k, _)| k.contains("json"))).or_else(|| media.iter().next());
                 if let Some((ct, mt)) = pick {
                     let ex = if !mt["example"].is_null() {
                         mt["example"].clone()
@@ -1446,12 +1543,35 @@ fn openapi(spec: &Value) -> Value {
                             r["body"]["mode"] = json!("urlencoded");
                             r["body"]["urlencoded"] = Value::Array(rows);
                         }
-                    } else if ct.contains("json") {
-                        body = Some(ex);
                     } else {
-                        r["body"]["mode"] = json!("raw");
-                        r["body"]["rawLang"] = json!(if ct.contains("xml") { "xml" } else { "text" });
-                        r["body"]["raw"] = json!(text_of(&ex));
+                        // What Relay sends for this kind of body when no header says otherwise.
+                        let usual = if ct.contains("json") {
+                            body = Some(ex);
+                            "application/json"
+                        } else if deref(spec, &mt["schema"])["format"] == "binary" || ct.starts_with("application/octet-stream") || ct.starts_with("image/") {
+                            // The body is a file: the request asks for it.
+                            r["body"]["mode"] = json!("binary");
+                            r["body"]["file"] = json!("");
+                            "application/octet-stream"
+                        } else {
+                            let lang = if ct.contains("xml") { "xml" } else if ct.contains("html") { "html" } else { "text" };
+                            r["body"]["mode"] = json!("raw");
+                            r["body"]["rawLang"] = json!(lang);
+                            r["body"]["raw"] = json!(text_of(&ex));
+                            match lang {
+                                "xml" => "application/xml",
+                                "html" => "text/html",
+                                _ => "text/plain",
+                            }
+                        };
+                        // `application/merge-patch+json`, `text/xml`…: servers refuse the usual type.
+                        let bare = ct.split(';').next().unwrap_or("").trim();
+                        let set = r["headers"].as_array().is_some_and(|a| a.iter().any(|h| h["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case("content-type"))));
+                        if bare != usual && !bare.contains('*') && !bare.is_empty() && !set {
+                            if let Some(a) = r["headers"].as_array_mut() {
+                                a.push(kv("Content-Type", bare, "", true));
+                            }
+                        }
                     }
                 }
             }
@@ -1533,7 +1653,8 @@ fn path_colon(path: &str) -> String {
 
 // ---------------------------------------------------------------------------------------------
 // YAML (the subset OpenAPI files use): block maps and lists, plain / quoted scalars, block
-// scalars (| and >), flow [..] and {..}, comments. Anchors and tags are skipped.
+// scalars (| and >), flow [..] and {..}, comments, anchors with their aliases and `<<` merges.
+// Tags are skipped. A line that cannot be read is an error, never a document cut short.
 
 struct Line<'a> {
     indent: usize,
@@ -1597,7 +1718,7 @@ pub fn yaml(text: &str) -> Result<Value, String> {
             Line { indent, text: strip_comment(&raw[indent..]), raw }
         })
         .collect();
-    let mut p = Yaml { lines, i: 0, depth: 0 };
+    let mut p = Yaml { lines, i: 0, depth: 0, anchors: Default::default(), copied: 0 };
     p.skip_blank();
     if p.i < p.lines.len() && (p.lines[p.i].text == "---" || p.lines[p.i].text.starts_with("%")) {
         p.i += 1;
@@ -1608,7 +1729,66 @@ pub fn yaml(text: &str) -> Result<Value, String> {
     }
     let ind = p.lines[p.i].indent;
     let v = p.node(ind)?;
+    p.skip_blank();
+    // Only a new document may follow; anything else is text the reader could not place.
+    if p.lines.get(p.i).is_some_and(|l| l.text != "..." && !l.text.starts_with("---")) {
+        return Err(bad_line(p.i + 1));
+    }
     Ok(v)
+}
+
+fn bad_line(n: usize) -> String {
+    tf(format!("Dòng {n}: cần `khoá: giá trị` (kiểm tra thụt lề và dấu nháy)"))
+}
+
+/// Most values copied through aliases: a few lines of nested aliases could ask for billions.
+const YAML_COPIES: usize = 200_000;
+
+/// The value an alias `*name` stands for (null when the name is unknown).
+fn alias(anchors: &std::collections::HashMap<String, Value>, copied: &mut usize, name: &str) -> Result<Value, String> {
+    let Some(v) = anchors.get(name) else { return Ok(Value::Null) };
+    *copied += weight(v, YAML_COPIES);
+    if *copied > YAML_COPIES {
+        return Err(tr("YAML dùng quá nhiều bí danh (*tên)").into());
+    }
+    Ok(v.clone())
+}
+
+/// The name in `*name`, when that is all `s` is.
+fn alias_name(s: &str) -> Option<&str> {
+    s.trim().strip_prefix('*').filter(|n| !n.is_empty() && !n.contains(char::is_whitespace))
+}
+
+/// Splits `&name` and tags (`!!str`) off the front of a value.
+fn take_anchor(s: &str) -> (Option<String>, &str) {
+    let mut s = s.trim();
+    let mut name = None;
+    while (s.starts_with('&') || s.starts_with('!')) && !s.starts_with("!=") {
+        let (word, rest) = s.split_once(' ').map_or((s, ""), |(a, b)| (a, b.trim_start()));
+        if let Some(n) = word.strip_prefix('&') {
+            name = Some(n.to_string());
+        }
+        s = rest;
+    }
+    (name, s)
+}
+
+/// Where the quote `q` closes in text that starts inside it.
+fn quote_close(s: &str, q: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && q == b'"' {
+            i += 1;
+        } else if b[i] == q {
+            if q == b'"' || b.get(i + 1) != Some(&q) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    None
 }
 
 struct Yaml<'a> {
@@ -1616,6 +1796,8 @@ struct Yaml<'a> {
     i: usize,
     /// Nesting of `node` calls: a hostile or broken file cannot overflow the stack.
     depth: usize,
+    anchors: std::collections::HashMap<String, Value>,
+    copied: usize,
 }
 
 /// Deepest nesting the YAML reader follows (block and flow levels each); real specs stay far below.
@@ -1695,6 +1877,14 @@ impl<'a> Yaml<'a> {
         }
     }
 
+    /// Keeps a value under its anchor's name.
+    fn named(&mut self, name: Option<String>, v: Value) -> Value {
+        if let Some(n) = name {
+            self.anchors.insert(n, v.clone());
+        }
+        v
+    }
+
     fn seq(&mut self, indent: usize) -> Result<Value, String> {
         let mut out = vec![];
         loop {
@@ -1703,58 +1893,72 @@ impl<'a> Yaml<'a> {
                 break;
             }
             let text = self.lines[self.i].text;
-            let rest = text[1..].trim_start();
-            if rest.is_empty() {
-                self.i += 1;
-                self.skip_blank();
-                if self.i < self.lines.len() && self.lines[self.i].indent > indent {
-                    let ni = self.lines[self.i].indent;
-                    out.push(self.node(ni)?);
-                } else {
-                    out.push(Value::Null);
-                }
-                continue;
-            }
-            let offset = indent + (text.len() - rest.len());
-            if is_item(rest) || key_split(rest).is_some() {
-                // The item is a map or list starting on this line: re-read the line at its own indent.
-                self.lines[self.i].indent = offset;
-                self.lines[self.i].text = rest;
-                out.push(self.node(offset)?);
-            } else {
-                out.push(self.inline(rest.to_string(), indent)?);
-            }
-        }
-        Ok(Value::Array(out))
-    }
-
-    fn map(&mut self, indent: usize) -> Result<Value, String> {
-        let mut out = Map::new();
-        loop {
-            self.skip_blank();
-            if self.i >= self.lines.len() || self.lines[self.i].indent != indent || is_item(self.lines[self.i].text) {
-                break;
-            }
-            let Some((key, rest)) = key_split(self.lines[self.i].text) else {
-                return Err(format!("line {}: expected `key: value`", self.i + 1));
-            };
-            let key = key.trim_matches(|c| c == '"' || c == '\'').to_string();
-            let rest = strip_anchor(rest);
+            let (name, rest) = take_anchor(&text[1..]);
             if rest.is_empty() {
                 self.i += 1;
                 self.skip_blank();
                 let v = if self.i < self.lines.len() && self.lines[self.i].indent > indent {
                     let ni = self.lines[self.i].indent;
                     self.node(ni)?
+                } else {
+                    Value::Null
+                };
+                out.push(self.named(name, v));
+                continue;
+            }
+            let offset = indent + (text.len() - rest.len());
+            let v = if is_item(rest) || key_split(rest).is_some() {
+                // The item is a map or list starting on this line: re-read the line at its own indent.
+                self.lines[self.i].indent = offset;
+                self.lines[self.i].text = rest;
+                self.node(offset)?
+            } else {
+                self.inline(rest.to_string(), indent)?
+            };
+            out.push(self.named(name, v));
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn map(&mut self, indent: usize) -> Result<Value, String> {
+        let mut out = Map::new();
+        let mut merged: Vec<Value> = vec![];
+        loop {
+            self.skip_blank();
+            if self.i >= self.lines.len() || self.lines[self.i].indent != indent || is_item(self.lines[self.i].text) || self.lines[self.i].text == "---" || self.lines[self.i].text == "..." {
+                break;
+            }
+            let Some((key, rest)) = key_split(self.lines[self.i].text) else {
+                return Err(bad_line(self.i + 1));
+            };
+            let key = key.trim_matches(|c| c == '"' || c == '\'').to_string();
+            let (name, rest) = take_anchor(rest);
+            let v = if rest.is_empty() {
+                self.i += 1;
+                self.skip_blank();
+                if self.i < self.lines.len() && self.lines[self.i].indent > indent {
+                    let ni = self.lines[self.i].indent;
+                    self.node(ni)?
                 } else if self.i < self.lines.len() && self.lines[self.i].indent == indent && is_item(self.lines[self.i].text) {
                     self.seq(indent)?
                 } else {
                     Value::Null
-                };
-                out.insert(key, v);
+                }
             } else {
-                let v = self.inline(rest.to_string(), indent)?;
+                self.inline(rest.to_string(), indent)?
+            };
+            let v = self.named(name, v);
+            if key == "<<" {
+                merged.push(v);
+            } else {
                 out.insert(key, v);
+            }
+        }
+        // `<<: *base` (or a list of them) fills in the keys the map does not set itself.
+        for m in merged {
+            let maps = if let Value::Array(a) = m { a } else { vec![m] };
+            for (k, v) in maps.into_iter().filter_map(|x| if let Value::Object(o) = x { Some(o) } else { None }).flatten() {
+                out.entry(k).or_insert(v);
             }
         }
         Ok(Value::Object(out))
@@ -1762,7 +1966,12 @@ impl<'a> Yaml<'a> {
 
     /// A value written after `key:` or `- ` (the current line); moves past what it reads.
     fn inline(&mut self, rest: String, indent: usize) -> Result<Value, String> {
-        let rest = strip_anchor(&rest).to_string();
+        let (name, body) = take_anchor(&rest);
+        let v = self.inline_value(body.to_string(), indent)?;
+        Ok(self.named(name, v))
+    }
+
+    fn inline_value(&mut self, rest: String, indent: usize) -> Result<Value, String> {
         if rest.starts_with('|') || rest.starts_with('>') {
             let fold = rest.starts_with('>');
             let keep = rest.contains('+');
@@ -1793,8 +2002,9 @@ impl<'a> Yaml<'a> {
             let mut s = if fold {
                 let mut s = String::new();
                 for (k, l) in body.iter().enumerate() {
-                    if k > 0 {
-                        s.push(if l.is_empty() || body[k - 1].is_empty() || l.starts_with(' ') { '\n' } else { ' ' });
+                    // A blank line is one line break, not two; indented lines keep theirs.
+                    if k > 0 && (l.is_empty() || !body[k - 1].is_empty() || l.starts_with(' ')) {
+                        s.push(if l.is_empty() || l.starts_with(' ') || body[k - 1].starts_with(' ') { '\n' } else { ' ' });
                     }
                     s.push_str(l);
                 }
@@ -1802,7 +2012,7 @@ impl<'a> Yaml<'a> {
             } else {
                 body.join("\n")
             };
-            if !strip {
+            if !strip && !body.is_empty() {
                 s.push('\n');
             }
             return Ok(Value::String(s));
@@ -1815,29 +2025,60 @@ impl<'a> Yaml<'a> {
                 text.push_str(self.lines[self.i].text);
                 self.i += 1;
             }
-            let mut f = Flow { b: text.as_bytes(), i: 0, depth: 0 };
-            return f.value();
+            let mut f = Flow { b: text.as_bytes(), i: 0, depth: 0, anchors: &self.anchors, copied: self.copied };
+            let v = f.value()?;
+            self.copied = f.copied;
+            return Ok(v);
         }
+        let first = self.i;
         self.i += 1;
-        // A plain or quoted scalar may continue on more indented lines.
+        if let Some(n) = alias_name(&rest) {
+            return alias(&self.anchors, &mut self.copied, n);
+        }
         let mut s = rest;
-        while self.i < self.lines.len() && self.lines[self.i].indent > indent && !self.lines[self.i].text.is_empty() && key_split(self.lines[self.i].text).is_none() && !is_item(self.lines[self.i].text) {
-            s.push(' ');
-            s.push_str(self.lines[self.i].text);
-            self.i += 1;
+        // A quoted scalar runs to its closing quote, whatever the lines between look like (long
+        // descriptions often hold `word: ` or start a line with `- `).
+        if let Some(q) = s.bytes().next().filter(|c| matches!(c, b'"' | b'\'')) {
+            if quote_close(&s[1..], q).is_some() {
+                return Ok(scalar(&s));
+            }
+            let mut blanks = 0;
+            while let Some(l) = self.lines.get(self.i).map(|l| l.raw.trim()) {
+                self.i += 1;
+                if l.is_empty() {
+                    blanks += 1;
+                    continue;
+                }
+                let slashes = s.len() - s.trim_end_matches('\\').len();
+                if q == b'"' && slashes % 2 == 1 {
+                    // `\` at the end of a line joins it to the next without a space.
+                    s.pop();
+                } else if blanks == 0 {
+                    s.push(' ');
+                }
+                s.push_str(&if q == b'"' { "\\n" } else { "\n" }.repeat(blanks));
+                blanks = 0;
+                if let Some(e) = quote_close(l, q) {
+                    s.push_str(&l[..=e]);
+                    return Ok(scalar(&s));
+                }
+                s.push_str(l);
+            }
+            let n = first + 1;
+            return Err(tf(format!("Dòng {n}: dấu nháy chưa đóng")));
+        }
+        // A plain scalar may go on over more indented lines, blank ones between them included.
+        loop {
+            let mut k = self.i;
+            while self.lines.get(k).is_some_and(|l| l.raw.trim().is_empty()) {
+                k += 1;
+            }
+            let Some(l) = self.lines.get(k).filter(|l| l.indent > indent && !l.text.is_empty() && key_split(l.text).is_none()) else { break };
+            s.push_str(&if k == self.i { " ".to_string() } else { "\n".repeat(k - self.i) });
+            s.push_str(l.text);
+            self.i = k + 1;
         }
         Ok(scalar(&s))
-    }
-}
-
-fn strip_anchor(s: &str) -> &str {
-    let mut s = s.trim();
-    loop {
-        if (s.starts_with('&') || s.starts_with("!")) && !s.starts_with("!=") {
-            s = s.split_once(' ').map(|x| x.1.trim_start()).unwrap_or("");
-        } else {
-            return s;
-        }
     }
 }
 
@@ -1854,10 +2095,52 @@ fn balanced(s: &str) -> bool {
     depth <= 0
 }
 
+/// Double-quoted text with escapes JSON does not have (`\x41`, `\e`, `\ `, `\'`) or a raw tab.
+fn yaml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(e) = it.next() else { break };
+        let digits = match e {
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => 0,
+        };
+        if digits > 0 {
+            let hex = it.as_str().get(..digits).unwrap_or("");
+            match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                Some(ch) => {
+                    out.push(ch);
+                    it = it.as_str()[digits..].chars();
+                }
+                None => out.extend(['\\', e]),
+            }
+            continue;
+        }
+        out.push(match e {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => '\0',
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            'e' => '\u{1b}',
+            '_' => '\u{a0}',
+            o => o,
+        });
+    }
+    out
+}
+
 fn scalar(s: &str) -> Value {
     let s = s.trim();
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        return serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s[1..s.len() - 1].to_string()));
+        return serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(yaml_unescape(&s[1..s.len() - 1])));
     }
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         return Value::String(s[1..s.len() - 1].replace("''", "'"));
@@ -1892,6 +2175,8 @@ struct Flow<'a> {
     b: &'a [u8],
     i: usize,
     depth: usize,
+    anchors: &'a std::collections::HashMap<String, Value>,
+    copied: usize,
 }
 
 impl Flow<'_> {
@@ -1931,7 +2216,7 @@ impl Flow<'_> {
                             self.i += 1;
                             break;
                         }
-                        _ => return Err("unclosed [ in YAML".into()),
+                        _ => return Err(tr("Thiếu dấu ] trong YAML").into()),
                     }
                 }
                 Ok(Value::Array(out))
@@ -1961,10 +2246,16 @@ impl Flow<'_> {
                             self.i += 1;
                             break;
                         }
-                        _ => return Err("unclosed { in YAML".into()),
+                        _ => return Err(tr("Thiếu dấu } trong YAML").into()),
                     }
                 }
                 Ok(Value::Object(out))
+            }
+            Some(b'*') => {
+                let start = self.i;
+                self.atom(false);
+                let name = std::str::from_utf8(&self.b[start..self.i]).ok().and_then(alias_name).unwrap_or("");
+                alias(self.anchors, &mut self.copied, name)
             }
             _ => Ok(self.atom(false)),
         }
@@ -2063,20 +2354,23 @@ pub fn history_problem() -> Option<String> {
 
 /// Trims the response for storage.
 pub fn keep_response(r: &Value) -> Value {
-    let mut r = r.clone();
-    if let Some(b) = r["body"].as_str() {
-        if b.len() > BODY_KEEP {
-            let cut = b.floor_char_boundary(BODY_KEEP);
-            r["body"] = json!(format!("{}\n… (cut at 64 KB in history)", &b[..cut]));
+    let Some(o) = r.as_object() else { return r.clone() };
+    let long = |v: &Value| v.as_str().is_some_and(|b| b.len() > BODY_KEEP);
+    // Built field by field: cloning first copied a body of many MB only to cut it.
+    let mut out = Map::new();
+    for (k, v) in o {
+        match (k.as_str(), v.as_str()) {
+            ("body", Some(b)) if long(v) => {
+                out.insert(k.clone(), json!(format!("{}\n… (cut at 64 KB in history)", &b[..b.floor_char_boundary(BODY_KEEP)])));
+            }
+            // An image's bytes stay only when small.
+            ("bodyB64", _) if long(v) => {}
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
         }
     }
-    // An image's bytes stay only when small.
-    if r["bodyB64"].as_str().is_some_and(|b| b.len() > BODY_KEEP) {
-        if let Some(o) = r.as_object_mut() {
-            o.remove("bodyB64");
-        }
-    }
-    r
+    Value::Object(out)
 }
 
 /// The request tabs left open, for the next start (native-api-tabs.json). Never read or written in
@@ -2137,6 +2431,20 @@ pub fn mask_secret(s: &str) -> String {
 /// Headers whose values are credentials.
 pub fn is_secret_header(name: &str) -> bool {
     matches!(name.trim().to_ascii_lowercase().as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key" | "x-auth-token" | "x-access-token" | "x-csrf-token" | "x-xsrf-token")
+}
+
+/// Whether a header's value is kept out of the history file: the usual credential headers, the
+/// request's own API key header (`key_name`), and names that say so (`PRIVATE-TOKEN`,
+/// `X-Shop-Key`), but not the ones that only describe how to sign in.
+fn is_masked_header(name: &str, key_name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if is_secret_header(&n) || (!key_name.is_empty() && n == key_name.trim().to_ascii_lowercase()) {
+        return true;
+    }
+    if n.starts_with("access-control-") || matches!(n.as_str(), "www-authenticate" | "proxy-authenticate" | "idempotency-key" | "surrogate-key" | "sec-websocket-key") {
+        return false;
+    }
+    is_secret_key(&n) || n.ends_with("-key")
 }
 
 /// A `Cookie` (`a=1; b=2`) or `Set-Cookie` (`a=1; Path=/; HttpOnly`) value with only the cookie
@@ -2279,7 +2587,9 @@ fn mask_json_like(s: &str) -> String {
     while let Some(q) = rest.find('"') {
         out.push_str(&rest[..q]);
         let after = &rest[q + 1..];
-        let Some(e) = after.find('"') else {
+        // Up to the closing quote: an escaped one (`5\"`) taken for it would shift every pair
+        // after it and leave their secrets readable.
+        let Some(e) = quote_close(after, b'"') else {
             out.push_str(&rest[q..]);
             return out;
         };
@@ -2290,19 +2600,7 @@ fn mask_json_like(s: &str) -> String {
             let val = colon[1..].trim_start();
             if let Some(v) = val.strip_prefix('"') {
                 // Skip the string value (escapes included); an unclosed one runs to the end.
-                let mut end = v.len();
-                let mut esc = false;
-                for (i, c) in v.char_indices() {
-                    match c {
-                        _ if esc => esc = false,
-                        '\\' => esc = true,
-                        '"' => {
-                            end = i;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
+                let end = quote_close(v, b'"').unwrap_or(v.len());
                 out.push_str(&format!("\"{key}\": \"{MASK}\""));
                 rest = if end < v.len() { &v[end + 1..] } else { "" };
                 continue;
@@ -2346,7 +2644,7 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
     if let Some(hs) = req["headers"].as_array_mut() {
         for h in hs {
             let name = h["key"].as_str().unwrap_or("").to_string();
-            if is_secret_header(&name) {
+            if is_masked_header(&name, &key_name) {
                 if let Some(v) = h["value"].as_str().map(|v| mask_header(&name, v)) {
                     h["value"] = json!(v);
                 }
@@ -2369,7 +2667,7 @@ pub fn redact_entry(req: &Value, resp: Option<&Value>) -> (Value, Value) {
         if let Some(hs) = resp[side].as_array_mut() {
             for h in hs {
                 let name = h[0].as_str().unwrap_or("").to_string();
-                if is_secret_header(&name) {
+                if is_masked_header(&name, &key_name) {
                     if let Some(v) = h[1].as_str().map(|v| mask_header(&name, v)) {
                         h[1] = json!(v);
                     }
@@ -3313,11 +3611,31 @@ pub fn pretty_json_max(s: &str, decode: bool, max: usize) -> Option<String> {
         }
     };
     let mut i = 0;
+    // The last thing written ends a value, and white space followed it.
+    let (mut ended, mut gap) = (false, false);
     while i < b.len() {
         if out.len() > max {
             return Some(out);
         }
         let c = b[i];
+        if c.is_ascii_whitespace() {
+            gap = true;
+            i += 1;
+            continue;
+        }
+        let starts = !matches!(c, b'}' | b']' | b',' | b':');
+        if starts && ended {
+            if stack.is_empty() && matches!(c, b'{' | b'[') && out.ends_with(['}', ']']) {
+                // One document per line (NDJSON) stays so.
+                out.push('\n');
+            } else if gap {
+                // Two values with only space between (a missing comma, a // comment): joining
+                // them would change the text.
+                return None;
+            }
+        }
+        gap = false;
+        ended = !matches!(c, b',' | b':');
         match c {
             b'"' => {
                 out.push('"');
@@ -3366,6 +3684,7 @@ pub fn pretty_json_max(s: &str, decode: bool, max: usize) -> Option<String> {
                     i = j + 1;
                     continue;
                 }
+                ended = false;
                 stack.push(close);
                 out.push(c as char);
                 nl(&mut out, stack.len());
@@ -3388,7 +3707,6 @@ pub fn pretty_json_max(s: &str, decode: bool, max: usize) -> Option<String> {
                 out.push_str(": ");
                 i += 1;
             }
-            c if c.is_ascii_whitespace() => i += 1,
             _ => {
                 // A number, true / false / null (or anything else) up to the next structural byte.
                 let start = i;
@@ -3445,7 +3763,10 @@ pub fn pretty_xml(s: &str) -> Option<String> {
                 k + 1
             };
             let tag = &rest[..end];
-            toks.push(if tag.starts_with("</") {
+            toks.push(if tag.starts_with("<![CDATA[") {
+                // Text: on a line of its own it would gain the line breaks around it.
+                XTok::Text(tag)
+            } else if tag.starts_with("</") {
                 XTok::Close(tag)
             } else if tag.starts_with("<!") || tag.starts_with("<?") || tag.ends_with("/>") {
                 XTok::Single(tag)
@@ -3501,6 +3822,104 @@ pub fn pretty_xml(s: &str) -> Option<String> {
         k += 1;
     }
     (depth == 0 && !out.is_empty()).then_some(out)
+}
+
+/// Indents an HTML page for reading (display only: runs of spaces shrink to one). Blocks go on
+/// their own lines, inline tags stay in their text, script / style / pre / textarea stay as
+/// written. Never fails: tags left open or closed twice only change the indent. Stops past `max`.
+pub fn pretty_html(s: &str, max: usize) -> String {
+    const INLINE: [&str; 28] = ["a", "abbr", "b", "bdi", "bdo", "br", "button", "cite", "code", "em", "font", "i", "img", "input", "kbd", "label", "mark", "q", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "wbr"];
+    const VOID: [&str; 8] = ["area", "base", "col", "embed", "hr", "link", "meta", "source"];
+    const RAW: [&str; 4] = ["script", "style", "pre", "textarea"];
+    // An open tag of the same kind closes these (their end tags may be left out).
+    const SELF_CLOSING: [&str; 8] = ["li", "p", "tr", "td", "th", "dt", "dd", "option"];
+    fn put(out: &mut String, depth: usize, line: &mut String) {
+        if !line.trim().is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&"  ".repeat(depth.min(40)));
+            out.push_str(line.trim());
+        }
+        line.clear();
+    }
+    let mut out = String::new();
+    let mut open: Vec<String> = vec![];
+    // The line being built, its depth, and whether it starts with the innermost open tag.
+    let (mut line, mut depth, mut own) = (String::new(), 0usize, false);
+    let mut i = 0;
+    while i < s.len() && out.len() + line.len() <= max {
+        let rest = &s[i..];
+        let tag = rest.starts_with('<') && rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        if !tag {
+            let end = rest.char_indices().skip(1).find(|(_, c)| *c == '<').map_or(rest.len(), |(k, _)| k);
+            if line.is_empty() {
+                depth = open.len();
+            }
+            for (k, w) in rest[..end].split_whitespace().enumerate() {
+                if k > 0 || (rest.starts_with(char::is_whitespace) && !line.is_empty()) {
+                    line.push(' ');
+                }
+                line.push_str(w);
+            }
+            if rest[..end].ends_with(char::is_whitespace) && !line.is_empty() && !line.ends_with(' ') {
+                line.push(' ');
+            }
+            i += end;
+            continue;
+        }
+        let end = if rest.starts_with("<!--") { rest.find("-->").map(|k| k + 3) } else { rest.find('>').map(|k| k + 1) }.unwrap_or(rest.len());
+        let text = &rest[..end];
+        let closing = text.starts_with("</");
+        let name: String = text.trim_start_matches(['<', '/']).chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+        let n = name.as_str();
+        i += end;
+        if INLINE.contains(&n) {
+            if line.is_empty() {
+                depth = open.len();
+            }
+            line.push_str(text);
+        } else if !closing && RAW.contains(&n) {
+            put(&mut out, depth, &mut line);
+            let stop = end_tag(s, i, n).map_or(s.len(), |k| s[k..].find('>').map_or(s.len(), |g| k + g + 1));
+            line.push_str(text);
+            line.push_str(&s[i..stop]);
+            put(&mut out, open.len(), &mut line);
+            own = false;
+            i = stop;
+        } else if closing {
+            let at = open.iter().rposition(|x| x == n);
+            if own && at.is_some_and(|k| k + 1 == open.len()) {
+                line.push_str(text);
+                put(&mut out, depth, &mut line);
+                open.pop();
+            } else {
+                put(&mut out, depth, &mut line);
+                if let Some(k) = at {
+                    open.truncate(k);
+                }
+                line.push_str(text);
+                put(&mut out, open.len(), &mut line);
+            }
+            own = false;
+        } else {
+            put(&mut out, depth, &mut line);
+            if SELF_CLOSING.contains(&n) && open.last().is_some_and(|x| x == n) {
+                open.pop();
+            }
+            depth = open.len();
+            line.push_str(text);
+            if n.is_empty() || VOID.contains(&n) || text.ends_with("/>") {
+                put(&mut out, depth, &mut line);
+                own = false;
+            } else {
+                open.push(name);
+                own = true;
+            }
+        }
+    }
+    put(&mut out, depth, &mut line);
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3713,6 +4132,9 @@ pub const QUERY_MAX: usize = 2_000;
 /// At most this many JSON values (counted through every level) copied out of a query.
 pub const QUERY_NODES: usize = 400_000;
 
+/// At most this many values carried from one step of a JSONPath to the next.
+const QUERY_STEP: usize = 200_000;
+
 /// The number of values in `v` (itself and everything inside), counting no further than `budget`.
 fn weight(v: &Value, budget: usize) -> usize {
     let mut n = 1;
@@ -3744,9 +4166,13 @@ pub fn json_query(root: &Value, path: &str) -> Result<Vec<Value>, String> {
 pub fn json_query_capped(root: &Value, path: &str, max: usize, nodes: usize) -> Result<(Vec<Value>, bool), String> {
     let steps = parse_path(path)?;
     // Matches past `max` are not needed, but one more says that some were left out.
-    let limit = max.saturating_add(1);
+    let last = max.saturating_add(1);
     let mut cur: Vec<&Value> = vec![root];
-    for st in &steps {
+    let mut cut = false;
+    for (n, st) in steps.iter().enumerate() {
+        // Only the last step stops there: `$.items[*].error` must look past the first 2000
+        // items for the few that have one.
+        let limit = if n + 1 == steps.len() { last } else { last.max(QUERY_STEP) };
         let mut next = vec![];
         for v in cur {
             match st {
@@ -3773,13 +4199,15 @@ pub fn json_query_capped(root: &Value, path: &str, max: usize, nodes: usize) -> 
                 },
                 Step::Deep(name) => deep(v, name.as_deref(), &mut next, limit),
             }
-            if next.len() >= limit && !matches!(st, Step::Deep(_)) {
+            if next.len() >= limit {
                 next.truncate(limit);
+                cut |= limit != last;
+                break;
             }
         }
         cur = next;
     }
-    let mut cut = cur.len() > max;
+    cut |= cur.len() > max;
     let mut out = vec![];
     let mut used = 0usize;
     for v in cur.into_iter().take(max) {
@@ -4007,7 +4435,7 @@ pub fn body_view_with(key: String, raw: &str, content_type: &str, filter: &str, 
         None => {
             let xml = content_type.to_lowercase().contains("xml") || t.starts_with("<?xml");
             let shown = &raw[..raw.floor_char_boundary(PRETTY_MAX)];
-            v.pretty = if xml { pretty_xml(shown).unwrap_or_else(|| shown.to_string()) } else { shown.to_string() };
+            v.pretty = if xml { pretty_xml(shown).unwrap_or_else(|| shown.to_string()) } else if is_html(content_type, raw) { pretty_html(shown, PRETTY_MAX) } else { shown.to_string() };
             cut = shown.len() < raw.len();
         }
     }
@@ -4157,6 +4585,11 @@ fn html_break(out: &mut String, n: usize) {
     }
 }
 
+/// Where `</name` starts at or after byte `from`, in any letter case.
+fn end_tag(html: &str, from: usize, name: &str) -> Option<usize> {
+    html[from..].match_indices("</").map(|(k, _)| from + k).find(|&k| html.get(k + 2..k + 2 + name.len()).is_some_and(|t| t.eq_ignore_ascii_case(name)))
+}
+
 /// An HTML page as readable text: the words on the page with paragraphs, line breaks, list
 /// bullets and table cells; scripts, styles and comments left out; entities decoded.
 pub fn html_to_text(html: &str) -> String {
@@ -4164,9 +4597,9 @@ pub fn html_to_text(html: &str) -> String {
     const PARA: [&str; 12] = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "ul", "ol", "blockquote", "pre"];
     const LINE: [&str; 22] = ["div", "br", "tr", "li", "dt", "dd", "section", "article", "header", "footer", "nav", "main", "aside", "form", "hr", "figure", "figcaption", "address", "details", "summary", "title", "dl"];
     let mut out = String::new();
-    let mut skip: Option<String> = None;
     let mut pre = 0usize;
     let mut first_cell = true;
+    let last_gt = html.rfind('>').unwrap_or(0);
     let mut i = 0;
     while i < html.len() {
         let rest = &html[i..];
@@ -4174,19 +4607,14 @@ pub fn html_to_text(html: &str) -> String {
             i += rest.find("-->").map_or(rest.len(), |j| j + 3);
             continue;
         }
-        if rest.starts_with('<') {
+        // No '>' ahead: no more tags (looked for once, not again for every '<').
+        if rest.starts_with('<') && i < last_gt {
             let tagish = rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!' || c == '?');
             if let (true, Some(j)) = (tagish, rest.find('>')) {
                 let inner = &rest[1..j];
                 i += j + 1;
                 let closing = inner.starts_with('/');
                 let name: String = inner.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
-                if let Some(s) = &skip {
-                    if closing && *s == name {
-                        skip = None;
-                    }
-                    continue;
-                }
                 // <title> lives in <head>: keep it as the first line.
                 if name == "head" && !closing && !inner.ends_with('/') {
                     // HTML5 lets a page leave out </head> (minified pages do): the head then ends
@@ -4211,7 +4639,9 @@ pub fn html_to_text(html: &str) -> String {
                     continue;
                 }
                 if !closing && SKIP.contains(&name.as_str()) && !inner.ends_with('/') {
-                    skip = Some(name);
+                    // Straight to its end tag: a `<` in a script (`i<n`) is not a tag, and reading
+                    // it as one could swallow `</script>` and drop the rest of the page.
+                    i = end_tag(html, i, &name).unwrap_or(html.len());
                     continue;
                 }
                 match name.as_str() {
@@ -4258,10 +4688,6 @@ pub fn html_to_text(html: &str) -> String {
             }
         }
         let c = rest.chars().next().unwrap_or(' ');
-        if skip.is_some() {
-            i += c.len_utf8();
-            continue;
-        }
         if c == '&' {
             if let Some(semi) = rest[1..rest.floor_char_boundary(12)].find(';') {
                 if let Some(e) = entity(&rest[1..1 + semi]) {
@@ -4470,7 +4896,10 @@ fn set_cookie(s: &str, url: &str, at: i64) -> Option<(Option<JarCookie>, (String
                 // A Max-Age that is not a number is ignored.
                 if let Ok(n) = v.parse::<i64>() {
                     max_age = Some(n);
-                    c.expires = format!("{n} s");
+                    // A long life reads better as the date it ends.
+                    c.expires = chrono::DateTime::from_timestamp_millis(at.saturating_add(n.saturating_mul(1000)))
+                        .filter(|_| n >= 3600)
+                        .map_or_else(|| format!("{n} s"), |d| d.with_timezone(&chrono::Local).format("%d/%m/%Y %H:%M").to_string());
                 }
             }
             "httponly" => c.http_only = true,
@@ -5799,5 +6228,146 @@ environments:
         assert_eq!(v, json!({ "a": "don't", "b": ["it's", "x'y", "q\"r"], "c": 1, "it's": 2 }));
         assert_eq!(strip_comment("k: 'a # b' # c"), "k: 'a # b'");
         assert_eq!(strip_comment("k: \"a\\\" # b\" # c"), "k: \"a\\\" # b\"");
+    }
+}
+
+#[cfg(test)]
+mod pass14_tests {
+    use super::*;
+
+    fn read(text: &str, name: &str) -> Value {
+        match import_text(text, name) {
+            Ok(Imported::Collection(c)) => c,
+            Ok(_) => panic!("not a collection"),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn yaml_long_scalars_anchors_and_errors() {
+        let v = yaml("a: \"one\n  two: 2\n\n  - three\\\n  four\"\nb: 'x\n  it''s # y'\nc: plain\n  goes on\n\n  here\nd: 1\n").unwrap();
+        assert_eq!(v, json!({ "a": "one two: 2\n- threefour", "b": "x it's # y", "c": "plain goes on\nhere", "d": 1 }));
+        let v = yaml("base: &b\n  x: 1\n  y: 2\nuse: *b\nmore:\n  <<: *b\n  y: 3\nlist:\n  - &i one\n  - *i\nflow: [*i, {k: *b}]\nnone: *zz\n").unwrap();
+        assert_eq!(v["use"], json!({ "x": 1, "y": 2 }));
+        assert_eq!(v["more"], json!({ "x": 1, "y": 3 }));
+        assert_eq!(v["list"], json!(["one", "one"]));
+        assert_eq!(v["flow"], json!(["one", { "k": { "x": 1, "y": 2 } }]));
+        assert_eq!(v["none"], Value::Null);
+        // Nested aliases that would grow to billions of values.
+        let mut bomb = "a0: &a0 [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]\n".to_string();
+        for i in 1..12 {
+            bomb.push_str(&format!("a{i}: &a{i} [{}]\n", vec![format!("*a{}", i - 1); 10].join(", ")));
+        }
+        assert!(yaml(&bomb).is_err());
+        // What cannot be placed is an error with its line, not a document cut short.
+        assert!(yaml("a:\n    b: 1\n  c: 2\nd: 3\n").unwrap_err().contains('3'));
+        assert!(yaml("a: \"open\nb: 1\n").unwrap_err().contains('1'));
+        assert!(matches!(import_text("openapi: 3.0.0\ninfo:\n    title: x\n  bad: 1\n", "x.yaml"), Err(e) if e.contains('4')));
+        assert_eq!(yaml("a: 1\n---\nb: 2\n").unwrap(), json!({ "a": 1 }));
+        assert_eq!(yaml("a: >\n  x\n  y\n\n  z\n").unwrap(), json!({ "a": "x y\nz\n" }));
+        assert_eq!(yaml("a: \"\\x41\\'\"\n").unwrap(), json!({ "a": "A'" }));
+    }
+
+    #[test]
+    fn http_file_scripts_files_and_encoded_forms() {
+        let c = read("< {%\n  request.variables.set('a', 1)\n%}\nPOST https://a.test/up\n\n< ./data.json\n\n###\nPOST https://a.test/f\nContent-Type: application/x-www-form-urlencoded\n\nq=a%20b+c&t={{tok}}\n\n###\nWEBSOCKET ws://a.test/x\n\n###\nPOST https://a.test/x\n\n<a>1</a>\n", "j.http");
+        let items = c["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!((items[0]["body"]["mode"].as_str(), items[0]["body"]["file"].as_str()), (Some("binary"), Some("./data.json")));
+        assert_eq!(items[1]["body"]["urlencoded"][0]["value"], "a b c");
+        assert_eq!(items[1]["body"]["urlencoded"][1]["value"], "{{tok}}");
+        assert_eq!(items[2]["body"]["raw"], "<a>1</a>");
+        assert_eq!(form_text("100%&%zz%C3%A9%ff"), "100%&%zz%C3%A9%ff", "not UTF-8 once decoded: kept");
+        assert_eq!(form_text("100% %c3%a9"), "100% é");
+        let har = json!({ "log": { "entries": [{ "request": { "method": "POST", "url": "https://a.test/l", "headers": [],
+            "postData": { "mimeType": "application/x-www-form-urlencoded", "text": "mail=a%40b.test", "params": [{ "name": "mail", "value": "a%40b.test" }] } } }] } });
+        assert_eq!(read(&har.to_string(), "")["items"][0]["body"]["urlencoded"][0]["value"], "a@b.test");
+    }
+
+    #[test]
+    fn openapi_bodies_match_the_spec() {
+        let spec = json!({ "openapi": "3.0.0", "info": {}, "components": { "schemas": { "Status": { "type": "string", "enum": ["new"] }, "Base": { "type": "object", "properties": { "name": { "type": "string" } } } } },
+            "paths": { "/a": {
+                "patch": { "requestBody": { "content": { "application/merge-patch+json": { "schema": {
+                    "allOf": [{ "$ref": "#/components/schemas/Base" }],
+                    "properties": { "id": { "type": "integer", "readOnly": true }, "status": { "allOf": [{ "$ref": "#/components/schemas/Status" }] } } } } } } },
+                "put": { "requestBody": { "content": { "image/png": { "schema": { "type": "string", "format": "binary" } } } } },
+                "post": { "requestBody": { "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Base" } } } } } } } });
+        let c = openapi(&spec);
+        let by = |m: &str| c["items"].as_array().unwrap().iter().find(|r| r["method"] == m).unwrap().clone();
+        let patch = by("PATCH");
+        assert_eq!(serde_json::from_str::<Value>(patch["body"]["raw"].as_str().unwrap()).unwrap(), json!({ "name": "string", "status": "new" }));
+        assert_eq!((patch["headers"][0]["key"].as_str(), patch["headers"][0]["value"].as_str()), (Some("Content-Type"), Some("application/merge-patch+json")));
+        assert_eq!((by("PUT")["body"]["mode"].as_str(), by("PUT")["headers"][0]["value"].as_str()), (Some("binary"), Some("image/png")));
+        assert_eq!(by("POST")["headers"], json!([]));
+        // Swagger 2: `consumes` on the operation, and multipart is not urlencoded.
+        let form = json!([{ "name": "a", "in": "formData", "type": "string" }]);
+        let s2 = json!({ "swagger": "2.0", "info": {}, "consumes": ["multipart/form-data"], "paths": { "/f": { "post": { "parameters": form }, "put": { "consumes": ["application/x-www-form-urlencoded"], "parameters": form } } } });
+        let c = openapi(&s2);
+        assert_eq!((c["items"][0]["body"]["mode"].as_str(), c["items"][1]["body"]["mode"].as_str()), (Some("formdata"), Some("urlencoded")));
+    }
+
+    #[test]
+    fn postman_form_descriptions_and_several_files() {
+        let j = json!({ "info": { "name": "F", "schema": "v2.1.0" }, "item": [{ "name": "u", "request": { "method": "POST", "url": "http://h/u", "body": { "mode": "formdata", "formdata": [
+            { "key": "f", "type": "file", "src": ["C:/a.png", "C:/b.png"], "description": "Pictures" }, { "key": "n", "value": "1", "type": "text" }] } } }] });
+        let c = read(&j.to_string(), "");
+        let rows = &c["items"][0]["body"]["formdata"];
+        assert_eq!((rows[0]["src"].as_str(), rows[1]["src"].as_str(), rows[2]["value"].as_str()), (Some("C:/a.png"), Some("C:/b.png"), Some("1")));
+        let (pm, _) = export_postman(&c);
+        assert_eq!(pm["item"][0]["request"]["body"]["formdata"][1]["description"], "Pictures");
+    }
+
+    #[test]
+    fn history_masks_named_headers_and_cut_bodies() {
+        let req = json!({ "url": "http://h", "auth": { "type": "apikey", "apikey": { "key": "X-Shop", "value": "S1" } }, "headers": [{ "key": "PRIVATE-TOKEN", "value": "S2" }, { "key": "Idempotency-Key", "value": "keep" }] });
+        let resp = json!({ "reqHeaders": [["x-shop", "S1"]], "headers": [["WWW-Authenticate", "Bearer realm=x"]], "body": "{\"size\":\"5\\\"\",\"token\":\"S3\",\"cut\":\"ab" });
+        let (r, s) = redact_entry(&req, Some(&resp));
+        let text = format!("{r} {s}");
+        for secret in ["S1", "S2", "S3"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert_eq!(r["headers"][1]["value"], "keep");
+        assert_eq!(s["headers"][0][1], "Bearer realm=x");
+    }
+
+    #[test]
+    fn beautify_never_joins_values() {
+        assert_eq!(pretty_json("{\"a\": 1 // note\n, \"b\": 2}", false), None);
+        assert_eq!(pretty_json("{\"a\": \"x\" \"b\": 2}", false), None);
+        assert_eq!(pretty_json("hello world", false), None);
+        assert_eq!(pretty_json("{\"a\":1}\n{\"a\":2}\n", false).unwrap(), "{\n  \"a\": 1\n}\n{\n  \"a\": 2\n}");
+        assert_eq!(pretty_json("[{{a}}{{b}}, {} , [ ] ]", false).unwrap(), "[\n  {{a}}{{b}},\n  {},\n  []\n]");
+        assert_eq!(pretty_xml("<a><b><![CDATA[x<y]]></b></a>").unwrap(), "<a>\n  <b><![CDATA[x<y]]></b>\n</a>");
+    }
+
+    #[test]
+    fn filters_look_past_the_first_items() {
+        let items: Vec<Value> = (0..5000).map(|i| if i == 4000 { json!({ "id": i, "error": "late" }) } else { json!({ "id": i }) }).collect();
+        let root = json!({ "items": items });
+        assert_eq!(json_query_capped(&root, "$.items[*].error", QUERY_MAX, QUERY_NODES).unwrap(), (vec![json!("late")], false));
+        assert_eq!(json_query_capped(&root, "$..*.error", QUERY_MAX, QUERY_NODES).unwrap().0, [json!("late")]);
+    }
+
+    #[test]
+    fn html_is_indented_for_reading() {
+        let h = pretty_html("<!DOCTYPE html><html><head><meta charset=utf-8><script>if(a<b){\n x()}</script></head><body><h1>Demo</h1><p>Hi  <b>you</b> there</p><ul><li>One<li>Two</ul></body></html>", 10_000);
+        assert_eq!(h, "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=utf-8>\n    <script>if(a<b){\n x()}</script>\n  </head>\n  <body>\n    <h1>Demo</h1>\n    <p>Hi <b>you</b> there</p>\n    <ul>\n      <li>One\n      <li>Two\n    </ul>\n  </body>\n</html>");
+        for odd in ["", "<", "</p></p>", "a < b é", "<é>", "<div", "<!-- open", "<p>é<"] {
+            pretty_html(odd, 100);
+        }
+        assert!(matches!(import_text("openapi: 3.0.0\ninfo:\n  title: x\n", "x.yaml"), Err(e) if e.contains("OpenAPI")));
+        let (c, _) = set_cookie("a=1; Max-Age=86400", "https://a.test/", 1_700_000_000_000).unwrap();
+        assert!(c.unwrap().expires.contains("/11/2023 "));
+    }
+
+    #[test]
+    fn html_scripts_do_not_swallow_the_page() {
+        assert_eq!(html_to_text("<p>A</p><script>for(i=0;i<n;i++)x()</SCRIPT><p>B</p>"), "A\n\nB");
+        assert_eq!(html_to_text("<p>A</p><script>open"), "A");
+        // Many '<' and no '>': read once, not once per '<'.
+        let t0 = std::time::Instant::now();
+        assert_eq!(html_to_text(&"<a".repeat(200_000)).len(), 400_000);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
     }
 }
