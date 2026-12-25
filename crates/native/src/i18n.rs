@@ -9180,6 +9180,16 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Các kết quả", "Matches"),
             ("Vẫn còn dòng giống dấu xung đột", "Some lines still look like conflict markers"),
             ("Kết quả còn dòng ======= hoặc ||||||| có thể là dấu xung đột của git sót lại (F8 ở tab Kết quả để tìm). Chỉ lưu nếu các dòng đó là nội dung của file.", "The result still has ======= or ||||||| lines that may be left over from git's conflict markers (press F8 on the Result tab to find them). Save only if those lines belong to the file."),
+            ("\"{name}\" còn bản nháp chưa lưu và đang được mở: đợi mở xong rồi đóng", "\"{name}\" has an unsaved draft and is still being opened: wait for it to open, then close it"),
+            ("Có quá nhiều kết quả nên danh sách bị cắt: chỉ thay trong các file hiện ở đây. File cuối chưa liệt kê hết nên được bỏ qua.", "Too many results, so the list was cut: only the files shown here are changed. The last file is not listed in full and is skipped."),
+            ("Dòng rất dài chỉ hiện phần đầu: các chỗ khớp phía sau cũng được thay.", "Only the start of very long lines is shown: matches further on are replaced too."),
+            ("(chỗ khớp nằm sau phần đầu dòng hiện ở đây)", "(the match is further on in the line than what is shown here)"),
+            ("chưa liệt kê hết: bỏ qua", "not listed in full: skipped"),
+            ("Các file đã stage vừa thay đổi nên chưa commit: xem lại danh sách rồi commit lần nữa", "The staged files have just changed, so nothing was committed: check the list, then commit again"),
+            ("✓ Commit {staged} file đã stage", "✓ Commit {staged} staged files"),
+            ("Lưu các tab đang sửa rồi chỉ commit phần đã stage, đúng như lúc stage: sửa sau đó không vào commit (Ctrl+Enter trong ô message)", "Save the edited tabs, then commit only what is staged, as it was when staged: later edits are not included (Ctrl+Enter in the message box)"),
+            ("Còn file xung đột: giải quyết và stage chúng trong Git trước", "Files still in conflict: resolve and stage them in Git first"),
+            ("File đang được lưu: thử lại sau giây lát", "The file is being saved: try again in a moment"),
         ])
     })
 }
