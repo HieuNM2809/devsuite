@@ -373,12 +373,13 @@ pub struct Api {
     save_quiet: bool,
     /// The status line a failed save left, taken away by the next save that works.
     save_msg: Option<String>,
-    /// Tabs (uid) written into the workspace by a save Relay has not confirmed: they get their
-    /// unsaved mark back when it fails (an edit shown as saved was gone after a restart).
-    writing: Vec<u64>,
-    /// Those of them that were in Relay already, as Relay still has them (uid, request): the
-    /// workspace here holds the edits before Relay does.
-    before: Vec<(u64, Value)>,
+    /// Requests put into the workspace here by the save on its way: taken out again when it fails,
+    /// so a later save does not write edits discarded meanwhile.
+    flight: Vec<NodeWrite>,
+    /// The same for the save waiting behind it (`save_again`).
+    queued: Vec<NodeWrite>,
+    /// What "Try again" writes after a failed save: (tab uid, folder of a new request).
+    retry: Vec<(u64, Option<String>)>,
     /// The save on its way carries edits of the environment editor.
     env_writing: bool,
     /// "Save" in the close question: these tabs close when the save has worked.
@@ -521,8 +522,9 @@ impl Api {
             captured: false,
             save_quiet: false,
             save_msg: None,
-            writing: vec![],
-            before: vec![],
+            flight: vec![],
+            queued: vec![],
+            retry: vec![],
             env_writing: false,
             close_saved: vec![],
             save_retry: false,
@@ -637,7 +639,7 @@ impl Api {
         }
         self.keep.checked = Some(now);
         let cols = self.state.as_ref().map(|s| s["collections"].as_array().map(Vec::as_slice).unwrap_or(&[]));
-        let mut keep = tabs_to_keep(&self.tabs, self.active, cols, &self.before);
+        let mut keep = tabs_to_keep(&self.tabs, self.active, cols);
         if let Some(a) = keep["tabs"].as_array_mut() {
             a.extend(self.keep.waiting.iter().cloned());
         }
@@ -705,28 +707,40 @@ impl Api {
                 self.save_msg = Some(m.clone());
                 self.status = Some((m, true));
             }
-            if !saved {
-                // Not written: these edits exist only here, and their tabs stay open.
+            if saved {
+                self.flight.clear();
+                self.retry.clear();
                 if !self.save_again {
-                    self.close_saved.clear();
+                    self.env_writing = false;
                 }
-                for t in self.tabs.iter_mut().filter(|t| self.writing.contains(&t.uid)) {
-                    t.dirty = true;
-                }
-                self.state_dirty |= self.env_writing;
-            } else if !self.save_again {
-                // A second try worked: tabs not edited since are saved now.
-                let cols = self.state.as_ref().and_then(|s| s["collections"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
-                for t in self.tabs.iter_mut().filter(|t| t.dirty && self.writing.contains(&t.uid)) {
-                    if t.id.as_deref().and_then(|id| find_node(cols, id)).is_some_and(|n| same_req(n, &t.req)) {
-                        t.dirty = false;
-                    }
-                }
-                self.writing.clear();
-                self.before.clear();
-                self.env_writing = false;
-                let close: Vec<u64> = std::mem::take(&mut self.close_saved).into_iter().filter(|u| self.tabs.iter().any(|t| t.uid == *u && !t.dirty)).collect();
+                // Tabs saved again meanwhile wait for that save.
+                let (tabs, queued) = (&self.tabs, &self.queued);
+                let (wait, done): (Vec<u64>, Vec<u64>) = std::mem::take(&mut self.close_saved).into_iter().partition(|u| queued.iter().any(|w| w.uid == *u));
+                let close: Vec<u64> = done.into_iter().filter(|u| tabs.iter().any(|t| t.uid == *u && !t.dirty)).collect();
+                self.close_saved = wait;
                 self.close_tabs(&close);
+            } else if !self.save_again {
+                // Not written: these edits exist only in their tabs, which stay open. (With a save
+                // waiting, that one carries them and decides.)
+                self.close_saved.clear();
+                self.state_dirty |= std::mem::take(&mut self.env_writing);
+                let undone = std::mem::take(&mut self.flight);
+                if let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) {
+                    undo_writes(cols, &undone);
+                }
+                for w in undone {
+                    for t in self.tabs.iter_mut().filter(|t| t.id.as_deref() == Some(w.id.as_str())) {
+                        t.dirty = true;
+                        if w.before.is_none() {
+                            t.id = None;
+                            if let Some(o) = t.req.as_object_mut() {
+                                o.remove("id");
+                            }
+                        }
+                    }
+                    self.retry.retain(|x| x.0 != w.uid);
+                    self.retry.push((w.uid, w.parent));
+                }
             }
             // Changes made while that save was on its way: write the workspace as it is now.
             if std::mem::take(&mut self.save_again) {
@@ -943,6 +957,7 @@ impl Api {
     fn save_state(&mut self, ctx: &egui::Context) {
         if self.no_save {
             self.state_dirty = false;
+            self.queued.clear();
             let close = std::mem::take(&mut self.close_saved);
             self.close_tabs(&close);
             self.status = Some((tr("Chế độ thử: thay đổi không được lưu vào Relay").into(), false));
@@ -957,8 +972,51 @@ impl Api {
             self.save_again = true;
             return;
         }
+        for w in std::mem::take(&mut self.queued) {
+            note_write(&mut self.flight, w);
+        }
         // The status bar says "Đang lưu…" meanwhile.
         self.save = Some(backend::spawn(ctx, relay_call(reqwest::Method::PUT, "/api/state", Some(json!({ "state": state })))));
+    }
+
+    /// "Try again" after a failed save: the requests it carried go back into the workspace as they
+    /// are now (a tab closed since was discarded), then the save is sent.
+    fn retry_save(&mut self, ctx: &egui::Context) {
+        let mut problem = None;
+        for (uid, parent) in std::mem::take(&mut self.retry) {
+            let Some(cols) = self.state.as_mut().and_then(|s| s.get_mut("collections")) else { break };
+            let Some(t) = self.tabs.iter_mut().find(|t| t.uid == uid && t.dirty) else { continue };
+            if let Some((tab, place)) = masked_anywhere(&t.req) {
+                t.req_tab = tab;
+                problem = Some(masked_save_text(&place));
+                continue;
+            }
+            match (t.id.clone(), parent) {
+                (Some(id), _) => {
+                    if put_node(cols, uid, &id, &t.req, &mut self.queued) {
+                        t.dirty = false;
+                    } else {
+                        problem = Some(tr("Request này không còn trong Relay").into());
+                    }
+                }
+                (None, Some(parent)) => {
+                    let mut req = t.req.clone();
+                    req["id"] = json!(new_id());
+                    if add_node(cols, uid, &parent, &req, &mut self.queued) {
+                        t.id = req["id"].as_str().map(str::to_string);
+                        t.req = req;
+                        t.dirty = false;
+                    } else {
+                        problem = Some(tr("Thư mục đã chọn không còn trong Relay: chưa lưu").into());
+                    }
+                }
+                (None, None) => problem = Some(tr("Request này không còn trong Relay").into()),
+            }
+        }
+        self.save_state(ctx);
+        if let Some(m) = problem {
+            self.status = Some((m, true));
+        }
     }
 
     /// Writes the tab's request into the workspace and saves; a new request asks where to go.
@@ -976,8 +1034,7 @@ impl Api {
         }
         match &t.id {
             Some(id) => {
-                note_before(&mut self.before, t.uid, state["collections"].as_array().and_then(|c| find_node(c, id)));
-                if !replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
+                if !put_node(state.get_mut("collections").unwrap_or(&mut Value::Null), t.uid, id, &t.req, &mut self.queued) {
                     // Deleted elsewhere: it is a new request now, so Save can ask where to put it
                     // (it used to stop here, with no way to save the edits).
                     t.id = None;
@@ -986,7 +1043,6 @@ impl Api {
                     return;
                 }
                 t.dirty = false;
-                self.writing.push(t.uid);
                 self.save_state(ctx);
             }
             None => {
@@ -1010,22 +1066,19 @@ impl Api {
             self.status = Some((masked_save_text(&place), true));
             return;
         }
+        let id = new_id();
+        let mut req = t.req.clone();
+        req["id"] = json!(id);
+        req["name"] = json!(name);
         // The folder may have gone (deleted meanwhile): say so, and leave the tab as it was.
-        let Some(parent) = find_node_mut(&mut state["collections"], target) else {
+        if !add_node(&mut state["collections"], t.uid, target, &req, &mut self.queued) {
             self.status = Some((tr("Thư mục đã chọn không còn trong Relay: chưa lưu").into(), true));
             return;
-        };
-        let id = new_id();
-        t.req["id"] = json!(id);
-        t.req["name"] = json!(name);
-        if !parent["items"].is_array() {
-            parent["items"] = json!([]);
         }
-        parent["items"].as_array_mut().unwrap().push(t.req.clone());
+        t.req = req;
         t.id = Some(id);
         t.dirty = false;
         let uid = t.uid;
-        self.writing.push(uid);
         if close {
             self.close_saved.push(uid);
         }
@@ -1036,8 +1089,8 @@ impl Api {
     fn request_close(&mut self, mut uids: Vec<u64>) {
         if self.save.is_some() {
             // Saved a moment ago and not confirmed by Relay yet: these close when it is.
-            let (writing, tabs) = (&self.writing, &self.tabs);
-            let (wait, now): (Vec<u64>, Vec<u64>) = uids.into_iter().partition(|u| writing.contains(u) && tabs.iter().any(|t| t.uid == *u && !t.dirty));
+            let (flight, queued, tabs) = (&self.flight, &self.queued, &self.tabs);
+            let (wait, now): (Vec<u64>, Vec<u64>) = uids.into_iter().partition(|u| flight.iter().chain(queued).any(|w| w.uid == *u) && tabs.iter().any(|t| t.uid == *u && !t.dirty));
             self.close_saved.extend(wait);
             uids = now;
         }
@@ -1126,12 +1179,10 @@ impl Api {
                     }
                 }
                 (Some(id), true) => {
-                    note_before(&mut self.before, t.uid, state["collections"].as_array().and_then(|c| find_node(c, id)));
-                    if replace_node(state.get_mut("collections").unwrap_or(&mut Value::Null), id, &t.req) {
+                    if put_node(state.get_mut("collections").unwrap_or(&mut Value::Null), t.uid, id, &t.req, &mut self.queued) {
                         t.dirty = false;
                         wrote = true;
                         // Closes once Relay has it (see poll): a failed save lost the edits.
-                        self.writing.push(t.uid);
                         self.close_saved.push(t.uid);
                     } else {
                         lost.push(t.req["name"].as_str().unwrap_or("").to_string());
@@ -1658,7 +1709,7 @@ impl Api {
                         if load {
                             self.retry_load(&ctx);
                         } else {
-                            self.save_state(&ctx);
+                            self.retry_save(&ctx);
                         }
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3827,6 +3878,64 @@ fn replace_node(items: &mut Value, id: &str, new: &Value) -> bool {
     false
 }
 
+/// A tab's request put into the workspace here by a save Relay has not confirmed.
+#[derive(Clone, Debug, PartialEq)]
+struct NodeWrite {
+    uid: u64,
+    id: String,
+    /// The request as it was (None: a new one, put into `parent`).
+    before: Option<Value>,
+    wrote: Value,
+    parent: Option<String>,
+}
+
+/// Adds a write; of a request already listed the first state stays the one to go back to.
+fn note_write(list: &mut Vec<NodeWrite>, w: NodeWrite) {
+    match list.iter_mut().find(|x| x.id == w.id) {
+        Some(x) => (x.uid, x.wrote) = (w.uid, w.wrote),
+        None => list.push(w),
+    }
+}
+
+/// Puts an edited request in the place of the saved one; false when that is gone.
+fn put_node(cols: &mut Value, uid: u64, id: &str, req: &Value, list: &mut Vec<NodeWrite>) -> bool {
+    let before = cols.as_array().and_then(|c| find_node(c, id)).cloned();
+    if before.is_none() || !replace_node(cols, id, req) {
+        return false;
+    }
+    note_write(list, NodeWrite { uid, id: id.to_string(), before, wrote: req.clone(), parent: None });
+    true
+}
+
+/// Puts a new request (with its id) at the end of a folder; false when the folder is gone.
+fn add_node(cols: &mut Value, uid: u64, parent: &str, req: &Value, list: &mut Vec<NodeWrite>) -> bool {
+    let Some(p) = find_node_mut(cols, parent) else { return false };
+    if !p["items"].is_array() {
+        p["items"] = json!([]);
+    }
+    p["items"].as_array_mut().unwrap().push(req.clone());
+    note_write(list, NodeWrite { uid, id: req["id"].as_str().unwrap_or("").to_string(), before: None, wrote: req.clone(), parent: Some(parent.to_string()) });
+    true
+}
+
+/// Takes the writes of a failed save out of the workspace: edited requests as they were, new ones
+/// gone. A request deleted since stays deleted, one renamed in the tree since keeps that name.
+fn undo_writes(cols: &mut Value, list: &[NodeWrite]) {
+    for w in list {
+        let Some(b) = &w.before else {
+            remove_node(cols, &w.id);
+            continue;
+        };
+        if let Some(n) = find_node_mut(cols, &w.id) {
+            let renamed = Some(n["name"].clone()).filter(|x| *x != w.wrote["name"]);
+            *n = b.clone();
+            if let Some(name) = renamed {
+                n["name"] = name;
+            }
+        }
+    }
+}
+
 /// Path of nodes from a collection down to the request with this id.
 fn path_to<'a>(items: &'a [Value], id: &str, acc: &mut Vec<&'a Value>) -> bool {
     for it in items {
@@ -5794,6 +5903,11 @@ fn masked_send_text(place: &str) -> String {
     tf(format!("Chưa gửi: {place} còn giá trị đã ẩn (••••). DevSuite không lưu giá trị bí mật; hãy nhập lại."))
 }
 
+/// Why a WebSocket message is not sent: it still holds a masked secret, which would go out as "••••".
+fn masked_message(text: &str) -> Option<String> {
+    text.contains(crate::apix::MASK).then(|| masked_send_text(tr("Tin nhắn")))
+}
+
 /// Why a request with a masked secret is not saved.
 fn masked_save_text(place: &str) -> String {
     tf(format!("Chưa lưu: {place} còn giá trị đã ẩn (••••), lưu sẽ ghi đè giá trị thật trong Relay. Hãy nhập lại giá trị đó rồi lưu."))
@@ -5991,20 +6105,11 @@ fn refill_masked(req: &mut Value, saved: &Value) {
     walk(req, &masked, saved);
 }
 
-/// Remembers a request as Relay has it before a save puts the edited one in its place here; saved
-/// again before Relay confirmed, the first one stays.
-fn note_before(before: &mut Vec<(u64, Value)>, uid: u64, node: Option<&Value>) {
-    if let (Some(n), false) = (node, before.iter().any(|b| b.0 == uid)) {
-        before.push((uid, n.clone()));
-    }
-}
-
 /// The open tabs as written to native-api-tabs.json: a saved request without edits as its id
 /// only; edits and new requests whole, secrets masked. A very big one keeps its id alone.
 /// `cols`: the workspace's collections (None: not loaded), to tell a secret edited here from the
-/// saved one: both would be written as "••••", and the old one came back in its place. After a
-/// save that failed `before` has the request as it still is in Relay.
-fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>, before: &[(u64, Value)]) -> Value {
+/// saved one: both would be written as "••••", and the old one came back in its place.
+fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>) -> Value {
     const MAX: usize = 512 * 1024;
     let mut out = vec![];
     let mut on = 0;
@@ -6016,8 +6121,7 @@ fn tabs_to_keep(tabs: &[Tab], active: usize, cols: Option<&[Value]>, before: &[(
         if t.dirty || t.id.is_none() {
             let (mut req, _) = crate::apix::redact_entry(&t.req, None);
             if let Some(id) = t.id.as_deref() {
-                let there = before.iter().find(|b| b.0 == t.uid).map(|b| &b.1);
-                mark_edited(&mut req, &t.req, there.or_else(|| cols.and_then(|c| find_node(c, id))));
+                mark_edited(&mut req, &t.req, cols.and_then(|c| find_node(c, id)));
             }
             if req.to_string().len() <= MAX {
                 e["req"] = req;
@@ -8683,7 +8787,7 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
         let url = resolve(t.req["url"].as_str().unwrap_or("").trim(), vars);
         let headers: Vec<(String, String)> = t.req["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter().filter(|h| h["enabled"].as_bool() != Some(false) && h["key"].as_str().is_some_and(|k| !k.is_empty())).map(|h| (resolve(h["key"].as_str().unwrap_or(""), vars), resolve(h["value"].as_str().unwrap_or(""), vars))).collect();
         let protocols = resolve(t.req["protocols"].as_str().unwrap_or(""), vars);
-        let place = if url.contains(crate::apix::MASK) { Some("URL") } else if headers.iter().any(|(_, v)| v.contains(crate::apix::MASK)) { Some("Header") } else { None };
+        let place = if url.contains(crate::apix::MASK) { Some("URL") } else if headers.iter().any(|(_, v)| v.contains(crate::apix::MASK)) { Some("Header") } else if protocols.contains(crate::apix::MASK) { Some("Subprotocols") } else { None };
         match place {
             Some(w) => kit::toast(ui.ctx(), kit::Kind::Error, masked_send_text(w)),
             None => t.live = Some(crate::apix::Live::connect(ui.ctx(), &url, headers, &protocols)),
@@ -8783,7 +8887,9 @@ fn live_ui(ui: &mut egui::Ui, p: &Palette, t: &mut Tab, vars: &HashMap<String, S
         }
         if send {
             let text = resolve(&msg, vars);
-            if fmt == "json" && serde_json::from_str::<Value>(&text).is_err() {
+            if let Some(why) = masked_message(&text) {
+                kit::toast(ui.ctx(), kit::Kind::Error, why);
+            } else if fmt == "json" && serde_json::from_str::<Value>(&text).is_err() {
                 kit::toast(ui.ctx(), kit::Kind::Error, tr("Tin nhắn không phải JSON hợp lệ (đổi định dạng sang Chữ để gửi nguyên văn)"));
             } else if let Some(l) = t.live.as_mut() {
                 if !l.send(&text) {
@@ -9574,7 +9680,7 @@ mod pass13_tests {
         let empty = Tab::new(None, blank_request("x"));
         let mut gone = Tab::new(Some("zz".into()), json!({ "id": "zz", "url": "https://h/z" }));
         gone.dirty = true;
-        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols), &[]);
+        let kept = tabs_to_keep(&[clean, empty, edited, gone], 2, Some(cols));
         assert_eq!(kept["tabs"].as_array().unwrap().len(), 3, "an untouched empty tab is not kept");
         assert!(!kept.to_string().contains("s3cret"));
         assert_eq!(kept["tabs"][0], json!({ "id": "b" }));
@@ -9609,7 +9715,7 @@ mod pass13_tests {
             let mut t = Tab::new(Some("a".into()), saved.clone());
             change(&mut t.req);
             t.dirty = true;
-            let kept = tabs_to_keep(&[t], 0, cols, &[]);
+            let kept = tabs_to_keep(&[t], 0, cols);
             tabs_from_kept(&kept, &[saved.clone()]).0.remove(0).1
         };
         // Only the page changed: everything comes back, ready to save.
@@ -9629,23 +9735,44 @@ mod pass13_tests {
     }
 
     #[test]
-    fn a_failed_save_does_not_pass_for_the_saved_secret() {
-        let old = json!({ "type": "request", "id": "a", "url": "https://h/a", "auth": { "type": "bearer", "bearer": { "token": "A" } } });
-        let mut t = Tab::new(Some("a".into()), old.clone());
-        t.req["auth"]["bearer"]["token"] = json!("B");
-        t.dirty = true;
-        // The workspace here has B already, Relay still A.
-        let here = [t.req.clone()];
-        let mut before = vec![];
-        note_before(&mut before, t.uid, Some(&old));
-        note_before(&mut before, t.uid, Some(&here[0]));
-        assert_eq!(before, vec![(t.uid, old.clone())]);
-        let kept = tabs_to_keep(&[t], 0, Some(&here), &before);
-        assert_eq!(kept["tabs"][0]["req"]["auth"]["bearer"]["token"], MASK_EDITED);
-        assert_eq!(tabs_from_kept(&kept, &[old]).0[0].1["auth"]["bearer"]["token"], MASK_EDITED);
-        // Marked once, however many restarts it goes through.
-        let mut hidden = json!({ "note": MASK_EDITED });
-        let plain = hidden.clone();
+    fn a_failed_save_leaves_the_workspace_as_it_was() {
+        let a = |url: &str| json!({ "type": "request", "id": "a", "name": "A", "url": url });
+        let start = json!([{ "type": "collection", "id": "c", "name": "C", "items": [a("1")] }]);
+        let new = json!({ "type": "request", "id": "n", "name": "N", "url": "n" });
+        // An edit and a new request, then the save fails.
+        let (mut cols, mut flight) = (start.clone(), vec![]);
+        assert!(put_node(&mut cols, 1, "a", &a("2"), &mut flight) && add_node(&mut cols, 2, "c", &new, &mut flight));
+        assert_eq!(cols[0]["items"], json!([a("2"), new]));
+        // One saved again behind it: a success of the first leaves the second's own way back.
+        let mut queued = vec![];
+        assert!(put_node(&mut cols, 1, "a", &a("3"), &mut queued));
+        let mut second = cols.clone();
+        undo_writes(&mut second, &queued);
+        assert_eq!(second[0]["items"], json!([a("2"), new]));
+        // Both failed: back to the start, the new one is gone.
+        for w in queued {
+            note_write(&mut flight, w);
+        }
+        assert_eq!(flight.len(), 2);
+        let mut renamed = cols.clone();
+        undo_writes(&mut cols, &flight);
+        assert_eq!(cols, start);
+        // Renamed in the tree meanwhile: that name stays; deleted: it stays deleted.
+        find_node_mut(&mut renamed, "a").unwrap()["name"] = json!("Z");
+        undo_writes(&mut renamed, &flight);
+        assert_eq!(renamed[0]["items"], json!([{ "type": "request", "id": "a", "name": "Z", "url": "1" }]));
+        let mut empty = json!([]);
+        undo_writes(&mut empty, &flight);
+        assert_eq!(empty, json!([]));
+        assert!(!put_node(&mut empty, 1, "a", &a("2"), &mut flight) && !add_node(&mut empty, 2, "c", &new, &mut flight));
+        assert_eq!(flight.len(), 2);
+    }
+
+    #[test]
+    fn an_edited_secret_is_marked_once() {
+        // However many restarts it goes through.
+        let plain = json!({ "note": MASK_EDITED });
+        let mut hidden = plain.clone();
         mark_edited(&mut hidden, &plain, None);
         assert_eq!(hidden, plain);
     }
@@ -9658,6 +9785,9 @@ mod pass13_tests {
         assert_eq!(place(json!({ "auth": { "type": "none", "oauth2": { "clientSecret": m } } })).as_deref(), Some("Authorization (OAuth 2.0)"));
         assert_eq!(place(json!({ "body": { "mode": "none", "formdata": [{ "key": "pw", "value": m }] } })).as_deref(), Some("Body (form-data)"));
         assert!(place(json!({ "message": format!("a {m}") })).is_some());
+        // Nor is such a WebSocket message sent, also with the mark of an edited secret.
+        assert!(masked_message(&format!("{{\"token\":\"{m}\"}}")).is_some() && masked_message(MASK_EDITED).is_some());
+        assert_eq!(masked_message("{\"token\":\"abc\"} •••"), None);
         assert_eq!(place(json!({ "url": "u", "name": m, "params": [{ "key": "a", "value": "b", "description": m }] })), None);
     }
 
