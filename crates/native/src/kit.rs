@@ -496,6 +496,14 @@ fn push_toast(list: &mut Vec<Toast>, t: Toast) {
     }
 }
 
+/// The time toasts are born and age by, in seconds. Not egui's `i.time`, which is when the last
+/// frame BEGAN: a toast raised after a file dialog that blocked the frame, or by a worker while the
+/// app was idle, was born already too old and never seen.
+fn clock() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
 fn toasts_id() -> egui::Id {
     egui::Id::NULL.with("kit-toasts")
 }
@@ -590,7 +598,7 @@ fn toast_estimate(screen: egui::Rect, n: usize) -> Option<egui::Rect> {
 /// `pixels_per_point` for physical pixels. Toasts still fading out count until they are gone.
 #[allow(dead_code)] // For calendar.rs, which hides its WebView2 under toasts.
 pub fn toast_area(ctx: &egui::Context) -> Option<egui::Rect> {
-    let now = ctx.input(|i| i.time);
+    let now = clock();
     let n = ctx.data(|d| d.get_temp::<Vec<Toast>>(toasts_id())).map_or(0, |l| l.iter().filter(|t| now - t.born < t.life()).count());
     if n == 0 {
         return None;
@@ -790,17 +798,16 @@ pub fn loading(ui: &mut egui::Ui, p: &Palette, text: &str) {
 
 /// Shows a toast in the bottom-right corner for a few seconds (errors stay longer).
 pub fn toast(ctx: &egui::Context, kind: Kind, text: impl Into<String>) {
-    let now = ctx.input(|i| i.time);
     let text = text.into();
     log(ctx, kind, text.clone());
     ctx.data_mut(|d| {
-        push_toast(d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id()), Toast { kind, text, born: now });
+        push_toast(d.get_temp_mut_or_default::<Vec<Toast>>(toasts_id()), Toast { kind, text, born: clock() });
     });
     ctx.request_repaint();
 }
 
 pub fn toasts_ui(ctx: &egui::Context, p: &Palette) {
-    let now = ctx.input(|i| i.time);
+    let now = clock();
     // One lock for reading and clearing: a toast raised by a worker in between was removed unseen.
     let mut list = ctx.data_mut(|d| {
         let mut list = d.get_temp::<Vec<Toast>>(toasts_id()).unwrap_or_default();
@@ -1675,6 +1682,33 @@ mod tests {
     }
 
     #[test]
+    fn toasts_raised_outside_a_frame_are_seen() {
+        // The frame's time (0 here, no frame has run) is not what a toast is born at.
+        let ctx = egui::Context::default();
+        let before = clock();
+        super::toast(&ctx, Kind::Error, "after a dialog");
+        let list = ctx.data(|d| d.get_temp::<Vec<Toast>>(toasts_id())).unwrap();
+        assert!(list[0].born >= before && list[0].born <= clock());
+        assert!(toast_area(&ctx).is_some());
+    }
+
+    #[test]
+    fn popups_name_the_place_they_opened_at() {
+        let at = |x: f32| Some(egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(700.0, 500.0)));
+        // Opened for the first time: no place, also while it is moved.
+        let s = popup_start(None, 10, None);
+        assert_eq!(s, PopupStart { pass: 10, rect: None });
+        assert_eq!(popup_start(Some(s), 11, at(5.0)).rect, None);
+        // Opened again later: where it was last seen, and fixed there while it moves on.
+        let s = popup_start(Some(s), 40, at(5.0));
+        assert_eq!(s.rect, at(5.0));
+        let s = popup_start(Some(s), 41, at(90.0));
+        assert_eq!(s, PopupStart { pass: 41, rect: at(5.0) });
+        // Twice in one pass changes nothing.
+        assert_eq!(popup_start(Some(s), 41, at(95.0)), s);
+    }
+
+    #[test]
     fn elided_text_is_one_line() {
         assert!(matches!(one_line("một dòng"), std::borrow::Cow::Borrowed("một dòng")));
         assert_eq!(one_line("a\r\nb\nc\td"), "a b c d");
@@ -1996,6 +2030,22 @@ pub enum PopupEvent {
     Closed,
 }
 
+/// Where a window from [`popup_window`] was opened, and the pass it was last shown in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct PopupStart {
+    pass: u64,
+    rect: Option<egui::Rect>,
+}
+
+/// The place the window's builder names in pass `pass`: fixed while the window stays open, `last`
+/// (where it was last seen) when it opens again.
+fn popup_start(prev: Option<PopupStart>, pass: u64, last: Option<egui::Rect>) -> PopupStart {
+    match prev {
+        Some(s) if pass.saturating_sub(s.pass) <= 1 => PopupStart { pass, rect: s.rect },
+        _ => PopupStart { pass, rect: last },
+    }
+}
+
 /// A separate OS window for one piece of a tool (a Toolbox page, a query tab, a terminal tab…),
 /// with the same look as the whole-tool popouts: a 30 px bar with an icon, the title, a "keep on
 /// top" pin and a "back to the main window" button, then `add` fills the rest.
@@ -2017,14 +2067,27 @@ pub fn popup_window(ctx: &egui::Context, p: &Palette, key: impl std::hash::Hash 
         .with_inner_size([760.0, 560.0])
         .with_min_inner_size([360.0, 240.0])
         .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
-    if let Some(r) = ctx.data(|d| d.get_temp::<egui::Rect>(mem)) {
+    // Only the place it opened at: egui moves the window whenever the builder's place changes, so
+    // naming the live one sent it back a frame during every drag, and undid a maximise.
+    let start_id = egui::Id::NULL.with(("devsuite-popup-start", id));
+    let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+    let start = ctx.data_mut(|d| {
+        let s = popup_start(d.get_temp(start_id), pass, d.get_temp(mem));
+        d.insert_temp(start_id, s);
+        s
+    });
+    if let Some(r) = start.rect {
         b = b.with_position(r.min).with_inner_size(r.size());
     }
     let title = title.to_string();
     let p = *p;
     ctx.show_viewport_immediate(id, b, |ui, _class| {
-        let (closed, outer, inner, min) = ui.ctx().input(|i| (i.viewport().close_requested(), i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().minimized.unwrap_or(false)));
-        if let (Some(o), Some(n), false) = (outer, inner, min) {
+        let (closed, outer, inner, unusual) = ui.ctx().input(|i| {
+            let v = i.viewport();
+            // Not the size of a minimised or maximised window: it opens again at its normal one.
+            (v.close_requested(), v.outer_rect, v.inner_rect, v.minimized.unwrap_or(false) || v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false))
+        });
+        if let (Some(o), Some(n), false) = (outer, inner, unusual) {
             if n.width() > 100.0 && n.height() > 100.0 {
                 ctx.data_mut(|d| d.insert_temp(mem, egui::Rect::from_min_size(o.min, n.size())));
             }
