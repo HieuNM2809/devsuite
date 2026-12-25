@@ -62,7 +62,7 @@ Mỗi công cụ giữ nguyên trạng thái khi bạn chuyển qua lại. File 
 
 ## 1. Database
 
-Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, MongoDB, Redis và Elasticsearch/OpenSearch.
+Công cụ Database là Strata DB Studio. Nó hỗ trợ MySQL/MariaDB, PostgreSQL, SQLite, MongoDB, Redis và Elasticsearch/OpenSearch.
 
 1. Bấm **New connection**, chọn loại CSDL, nhập host, cổng, user và mật khẩu. Có thể kết nối qua SSH tunnel.
 2. Bấm **Test**, rồi **Save**.

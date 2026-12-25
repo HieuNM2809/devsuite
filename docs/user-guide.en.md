@@ -64,7 +64,7 @@ Every tool keeps its state while you switch: open files, terminal sessions, quer
 
 ## 1. Database
 
-The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQLite, SQL Server, MongoDB, Redis and Elasticsearch/OpenSearch.
+The Database tool is Strata DB Studio. It supports MySQL/MariaDB, PostgreSQL, SQLite, MongoDB, Redis and Elasticsearch/OpenSearch.
 
 1. Click **New connection**, pick the engine and enter host, port, user and password. You can also connect through an SSH tunnel.
 2. Click **Test**, then **Save**.
