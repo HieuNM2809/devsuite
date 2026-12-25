@@ -9168,6 +9168,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đã dán vào {n} ô, thêm {added} dòng, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng", "Pasted into {n} cells, added {added} rows, skipped {skipped} read-only or binary cells; press Save to write them to the table"),
             ("Đã dán vào {n} ô, bỏ qua {skipped} ô không sửa được hoặc nhị phân; bấm Lưu để ghi vào bảng", "Pasted into {n} cells, skipped {skipped} read-only or binary cells; press Save to write them to the table"),
             ("Khôi phục dừng giữa chừng ({e}). Cài đặt cũ đã được đặt lại.", "The restore stopped partway ({e}). The old settings were put back."),
+            ("Có nhánh hoặc tag hỏng nên chỉ hiện lịch sử của HEAD: {e}", "A branch or tag is broken, so only the history of HEAD is shown: {e}"),
         ])
     })
 }
