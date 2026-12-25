@@ -9099,6 +9099,9 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Đang dở viết lại lịch sử: bấm Tiếp tục hoặc Huỷ ở thanh phía trên trước.", "A history rewrite is unfinished: press Continue or Abandon in the bar above first."),
             ("HEAD đã đổi từ lúc bật Amend nên chưa sửa commit nào. Xem lại commit cuối rồi bật lại Amend nếu cần.", "HEAD has changed since Amend was ticked, so no commit was amended. Check the last commit, then tick Amend again if needed."),
             ("Phần làm dở đã bị bỏ khi huỷ: chỉ còn quay về {branch}.", "The unfinished step was dropped by the cancel: all that is left is to go back to {branch}."),
+            ("Các tab khác", "Other tabs"),
+            ("Chưa lưu: {place} còn giá trị đã ẩn (••••), lưu sẽ ghi đè giá trị thật trong Relay. Hãy nhập lại giá trị đó rồi lưu.", "Not saved: {place} still has a hidden value (••••), and saving would overwrite the real one in Relay. Enter that value again, then save."),
+            ("Lịch sử không giữ giá trị bí mật: đã dùng giá trị trong request đã lưu, có thể khác lúc gửi.", "The history does not keep secret values: the ones in the saved request were used, which may differ from those sent."),
         ])
     })
 }
