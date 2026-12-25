@@ -332,7 +332,7 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Mở phiên ssh trong tab Terminal của DevSuite", "Open an ssh session in DevSuite's Terminal tab"),
             ("Người dùng", "User"),
             ("Lệnh", "Command"),
-            ("Dừng", "Kill"),
+            ("Dừng", "Stop"),
             ("Lọc dịch vụ…", "Filter services…"),
             ("Trạng thái", "State"),
             ("Mô tả", "Description"),
