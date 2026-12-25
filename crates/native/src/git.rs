@@ -2090,13 +2090,17 @@ fn build_patch(header: &[String], parts: &[PatchPart], reverse: bool) -> Option<
         // glue them together. Its own '+' twin (only the newline differs) goes with it; anything
         // else cannot be a patch.
         let mut twin = None;
-        if reverse {
-            if let Some(i) = (0..part.lines.len()).find(|&i| part.lines[i].starts_with('-') && is_picked(i) && last_line(i)) {
+        if let Some(i) = (0..part.lines.len()).find(|&i| part.lines[i].starts_with('-') && last_line(i)) {
+            let is_twin = |j: usize| !last_line(j) && part.lines[j][1..].trim_end_matches('\r') == part.lines[i][1..].trim_end_matches('\r');
+            if reverse && is_picked(i) {
                 match added(i + 1, false).as_slice() {
                     [] => {}
-                    [j] if part.lines[*j][1..] == part.lines[i][1..] => twin = Some(*j),
+                    [j] if is_twin(*j) => twin = Some(*j),
                     _ => return None,
                 }
+            } else if !reverse && !is_picked(i) && added(i + 1, true).into_iter().any(is_twin) {
+                // Forward: staging the twin alone would keep the line twice.
+                twin = Some(i);
             }
         }
         for (i, l) in part.lines.iter().enumerate() {
@@ -2125,7 +2129,9 @@ fn build_patch(header: &[String], parts: &[PatchPart], reverse: bool) -> Option<
                 }
                 // The old last line has no newline and a picked line comes after it: it gets one.
                 Some('-') if !reverse && last_line(i) && !added(i + 1, true).is_empty() => {
-                    body.push_str(&format!("{l}\n{}\n+{rest}", part.lines[i + 1]));
+                    // The newline of the lines after it (CRLF or LF).
+                    let cr = if !rest.ends_with('\r') && part.lines[added(i + 1, true)[0]].ends_with('\r') { "\r" } else { "" };
+                    body.push_str(&format!("{l}\n{}\n+{rest}{cr}", part.lines[i + 1]));
                     oc += 1;
                     nc += 1;
                     // Its marker is written already.
@@ -7912,6 +7918,12 @@ mod tests {
         assert_eq!(p, format!("{HEAD}@@ -1,2 +1,2 @@\n a\n-last\n\\ No newline at end of file\n+last\n"));
         let p = build_patch(&header(), &[part(1, 1, &l, Some(&[1, 4]))], true).unwrap();
         assert_eq!(p, format!("{HEAD}@@ -1,2 +1,3 @@\n a\n-last\n\\ No newline at end of file\n+last\n+new\n"));
+        // Staging only its twin adds the newline, not the line a second time.
+        let p = build_patch(&header(), &[part(1, 1, &l, Some(&[3]))], false).unwrap();
+        assert_eq!(p, format!("{HEAD}@@ -1,2 +1,2 @@\n a\n-last\n\\ No newline at end of file\n+last\n"));
+        // CRLF: the old last line gets the line end the file uses.
+        let p = build_patch(&header(), &[part(1, 1, &[" a\r", "-last", "\\ No newline at end of file", "+last\r", "+new\r"], Some(&[4]))], false).unwrap();
+        assert_eq!(p, format!("{HEAD}@@ -1,2 +1,3 @@\n a\r\n-last\n\\ No newline at end of file\n+last\r\n+new\r\n"));
         // Another last line in its place, kept: refused.
         assert!(build_patch(&header(), &[part(1, 1, &["-last", "\\ No newline at end of file", "+other"], Some(&[0]))], true).is_none());
     }
