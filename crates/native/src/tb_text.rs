@@ -1104,7 +1104,9 @@ pub mod ops {
     fn find_regex(f: &Find) -> Result<regex::Regex, String> {
         let mut pat = if f.regex { f.find.to_string() } else { regex::escape(f.find) };
         if f.whole_word {
-            pat = format!(r"\b(?:{pat})\b");
+            // Half boundaries: no word character just outside the match. "\b" also asked for one just
+            // inside, so "C++" or "$100" was never found.
+            pat = format!(r"\b{{start-half}}(?:{pat})\b{{end-half}}");
         }
         // crlf: "$" also matches before the "\r\n" of a Windows file (it matched on its last line only).
         regex::RegexBuilder::new(&pat).case_insensitive(f.ignore_case).multi_line(true).crlf(true).size_limit(1 << 23).build().map_err(|e| e.to_string())
@@ -1544,7 +1546,10 @@ pub mod ops {
                 let ncols = rows.iter().map(Vec::len).max().unwrap_or(0);
                 let pick = parse_cols(o.cols, ncols)?;
                 let full = rows.len().saturating_mul(pick.len()) <= FILL_MAX;
-                let rows: Vec<Vec<String>> = rows.into_iter().map(|r| pick.iter().filter(|&&i| full || i < r.len()).map(|&i| tidy(r.get(i).cloned().unwrap_or_default())).collect()).collect();
+                // In a huge table only the cells missing at the END are left out: without the ones
+                // before, the later values moved to another column.
+                let count = |r: &Vec<String>| if full { pick.len() } else { pick.iter().rposition(|&i| i < r.len()).map_or(0, |k| k + 1) };
+                let rows: Vec<Vec<String>> = rows.into_iter().map(|r| pick[..count(&r)].iter().map(|&i| tidy(r.get(i).cloned().unwrap_or_default())).collect()).collect();
                 Ok((write_table(&rows, o.to), rows.len(), pick.len()))
             }
             ColMode::Split => {
@@ -2278,6 +2283,31 @@ pub mod ops {
                 assert_eq!((rows, cols), (5001, 20_001));
                 assert!(t.len() < 1_000_000, "{}", t.len());
             }
+        }
+
+        #[test]
+        fn big_ragged_tables_keep_their_columns() {
+            // 1001 rows of 2000 picked columns: over FILL_MAX. The short rows only have column 1.
+            let s = format!("{}\n{}", ",".repeat(1999), "x\n".repeat(1000));
+            let o = ColOpts { from: Delim::Comma, to: TableOut::Csv, cols: "3,1-1999", ..co() };
+            let (t, rows, cols) = columns_tool(&s, &o).unwrap();
+            assert_eq!((rows, cols), (1001, 2000));
+            assert!(rows * cols > FILL_MAX);
+            assert_eq!(t.lines().nth(1), Some(",x"));
+            assert_eq!(t.lines().nth(1000), Some(",x"));
+        }
+
+        #[test]
+        fn whole_words_may_start_or_end_with_a_symbol() {
+            let n = |s: &str, find: &'static str| find_replace(s, &Find { whole_word: true, ..fr(find, "") }).unwrap().1;
+            assert_eq!(n("C++ is fast, C++", "C++"), 2);
+            assert_eq!(n("C++x", "C++"), 0);
+            assert_eq!(n("pay $100 now, $1000", "$100"), 1);
+            assert_eq!(n("open .env, #tag", ".env"), 1);
+            assert_eq!(n("open .env, #tag", "#tag"), 1);
+            assert_eq!(n("đa đan", "đa"), 1);
+            let re = Find { whole_word: true, regex: true, ..fr(r"\$\d+", "") };
+            assert_eq!(find_replace("a $5 b", &re).unwrap().1, 1);
         }
 
         #[test]
@@ -3198,7 +3228,14 @@ impl State {
         }
     }
 
-    fn copy_output(&self, ctx: &egui::Context) {
+    fn copy_output(&mut self, ctx: &egui::Context) {
+        // The keys come before this frame's refresh, and a worker leaves the previous output in
+        // place while it runs: that one was copied as if it were the new result.
+        self.refresh(ctx);
+        if self.job.is_some() {
+            kit::toast(ctx, kit::Kind::Info, t("Đang xử lý, chưa sao chép được: thử lại khi xong"));
+            return;
+        }
         let s = self.output_text();
         if s.is_empty() {
             kit::toast(ctx, kit::Kind::Info, t("Không có gì để sao chép"));
@@ -3684,7 +3721,7 @@ impl State {
             pane_head(ui, p, title, &info, if stats { 3 } else { 4 }, |ui| {
                 kit::icon_btn(ui, p, "keyboard", t("Phím tắt:\nCtrl+Shift+C  sao chép kết quả\nCtrl+Shift+S  dùng kết quả làm đầu vào"));
                 // Disabled with the reason on hover while there is no result.
-                copy = ui.add_enabled(can_copy, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", if can_copy { t("Sao chép kết quả (Ctrl+Shift+C)") } else { t("Không có gì để sao chép") })).clicked();
+                copy = ui.add_enabled(can_copy && self.job.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "copy", if can_copy { t("Sao chép kết quả (Ctrl+Shift+C)") } else { t("Không có gì để sao chép") })).clicked();
                 save = ui.add_enabled(can_copy && self.job.is_none(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "save", if can_copy { t("Lưu kết quả ra tệp") } else { t("Không có gì để lưu") })).clicked();
                 if !stats {
                     swap = ui.add_enabled(can_swap, |ui: &mut egui::Ui| kit::icon_btn(ui, p, "swap", t("Dùng kết quả làm đầu vào (Ctrl+Shift+S)"))).clicked();
@@ -3945,9 +3982,25 @@ fn editor(ui: &mut egui::Ui, p: &Palette, text: &mut dyn egui::TextBuffer, inter
     if text.as_str().len() > SHOW_MAX {
         ui.label(RichText::new(t("Văn bản lớn: chỉ hiện phần đầu, không sửa được. Công cụ, sao chép và lưu vẫn dùng toàn bộ.")).size(12.0).color(p.fg2));
         let mut head = shown_part(text.as_str());
-        return editor_box(ui, p, &mut head, interactive, true, &[], hint);
+        let resp = editor_box(ui, p, &mut head, interactive, true, &[], hint);
+        copy_whole(ui.ctx(), head, text.as_str());
+        return resp;
     }
     editor_box(ui, p, text, interactive, wrap, marks, hint)
+}
+
+/// Select all and copy in a partly shown text (`head` of `full`) copies the full text: the editor
+/// only knows the part it was given.
+fn copy_whole(ctx: &egui::Context, head: &str, full: &str) {
+    ctx.output_mut(|o| {
+        for c in &mut o.commands {
+            if let egui::OutputCommand::CopyText(s) = c {
+                if s == head {
+                    *s = full.to_string();
+                }
+            }
+        }
+    });
 }
 
 /// The start of a text, at most `SHOW_MAX` bytes, cut between characters.
@@ -4410,6 +4463,56 @@ mod tests {
         // "ệ" is 3 bytes and SHOW_MAX is not a multiple of 3.
         let big = "ệ".repeat(SHOW_MAX / 3 + 10);
         assert_eq!(shown_part(&big).len(), SHOW_MAX - SHOW_MAX % 3);
+    }
+
+    fn copied(o: &egui::PlatformOutput) -> Vec<String> {
+        o.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn select_all_and_copy_takes_the_hidden_part_too() {
+        let ctx = egui::Context::default();
+        let p = crate::theme::by_id("dark");
+        let full = "ab cd ef\n".repeat(SHOW_MAX / 9 + 100);
+        let key = |key: egui::Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        let frame = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput { events, modifiers: egui::Modifiers::COMMAND, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut s = full.as_str();
+                editor(ui, &p, &mut s, true, true, &[], "").request_focus();
+            });
+            out.textures_delta.clear();
+            copied(&out.platform_output)
+        };
+        assert!(frame(vec![]).is_empty());
+        let got = frame(vec![key(egui::Key::A), egui::Event::Copy]);
+        assert!(got.last().is_some_and(|s| *s == full));
+        // A smaller selection is copied as it is.
+        copy_whole(&ctx, "ab", "abc");
+        ctx.copy_text("b".into());
+        copy_whole(&ctx, "ab", "abc");
+        assert_eq!(ctx.output(copied).last().map(String::as_str), Some("b"));
+    }
+
+    #[test]
+    fn a_running_worker_leaves_nothing_to_copy() {
+        let ctx = egui::Context::default();
+        let mut s = State::default();
+        s.opts.cat = Cat::Case;
+        s.opts.case = Case::Upper;
+        s.set_input("ab ".repeat(BIG / 3 + 1));
+        // A worker that has not answered yet, with the output of an older text still there.
+        s.out.text = "old".into();
+        let (tx, rx) = mpsc::channel();
+        s.job = Some(((s.gen, s.opts.clone()), rx));
+        s.copy_output(&ctx);
+        assert!(ctx.output(copied).is_empty());
+        drop(tx);
+        // A small text changed just before the keys: its new result is copied, not the old one.
+        s.job = None;
+        s.set_input("xy".into());
+        s.copy_output(&ctx);
+        assert_eq!(ctx.output(copied), vec!["XY".to_string()]);
     }
 
     #[test]
