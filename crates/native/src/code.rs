@@ -528,7 +528,11 @@ struct Find {
     replace: bool,
     cur: usize,
     focus: bool,
-    key: u64,
+    /// What `matches` were last asked for: the query and options, the scope, the document and its
+    /// edit counter. None: not searched yet.
+    asked: Option<(u64, Option<(usize, usize)>, u64, u64)>,
+    /// "Replace" was used: go to the next match once the matches are listed again.
+    advance: bool,
     matches: Vec<(usize, usize)>,
     error: Option<String>,
     /// Replace keeps the case of what it replaces (foo → bar, Foo → Bar, FOO → BAR).
@@ -557,6 +561,40 @@ struct Find {
 const SCOPE_COPY_MAX: usize = 8 << 20;
 
 impl Find {
+    /// Lists the matches in `d` again when the query, the options, the scope or the text changed.
+    /// Returns the match to select: for a new question or after "Replace" only. An edit, or going
+    /// to another tab, selects nothing: the next key typed would replace what was selected.
+    fn refresh(&mut self, d: &Doc) -> Option<(usize, usize)> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&self.q, self.case, self.word, self.regex).hash(&mut h);
+        // The edit counter, not the text: hashing a big file every frame was the cost.
+        let now = (h.finish(), self.scope, d.id, d.ver);
+        if self.asked == Some(now) {
+            return None;
+        }
+        let ask = match self.asked.replace(now) {
+            None => true,
+            // The scope moves by itself with an edit: that is no new question.
+            Some((q, scope, doc, ver)) => doc == d.id && (q != now.0 || (scope != now.1 && ver == d.ver)),
+        };
+        let go = std::mem::take(&mut self.advance) || ask;
+        self.matches.clear();
+        self.error = None;
+        if !self.q.is_empty() {
+            match find_regex(&self.q, self.regex, self.case, self.word) {
+                Ok(re) => {
+                    let scope = self.scope.map(|(a, b)| (byte_of(&d.text, a), byte_of(&d.text, b)));
+                    self.matches = find_matches(&d.text, &re, scope, FIND_MAX);
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
+        let c = d.last_cursor.map(|c| c.0.min(c.1)).unwrap_or(0);
+        self.cur = self.matches.iter().position(|m| m.0 >= c).unwrap_or(0);
+        self.matches.get(self.cur).copied().filter(|_| go)
+    }
+
     /// Remembers `d` as the text `scope` belongs to.
     fn snap(&mut self, d: &Doc) {
         if self.scope.is_none() {
@@ -705,6 +743,8 @@ enum Cmd {
     Reveal,
     AutoSave,
     Preview,
+    /// The preview in the other group, the source kept in this one.
+    PreviewSide,
     TrimOnSave,
     Split,
     MoveToOtherGroup,
@@ -810,7 +850,8 @@ const COMMANDS: &[(&str, &str, Cmd)] = &[
     ("Explorer: Hiện file hiện tại", "", Cmd::Reveal),
     ("File: Sao chép đường dẫn của file hiện tại", "Shift+Alt+C", Cmd::CopyPath),
     ("File: Sao chép đường dẫn tương đối của file hiện tại", "", Cmd::CopyRelPath),
-    ("Markdown: Mở preview", "Ctrl+Shift+V", Cmd::Preview),
+    ("View: Mở preview", "Ctrl+Shift+V", Cmd::Preview),
+    ("View: Mở preview bên cạnh", "", Cmd::PreviewSide),
 ];
 
 pub struct Code {
@@ -849,6 +890,8 @@ pub struct Code {
     group_rects: [egui::Rect; 2],
     /// A tab being dragged: (doc, from group).
     drag_tab: Option<(u64, usize)>,
+    /// The tables of the CSV previews, by the id of the tab they show.
+    csv: HashMap<u64, CsvView>,
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO=multi=<word>: cursors on the first matches.
     demo_multi: Option<String>,
     /// Test switch DEVSUITE_NATIVE_CODE_DEMO: commands to run once the first file is loaded.
@@ -1285,20 +1328,28 @@ fn ft_badge(name: &str) -> (&'static str, Color32) {
         "xml" | "svg" => ("<>", c(0x0060ac)),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp" => ("▣", c(0x26a269)),
         "lock" => ("🔒", c(0x8b949e)),
+        "csv" | "tsv" => ("▦", c(0x26a269)),
         "mmd" => ("◇", c(0xff3670)),
         _ => ("≡", c(0x8b949e)),
     }
 }
 
 /// The file's icon centered on `c`, as in the Explorer: its typed badge, or for a file without
-/// one the 14 px `file` icon. `badge` overrides the badge (the "±" of a diff tab).
+/// one the 14 px `file` icon (pictures, tables and locks have icons too: their signs were tiny). `badge` overrides the badge (the "±" of a diff tab).
 fn file_icon(ui: &egui::Ui, c: egui::Pos2, name: &str, badge: Option<(&str, Color32)>) {
     let (b, color) = badge.unwrap_or_else(|| ft_badge(name));
     // Some of the brand colours are too pale on a light theme.
     let p = crate::theme::current(ui.ctx());
     let color = crate::theme::readable_on(color, &[p.bg, p.panel], p.fg, 3.0);
-    if b == "≡" {
-        crate::icons::paint(ui, egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), "file", 14.0, color);
+    let icon = match b {
+        "≡" => "file",
+        "▣" => "image",
+        "▦" => "table",
+        "🔒" => "lock",
+        _ => "",
+    };
+    if !icon.is_empty() {
+        crate::icons::paint(ui, egui::Rect::from_center_size(c, egui::vec2(14.0, 14.0)), icon, 14.0, color);
     } else {
         let g = ui.painter().layout_no_wrap(b.to_string(), egui::FontId::monospace(9.5), color);
         ui.painter().galley(egui::pos2(c.x - g.size().x / 2.0, cap_top(&g, c.y, 9.5)), g, color);
@@ -1429,6 +1480,9 @@ fn start_cards_per_row(col: f32) -> usize {
     }
 }
 
+/// Width of the button that lists all tabs, right of a full tab row.
+const TAB_LIST_W: f32 = 34.0;
+
 /// Width of a search option toggle (`opt_btn`).
 const OPT_W: f32 = 28.0;
 
@@ -1450,7 +1504,8 @@ fn opt_btn(ui: &mut egui::Ui, p: &Palette, label: &str, tip: &str, on: bool, ena
 }
 
 /// The find bar's measures over an editor `area` wide: (bar width, text box width, status width,
-/// compact). Compact: the toggles and the replace buttons go on rows of their own.
+/// compact). Compact: the toggles (with the status) and the replace buttons go on rows of their
+/// own, so the box is not squeezed.
 fn find_bar_sizes(area: f32) -> (f32, f32, f32, bool) {
     let w = (area - 32.0).clamp(240.0, 500.0);
     let info = if w < 430.0 { 60.0 } else { 96.0 };
@@ -1458,8 +1513,10 @@ fn find_bar_sizes(area: f32) -> (f32, f32, f32, bool) {
     let rest = 24.0 + 6.0 + 6.0 + info + 6.0 + 76.0;
     let toggles = 4.0 * OPT_W + 4.0 * 2.0 + 4.0;
     let compact = w - rest - toggles < 70.0;
-    let left = w - rest - if compact { 0.0 } else { toggles };
-    (w, left.clamp(60.0, 180.0), info, compact)
+    if compact {
+        return (w, (w - rest + info).clamp(60.0, 180.0), 0.0, true);
+    }
+    (w, (w - rest - toggles).clamp(60.0, 180.0), info, false)
 }
 
 /// Room above the first line for the find bar over it, or the bar would hide the first lines (and
@@ -1488,8 +1545,9 @@ fn crumbs_skip(widths: &[f32], dirs: usize, sep: f32, dots: f32, room: f32) -> u
     (0..=dirs).find(|s| total(*s) <= room).unwrap_or(dirs)
 }
 
-/// Draws the breadcrumbs in a row `room` wide; returns the one clicked.
-fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: &str) -> Option<Crumb> {
+/// Draws the breadcrumbs in a row `room` wide; returns the one clicked. `file_tip`: what a click
+/// on the file does (its path where it does nothing).
+fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: &str, file_tip: &str) -> Option<Crumb> {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(room, 28.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let cy = rect.center().y;
@@ -1506,7 +1564,9 @@ fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: 
             Crumb::Dir(_, n) | Crumb::File(n) | Crumb::Sym(_, n, _) => n.clone(),
         }
     };
-    let widths: Vec<f32> = crumbs.iter().map(|c| icon_w(c) + lay(&crate::kit::elide(ui, &label(c), 220.0, size), p.fg3).size().x + 8.0).collect();
+    // The longest a crumb gets: more in a wide pane.
+    let cap = (room * 0.6).clamp(220.0, 600.0);
+    let widths: Vec<f32> = crumbs.iter().map(|c| icon_w(c) + lay(&crate::kit::elide(ui, &label(c), cap, size), p.fg3).size().x + 8.0).collect();
     let sep_g = lay("›", p.fg3);
     let sep_w = sep_g.size().x + 8.0;
     let dots_w = lay("…", p.fg3).size().x + 8.0;
@@ -1527,14 +1587,16 @@ fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: 
     }
     let n = crumbs.len();
     for (i, c) in crumbs.iter().enumerate().skip(skip) {
-        let w = widths[i];
+        // No room for all of them: the last one shown is cut with "…", not in the middle of a letter.
+        let left = rect.right() - x;
+        let w = widths[i].min(left);
         let r = egui::Rect::from_min_size(egui::pos2(x, cy - 11.0), egui::vec2(w, 22.0)).intersect(rect);
         let cr = ui.interact(r, ui.make_persistent_id(("code-crumb", i)), egui::Sense::click());
         let hover = cr.hovered();
         if hover {
             painter.rect_filled(r, 4.0, p.bg2);
         }
-        let last = i + 1 == n;
+        let last = i + 1 == n || left - w < sep_w + 40.0;
         let color = if hover || last { p.fg } else { p.fg3 };
         let mut tx = x + 4.0;
         match c {
@@ -1548,14 +1610,15 @@ fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: 
             Crumb::Dir(..) => {}
         }
         tx += icon_w(c);
-        let g = lay(&crate::kit::elide(ui, &label(c), 220.0, size), color);
+        // Half a pixel more: a label that fits exactly is not cut.
+        let g = lay(&crate::kit::elide(ui, &label(c), cap.min(w - icon_w(c) - 7.5), size), color);
         painter.galley(egui::pos2(tx, cap_top(&g, cy, size)), g, color);
         let tip = match c {
             Crumb::Dir(path, _) => {
                 let dir = path.display();
                 crate::i18n::tf(format!("{dir} — bấm để hiện trong Explorer"))
             }
-            Crumb::File(_) => crate::i18n::t("Đi tới symbol… (Ctrl+Shift+O)").to_string(),
+            Crumb::File(_) => file_tip.to_string(),
             Crumb::Sym(line, name, kind) => {
                 let kind = kind.label();
                 crate::i18n::tf(format!("{kind} {name} — dòng {line}"))
@@ -1569,9 +1632,10 @@ fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: 
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         x += w;
-        if !last {
-            sep(&mut x);
+        if last {
+            break;
         }
+        sep(&mut x);
     }
     if skip > 0 {
         resp.on_hover_text(full);
@@ -1580,7 +1644,125 @@ fn crumbs_ui(ui: &mut egui::Ui, p: &Palette, crumbs: &[Crumb], room: f32, full: 
 }
 
 fn previewable(d: &Doc) -> bool {
-    matches!(d.body, Body::Preview(_)) || (d.is_text() && (matches!(d.lang, Lang::Markdown | Lang::Mermaid) || d.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"))))
+    d.is_text() && (matches!(d.lang, Lang::Markdown | Lang::Mermaid | Lang::Csv | Lang::Tsv) || d.path.as_ref().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg")))
+}
+
+/// The most of a CSV file its preview shows: every cell costs memory besides its text.
+const CSV_BYTES: usize = 8 << 20;
+const CSV_CELLS: usize = 1_000_000;
+/// Heights of the CSV preview's rows, header and footer.
+const CSV_ROW: f32 = 27.0;
+const CSV_HEAD: f32 = 31.0;
+const CSV_FOOT: f32 = 27.0;
+
+/// The table preview of a CSV / TSV tab, made from its text of version `ver`.
+struct CsvView {
+    ver: u64,
+    tsv: bool,
+    table: crate::tb_table::Table,
+    /// The rows in the order shown.
+    order: Vec<u32>,
+    /// Columns of numbers stand on the right.
+    numeric: Vec<bool>,
+    /// Column widths; measured when first drawn.
+    widths: Vec<f32>,
+    /// (column, descending)
+    sort: Option<(usize, bool)>,
+    /// Only the start of the file is shown.
+    cut: bool,
+}
+
+/// Where to stop reading `text` so that at most `max_bytes` and about `max_cells` (of `cells`
+/// estimated in the whole) are read: after a line break when there is one, else on a char.
+fn csv_cut(text: &str, cells: usize, max_bytes: usize, max_cells: usize) -> usize {
+    let mut n = text.len().min(max_bytes);
+    if cells > max_cells {
+        n = n.min((text.len() as f64 * (max_cells as f64 / cells as f64)) as usize);
+    }
+    if n >= text.len() {
+        return text.len();
+    }
+    if let Some(i) = text.as_bytes()[..n].iter().rposition(|b| *b == b'\n') {
+        return i + 1;
+    }
+    while !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
+fn csv_view(text: &str, ver: u64, tsv: bool, sort: Option<(usize, bool)>) -> CsvView {
+    use crate::tb_table as tb;
+    let text = tb::strip_bom(text);
+    let delim = if tsv { b'\t' } else { tb::detect_delimiter(text) };
+    let end = csv_cut(text, tb::estimate_cells(text, delim), CSV_BYTES, CSV_CELLS);
+    let table = tb::Table::from_records(tb::parse_records(&text[..end], delim), true);
+    let sample: Vec<u32> = (0..table.rows.len().min(1000) as u32).collect();
+    let numeric = tb::col_kinds(&table, &sample).iter().map(|(k, _)| matches!(k, tb::CellKind::Int | tb::CellKind::Float)).collect();
+    let sort = sort.filter(|(c, _)| *c < table.cols());
+    let mut order: Vec<u32> = (0..table.rows.len() as u32).collect();
+    if let Some((c, desc)) = sort {
+        tb::sort_view(&table, &mut order, c, desc);
+    }
+    CsvView { ver, tsv, table, order, numeric, widths: vec![], sort, cut: end < text.len() }
+}
+
+/// A click on the header of column `c`: up, down, then the file's own order again.
+fn next_sort(cur: Option<(usize, bool)>, c: usize) -> Option<(usize, bool)> {
+    match cur {
+        Some((x, false)) if x == c => Some((c, true)),
+        Some((x, true)) if x == c => None,
+        _ => Some((c, false)),
+    }
+}
+
+/// A cell on one line, as drawn: its first 300 chars, line breaks as ↵.
+fn csv_cell(s: &str) -> String {
+    s.chars().filter(|c| *c != '\r').take(300).map(|c| match c {
+        '\n' => '↵',
+        '\t' => ' ',
+        c => c,
+    }).collect()
+}
+
+/// What tells tabs of one file name apart: the last folder names that differ ("net" and "http"
+/// for net/mod.rs and http/mod.rs). Tabs with a name of their own are not in the map.
+fn tab_hints(tabs: &[(u64, &Path)]) -> HashMap<u64, String> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let dirs = |p: &Path| -> Vec<String> { p.parent().map(|d| d.components().filter_map(|c| match c {
+        std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+        _ => None,
+    }).collect()).unwrap_or_default() };
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (_, p)) in tabs.iter().enumerate() {
+        by_name.entry(name(p)).or_default().push(i);
+    }
+    let mut out = HashMap::new();
+    for list in by_name.into_values().filter(|l| l.len() > 1) {
+        for &i in &list {
+            let (id, path) = tabs[i];
+            let others: Vec<Vec<String>> = list.iter().filter(|&&j| !same_path(tabs[j].1, path)).map(|&j| dirs(tabs[j].1)).collect();
+            if others.is_empty() {
+                continue;
+            }
+            let own = dirs(path);
+            let tail = |d: &[String], n: usize| d[d.len().saturating_sub(n)..].join("\\");
+            let n = (1..=own.len()).find(|&n| others.iter().all(|o| !tail(o, n).eq_ignore_ascii_case(&tail(&own, n)))).unwrap_or(own.len());
+            let hint = tail(&own, n);
+            out.insert(id, if hint.is_empty() { path.parent().map(|d| d.display().to_string()).unwrap_or_default() } else { hint });
+        }
+    }
+    out
+}
+
+/// A tab's name as shown: a preview says that it is one.
+fn tab_label(d: &Doc) -> String {
+    if matches!(d.body, Body::Preview(_)) {
+        let name = &d.name;
+        crate::i18n::tf(format!("Xem trước: {name}"))
+    } else {
+        d.name.clone()
+    }
 }
 
 fn human_size(n: u64) -> String {
@@ -1588,6 +1770,37 @@ fn human_size(n: u64) -> String {
         0..=1023 => format!("{n} B"),
         1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.0),
         _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+/// A picture in the middle of `rect`, shrunk to fit: squares show through it only where it is
+/// transparent, and its size stands in the corner.
+fn picture(ui: &egui::Ui, p: &Palette, rect: egui::Rect, tex: &egui::TextureHandle, size: egui::Vec2, bytes: u64) {
+    let room = rect.shrink(24.0);
+    let s = (room.width() / size.x.max(1.0)).min(room.height() / size.y.max(1.0)).clamp(0.01, 1.0);
+    let r = egui::Rect::from_center_size(rect.center(), size * s);
+    checkerboard(ui, r, p);
+    ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    ui.painter().rect_stroke(r, 0.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+    let info = format!("{} × {}   {}   {:.0}%", size.x as u32, size.y as u32, human_size(bytes), s * 100.0);
+    let g = ui.painter().layout_no_wrap(info, egui::FontId::proportional(12.0), p.fg2);
+    let ir = egui::Rect::from_min_size(egui::pos2(rect.right() - g.size().x - 28.0, rect.bottom() - g.size().y - 20.0), g.size() + egui::vec2(16.0, 8.0));
+    ui.painter().rect_filled(ir, 6.0, p.bg2.gamma_multiply(0.92));
+    ui.painter().galley(ir.min + egui::vec2(8.0, 4.0), g, p.fg2);
+}
+
+/// A picture being loaded, loaded, or what went wrong.
+fn picture_ui(ui: &mut egui::Ui, p: &Palette, rect: egui::Rect, got: Option<Result<(egui::TextureHandle, egui::Vec2), String>>, bytes: u64) {
+    match got {
+        None => {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 40.0))), |ui| crate::kit::spinner(ui, 40.0, p.fg3));
+        }
+        Some(Ok((tex, size))) => picture(ui, p, rect, &tex, size, bytes),
+        Some(Err(e)) => {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                crate::kit::empty_state(ui, p, "image", RichText::new(crate::i18n::tf(format!("Không hiển thị được ảnh: {e}"))).size(14.0).color(p.fg), "", |_| {});
+            });
+        }
     }
 }
 
@@ -1904,6 +2117,7 @@ impl Code {
             other: None,
             group_rects: [egui::Rect::NOTHING; 2],
             drag_tab: None,
+            csv: HashMap::new(),
             demo_multi: None,
             demo_late: vec![],
             demo_diff: false,
@@ -1959,7 +2173,7 @@ impl Code {
                 c.open_file(ctx, &p, false, None);
             }
             // DEVSUITE_NATIVE_CODE_DEMO=search=<q>,find=<q>,scm,quick,palette,term,outline,
-            // wrap,minimap,changes,split,zen,side,diff — screenshots only.
+            // wrap,minimap,changes,split,zen,side,diff,preview,preview-side,open=<file> — screenshots only.
             for part in std::env::var("DEVSUITE_NATIVE_CODE_DEMO").unwrap_or_default().split(',') {
                 let (k, v) = part.split_once('=').unwrap_or((part, ""));
                 match k {
@@ -1979,21 +2193,20 @@ impl Code {
                     "multi" => c.demo_multi = Some(v.into()),
                     "outline" => c.pane = Pane::Outline,
                     "side" => c.side_over = true,
+                    // Another tab, beside the first one (a path in the open folder).
+                    "open" => {
+                        if let Some(f) = c.root.as_ref().map(|r| r.join(v)) {
+                            c.open_file(ctx, &f, false, None);
+                        }
+                    }
                     "diff" => c.demo_diff = true,
                     "wrap" => c.wrap = true,
                     "minimap" => c.minimap = true,
                     "changes" => c.demo_late.push(Cmd::OpenChanges),
                     "split" => c.demo_late.push(Cmd::Split),
                     "zen" => c.demo_late.push(Cmd::Zen),
-                    "preview" => {
-                        if let Some(src) = c.active {
-                            let id = c.new_id();
-                            let mut d = Doc::new(id, None, "Preview".into());
-                            d.body = Body::Preview(src);
-                            c.docs.push(d);
-                            c.active = Some(id);
-                        }
-                    }
+                    "preview" => c.demo_late.push(Cmd::Preview),
+                    "preview-side" => c.demo_late.push(Cmd::PreviewSide),
                     _ => {}
                 }
             }
@@ -2760,6 +2973,7 @@ impl Code {
                     // The file is gone, or not text any more: the unsaved text must not go with it.
                     _ if !readable && draft.is_some() => {
                         d.text = draft.map(|x| x.0).unwrap_or_default();
+                        d.lang = Lang::detect(d.path.as_deref(), &d.text);
                         d.dirty = true;
                         d.indent = detect_indent(&d.text);
                         d.body = Body::Text;
@@ -2858,7 +3072,7 @@ impl Code {
                     let path = PathBuf::from(p);
                     if let Some(d) = self.doc_mut(id) {
                         d.name = file_name(&path);
-                        d.lang = Lang::from_path(&path);
+                        d.lang = Lang::detect(Some(&path), &d.text);
                         d.path = Some(path);
                     }
                     self.save(ctx, id);
@@ -3335,6 +3549,7 @@ impl Code {
                             let why = match c {
                                 Cmd::SortAsc | Cmd::SortDesc => Some(crate::i18n::t("Các dòng đã đúng thứ tự")),
                                 Cmd::UniqueLines => Some(crate::i18n::t("Không có dòng trùng lặp")),
+                                Cmd::Comment => Some(crate::i18n::t("Không đổi comment được: ngôn ngữ này không có comment, hoặc vùng chọn đã chứa comment")),
                                 Cmd::ReverseLines => Some(crate::i18n::t("Chọn ít nhất hai dòng khác nhau để đảo")),
                                 _ => None,
                             };
@@ -3379,7 +3594,8 @@ impl Code {
                 }
                 None => self.toast(crate::i18n::t("Tab này chưa được lưu thành file"), false),
             },
-            Cmd::Preview => self.open_preview(),
+            Cmd::Preview => self.open_preview(ctx, false),
+            Cmd::PreviewSide => self.open_preview(ctx, true),
             Cmd::TrimOnSave => {
                 self.trim_ws = !self.trim_ws;
                 let l = if self.trim_ws { crate::i18n::t("Xoá khoảng trắng cuối dòng khi lưu: Bật") } else { crate::i18n::t("Xoá khoảng trắng cuối dòng khi lưu: Tắt") };
@@ -3550,14 +3766,15 @@ impl Code {
             self.toast(crate::i18n::t("Chỉ so sánh được file văn bản đã lưu trên đĩa"), false);
             return;
         };
-        let src_id = src.id;
+        let (src_id, src_lang) = (src.id, src.lang);
         if let Some(d) = self.docs.iter().find(|d| matches!(&d.body, Body::Changes(c) if c.src == src_id)) {
             self.active = Some(d.id);
             return;
         }
         let id = self.new_id();
         let mut d = Doc::new(id, None, format!("{} (HEAD ↔ Working)", file_name(&path)));
-        d.lang = Lang::from_path(&path);
+        // As in the tab: known by its first line, or picked by hand.
+        d.lang = src_lang;
         d.body = Body::Changes(Box::new(Changes { src: src_id, head: None, error: None, rows: vec![], key: 0, starts: vec![], jump: None, cur: 0, wide: 0, x: 0.0 }));
         let at = self.docs.iter().position(|x| x.id == src_id).map(|i| i + 1).unwrap_or(self.docs.len());
         self.docs.insert(at, d);
@@ -3567,29 +3784,64 @@ impl Code {
         self.jobs.push((Job::Show { id }, p));
     }
 
-    /// Opens (or shows) the rendered view of the active Markdown / Mermaid / SVG tab, next to it.
-    fn open_preview(&mut self) {
-        let Some(src) = self.active_doc() else { return };
-        let src_id = match src.body {
+    /// Opens (or shows) the rendered view of the active Markdown / Mermaid / SVG / CSV tab, next to
+    /// it, or in the other group (`side`). On a preview: back to its source.
+    fn open_preview(&mut self, ctx: &egui::Context, side: bool) {
+        let Some(at) = self.active_doc() else { return };
+        let src_id = match at.body {
+            Body::Preview(s) if !side => {
+                self.show_source(ctx, s);
+                return;
+            }
             Body::Preview(s) => s,
-            _ => src.id,
+            _ => at.id,
         };
         let Some(src) = self.docs.iter().find(|d| d.id == src_id) else { return };
         if !previewable(src) {
-            self.toast(crate::i18n::t("Preview dùng cho file Markdown, Mermaid và SVG"), false);
+            self.toast(crate::i18n::t("Preview dùng cho file Markdown, Mermaid, SVG và CSV"), false);
             return;
         }
-        if let Some(d) = self.docs.iter().find(|d| matches!(d.body, Body::Preview(s) if s == src_id)) {
-            self.active = Some(d.id);
+        let id = match self.docs.iter().find(|d| matches!(d.body, Body::Preview(s) if s == src_id)) {
+            Some(d) => d.id,
+            None => {
+                let name = src.name.clone();
+                let id = self.new_id();
+                let mut d = Doc::new(id, None, name);
+                d.body = Body::Preview(src_id);
+                let at = self.docs.iter().position(|x| x.id == src_id).map(|i| i + 1).unwrap_or(self.docs.len());
+                self.docs.insert(at, d);
+                id
+            }
+        };
+        if !side {
+            self.active = Some(id);
             return;
         }
-        let name = format!("Preview {}", src.name);
-        let id = self.new_id();
-        let mut d = Doc::new(id, None, name);
-        d.body = Body::Preview(src_id);
-        let at = self.docs.iter().position(|x| x.id == src_id).map(|i| i + 1).unwrap_or(self.docs.len());
-        self.docs.insert(at, d);
-        self.active = Some(id);
+        // The source stays in this group and keeps the keyboard.
+        let (from, to) = (self.fg, 1 - self.fg);
+        if self.split && self.docs.iter().any(|d| d.id == id && d.groups & (1 << to) != 0) {
+            self.other = Some(id);
+        } else {
+            self.active = Some(src_id);
+            self.normalize_groups();
+            self.move_to_group(id, from, to);
+            self.focus_group(from);
+        }
+        self.active = Some(src_id);
+        self.normalize_groups();
+        self.focus_editor(ctx, src_id);
+    }
+
+    /// Shows the tab a preview was made from (its window, when it is popped out).
+    fn show_source(&mut self, ctx: &egui::Context, src: u64) {
+        let Some(d) = self.docs.iter().find(|d| d.id == src) else { return };
+        if d.popped {
+            ctx.send_viewport_cmd_to(pop_viewport(src), egui::ViewportCommand::Focus);
+            return;
+        }
+        self.active = Some(src);
+        self.normalize_groups();
+        self.focus_editor(ctx, src);
     }
 
     /// Ctrl+Shift+F / Ctrl+Shift+H: the search pane, for the text selected in the editor (one line).
@@ -3639,6 +3891,8 @@ impl Code {
     }
 
     fn show_pane(&mut self, ctx: &egui::Context, pane: Pane) {
+        // Zen mode has no sidebar: the pane asked for would stay out of sight.
+        self.zen = false;
         self.side = true;
         self.side_over = self.narrow;
         self.pane = pane;
@@ -3849,7 +4103,8 @@ impl Code {
         }
         // Beside the start page in a narrow pane (split view) an empty sidebar only takes its room.
         self.narrow = ui.available_width() < NARROW;
-        if !self.narrow {
+        // Zen mode shows no sidebar: one left open hid the find bar and took the first Esc.
+        if !self.narrow || self.zen {
             self.side_over = false;
         }
         let empty = self.docs.iter().all(|d| d.popped);
@@ -4779,7 +5034,7 @@ impl Code {
             painter.rect(r.shrink(2.0), 6.0, p.accent.gamma_multiply(0.12), egui::Stroke::new(1.5, p.accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
         }
         if let Some(pt) = pt {
-            let name = self.docs.iter().find(|d| d.id == id).map(|d| d.name.clone()).unwrap_or_default();
+            let name = self.docs.iter().find(|d| d.id == id).map(tab_label).unwrap_or_default();
             egui::Area::new(egui::Id::NULL.with("code-tab-ghost")).order(egui::Order::Tooltip).fixed_pos(pt + egui::vec2(12.0, 8.0)).interactable(false).show(ctx, |ui| {
                 egui::Frame::new().fill(p.bg2).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
                     ui.label(RichText::new(name).size(12.5).color(p.fg));
@@ -4818,7 +5073,13 @@ impl Code {
         let Some(doc) = self.docs.iter().find(|d| d.id == id) else { return };
         // Breadcrumbs (folders, the file, the symbols around the caret), and the tab's actions on the right.
         let mut crumbs: Vec<Crumb> = vec![];
-        let full_crumb = match &doc.path {
+        // A preview has the crumbs of the file it shows.
+        let src = match doc.body {
+            Body::Preview(s) => Some(s),
+            _ => None,
+        };
+        let of = src.and_then(|s| self.docs.iter().find(|d| d.id == s)).unwrap_or(doc);
+        let full_crumb = match &of.path {
             Some(path) => {
                 let rel = self.rel(path);
                 let parts: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
@@ -4840,6 +5101,14 @@ impl Code {
             }
         };
         let doc_is_text = doc.is_text();
+        let has_src = src.is_some() && of.id != doc.id;
+        let file_tip = if doc_is_text {
+            crate::i18n::t("Đi tới symbol… (Ctrl+Shift+O)").to_string()
+        } else if has_src {
+            crate::i18n::t("Về file nguồn (Ctrl+Shift+V)").to_string()
+        } else {
+            full_crumb.clone()
+        };
         let line = doc.pos.0;
         self.update_syms(id);
         let Some(doc) = self.docs.iter().find(|d| d.id == id) else { return };
@@ -4854,11 +5123,14 @@ impl Code {
         let mut want: Option<Cmd> = None;
         let mut crumb_hit: Option<Crumb> = None;
         let mut pop_out = false;
+        let mut to_source = false;
         ui.horizontal(|ui| {
             ui.set_height(28.0);
             ui.add_space(14.0);
-            let room = (ui.available_width() - 150.0).max(40.0);
-            crumb_hit = crumbs_ui(ui, p, &crumbs, room, &full_crumb);
+            // The buttons on the right: split always, the others when they apply.
+            let n = 1 + [can_pop, can_diff, can_preview, has_src].iter().filter(|x| **x).count();
+            let room = (ui.available_width() - 34.0 * n as f32 - 14.0).max(40.0);
+            crumb_hit = crumbs_ui(ui, p, &crumbs, room, &full_crumb, &file_tip);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -4871,8 +5143,11 @@ impl Code {
                 if can_diff && crate::kit::icon_btn(ui, p, "changes", crate::i18n::t("Mở thay đổi (so với HEAD)")).clicked() {
                     want = Some(Cmd::OpenChanges);
                 }
-                if can_preview && crate::kit::icon_btn(ui, p, "eye", crate::i18n::t("Mở preview (Ctrl+Shift+V)")).clicked() {
-                    want = Some(Cmd::Preview);
+                if can_preview && crate::kit::icon_btn(ui, p, "eye", crate::i18n::t("Mở preview (Ctrl+Shift+V)\nAlt+bấm: mở bên cạnh")).clicked() {
+                    want = Some(if ui.input(|i| i.modifiers.alt) { Cmd::PreviewSide } else { Cmd::Preview });
+                }
+                if has_src && crate::kit::icon_btn(ui, p, "edit", crate::i18n::t("Về file nguồn (Ctrl+Shift+V)")).clicked() {
+                    to_source = true;
                 }
             });
         });
@@ -4884,6 +5159,7 @@ impl Code {
                 }
             }
             Some(Crumb::File(_)) if doc_is_text => want = Some(Cmd::Outline),
+            Some(Crumb::File(_)) if has_src => to_source = true,
             Some(Crumb::Sym(line, ..)) => {
                 self.focus_group(g);
                 self.active = Some(id);
@@ -4902,6 +5178,11 @@ impl Code {
             self.pop_out(ctx, id);
             return;
         }
+        if let (true, Some(s)) = (to_source, src) {
+            self.focus_group(g);
+            self.show_source(ctx, s);
+            return;
+        }
         if let Some(c) = want {
             self.focus_group(g);
             self.active = Some(id);
@@ -4917,13 +5198,11 @@ impl Code {
             Body::Binary(msg) => {
                 let msg = msg.clone();
                 let path = self.docs[idx].path.clone();
-                ui.vertical_centered(|ui| {
-                    ui.add_space(rect.height() * 0.3);
-                    ui.label(RichText::new(if msg == "Image" { "🖼" } else { "⬚" }).size(42.0).color(p.fg3));
-                    ui.label(RichText::new(if msg == "Image" { crate::i18n::t("File ảnh không hiện trong editor.") } else { msg.as_str() }).color(p.fg2));
-                    if let Some(path) = path {
-                        ui.add_space(8.0);
-                        if ui.button(crate::i18n::t("Mở bằng ứng dụng mặc định")).clicked() {
+                let image = msg == "Image";
+                let text = if image { crate::i18n::t("File ảnh không hiện trong editor.") } else { msg.as_str() };
+                crate::kit::empty_state(ui, p, if image { "image" } else { "file" }, RichText::new(text).size(14.0).color(p.fg), "", |ui| {
+                    if let Some(path) = path.filter(|x| x.is_file()) {
+                        if crate::kit::btn(ui, p, "external", crate::i18n::t("Mở bằng ứng dụng mặc định")).clicked() {
                             let _ = std::process::Command::new("explorer").arg(&path).spawn();
                         }
                     }
@@ -4982,12 +5261,14 @@ impl Code {
                             let (rect, resp) = ui.allocate_exact_size(egui::vec2(cw, if per == 1 { 38.0 } else { 78.0 }), egui::Sense::click());
                             let hover = resp.hovered();
                             let (fill, fg) = if primary {
-                                (if hover { crate::kit::mix(p.accent, Color32::WHITE, 0.08) } else { p.accent }, Color32::WHITE)
+                                // The app's solid button colour: white text is readable on it.
+                                let base = crate::theme::accent_fill(p);
+                                (if hover { crate::kit::mix(base, Color32::BLACK, 0.1) } else { base }, Color32::WHITE)
                             } else {
                                 (if hover { p.bg3 } else { p.bg2 }, p.fg)
                             };
                             let painter = ui.painter();
-                            painter.rect(rect, 10.0, fill, egui::Stroke::new(1.0, if primary { p.accent } else { p.border }), egui::StrokeKind::Inside);
+                            painter.rect(rect, 10.0, fill, egui::Stroke::new(1.0, if primary { fill } else { p.border }), egui::StrokeKind::Inside);
                             if per == 1 {
                                 // A low card: the icon and its label side by side.
                                 crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::vec2(18.0, 18.0)), icon, 18.0, if primary { Color32::WHITE } else { p.accent });
@@ -5088,11 +5369,18 @@ impl Code {
         // The line sits right under the tabs (the row gap left a strip there) and opens under the shown one.
         let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 0.0);
         let mut on_rect: Option<egui::Rect> = None;
-        egui::Frame::new().fill(p.panel).show(ui, |ui| {
+        let paths: Vec<(u64, &Path)> = self.docs.iter().filter(|d| !d.popped).filter_map(|d| Some((d.id, d.path.as_deref()?))).collect();
+        let hints = tab_hints(&paths);
+        // More tabs than the row holds: a list of them all at its right end.
+        let over_id = egui::Id::NULL.with(("code-tabs-over", g));
+        let over = ctx.data(|d| d.get_temp::<bool>(over_id)).unwrap_or(false);
+        // In zen mode the column stands on the plain page: a band as wide as it looked cut off.
+        egui::Frame::new().fill(if self.zen { p.bg } else { p.panel }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // The wheel scrolls the tabs without Shift.
             ui.style_mut().always_scroll_the_only_direction = true;
-            egui::ScrollArea::horizontal().id_salt(("code-tabs", g)).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            let row_w = ui.available_width();
+            let tabs = egui::ScrollArea::horizontal().id_salt(("code-tabs", g)).max_width(row_w - if over { TAB_LIST_W } else { 0.0 }).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for d in self.docs.iter().filter(|d| d.groups & bit != 0 && !d.popped) {
@@ -5103,9 +5391,15 @@ impl Code {
                             _ => None,
                         };
                         // Long names are cut; the full path is on hover.
-                        let shown = crate::kit::elide(ui, &d.name, 220.0, 13.0);
+                        let shown = crate::kit::elide(ui, &tab_label(d), 220.0, 13.0);
                         let name_g = ui.painter().layout_no_wrap(shown.clone(), font.clone(), if on { p.fg } else { p.fg2 });
-                        let w = 30.0 + name_g.size().x + 30.0;
+                        // The folder, beside the name of a tab that shares it with another one.
+                        let hint = hints.get(&d.id).map(|h| {
+                            let h = crate::kit::elide_middle(ui, h, 120.0, 11.5);
+                            ui.painter().layout_no_wrap(h, egui::FontId::proportional(11.5), p.fg3)
+                        });
+                        let hint_w = hint.as_ref().map_or(0.0, |h| h.size().x + 7.0);
+                        let w = 30.0 + name_g.size().x + hint_w + 30.0;
                         let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click_and_drag());
                         let hover = resp.hovered();
                         if resp.drag_started() {
@@ -5123,11 +5417,19 @@ impl Code {
                         }
                         ui.painter().vline(rect.right() - 0.5, rect.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
                         let cy = rect.center().y;
-                        file_icon(ui, egui::pos2(rect.left() + 17.0, cy), &d.name, badge);
+                        if matches!(d.body, Body::Preview(_)) {
+                            crate::icons::paint(ui, egui::Rect::from_center_size(egui::pos2(rect.left() + 17.0, cy), egui::vec2(14.0, 14.0)), "eye", 14.0, if on { p.accent } else { p.fg2 });
+                        } else {
+                            file_icon(ui, egui::pos2(rect.left() + 17.0, cy), &d.name, badge);
+                        }
                         let mut job = egui::text::LayoutJob::default();
                         job.append(&shown, 0.0, egui::TextFormat { font_id: font.clone(), color: if on { p.fg } else { p.fg2 }, italics: d.preview, ..Default::default() });
                         let g = ui.painter().layout_job(job);
+                        let name_right = rect.left() + 28.0 + g.size().x;
                         ui.painter().galley(egui::pos2(rect.left() + 28.0, cy - g.size().y / 2.0), g, p.fg);
+                        if let Some(h) = hint {
+                            ui.painter().galley(egui::pos2(name_right + 7.0, cap_top(&h, cy, 11.5)), h, p.fg3);
+                        }
                         let xr = egui::Rect::from_center_size(egui::pos2(rect.right() - 15.0, cy), egui::vec2(18.0, 18.0));
                         let x_hover = ui.rect_contains_pointer(xr);
                         if d.dirty && !x_hover {
@@ -5157,7 +5459,7 @@ impl Code {
                         let id = d.id;
                         let has_path = d.path.is_some();
                         let can_pop = d.is_text();
-                        resp.on_hover_text(d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| d.name.clone())).context_menu(|ui| {
+                        resp.on_hover_text(d.path.as_ref().map(|x| x.display().to_string()).unwrap_or_else(|| tab_label(d))).context_menu(|ui| {
                             ui.set_min_width(190.0);
                             for (label, what) in [(crate::i18n::t("Đóng        Ctrl+W"), "close"), (crate::i18n::t("Đóng các tab khác"), "others"), (crate::i18n::t("Đóng các tab bên phải"), "right"), (crate::i18n::t("Đóng các tab đã lưu"), "saved"), (crate::i18n::t("Đóng tất cả"), "all")] {
                                 if ui.button(label).clicked() {
@@ -5194,6 +5496,41 @@ impl Code {
                     }
                 });
             });
+            let now = tabs.content_size.x > row_w + 0.5;
+            if now != over {
+                ctx.data_mut(|d| d.insert_temp(over_id, now));
+                ctx.request_repaint();
+            }
+            if over {
+                let right = ui.max_rect().right();
+                let r = egui::Rect::from_min_max(egui::pos2(right - TAB_LIST_W, tabs.inner_rect.top()), egui::pos2(right, tabs.inner_rect.bottom()));
+                let resp = ui.interact(r, over_id, egui::Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(r.shrink(3.0), 5.0, p.bg3);
+                }
+                ui.painter().vline(r.left() + 0.5, r.y_range(), egui::Stroke::new(1.0, p.border.gamma_multiply(0.7)));
+                crate::icons::paint(ui, r, "chevron-down", 14.0, p.fg2);
+                crate::kit::focus_ring(ui, p, &resp, r.shrink(3.0), 5.0);
+                let resp = resp.on_hover_text(crate::i18n::t("Mọi tab đang mở"));
+                egui::Popup::menu(&resp).show(|ui| {
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        ui.set_min_width(220.0);
+                        for d in self.docs.iter().filter(|d| d.groups & bit != 0 && !d.popped) {
+                            let mut name = crate::kit::elide(ui, &tab_label(d), 260.0, 13.0);
+                            if let Some(h) = hints.get(&d.id) {
+                                name = format!("{name}  ·  {}", crate::kit::elide_middle(ui, h, 140.0, 13.0));
+                            }
+                            if d.dirty {
+                                name.push_str("  ●");
+                            }
+                            if ui.add(egui::Button::selectable(Some(d.id) == shown_id, name).min_size(egui::vec2(220.0, 26.0))).clicked() {
+                                activate = Some(d.id);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
         });
         ui.spacing_mut().item_spacing.y = gap;
         let (row, y) = (ui.max_rect().x_range(), ui.cursor().top() - 0.5);
@@ -5302,37 +5639,33 @@ impl Code {
         let pc = path.clone();
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, egui::Sense::hover());
-        checkerboard(ui, rect, p);
-        match self.images.get(ui.ctx(), key, move || crate::preview::load_image(&pc)) {
-            None => {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), egui::vec2(40.0, 40.0))), |ui| crate::kit::spinner(ui, 40.0, p.fg3));
-            }
-            Some(Ok((tex, size))) => {
-                let room = rect.shrink(24.0);
-                let s = (room.width() / size.x).min(room.height() / size.y).min(1.0);
-                let r = egui::Rect::from_center_size(rect.center(), size * s);
-                ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let info = format!("{} × {}   {}   {:.0}%", size.x as u32, size.y as u32, human_size(bytes), s * 100.0);
-                let g = ui.painter().layout_no_wrap(info, egui::FontId::proportional(12.0), p.fg2);
-                let ir = egui::Rect::from_min_size(egui::pos2(rect.right() - g.size().x - 28.0, rect.bottom() - g.size().y - 20.0), g.size() + egui::vec2(16.0, 8.0));
-                ui.painter().rect_filled(ir, 6.0, p.bg2.gamma_multiply(0.92));
-                ui.painter().galley(ir.min + egui::vec2(8.0, 4.0), g, p.fg2);
-            }
-            Some(Err(e)) => {
-                ui.put(egui::Rect::from_center_size(rect.center(), egui::vec2(400.0, 40.0)), egui::Label::new(RichText::new(crate::i18n::tf(format!("Không hiển thị được ảnh: {e}"))).color(p.fg2)));
-            }
-        }
+        let got = self.images.get(ui.ctx(), key, move || crate::preview::load_image(&pc));
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        picture_ui(ui, p, rect, got, bytes);
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, src: u64, g: usize) {
         let Some(d) = self.docs.iter().find(|d| d.id == src) else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new(crate::i18n::t("File nguồn đã đóng.")).color(p.fg3)));
+            crate::kit::empty_state(ui, p, "eye-off", RichText::new(crate::i18n::t("File nguồn đã đóng.")).size(14.0).color(p.fg), "", |_| {});
             return;
         };
+        if matches!(d.lang, Lang::Csv | Lang::Tsv) {
+            self.csv_ui(ui, p, ctx, src, g);
+            return;
+        }
         let (text, path, lang) = (d.text.clone(), d.path.clone(), d.lang);
         let base = path.as_ref().and_then(|x| x.parent().map(Path::to_path_buf));
         let is_svg = path.as_ref().and_then(|x| x.extension()).is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        if is_svg {
+            // Centred on the pane, like any other picture.
+            let rect = ui.available_rect_before_wrap();
+            ui.allocate_rect(rect, egui::Sense::hover());
+            let (key, bytes) = (crate::preview::key_of(("svg", &text)), text.len() as u64);
+            let got = self.images.get(ctx, key, move || crate::mermaid::svg_image(&text, 2.0));
+            picture_ui(ui, p, rect, got, bytes);
+            self.images.trim();
+            return;
+        }
         let mut env = crate::preview::Env { p, base: base.clone(), images: &mut self.images, click: None, size: 14.5 };
         egui::ScrollArea::vertical().id_salt(("code-preview", src, g)).auto_shrink(false).show(ui, |ui| {
             // A centred column with 24 px on each side at least. The left room is a space, not a
@@ -5346,22 +5679,7 @@ impl Code {
             ui.vertical(|ui| {
                 ui.set_width(w);
                 ui.add_space(20.0);
-                if is_svg {
-                    let key = crate::preview::key_of(("svg", &text));
-                    let t2 = text.clone();
-                    match env.images.get(ctx, key, move || crate::mermaid::svg_image(&t2, 2.0)) {
-                        Some(Ok((tex, size))) => {
-                            let s = (w / size.x).min(1.0);
-                            ui.add(egui::Image::new(&tex).fit_to_exact_size(size * s));
-                        }
-                        Some(Err(e)) => {
-                            ui.label(RichText::new(e).color(p.fg2));
-                        }
-                        None => {
-                            crate::kit::spinner(ui, 16.0, p.fg3);
-                        }
-                    }
-                } else if lang == Lang::Mermaid {
+                if lang == Lang::Mermaid {
                     crate::preview::mermaid(ui, &text, &mut env);
                 } else {
                     crate::preview::markdown(ui, &text, &mut env);
@@ -5382,6 +5700,202 @@ impl Code {
             }
         }
         self.images.trim();
+    }
+
+    /// A CSV / TSV tab as a table: the first record as the header (click: sort), row numbers, a
+    /// line of counts. Header and row numbers stay in view; only the rows in view are drawn.
+    fn csv_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, src: u64, g: usize) {
+        let Some(d) = self.docs.iter().find(|d| d.id == src) else { return };
+        let tsv = d.lang == Lang::Tsv;
+        let old = self.csv.get(&src);
+        if old.is_none_or(|v| v.ver != d.ver || v.tsv != tsv) {
+            // A big file is read again once the typing rests.
+            let wait = Duration::from_millis(400);
+            let since = d.edited.map(|t| t.elapsed()).filter(|t| d.text.len() > 512 << 10 && *t < wait && old.is_some());
+            if let Some(t) = since {
+                ctx.request_repaint_after(wait - t);
+            } else {
+                let v = csv_view(&d.text, d.ver, tsv, old.and_then(|v| v.sort));
+                let docs = &self.docs;
+                self.csv.retain(|id, _| docs.iter().any(|d| matches!(d.body, Body::Preview(s) if s == *id)));
+                self.csv.insert(src, v);
+            }
+        }
+        let Some(v) = self.csv.get_mut(&src) else { return };
+        if v.table.cols() == 0 {
+            crate::kit::empty_state(ui, p, "table", RichText::new(crate::i18n::t("Bảng trống")).size(14.0).color(p.fg), "", |_| {});
+            return;
+        }
+        let font = egui::FontId::proportional(13.0);
+        let head_font = egui::FontId::new(13.0, crate::theme::semibold());
+        if v.widths.is_empty() {
+            let table = &v.table;
+            v.widths = ui.fonts_mut(|f| {
+                (0..table.cols())
+                    .map(|c| {
+                        // 22 more in the header: the sort arrow.
+                        let head = f.layout_no_wrap(csv_cell(&table.headers[c]), head_font.clone(), p.fg).size().x + 22.0;
+                        let body = (0..table.rows.len().min(100)).map(|r| f.layout_no_wrap(csv_cell(table.cell(r, c)), font.clone(), p.fg).size().x).fold(0.0, f32::max);
+                        (head.max(body) + 20.0).clamp(60.0, 320.0).ceil()
+                    })
+                    .collect()
+            });
+        }
+        // One line of a cell or header, cut to its column.
+        let lay = |ui: &egui::Ui, s: &str, font: &egui::FontId, color: Color32, w: f32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(csv_cell(s), font.clone(), color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(w);
+            ui.painter().layout_job(job)
+        };
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, egui::Sense::hover());
+        let n = v.order.len();
+        let num_w = ui.fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(11.5), '0')) * n.to_string().len().max(2) as f32 + 24.0;
+        let foot = egui::Rect::from_min_max(egui::pos2(full.left(), (full.bottom() - CSV_FOOT).max(full.top())), full.max);
+        let head = egui::Rect::from_min_max(egui::pos2(full.left() + num_w, full.top()), egui::pos2(full.right(), full.top() + CSV_HEAD));
+        let grid = egui::Rect::from_min_max(egui::pos2(head.left(), head.bottom()), egui::pos2(full.right(), foot.top().max(head.bottom())));
+        let mut xs = vec![0.0];
+        for w in &v.widths {
+            xs.push(xs[xs.len() - 1] + w);
+        }
+        let total = xs[xs.len() - 1];
+        let line = egui::Stroke::new(1.0, crate::kit::mix(p.bg, p.border, 0.6));
+        // Where the first row and column in view landed: the header and row numbers follow them.
+        let mut origin = grid.min;
+        let mut shown = 0..0;
+        let (table, order, numeric, widths) = (&v.table, &v.order, &v.numeric, &v.widths);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(grid).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+            ui.set_clip_rect(grid.intersect(ui.clip_rect()));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::both().id_salt(("code-csv", src, g)).auto_shrink(false).show_rows(ui, CSV_ROW, n, |ui, range| {
+                origin = ui.cursor().min;
+                shown = range.clone();
+                if n == 0 {
+                    // Wide headers scroll without rows too.
+                    ui.allocate_exact_size(egui::vec2(total, 1.0), egui::Sense::hover());
+                }
+                for i in range {
+                    let r = order[i] as usize;
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(total), CSV_ROW), egui::Sense::CLICK);
+                    let clip = ui.clip_rect();
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 0.0, p.bg2);
+                    }
+                    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
+                    for c in 0..widths.len() {
+                        let cell = egui::Rect::from_min_max(egui::pos2(rect.left() + xs[c], rect.top()), egui::pos2(rect.left() + xs[c + 1], rect.bottom()));
+                        if cell.right() < clip.left() || cell.left() > clip.right() {
+                            continue;
+                        }
+                        let s = table.cell(r, c);
+                        if !s.is_empty() {
+                            let gl = lay(ui, s, &font, p.fg, widths[c] - 20.0);
+                            let x = if numeric[c] { cell.right() - 10.0 - gl.size().x } else { cell.left() + 10.0 };
+                            ui.painter().galley(egui::pos2(x, cap_top(&gl, cell.center().y, 13.0)), gl, p.fg);
+                        }
+                        ui.painter().vline(cell.right() - 0.5, cell.y_range(), line);
+                    }
+                    // The cell under the pointer: its whole text when it is cut, copy on right click.
+                    let at = |pt: egui::Pos2| (0..widths.len()).find(|&c| pt.x < rect.left() + xs[c + 1]);
+                    let menu_id = resp.id.with("cell");
+                    if resp.secondary_clicked() {
+                        let c = resp.interact_pointer_pos().and_then(at);
+                        ui.data_mut(|d| d.insert_temp(menu_id, c));
+                    }
+                    let mut tip = None;
+                    if let Some(c) = resp.hover_pos().and_then(at) {
+                        let s = table.cell(r, c);
+                        if s.contains('\n') || (!s.is_empty() && lay(ui, s, &font, p.fg, widths[c] - 20.0).elided) {
+                            tip = Some(s.chars().take(2000).collect::<String>());
+                        }
+                    }
+                    let resp = match tip {
+                        Some(s) => resp.on_hover_text_at_pointer(s),
+                        None => resp,
+                    };
+                    resp.context_menu(|ui| {
+                        ui.set_min_width(170.0);
+                        if let Some(c) = ui.data(|d| d.get_temp::<Option<usize>>(menu_id)).flatten() {
+                            if ui.button(crate::i18n::t("Sao chép ô")).clicked() {
+                                ui.ctx().copy_text(table.cell(r, c).to_string());
+                                ui.close();
+                            }
+                        }
+                        if ui.button(crate::i18n::t("Sao chép dòng (TSV)")).clicked() {
+                            let s = crate::tb_table::to_csv(table, &[r as u32], b'\t', false, false);
+                            ui.ctx().copy_text(s.trim_end_matches('\n').to_string());
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        });
+        // Header.
+        let band = egui::Rect::from_min_max(full.min, head.max);
+        ui.painter().rect_filled(band, 0.0, p.panel);
+        let hp = ui.painter_at(head);
+        let mut clicked = None;
+        for c in 0..v.widths.len() {
+            let r = egui::Rect::from_min_max(egui::pos2(origin.x + xs[c], head.top()), egui::pos2(origin.x + xs[c + 1], head.bottom()));
+            let seen = r.intersect(head);
+            if !seen.is_positive() {
+                continue;
+            }
+            let resp = ui.interact(seen, ui.make_persistent_id(("code-csv-head", src, g, c)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                hp.rect_filled(r, 0.0, p.bg3);
+            }
+            let name = &v.table.headers[c];
+            let gl = lay(ui, name, &head_font, p.fg, v.widths[c] - 38.0);
+            let cut = gl.elided;
+            let (tw, cy) = (gl.size().x, r.center().y);
+            // The arrow keeps its place on the side away from the text.
+            let (tx, ax) = if v.numeric[c] { (r.right() - 10.0 - tw, r.left() + 14.0) } else { (r.left() + 10.0, r.right() - 14.0) };
+            hp.galley(egui::pos2(tx, cap_top(&gl, cy, 13.0)), gl, p.fg);
+            if let Some((_, desc)) = v.sort.filter(|s| s.0 == c) {
+                let ar = egui::Rect::from_center_size(egui::pos2(ax, cy), egui::vec2(12.0, 12.0));
+                if head.contains_rect(ar) {
+                    crate::icons::paint(ui, ar, if desc { "arrow-down" } else { "arrow-up" }, 12.0, p.accent);
+                }
+            }
+            hp.vline(r.right() - 0.5, r.y_range(), line);
+            crate::kit::focus_ring(ui, p, &resp, seen.shrink(1.0), 3.0);
+            let tip = crate::i18n::t("Bấm để sắp xếp: tăng dần, giảm dần, thứ tự gốc");
+            if resp.on_hover_text(if cut { format!("{name}\n{tip}") } else { tip.to_string() }).clicked() {
+                clicked = Some(c);
+            }
+        }
+        // Row numbers: the place in the file, also when sorted.
+        let nums = egui::Rect::from_min_max(egui::pos2(full.left(), grid.top()), egui::pos2(grid.left(), grid.bottom()));
+        ui.painter().rect_filled(nums, 0.0, p.panel);
+        let np = ui.painter_at(nums);
+        for i in shown.clone() {
+            let y = origin.y + (i - shown.start) as f32 * CSV_ROW;
+            let gl = np.layout_no_wrap((v.order[i] + 1).to_string(), egui::FontId::monospace(11.5), p.fg3);
+            np.galley(egui::pos2(nums.right() - 12.0 - gl.size().x, cap_top(&gl, y + CSV_ROW / 2.0, 11.5)), gl, p.fg3);
+        }
+        let border = egui::Stroke::new(1.0, p.border);
+        ui.painter().vline(nums.right() - 0.5, full.top()..=grid.bottom(), border);
+        ui.painter().hline(band.x_range(), band.bottom() - 0.5, border);
+        // Footer.
+        ui.painter().rect_filled(foot, 0.0, p.panel);
+        ui.painter().hline(foot.x_range(), foot.top() + 0.5, border);
+        let (rows, cols) = (crate::tb_table::fmt_count(n), crate::tb_table::fmt_count(v.table.cols()));
+        let mut info = crate::i18n::tf(format!("{rows} dòng × {cols} cột"));
+        if v.cut {
+            info.push_str("  ·  ");
+            info.push_str(crate::i18n::t("File lớn: chỉ hiện phần đầu"));
+        }
+        let gl = lay(ui, &info, &egui::FontId::proportional(12.0), p.fg2, foot.width() - 24.0);
+        ui.painter().galley(egui::pos2(foot.left() + 12.0, cap_top(&gl, foot.center().y, 12.0)), gl, p.fg2);
+        if let Some(c) = clicked {
+            v.sort = next_sort(v.sort, c);
+            v.order = (0..v.table.rows.len() as u32).collect();
+            if let Some((c, desc)) = v.sort {
+                crate::tb_table::sort_view(&v.table, &mut v.order, c, desc);
+            }
+            ctx.request_repaint();
+        }
     }
 
     fn diff_ui(&mut self, ui: &mut egui::Ui, p: &Palette, idx: usize, g: usize) {
@@ -5639,6 +6153,7 @@ impl Code {
         let font = egui::FontId::monospace(self.font);
         let row_h = ui.fonts_mut(|f| f.row_height(&font));
         let wrap = self.wrap;
+        let mm_w = self.minimap_w();
         // Programmatic selection, scrolling and the find bar belong to the focused group (a
         // popped-out document's window is the only one showing it).
         let main_fg = g == self.fg;
@@ -5681,7 +6196,7 @@ impl Code {
         if ui.memory(|m| m.has_focus(ed_id)) {
             keyed |= line_clip_keys(ctx, ed_id, doc);
             keyed |= line_keys(ctx, ed_id, doc);
-            multi_keys(ctx, ed_id, doc);
+            keyed |= multi_keys(ctx, ed_id, doc);
             keyed |= pair_keys(ctx, ed_id, doc);
             keyed |= editor_keys(ctx, ed_id, doc);
         }
@@ -5689,7 +6204,6 @@ impl Code {
         let follow = if is_fg || has_focus { std::mem::take(&mut doc.follow) } else { false };
         let alt_down = ctx.input(|i| i.modifiers.alt);
         let prev_primary = egui::TextEdit::load_state(ctx, ed_id).and_then(|s| s.cursor.char_range()).map(|r| (r.secondary.index.0, r.primary.index.0));
-        let mm_w = if self.minimap && !self.zen { 96.0 } else { 0.0 };
         let full = ui.available_rect_before_wrap();
         let ed_rect = egui::Rect::from_min_max(full.min, egui::pos2(full.right() - mm_w, full.bottom()));
         let mm_jump = match self.mm_scroll {
@@ -5701,7 +6215,7 @@ impl Code {
         };
         // The find bar floats over the top: the text starts under it, and what is in view stays put
         // when the bar comes, goes or grows a row.
-        let pad = self.find.as_ref().filter(|_| is_fg).map_or(0.0, |f| find_bar_room(find_bar_sizes(full.width()).3, f.replace, ui.spacing().item_spacing.y));
+        let pad = self.find.as_ref().filter(|_| is_fg).map_or(0.0, |f| find_bar_room(find_bar_sizes(full.width() - mm_w).3, f.replace, ui.spacing().item_spacing.y));
         let pad_id = ed_id.with("find-pad");
         let (old_pad, old_off): (f32, f32) = ctx.data(|d| d.get_temp(pad_id)).unwrap_or((0.0, 0.0));
         let pad_jump = (pad != old_pad && old_off > 0.5).then(|| (old_off + pad - old_pad).max(0.0));
@@ -6074,7 +6588,13 @@ impl Code {
         }
     }
 
+    /// Width of the minimap column beside the text.
+    fn minimap_w(&self) -> f32 {
+        if self.minimap && !self.zen { 96.0 } else { 0.0 }
+    }
+
     fn find_ui(&mut self, ui: &mut egui::Ui, p: &Palette, ctx: &egui::Context, idx: usize, area: egui::Rect, g: usize) {
+        let mm_w = self.minimap_w();
         let Some(f) = self.find.as_mut() else { return };
         let doc = &mut self.docs[idx];
         // A selection range of another document means nothing here.
@@ -6087,32 +6607,8 @@ impl Code {
         // with the text inside it. Only on an edit, not every frame.
         f.follow_edits(doc);
         f.update_shade(doc);
-        // Recompute matches when the query, options or text change.
-        {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            // The edit counter, not the text: hashing a big file every frame was the cost.
-            (&f.q, f.case, f.word, f.regex, f.scope, doc.id, doc.ver).hash(&mut h);
-            let key = h.finish();
-            if key != f.key {
-                f.key = key;
-                f.matches.clear();
-                f.error = None;
-                if !f.q.is_empty() {
-                    match find_regex(&f.q, f.regex, f.case, f.word) {
-                        Ok(re) => {
-                            let scope = f.scope.map(|(a, b)| (byte_of(&doc.text, a), byte_of(&doc.text, b)));
-                            f.matches = find_matches(&doc.text, &re, scope, FIND_MAX);
-                        }
-                        Err(e) => f.error = Some(e),
-                    }
-                }
-                let c = doc.last_cursor.map(|c| c.0.min(c.1)).unwrap_or(0);
-                f.cur = f.matches.iter().position(|m| m.0 >= c).unwrap_or(0);
-                if let Some(m) = f.matches.get(f.cur) {
-                    doc.reveal = Some((m.0, m.1, false));
-                }
-            }
+        if let Some(m) = f.refresh(doc) {
+            doc.reveal = Some((m.0, m.1, false));
         }
         let mut close = false;
         let mut step = 0i32;
@@ -6122,12 +6618,37 @@ impl Code {
         let mut toggle_scope = false;
         let ed_id = ed_key(doc.id, g);
         // Narrow popped-out windows get a narrower bar.
-        let (w, box_w, info_w, compact) = find_bar_sizes(area.width());
+        // Left of the minimap, which shows where the matches are.
+        let right = area.right() - mm_w;
+        let (w, box_w, info_w, compact) = find_bar_sizes(area.width() - mm_w);
         // 18: the frame's margins and border.
-        let pos = egui::pos2(area.right() - w - 18.0 - 10.0, area.top() + 4.0);
+        let pos = egui::pos2(right - w - 18.0 - 10.0, area.top() + 4.0);
         let seed_ok = f.seed.is_some_and(|(a, b)| a < b);
         // A narrow bar: a short status ("0 / 0", "⚠"; the words on hover), so the buttons stay inside it.
         let narrow = info_w < 90.0;
+        // How many matches there are, or what is wrong with the query, `w` wide.
+        let status = |ui: &mut egui::Ui, f: &Find, w: f32| {
+            let (info, bad, full) = if let Some(e) = &f.error {
+                (if narrow { "⚠".to_string() } else { crate::i18n::t("Regex lỗi").to_string() }, true, e.clone())
+            } else if f.q.is_empty() {
+                (String::new(), false, String::new())
+            } else if f.matches.is_empty() {
+                let none = crate::i18n::t("Không có kết quả").to_string();
+                (if narrow { "0 / 0".to_string() } else { none.clone() }, true, none)
+            } else if f.matches.len() >= FIND_MAX {
+                (format!("{} / {}+", f.cur + 1, f.matches.len()), false, crate::i18n::tf(format!("Chỉ liệt kê {FIND_MAX} kết quả đầu")))
+            } else {
+                let s = format!("{} / {}", f.cur + 1, f.matches.len());
+                (s.clone(), false, s)
+            };
+            let (ir, lr) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::hover());
+            let color = if bad { crate::kit::bad_text(p) } else { p.fg2 };
+            let shown = crate::kit::elide(ui, &info, w, 11.5);
+            ui.painter().text(ir.left_center(), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), color);
+            if !full.is_empty() {
+                lr.on_hover_text(full);
+            }
+        };
         // The search options: in the first row, or in a row of their own in a compact bar.
         // True: "find in selection" was clicked.
         let toggles = |ui: &mut egui::Ui, f: &mut Find| -> bool {
@@ -6187,27 +6708,10 @@ impl Code {
                         toggle_scope |= toggles(ui, f);
                         ui.add_space(4.0);
                     }
-                    let (info, bad, full) = if let Some(e) = &f.error {
-                        (if narrow { "⚠".to_string() } else { crate::i18n::t("Regex lỗi").to_string() }, true, e.clone())
-                    } else if f.q.is_empty() {
-                        (String::new(), false, String::new())
-                    } else if f.matches.is_empty() {
-                        let none = crate::i18n::t("Không có kết quả").to_string();
-                        (if narrow { "0 / 0".to_string() } else { none.clone() }, true, none)
-                    } else if f.matches.len() >= FIND_MAX {
-                        (format!("{} / {}+", f.cur + 1, f.matches.len()), false, crate::i18n::tf(format!("Chỉ liệt kê {FIND_MAX} kết quả đầu")))
-                    } else {
-                        let s = format!("{} / {}", f.cur + 1, f.matches.len());
-                        (s.clone(), false, s)
-                    };
                     // A fixed width: the buttons after it do not move while typing.
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (ir, lr) = ui.allocate_exact_size(egui::vec2(info_w, 24.0), egui::Sense::hover());
-                    let color = if bad { crate::kit::bad_text(p) } else { p.fg2 };
-                    let shown = crate::kit::elide(ui, &info, info_w, 11.5);
-                    ui.painter().text(ir.left_center(), egui::Align2::LEFT_CENTER, shown, egui::FontId::proportional(11.5), color);
-                    if !full.is_empty() {
-                        lr.on_hover_text(full);
+                    if !compact {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        status(ui, f, info_w);
                     }
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if crate::kit::icon_btn(ui, p, "arrow-up", crate::i18n::t("Kết quả trước (Shift+Enter)")).clicked() {
@@ -6224,6 +6728,9 @@ impl Code {
                     ui.horizontal(|ui| {
                         ui.add_space(30.0);
                         toggle_scope |= toggles(ui, f);
+                        ui.add_space(8.0);
+                        let left = (w - 30.0 - 4.0 * (OPT_W + 2.0) - 14.0).max(20.0);
+                        status(ui, f, left);
                     });
                 }
                 if f.replace {
@@ -6305,6 +6812,7 @@ impl Code {
                         let e = a + rep.chars().count();
                         commit_edit(ctx, ed_id, doc, before, out, (e, e));
                         doc.reveal = Some((e, e, false));
+                        f.advance = true;
                     }
                 }
             }
@@ -6934,7 +7442,7 @@ impl Code {
                                     let np = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
                                     // A new extension: the highlighting follows (diff views keep theirs).
                                     if d.is_text() && np.extension() != dp.extension() {
-                                        d.lang = Lang::from_path(&np);
+                                        d.lang = Lang::detect(Some(&np), &d.text);
                                         d.hl = syntax::Cache::default();
                                     }
                                     if !matches!(d.body, Body::Diff(_)) {
@@ -7047,7 +7555,8 @@ enum MOp {
 /// Multi-cursor keys: Ctrl+D (next match), Ctrl+Shift+L (every match), Ctrl+Alt+Up/Down
 /// (cursor above/below), Esc,
 /// and, while there are extra cursors, typing / deleting / moving at every cursor.
-fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
+/// True when the text changed.
+fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) -> bool {
     let has_extra = !d.extra.is_empty();
     let (ctrl_d, all, up, down, esc) = ctx.input_mut(|i| {
         (
@@ -7059,19 +7568,19 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
         )
     });
     let st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-    let Some(r) = st.cursor.char_range() else { return };
+    let Some(r) = st.cursor.char_range() else { return false };
     let prim = (r.secondary.index.0, r.primary.index.0);
     if esc {
         d.extra.clear();
-        return;
+        return false;
     }
     if ctrl_d {
         add_next_occurrence(ctx, id, d, prim);
-        return;
+        return false;
     }
     if all {
         select_all_occurrences(ctx, id, d, prim);
-        return;
+        return false;
     }
     if up || down {
         let (l, c) = line_col(&d.text, prim.1);
@@ -7084,10 +7593,10 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
             }
             set_sel(ctx, id, nc, nc);
         }
-        return;
+        return false;
     }
     if !has_extra {
-        return;
+        return false;
     }
     // Collect the edits this frame and take them away from the TextEdit.
     let n_cur = d.extra.len() + 1;
@@ -7143,7 +7652,7 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
         }
     }
     if ops.is_empty() {
-        return;
+        return false;
     }
     let mut edited = false;
     for op in ops {
@@ -7227,6 +7736,7 @@ fn multi_keys(ctx: &egui::Context, id: egui::Id, d: &mut Doc) {
     if edited {
         mark_edit(d);
     }
+    edited
 }
 
 /// Ctrl+D from the selection `prim` (anchor, head): an empty one selects the word at the caret;
@@ -7589,6 +8099,73 @@ fn comment_lines(text: &str, sel: (usize, usize), tok: &str) -> Option<(String, 
     };
     let sel = (map(sel.0), map(sel.1));
     Some((out, sel))
+}
+
+/// How a comment is written at byte `at`: (start, end), the end empty for line comments. In HTML,
+/// Vue and Svelte files the scripts and styles have their own.
+fn comment_style(lang: Lang, text: &str, at: usize) -> Option<(&'static str, &'static str)> {
+    if let Some(tok) = lang.line_comment() {
+        return Some((tok, ""));
+    }
+    let (html, css) = (("<!--", "-->"), ("/*", "*/"));
+    match lang {
+        Lang::Css => Some(css),
+        Lang::Html | Lang::Vue | Lang::Svelte => {
+            // Up to the start of the line: on the line of the tag itself it is markup.
+            let before = text[..line_start(text, at)].to_ascii_lowercase();
+            let inside = |open: &str, close: &str| before.rfind(open).is_some_and(|o| before[o..].contains('>') && !before[o..].contains(close));
+            // The line that closes the section is markup too.
+            let line = text[line_start(text, at)..line_end(text, at)].trim_start().to_ascii_lowercase();
+            if inside("<script", "</script") && !line.starts_with("</script") {
+                Some(("//", ""))
+            } else if inside("<style", "</style") && !line.starts_with("</style") {
+                Some(css)
+            } else {
+                Some(html)
+            }
+        }
+        Lang::Xml | Lang::Markdown => Some(html),
+        _ => None,
+    }
+}
+
+/// Puts the selected lines in one block comment, or takes away the one around them. Blank lines
+/// at the ends stay outside. The selection follows its text. None when there is no text, or a
+/// comment among the lines (these do not nest: the first end would close both).
+fn comment_block(text: &str, sel: (usize, usize), open: &str, close: &str) -> Option<(String, (usize, usize))> {
+    let spans = line_spans(text);
+    let (i, j) = sel_lines(text, sel);
+    let all = &text[spans[i].0..spans[j].1];
+    let body = all.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let a = spans[i].0 + (all.len() - all.trim_start().len());
+    let b = a + body.len();
+    let (ca, cb) = (char_of(text, a), char_of(text, b));
+    if let Some(inner) = body.strip_prefix(open).and_then(|x| x.strip_suffix(close)) {
+        if inner.contains(open) || inner.contains(close) {
+            return None;
+        }
+        let inner = inner.strip_prefix(' ').unwrap_or(inner);
+        let inner = inner.strip_suffix(' ').unwrap_or(inner);
+        // Chars taken off each end (the marks and a space are ASCII).
+        let head = text[a..].find(inner).filter(|_| !inner.is_empty()).unwrap_or(open.len());
+        let n = inner.chars().count();
+        let map = |c: usize| if c <= ca { c } else if c >= cb { c - (cb - ca - n) } else { ca + (c - ca).saturating_sub(head).min(n) };
+        return Some((format!("{}{inner}{}", &text[..a], &text[b..]), (map(sel.0), map(sel.1))));
+    }
+    if body.contains(open) || body.contains(close) {
+        return None;
+    }
+    let (o, c) = (open.len() + 1, close.len() + 1);
+    let lo = sel.0.min(sel.1);
+    let map = |x: usize| {
+        // The start of a selection at the comment's start takes it in; a caret moves with its text.
+        let start = x > ca || (x == ca && !(x == lo && sel.0 != sel.1));
+        x + if start { o } else { 0 } + if x > cb { c } else { 0 }
+    };
+    Some((format!("{}{open} {body} {close}{}", &text[..a], &text[b..]), (map(sel.0), map(sel.1))))
 }
 
 /// Takes the spaces and tabs off the ends of the lines, except line `keep` (0-based: the caret's
@@ -8141,7 +8718,11 @@ fn line_cmd(ctx: &egui::Context, id: egui::Id, d: &mut Doc, c: Cmd, sel: (usize,
         Cmd::IndentLine => indent_lines(t, sel, &d.indent, false),
         Cmd::OutdentLine => indent_lines(t, sel, &d.indent, true),
         Cmd::JoinLines => join_lines(t, sel),
-        Cmd::Comment => d.lang.line_comment().and_then(|tok| comment_lines(t, sel, tok)),
+        Cmd::Comment => match comment_style(d.lang, t, byte_of(t, sel.0.min(sel.1))) {
+            Some((tok, "")) => comment_lines(t, sel, tok),
+            Some((open, close)) => comment_block(t, sel, open, close),
+            None => None,
+        },
         Cmd::SortAsc => sort_lines(t, sel, false),
         Cmd::SortDesc => sort_lines(t, sel, true),
         Cmd::UniqueLines => unique_lines(t, sel),
@@ -9329,7 +9910,7 @@ mod multi_tests {
 
     fn frame(ctx: &egui::Context, id: egui::Id, d: &mut Doc, events: Vec<egui::Event>) {
         let raw = egui::RawInput { events, ..Default::default() };
-        ctx.run_ui(raw, |ui| multi_keys(ui.ctx(), id, d)).textures_delta.clear();
+        ctx.run_ui(raw, |ui| { multi_keys(ui.ctx(), id, d); }).textures_delta.clear();
     }
 
     #[test]
@@ -10363,7 +10944,7 @@ mod pass8_tests {
         // Primary 0..4, extra 2..6: one merged selection, replaced once.
         set_sel(&ctx, id, 0, 4);
         d.extra = vec![(2, 6)];
-        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Text("X".into())], ..Default::default() }, |ui| multi_keys(ui.ctx(), id, &mut d)).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Text("X".into())], ..Default::default() }, |ui| { multi_keys(ui.ctx(), id, &mut d); }).textures_delta.clear();
         assert_eq!(d.text, "X");
         assert!(d.extra.is_empty());
     }
@@ -10378,7 +10959,7 @@ foo".into();
         // Caret inside the second "foo" (no selection).
         set_sel(&ctx, id, 12, 12);
         let ev = egui::Event::Key { key: Key::L, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::SHIFT };
-        ctx.run_ui(egui::RawInput { events: vec![ev], ..Default::default() }, |ui| multi_keys(ui.ctx(), id, &mut d)).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { events: vec![ev], ..Default::default() }, |ui| { multi_keys(ui.ctx(), id, &mut d); }).textures_delta.clear();
         assert_eq!(cursor_of(&ctx, id), Some((11, 14)));
         assert_eq!(d.extra, vec![(0, 3), (15, 18)]);
     }
@@ -10858,7 +11439,7 @@ mod pass13_tests {
         d.text = "ab cd ab cd".into();
         d.extra = vec![(0, 2)];
         set_sel(&ctx, id, 6, 8);
-        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Cut], ..Default::default() }, |ui| multi_keys(ui.ctx(), id, &mut d)).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { events: vec![egui::Event::Cut], ..Default::default() }, |ui| { multi_keys(ui.ctx(), id, &mut d); }).textures_delta.clear();
         assert_eq!(d.text, " cd  cd");
         assert_eq!(d.extra, [(0, 0)]);
         assert_eq!(cursor_of(&ctx, id), Some((4, 4)));
@@ -10899,5 +11480,161 @@ mod pass13_tests {
         assert_eq!(find_bar_room(false, false, 5.0), 48.0);
         assert_eq!(find_bar_room(false, true, 5.0), 83.0);
         assert_eq!(find_bar_room(true, true, 5.0), 153.0);
+    }
+}
+
+#[cfg(test)]
+mod pass14_editor_tests {
+    use super::*;
+
+    #[test]
+    fn csv_reads_whole_records_only() {
+        assert_eq!(csv_cut("a,b\n1,2\n", 4, 100, 100), 8);
+        // Cut after a line break.
+        assert_eq!(csv_cut("a,b\n1,2\n3,4\n", 6, 9, 100), 8);
+        // Half of the cells: half of the text, then back to the last line break.
+        assert_eq!(csv_cut("a,b\n1,2\n3,4\n5,6\n", 8, 100, 4), 8);
+        // No line break: never inside a char ("ế" is 3 bytes).
+        assert_eq!(csv_cut("ếếế", 1, 4, 100), 3);
+        assert_eq!(csv_cut("", 0, 4, 100), 0);
+    }
+
+    #[test]
+    fn csv_preview_sorts_and_finds_number_columns() {
+        let v = csv_view("name;qty\nB;10\nA;9\n\"x;y\";100\n", 3, false, Some((1, false)));
+        assert_eq!(v.table.headers, ["name", "qty"]);
+        assert_eq!(v.order, [1, 0, 2]);
+        assert_eq!(v.numeric, [false, true]);
+        assert_eq!(v.table.cell(2, 0), "x;y");
+        assert!(!v.cut);
+        // A sort by a column that is gone is dropped.
+        let v = csv_view("a\nb\n", 1, true, Some((4, true)));
+        assert_eq!((v.sort, v.order), (None, vec![0]));
+        assert_eq!(csv_view("", 1, false, None).table.cols(), 0);
+    }
+
+    fn text_doc(id: u64, text: &str) -> Doc {
+        let mut d = Doc::new(id, None, "t".into());
+        d.body = Body::Text;
+        d.text = text.into();
+        d
+    }
+
+    #[test]
+    fn editing_with_the_find_bar_open_selects_nothing() {
+        let mut d = text_doc(1, "ab ab ab");
+        let mut f = Find { q: "ab".into(), ..Default::default() };
+        assert_eq!(f.refresh(&d), Some((0, 2)));
+        assert_eq!(f.refresh(&d), None);
+        // Typed at the start: the matches move, no selection.
+        d.text = "x ab ab ab".into();
+        d.last_cursor = Some((1, 1));
+        mark_edit(&mut d);
+        assert_eq!(f.refresh(&d), None);
+        assert_eq!((f.matches.clone(), f.cur), (vec![(2, 4), (5, 7), (8, 10)], 0));
+        // "Replace" goes on to the next match, once.
+        d.text = "x yy ab ab".into();
+        d.last_cursor = Some((4, 4));
+        mark_edit(&mut d);
+        f.advance = true;
+        assert_eq!(f.refresh(&d), Some((5, 7)));
+        mark_edit(&mut d);
+        assert_eq!(f.refresh(&d), None);
+        // A new query or option asks again; another tab does not.
+        f.q = "x".into();
+        assert_eq!(f.refresh(&d), Some((0, 1)));
+        assert_eq!(f.refresh(&text_doc(2, "a x")), None);
+        assert_eq!(f.matches, [(2, 3)]);
+    }
+
+    #[test]
+    fn an_edit_inside_the_find_scope_selects_nothing() {
+        let mut d = text_doc(1, "ab\nab\nab");
+        let mut f = Find { q: "ab".into(), scope_doc: Some(1), ..Default::default() };
+        f.refresh(&d);
+        // Switched on: a new question.
+        f.scope = Some((0, 5));
+        f.snap(&d);
+        assert_eq!(f.refresh(&d), Some((0, 2)));
+        // Typed inside it: the scope grows with the text.
+        d.text = "ab\nxab\nab".into();
+        d.last_cursor = Some((4, 4));
+        mark_edit(&mut d);
+        f.follow_edits(&d);
+        assert_eq!(f.scope, Some((0, 6)));
+        assert_eq!(f.refresh(&d), None);
+        assert_eq!(f.matches, [(0, 2), (4, 6)]);
+    }
+
+    #[test]
+    fn multi_cursor_typing_reports_its_edit() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::NULL.with("multi-edit-test");
+        let mut d = text_doc(1, "a b");
+        d.extra = vec![(0, 0)];
+        set_sel(&ctx, id, 2, 2);
+        let mut run = |d: &mut Doc, events: Vec<egui::Event>| {
+            let mut edited = false;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| edited |= multi_keys(ui.ctx(), id, d)).textures_delta.clear();
+            edited
+        };
+        assert!(run(&mut d, vec![egui::Event::Text("X".into())]));
+        assert_eq!(d.text, "Xa Xb");
+        assert!(d.dirty && d.edited.is_some());
+        assert!(!run(&mut d, vec![]));
+    }
+
+    #[test]
+    fn block_comments_wrap_and_unwrap() {
+        let html = |t: &str, sel| comment_block(t, sel, "<!--", "-->");
+        let s = |t: &str| t.to_string();
+        // The caret keeps its place in the text, both ways.
+        assert_eq!(html("  <p>é</p>", (5, 5)), Some((s("  <!-- <p>é</p> -->"), (10, 10))));
+        assert_eq!(html("  <!-- <p>é</p> -->", (10, 10)), Some((s("  <p>é</p>"), (5, 5))));
+        // Two lines, one comment; written without spaces it goes away too.
+        assert_eq!(comment_block("a {\n}\nb", (0, 5), "/*", "*/"), Some((s("/* a {\n} */\nb"), (0, 8))));
+        assert_eq!(comment_block("/*a*/", (0, 5), "/*", "*/"), Some((s("a"), (0, 1))));
+        assert_eq!(comment_block("/**/", (0, 0), "/*", "*/"), Some((s(""), (0, 0))));
+        // Comments do not nest.
+        assert_eq!(comment_block("/* a */ x", (0, 0), "/*", "*/"), None);
+        assert_eq!(comment_block("/* a */ x /* b */", (0, 0), "/*", "*/"), None);
+        assert_eq!(comment_block("/*/", (0, 0), "/*", "*/"), None);
+        assert_eq!(html("  \n", (0, 0)), None);
+    }
+
+    #[test]
+    fn comments_follow_the_section_of_a_vue_file() {
+        let t = "<template>\n<p/>\n</template>\n<script setup>\nlet a\n</script>\n<style>\np {}\n</style>\n";
+        let at = |x: &str| comment_style(Lang::Vue, t, t.find(x).unwrap());
+        assert_eq!(at("<p/>"), Some(("<!--", "-->")));
+        assert_eq!(at("<script setup"), Some(("<!--", "-->")));
+        assert_eq!(at("let a"), Some(("//", "")));
+        assert_eq!(at("</script>"), Some(("<!--", "-->")));
+        assert_eq!(at("p {}"), Some(("/*", "*/")));
+        assert_eq!(comment_style(Lang::Css, "a", 0), Some(("/*", "*/")));
+        assert_eq!(comment_style(Lang::Markdown, "a", 0), Some(("<!--", "-->")));
+        assert_eq!(comment_style(Lang::Rust, "a", 0), Some(("//", "")));
+        assert_eq!(comment_style(Lang::Plain, "a", 0), None);
+    }
+
+    #[test]
+    fn header_clicks_go_round() {
+        let a = next_sort(None, 2);
+        let b = next_sort(a, 2);
+        assert_eq!((a, b, next_sort(b, 2)), (Some((2, false)), Some((2, true)), None));
+        assert_eq!(next_sort(b, 0), Some((0, false)));
+    }
+
+    #[test]
+    fn tabs_of_one_name_show_their_folder() {
+        let p: Vec<PathBuf> = ["w/a/src/mod.rs", "w/b/src/mod.rs", "w/net/mod.rs", "w/main.rs"].iter().map(PathBuf::from).collect();
+        let tabs: Vec<(u64, &Path)> = p.iter().enumerate().map(|(i, p)| (i as u64, p.as_path())).collect();
+        let h = tab_hints(&tabs);
+        assert_eq!(h.get(&0).map(String::as_str), Some("a\\src"));
+        assert_eq!(h.get(&1).map(String::as_str), Some("b\\src"));
+        assert_eq!(h.get(&2).map(String::as_str), Some("net"));
+        assert_eq!(h.get(&3), None);
+        // The same file twice (its text and its diff) needs none.
+        assert!(tab_hints(&[(1, p[0].as_path()), (2, p[0].as_path())]).is_empty());
     }
 }
