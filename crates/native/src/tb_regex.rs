@@ -1511,12 +1511,13 @@ pub mod engine {
         }
     }
 
-    /// What is kept of the page between runs of the app: everything typed, and the open mode.
+    /// What is kept of the page between runs of the app: the pattern, its flags, the replacement
+    /// and the open mode. Never the test text, nor the tests, which can be made from its lines:
+    /// people paste logs with tokens in them. See [`Session::clean`].
     #[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
     #[serde(default)]
     pub struct Session {
-        /// The pattern with its flags, template, tests, the test text, and (as the
-        /// name) the saved pattern it came from.
+        /// Only its pattern, flags and template are used.
         pub work: SavedPat,
         /// "replace", "split" or "" (match).
         pub mode: String,
@@ -1525,6 +1526,15 @@ pub mod engine {
         /// The share of the test text beside and above the lists; 0 = the usual one.
         pub split: f32,
         pub split_v: f32,
+    }
+
+    impl Session {
+        /// Without the test text and the tests. Without the name too: saving under it again would
+        /// replace the saved pattern's own tests and text with nothing.
+        pub fn clean(self) -> Self {
+            let SavedPat { pattern, flags, tpl, .. } = self.work;
+            Self { work: SavedPat { pattern, flags, tpl, ..Default::default() }, ..self }
+        }
     }
 
     // ---------- unit tests (input → should match or not) ----------
@@ -1943,12 +1953,10 @@ const SESSION_AFTER: f64 = 1.0;
 const SPLIT: f32 = 0.58;
 const SPLIT_V: f32 = 0.46;
 
-/// The biggest test text kept, in bytes.
-const MAX_SESSION: usize = 512 << 10;
-
-/// Writes the session on a worker thread; never in a screenshot run, nor over an unreadable file.
+/// Writes the session on a worker thread; never in a test or screenshot run, nor over an
+/// unreadable file.
 fn store_session(s: &Session) {
-    if std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SESSION.load(Ordering::Relaxed) {
+    if cfg!(test) || std::env::var_os("DEVSUITE_NATIVE_SHOT").is_some() || KEEP_SESSION.load(Ordering::Relaxed) {
         return;
     }
     let Ok(text) = serde_json::to_string(s) else { return };
@@ -2283,15 +2291,15 @@ impl State {
     }
 
     /// Puts back what was on the page when the app was last open.
-    fn restore_session(&mut self, s: Session) {
+    fn restore_session(&mut self, kept: Session) {
+        let s = kept.clone().clean();
+        if s != kept {
+            // Written by a build that kept the test text: take it off the disk now.
+            store_session(&s);
+        }
         let w = s.work.clone();
         self.set_pattern(&w.pattern, &w.flags);
-        self.save_name = w.name;
         self.tpl = w.tpl;
-        self.text = w.text;
-        self.cases = w.tests;
-        self.cases.truncate(MAX_CASES);
-        self.cases_whole = w.tests_whole;
         self.mode = match s.mode.as_str() {
             "replace" => Mode::Replace,
             "split" => Mode::Split,
@@ -2314,10 +2322,8 @@ impl State {
             Mode::Replace => "replace",
             Mode::Split => "split",
         };
-        // A bigger text is left out, not cut: half a text would pass for the whole one.
-        let text = if self.text.len() <= MAX_SESSION { self.text.clone() } else { String::new() };
-        let work = SavedPat { name: self.save_name.clone(), pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone(), tests: self.cases.clone(), tests_whole: self.cases_whole, text };
-        Session { work, mode: mode.to_string(), list: self.list_out, split: self.split, split_v: self.split_v }
+        let work = SavedPat { pattern: self.pattern.clone(), flags: self.flags.letters(), tpl: self.tpl.clone(), ..Default::default() };
+        Session { work, mode: mode.to_string(), list: self.list_out, split: self.split, split_v: self.split_v }.clean()
     }
 
     /// Keeps the page in the session file once the inputs have been still for a moment.
@@ -5317,12 +5323,24 @@ mod tests {
 
     #[test]
     fn session_survives_a_round_trip() {
-        let work = SavedPat { pattern: r"(\d+)".into(), flags: "im".into(), tpl: "${1}".into(), tests: vec![Case { input: "7".into(), expect: true }], text: "số 7".into(), ..Default::default() };
+        let work = SavedPat { pattern: r"(\d+)".into(), flags: "im".into(), tpl: "${1}".into(), ..Default::default() };
         let s = Session { work, mode: "replace".into(), list: true, split: 0.5, split_v: 0.25 };
         let text = serde_json::to_string(&s).unwrap();
-        assert_eq!(serde_json::from_str::<Session>(&text).unwrap(), s);
+        assert_eq!(serde_json::from_str::<Session>(&text).unwrap().clean(), s);
         // Missing fields take their defaults.
         assert_eq!(serde_json::from_str::<Session>("{}").unwrap(), Session::default());
+    }
+
+    #[test]
+    fn session_holds_no_test_text() {
+        // As an earlier build wrote it: the text and the tests go, the rest stays.
+        let old = r#"{"work":{"name":"log","pattern":"a+","flags":"i","tpl":"$0","tests":[{"input":"tok-SECRET","expect":true}],"tests_whole":true,"text":"tok-SECRET"},"mode":"split"}"#;
+        let kept: Session = serde_json::from_str(old).unwrap();
+        let s = kept.clone().clean();
+        assert_ne!(s, kept);
+        assert_eq!((s.work.pattern.as_str(), s.work.flags.as_str(), s.work.tpl.as_str(), s.mode.as_str()), ("a+", "i", "$0", "split"));
+        assert!(!serde_json::to_string(&s).unwrap().contains("SECRET"));
+        assert_eq!(s.clone().clean(), s);
     }
 
     #[test]
