@@ -1130,6 +1130,7 @@ pub fn expand_typed(ty: &Typer, o: &Opts, capped: bool, expand: impl Fn(&str) ->
 /// being typed at the end is not expanded.
 ///
 /// With `o.auto_cap` the text starts a sentence, and so does each . ! ? followed by a blank.
+#[cfg(test)]
 pub fn simulate(input: &str, o: &Opts, expand: impl Fn(&str) -> Option<String>) -> String {
     simulate_kept(input, o, &[], expand)
 }

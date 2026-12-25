@@ -1073,6 +1073,8 @@ enum HeadOp {
     Stash,
     /// A new branch or tag at HEAD.
     NewRef,
+    /// Its box is greyed out by the page itself; the tests cover the reason.
+    #[cfg_attr(not(test), allow(dead_code))]
     Amend,
     /// Compare / review against HEAD.
     Compare,

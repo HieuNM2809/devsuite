@@ -872,6 +872,7 @@ fn preview_events(evs: Vec<Event<'_>>, print: bool) -> Vec<Event<'_>> {
 }
 
 /// A complete, self-contained HTML page (light and dark styles) for `text`.
+#[cfg(test)]
 pub fn html_document(text: &str, title: &str) -> String {
     html_page(text, title, false)
 }
@@ -879,6 +880,7 @@ pub fn html_document(text: &str, title: &str) -> String {
 /// `html_document`, or with `print` a print-friendly page: black on white whatever the system
 /// theme, serif body, page margins, link targets written after external links, code wrapped
 /// instead of cut off, and no page break inside code blocks or tables or right after a heading.
+#[cfg(test)]
 pub fn html_page(text: &str, title: &str, print: bool) -> String {
     page_of(&html_body_with(text, print, |evs| evs), title, print)
 }

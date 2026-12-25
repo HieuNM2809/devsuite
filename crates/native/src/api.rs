@@ -4281,6 +4281,7 @@ fn used_vars(s: &str) -> Vec<String> {
 
 /// Fills the `{{variables}}` that are defined (nested ones too); generated (`{{$guid}}`) and
 /// unknown ones stay as written, so a preview does not change on every frame.
+#[cfg(test)]
 fn fill_known(s: &str, vars: &HashMap<String, String>) -> String {
     fill_known_with(s, vars, false)
 }

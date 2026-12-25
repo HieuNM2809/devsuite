@@ -317,6 +317,7 @@ fn with_ends(text: &str, like: &str, crlf: bool) -> String {
 /// Conflict blocks still marked in a text (hand-edited results). Any marker line left counts —
 /// "<<<<<<<", "|||||||", "=======" or ">>>>>>>" — so deleting only the opening line still
 /// leaves the block unresolved: the most of any one kind.
+#[cfg(test)]
 pub fn marker_count(text: &str) -> usize {
     markers_beyond(text, &[0; 4])
 }
