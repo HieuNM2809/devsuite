@@ -712,7 +712,7 @@ s svc; systemctl list-units --type=service --all --no-pager --no-legend --plain 
 s net; ip -brief addr 2>/dev/null || ip -o -4 addr 2>/dev/null | awk '{print $2, "UP", $4}'
 s who; who 2>/dev/null
 s ports; (ss -Htuln 2>/dev/null || netstat -tuln 2>/dev/null | tail -n +3) | head -n 60
-s docker; command -v docker >/dev/null 2>&1 && { docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}' 2>/dev/null || docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}||{{.Status}}' 2>/dev/null; }
+s docker; command -v docker >/dev/null 2>&1 && { docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}' 2>/dev/null || docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}||{{.Status}}' 2>/dev/null || { e=$(docker ps 2>&1 >/dev/null | grep -v ^WARNING | head -n 1); echo "!$e"; }; }
 s end
 "#;
 
@@ -810,7 +810,7 @@ pub fn parse_overview(out: &str) -> Value {
         "cpu": cpu_percent(g("stat1"), g("stat2")),
         "mem": { "total": m("MemTotal"), "available": available, "used": m("MemTotal").saturating_sub(available),
                  "buffers": m("Buffers"), "cached": m("Cached"), "swapTotal": m("SwapTotal"), "swapUsed": m("SwapTotal").saturating_sub(m("SwapFree")) },
-        "disks": disks, "processes": procs, "services": services, "net": net, "ports": ports, "docker": docker,
+        "disks": disks, "processes": procs, "services": services, "net": net, "ports": ports, "docker": docker, "dockerError": docker_error(g("docker")),
         "users": g("who").lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
         "systemd": !g("svc").is_empty(),
     })
@@ -850,6 +850,7 @@ pub fn parse_ps_table(text: &str) -> Vec<Value> {
 /// are read too.
 pub fn parse_docker(text: &str) -> Vec<Value> {
     text.lines()
+        .filter(|l| !l.starts_with('!'))
         .filter_map(|l| {
             let l = l.trim_end_matches('\r');
             let f: Vec<&str> = l.splitn(5, '|').collect();
@@ -865,6 +866,12 @@ pub fn parse_docker(text: &str) -> Vec<Value> {
             Some(json!({ "id": id.trim(), "name": name.trim(), "image": image.trim(), "state": state, "status": status.trim() }))
         })
         .collect()
+}
+
+/// Why `docker ps` failed (the script's "!…" line): the login may not read Docker, or its daemon
+/// is off. None when it worked or there is no Docker.
+fn docker_error(text: &str) -> Option<&str> {
+    text.lines().find_map(|l| l.strip_prefix('!')).map(|e| if e.trim().is_empty() { "docker ps" } else { e.trim() })
 }
 
 /// The state word of a `docker ps` status: "Up 3 hours (Paused)" is paused, "Exited (0) …" exited.
@@ -1146,6 +1153,12 @@ mod tests {
         assert_eq!(super::docker_state_of("Removal In Progress"), "removing");
         assert_eq!(super::docker_state_of("Dead"), "dead");
         assert_eq!(super::docker_state_of("??"), "");
+        // Refused: said so, and never a container.
+        let no = "!permission denied while trying to connect: a|b|c\n";
+        assert!(super::parse_docker(no).is_empty());
+        assert_eq!(super::docker_error(no), Some("permission denied while trying to connect: a|b|c"));
+        assert_eq!(super::docker_error("!\n"), Some("docker ps"));
+        assert_eq!(super::docker_error(out), None);
     }
 
     #[test]

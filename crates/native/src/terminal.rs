@@ -1050,6 +1050,9 @@ struct Saved {
     /// Close a tab whose shell ended without an error (exit, Ctrl+D).
     #[serde(default)]
     close_on_exit: bool,
+    /// Flash the taskbar button when a long command ends while DevSuite is in the background.
+    #[serde(default = "yes")]
+    flash: bool,
     /// Open the Terminal tab's tabs again (folder, name, colour) at the next start.
     #[serde(default = "yes")]
     restore: bool,
@@ -1296,6 +1299,7 @@ enum Changed {
     PasteWarn,
     CopyOnSelect,
     CloseOnExit,
+    Flash,
     Restore,
     Tabs,
     Scrollback,
@@ -1352,6 +1356,8 @@ pub struct Terminal {
     paste_warn: bool,
     /// Copy what is selected with the mouse at once (no Ctrl+C needed).
     copy_on_select: bool,
+    /// See `Saved::flash`.
+    flash: bool,
     /// A paste waiting for the user's yes.
     paste_ask: Option<PasteAsk>,
     /// Reopen the tabs at the next start (the Terminal tab only, not Code's panel).
@@ -1454,6 +1460,13 @@ struct SnipPalette {
     form: Option<(Option<usize>, Snippet)>,
     /// A delete waiting for "Xoá" to be pressed again: the snippet's index.
     confirm_del: Option<usize>,
+}
+
+impl SnipPalette {
+    /// The add form filled with a command that was run, as the one line a snippet is.
+    fn with_command(cmd: &str) -> Self {
+        SnipPalette { form: Some((None, Snippet { name: String::new(), text: snippet_paste_text(cmd) })), focus: true, ..Default::default() }
+    }
 }
 
 /// The font size Ctrl+0 goes back to.
@@ -1584,12 +1597,12 @@ impl Terminal {
     /// window puts it back as a tab with its shell still running.
     pub fn popups(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
         // The Terminal is not on screen (another tool, Code's panel hidden): a long command that
-        // finished says so now, not only once the user comes back to it.
-        if !shown_lately(self.drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
+        // finished says so now, not only once the user comes back to it. Minimised is the same.
+        if ctx.input(|i| i.viewport().minimized == Some(true)) || !shown_lately(self.drawn.load(Ordering::Relaxed), ctx.cumulative_frame_nr()) {
             for t in &self.tabs {
                 let note = t.parser.lock().unwrap().callbacks_mut().note.take();
                 if let Some((cmd, ok, d)) = note {
-                    toast_note(ctx, cmd, ok, d);
+                    toast_note(ctx, cmd, ok, d, self.flash);
                 }
             }
         }
@@ -1643,7 +1656,7 @@ impl Terminal {
             let cb = g.callbacks_mut();
             if let Some((cmd, ok, d)) = cb.note.take() {
                 if !window_focused {
-                    toast_note(&ctx, cmd, ok, d);
+                    toast_note(&ctx, cmd, ok, d, self.flash);
                 }
             }
             cb.unseen = None;
@@ -1772,6 +1785,7 @@ impl Terminal {
             export: None,
             paste_warn: s.as_ref().is_none_or(|s| s.paste_warn),
             copy_on_select: s.as_ref().is_some_and(|s| s.copy_on_select),
+            flash: s.as_ref().is_none_or(|s| s.flash),
             paste_ask: None,
             restore: s.as_ref().is_none_or(|s| s.restore),
             saved_tabs: s.as_ref().map(|s| s.tabs.clone()).unwrap_or_default(),
@@ -1854,6 +1868,7 @@ impl Terminal {
             Changed::PasteWarn => s.paste_warn = self.paste_warn,
             Changed::CopyOnSelect => s.copy_on_select = self.copy_on_select,
             Changed::CloseOnExit => s.close_on_exit = self.close_on_exit,
+            Changed::Flash => s.flash = self.flash,
             Changed::Restore => s.restore = self.restore,
             Changed::Scrollback => s.scrollback = self.scrollback,
             Changed::Tabs => {
@@ -1878,6 +1893,7 @@ impl Terminal {
             paste_warn: self.paste_warn,
             copy_on_select: self.copy_on_select,
             close_on_exit: self.close_on_exit,
+            flash: self.flash,
             restore: self.restore,
             tabs: self.saved_tabs.clone(),
             active_tab: self.saved_active,
@@ -2148,7 +2164,7 @@ impl Terminal {
             let cb = g.callbacks_mut();
             if let Some((cmd, ok, d)) = cb.note.take() {
                 if !seen || !window_focused {
-                    toast_note(&ctx, cmd, ok, d);
+                    toast_note(&ctx, cmd, ok, d, self.flash);
                 }
             }
             if seen {
@@ -2799,7 +2815,7 @@ impl Terminal {
                     }
                 }
                 if !s.alternate_screen() {
-                    block_act = blocks_overlay(ui, p, s, guard.callbacks(), area, cw, rh, t.id);
+                    block_act = blocks_overlay(ui, p, s, guard.callbacks(), area, cw, rh, t.id, !in_popup);
                 }
                 let (cr, cc) = s.cursor_position();
                 if !s.hide_cursor() && s.scrollback() == 0 && !done {
@@ -2904,6 +2920,7 @@ impl Terminal {
                     rerun(&ctx, t, &c, trusted);
                     resp.request_focus();
                 }
+                Some(BlockAct::Save(c)) => self.snips = Some(SnipPalette::with_command(&c)),
                 Some(BlockAct::Show(i)) => select_block(t, i),
                 None => {}
             }
@@ -3494,6 +3511,11 @@ impl Terminal {
                         self.close_on_exit = coe;
                         self.persist(Changed::CloseOnExit);
                     }
+                    let mut fl = self.flash;
+                    if ui.checkbox(&mut fl, crate::i18n::t("Nháy thanh tác vụ khi lệnh dài chạy xong")).on_hover_text(crate::i18n::t("Lệnh chạy từ 10 giây trở lên, xong khi bạn đang ở ứng dụng khác")).changed() {
+                        self.flash = fl;
+                        self.persist(Changed::Flash);
+                    }
                     if self.embedded.is_none() {
                         let mut on = self.restore;
                         if ui.checkbox(&mut on, crate::i18n::t("Mở lại các tab khi khởi động")).on_hover_text(crate::i18n::t("Shell, thư mục, tên và màu của từng tab (không gồm SSH và AI)")).changed() {
@@ -3717,6 +3739,10 @@ impl Terminal {
                                                 hist_act = Some(BlockAct::CopyOut(i));
                                                 ui.close();
                                             }
+                                            if ui.add_enabled(!b.cmd.trim().is_empty(), |ui: &mut egui::Ui| crate::kit::icon_btn(ui, p, "save", crate::i18n::t("Lưu thành đoạn lệnh…"))).clicked() {
+                                                hist_act = Some(BlockAct::Save(b.cmd.clone()));
+                                                ui.close();
+                                            }
                                             let info = match (b.took, b.exit) {
                                                 (Some(d), Some(c)) if c != 0 => crate::i18n::tf(format!("mã {c} · {}", fmt_took(d))),
                                                 (Some(d), _) => fmt_took(d),
@@ -3801,8 +3827,10 @@ impl Terminal {
                 }
                 BlockAct::Rerun(c, trusted) => rerun(ctx, t, &c, trusted),
                 BlockAct::CopyCmd(c) => ctx.copy_text(c),
+                BlockAct::Save(c) => self.snips = Some(SnipPalette::with_command(&c)),
             }
-            self.want_focus = true;
+            // The snippet form takes the keys itself.
+            self.want_focus = self.snips.is_none();
         }
         // A dialog open over the tabs (a paste to confirm, the snippets…): its keys are its own.
         let modal = self.modal_open();
@@ -4115,8 +4143,14 @@ impl Terminal {
         if files.is_empty() || t.done.load(Ordering::SeqCst) {
             return;
         }
+        let kind = drop_kind(&t.profile);
+        if files.iter().any(|f| unsafe_to_type(f, kind)) {
+            ctx.copy_text(files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>().join("\n"));
+            crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Tên file có $ hoặc dấu `, shell này có thể hiểu là lệnh: đã sao chép đường dẫn thay vì dán vào dấu nhắc."));
+            return;
+        }
         // A file name may hold a line break of Unicode's (U+2028), which a paste sends as Enter.
-        let text = snippet_paste_text(&files.iter().map(|f| quote_path(f, t.profile.id)).collect::<Vec<_>>().join(" "));
+        let text = snippet_paste_text(&files.iter().map(|f| quote_path(f, kind)).collect::<Vec<_>>().join(" "));
         scroll_to_bottom(t);
         t.paste(&text);
         self.want_focus = true;
@@ -4746,6 +4780,29 @@ pub(crate) fn ps_single(s: &str) -> String {
     out
 }
 
+/// How [`quote_path`] writes for a tab's shell: its id, or for a user's own profile the shell its
+/// program is. A shell nothing is known of stays "custom".
+fn drop_kind(p: &Profile) -> &'static str {
+    if p.id != "custom" {
+        return p.id;
+    }
+    let exe = p.exe.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
+    let name = exe.rsplit('\\').next().unwrap_or("");
+    match name.trim_end_matches(".exe") {
+        "wsl" => "wsl",
+        // Windows' own bash.exe starts WSL.
+        "bash" if ["\\system32\\", "\\sysnative\\", "\\windowsapps\\"].iter().any(|d| exe.contains(d)) => "wsl",
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" | "git-bash" => "gitbash",
+        _ => "custom",
+    }
+}
+
+/// Whether a path must not be typed at a prompt of `kind`: an unknown shell may run what stands in
+/// `$(…)` or backticks inside the double quotes.
+fn unsafe_to_type(path: &Path, kind: &str) -> bool {
+    kind == "custom" && path.to_string_lossy().contains(['$', '`'])
+}
+
 /// A path as typed at a prompt of shell `kind`: quoted only when it has to be, the way that
 /// shell reads quotes, as a Linux path in WSL.
 fn quote_path(path: &Path, kind: &str) -> String {
@@ -4758,6 +4815,8 @@ fn quote_path(path: &Path, kind: &str) -> String {
         }
         "wsl" => sh(win_to_wsl(&raw).unwrap_or(raw)),
         "gitbash" => sh(raw.replace('\\', "/")),
+        // The shell at the other end; its path is this machine's, but must stay a name there.
+        "ssh" => sh(raw),
         _ => {
             if plain(&raw, "'") { raw } else { format!("\"{raw}\"") }
         }
@@ -5617,6 +5676,9 @@ enum BlockAct {
     CopyOut(usize),
     /// The command and whether its text came in a mark (else it is only typed in, not run).
     Rerun(String, bool),
+    /// Opens the snippet form with the command; nothing is saved before the user says so (a command
+    /// can hold a password).
+    Save(String),
     Show(usize),
 }
 
@@ -5625,7 +5687,11 @@ const OK_GREEN: Color32 = Color32::from_rgb(0x2e, 0xa0, 0x43);
 const FAIL_RED: Color32 = crate::kit::RED;
 
 /// The toast for a long command that finished: "<command> — done (<time>)".
-fn toast_note(ctx: &egui::Context, cmd: String, ok: bool, d: std::time::Duration) {
+/// `flash`: when no window of DevSuite has the focus, its taskbar button flashes too.
+fn toast_note(ctx: &egui::Context, cmd: String, ok: bool, d: std::time::Duration, flash: bool) {
+    if flash && !ctx.input(|i| i.focused || i.raw.viewports.values().any(|v| v.focused == Some(true))) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+    }
     let cmd: String = if cmd.chars().count() > 40 { cmd.chars().take(39).chain(['…']).collect() } else { cmd };
     let kind = if ok { crate::kit::Kind::Ok } else { crate::kit::Kind::Error };
     let what = if ok { crate::i18n::t("xong") } else { crate::i18n::t("lỗi") };
@@ -5656,9 +5722,10 @@ fn block_color(b: &Block, p: &Palette) -> Color32 {
 }
 
 /// Command blocks over the grid: a coloured bar beside each command (running, ok, failed),
-/// a thin rule between commands, and on hover the command's time with copy / rerun buttons.
+/// a thin rule between commands, and on hover the command's time with copy / save / rerun buttons.
+/// `can_save`: the snippet form can open (it belongs to the main window, not to a popped-out tab).
 #[allow(clippy::too_many_arguments)]
-fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: egui::Rect, cw: f32, rh: f32, id: u64) -> Option<BlockAct> {
+fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: egui::Rect, cw: f32, rh: f32, id: u64, can_save: bool) -> Option<BlockAct> {
     let rows = s.size().0.get() as isize;
     let top = cb.top(s) as isize;
     let cursor = cb.abs_cursor(s) as isize;
@@ -5721,13 +5788,16 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
             (Some(_), None) => b.took.map(fmt_took).unwrap_or_default(),
         };
         let galley = painter.layout_no_wrap(status, egui::FontId::proportional(11.5), col);
-        let btns: &[(&str, &str)] = if hovered && b.end.is_some() {
-            &[("copy", "Sao chép lệnh"), ("file", "Sao chép output"), ("refresh", "Chạy lại")]
-        } else if hovered {
-            &[("copy", "Sao chép lệnh"), ("file", "Sao chép output")]
-        } else {
-            &[]
-        };
+        let mut btns: Vec<(&str, &str)> = vec![];
+        if hovered {
+            btns.extend([("copy", "Sao chép lệnh"), ("file", "Sao chép output")]);
+            if can_save && !b.cmd.trim().is_empty() {
+                btns.push(("save", "Lưu thành đoạn lệnh…"));
+            }
+            if b.end.is_some() {
+                btns.push(("refresh", "Chạy lại"));
+            }
+        }
         let bw = 22.0;
         // On hover the command itself, so what "copy" and "run again" will use is in view; in a
         // narrow pane only as many chars as fit beside the status and the buttons (none if few).
@@ -5751,20 +5821,21 @@ fn blocks_overlay(ui: &egui::Ui, p: &Palette, s: &vt100::Screen, cb: &Cb, area: 
         painter.galley(egui::pos2(pill.left() + 8.0, pill.center().y - cmd_galley.size().y / 2.0), cmd_galley, p.fg2);
         painter.galley(egui::pos2(pill.left() + 8.0 + cmd_w, pill.center().y - galley.size().y / 2.0), galley, col);
         let mut x = pill.right() - 3.0 - btns.len() as f32 * bw;
-        for (k, (icon, tip)) in btns.iter().enumerate() {
+        for (icon, tip) in btns {
             let r = egui::Rect::from_min_size(egui::pos2(x, pill.top() + 1.0), egui::vec2(bw - 2.0, h - 2.0));
             x += bw;
-            let resp = ui.interact(r, egui::Id::NULL.with(("term-block", id, i, k)), egui::Sense::click());
+            let resp = ui.interact(r, egui::Id::NULL.with(("term-block", id, i, icon)), egui::Sense::click());
             // "Run again" says exactly what it will run.
-            let resp = if k == 2 { resp.on_hover_text(format!("{}\n{}", crate::i18n::t(tip), b.cmd)) } else { resp.on_hover_text(crate::i18n::t(tip)) };
+            let resp = if icon == "refresh" { resp.on_hover_text(format!("{}\n{}", crate::i18n::t(tip), b.cmd)) } else { resp.on_hover_text(crate::i18n::t(tip)) };
             if resp.hovered() {
                 painter.rect_filled(r, 4.0, crate::theme::bg4(p));
             }
             crate::icons::paint(ui, r.shrink(3.0), icon, 13.0, if resp.hovered() { p.fg } else { p.fg2 });
             if resp.clicked() {
-                act = Some(match k {
-                    0 => BlockAct::CopyCmd(b.cmd.clone()),
-                    1 => BlockAct::CopyOut(i),
+                act = Some(match icon {
+                    "copy" => BlockAct::CopyCmd(b.cmd.clone()),
+                    "file" => BlockAct::CopyOut(i),
+                    "save" => BlockAct::Save(b.cmd.clone()),
                     _ => BlockAct::Rerun(b.cmd.clone(), b.trusted),
                 });
             }
@@ -7424,6 +7495,18 @@ mod tests {
         assert_eq!(q(r"C:\My Files\a.txt", "wsl"), "'/mnt/c/My Files/a.txt'");
         assert_eq!(q(r"C:\x\it's", "wsl"), r"'/mnt/c/x/it'\''s'");
         assert_eq!(q(r"C:\x\y.rs", "gitbash"), "C:/x/y.rs");
+        // A user's own bash and an ssh tab: nothing in a name is run.
+        let pr = |id: &'static str, exe: &str| Profile { id, key: String::new(), name: String::new(), exe: exe.into(), args: vec![], dir: None, env: vec![] };
+        assert_eq!(drop_kind(&pr("custom", r"C:\Program Files\Git\bin\bash.exe")), "gitbash");
+        assert_eq!(drop_kind(&pr("custom", "\"C:/msys64/usr/bin/ZSH.EXE\"")), "gitbash");
+        assert_eq!(drop_kind(&pr("custom", r"C:\Windows\System32\bash.exe")), "wsl");
+        assert_eq!((drop_kind(&pr("custom", "nu.exe")), drop_kind(&pr("ssh", "ssh.exe")), drop_kind(&pr("cmd", "bash.exe"))), ("custom", "ssh", "cmd"));
+        assert_eq!(q(r"C:\dl\$(calc).txt", "gitbash"), "'C:/dl/$(calc).txt'");
+        assert_eq!(q(r"C:\dl\`calc`.txt", "ssh"), r"'C:\dl\`calc`.txt'");
+        assert_eq!(q(r"C:\dl\it's $(x)", "ssh"), r"'C:\dl\it'\''s $(x)'");
+        let no = |p: &str, k: &str| unsafe_to_type(Path::new(p), k);
+        assert!(no(r"C:\dl\$(calc).txt", "custom") && no(r"C:\dl\a`b.txt", "custom"));
+        assert!(!no(r"C:\dl\a b.txt", "custom") && !no(r"C:\dl\$(calc).txt", "gitbash") && !no(r"C:\dl\$a.txt", "cmd"));
         // A path WSL cannot mount keeps its backslashes inside quotes.
         assert_eq!(q(r"\\wsl.localhost\U\a", "wsl"), r"'\\wsl.localhost\U\a'");
         let dir = std::env::temp_dir().join("ds-term-drop-test");

@@ -214,6 +214,8 @@ struct Confirm {
     /// A command typed in Run command: on OK it runs there (output in the tab, kept in the
     /// history) instead of in the background with a toast.
     run: bool,
+    /// The process it kills and when it was seen (see [`kill_guard`]).
+    proc: Option<(u32, std::time::Instant)>,
 }
 
 /// The last Run command: where it ran, when it started and how long it took (None while running).
@@ -247,6 +249,8 @@ struct Form {
     start: Option<Box<Form>>,
     /// Cancel was asked once with unsaved changes: the next one drops them.
     leave_armed: bool,
+    /// The hosts of ~/.ssh/config, read when their menu was opened.
+    cfg: Vec<CfgHost>,
 }
 
 impl Form {
@@ -351,6 +355,13 @@ pub struct Linux {
     psort: PSort,
     pdesc: bool,
     pfilter: String,
+    /// When `procs` was read (see [`kill_guard`]).
+    procs_read: Option<std::time::Instant>,
+    /// What a right-click or "Thao tác" was pressed on: the process, or the service's name and
+    /// state. An open menu belongs to the row's place, and a new read puts another one there: the
+    /// menus act on these, never on the row.
+    menu_proc: Option<Proc>,
+    menu_svc: Option<(String, String)>,
     svc_state: SvcState,
     log_kind: LogKind,
     log_targets: [String; 3],
@@ -389,6 +400,12 @@ pub struct Linux {
     /// What was typed before ↑ recalled the history.
     draft: String,
     docker_filter: DockFilter,
+    /// The selected server's containers read with sudo ("Đọc với sudo", for a login outside the
+    /// docker group), and when. Only read after a click, an action or F5, never by the auto refresh:
+    /// each read is a line in the server's sudo log.
+    dock: Option<(Vec<Value>, std::time::Instant)>,
+    dock_req: Option<Pending>,
+    dock_err: Option<String>,
     /// The server waiting for "Xoá server" to be confirmed: id, name.
     del_ask: Option<(String, String)>,
     del_req: Option<Pending>,
@@ -405,9 +422,10 @@ pub struct Linux {
 }
 
 impl Linux {
-    /// Goes on with work in progress while the page is not drawn.
+    /// Goes on with work in progress while the page is not drawn: answers are taken in, but
+    /// nothing is read again until the page is back (no SSH logins nobody looks at).
     pub fn background(&mut self, ctx: &egui::Context) {
-        self.poll(ctx);
+        self.take_results(ctx);
     }
 
     /// Work that closing DevSuite would cut off (see `ToolHooks` in main.rs).
@@ -464,6 +482,9 @@ impl Linux {
             psort: PSort::Cpu,
             pdesc: true,
             pfilter: String::new(),
+            procs_read: None,
+            menu_proc: None,
+            menu_svc: None,
             svc_state: SvcState::All,
             log_kind: LogKind::File,
             log_targets: Default::default(),
@@ -491,6 +512,9 @@ impl Linux {
             hist_pos: None,
             draft: String::new(),
             docker_filter: DockFilter::All,
+            dock: None,
+            dock_req: None,
+            dock_err: None,
             del_ask: None,
             del_req: None,
             pinned: prefs.pinned,
@@ -505,7 +529,8 @@ impl Linux {
     }
 
     /// DEVSUITE_NATIVE_LINUX_DEMO=<view> in a screenshot run: overview, processes, services,
-    /// network (or docker), logs, logs-error, command, command-stopped, form, form-key, add,
+    /// network (or docker), docker-denied, logs, logs-error, command, command-stopped,
+    /// command-empty, form, form-key, add,
     /// confirm, confirm-run, snippet, delete, list (narrow pane), error or auth. Nothing is read.
     fn fill_demo(&mut self, view: &str) {
         let now = std::time::Instant::now();
@@ -581,6 +606,7 @@ impl Linux {
             })
             .collect();
         self.procs_at = Some(now);
+        self.procs_read = Some(now);
         self.log_targets[0] = "/var/log/nginx/error.log".into();
         self.log_text = (0..80)
             .map(|n| {
@@ -606,6 +632,20 @@ impl Linux {
             _ => Tab::Overview,
         };
         match view {
+            // A login outside the docker group.
+            "docker-denied" => {
+                self.tab = Tab::Network;
+                if let Some(o) = self.overview.as_mut() {
+                    o["docker"] = json!([]);
+                    o["dockerError"] = json!("permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock");
+                }
+            }
+            "command-empty" => {
+                self.tab = Tab::Command;
+                self.cmd.clear();
+                self.cmd_out = None;
+                self.cmd_meta = None;
+            }
             "form" => self.form = self.host().map(|h| form_from_host(h, false)),
             "form-key" => {
                 self.form = self.host().map(|h| form_from_host(h, false));
@@ -668,6 +708,16 @@ impl Linux {
         self.log_pending = None;
         self.hist_pos = None;
         self.draft.clear();
+        self.dock = None;
+        self.dock_req = None;
+        self.dock_err = None;
+    }
+
+    /// Reads the containers with sudo (see `dock`).
+    fn load_dock(&mut self, ctx: &egui::Context) {
+        if let Some(id) = &self.selected {
+            self.dock_req = Some(backend::post(ctx, "/linux/exec", json!({ "id": id, "cmd": DOCK_CMD, "sudo": true, "timeout": 30 })));
+        }
     }
 
     fn load_procs(&mut self, ctx: &egui::Context) {
@@ -710,9 +760,11 @@ impl Linux {
     }
 
     /// Runs a confirmed state-changing command in the background; the result comes as a toast.
-    fn act(&mut self, ctx: &egui::Context, host: String, cmd: String, sudo: bool) {
+    /// `guard` runs before it and ends it there when it must not go on.
+    fn act(&mut self, ctx: &egui::Context, host: String, cmd: String, guard: Option<String>, sudo: bool) {
         if !host.is_empty() {
-            let req = backend::post(ctx, "/linux/exec", json!({ "id": host, "cmd": cmd, "sudo": sudo }));
+            let full = guard.map_or_else(|| cmd.clone(), |g| format!("{g}; {cmd}"));
+            let req = backend::post(ctx, "/linux/exec", json!({ "id": host, "cmd": full, "sudo": sudo }));
             self.act_req.push((cmd, host, req));
         }
     }
@@ -818,7 +870,8 @@ impl Linux {
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    /// Takes in the answers that have arrived.
+    fn take_results(&mut self, ctx: &egui::Context) {
         if let Some(r) = self.hosts_req.as_ref().and_then(Pending::poll) {
             self.hosts_req = None;
             match r {
@@ -861,7 +914,13 @@ impl Linux {
                         self.conn.remove(&host);
                     }
                 }
-                Ok(v) => {
+                Ok(mut v) => {
+                    // The login may read Docker by now, or still sees it through sudo only.
+                    if !v["dockerError"].is_string() {
+                        self.dock = None;
+                    } else if let Some((rows, _)) = &self.dock {
+                        v["docker"] = json!(rows);
+                    }
                     if self.overview_fails > 0 {
                         // Back after a drop: the process list, stopped by the same drop, goes on.
                         self.procs_err = None;
@@ -890,10 +949,26 @@ impl Linux {
                         self.procs_err = Some(exec_error(&v));
                     } else {
                         self.procs = list;
+                        self.procs_read = Some(std::time::Instant::now());
                         self.procs_err = None;
                     }
                 }
                 Err(e) => self.procs_err = Some(e),
+            }
+        }
+        if let Some(r) = self.dock_req.as_ref().and_then(Pending::poll) {
+            self.dock_req = None;
+            match r {
+                Ok(v) if v["code"] == 0 => {
+                    let rows = parse_dock(v["stdout"].as_str().unwrap_or(""));
+                    if let Some(o) = self.overview.as_mut() {
+                        o["docker"] = json!(rows);
+                    }
+                    self.dock = Some((rows, std::time::Instant::now()));
+                    self.dock_err = None;
+                }
+                Ok(v) => self.dock_err = Some(exec_error(&v)),
+                Err(e) => self.dock_err = Some(crate::i18n::tf(e)),
             }
         }
         if let Some(r) = self.log_req.as_ref().and_then(Pending::poll) {
@@ -933,6 +1008,7 @@ impl Linux {
         for (what, host, r) in done {
             match r {
                 Ok(v) if v["code"].as_i64().unwrap_or(-1) == 0 => crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Xong: {what}"))),
+                Ok(v) if what.starts_with("kill ") && v["code"] == GONE => crate::kit::toast(ctx, crate::kit::Kind::Info, crate::i18n::t("Tiến trình đó đã kết thúc hoặc PID đã thuộc về tiến trình khác: không dừng gì cả.")),
                 Ok(v) => crate::kit::toast(ctx, crate::kit::Kind::Error, format!("{what}: {}", exec_error(&v))),
                 Err(e) => crate::kit::toast(ctx, crate::kit::Kind::Error, format!("{what}: {}", crate::i18n::tf(e))),
             }
@@ -941,6 +1017,9 @@ impl Linux {
                 self.load_overview(ctx);
                 if self.procs_at.is_some() {
                     self.load_procs(ctx);
+                }
+                if self.dock.is_some() && what.starts_with("docker ") {
+                    self.load_dock(ctx);
                 }
             }
         }
@@ -958,14 +1037,28 @@ impl Linux {
                     self.form = None;
                     self.hosts_req = Some(backend::get(ctx, "/linux/hosts"));
                     // The address or user changed: what was read is another machine's.
-                    let moved = self.host().is_some_and(|h| h["id"] == v["host"]["id"] && ["host", "port", "user"].iter().any(|k| h[*k] != v["host"][*k]));
-                    if moved {
-                        self.reset_host_state();
-                        self.overview = None;
-                        if let Some(id) = &self.selected {
-                            self.hist.remove(id);
-                            self.swap_hist.remove(id);
-                            self.conn.remove(id);
+                    let new = &v["host"];
+                    let moved = self.hosts.iter().any(|h| h["id"] == new["id"] && ["host", "port", "user"].iter().any(|k| h[*k] != new[*k]));
+                    if let (true, Some(id)) = (moved, new["id"].as_str()) {
+                        if self.selected.as_deref() == Some(id) {
+                            self.reset_host_state();
+                            self.overview = None;
+                        }
+                        self.hist.remove(id);
+                        self.swap_hist.remove(id);
+                        self.conn.remove(id);
+                        if self.cmd_meta.as_ref().is_some_and(|m| m.host == id) {
+                            if self.cmd_req.is_none() {
+                                self.cmd_out = None;
+                                self.cmd_text.clear();
+                                self.cmd_meta = None;
+                            } else if let Some(m) = self.cmd_meta.as_mut() {
+                                // Still running on the old machine: never repeated on the new one,
+                                // and its output is named after the old address.
+                                m.retried = true;
+                                m.host.clear();
+                                m.host_name = crate::i18n::tf(format!("{} (địa chỉ cũ)", m.host_name));
+                            }
                         }
                     }
                     self.error = None;
@@ -999,6 +1092,10 @@ impl Linux {
                 self.show_result(r);
             }
         }
+    }
+
+    /// Reads again what the open tab shows, when it is due. Only while the page is drawn.
+    fn auto_refresh(&mut self, ctx: &egui::Context) {
         // Auto refresh at the chosen interval. Between reads the UI wakes once, when the next one
         // is due (not twice a second while nothing changes). Paused while the window is minimised
         // (no SSH reads nobody sees); restoring it repaints, which picks the refresh up again.
@@ -1075,7 +1172,7 @@ impl Linux {
         }
         self.cmd_meta = Some(CmdMeta { host: id.clone(), cmd: cmd.clone(), sudo, host_name, started: std::time::Instant::now(), took: None, retried: false });
         // A typed "sudo …" goes as typed: the sudo option wraps it in `sh -c`, which a sudoers rule
-        // for that one command refuses. `poll` repeats it that way when sudo wants a password.
+        // for that one command refuses. `take_results` repeats it that way when sudo wants a password.
         self.cmd_req = Some(backend::post(ctx, "/linux/exec", json!({ "id": id, "cmd": cmd, "sudo": sudo, "timeout": CMD_TIMEOUT })));
     }
 
@@ -1091,13 +1188,15 @@ impl Linux {
                 }
             }
             Tab::Logs if self.log_req.is_none() => self.load_log(ctx),
+            Tab::Network if self.dock.is_some() && self.dock_req.is_none() => self.load_dock(ctx),
             _ => {}
         }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, actions: &mut Vec<crate::Action>) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
+        self.take_results(&ctx);
+        self.auto_refresh(&ctx);
         self.narrow = ui.available_width() < 560.0;
         let blocked = covered(&ctx) || self.covered;
 
@@ -1288,12 +1387,17 @@ impl Linux {
                 }
                 Tab::Processes => self.processes_ui(ui, p, &ctx),
                 Tab::Services => self.services_ui(ui, p, &o, &ctx),
-                Tab::Network => match network_ui(ui, p, &o, &mut self.docker_filter, &mut self.docker_q) {
-                    Some(("log", name)) => self.open_log(&ctx, LogKind::Docker, name),
-                    Some(("shell", name)) => open_terminal(&ctx, &h, Some(&name), actions),
+                Tab::Network => match network_ui(ui, p, &o, &mut self.docker_filter, &mut self.docker_q, &Dock { age: self.dock.as_ref().map(|d| d.1.elapsed().as_secs()), busy: self.dock_req.is_some(), err: self.dock_err.as_deref() }) {
+                    Some(("sudo", _)) => self.load_dock(&ctx),
+                    Some(("log", name)) => {
+                        // Read through sudo: so are the logs.
+                        self.log_sudo |= self.dock.is_some();
+                        self.open_log(&ctx, LogKind::Docker, name);
+                    }
+                    Some(("shell", name)) => open_terminal(&ctx, &h, Some(&name), self.dock.is_some(), actions),
                     Some((verb, name)) => {
                         let d = o["docker"].as_array().and_then(|a| a.iter().find(|d| d["name"] == name.as_str())).cloned().unwrap_or(Value::Null);
-                        self.ask(docker_confirm(verb, &name, &d));
+                        self.ask(Confirm { sudo: self.dock.is_some(), ..docker_confirm(verb, &name, &d) });
                     }
                     None => {}
                 },
@@ -1461,7 +1565,7 @@ impl Linux {
             crate::kit::toast(&ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép: {text}")));
         }
         if let Some(h) = term.and_then(|i| self.hosts.get(i)) {
-            open_terminal(&ctx, h, None, actions);
+            open_terminal(&ctx, h, None, false, actions);
         }
         if (dup.is_some() || edit.is_some()) && self.form_blocks(ctx) {
             dup = None;
@@ -1547,7 +1651,8 @@ impl Linux {
                         self.draft.clear();
                         self.run_on(ctx, c.host, cmd, c.sudo);
                     } else {
-                        self.act(ctx, c.host, cmd, c.sudo);
+                        let guard = c.proc.map(|(pid, at)| kill_guard(pid, at.elapsed().as_secs()));
+                        self.act(ctx, c.host, cmd, guard, c.sudo);
                     }
                 }
             }
@@ -1771,7 +1876,7 @@ impl Linux {
                     self.form = Some(form_from_host(h, false));
                 }
                 if term.on_hover_text(crate::i18n::t("Mở phiên ssh trong tab Terminal của DevSuite")).clicked() {
-                    open_terminal(ctx, h, None, actions);
+                    open_terminal(ctx, h, None, false, actions);
                 }
                 if wt {
                     // wt.exe splits its line on `;` and cmd.exe runs `&`, `|`, `^`…: only a target made of
@@ -1877,6 +1982,7 @@ impl Linux {
         let (by, desc) = (self.psort, self.pdesc);
         let mut kill: Option<(u32, String)> = None;
         let mut pcopy: Option<String> = None;
+        let mut target = self.menu_proc.take();
         let mut sort_click = None;
         let cols = proc_cols(ui.available_width() - 24.0, basic);
         let warn_c = warn(p);
@@ -1944,7 +2050,12 @@ impl Linux {
                             }
                             PCol::Cmd => {
                                 // Right click copies the command line or the PID.
-                                ui.add(egui::Label::new(RichText::new(&x.cmd).monospace()).truncate().sense(egui::Sense::click())).on_hover_text(&x.cmd).context_menu(|ui| {
+                                let r = ui.add(egui::Label::new(RichText::new(&x.cmd).monospace()).truncate().sense(egui::Sense::click())).on_hover_text(&x.cmd);
+                                if r.secondary_clicked() {
+                                    target = Some(x.clone());
+                                }
+                                r.context_menu(|ui| {
+                                    let Some(x) = &target else { return };
                                     if ui.button(crate::i18n::t("Sao chép lệnh")).clicked() {
                                         pcopy = Some(x.cmd.clone());
                                         ui.close();
@@ -1965,6 +2076,7 @@ impl Linux {
                 });
             });
         });
+        self.menu_proc = target;
         if let Some(text) = pcopy {
             ctx.copy_text(text.clone());
             crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::tf(format!("Đã sao chép: {text}")));
@@ -1990,6 +2102,7 @@ impl Linux {
                 host: String::new(),
                 host_name: String::new(),
                 run: false,
+                proc: self.procs_read.map(|at| (pid, at)),
             });
         }
         if refresh {
@@ -2022,6 +2135,7 @@ impl Linux {
             ui.add_space(4.0);
         }
         let mut act: Option<(String, &str)> = None;
+        let mut target = self.menu_svc.take();
         // The description is left out first when there is no room (it shows on hover instead).
         let wide = ui.available_width() >= 900.0;
         // A very narrow pane gets one menu button instead of five icons.
@@ -2094,38 +2208,46 @@ impl Linux {
                             });
                         }
                         row.col(|ui| {
-                            let mut buttons = |ui: &mut egui::Ui| {
-                                for a in ["start", "stop", "restart", "status", "log"] {
+                            // The four used most in the row when there is room, the others (or
+                            // all) in the menu beside them.
+                            ui.horizontal(|ui| {
+                                for a in SVC_ROW.into_iter().filter(|_| !compact) {
                                     // Starting a running unit or stopping a stopped one does nothing.
                                     let why = svc_action_blocked(a, active);
-                                    let r = if compact {
-                                        let r = ui.add_enabled(why.is_none(), egui::Button::new(verb_tip(a)).frame_when_inactive(false));
-                                        match why {
-                                            Some(w) => r.on_disabled_hover_text(w),
-                                            None => r,
-                                        }
-                                    } else {
-                                        let tip = why.map_or_else(|| verb_tip(a).to_string(), |w| format!("{}\n{w}", verb_tip(a)));
-                                        ui.add_enabled(why.is_none(), |ui: &mut egui::Ui| crate::kit::icon_btn(ui, p, verb_icon(a), &tip))
-                                    };
-                                    if r.clicked() {
+                                    let tip = why.map_or_else(|| verb_tip(a).to_string(), |w| format!("{}\n{w}", verb_tip(a)));
+                                    if ui.add_enabled(why.is_none(), |ui: &mut egui::Ui| crate::kit::icon_btn(ui, p, verb_icon(a), &tip)).clicked() {
                                         act = Some((name.clone(), a));
                                     }
                                 }
-                            };
-                            if compact {
                                 let more = crate::kit::icon_btn(ui, p, "more", crate::i18n::t("Thao tác"));
+                                if more.clicked() {
+                                    target = Some((name.clone(), active.to_string()));
+                                }
                                 egui::Popup::menu(&more).show(|ui| {
-                                    ui.set_min_width(110.0);
-                                    buttons(ui);
+                                    let Some((name, active)) = &target else { return };
+                                    ui.set_min_width(170.0);
+                                    for a in SVC_MENU.into_iter().filter(|a| compact || !SVC_ROW.contains(a)) {
+                                        // At start-up: apart from what acts at once.
+                                        if a == "enable" {
+                                            ui.separator();
+                                        }
+                                        let why = svc_action_blocked(a, active);
+                                        let r = ui.add_enabled(why.is_none(), egui::Button::new(verb_tip(a)).frame_when_inactive(false).min_size(egui::vec2(170.0, 24.0)));
+                                        let r = match why {
+                                            Some(w) => r.on_disabled_hover_text(w),
+                                            None => r,
+                                        };
+                                        if r.clicked() {
+                                            act = Some((name.clone(), a));
+                                        }
+                                    }
                                 });
-                            } else {
-                                ui.horizontal(|ui| buttons(ui));
-                            }
+                            });
                         });
                     });
                 });
         });
+        self.menu_svc = target;
         if let Some((name, a)) = act {
             match a {
                 // Read-only: status in Run command, the unit's journal in Logs.
@@ -2138,9 +2260,19 @@ impl Linux {
                     let (title, ok) = match a {
                         "start" => (crate::i18n::tf(format!("Khởi động dịch vụ {name}?")), crate::i18n::t("Khởi động")),
                         "stop" => (crate::i18n::tf(format!("Dừng dịch vụ {name}?")), crate::i18n::t("Dừng dịch vụ")),
+                        "reload" => (crate::i18n::tf(format!("Nạp lại cấu hình của {name}?")), crate::i18n::t("Nạp lại")),
+                        "enable" => (crate::i18n::tf(format!("Cho {name} tự chạy khi server khởi động?")), crate::i18n::t("Bật tự chạy")),
+                        "disable" => (crate::i18n::tf(format!("Không cho {name} tự chạy khi server khởi động nữa?")), crate::i18n::t("Tắt tự chạy")),
                         _ => (crate::i18n::tf(format!("Khởi động lại dịch vụ {name}?")), crate::i18n::t("Khởi động lại")),
                     };
-                    self.ask(Confirm { title, detail: desc, ok, danger: a != "start", cmd: service_cmd(a, &name), sudo: true, alt: None, host: String::new(), host_name: String::new(), run: false });
+                    // Both only change what happens at start-up: now as well, behind the checkbox.
+                    let alt = match a {
+                        "enable" => Some((crate::i18n::t("Khởi động luôn bây giờ (--now)"), service_cmd("enable --now", &name), false)),
+                        "disable" => Some((crate::i18n::t("Dừng luôn bây giờ (--now); nếu không, dịch vụ còn chạy tới khi được dừng"), service_cmd("disable --now", &name), false)),
+                        _ => None,
+                    };
+                    let danger = matches!(a, "stop" | "restart" | "disable");
+                    self.ask(Confirm { title, detail: desc, ok, danger, cmd: service_cmd(a, &name), sudo: true, alt, host: String::new(), host_name: String::new(), run: false, proc: None });
                 }
             }
         }
@@ -2200,6 +2332,7 @@ impl Linux {
         let mut edit: Option<SnipEdit> = None;
         let mut clear_hist = false;
         let mut save_snip = false;
+        let mut starters = false;
         // Out of `self` while the menu is drawn (the menu also reads the history through `self`).
         let mut snip_q = std::mem::take(&mut self.snip_q);
         let armed = self.hist_clear_armed;
@@ -2227,6 +2360,8 @@ impl Linux {
                     });
                     if self.snips.snippets.is_empty() {
                         ui.label(RichText::new(crate::i18n::t("Chưa có lệnh nào được lưu.")).size(12.0).color(p.fg3));
+                        // The menu stays open and shows them.
+                        starters = crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm lệnh mẫu")).on_hover_text(crate::i18n::t("Các lệnh chỉ đọc hay dùng: ổ đĩa, bộ nhớ, log, cổng, lịch chạy…")).clicked();
                     } else if !q.is_empty() && !self.snips.snippets.iter().any(|s| snip_matches(s, &q)) {
                         ui.label(RichText::new(crate::i18n::t("Không có lệnh đã lưu nào khớp.")).size(12.0).color(p.fg3));
                     }
@@ -2424,8 +2559,9 @@ impl Linux {
                     toggle_wrap = wrap_btn(ui, p, wrap_lines);
                     // Only worth it once there is something to search.
                     if self.cmd_lines > 1 || !self.out_filter.is_empty() {
-                        let r = ui.add(egui::TextEdit::singleline(&mut self.out_filter).id(egui::Id::NULL.with("linux-ofilter")).hint_text(crate::i18n::t("Lọc kết quả… (Ctrl+F)")).desired_width((ui.available_width() * 0.5).clamp(120.0, 240.0).min((ui.available_width() - 24.0).max(40.0))).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.out_filter).id(egui::Id::NULL.with("linux-ofilter")).hint_text(crate::i18n::t("Lọc kết quả…")).desired_width((ui.available_width() * 0.5).clamp(120.0, 240.0).min((ui.available_width() - 24.0).max(40.0))).min_size(egui::vec2(0.0, 30.0)).align(egui::Align2::LEFT_CENTER));
                         esc_clears(ui, &r, &mut self.out_filter);
+                        r.on_hover_text("Ctrl+F");
                     }
                 });
             });
@@ -2465,7 +2601,16 @@ impl Linux {
                 });
             });
         } else if self.cmd_req.is_none() {
-            crate::kit::empty_state(ui, p, "terminal", RichText::new(crate::i18n::t("Chưa chạy lệnh nào.")).family(crate::theme::semibold()), crate::i18n::t("Gõ lệnh rồi bấm Enter. ↑ / ↓ gọi lại lệnh đã chạy trên server này; nút đồng hồ mở lệnh đã lưu."), |_| {});
+            crate::kit::empty_state(ui, p, "terminal", RichText::new(crate::i18n::t("Chưa chạy lệnh nào.")).family(crate::theme::semibold()), crate::i18n::t("Gõ lệnh rồi bấm Enter. ↑ / ↓ gọi lại lệnh đã chạy trên server này; nút đồng hồ mở lệnh đã lưu."), |ui| {
+                if self.snips.snippets.is_empty() {
+                    starters |= crate::kit::btn(ui, p, "plus", crate::i18n::t("Thêm lệnh mẫu")).on_hover_text(crate::i18n::t("Các lệnh chỉ đọc hay dùng: ổ đĩa, bộ nhớ, log, cổng, lịch chạy…")).clicked();
+                }
+            });
+        }
+        if starters {
+            add_starters(&mut self.snips.snippets);
+            self.save_snips();
+            crate::kit::toast(ctx, crate::kit::Kind::Ok, crate::i18n::t("Đã thêm lệnh mẫu: mở bằng nút đồng hồ bên trái ô lệnh"));
         }
         if toggle_wrap {
             self.no_wrap = !self.no_wrap;
@@ -2749,7 +2894,13 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
             ui.add(egui::TextEdit::singleline(&mut f.name).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("tuỳ chọn")).desired_width(w));
             ui.end_row();
             ui.label(crate::i18n::t("Máy chủ"));
-            let r = ui.add(egui::TextEdit::singleline(&mut f.host).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w));
+            let r = ui
+                .horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut f.host).align(egui::Align2::LEFT_CENTER).hint_text(crate::i18n::t("192.168.1.10 hoặc server.example.com")).desired_width(w - 36.0));
+                    ssh_config_menu(ui, p, f);
+                    r
+                })
+                .inner;
             // A pasted "user@host:port" or whole ssh command fills user, port and key too (on
             // paste or when leaving the field, never while typing).
             let pasted = r.changed() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
@@ -2839,6 +2990,143 @@ fn form_ui(ui: &mut egui::Ui, p: &Palette, f: &mut Form, save: &mut bool, close:
     }
 }
 
+/// The button beside the server field: the hosts of ~/.ssh/config, a click fills the form.
+fn ssh_config_menu(ui: &mut egui::Ui, p: &Palette, f: &mut Form) {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let b = crate::kit::btn(ui, p, "list", "").on_hover_text(crate::i18n::t("Chọn từ ~/.ssh/config"));
+    if b.clicked() {
+        let text = std::fs::read(PathBuf::from(&home).join(".ssh").join("config")).unwrap_or_default();
+        f.cfg = parse_ssh_config(&String::from_utf8_lossy(&text));
+    }
+    let mut pick = None;
+    egui::Popup::menu(&b).show(|ui| {
+        ui.set_width(300.0);
+        if f.cfg.is_empty() {
+            ui.add(egui::Label::new(RichText::new(crate::i18n::t("Không có máy chủ nào trong ~/.ssh/config.")).size(12.0).color(p.fg3)).wrap());
+        }
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for c in &f.cfg {
+                let to = c.user.as_ref().map_or_else(|| c.host.clone(), |u| format!("{u}@{}", c.host));
+                let text = if c.alias == to { to } else { format!("{}  ·  {to}", c.alias) };
+                let short = crate::kit::elide(ui, &text, 270.0, 13.0);
+                if ui.add(egui::Button::new(short).frame_when_inactive(false).min_size(egui::vec2(290.0, 28.0))).on_hover_text(&text).clicked() {
+                    pick = Some(c.clone());
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(c) = pick {
+        apply_cfg_host(f, &c, &home);
+        let (kind, text) = if c.proxy {
+            (crate::kit::Kind::Info, crate::i18n::t("Máy chủ này đi qua ProxyJump / ProxyCommand: trang Linux chưa hỗ trợ, chỉ nối thẳng được."))
+        } else {
+            (crate::kit::Kind::Ok, crate::i18n::t("Đã điền từ ~/.ssh/config: kiểm tra lại rồi lưu."))
+        };
+        crate::kit::toast(ui.ctx(), kind, text);
+    }
+}
+
+/// A host of an OpenSSH client config.
+#[derive(Debug, PartialEq, Default, Clone)]
+struct CfgHost {
+    alias: String,
+    host: String,
+    user: Option<String>,
+    port: Option<u16>,
+    key: Option<String>,
+    /// Reached through another machine, which this page cannot do.
+    proxy: bool,
+}
+
+/// The named hosts of an OpenSSH client config, in the file's order, each with the settings ssh
+/// would use: the first value found wins, over every `Host` block that matches. Include is not
+/// followed, a `Match` block (other than `Match all`) is left out.
+fn parse_ssh_config(text: &str) -> Vec<CfgHost> {
+    // Patterns and settings of each block; what comes before the first one is for every host.
+    let mut blocks: Vec<(Vec<String>, Vec<(String, String)>)> = vec![(vec!["*".into()], vec![])];
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        let Some(end) = line.find(|c: char| c.is_whitespace() || c == '=').filter(|_| !line.starts_with('#')) else { continue };
+        let key = line[..end].to_ascii_lowercase();
+        let rest = line[end..].trim_start();
+        let vals = shell_words(rest.strip_prefix('=').unwrap_or(rest));
+        match key.as_str() {
+            "host" => blocks.push((vals, vec![])),
+            "match" => blocks.push((if vals.len() == 1 && vals[0].eq_ignore_ascii_case("all") { vec!["*".into()] } else { vec![] }, vec![])),
+            _ => {
+                if let (Some(b), Some(v)) = (blocks.last_mut(), vals.into_iter().next()) {
+                    b.1.push((key, v));
+                }
+            }
+        }
+    }
+    let mut out: Vec<CfgHost> = vec![];
+    for alias in blocks.iter().flat_map(|b| &b.0).filter(|a| !a.is_empty() && !a.contains(['*', '?', '!'])) {
+        if out.iter().any(|h| &h.alias == alias) {
+            continue;
+        }
+        let applies = |pats: &[String]| {
+            let hit = |p: &str| glob_match(p, alias);
+            !pats.iter().any(|p| p.strip_prefix('!').is_some_and(hit)) && pats.iter().any(|p| !p.starts_with('!') && hit(p))
+        };
+        let get = |k: &str| blocks.iter().filter(|b| applies(&b.0)).flat_map(|b| &b.1).find(|(x, _)| x == k).map(|(_, v)| v.clone());
+        let given = |k: &str| get(k).filter(|v| !v.eq_ignore_ascii_case("none"));
+        out.push(CfgHost {
+            alias: alias.clone(),
+            host: get("hostname").map_or_else(|| alias.clone(), |h| h.replace("%h", alias)),
+            user: get("user"),
+            port: get("port").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            key: given("identityfile"),
+            proxy: given("proxyjump").or_else(|| given("proxycommand")).is_some(),
+        });
+    }
+    out
+}
+
+/// `*` (any run) and `?` (one character), as in ssh's Host patterns.
+fn glob_match(pat: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut i, mut j) = (0, 0);
+    // The last `*`, and where the text it takes ends: one character more at each retry.
+    let mut star: Option<(usize, usize)> = None;
+    while j < s.len() {
+        if p.get(i) == Some(&'*') {
+            star = Some((i, j));
+            i += 1;
+        } else if p.get(i).is_some_and(|c| *c == '?' || *c == s[j]) {
+            i += 1;
+            j += 1;
+        } else if let Some((a, b)) = star {
+            star = Some((a, b + 1));
+            i = a + 1;
+            j = b + 1;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
+}
+
+/// Fills the form from a host of ~/.ssh/config; what the config does not say stays as typed.
+fn apply_cfg_host(f: &mut Form, c: &CfgHost, home: &str) {
+    f.host = c.host.clone();
+    f.port = c.port.unwrap_or(22).to_string();
+    if let Some(u) = &c.user {
+        f.user = u.clone();
+    }
+    if f.name.trim().is_empty() {
+        f.name = c.alias.clone();
+    }
+    if let Some(k) = &c.key {
+        f.key = true;
+        f.key_path = match k.strip_prefix('~').or_else(|| k.strip_prefix("%d")).filter(|r| r.starts_with(['/', '\\']) && !home.is_empty()) {
+            Some(rest) => format!("{home}{}", rest.replace('/', "\\")),
+            None => k.clone(),
+        };
+    }
+}
+
 /// The server form filled from a saved server: to edit it, or (`copy`) to add a new one like it.
 /// A copy has no id, "(bản sao)" after its name and no saved password (it is never copied).
 fn form_from_host(h: &Value, copy: bool) -> Form {
@@ -2858,6 +3146,7 @@ fn form_from_host(h: &Value, copy: bool) -> Form {
         err: None,
         start: None,
         leave_armed: false,
+        cfg: vec![],
     }
     .opened()
 }
@@ -3070,13 +3359,16 @@ fn icons_width(n: usize) -> f32 {
     (n as f32 * 30.0 - 6.0).max(0.0)
 }
 
+/// The actions with a button of their own in a service's row, and all of them in the menu's order.
+const SVC_ROW: [&str; 4] = ["start", "stop", "restart", "log"];
+const SVC_MENU: [&str; 8] = ["start", "stop", "restart", "reload", "status", "log", "enable", "disable"];
+
 /// The icon of a service or container action.
 fn verb_icon(verb: &str) -> &'static str {
     match verb {
         "start" | "unpause" => "play",
         "stop" => "stop",
         "restart" => "refresh",
-        "status" => "info",
         "rm" => "trash",
         _ => "log",
     }
@@ -3089,6 +3381,9 @@ fn verb_tip(verb: &str) -> &'static str {
         "stop" => crate::i18n::t("Dừng lại"),
         "unpause" => crate::i18n::t("Bỏ tạm dừng"),
         "restart" => crate::i18n::t("Khởi động lại"),
+        "reload" => crate::i18n::t("Nạp lại cấu hình"),
+        "enable" => crate::i18n::t("Bật tự chạy khi khởi động"),
+        "disable" => crate::i18n::t("Tắt tự chạy khi khởi động"),
         "status" => crate::i18n::t("Xem trạng thái chi tiết"),
         "rm" => crate::i18n::t("Xoá container"),
         _ => crate::i18n::t("Xem nhật ký"),
@@ -3376,9 +3671,18 @@ fn overview_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, hist: &[[f32; 3]], swa
     open.map(|i| alerts.swap_remove(i))
 }
 
+/// The containers read with sudo, for [`network_ui`]: their age in seconds (None: not read), a read
+/// under way, why the last one failed.
+struct Dock<'a> {
+    age: Option<u64>,
+    busy: bool,
+    err: Option<&'a str>,
+}
+
 /// Interfaces, containers and ports. Returns a container action: ("log" | "shell" | "start" |
-/// "stop" | "unpause" | "restart" | "rm", name).
-fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter, q: &mut String) -> Option<(&'static str, String)> {
+/// "stop" | "unpause" | "restart" | "rm", name), or ("sudo", "") to read
+/// the containers with sudo.
+fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter, q: &mut String, dock: &Dock) -> Option<(&'static str, String)> {
     let mut act = None;
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         ui.label(RichText::new(crate::i18n::t("Card mạng")).family(crate::theme::semibold()));
@@ -3400,6 +3704,42 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
             }
         });
         let docker = o["docker"].as_array().cloned().unwrap_or_default();
+        // Docker is there but would not say: without this the page looked as if there was none.
+        if let Some(e) = o["dockerError"].as_str() {
+            let denied = needs_sudo(e);
+            let mut again = |ui: &mut egui::Ui, label: &str| {
+                if ui.add_enabled(!dock.busy, |ui: &mut egui::Ui| crate::kit::btn(ui, p, "refresh", label)).clicked() {
+                    act = Some(("sudo", String::new()));
+                }
+                if dock.busy {
+                    crate::kit::spinner(ui, 12.0, p.accent);
+                }
+            };
+            if docker.is_empty() {
+                ui.label(RichText::new(crate::i18n::t("Container Docker")).family(crate::theme::semibold()));
+            }
+            if let Some(s) = dock.age {
+                row(ui, true, |ui| {
+                    let text = if docker.is_empty() { crate::i18n::t("Không có container nào") } else { crate::i18n::t("Danh sách container đọc bằng sudo, không tự làm mới") };
+                    ui.label(RichText::new(format!("{text} · {}", ago_label(s))).size(12.0).color(p.fg2));
+                    again(ui, crate::i18n::t("Đọc lại"));
+                });
+            } else {
+                card(ui, p, |ui| {
+                    let text = if denied { crate::i18n::t("Tài khoản đăng nhập này không có quyền đọc Docker.") } else { crate::i18n::t("Không đọc được Docker trên server này.") };
+                    ui.add(egui::Label::new(RichText::new(text).color(p.fg)).wrap());
+                    ui.add(egui::Label::new(RichText::new(e).monospace().size(12.0).color(p.fg3)).wrap());
+                    if denied {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| again(ui, crate::i18n::t("Đọc với sudo")));
+                    }
+                });
+            }
+            if let Some(e) = dock.err {
+                ui.add(egui::Label::new(RichText::new(e).size(12.0).color(bad(p))).wrap());
+            }
+            ui.add_space(4.0);
+        }
         if !docker.is_empty() {
             let running = docker.iter().filter(|d| d["state"] == "running" || (d["state"].is_null() && d["status"].as_str().unwrap_or("").starts_with("Up"))).count();
             row(ui, true, |ui| {
@@ -3521,6 +3861,20 @@ fn network_ui(ui: &mut egui::Ui, p: &Palette, o: &Value, filter: &mut DockFilter
     act
 }
 
+/// The container list as the overview reads it, for [`Linux::load_dock`].
+const DOCK_CMD: &str = "docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}'";
+
+/// Reads [`DOCK_CMD`]'s lines, as the overview's own rows.
+fn parse_dock(out: &str) -> Vec<Value> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.trim().splitn(5, '|').collect();
+            let [id, name, image, state, status] = f[..] else { return None };
+            (!name.is_empty()).then(|| json!({ "id": id, "name": name, "image": image, "state": state.to_ascii_lowercase(), "status": status }))
+        })
+        .collect()
+}
+
 /// The confirmation for a container action, with the exact command (the name shell-quoted).
 /// Removing a running container needs `rm -f`, offered behind the checkbox.
 fn docker_confirm(verb: &str, name: &str, d: &Value) -> Confirm {
@@ -3534,7 +3888,7 @@ fn docker_confirm(verb: &str, name: &str, d: &Value) -> Confirm {
         _ => (crate::i18n::tf(format!("Khởi động lại container {name}?")), crate::i18n::t("Khởi động lại")),
     };
     let alt = (verb == "rm" && live).then(|| (crate::i18n::t("Buộc xoá container đang chạy (docker rm -f)"), docker_cmd("rm -f", name), false));
-    Confirm { title, detail: image, ok, danger: !matches!(verb, "start" | "unpause"), cmd: docker_cmd(verb, name), sudo: false, alt, host: String::new(), host_name: String::new(), run: false }
+    Confirm { title, detail: image, ok, danger: !matches!(verb, "start" | "unpause"), cmd: docker_cmd(verb, name), sudo: false, alt, host: String::new(), host_name: String::new(), run: false, proc: None }
 }
 
 /// `docker <verb> -- '<name>'`.
@@ -3766,10 +4120,18 @@ fn ssh_args(h: &Value, container: Option<&str>) -> Option<Vec<String>> {
     Some(args)
 }
 
-/// Opens an ssh session (or a shell in `container`) in a tab of the Terminal tool.
-fn open_terminal(ctx: &egui::Context, h: &Value, container: Option<&str>, actions: &mut Vec<crate::Action>) {
+/// Opens an ssh session (or a shell in `container`, with `sudo` when only root may) in a tab of the
+/// Terminal tool.
+fn open_terminal(ctx: &egui::Context, h: &Value, container: Option<&str>, sudo: bool, actions: &mut Vec<crate::Action>) {
     match ssh_args(h, container) {
-        Some(args) => {
+        Some(mut args) => {
+            if sudo {
+                for a in &mut args {
+                    if let Some(c) = a.strip_prefix("RemoteCommand=") {
+                        *a = format!("RemoteCommand=sudo {c}");
+                    }
+                }
+            }
             let server = h["name"].as_str().filter(|n| !n.is_empty()).or(h["host"].as_str()).unwrap_or("ssh");
             let title = container.map_or_else(|| server.to_string(), |c| format!("{c} · {server}"));
             actions.push(crate::Action::Ssh(title, args));
@@ -3821,11 +4183,23 @@ fn plain_sudo(cmd: &str) -> Option<&str> {
 }
 
 /// Whether sudo refused to start the command because it had no terminal to ask for the password
-/// on ("no tty present" before sudo 1.9). Anything on stdout means something did run: that is never
-/// repeated.
+/// on ("no tty present" before sudo 1.9). Anything on stdout, another exit code than sudo's own 1 or
+/// a line of another program on stderr means something did run: that is never repeated.
 fn sudo_wants_password(v: &Value) -> bool {
     let err = v["stderr"].as_str().unwrap_or("");
-    v["code"].as_i64().is_some_and(|c| c != 0) && v["stdout"].as_str().unwrap_or("").trim().is_empty() && ["a terminal is required", "a password is required", "no tty present and no askpass program"].iter().any(|m| err.contains(m))
+    v["code"] == 1 && err.lines().all(|l| l.trim().is_empty() || l.starts_with("sudo:")) && v["stdout"].as_str().unwrap_or("").trim().is_empty() && ["a terminal is required", "a password is required", "no tty present and no askpass program"].iter().any(|m| err.contains(m))
+}
+
+/// The exit code of [`kill_guard`] when the process is not the one of the list.
+const GONE: i64 = 97;
+
+/// Shell line that ends the script with [`GONE`] unless process `pid` was already running `secs`
+/// ago, when the list was read: a PID is given out again after its process ended, or after a
+/// reboot. Both start times come from /proc (in 1/100 s), awk's own standing for "now", so neither
+/// clock matters; one second is allowed for rounding.
+fn kill_guard(pid: u32, secs: u64) -> String {
+    let ticks = secs.saturating_sub(1).saturating_mul(100);
+    format!("awk '{{sub(/.*\\) /, \"\"); t[NR] = $20}} END {{exit !(NR == 2 && t[1] - t[2] >= {ticks})}}' /proc/self/stat /proc/{pid}/stat 2>/dev/null || exit {GONE}")
 }
 
 /// The 25 biggest folders on a mount, itself first (`-x`: other disks mounted under it left out).
@@ -3846,6 +4220,7 @@ fn risky_confirm(cmd: String, what: &str, sudo: bool) -> Confirm {
         host: String::new(),
         host_name: String::new(),
         run: true,
+        proc: None,
     }
 }
 
@@ -3938,8 +4313,9 @@ fn risky_words(words: &[&str], depth: u8, scan: bool) -> Option<String> {
         "rm", "rmdir", "shred", "wipefs", "dd", "fdisk", "sfdisk", "parted", "reboot", "shutdown", "poweroff", "halt", "kill", "pkill", "killall", "userdel", "groupdel", "truncate", "deluser", "umount",
     ];
     // `\rm`, `'rm'` and `/bin/rm` run the same program.
-    let unquoted = |w: &str| -> String { w.trim_start_matches('\\').trim_matches(['\'', '"']).to_string() };
-    let base = |w: &str| -> String { unquoted(w).rsplit('/').next().unwrap_or("").to_string() };
+    // A quote or backslash left at either end belongs to a `sh -c '…'` that was split at `;`.
+    let bare = |w: &str| -> String { w.trim_matches(['\'', '"', '\\']).to_string() };
+    let base = |w: &str| -> String { bare(w).rsplit('/').next().unwrap_or("").to_string() };
     let mut i = 0;
     while i < words.len() {
         let w = words[i];
@@ -3971,10 +4347,13 @@ fn risky_words(words: &[&str], depth: u8, scan: bool) -> Option<String> {
             i = word_end(words, i);
         }
     }
-    let first = unquoted(words.get(i)?);
+    let first = bare(words.get(i)?);
     let prog = base(&first);
     let prog = prog.as_str();
     let args = &words[i + 1..];
+    // The same words to compare with, without quotes: in `bash -c 'cd /x; git reset --hard'` the
+    // last piece ends in `--hard'`. (`args` keeps them: they tell where a value ends.)
+    let plain: Vec<String> = args.iter().map(|a| bare(a)).collect();
     // A command handed to a shell (`bash -c '…'`, `su -c '…'`), to BusyBox or to another server
     // is read too.
     let inner = match prog {
@@ -4000,39 +4379,39 @@ fn risky_words(words: &[&str], depth: u8, scan: bool) -> Option<String> {
     if let Some(hit) = inner.and_then(|s| risky_in(&s.replace(['\'', '"'], " "), depth + 1, scan)) {
         return Some(hit);
     }
-    let has = |set: &[&str]| args.iter().any(|a| set.contains(a));
+    let has = |set: &[&str]| plain.iter().any(|a| set.contains(&a.as_str()));
     let pos = || positionals(args, value_opts(prog));
     let sub = |set: &[&str]| pos().iter().take(2).find(|a| set.contains(a)).map(|a| a.to_string());
     // `docker exec web rm …`: may ask once too often, never misses.
     let handed = || {
         let v = sub(&["exec", "run"]).filter(|_| scan)?;
-        let at = args.iter().position(|a| unquoted(a) == v)?;
+        let at = plain.iter().position(|a| *a == v)?;
         (at + 1..args.len()).find_map(|k| risky_words(&args[k..], depth, false))
     };
     match prog {
         p if ALWAYS.contains(&p) => Some(p.to_string()),
         p if p.starts_with("mkfs") => Some(p.to_string()),
         "init" | "telinit" if has(&["0", "6"]) => Some(format!("{prog} {}", if has(&["0"]) { "0" } else { "6" })),
-        "chmod" | "chown" | "chgrp" if args.iter().any(|a| *a == "-R" || *a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('R'))) => Some(format!("{prog} -R")),
+        "chmod" | "chown" | "chgrp" if plain.iter().any(|a| a == "-R" || a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('R'))) => Some(format!("{prog} -R")),
         // A word like `-exec` first: the rest of a find after its `\( … \)`, where it was split.
         p if p == "find" || p.starts_with('-') => {
             let rest = &words[i..];
-            if rest.contains(&"-delete") {
+            if p == "-delete" || has(&["-delete"]) {
                 return Some("find -delete".into());
             }
-            (0..rest.len()).filter(|&k| scan && matches!(rest[k], "-exec" | "-execdir")).find_map(|k| risky_words(&rest[k + 1..], depth, false)).map(|v| format!("find -exec {v}"))
+            (0..rest.len()).filter(|&k| scan && matches!(bare(rest[k]).as_str(), "-exec" | "-execdir")).find_map(|k| risky_words(&rest[k + 1..], depth, false)).map(|v| format!("find -exec {v}"))
         }
         "crontab" if has(&["-r"]) => Some("crontab -r".into()),
         "iptables" | "ip6tables" if has(&["-F", "--flush", "-X", "--delete-chain"]) => Some(format!("{prog} -F")),
         "systemctl" => sub(&["stop", "restart", "disable", "mask", "kill", "reboot", "poweroff", "halt", "isolate", "rescue", "emergency"]).map(|v| format!("systemctl {v}")),
-        "service" => args.get(1).filter(|v| matches!(**v, "stop" | "restart")).map(|v| format!("service {v}")),
-        _ if first.contains("/init.d/") => args.first().filter(|v| matches!(**v, "stop" | "restart")).map(|v| format!("{prog} {v}")),
+        "service" => plain.get(1).filter(|v| matches!(v.as_str(), "stop" | "restart")).map(|v| format!("service {v}")),
+        _ if first.contains("/init.d/") => plain.first().filter(|v| matches!(v.as_str(), "stop" | "restart")).map(|v| format!("{prog} {v}")),
         "docker" | "podman" => sub(&["rm", "rmi", "stop", "kill", "restart", "prune", "down"]).map(|v| format!("{prog} {v}")).or_else(handed),
         "docker-compose" => sub(&["down", "rm", "stop", "kill", "restart"]).map(|v| format!("docker-compose {v}")).or_else(handed),
         "kubectl" => sub(&["delete", "drain", "restart"]).map(|v| format!("kubectl {v}")).or_else(handed),
         "git" if pos().first() == Some(&"reset") && has(&["--hard"]) => Some("git reset --hard".into()),
-        "git" if pos().first() == Some(&"clean") && args.iter().any(|a| *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))) => Some("git clean -f".into()),
-        "apt" | "apt-get" | "yum" | "dnf" | "zypper" | "apk" | "pacman" => sub(&["remove", "purge", "autoremove", "erase", "del"]).or_else(|| (prog == "pacman" && args.iter().any(|a| a.starts_with("-R") || *a == "--remove")).then(|| "-R".to_string())).map(|v| format!("{prog} {v}")),
+        "git" if pos().first() == Some(&"clean") && plain.iter().any(|a| a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))) => Some("git clean -f".into()),
+        "apt" | "apt-get" | "yum" | "dnf" | "zypper" | "apk" | "pacman" => sub(&["remove", "purge", "autoremove", "erase", "del"]).or_else(|| (prog == "pacman" && plain.iter().any(|a| a.starts_with("-R") || a == "--remove")).then(|| "-R".to_string())).map(|v| format!("{prog} {v}")),
         _ => None,
     }
 }
@@ -4170,6 +4549,27 @@ fn hist_step(len: usize, pos: Option<usize>, up: bool) -> Option<usize> {
         (Some(i), true) => Some(i.min(len - 1).saturating_sub(1)),
         (None, false) => None,
         (Some(i), false) => (i + 1 < len).then_some(i + 1),
+    }
+}
+
+/// Read-only commands to start the saved list with, on a click: name, command.
+const STARTERS: [(&str, &str); 8] = [
+    ("Dung lượng ổ đĩa", "df -h"),
+    ("Bộ nhớ", "free -h"),
+    ("Log lớn nhất", "du -ah /var/log 2>/dev/null | sort -rh | head -n 20"),
+    ("Cổng đang nghe", "ss -ltnp"),
+    ("Lịch chạy của systemd", "systemctl list-timers --all --no-pager"),
+    ("Lịch cron của tôi", "crontab -l"),
+    ("Tài nguyên container", "docker stats --no-stream"),
+    ("Đăng nhập gần đây", "last -n 20"),
+];
+
+/// Adds the starter commands `list` does not have yet.
+fn add_starters(list: &mut Vec<Snippet>) {
+    for (name, cmd) in STARTERS {
+        if !list.iter().any(|s| s.cmd == cmd) {
+            upsert_snippet(list, None, crate::i18n::t(name), cmd);
+        }
     }
 }
 
@@ -4712,7 +5112,7 @@ fn svc_matches(s: &Value, q: &str, st: SvcState) -> bool {
 fn svc_action_blocked(action: &str, active: &str) -> Option<&'static str> {
     match (action, active) {
         ("start", "active") => Some(crate::i18n::t("Dịch vụ đang chạy")),
-        ("stop", "inactive") => Some(crate::i18n::t("Dịch vụ không chạy")),
+        ("stop", "inactive") | ("reload", "inactive" | "failed") => Some(crate::i18n::t("Dịch vụ không chạy")),
         _ => None,
     }
 }
@@ -5053,6 +5453,27 @@ mod tests {
         for c in ["docker exec web ls /data", "docker run --rm -it alpine sh", "docker compose exec db psql -l", "docker --context kill exec web ls", "kubectl exec pod -- cat /etc/hosts", "ssh -i rm other uptime", "ssh other", "ssh -p", "ssh", "sudo -iu", "sudo -iu rm", "chroot", "chroot rm", "watch -n 5 df -h", "eval", "/etc/init.d/nginx status", "find . -exec ls {} +", "find . -exec", "echo \\\n rm", "\\", "docker exec", "'"] {
             assert_eq!(r(c), None, "{c}");
         }
+        // Quoted for another shell and split at a separator: the closing quote is still on the
+        // last word.
+        for (c, want) in [
+            ("bash -c 'cd /app && git reset --hard'", "git reset --hard"),
+            ("ssh web 'cd /etc; crontab -r'", "crontab -r"),
+            ("sh -c 'cd /x && find . -name a -delete'", "find -delete"),
+            ("sudo sh -c 'cd /; iptables -F'", "iptables -F"),
+            ("bash -c 'x; service nginx stop'", "service stop"),
+            ("bash -c 'sync; init 6'", "init 6"),
+            ("bash -c \"cd /app && git clean --force\"", "git clean -f"),
+            ("sh -c 'cd /srv; chmod 700 x -R'", "chmod -R"),
+            ("sh -c 'cd /; /etc/init.d/nginx stop'", "nginx stop"),
+            ("sh -c 'sync; pacman foo --remove'", "pacman -R"),
+            ("bash -c 'cd /x; reboot'", "reboot"),
+            ("bash -c \"sh -c \\\"cd /etc; crontab -r\\\"\"", "crontab -r"),
+        ] {
+            assert_eq!(r(c).as_deref(), Some(want), "{c}");
+        }
+        for c in ["bash -c 'cd /app && git status'", "ssh web 'cd /etc; crontab -l'", "sh -c 'cd /x && find . -name a'", "bash -c 'x; service nginx status'"] {
+            assert_eq!(r(c), None, "{c}");
+        }
         // Nested without end: answers, quickly.
         assert_eq!(r(&"docker exec ".repeat(300)), None);
         assert_eq!(r(&"sh -c ".repeat(300)), None);
@@ -5083,6 +5504,10 @@ mod tests {
         assert!(!v(json!(1), "", "Sorry, user deploy is not allowed to execute this command\n"));
         assert!(!v(Value::Null, "", "sudo: a password is required\n"));
         assert!(!sudo_wants_password(&Value::Null));
+        // The command ran and a sudo inside it failed.
+        assert!(!v(json!(1), "", "Restarting x\nsudo: a terminal is required to read the password\n"));
+        assert!(!v(json!(255), "", "sudo: a terminal is required to read the password\n"));
+        assert!(v(json!(1), "", "sudo: a terminal is required to read the password\nsudo: a password is required\n"));
     }
 
     #[test]
@@ -5410,6 +5835,51 @@ mod tests {
     }
 
     #[test]
+    fn hosts_from_an_ssh_config() {
+        let text = "\u{feff}# mine\nUser fallback\n\nHost web web-old\n  HostName = web.example.com\n  User deploy\n  Port 2222\n  IdentityFile \"~/.ssh/my key\"\nHost db-*  !db-test\n\tProxyJump web\nhost db-1\n  hostname %h.example.com\nHost db-test\n  Port none\n  ProxyJump none\nMatch host web\n  User other\nHost *\n  Port 2200\n  Include other\nHost\nbroken";
+        let v = parse_ssh_config(text);
+        assert_eq!(v.iter().map(|h| h.alias.as_str()).collect::<Vec<_>>(), ["web", "web-old", "db-1", "db-test"]);
+        // What stands before the first Host is for every host, and the first value wins.
+        assert_eq!(v[0], CfgHost { alias: "web".into(), host: "web.example.com".into(), user: Some("fallback".into()), port: Some(2222), key: Some("~/.ssh/my key".into()), proxy: false });
+        assert_eq!(v[2], CfgHost { alias: "db-1".into(), host: "db-1.example.com".into(), user: Some("fallback".into()), port: Some(2200), key: None, proxy: true });
+        assert_eq!((v[3].host.as_str(), v[3].port, v[3].proxy), ("db-test", None, false));
+        assert!(parse_ssh_config("").is_empty() && parse_ssh_config("Host *\n User x\n").is_empty());
+        assert!(glob_match("*", "") && glob_match("a*c?", "abbcd") && glob_match("web", "web") && !glob_match("web", "web1") && !glob_match("?", "") && !glob_match("a*b", "abc"));
+        let mut f = Form { user: "me".into(), port: "22".into(), ..Default::default() };
+        apply_cfg_host(&mut f, &v[0], "C:\\Users\\me");
+        assert_eq!((f.name.as_str(), f.host.as_str(), f.user.as_str(), f.port.as_str()), ("web", "web.example.com", "fallback", "2222"));
+        assert!(f.key && f.key_path == "C:\\Users\\me\\.ssh\\my key");
+    }
+
+    #[test]
+    fn starter_commands_only_read() {
+        let mut v = vec![Snippet { name: "Mine".into(), cmd: "df -h".into() }];
+        add_starters(&mut v);
+        assert_eq!(v.len(), STARTERS.len());
+        assert_eq!(v[0].name, "Mine");
+        add_starters(&mut v);
+        assert_eq!(v.len(), STARTERS.len());
+        assert!(STARTERS.iter().all(|(_, c)| risky(c).is_none()));
+    }
+
+    #[test]
+    fn a_pid_is_checked_before_kill() {
+        assert_eq!(
+            kill_guard(42, 11),
+            r#"awk '{sub(/.*\) /, ""); t[NR] = $20} END {exit !(NR == 2 && t[1] - t[2] >= 1000)}' /proc/self/stat /proc/42/stat 2>/dev/null || exit 97"#
+        );
+        assert!(kill_guard(42, 0).contains(">= 0)"));
+    }
+
+    #[test]
+    fn containers_read_with_sudo() {
+        let v = parse_dock("3f2a|web|nginx:1|Running|Up 3 days\n\njunk\n9b1c|job|a|exited|Exited (0) a|b\n");
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0]["name"].as_str(), v[0]["state"].as_str()), (Some("web"), Some("running")));
+        assert_eq!(v[1]["status"], "Exited (0) a|b");
+    }
+
+    #[test]
     fn service_actions_by_state() {
         assert!(svc_action_blocked("start", "active").is_some());
         assert!(svc_action_blocked("start", "inactive").is_none());
@@ -5417,6 +5887,10 @@ mod tests {
         assert!(svc_action_blocked("stop", "inactive").is_some());
         assert!(svc_action_blocked("stop", "active").is_none());
         assert!(svc_action_blocked("stop", "failed").is_none());
+        assert!(svc_action_blocked("reload", "active").is_none());
+        assert!(svc_action_blocked("reload", "inactive").is_some() && svc_action_blocked("reload", "failed").is_some());
+        assert!(SVC_ROW.iter().all(|a| SVC_MENU.contains(a)));
+        assert_eq!(service_cmd("disable --now", "nginx"), "systemctl disable --now -- 'nginx.service'");
         for a in ["restart", "status", "log"] {
             assert!(svc_action_blocked(a, "active").is_none() && svc_action_blocked(a, "inactive").is_none());
         }
