@@ -533,14 +533,23 @@ fn run_match(w: &[char], p: &Prep) -> Option<(i32, Vec<usize>)> {
         .max_by_key(|(sc, _)| *sc)
 }
 
-/// One run of characters, or runs that each start a word ("gco" in "Git: Commit").
+/// One run of characters, or runs that each start a word, none skipped between them ("gco" in
+/// "Git: Commit", but not "cron" in "Cửa sổ riêng: mở OneDrive").
 fn tight(p: &Prep, pos: &[usize]) -> bool {
     let starts: Vec<usize> = pos.iter().enumerate().filter(|(k, j)| *k == 0 || pos[k - 1] + 1 != **j).map(|(_, j)| *j).collect();
-    starts.len() == 1 || starts.iter().all(|j| p.bonus[*j] > 0)
+    let word = |j: usize| p.bonus[j] >= B_DELIM && p.t[j].is_alphanumeric();
+    starts.len() == 1 || (starts.iter().all(|j| p.bonus[*j] > 0) && pos.windows(2).all(|k| !(k[0] + 1..k[1]).any(word)))
+}
+
+/// The match of a word in a title: loose letters must earn their gaps back and count half.
+fn title_match(w: &[char], tp: &Prep) -> Option<(i32, Vec<usize>)> {
+    let (s, pos) = match_word(w, tp).filter(|(s, _)| *s >= MATCH * w.len() as i32)?;
+    Some((if tight(tp, &pos) { s } else { s / 2 }, pos))
 }
 
 /// How well an entry matches the query words: each word in the title (positions kept for the
-/// highlight; scattered letters must still earn their gaps back) or else, tightly and for half,
+/// highlight; scattered letters must still earn their gaps back, and count half: "cron" is the
+/// page about cron, not "Cửa sổ riêng: mở OneDrive") or else, tightly and for half,
 /// in the description, keywords or group. `None` when a word matches nowhere.
 fn score_item(words: &[Vec<char>], title: &str, others: &[&str]) -> Option<(i32, Vec<usize>)> {
     let tp = prep(title);
@@ -548,7 +557,7 @@ fn score_item(words: &[Vec<char>], title: &str, others: &[&str]) -> Option<(i32,
     let mut total = 0;
     let mut hits = vec![];
     for w in words {
-        let t = match_word(w, &tp).filter(|(s, _)| *s >= MATCH * w.len() as i32);
+        let t = title_match(w, &tp);
         let o = ops.iter().filter_map(|p| match_word(w, p).filter(|(_, pos)| tight(p, pos)).or_else(|| run_match(w, p))).map(|(s, _)| s / 2).max();
         match (t, o) {
             (Some((s, pos)), o) if o.is_none_or(|o| s >= o) => {
@@ -573,7 +582,7 @@ fn desc_hits(ws: &[Vec<char>], title: &str, desc: &str) -> Vec<usize> {
     let (tp, dp) = (prep(title), prep(desc));
     let mut hits = vec![];
     for w in ws {
-        let t = match_word(w, &tp).map(|(s, _)| s).filter(|s| *s >= MATCH * w.len() as i32);
+        let t = title_match(w, &tp).map(|(s, _)| s);
         // As in `score_item`: tight or one run, worth half.
         let Some((s, pos)) = match_word(w, &dp).filter(|(_, pos)| tight(&dp, pos)).or_else(|| run_match(w, &dp)) else { continue };
         if t.is_none_or(|t| s / 2 > t) {
@@ -584,6 +593,21 @@ fn desc_hits(ws: &[Vec<char>], title: &str, desc: &str) -> Vec<usize> {
     hits.dedup();
     hits
 }
+
+/// Whether the title holds the words of the query (more than one) next to each other, in order.
+fn holds_phrase(ws: &[Vec<char>], title: &str) -> bool {
+    ws.len() > 1 && {
+        let title = words(title);
+        title.windows(ws.len()).any(|t| t.iter().zip(ws).enumerate().all(|(k, (t, w))| if k + 1 < ws.len() { t == w } else { t.starts_with(w) }))
+    }
+}
+
+/// The lift of an entry whose title holds the query as typed ("mo git": "Mở Git" before
+/// "Git: Mở repository…").
+const PHRASE: i32 = 16;
+/// The lift of the tools: "git" and Enter goes to Git, not to "Git: Mở repository…". More than a
+/// match at the title's start gains over one at a later word.
+const TOOL: i32 = 12;
 
 /// Entries matching `q`, best first: (index in `items`, score, matched title positions).
 /// Recently run entries get a lift; ties go to the shorter title, then to the list order.
@@ -596,7 +620,9 @@ fn rank(q: &str, items: &[Item], recent: &[String]) -> Vec<(usize, i32, Vec<usiz
             let path = item_path(it).map(path_text).unwrap_or_default();
             let (s, hits) = score_item(&ws, &it.title, &[it.desc.as_str(), it.kw.as_str(), crate::i18n::t(it.group), path.as_str()])?;
             let lift = recent.iter().position(|r| r == &it.id).map_or(0, |k| 2 * RECENT_MAX.saturating_sub(k) as i32);
-            Some((i, s + lift, hits))
+            let tool = if it.id.starts_with("tool:") { TOOL } else { 0 };
+            let phrase = if holds_phrase(&ws, &it.title) { PHRASE } else { 0 };
+            Some((i, s + lift + tool + phrase, hits))
         })
         .collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| items[a.0].title.chars().count().cmp(&items[b.0].title.chars().count())).then(a.0.cmp(&b.0)));
@@ -1289,6 +1315,27 @@ mod tests {
     }
 
     #[test]
+    fn a_word_in_the_description_beats_scattered_letters() {
+        let items = [entry("Cửa sổ riêng: mở OneDrive"), Item::new("clock", "Thời gian & Tạo mã", "Timestamp, khoảng thời gian, cron, UUID, mật khẩu", "", "util:time")];
+        for q in ["cron", "uuid"] {
+            assert_eq!(titles(q, &items, &[])[0], "Thời gian & Tạo mã", "{q}");
+        }
+        // Loose letters still find an entry when nothing better does.
+        assert_eq!(titles("trmnl", &[entry("Mở Terminal")], &[]).len(), 1);
+    }
+
+    #[test]
+    fn a_tool_comes_before_its_commands() {
+        let items = [entry("Git: Mở repository…"), Item::new("x", "Mở Git", "", "", "tool:Git"), entry("Terminal: Tab mới"), Item::new("x", "Mở Terminal", "", "", "tool:Terminal")];
+        assert_eq!(titles("git", &items, &[])[0], "Mở Git");
+        assert_eq!(titles("mo git", &items, &[])[0], "Mở Git");
+        assert_eq!(titles("term", &items, &[])[0], "Mở Terminal");
+        assert_eq!(titles("tab moi", &items, &[])[0], "Terminal: Tab mới");
+        assert!(holds_phrase(&words("mo gi"), "Mở Git"));
+        assert!(!holds_phrase(&words("git mo"), "Mở Git") && !holds_phrase(&words("git"), "Mở Git"));
+    }
+
+    #[test]
     fn recent_entries_win_ties() {
         let items = [Item::new("x", "Mở Git", "", "", "a"), Item::new("x", "Mở Git", "", "", "b")];
         let ids = |recent: &[String]| rank("git", &items, recent).into_iter().map(|(i, _, _)| items[i].id.clone()).collect::<Vec<_>>();
@@ -1304,6 +1351,8 @@ mod tests {
         assert!(score_item(&words("dark"), "Mở Code", &["D:/src/api/work"]).is_none());
         // Word starts do, and so do keywords and group names.
         assert!(score_item(&words("gco"), "x", &["Git: Commit"]).is_some());
+        // …but not when words between them are skipped.
+        assert!(score_item(&words("cron"), "x", &["Cửa sổ riêng: mở OneDrive"]).is_none());
         assert!(score_item(&words("giao"), "Dark", &["", "", "Giao diện"]).is_some());
         // A title match beats the same word found elsewhere.
         let (in_title, _) = score_item(&words("git"), "Mở Git", &[]).unwrap();
