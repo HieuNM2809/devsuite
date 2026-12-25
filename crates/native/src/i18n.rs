@@ -9145,6 +9145,11 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("{ncpu} lõi", "{ncpu} cores"),
             ("{} (1 / 5 / 15 phút)", "{} (1 / 5 / 15 min)"),
             ("Container Docker", "Docker containers"),
+            ("Ctrl+Shift+C (tab Bảng)   Sao chép vùng chọn kèm tiêu đề", "Ctrl+Shift+C (Table tab)   Copy the selection with headers"),
+            ("Nhân đôi dòng đang chọn", "Duplicate the selected row"),
+            ("Nhân đôi {} dòng đã chọn", "Duplicate {} selected rows"),
+            ("Đã sao chép {} ô kèm tiêu đề", "Copied {} cells with headers"),
+            ("Bảng quá lớn: khoảng {} ô, giới hạn là {} ô.", "Table too large: about {} cells, the limit is {} cells."),
         ])
     })
 }
