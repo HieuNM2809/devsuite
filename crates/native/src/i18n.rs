@@ -9121,6 +9121,18 @@ fn dict() -> &'static HashMap<&'static str, &'static str> {
             ("Công cụ này không giữ lại gì từ đầu vào.", "This tool kept nothing from the input."),
             ("Văn bản lớn: chỉ hiện phần đầu, không sửa được. Công cụ, sao chép và lưu vẫn dùng toàn bộ.", "Large text: only the start is shown, read-only. The tool, copying and saving still use all of it."),
             ("Trường thời gian đã lưu {f} không còn trong index này", "The saved time field {f} is no longer in this index"),
+            ("Dấu trang, quy tắc và lịch sử lọc của trang log sẽ không được lưu trong lần chạy này", "Bookmarks, rules and filter history of the log page will not be saved in this run"),
+            ("Thu gọn các bộ lọc", "Collapse the filters"),
+            ("Hiện mọi bộ lọc: loại trừ, regex, mức log, thời gian…", "Show every filter: exclude, regex, log level, time…"),
+            ("Khoảng cuối log: tính lùi từ dòng cuối cùng", "End of the log: counted back from the last line"),
+            ("5 phút cuối", "Last 5 minutes"),
+            ("15 phút cuối", "Last 15 minutes"),
+            ("1 giờ cuối", "Last hour"),
+            ("24 giờ cuối", "Last 24 hours"),
+            ("Không thấy dấu thời gian ở các dòng cuối", "No timestamp found in the last lines"),
+            ("{} dòng log", "{} lines"),
+            ("Chưa đọc được hết file", "The file has not been read to its end"),
+            ("Regex không hợp lệ", "Invalid regex"),
         ])
     })
 }
