@@ -103,6 +103,9 @@ pub mod engine {
         /// How each text ends its lines (the comparison itself does not look at that).
         pub left_eol: Eol,
         pub right_eol: Eol,
+        /// For each line: whether a carriage return stood at its end (a patch writes it again).
+        pub left_cr: Vec<bool>,
+        pub right_cr: Vec<bool>,
         /// The two texts are the same to the last character, line ends included.
         pub exact: bool,
         /// Columns of the widest line on either side (as drawn: a tab is four).
@@ -162,6 +165,11 @@ pub mod engine {
         (body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect(), nl)
     }
 
+    /// For each line of [`split_lines`]: whether a `\r` was taken off its end.
+    fn carriage_returns(s: &str) -> Vec<bool> {
+        s.strip_prefix('\u{feff}').unwrap_or(s).split_inclusive('\n').map(|l| l.strip_suffix('\n').unwrap_or(l).ends_with('\r')).collect()
+    }
+
     pub fn is_blank(l: &str) -> bool {
         l.trim().is_empty()
     }
@@ -203,6 +211,8 @@ pub mod engine {
         let mut d = diff_lines(left, left_nl, right, right_nl, o);
         d.left_eol = eol_of(a);
         d.right_eol = eol_of(b);
+        d.left_cr = carriage_returns(a);
+        d.right_cr = carriage_returns(b);
         d.exact = a.strip_prefix('\u{feff}').unwrap_or(a) == b.strip_prefix('\u{feff}').unwrap_or(b);
         d.widest = d.left.iter().chain(&d.right).map(|l| columns(l)).max().unwrap_or(0);
         d
@@ -482,13 +492,17 @@ pub mod engine {
     /// Myers' O((N+M)D) diff in linear space (divide and conquer on the middle snake). Returns
     /// the matched pairs in order.
     pub fn myers(a: &[u32], b: &[u32]) -> Vec<(usize, usize)> {
+        myers_within(a, b, WORK).0
+    }
+
+    /// [`myers`] with its own budget of steps; also says whether that was enough.
+    fn myers_within(a: &[u32], b: &[u32], mut work: u64) -> (Vec<(usize, usize)>, bool) {
         let d_max = (a.len() + b.len()).div_ceil(2) + 1;
         let mut vf = V::new(d_max);
         let mut vb = V::new(d_max);
         let mut out = Vec::new();
-        let mut work = WORK;
         conquer(a, 0..a.len(), b, 0..b.len(), &mut vf, &mut vb, &mut work, &mut out);
-        out
+        (out, work > 0)
     }
 
     fn prefix(a: &[u32], b: &[u32]) -> usize {
@@ -624,6 +638,9 @@ pub mod engine {
 
     /// Too many tokens: the whole line counts as changed.
     const MAX_TOKENS: usize = 6000;
+    /// Steps for the marks of one line: they are worked out while drawing, for every row in view.
+    /// Lines so different that this is not enough are marked whole.
+    const INTRA_WORK: u64 = 200_000;
 
     /// The changed byte ranges of two paired lines (left, right).
     pub fn intra(a: &str, b: &str, chars: bool, o: Opts) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
@@ -642,7 +659,10 @@ pub mod engine {
         };
         let ka: Vec<u32> = ta.iter().map(|r| key(&a[r.clone()])).collect();
         let kb: Vec<u32> = tb.iter().map(|r| key(&b[r.clone()])).collect();
-        let pairs = myers(&ka, &kb);
+        let (pairs, enough) = myers_within(&ka, &kb, INTRA_WORK);
+        if !enough {
+            return (whole(a), whole(b));
+        }
         let len = |s: &str, t: &[Range<usize>]| t.iter().map(|r| s[r.clone()].chars().count()).collect::<Vec<usize>>();
         let pairs = cleanup(&pairs, &len(a, &ta), &len(b, &tb));
         let mut ma = vec![false; ta.len()];
@@ -729,13 +749,68 @@ pub mod engine {
         if count == 1 { start.to_string() } else { format!("{start},{count}") }
     }
 
+    /// Whether unified line `u` is the last one of the left (right) text, which has no line end.
+    fn ends_left(d: &Diff, u: &ULine) -> bool {
+        !d.left_nl && u.sign != b'+' && u.l.is_some_and(|i| i as usize + 1 == d.left.len())
+    }
+    fn ends_right(d: &Diff, u: &ULine) -> bool {
+        !d.right_nl && u.sign != b'-' && u.r.is_some_and(|i| i as usize + 1 == d.right.len())
+    }
+
+    /// The lines of a hunk. A line that ends the right text without a line end is held back to the
+    /// end: removed lines may still follow it, and nothing may follow that note.
+    struct Hunk<'a> {
+        d: &'a Diff,
+        out: String,
+        held: String,
+    }
+
+    impl Hunk<'_> {
+        /// One line: `+` from the right text, else from the left.
+        fn line(&mut self, sign: u8, u: &ULine, eof: bool) {
+            let text = if sign == b'+' { &self.d.right[u.r.unwrap_or(0) as usize] } else { &self.d.left[u.l.unwrap_or(0) as usize] };
+            self.put(sign, text, u, eof);
+        }
+        /// A line both texts have, with a line end on one side only.
+        fn pair(&mut self, u: &ULine, left_eof: bool, right_eof: bool) {
+            let text = &self.d.left[u.l.unwrap_or(0) as usize];
+            self.put(b'-', text, u, left_eof);
+            self.put(b'+', text, u, right_eof);
+        }
+        fn put(&mut self, sign: u8, text: &str, u: &ULine, eof: bool) {
+            let d = self.d;
+            let (n, cr, eol, nl) = if sign == b'+' { (u.r, &d.right_cr, d.right_eol, d.right_nl) } else { (u.l, &d.left_cr, d.left_eol, d.left_nl) };
+            // The last line has no line end of its own to give when one is needed after all.
+            let cr = match n.map(|n| n as usize) {
+                Some(n) if eof || nl || n + 1 < cr.len() => cr.get(n).copied().unwrap_or(false),
+                _ => eol == Eol::Crlf,
+            };
+            let to = if sign == b'+' && eof { &mut self.held } else { &mut self.out };
+            to.push(sign as char);
+            to.push_str(text);
+            to.push_str(if cr { "\r\n" } else { "\n" });
+            if eof {
+                to.push_str("\\ No newline at end of file\n");
+            }
+        }
+        fn close(&mut self) {
+            let held = std::mem::take(&mut self.held);
+            self.out.push_str(&held);
+        }
+    }
+
     /// The patch (unified diff, `ctx` lines of context). Empty when nothing changed. Context
     /// lines carry the left text; ignored blank lines on one side are written as real `-` / `+`
     /// lines so the patch still applies, but they never start a hunk.
     pub fn unified(d: &Diff, a_name: &str, b_name: &str, ctx: usize) -> String {
         let u = &d.ulines;
+        if !u.iter().any(|l| l.change) {
+            return String::new();
+        }
+        // The last line of both texts, with a line end on one side only, is a change of its own.
+        let end_differs = |l: &ULine| l.sign == b' ' && !d.opts.ws && !d.opts.blank && d.left_nl != d.right_nl && l.l.is_some_and(|i| i as usize + 1 == d.left.len()) && l.r.is_some_and(|i| i as usize + 1 == d.right.len());
         let mut groups: Vec<(usize, usize)> = Vec::new();
-        for c in (0..u.len()).filter(|&k| u[k].change) {
+        for c in (0..u.len()).filter(|&k| u[k].change || end_differs(&u[k])) {
             if let Some(g) = groups.last_mut() {
                 if c - g.1 - 1 <= 2 * ctx {
                     g.1 = c;
@@ -744,8 +819,24 @@ pub mod engine {
             }
             groups.push((c, c));
         }
-        if groups.is_empty() {
-            return String::new();
+        // The hunks. One ends with a line of both texts or at the end: after an ignored blank line git
+        // would take the end of the hunk for the end of the file.
+        let tail = u.iter().position(|l| ends_left(d, l) || ends_right(d, l));
+        let mut hunks: Vec<(usize, usize)> = Vec::new();
+        for (f, l) in groups {
+            let mut s = f.saturating_sub(ctx);
+            let mut e = (l + ctx + 1).min(u.len());
+            while ctx > 0 && e < u.len() && u[e - 1].sign != b' ' {
+                e += 1;
+            }
+            // Where one text ends without a line end, that line and all after it go together.
+            if let Some(t) = tail.filter(|&t| e > t) {
+                (s, e) = (s.min(t), u.len());
+            }
+            match hunks.last_mut() {
+                Some(h) if s < h.1 => h.1 = h.1.max(e),
+                _ => hunks.push((s, e)),
+            }
         }
         let mut ob = vec![0usize; u.len() + 1];
         let mut nb = vec![0usize; u.len() + 1];
@@ -753,34 +844,23 @@ pub mod engine {
             ob[k + 1] = ob[k] + (l.sign != b'+') as usize;
             nb[k + 1] = nb[k] + (l.sign != b'-') as usize;
         }
-        let mut out = format!("--- {a_name}\n+++ {b_name}\n");
-        let last_l = d.left.len().checked_sub(1).map(|x| x as u32);
-        let last_r = d.right.len().checked_sub(1).map(|x| x as u32);
-        for (f, l) in groups {
-            let s = f.saturating_sub(ctx);
-            let e = (l + ctx + 1).min(u.len());
+        let mut h = Hunk { d, out: format!("--- {a_name}\n+++ {b_name}\n"), held: String::new() };
+        for (s, e) in hunks {
             let (oc, nc) = (ob[e] - ob[s], nb[e] - nb[s]);
             let os = if oc == 0 { ob[s] } else { ob[s] + 1 };
             let ns = if nc == 0 { nb[s] } else { nb[s] + 1 };
-            out.push_str(&format!("@@ -{} +{} @@\n", hunk_range(os, oc), hunk_range(ns, nc)));
+            h.out.push_str(&format!("@@ -{} +{} @@\n", hunk_range(os, oc), hunk_range(ns, nc)));
             for line in &u[s..e] {
-                let text = match line.sign {
-                    b'+' => &d.right[line.r.unwrap_or(0) as usize],
-                    _ => &d.left[line.l.unwrap_or(0) as usize],
-                };
-                out.push(line.sign as char);
-                out.push_str(text);
-                out.push('\n');
-                let eof = match line.sign {
-                    b'+' => line.r == last_r && !d.right_nl,
-                    _ => line.l == last_l && !d.left_nl,
-                };
-                if eof {
-                    out.push_str("\\ No newline at end of file\n");
+                let (le, re) = (ends_left(d, line), ends_right(d, line));
+                if line.sign == b' ' && le != re {
+                    h.pair(line, le, re);
+                } else {
+                    h.line(line.sign, line, le || re);
                 }
             }
+            h.close();
         }
-        out
+        h.out
     }
 
     /// A patch of one change only (the unified lines `ub`, as in `Diff::ublocks`), like
@@ -793,6 +873,8 @@ pub mod engine {
             return String::new();
         }
         let old = |k: usize| u[k].sign != b'+';
+        // The line before it is needed when it may lose or gain its line end.
+        let ctx = if d.left_nl && d.right_nl { ctx } else { ctx.max(1) };
         // Context before and after: lines of the left text only.
         let mut before: Vec<usize> = (0..f).rev().filter(|&k| old(k)).take(ctx).collect();
         before.reverse();
@@ -803,24 +885,28 @@ pub mod engine {
         let nc = before.len() + after.len() + u[f..l].iter().filter(|x| x.sign == b'+').count();
         let os = if oc == 0 { old_before } else { old_before + 1 };
         let ns = if nc == 0 { old_before } else { old_before + 1 };
-        let last_l = d.left.len().checked_sub(1).map(|x| x as u32);
-        let last_r = d.right.len().checked_sub(1).map(|x| x as u32);
-        let mut out = format!("--- {a_name}\n+++ {b_name}\n@@ -{} +{} @@\n", hunk_range(os, oc), hunk_range(ns, nc));
-        let mut push = |sign: u8, k: usize| {
-            let line = u[k];
-            let text = if sign == b'+' { &d.right[line.r.unwrap_or(0) as usize] } else { &d.left[line.l.unwrap_or(0) as usize] };
-            out.push(sign as char);
-            out.push_str(text);
-            out.push('\n');
-            let eof = if sign == b'+' { line.r == last_r && !d.right_nl && after.is_empty() } else { line.l == last_l && !d.left_nl };
-            if eof {
-                out.push_str("\\ No newline at end of file\n");
+        let mut h = Hunk { d, out: format!("--- {a_name}\n+++ {b_name}\n@@ -{} +{} @@\n", hunk_range(os, oc), hunk_range(ns, nc)), held: String::new() };
+        let adds = u[f..l].iter().any(|x| x.sign == b'+');
+        for &k in &before {
+            let (line, last) = (&u[k], before.last() == Some(&k));
+            let left_eof = ends_left(d, line);
+            if last && left_eof && adds {
+                // Lines come after it now: it gets a line end.
+                h.pair(line, true, false);
+            } else if last && !left_eof && ends_right(d, line) && after.is_empty() {
+                // All after it goes: it ends the text as in the right one.
+                h.pair(line, false, true);
+            } else {
+                h.line(b' ', line, left_eof);
             }
-        };
-        before.iter().for_each(|&k| push(b' ', k));
-        (f..l).for_each(|k| push(u[k].sign, k));
-        after.iter().for_each(|&k| push(b' ', k));
-        out
+        }
+        for line in &u[f..l] {
+            let eof = if line.sign == b'+' { ends_right(d, line) && after.is_empty() } else { ends_left(d, line) };
+            h.line(line.sign, line, eof);
+        }
+        after.iter().for_each(|&k| h.line(b' ', &u[k], ends_left(d, &u[k])));
+        h.close();
+        h.out
     }
 
     /// The lines of one side after copying change `block` (rows, as in `Diff::blocks`) over
@@ -1169,8 +1255,11 @@ struct Side {
     /// How the opened file was stored.
     enc: Enc,
     wide: Wide,
-    /// Every line end is CRLF: a line typed in the editor (which adds LF) is saved the same way.
+    /// Every line end is CRLF: `text` then has LF only (the editor would let the cursor between
+    /// the two), and [`Side::raw`] gives the text as it is stored.
     crlf: bool,
+    /// An earlier text of a file, from before a save or a copied change: not work that would be lost.
+    past: bool,
     /// The file on disk when it was read or saved.
     stamp: Option<Stamp>,
     /// Which text this is: the editor's own undo (Ctrl+Z while typing) is kept per serial, so it
@@ -1192,7 +1281,8 @@ impl Side {
         }
     }
     fn set(&mut self, text: String, name: String, path: Option<PathBuf>) {
-        self.text = text;
+        self.crlf = false;
+        self.set_text(text);
         self.name = name;
         self.path = path;
         self.force_edit = false;
@@ -1201,8 +1291,22 @@ impl Side {
         self.wide = Wide::default();
         self.stamp = None;
         self.serial = next_serial();
-        self.crlf = engine::eol_of(&self.text) == engine::Eol::Crlf;
+        self.past = false;
+    }
+    /// Takes a text with its line ends. A side stored with CRLF stays so.
+    fn set_text(&mut self, text: String) {
+        self.crlf |= engine::eol_of(&text) == engine::Eol::Crlf;
+        self.text = if self.crlf { text.replace("\r\n", "\n") } else { text };
         self.reindex();
+    }
+    /// The text with the line ends it is stored with.
+    fn raw(&self) -> std::borrow::Cow<'_, str> {
+        if self.crlf { self.text.replace('\n', "\r\n").into() } else { self.text.as_str().into() }
+    }
+    /// Some of it could not be read and nothing in the text shows where: another file that looks
+    /// the same may differ.
+    fn unsure(&self) -> bool {
+        self.enc == Enc::Lossy && !self.text.contains(is_bad)
     }
     /// A file read from disk.
     fn open(path: PathBuf) -> Result<Side, String> {
@@ -1239,8 +1343,9 @@ impl Side {
 enum Ask {
     /// Read the files again over edits.
     Reload,
-    /// Save one side (right?) over a file that changed on disk since it was read.
-    Overwrite(bool),
+    /// Save one side (right?) over a file that changed on disk since it was read; then, whatever
+    /// the answer, the right side too (Ctrl+S saves both).
+    Overwrite(bool, bool),
     /// Open file `n` of the folder list although the open one has unsaved edits.
     Leave(usize),
 }
@@ -1274,14 +1379,91 @@ fn push_hist(hist: &mut Vec<(bool, Side)>, right: bool, s: Side) {
     }
 }
 
-/// Puts a replaced side in its undo step. A file as it is on disk never pushes out unsaved edits
-/// kept there: it can be opened again, they are nowhere else.
-fn keep_undo(slot: &mut Option<Side>, old: Side) {
-    let on_disk = old.path.is_some() && !old.edited;
-    if (old.text.is_empty() && !old.dirty()) || (on_disk && slot.as_ref().is_some_and(Side::dirty)) {
+/// Puts a replaced side on top of its undo steps. Below it stay the unsaved edits, always, and the
+/// typed or pasted texts, up to a limit; a file as it is on disk can be opened again.
+fn keep_undo(steps: &mut Vec<Side>, old: Side) {
+    if old.text.is_empty() && !old.dirty() {
         return;
     }
-    *slot = Some(old);
+    let (mut n, mut bytes) = (0, 0);
+    let mut keep: Vec<bool> = steps
+        .iter()
+        .rev()
+        .map(|s| {
+            if s.path.is_some() {
+                return s.dirty() && !s.past;
+            }
+            n += 1;
+            bytes += s.text.len();
+            n < HIST_MAX && bytes <= HIST_BYTES
+        })
+        .collect();
+    steps.retain(|_| keep.pop().unwrap_or(true));
+    steps.push(old);
+}
+
+/// The text field's access to a text whose lines end in different ways: a `\r\n` is typed before
+/// and deleted as one, or a lone `\r` nobody sees would be left in the middle of a line.
+struct Lines<'a>(&'a mut String);
+
+impl Lines<'_> {
+    fn at(&self, i: usize) -> [Option<char>; 2] {
+        let mut c = self.0.chars().skip(i);
+        [c.next(), c.next()]
+    }
+    /// Between the `\r` and the `\n` of a line end (where the End key puts the cursor).
+    fn inside(&self, i: usize) -> bool {
+        i > 0 && self.at(i - 1) == [Some('\r'), Some('\n')]
+    }
+}
+
+impl egui::TextBuffer for Lines<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        self.0
+    }
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        let at = if self.inside(at.0) { at - 1 } else { at };
+        egui::TextBuffer::insert_text(self.0, &text.replace("\r\n", "\n"), at)
+    }
+    fn delete_char_range(&mut self, r: Range<egui::text::CharIndex>) {
+        egui::TextBuffer::delete_char_range(self.0, r);
+    }
+    fn delete_selected_ccursor_range(&mut self, [min, max]: [egui::text::CCursor; 2]) -> egui::text::CCursor {
+        let (mut a, mut b) = (min.index.0, max.index.0);
+        if a < b {
+            if self.inside(b) {
+                b -= 1;
+            }
+            // Only the `\r` was meant to go: nothing does.
+            if a < b && self.inside(a) {
+                a -= 1;
+            }
+            self.delete_char_range(egui::text::CharIndex(a)..egui::text::CharIndex(b));
+        }
+        egui::text::CCursor { index: egui::text::CharIndex(a), prefer_next_row: true }
+    }
+    fn delete_previous_char(&mut self, c: egui::text::CCursor) -> egui::text::CCursor {
+        // After the `\r`: the character before the line end.
+        let end = if self.inside(c.index.0) { c.index.0 - 1 } else { c.index.0 };
+        if end == 0 {
+            return c;
+        }
+        let n = if end >= 2 && self.at(end - 2) == [Some('\r'), Some('\n')] { 2 } else { 1 };
+        self.delete_selected_ccursor_range([egui::text::CCursor::new(end - n), egui::text::CCursor::new(end)])
+    }
+    fn delete_next_char(&mut self, c: egui::text::CCursor) -> egui::text::CCursor {
+        let n = if self.at(c.index.0) == [Some('\r'), Some('\n')] { 2 } else { 1 };
+        self.delete_selected_ccursor_range([c, c + n])
+    }
+    fn replace_with(&mut self, text: &str) {
+        text.clone_into(self.0);
+    }
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Lines<'static>>()
+    }
 }
 
 /// Where item `i` is among the shown rows: its index, or the start of the fold hiding it.
@@ -1392,7 +1574,7 @@ pub struct State {
     failed_gen: Option<u64>,
     /// What each side (left, right) held before it was cleared, pasted over or replaced by an
     /// opened file: one step of undo (undoing swaps, so it can be redone).
-    undo: [Option<Side>; 2],
+    undo: [Vec<Side>; 2],
     /// Spaces and tabs drawn as · and → in the comparison.
     show_ws: bool,
     /// What a side (right?) held before each copied change, newest last: Ctrl+Z in the
@@ -1460,7 +1642,7 @@ impl Default for State {
             ed_rects: [Rect::NOTHING; 2],
             ask: None,
             failed_gen: None,
-            undo: [None, None],
+            undo: Default::default(),
             show_ws: s.show_ws,
             hist: Vec::new(),
             redo: Vec::new(),
@@ -1487,7 +1669,7 @@ enum Enc {
     Utf8,
     Utf8Bom,
     Utf16,
-    /// Not valid text: some bytes were replaced by U+FFFD (saving would damage the file).
+    /// Not valid text: some bytes were replaced (saving would damage the file), see [`keep_bytes`].
     Lossy,
 }
 
@@ -1518,6 +1700,39 @@ fn encode_file(text: &str, enc: Enc, wide: Wide) -> Vec<u8> {
     }
 }
 
+/// Where a byte that is not UTF-8 goes: a private character of its own (U+EF80 to U+EFFF, as MirBSD's
+/// OPTU-8 does), so two files that differ in such bytes only still differ. Shown as U+FFFD, which
+/// is as long.
+const BAD: u32 = 0xef00;
+
+fn is_bad(c: char) -> bool {
+    (BAD + 0x80..=BAD + 0xff).contains(&(c as u32))
+}
+
+fn keep_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() + 64);
+    for c in bytes.utf8_chunks() {
+        s.push_str(c.valid());
+        s.extend(c.invalid().iter().filter_map(|&b| char::from_u32(BAD + b as u32)));
+    }
+    s
+}
+
+/// A text for the screen or the clipboard: the characters of [`keep_bytes`] as U+FFFD.
+fn readable(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains(is_bad) { s.replace(is_bad, "\u{fffd}").into() } else { s.into() }
+}
+
+/// The other way round: the bytes [`keep_bytes`] was given.
+fn give_bytes(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for c in s.chars() {
+        if is_bad(c) { out.push((c as u32 - BAD) as u8) } else { out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()) }
+    }
+    out
+}
+
 /// Decodes a file's bytes: UTF-8 (with or without a BOM) and UTF-16 (with a BOM, or little
 /// endian text without one, as Windows PowerShell 5 writes it); other text has invalid bytes
 /// replaced. `None` for a binary file.
@@ -1527,9 +1742,10 @@ fn decode_text(bytes: &[u8]) -> Option<(String, Enc)> {
         char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
     };
     if let Some(b) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        let s = String::from_utf8_lossy(b);
-        let enc = if matches!(s, std::borrow::Cow::Borrowed(_)) { Enc::Utf8Bom } else { Enc::Lossy };
-        return Some((s.into_owned(), enc));
+        return Some(match std::str::from_utf8(b) {
+            Ok(s) => (s.to_string(), Enc::Utf8Bom),
+            Err(_) => (keep_bytes(b), Enc::Lossy),
+        });
     }
     if let Some(b) = bytes.strip_prefix(&[0xff, 0xfe]) {
         return Some((utf16(b, true), Enc::Utf16));
@@ -1549,7 +1765,7 @@ fn decode_text(bytes: &[u8]) -> Option<(String, Enc)> {
     }
     match std::str::from_utf8(bytes) {
         Ok(s) => Some((s.to_string(), Enc::Utf8)),
-        Err(_) => Some((String::from_utf8_lossy(bytes).into_owned(), Enc::Lossy)),
+        Err(_) => Some((keep_bytes(bytes), Enc::Lossy)),
     }
 }
 
@@ -1727,7 +1943,7 @@ fn pieces(text: &str, spans: &[Range<usize>], found: &[Range<usize>]) -> Vec<(Ra
 /// A line as a layout job: tabs as four spaces, `spans` on a coloured background, `found` on the
 /// find colour. With `ws_col`, spaces and tabs are drawn visibly (see [`ws_runs`]) in that colour.
 fn line_job(text: &str, spans: &[Range<usize>], found: &[Range<usize>], font: &FontId, fg: Color32, hl: Color32, ws_col: Option<Color32>) -> egui::text::LayoutJob {
-    let text = engine::shown(text);
+    let text = &*readable(engine::shown(text));
     let mut job = egui::text::LayoutJob::default();
     let normal = egui::TextFormat { font_id: font.clone(), color: fg, ..Default::default() };
     let marked = egui::TextFormat { font_id: font.clone(), color: fg, background: hl, ..Default::default() };
@@ -1855,10 +2071,13 @@ impl State {
 
     /// Puts back what a side held before; what it holds now becomes the step to redo.
     fn undo_side(&mut self, right: bool) {
-        let Some(old) = self.undo[right as usize].take() else { return };
+        let Some(old) = self.undo[right as usize].pop() else { return };
         self.forget();
         let now = std::mem::replace(self.side_mut(right), old);
-        keep_undo(&mut self.undo[right as usize], now);
+        // Under the others: pressed again and again, the button goes through all of them.
+        if !now.text.is_empty() || now.dirty() {
+            self.undo[right as usize].insert(0, now);
+        }
         self.touch();
     }
 
@@ -2102,7 +2321,7 @@ impl State {
                 return;
             }
         }
-        let (a, b, o) = (self.left.text.clone(), self.right.text.clone(), self.opts);
+        let (a, b, o) = (self.left.raw().into_owned(), self.right.raw().into_owned(), self.opts);
         let (tx, rx) = mpsc::channel();
         let c = ctx.clone();
         std::thread::spawn(move || {
@@ -2221,18 +2440,14 @@ impl State {
             self.apply_change(ctx, false);
         }
         if self.ready() && sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::C) {
-            ctx.copy_text(self.patch());
+            ctx.copy_text(readable(&self.patch()).into_owned());
             kit::toast(ctx, kit::Kind::Ok, t("Đã sao chép patch"));
         }
         // A changed file first: that is what Ctrl+S means while merging two files.
         let dirty = self.left.dirty() || self.right.dirty();
         if (dirty || self.ready()) && sc(Modifiers::COMMAND, Key::S) {
             if dirty {
-                for right in [false, true] {
-                    if self.ask.is_none() && self.side_mut(right).dirty() {
-                        self.save_side(ctx, right, false);
-                    }
-                }
+                self.save_both(ctx);
             } else {
                 self.save_patch(ctx);
             }
@@ -2281,7 +2496,7 @@ impl State {
         // Bytes that could not be read show as U+FFFD: copied over they would be saved as that.
         let from = if into_left { &self.right } else { &self.left };
         let lines = if into_left { &d.right } else { &d.left };
-        if from.enc == Enc::Lossy && d.rows[block.start as usize..block.end as usize].iter().filter_map(|r| if into_left { r.r } else { r.l }).any(|i| lines[i as usize].contains(char::REPLACEMENT_CHARACTER)) {
+        if from.enc == Enc::Lossy && d.rows[block.start as usize..block.end as usize].iter().filter_map(|r| if into_left { r.r } else { r.l }).any(|i| lines[i as usize].contains(|c| is_bad(c) || c == char::REPLACEMENT_CHARACTER)) {
             kit::toast(ctx, kit::Kind::Error, t("Phần này có byte không đọc được nên không sao chép, để khỏi ghi ký tự hỏng sang bên kia"));
             return;
         }
@@ -2292,23 +2507,20 @@ impl State {
         let (own_nl, other_nl) = if into_left { (d.left_nl, d.right_nl) } else { (d.right_nl, d.left_nl) };
         let into_right = !into_left;
         let (target, source) = if into_left { (&self.left, &self.right) } else { (&self.right, &self.left) };
-        let text = engine::take_block_text(&d, block, into_left, &target.text, &source.text, if at_end { other_nl } else { own_nl });
+        let text = engine::take_block_text(&d, block, into_left, &target.raw(), &source.raw(), if at_end { other_nl } else { own_nl });
         let old = target.clone();
         // The editor's own undo button goes back to before the first copied change.
         if !self.hist.iter().any(|h| h.0 == into_right) {
-            keep_undo(&mut self.undo[into_right as usize], old.clone());
+            keep_undo(&mut self.undo[into_right as usize], Side { past: true, ..old.clone() });
         }
         let side = self.side_mut(into_right);
-        if engine::eol_of(&old.text) == engine::Eol::None {
-            side.crlf = engine::eol_of(&text) == engine::Eol::Crlf;
-        }
         // An empty or new file is stored like the one its text comes from.
         if old.text.is_empty() && old.enc == Enc::Utf8 && stored.0 != Enc::Lossy {
             (side.enc, side.wide) = stored;
         }
-        side.text = text;
+        side.set_text(text);
         side.edited = true;
-        side.reindex();
+        side.past = false;
         push_hist(&mut self.hist, into_right, old);
         self.redo.clear();
         self.follow = true;
@@ -2331,6 +2543,20 @@ impl State {
         kit::toast(ctx, kit::Kind::Ok, if forward { t("Đã làm lại lần sao chép thay đổi") } else { t("Đã hoàn tác lần sao chép thay đổi") });
     }
 
+    /// Ctrl+S: saves the changed files. A question about the first one keeps the second waiting.
+    fn save_both(&mut self, ctx: &egui::Context) {
+        for right in [false, true] {
+            if !self.side_mut(right).dirty() {
+                continue;
+            }
+            if let Some(Ask::Overwrite(_, then)) = &mut self.ask {
+                *then = true;
+            } else {
+                self.save_side(ctx, right, false);
+            }
+        }
+    }
+
     /// Writes an opened file's edited text back over it, in the same encoding and with the file's
     /// attributes and rights kept. A file that was not valid text is not written, so it cannot be damaged; one
     /// changed on disk since it was read is asked about first unless `force`.
@@ -2342,13 +2568,10 @@ impl State {
             return;
         }
         if !force && stamp(&path) != side.stamp {
-            self.ask = Some(Ask::Overwrite(right));
+            self.ask = Some(Ask::Overwrite(right, false));
             return;
         }
-        // The editor ends the lines typed in it with LF.
-        let fixed = (side.crlf && engine::eol_of(&side.text) != engine::Eol::Crlf).then(|| side.text.replace("\r\n", "\n").replace('\n', "\r\n"));
-        let body = fixed.as_ref().unwrap_or(&side.text);
-        match crate::code::save_file(&path, &encode_file(body, side.enc, side.wide)) {
+        match crate::code::save_file(&path, &encode_file(&side.raw(), side.enc, side.wide)) {
             Ok(()) => {
                 let now = stamp(&path);
                 let (enc, wide) = (side.enc, side.wide);
@@ -2359,19 +2582,17 @@ impl State {
                 // The texts kept to step back to no longer match the file: they count as edited.
                 let undo = self.undo.iter_mut().flatten();
                 for old in self.hist.iter_mut().chain(&mut self.redo).map(|h| &mut h.1).chain(undo).filter(|s| s.path.as_ref() == Some(&path)) {
+                    // Edits never saved stay what they are.
+                    old.past |= !old.edited;
                     old.edited = true;
                     (old.enc, old.wide) = (enc, wide);
                     old.stamp = now;
                 }
                 let s = self.side_mut(right);
                 s.edited = false;
+                s.past = false;
                 s.stamp = now;
                 let name = s.name.clone();
-                if let Some(body) = fixed {
-                    s.text = body;
-                    s.reindex();
-                    self.touch();
-                }
                 kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", name)));
             }
             Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
@@ -2424,7 +2645,7 @@ impl State {
         let Some(ask) = self.ask else { return };
         let (title, text, ok) = match ask {
             Ask::Reload => (t("Tải lại tệp từ đĩa?"), t("Những gì bạn đã sửa trong ô nhập sẽ bị thay bằng nội dung tệp trên đĩa.").to_string(), t("Tải lại")),
-            Ask::Overwrite(right) => {
+            Ask::Overwrite(right, _) => {
                 let name = if right { &self.right.name } else { &self.left.name };
                 (t("Tệp đã đổi trên đĩa"), tf(format!("{name} đã bị chương trình khác sửa (hoặc xoá) từ lúc mở ở đây. Lưu sẽ ghi đè các thay đổi đó.")), t("Vẫn lưu"))
             }
@@ -2444,15 +2665,25 @@ impl State {
                     no = kit::btn(ui, p, "", t("Huỷ")).clicked();
                 });
             });
-        if yes {
-            self.ask = None;
-            match ask {
-                Ask::Reload => self.reload(ctx),
-                Ask::Overwrite(right) => self.save_side(ctx, right, true),
-                Ask::Leave(n) => self.open_pair(ctx, n, true),
+        if yes || no || r.should_close() {
+            self.answer(ctx, ask, yes);
+        }
+    }
+
+    fn answer(&mut self, ctx: &egui::Context, ask: Ask, yes: bool) {
+        self.ask = None;
+        match ask {
+            Ask::Reload if yes => self.reload(ctx),
+            Ask::Leave(n) if yes => self.open_pair(ctx, n, true),
+            Ask::Overwrite(right, then) => {
+                if yes {
+                    self.save_side(ctx, right, true);
+                }
+                if then && self.right.dirty() {
+                    self.save_side(ctx, true, false);
+                }
             }
-        } else if no || r.should_close() {
-            self.ask = None;
+            _ => {}
         }
     }
 
@@ -2647,13 +2878,13 @@ impl State {
             let ready = self.ready();
             let none = t("Không có thay đổi");
             if item(ui, ready, t("Sao chép patch"), "Ctrl+Shift+C", none) {
-                ctx.copy_text(self.patch());
+                ctx.copy_text(readable(&self.patch()).into_owned());
                 kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch"));
             }
             let one = ready && self.comparing() && self.cur.is_some();
             if item(ui, one, t("Sao chép patch chỉ của thay đổi đang chọn"), "", t("Chọn một thay đổi (F7) để sao chép riêng patch của nó")) {
                 if let Some(s) = self.patch_one() {
-                    ctx.copy_text(s);
+                    ctx.copy_text(readable(&s).into_owned());
                     kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
                 }
             }
@@ -2698,7 +2929,10 @@ impl State {
         let stem = if self.right.name.is_empty() { "changes".to_string() } else { self.right.name.clone() };
         if let Some(path) = rfd::FileDialog::new().set_title(t("Lưu patch")).set_file_name(format!("{stem}.patch")).save_file() {
             // Atomic: a failed write never leaves half a patch over an existing file.
-            match crate::theme::write_atomic(&path, &self.patch()) {
+            // Bytes that are not UTF-8 go out as they came in, or the patch would not apply.
+            let patch = self.patch();
+            let lossy = self.left.enc == Enc::Lossy || self.right.enc == Enc::Lossy;
+            match crate::code::save_file(&path, &if lossy { give_bytes(&patch) } else { patch.into_bytes() }) {
                 Ok(()) => kit::toast(ctx, kit::Kind::Ok, tf(format!("Đã lưu {}", path.display()))),
                 Err(e) => kit::toast(ctx, kit::Kind::Error, tf(format!("Không lưu được: {e}"))),
             }
@@ -2742,7 +2976,8 @@ impl State {
             if d.blocks.is_empty() {
                 // Texts that differ only in their line ends are not called the same.
                 let same = d.exact || self.opts != Opts::default();
-                left.push(if same { t("Giống nhau") } else { t("Chỉ khác cách xuống dòng") }.to_string());
+                let unsure = self.left.unsure() || self.right.unsure();
+                left.push(if unsure { t("Chưa thấy khác biệt") } else if same { t("Giống nhau") } else { t("Chỉ khác cách xuống dòng") }.to_string());
             } else {
                 left.push(format!("+{}  −{}", d.added, d.removed));
                 left.push(tf(format!("{} thay đổi", d.blocks.len())));
@@ -2905,7 +3140,7 @@ impl State {
         let mut edit_big = false;
         let mut save = false;
         let mut undo = false;
-        let can_undo = self.undo[right as usize].is_some();
+        let can_undo = !self.undo[right as usize].is_empty();
         ui.horizontal(|ui| {
             ui.set_height(30.0);
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -2919,7 +3154,7 @@ impl State {
                 let r = ui.add_enabled(!side.text.is_empty(), |ui: &mut egui::Ui| kit::icon_btn(ui, p, "x", t("Xoá (có thể hoàn tác)")));
                 clear = r.on_disabled_hover_text(t("Ô này đang trống")).clicked();
                 if can_undo {
-                    undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm lần nữa để làm lại)")).clicked();
+                    undo = kit::icon_btn(ui, p, "history", t("Hoàn tác: trả lại nội dung trước khi xoá, dán hoặc mở tệp (bấm tiếp để lùi thêm, hết thì quay lại nội dung hiện tại)")).clicked();
                 }
                 if side.dirty() {
                     let r = if compact { kit::btn(ui, p, "save", "") } else { kit::btn(ui, p, "save", t("Lưu")) };
@@ -2972,7 +3207,7 @@ impl State {
                     egui::ScrollArea::both().id_salt(("tbdiff-preview", right)).auto_shrink([false; 2]).show_rows(ui, ROW_H, side.lines(), |ui, range| {
                         ui.spacing_mut().interact_size.y = ROW_H;
                         for i in range {
-                            let line = engine::shown(side.line(i)).replace('\t', "    ");
+                            let line = readable(engine::shown(side.line(i))).replace('\t', "    ");
                             ui.horizontal(|ui| {
                                 ui.add_space(8.0);
                                 ui.add(egui::Label::new(RichText::new(line).font(font.clone()).color(p.fg)).extend());
@@ -2983,10 +3218,12 @@ impl State {
                     egui::ScrollArea::both().id_salt(("tbdiff-edit", right)).auto_shrink([false; 2]).show(ui, |ui| {
                         let hint = t("Gõ, dán (Ctrl+V) hoặc thả tệp vào đây");
                         let size = ui.available_size();
-                        let r = ui.add(egui::TextEdit::multiline(&mut side.text).id_salt(("tbdiff-text", right, side.serial)).code_editor().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6))).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
+                        let mut text = Lines(&mut side.text);
+                        let r = ui.add(egui::TextEdit::multiline(&mut text).id_salt(("tbdiff-text", right, side.serial)).code_editor().frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6))).desired_width(f32::INFINITY).min_size(size).hint_text(hint));
                         if r.changed() {
                             side.reindex();
                             side.edited = true;
+                            side.past = false;
                             changed = true;
                         }
                     });
@@ -3063,13 +3300,16 @@ impl State {
         if d.blocks.is_empty() {
             let any = d.opts.ws || d.opts.case || d.opts.blank;
             // Same lines, but not the same file: other line ends, or one without the last one.
-            let (icon, c) = if d.exact || any { ("ok", GREEN) } else { ("info", AMBER) };
+            let unsure = self.left.unsure() || self.right.unsure();
+            let (icon, c) = if (d.exact || any) && !unsure { ("ok", GREEN) } else { ("info", AMBER) };
             egui::Frame::new().fill(c.gamma_multiply(if p.dark { 0.14 } else { 0.09 })).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                     crate::icons::paint(ui, r, icon, 15.0, crate::theme::readable(c, p.bg, p.fg, 3.0));
-                    let msg = if d.exact {
+                    let msg = if unsure {
+                        t("Chưa thấy khác biệt, nhưng có byte không đọc được nên hai tệp có thể vẫn khác nhau.")
+                    } else if d.exact {
                         t("Hai văn bản giống hệt nhau.")
                     } else if any {
                         t("Hai văn bản giống nhau (theo các tuỳ chọn bỏ qua đang bật).")
@@ -3310,7 +3550,7 @@ impl State {
                             for (line, label) in [(lt, l_label), (rt, r_label)] {
                                 if let Some(text) = line {
                                     if ui.button(label).clicked() {
-                                        ui.ctx().copy_text(text.clone());
+                                        ui.ctx().copy_text(readable(&text).into_owned());
                                         ui.close();
                                     }
                                 }
@@ -3393,7 +3633,7 @@ impl State {
                 RowAct::IntoRight => self.apply_change(&ctx, false),
                 RowAct::Patch => {
                     if let Some(s) = self.patch_one() {
-                        ctx.copy_text(s);
+                        ctx.copy_text(readable(&s).into_owned());
                         kit::toast(&ctx, kit::Kind::Ok, t("Đã sao chép patch của thay đổi này"));
                     }
                 }
@@ -4071,19 +4311,164 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_edits_stay_in_the_undo_step() {
+    fn unsaved_edits_stay_in_the_undo_steps() {
         let side = |text: &str, file: bool, edited| super::Side { text: text.into(), path: file.then(|| "x.txt".into()), edited, ..Default::default() };
-        let mut slot = None;
-        super::keep_undo(&mut slot, side("clean", true, false));
-        assert_eq!(slot.as_ref().unwrap().text, "clean");
-        super::keep_undo(&mut slot, side("edited", true, true));
-        super::keep_undo(&mut slot, side("another file", true, false));
-        super::keep_undo(&mut slot, side("", false, false));
-        assert_eq!(slot.as_ref().unwrap().text, "edited");
-        super::keep_undo(&mut slot, side("typed", false, true));
-        assert_eq!(slot.as_ref().unwrap().text, "typed");
-        super::keep_undo(&mut slot, side("", true, true));
-        assert_eq!(slot.as_ref().unwrap().text, "", "a file emptied but not saved");
+        let mut steps = Vec::new();
+        let texts = |s: &[super::Side]| s.iter().map(|s| s.text.clone()).collect::<Vec<_>>();
+        super::keep_undo(&mut steps, side("clean", true, false));
+        assert_eq!(texts(&steps), ["clean"]);
+        super::keep_undo(&mut steps, side("edited", true, true));
+        super::keep_undo(&mut steps, side("another file", true, false));
+        super::keep_undo(&mut steps, side("", false, false));
+        super::keep_undo(&mut steps, side("edited too", true, true));
+        assert_eq!(texts(&steps), ["edited", "edited too"]);
+        super::keep_undo(&mut steps, side("typed", false, true));
+        super::keep_undo(&mut steps, super::Side { past: true, ..side("before a save", true, true) });
+        super::keep_undo(&mut steps, side("", true, true));
+        assert_eq!(texts(&steps), ["edited", "edited too", "typed", ""], "a file emptied but not saved is kept as well");
+        for k in 0..super::HIST_MAX + 5 {
+            super::keep_undo(&mut steps, side(&k.to_string(), false, true));
+        }
+        assert_eq!((steps.len(), texts(&steps)[..3].to_vec()), (super::HIST_MAX + 3, vec!["edited".to_string(), "edited too".into(), "".into()]));
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("devsuite-tbdiff-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_edited_crlf_file_gets_no_stray_carriage_return() {
+        let dir = temp("crlf");
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "abc\r\ndef\r\n").unwrap();
+        let ctx = eframe::egui::Context::default();
+        let mut s = super::State { left: super::Side::open(f.clone()).unwrap(), ..Default::default() };
+        assert_eq!((s.left.text.as_str(), &*s.left.raw()), ("abc\ndef\n", "abc\r\ndef\r\n"));
+        s.left.text.insert(3, 'X');
+        s.left.edited = true;
+        s.save_side(&ctx, false, false);
+        assert_eq!(std::fs::read(&f).unwrap(), b"abcX\r\ndef\r\n");
+        assert!(!s.left.dirty());
+        // A carriage return of its own stays where it is.
+        std::fs::write(&f, "a\r\r\nb\r\n").unwrap();
+        assert_eq!(&*super::Side::open(f).unwrap().raw(), "a\r\r\nb\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_line_ends_are_edited_whole() {
+        use eframe::egui::{text::{CCursor, CharIndex}, TextBuffer};
+        // The cursor after the invisible "\r", where the End key puts it.
+        let edit = |text: &str, f: &dyn Fn(&mut super::Lines) -> usize| {
+            let mut s = text.to_string();
+            let at = f(&mut super::Lines(&mut s));
+            (s, at)
+        };
+        let mixed = "abc\r\ndef\nx";
+        assert_eq!(edit(mixed, &|l| 4 + l.insert_text("X", CharIndex(4))), ("abcX\r\ndef\nx".into(), 5));
+        assert_eq!(edit(mixed, &|l| l.delete_previous_char(CCursor::new(4)).index.0), ("ab\r\ndef\nx".into(), 2));
+        // Backspace at the start of a line, Delete at the end of one (before and after the "\r").
+        assert_eq!(edit(mixed, &|l| l.delete_previous_char(CCursor::new(5)).index.0), ("abcdef\nx".into(), 3));
+        assert_eq!(edit(mixed, &|l| l.delete_next_char(CCursor::new(3)).index.0), ("abcdef\nx".into(), 3));
+        assert_eq!(edit(mixed, &|l| l.delete_next_char(CCursor::new(4)).index.0), ("abcdef\nx".into(), 3));
+        // A selection up to the end of the line; one that starts there.
+        assert_eq!(edit(mixed, &|l| l.delete_selected_ccursor_range([CCursor::new(1), CCursor::new(4)]).index.0), ("a\r\ndef\nx".into(), 1));
+        assert_eq!(edit(mixed, &|l| l.delete_selected_ccursor_range([CCursor::new(4), CCursor::new(6)]).index.0), ("abcef\nx".into(), 3));
+        // Empty lines, the start of the text, and lines ending in "\n".
+        assert_eq!(edit("a\r\n\r\nb", &|l| l.delete_previous_char(CCursor::new(4)).index.0), ("a\r\nb".into(), 1));
+        assert_eq!(edit("\r\nb", &|l| l.delete_previous_char(CCursor::new(1)).index.0), ("\r\nb".into(), 1));
+        assert_eq!(edit("é\nb", &|l| l.delete_previous_char(CCursor::new(2)).index.0), ("éb".into(), 1));
+    }
+
+    #[test]
+    fn saving_both_goes_on_after_the_question() {
+        let dir = temp("both");
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        let ctx = eframe::egui::Context::default();
+        for yes in [true, false] {
+            std::fs::write(&a, "a").unwrap();
+            std::fs::write(&b, "b").unwrap();
+            let mut s = super::State { left: super::Side::open(a.clone()).unwrap(), right: super::Side::open(b.clone()).unwrap(), ..Default::default() };
+            std::fs::write(&a, "changed elsewhere").unwrap();
+            for side in [&mut s.left, &mut s.right] {
+                side.text.push_str(" mine");
+                side.edited = true;
+            }
+            s.save_both(&ctx);
+            assert_eq!(s.ask, Some(super::Ask::Overwrite(false, true)));
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+            s.answer(&ctx, super::Ask::Overwrite(false, true), yes);
+            assert_eq!(s.ask, None);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), if yes { "a mine" } else { "changed elsewhere" });
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "b mine");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_that_are_not_utf8_still_differ() {
+        use super::{decode_file, give_bytes, readable};
+        let text = |b: &[u8]| decode_file(b).unwrap().0;
+        let (a, b) = (text(b"c\xe9\n"), text(b"c\xe8\n"));
+        let x = d(&a, &b);
+        assert!(!x.exact && x.blocks.len() == 1);
+        assert_eq!((&*readable(&a), readable(&a).len()), ("c\u{fffd}\n", a.len()));
+        assert_eq!(give_bytes(&a), b"c\xe9\n");
+        assert_eq!(give_bytes(&text("é \u{fffd}\n".as_bytes())), "é \u{fffd}\n".as_bytes());
+        // UTF-16 cut short: nothing in the text shows it.
+        let side = |b: &[u8]| {
+            let (text, enc, _) = decode_file(b).unwrap();
+            super::Side { text, enc, ..Default::default() }
+        };
+        assert!(side(&[0xff, 0xfe, b'a', 0, b'b']).unsure());
+        assert!(!side(b"c\xe9\n").unsure() && !side(b"c\n").unsure());
+    }
+
+    #[test]
+    fn patches_keep_line_ends_and_the_missing_last_one() {
+        const NO: &str = "\\ No newline at end of file\n";
+        let body = |p: String| p.split_once("@@\n").unwrap().1.to_string();
+        let both = |a: &str, b: &str, want: &str| {
+            let x = d(a, b);
+            assert_eq!(body(unified(&x, "a", "b", 3)), want);
+            assert_eq!(body(unified_one(&x, "a", "b", 3, x.ublocks[0].clone())), want);
+        };
+        both("a", "a\nb\n", &format!("-a\n{NO}+a\n+b\n"));
+        both("a\nb\n", "a", &format!("-a\n-b\n+a\n{NO}"));
+        both("a\r\nb\r\n", "a\r\nc\r\n", " a\r\n-b\r\n+c\r\n");
+        both("a", "a\r\nb\r\n", &format!("-a\n{NO}+a\r\n+b\r\n"));
+        // Only one of the changes: the end of the text is not part of the first.
+        let x = d("1\n2\n3\n4", "X\n2\n3\n4\n5\n");
+        assert_eq!(body(unified_one(&x, "a", "b", 3, x.ublocks[0].clone())), format!("-1\n+X\n 2\n 3\n 4\n{NO}"));
+        // An ignored blank line does not end a hunk while the file goes on.
+        let x = diff_texts("b\nb\na\n\nc\n\nb", "e\nc\nd\nb\nc\nb", Opts { blank: true, ..Default::default() });
+        assert!(unified(&x, "a", "b", 3).ends_with(&format!("\n c\n-\n b\n{NO}")));
+        // The missing line end far from the other change is a hunk of its own.
+        let x = d("1\n2\n3\n4\n5\n6\n7\n8\n9", "X\n2\n3\n4\n5\n6\n7\n8\n9\n");
+        assert!(unified(&x, "a", "b", 3).ends_with(&format!("@@ -6,4 +6,4 @@\n 6\n 7\n 8\n-9\n{NO}+9\n")));
+    }
+
+    #[test]
+    fn long_different_lines_are_marked_whole_soon() {
+        let mut seed = 7u64;
+        let mut line = || -> String {
+            (0..2900)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (b'a' + (seed % 26) as u8) as char
+                })
+                .collect()
+        };
+        let (a, b) = (line(), line());
+        assert_eq!(intra(&a, &b, true, Opts::default()), (vec![0..2900], vec![0..2900]));
+        // As long, but nearly the same: still marked where it differs.
+        let c = format!("{}#{}", &a[..1000], &a[1001..]);
+        assert_eq!(intra(&a, &c, true, Opts::default()), (vec![1000..1001], vec![1000..1001]));
     }
 
     #[test]
