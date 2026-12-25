@@ -119,6 +119,10 @@ fn find(c: &Config) -> Option<(PathBuf, &'static str)> {
     if let Some(l) = dirs::data_local_dir() {
         cands.push((l.join("Programs").join("Arke").join("arke.exe"), "installer"));
     }
+    // The registry search below starts two processes; skip it when a known place already has Arke.
+    if let Some(hit) = cands.drain(..).find(|(p, _)| p.is_file()) {
+        return Some(hit);
+    }
     for p in registry_candidates() {
         cands.push((p, "installer"));
     }
@@ -126,7 +130,8 @@ fn find(c: &Config) -> Option<(PathBuf, &'static str)> {
         cands.push((h.join("scoop").join("apps").join("arke").join("current").join("arke.exe"), "scoop"));
     }
     if let Some(path) = std::env::var_os("PATH") {
-        for d in std::env::split_paths(&path) {
+        // An empty or relative PATH entry would mean "the current folder", whatever that holds.
+        for d in std::env::split_paths(&path).filter(|d| d.is_absolute()) {
             cands.push((d.join("arke.exe"), "path"));
         }
     }
@@ -160,6 +165,12 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
     .await
     .unwrap_or_else(|e| json!({ "error": e.to_string() }));
     Json(v)
+}
+
+/// The Arke to start. Off the async workers: finding it may query the registry.
+async fn find_exe(st: &AppState) -> Option<PathBuf> {
+    let c = load_cfg(st);
+    tokio::task::spawn_blocking(move || find(&c)).await.ok().flatten().map(|(p, _)| p)
 }
 
 fn client() -> reqwest::Result<reqwest::Client> {
@@ -380,8 +391,8 @@ async fn dock(State(st): State<AppState>, Json(r): Json<crate::arke_dock::DockRe
         return err(StatusCode::BAD_REQUEST, "Arke can only be docked in the DevSuite desktop app");
     }
     let exe = if r.action == "show" {
-        match find(&load_cfg(&st)) {
-            Some((e, _)) => e,
+        match find_exe(&st).await {
+            Some(e) => e,
             None => return err(StatusCode::NOT_FOUND, "Arke is not installed yet"),
         }
     } else {
@@ -402,13 +413,12 @@ struct OpenReq {
 }
 
 async fn open(State(st): State<AppState>, Json(r): Json<OpenReq>) -> Response {
-    let c = load_cfg(&st);
-    let Some((exe, _)) = find(&c) else {
+    let Some(exe) = find_exe(&st).await else {
         return err(StatusCode::NOT_FOUND, "Chưa có Arke trên máy này. Mở tab Arke để tải về.");
     };
     let mut cmd = std::process::Command::new(&exe);
     if let Some(p) = r.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        let p = PathBuf::from(p);
+        let p = native_path(p);
         if !p.exists() {
             return err(StatusCode::NOT_FOUND, format!("Không tìm thấy {}", p.display()));
         }

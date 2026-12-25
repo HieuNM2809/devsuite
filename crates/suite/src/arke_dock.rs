@@ -185,6 +185,11 @@ mod imp {
                 Ok(json!({ "ok": true }))
             }
             "close" | "release" => {
+                // Keep hold of a hung Arke: letting go here would leave its window stuck inside
+                // DevSuite with nothing left that could move or return it.
+                if g.as_ref().is_some_and(|d| unsafe { IsHungAppWindow(d.hwnd as HWND) } != 0) {
+                    return Err("Arke is not responding; try again in a moment".into());
+                }
                 if let Some(d) = g.take() {
                     undock(d, r.action == "release");
                 }
@@ -371,6 +376,13 @@ mod imp {
             let ex_strip = (WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_TOPMOST) as isize;
             SetWindowLongPtrW(h, GWL_EXSTYLE, ex_style & !ex_strip);
             SetParent(h, parent as HWND);
+            // Windows refuses this for an Arke run as administrator; do not report an empty tab as docked.
+            if GetParent(h) != parent as HWND {
+                SetWindowLongPtrW(h, GWL_STYLE, style);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, ex_style);
+                SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                return Err("Windows did not let DevSuite dock the Arke window (is Arke running as administrator?)".into());
+            }
             // The DevSuite window must not paint over its children.
             let ps = GetWindowLongPtrW(parent as HWND, GWL_STYLE);
             SetWindowLongPtrW(parent as HWND, GWL_STYLE, ps | WS_CLIPCHILDREN as isize);
@@ -520,7 +532,9 @@ mod imp {
         }
         let mut rc: RECT = std::mem::zeroed();
         GetWindowRect(h, &mut rc);
-        let area = (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64;
+        // A minimised window reports the tiny size of its stub. It still counts: taking such an Arke
+        // for one without a window would end it (stale_arke) in the middle of its work.
+        let area = if IsIconic(h) != 0 { 100 * 100 } else { (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64 };
         if area < 100 * 100 {
             return 1;
         }

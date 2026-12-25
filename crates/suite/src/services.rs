@@ -41,7 +41,7 @@ impl Services {
         let token = strata_token(token);
         let strata_state = strata_server::build_state(&strata_server::ServerOptions {
             // Shares connection profiles with the standalone Strata app, except in a test run.
-            data_dir: std::env::var_os("DEVSUITE_NATIVE_STRATA_DIR").map(std::path::PathBuf::from),
+            data_dir: std::env::var_os("DEVSUITE_NATIVE_STRATA_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from),
             token: token.clone(),
             save_dialog,
         })?;
@@ -157,27 +157,56 @@ async fn relay_post(port: u16, path: &str, body: &str) -> anyhow::Result<(u16, O
     tokio::time::timeout(std::time::Duration::from_secs(15), fut).await.map_err(|_| anyhow::anyhow!("api client did not answer"))?
 }
 
+/// User name and password of DevSuite's Relay account: from its file, or from the pending copy a
+/// first run left when it was cut off before Relay's answer.
+fn saved_account(file: &Path, pending: &Path) -> Option<(String, String)> {
+    [file, pending].into_iter().find_map(|f| {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).ok()?).ok()?;
+        Some((v["username"].as_str()?.to_string(), v["password"].as_str().filter(|p| !p.is_empty())?.to_string()))
+    })
+}
+
 /// Signs DevSuite in to Relay with its own built-in account, creating it on first run, so the
 /// API client opens without a login screen. The account's random password stays in the data
 /// folder (devsuite-account.json). Returns None if Relay already has other accounts that
 /// DevSuite does not know (e.g. DEVSUITE_RELAY_DATA points at an existing Relay database).
 async fn relay_autologin(port: u16, root: &Path) -> anyhow::Result<Option<String>> {
     let file = root.join("devsuite-account.json");
-    let saved: Option<serde_json::Value> = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok());
-    if let Some(v) = &saved {
-        let body = serde_json::json!({ "username": v["username"], "password": v["password"] }).to_string();
+    let pending = root.join("devsuite-account.json.tmp");
+    let keep_pending = || {
+        if pending.is_file() {
+            if let Err(e) = std::fs::rename(&pending, &file) {
+                tracing::warn!("api client account file not renamed: {e}");
+            }
+        }
+    };
+    let saved = saved_account(&file, &pending);
+    if let Some((username, password)) = &saved {
+        let body = serde_json::json!({ "username": username, "password": password }).to_string();
         let (st, sid, _) = relay_post(port, "/api/login", &body).await?;
         if st == 200 && sid.is_some() {
+            keep_pending();
             return Ok(sid);
         }
     }
     // First run: create the admin account (only possible while Relay has no users).
-    let password = crate::random_token();
+    // A password already on file is used again, so trying another Relay database
+    // (DEVSUITE_RELAY_DATA) cannot replace the only copy of the first one's password. A new one is
+    // written down before the account exists: failing to save it afterwards would lock the account.
+    let first = saved.is_none();
+    let password = saved.map(|(_, p)| p).unwrap_or_else(crate::random_token);
+    if first {
+        std::fs::write(&pending, serde_json::json!({ "username": "devsuite", "password": password }).to_string())?;
+    }
     let body = serde_json::json!({ "username": "devsuite", "name": "DevSuite", "password": password }).to_string();
     let (st, sid, resp) = relay_post(port, "/api/setup", &body).await?;
     if st == 200 && sid.is_some() {
-        std::fs::write(&file, serde_json::json!({ "username": "devsuite", "password": password }).to_string())?;
+        keep_pending();
         return Ok(sid);
+    }
+    if first && (400..500).contains(&st) {
+        // Refused: Relay has its own accounts, this password belongs to none.
+        let _ = std::fs::remove_file(&pending);
     }
     tracing::info!("api client keeps its own sign-in (setup: {st} {})", resp.trim());
     Ok(None)
@@ -244,13 +273,18 @@ async fn start_relay(data_dir: &Path) -> anyhow::Result<(u16, tokio::process::Ch
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     #[cfg(windows)]
     if let Some(pid) = child.id() {
         job::attach(pid);
     }
     // Wait until it accepts connections (max ~10 s).
     for _ in 0..100 {
+        // Already gone (bad database, port taken meanwhile): say so now, and never talk to a
+        // stranger that happens to listen on that port.
+        if let Some(code) = child.try_wait()? {
+            anyhow::bail!("relay-server stopped at start ({code}); see {}", root.join("relay-server.log").display());
+        }
         if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
             return Ok((port, child));
         }
@@ -322,6 +356,20 @@ mod tests {
         assert_eq!(t.len(), 48);
         assert_ne!(strata_token(None).unwrap(), t);
         assert!(!strata_token(Some(String::new())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_account_falls_back_to_the_pending_file() {
+        let dir = std::env::temp_dir().join(format!("devsuite-relay-acc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, pending) = (dir.join("a.json"), dir.join("a.json.tmp"));
+        assert_eq!(saved_account(&file, &pending), None);
+        std::fs::write(&pending, r#"{"username":"devsuite","password":"two"}"#).unwrap();
+        std::fs::write(&file, "{\"username\":\"dev").unwrap(); // cut off
+        assert_eq!(saved_account(&file, &pending), Some(("devsuite".into(), "two".into())));
+        std::fs::write(&file, r#"{"username":"devsuite","password":"one"}"#).unwrap();
+        assert_eq!(saved_account(&file, &pending), Some(("devsuite".into(), "one".into())));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
